@@ -1,0 +1,12 @@
+[package]
+name = "yambaru-harness"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+fastrand = "2"
+rustix = { version = "1", features = ["fs"] }
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client"] }
+yambaru-wayland = { path = "../../crates/yambaru-wayland" }

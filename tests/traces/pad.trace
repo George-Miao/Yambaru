@@ -1,0 +1,17 @@
+# Times are absolute microseconds. Both axes use the X resolution in counts/mm.
+seed 721
+0 pad 32
+0 motion 0.125 -0.25
+4000 motion 4 -2
+8000 motion 32 -16
+8000 motion 0.125 -0.25
+12000 sample 4
+
+# Replay the same physical movement on a denser pad.
+16000 recalibrate 64
+16000 motion 0.25 -0.5
+20000 motion 8 -4
+24000 motion 64 -32
+28000 resume
+28000 motion 0.25 -0.5
+32000 sample 8
