@@ -1,7 +1,10 @@
 { pkgs, deps }:
 let
   inherit (pkgs) lib;
-  headers = map lib.getDev deps.libraries ++ [ pkgs.wlcs ];
+  headers = map lib.getDev deps.libraries ++ [
+    pkgs.wlcs
+    pkgs.wayland-scanner.dev
+  ];
   libraries = lib.makeLibraryPath deps.libraries;
 in
 pkgs.devshell.mkShell {
