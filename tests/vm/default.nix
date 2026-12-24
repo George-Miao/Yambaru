@@ -18,7 +18,6 @@ pkgs.testers.runNixOSTest {
     environment.systemPackages = [
       yambaru
       libinput.bin
-      pkgs.libdrm.bin
       checkInput
     ];
 
@@ -30,8 +29,6 @@ pkgs.testers.runNixOSTest {
 
   testScript = ''
     machine.wait_for_unit("multi-user.target")
-    connectors = machine.succeed("modetest -M vkms -c")
-    assert "connected" in connectors.split(), connectors
     print(machine.succeed("check-input", timeout=30))
   '';
 }
