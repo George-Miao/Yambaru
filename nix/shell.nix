@@ -2,6 +2,7 @@
 let
   inherit (pkgs) lib;
   headers = map lib.getDev deps.libraries ++ [ pkgs.wlcs ];
+  libraries = lib.makeLibraryPath deps.libraries;
 in
 pkgs.devshell.mkShell {
   name = "yambaru";
@@ -37,8 +38,12 @@ pkgs.devshell.mkShell {
       value = lib.makeSearchPath "include" headers;
     }
     {
+      name = "LIBRARY_PATH";
+      value = libraries;
+    }
+    {
       name = "LD_LIBRARY_PATH";
-      value = lib.makeLibraryPath deps.libraries;
+      value = libraries;
     }
     {
       name = "VK_ADD_DRIVER_FILES";
