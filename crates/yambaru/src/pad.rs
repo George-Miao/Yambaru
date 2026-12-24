@@ -87,7 +87,7 @@ pub(super) fn inspect(path: &Path) -> io::Result<()> {
 #[derive(Default)]
 struct Axes {
     single: [i32; 2],
-    multi: [i32; 2],
+    multi: Option<[i32; 2]>,
 }
 
 fn resolution(fd: OwnedFd) -> io::Result<Axes> {
@@ -98,8 +98,8 @@ fn resolution(fd: OwnedFd) -> io::Result<Axes> {
         match axis {
             Axis::ABS_X => axes.single[0] = value,
             Axis::ABS_Y => axes.single[1] = value,
-            Axis::ABS_MT_POSITION_X => axes.multi[0] = value,
-            Axis::ABS_MT_POSITION_Y => axes.multi[1] = value,
+            Axis::ABS_MT_POSITION_X => axes.multi.get_or_insert_default()[0] = value,
+            Axis::ABS_MT_POSITION_Y => axes.multi.get_or_insert_default()[1] = value,
             _ => (),
         }
     }
@@ -109,13 +109,17 @@ fn resolution(fd: OwnedFd) -> io::Result<Axes> {
 impl Axes {
     // libinput reports both unaccelerated deltas in the pad's X resolution.
     fn units_per_mm(&self) -> Option<i32> {
-        [self.multi[0], self.single[0]].into_iter().find(|&x| x > 0)
+        // A reported but uncalibrated MT axis makes libinput derive the
+        // scale. The single-touch axes do not establish that scale.
+        let [x, y] = self.multi.unwrap_or(self.single);
+        (x > 0 && y > 0).then_some(x)
     }
 
     fn report(&self) {
         println!(
             "touchpad.resolution=abs:{:?} mt:{:?} units/mm (zero means unavailable)",
-            self.single, self.multi
+            self.single,
+            self.multi.as_slice().as_flattened()
         );
         match self.units_per_mm() {
             Some(x) => {
@@ -123,7 +127,7 @@ impl Axes {
             }
             None => pending(
                 "touchpad.unaccelerated_units_per_mm",
-                "no X resolution; use override or libinput acceleration",
+                "active axes not calibrated; use override or libinput acceleration",
             ),
         }
     }
@@ -137,10 +141,14 @@ mod tests {
     fn anisotropic_and_uncalibrated_pads() {
         let mut axes = Axes {
             single: [32, 40],
-            multi: [24, 48],
+            multi: Some([24, 48]),
         };
         assert_eq!(axes.units_per_mm(), Some(24));
-        axes.multi[0] = 0;
+        for missing in [[0, 48], [24, 0], [0, 0]] {
+            axes.multi = Some(missing);
+            assert_eq!(axes.units_per_mm(), None);
+        }
+        axes.multi = None;
         assert_eq!(axes.units_per_mm(), Some(32));
         axes.single[0] = -1;
         assert_eq!(axes.units_per_mm(), None);

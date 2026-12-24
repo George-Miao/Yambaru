@@ -1,26 +1,26 @@
-use std::fs::File;
 use std::io;
 use std::os::fd::{AsFd, BorrowedFd};
-use std::path::Path;
 
 use drm::control::{Device as ControlDevice, ResourceHandle};
 use drm::{ClientCapability, Device, DriverCapability};
 
 use crate::{capability, pending};
 
-struct Card(File);
+// Even a read-only open of a primary node may acquire DRM master. Only
+// inspect a descriptor the caller has already opened for this probe.
+struct Card<'a>(BorrowedFd<'a>);
 
-impl AsFd for Card {
+impl AsFd for Card<'_> {
     fn as_fd(&self) -> BorrowedFd<'_> {
-        self.0.as_fd()
+        self.0
     }
 }
 
-impl Device for Card {}
-impl ControlDevice for Card {}
+impl Device for Card<'_> {}
+impl ControlDevice for Card<'_> {}
 
-pub(super) fn inspect(path: &Path) -> io::Result<()> {
-    let card = Card(File::open(path)?);
+pub(super) fn inspect(fd: BorrowedFd<'_>) -> io::Result<()> {
+    let card = Card(fd);
     println!("kms.driver={:?}", card.get_driver()?.name());
     // DRM_CAP_PRIME is a bitmask; an export-only device is not an importer.
     const DRM_PRIME_CAP_IMPORT: u64 = 1;
@@ -76,7 +76,7 @@ pub(super) fn inspect(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-impl Card {
+impl Card<'_> {
     fn properties<T: ResourceHandle + Into<u32>, const N: usize>(
         &self,
         kind: &str,
