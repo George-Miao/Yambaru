@@ -4,9 +4,9 @@ use yambaru_harness::{Replay, replay};
 
 #[test]
 fn replay_keeps_raw_vectors_and_matches_physical_motion_across_resolutions() {
-    let trace = Path::new(env!("CARGO_MANIFEST_DIR")).join("../traces/pad.trace");
-    let run = replay(&trace).unwrap();
-    assert_eq!(run, replay(&trace).unwrap());
+    let trace = Path::new("../traces/pad.trace");
+    let run = replay(trace).unwrap();
+    assert_eq!(run, replay(trace).unwrap());
 
     let motions = &run.effects;
     assert_eq!(motions[0].raw, (0.125, -0.25));
