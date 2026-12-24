@@ -39,7 +39,7 @@
 - [ ] **S03.1** Match devices, validate SHM and DMA-BUF imports, compose linear RGBA16F with a cursor and submit on the session thread.
 - [ ] **S03.2** Honor acquire points and retire each lease only after all readers and scanout uses finish, including failure paths.
 - [ ] **S03.3** Schedule per-output deadlines, coalesce unsent work and separate flip feedback from pacing.
-- [ ] **Exit** Run 1,000 Lavapipe frames with delayed acquisition, shared buffers, client destruction, failed commits and a stalled output. Check progress and exactly-once release.
+- [ ] **Exit** Run 1,000 Lavapipe frames with delayed acquisition, shared buffers, client destruction, failed commits and a stalled output. Check progress and exactly-once release. Record the single-thread timing baseline for S10.1.
 
 ## S04
 
@@ -100,9 +100,9 @@
 
 ## S10
 
-**Gate C: performance and gaming** | Needs S08 and S09 | Display, Graphics
+**Gate C: performance and gaming** | Profiling starts in S03. Final qualification needs S08 and S09. | Display, Graphics
 
-- [ ] **S10.1** Compare input and rendering latency and presentation deadlines against the single-thread baseline. Trial a render thread only if traces justify it.
+- [ ] **S10.1** From S03, trace median and p99 input latency, CPU preparation, Vulkan recording and submission, GPU time and missed deadlines per output. Trial a render thread only if traces justify it.
 - [ ] **S10.2** Qualify direct scanout against composition. Add opt-in VRR, temperature controls and escapable pointer confinement.
 - [ ] **Exit** Attach timing distributions and the thread decision. Verify independent refresh, equivalent output, immediate fallback and safe retirement.
 
