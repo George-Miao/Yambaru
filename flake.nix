@@ -16,8 +16,20 @@
         overlays = [ devshell.overlays.default ];
       };
       deps = import ./nix/dependencies.nix { inherit pkgs; };
+      yambaru = import ./nix/package.nix { inherit pkgs deps; };
     in
     {
       devShells.${system}.default = import ./nix/shell.nix { inherit pkgs deps; };
+      packages.${system} = {
+        inherit yambaru;
+        default = yambaru;
+      };
+      checks.${system} = {
+        inherit yambaru;
+        yambaru-vm = import ./tests/vm {
+          inherit pkgs yambaru;
+          inherit (deps) libinput;
+        };
+      };
     };
 }
