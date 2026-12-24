@@ -1,7 +1,10 @@
+use std::env;
 use std::error::Error;
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use rustix::event::{PollFd, PollFlags, poll};
+use rustix::net::{self, AddressFamily, SocketAddrUnix, SocketFlags, SocketType};
 use wayland_client::protocol::wl_callback;
 
 use wayland_client::protocol::wl_registry::{Event, WlRegistry};
@@ -80,13 +83,44 @@ impl Dispatch<wl_callback::WlCallback, ()> for Registry {
     }
 }
 
+fn connect() -> Result<Connection, Box<dyn Error>> {
+    // An inherited connection takes precedence and needs no connect syscall.
+    if env::var("WAYLAND_SOCKET").is_ok() {
+        return Ok(Connection::connect_to_env()?);
+    }
+
+    let display = env::var_os("WAYLAND_DISPLAY").ok_or("no WAYLAND_DISPLAY")?;
+    let mut path = PathBuf::from(display);
+    if path.is_relative() {
+        let runtime = env::var_os("XDG_RUNTIME_DIR")
+            .map(PathBuf::from)
+            .filter(|dir| dir.is_absolute())
+            .ok_or("no absolute XDG_RUNTIME_DIR")?;
+        path = runtime.join(path);
+    }
+
+    // Linux AF_UNIX returns EAGAIN rather than waiting for the compositor
+    // to accept a connection when the listen queue is full.
+    let socket = net::socket_with(
+        AddressFamily::UNIX,
+        SocketType::STREAM,
+        SocketFlags::CLOEXEC | SocketFlags::NONBLOCK,
+        None,
+    )?;
+    match net::connect(&socket, &SocketAddrUnix::new(path)?) {
+        Err(rustix::io::Errno::AGAIN) => return Err("display connection queue full".into()),
+        result => result?,
+    }
+    Ok(Connection::from_socket(socket.into())?)
+}
+
 pub(super) fn probe() -> Result<(), Box<dyn Error>> {
-    let connection = Connection::connect_to_env()?;
+    let deadline = Instant::now() + Duration::from_secs(1);
+    let connection = connect()?;
     let mut queue = connection.new_event_queue();
     let _registry = connection.display().get_registry(&queue.handle(), ());
     let _sync = connection.display().sync(&queue.handle(), ());
     let mut globals = Registry::default();
-    let deadline = Instant::now() + Duration::from_secs(1);
     queue.flush()?;
     loop {
         queue.dispatch_pending(&mut globals)?;

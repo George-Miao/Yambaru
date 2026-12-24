@@ -1,6 +1,6 @@
 use std::io::Read;
 use std::os::fd::OwnedFd;
-use std::os::unix::net::UnixStream;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
@@ -57,6 +57,45 @@ fn kms_requires_an_explicit_open_descriptor() {
         "{report}"
     );
     assert!(!report.contains("kms.driver="));
+}
+
+#[test]
+fn full_wayland_listener_does_not_block_other_probes() {
+    use rustix::event::{PollFd, PollFlags, poll};
+
+    let runtime = tempfile::tempdir().unwrap();
+    let path = runtime.path().join("wayland-test");
+    let listener = UnixListener::bind(&path).unwrap();
+    // On Linux a listen backlog of zero queues exactly one connection.
+    rustix::net::listen(&listener, 0).unwrap();
+    let _queued = UnixStream::connect(&path).unwrap();
+    for display in [path.file_name().unwrap(), path.as_os_str()] {
+        let mut child = probe()
+            .env("XDG_RUNTIME_DIR", runtime.path())
+            .env("WAYLAND_DISPLAY", display)
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let output = PollFd::new(child.stdout.as_ref().unwrap(), PollFlags::HUP);
+        let limit = Duration::from_secs(2).try_into().unwrap();
+        if poll(&mut [output], Some(&limit)).unwrap() == 0 {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            panic!("probe blocked on a full Wayland listener");
+        }
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success());
+        let report = String::from_utf8(output.stdout).unwrap();
+        assert!(
+            report.contains("wayland.color_protocols=pending reason=display connection queue full"),
+            "{report}"
+        );
+        assert!(
+            report.contains("vulkan.dmabuf_import+fences=pending"),
+            "{report}"
+        );
+        assert!(report.contains("kms.properties=pending"), "{report}");
+    }
 }
 
 #[test]

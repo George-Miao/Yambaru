@@ -10,6 +10,9 @@ drm = "0.15"
 evdev = "0.13"
 input = { version = "0.10", default-features = false, features = ["libinput_1_28"] }
 libc = "0.2"
-rustix = { version = "1", features = ["event"] }
+rustix = { version = "1", features = ["event", "net"] }
 udev = "0.9"
 wayland-client = "0.31"
+
+[dev-dependencies]
+tempfile = "3"
