@@ -6,7 +6,7 @@ publish = false
 
 [dependencies]
 fastrand = "2"
-rustix = { version = "1", features = ["fs"] }
+rustix = { version = "1", features = ["event", "fs"] }
 wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client"] }
 yambaru-wayland = { path = "../../crates/yambaru-wayland" }

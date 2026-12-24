@@ -3,8 +3,11 @@ use std::io;
 use std::os::fd::AsFd;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
+use std::time::Instant;
 
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::fs::{MemfdFlags, memfd_create};
+use wayland_client::backend::WaylandError;
 use wayland_client::globals::{GlobalListContents, registry_queue_init};
 use wayland_client::protocol::{
     wl_buffer, wl_compositor, wl_registry, wl_shm, wl_shm_pool, wl_surface,
@@ -45,6 +48,13 @@ pub enum ClientEvent {
 impl XdgClient {
     /// Discover globals on an explicit test socket and request the initial configure.
     pub fn connect(socket: &Path, title: &str) -> io::Result<Self> {
+        // Fit set_title in a 4096-byte message including header, string length and NUL.
+        if title.len() > 4096 - 8 - 4 - 1 || title.contains('\0') {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "XDG title must be at most 4083 bytes and contain no NUL",
+            ));
+        }
         let connection =
             Connection::from_socket(UnixStream::connect(socket)?).map_err(io::Error::other)?;
         let (globals, queue) =
@@ -71,14 +81,42 @@ impl XdgClient {
         })
     }
 
-    /// Wait for one batch of events without acknowledging any configure.
-    pub fn dispatch(&mut self) -> io::Result<&[ClientEvent]> {
+    /// Wait for one batch of client events without acknowledging any configure.
+    /// Reuse the same deadline across batches to bound the entire wait.
+    pub fn dispatch_until(&mut self, deadline: Instant) -> io::Result<&[ClientEvent]> {
         self.window.events.clear();
-        self.queue
-            .blocking_dispatch(&mut self.window)
-            .map_err(io::Error::other)?;
-        self.queue.flush().map_err(io::Error::other)?;
-        Ok(&self.window.events)
+        loop {
+            if Instant::now() >= deadline {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            self.queue
+                .dispatch_pending(&mut self.window)
+                .map_err(io::Error::other)?;
+            self.queue.flush().map_err(io::Error::other)?;
+            if !self.window.events.is_empty() {
+                return Ok(&self.window.events);
+            }
+            let Some(guard) = self.queue.prepare_read() else {
+                continue;
+            };
+            let mut socket = [PollFd::from_borrowed_fd(
+                guard.connection_fd(),
+                PollFlags::IN,
+            )];
+            let timeout = Timespec::try_from(deadline.saturating_duration_since(Instant::now()))
+                .map_err(io::Error::other)?;
+            match poll(&mut socket, Some(&timeout)) {
+                Ok(0) => return Err(io::ErrorKind::TimedOut.into()),
+                Err(rustix::io::Errno::INTR) => continue,
+                Err(error) => return Err(error.into()),
+                Ok(_) => {}
+            }
+            match guard.read() {
+                Ok(_) => {}
+                Err(WaylandError::Io(e)) if e.kind() == io::ErrorKind::WouldBlock => {}
+                Err(error) => return Err(io::Error::other(error)),
+            }
+        }
     }
 
     /// Collect server events without acknowledging any configure. Blocks through a display sync.
