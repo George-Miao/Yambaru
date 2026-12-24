@@ -1,0 +1,15 @@
+diff --git a/src/evdev-mt-touchpad-gestures.c b/src/evdev-mt-touchpad-gestures.c
+--- a/src/evdev-mt-touchpad-gestures.c
++++ b/src/evdev-mt-touchpad-gestures.c
+@@ -2000 +2000,10 @@ tp_gesture_handle_state(struct tp_dispatch *tp, usec_t time, bool ignore_motion)
+-		tp_gesture_handle_state_3fg_drag_or_swipe_start(tp, time);
++		/* With tapping enabled, motion has already ruled out a tap.
++		 * Swipes use four fingers, so drag from this frame instead of
++		 * treating a fast start as a three-finger swipe. */
++		if (tp->tap.enabled && tp->drag_3fg.nfingers == 3 &&
++		    (tp->device->tags & EVDEV_TAG_INTERNAL_TOUCHPAD)) {
++			tp_gesture_handle_state_3fg_drag_start(tp, time);
++			tp_gesture_handle_state_3fg_drag(tp, time);
++		} else {
++			tp_gesture_handle_state_3fg_drag_or_swipe_start(tp, time);
++		}

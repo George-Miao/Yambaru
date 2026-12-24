@@ -1,0 +1,52 @@
+{ pkgs, deps }:
+let
+  inherit (pkgs) lib;
+  headers = map lib.getDev deps.libraries ++ [ pkgs.wlcs ];
+in
+pkgs.devshell.mkShell {
+  name = "yambaru";
+  packages = deps.buildTools ++ [
+    pkgs.rustc
+    pkgs.cargo
+    pkgs.rustfmt
+    pkgs.clippy
+    pkgs.stdenv.cc
+    pkgs.wayland-utils
+    deps.libinput.bin
+    pkgs.seatd.bin
+    pkgs.libdrm.bin
+    pkgs.vulkan-tools
+    pkgs.vulkan-validation-layers
+    pkgs.xwayland
+    pkgs.pipewire
+    pkgs.foot
+    pkgs.qemu
+  ];
+
+  env = [
+    {
+      name = "PATH";
+      prefix = "${pkgs.wlcs}/libexec/wlcs";
+    }
+    {
+      name = "PKG_CONFIG_PATH";
+      value = lib.makeSearchPath "lib/pkgconfig" headers + ":${pkgs.wayland-protocols}/share/pkgconfig";
+    }
+    {
+      name = "C_INCLUDE_PATH";
+      value = lib.makeSearchPath "include" headers;
+    }
+    {
+      name = "LD_LIBRARY_PATH";
+      value = lib.makeLibraryPath deps.libraries;
+    }
+    {
+      name = "VK_ADD_DRIVER_FILES";
+      prefix = deps.lavapipe;
+    }
+    {
+      name = "VK_LAYER_PATH";
+      prefix = "${pkgs.vulkan-validation-layers}/share/vulkan/explicit_layer.d";
+    }
+  ];
+}
