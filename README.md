@@ -40,8 +40,21 @@ set `VK_DRIVER_FILES` to select a specific ICD.
 
 By default, `--probe` leaves KMS pending and never opens a primary DRM node.
 Opening one could implicitly acquire DRM master. Use `--probe --kms-stdin` with
-an already open, dedicated KMS descriptor on standard input. Only in an isolated
-VKMS guest, that can be `yambaru --probe --kms-stdin < /dev/dri/card0`.
+an already open, dedicated KMS descriptor on standard input. In the isolated
+test guest only, use Bash to select the pinned kernel's VKMS device before
+opening it. QEMU's display can own the first card.
+
+```bash
+(
+  cards=(/sys/bus/faux/devices/vkms/drm/card[0-9]*)
+  if (( ${#cards[@]} != 1 )) || [[ ! ${cards[0]##*/} =~ ^card[0-9]+$ ]]; then
+    echo "Expected exactly one VKMS card" >&2
+    exit 1
+  fi
+  grep -qx connected "${cards[0]}"/card*-*/status </dev/null || exit 1
+  yambaru --probe --kms-stdin < "/dev/dri/${cards[0]##*/}"
+)
+```
 
 ## Reproduce a trace
 
