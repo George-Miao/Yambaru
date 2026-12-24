@@ -80,7 +80,8 @@ def check_kms(report):
         r"atomic=supported shim=none",
         r"crtc\.\d+\.OUT_FENCE_PTR=supported shim=none",
         r"plane\.\d+\.IN_FENCE_FD=supported shim=none",
-        r"connector\.\d+\.HDR_OUTPUT_METADATA=(un)?supported shim=\S+",
+        r"connector\.\d+\.HDR_OUTPUT_METADATA="
+        r"(?:supported shim=none|unsupported fallback=SDR)",
     ):
         if not re.search(rf"^kms\.{field}$", report, re.MULTILINE):
             raise AssertionError(f"missing VKMS result for {field}:\n{report}")
