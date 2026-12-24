@@ -29,7 +29,9 @@ fn main() -> ExitCode {
 }
 
 fn verify() -> Result<(), Box<dyn Error>> {
-    env::set_current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join(".."))?;
+    // A shared target can reuse an xtask built in another checkout.
+    let manifest = env::var_os("CARGO_MANIFEST_DIR").ok_or("run verify via cargo xtask")?;
+    env::set_current_dir(Path::new(&manifest).join(".."))?;
     cargo(&["fmt", "--all", "--check"])?;
     cargo(&[
         "clippy",
@@ -47,7 +49,8 @@ fn verify() -> Result<(), Box<dyn Error>> {
 
 fn cargo(args: &[&str]) -> Result<(), Box<dyn Error>> {
     eprintln!("+ cargo {}", args.join(" "));
-    let status = Command::new(env!("CARGO")).args(args).status()?;
+    let cargo = env::var_os("CARGO").ok_or("run verify via cargo xtask")?;
+    let status = Command::new(cargo).args(args).status()?;
     if !status.success() {
         return Err(format!("cargo {} failed ({status})", args[0]).into());
     }
