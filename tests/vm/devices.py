@@ -1,3 +1,5 @@
+import re
+from pathlib import Path
 from subprocess import check_output, run
 
 from evdev import AbsInfo, UInput, ecodes as e
@@ -61,6 +63,29 @@ def check_libinput(listing, expected):
         print(node, *devices[node])
 
 
+def vkms_node():
+    # The pinned kernel registers VKMS on the faux bus. Never open an
+    # unrelated primary node (including QEMU's display) to identify it.
+    drm = Path("/sys/bus/faux/devices/vkms/drm")
+    card, = drm.glob("card[0-9]*")
+    if not any(status.read_text().strip() == "connected"
+               for status in card.glob("card*-*/status")):
+        raise AssertionError(f"no connected VKMS output on {card}")
+    return Path("/dev/dri") / card.name
+
+
+def check_kms(report):
+    for field in (
+        r'driver="vkms"',
+        r"atomic=supported shim=none",
+        r"crtc\.\d+\.OUT_FENCE_PTR=supported shim=none",
+        r"plane\.\d+\.IN_FENCE_FD=supported shim=none",
+        r"connector\.\d+\.HDR_OUTPUT_METADATA=(un)?supported shim=\S+",
+    ):
+        if not re.search(rf"^kms\.{field}$", report, re.MULTILINE):
+            raise AssertionError(f"missing VKMS result for {field}:\n{report}")
+
+
 def check_probe(report, node):
     # A second pad must not satisfy this pad's capability checks.
     header = "touchpad.native_drag+resolution.node="
@@ -114,7 +139,11 @@ def main():
             pointer: {"pointer"},
             touchpad: {"pointer", "gesture"},
         })
-        report = check_output(["yambaru", "--probe"], text=True)
+        with vkms_node().open("rb") as card:
+            report = check_output(
+                ["yambaru", "--probe", "--kms-stdin"], stdin=card, text=True
+            )
+        check_kms(report)
         check_probe(report, touchpad)
         print(report)
 
