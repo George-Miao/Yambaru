@@ -1,0 +1,119 @@
+# Yambaru delivery checklist
+
+[Handoff](HANDOFF.md) defines the requirements and test fixtures. [Changelog](../CHANGELOG.md) records what landed under the same item IDs. Check an item after review, integration and its checks. Keep the stage exit open until its evidence is available, including any required hardware runs.
+
+## S00
+
+**Build and contracts** | In progress | Integration, Session, Test infrastructure
+
+- [ ] **S00.1** Pin the default devshell and both lockfiles. Scope the three-finger drag patch to Yambaru and verify the packaged binary loads it.
+- [ ] **S00.2** Provide build, runtime and guest dependencies. Probe input, color protocols, DMA-BUF import, fences and KMS properties, reporting required shims.
+- [ ] **S00.3** Wire the Rust workspace, CI and `cargo xtask` to seeded replay, a manual clock, XDG clients, simulated outputs, delayed GPU completion and a bootable VM.
+- [ ] **S00.4** Apply analytic gain once per pad to timestamped raw motion. Test fractional motion, both joins, the tail, calibration and history resets.
+- [ ] **Exit** Run `nix develop -c cargo xtask verify S00` in a clean checkout. Match two replays and equivalent motion at two resolutions. Boot `nix flake check` with VKMS and a recognized virtual touchpad.
+
+## S01
+
+**Wayland and IPC on Compio** | Needs S00 | Session, Services, Test infrastructure
+
+- [ ] **S01.1** Run headless and nested XDG/SHM sessions with seats, popups, subsurfaces, callbacks and relative motion, including pointer lock.
+- [ ] **S01.2** Add `yam version`, `snapshot`, `subscribe` and a test action over authenticated, bounded Unix socket IPC.
+- [ ] **S01.3** Order snapshots and deltas by revision, resync gaps and settle all admitted requests on failure or shutdown.
+- [ ] **S01.4** Exercise direct readiness on both backends. Isolate a calloop adapter only if the tests prove a gap.
+- [ ] **Exit** Map, resize and close two headless clients and repeat with nested `foot`. Check one event per action, progress under load and clean shutdown.
+
+## S02
+
+**Native display and trackpad** | Needs S01 seat and client | Display, Session, Test infrastructure
+
+- [ ] **S02.1** Acquire the seat and present SDR on VKMS and DRM. Handle suspend, unplug, zero outputs, resume and replug.
+- [ ] **S02.2** Enable native three-finger drag per pad and route grabs, moves and serial-validated URI transfers through normal pointer input.
+- [ ] **S02.3** Deliver the first fast drag frame, preserve tap and recontact semantics, reserve four fingers and balance buttons on interruption.
+- [ ] **S02.4** Calibrate both axes from X resolution, filter pointing and dragging before clipping, and report calibration fallback.
+- [ ] **Exit** Pass VM drag regressions and physical pointing, selection, moves and cross-app drops with tapping on and off. Require no unintended workspace switches.
+
+## S03
+
+**Rendering and buffer lifetime** | S00 contracts for offscreen work, S01 clients and S02 flips for integration | Graphics, Display
+
+- [ ] **S03.1** Match devices, validate SHM and DMA-BUF imports, compose linear RGBA16F with a cursor and submit on the session thread.
+- [ ] **S03.2** Honor acquire points and retire each lease only after all readers and scanout uses finish, including failure paths.
+- [ ] **S03.3** Schedule per-output deadlines, coalesce unsent work and separate flip feedback from pacing.
+- [ ] **Exit** Run 1,000 Lavapipe frames with delayed acquisition, shared buffers, client destruction, failed commits and a stalled output. Check progress and exactly-once release.
+
+## S04
+
+**Gate A: HDR, effects and SDR capture** | Needs S02 and S03 | Graphics, Display
+
+- [ ] **S04.1** Latch color with each buffer and blend premultiplied linear BT.2020 with 203-nit SDR white.
+- [ ] **S04.2** Apply privacy before effects and caching. Validate WGSL and map each output and capture separately.
+- [ ] **S04.3** Commit a complete 10-bit PQ display state, verify actual link depth and restore SDR on failure.
+- [ ] **Exit** Pass S02 hardware checks, independent color and privacy fixtures, then mixed HDR/SDR display and capture tests including reconnect and rollback.
+
+## S05
+
+**Window membership and placement** | Needs gate A | Policy
+
+- [ ] **S05.1** Combine homes and tags without duplicates. Preserve placements, empty tails and output affinity across hotplug.
+- [ ] **S05.2** Assign one visible controller, fit previews and defer transfers during grabs.
+- [ ] **S05.3** Solve scrolling and master-stack layouts with stable geometry, shared edges, floating and fullscreen states.
+- [ ] **S05.4** Separate requested and committed geometry. Hit-test presented content through delayed commits and scrolling.
+- [ ] **Exit** Compare against a set model and exercise mixed scales, delayed commits, round-trip transfers, tag removal and owner unplug.
+
+## S06
+
+**Navigation, input and animation** | Needs S05 | Session, Policy, Graphics
+
+- [ ] **S06.1** Add cancellable four-finger navigation and overview, keeping three fingers for drag.
+- [ ] **S06.2** Implement focus, modal grabs, drop targets, move and share actions, urgency and cancellation.
+- [ ] **S06.3** Handle XKB, repeat, shortcut inhibition, paired releases, device settings and IME placement.
+- [ ] **S06.4** Share paint and hit-test transforms. Bound animation, damage and effects with reduced-motion support.
+- [ ] **Exit** Replay cancelled gestures, mixed-scale drops, modal and IME focus, reload and unplug. Check four-finger switching and three-finger isolation in the VM.
+
+## S07
+
+**Gate B: installable desktop** | Needs S05 and S06 | Services, Integration, Session
+
+- [ ] **S07.1** Validate TOML and Nix settings, resolve includes and reload rules atomically with rollback.
+- [ ] **S07.2** Package the session and CLI, status reporting, Waybar, portals, NixOS and Home Manager modules.
+- [ ] **S07.3** Provide panels, decorations, selection, restricted data control, output controls, idle handling and SDR screenshots.
+- [ ] **S07.4** Authorize privileged protocols and keep all outputs covered through hotplug and locker failure.
+- [ ] **Exit** Exercise login, rollback, reload under grab, slow subscribers, lock and recovery, hotplug and resume. Run the native demo.
+
+## S08
+
+**Extended layouts and workflows** | Needs gate B, parallel with S09 | Policy, Session
+
+- [ ] **S08.1** Add strips, tabs, grids, monocle, recursive splits and height presets with stable restoration.
+- [ ] **S08.2** Add simulated fullscreen, minimize, sticky and always-on-top states and scratchpads with failed-launch recovery.
+- [ ] **S08.3** Add jump labels, scoped switching, hot corners, shortcut help, accessibility, modes, touch and pickers.
+- [ ] **Exit** Round-trip layouts under client churn. Exercise launch failures, rapid toggles, keyboard access and privacy changes during transitions.
+
+## S09
+
+**Compatibility and authorized sharing** | Needs gate B, parallel with S08 | Compatibility, Services
+
+- [ ] **S09.1** Associate rootless X11 surfaces in either order and preserve menu stacking, focus, selection, drag and privacy policy.
+- [ ] **S09.2** Bind SDR PipeWire streams to grants with bounded buffers, indicators, source switching and immediate revocation.
+- [ ] **S09.3** Authorize virtual devices and shortcuts separately, restrict targets and release held inputs on loss of access.
+- [ ] **Exit** Test XWayland association, mixed scales and restart, then share, switch and revoke a tagged window through OBS or a browser.
+
+## S10
+
+**Gate C: performance and gaming** | Needs S08 and S09 | Display, Graphics
+
+- [ ] **S10.1** Compare input and rendering latency and presentation deadlines against the single-thread baseline. Trial a render thread only if traces justify it.
+- [ ] **S10.2** Qualify direct scanout against composition. Add opt-in VRR, temperature controls and escapable pointer confinement.
+- [ ] **Exit** Attach timing distributions and the thread decision. Verify independent refresh, equivalent output, immediate fallback and safe retirement.
+
+## S11
+
+**Gate D: specialist features** | Needs gate C | Qualify each item independently
+
+- [ ] **S11.1** Policy: restore focus, slots and layouts across deck mode, grouped outputs, tiled scratch space and terminal replacement.
+- [ ] **S11.2** Session: verify magnification and tablet mappings across zoom, rotation, scaling and output removal.
+- [ ] **S11.3** Graphics: validate ICC transforms, independent mirrors and private virtual displays per target.
+- [ ] **S11.4** Display: exercise multi-GPU import or copy, asynchronous flips, DRM leases, revocation and session recovery.
+- [ ] **Exit** Enable only tested device combinations, each with a verified fallback.
+
+L01-L15 remain deferred. The two inventory rows marked X are excluded.
