@@ -61,6 +61,23 @@ def check_libinput(listing, expected):
         print(node, *devices[node])
 
 
+def check_probe(report, node):
+    # A second pad must not satisfy this pad's capability checks.
+    header = "touchpad.native_drag+resolution.node="
+    _, found, tail = report.partition(f"{header}{node}\n")
+    if not found:
+        raise AssertionError(f"probe missed {node}:\n{report}")
+    lines = tail.partition(header)[0].splitlines()
+    for expected in (
+        "touchpad.resolution=abs:[31, 31] mt:[31, 31] units/mm",
+        "touchpad.unaccelerated_units_per_mm=x:31 y:31",
+        "touchpad.native_drag=supported",
+    ):
+        if not any(line == expected or line.startswith(expected + " ")
+                   for line in lines):
+            raise AssertionError(f"{node} missing {expected}:\n{report}")
+
+
 def main():
     with (
         UInput(KEYBOARD, name="Yambaru Keyboard") as keyboard,
@@ -97,6 +114,9 @@ def main():
             pointer: {"pointer"},
             touchpad: {"pointer", "gesture"},
         })
+        report = check_output(["yambaru", "--probe"], text=True)
+        check_probe(report, touchpad)
+        print(report)
 
 
 if __name__ == "__main__":
