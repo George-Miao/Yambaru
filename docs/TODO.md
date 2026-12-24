@@ -4,17 +4,19 @@
 
 ## S00
 
-**Build and contracts** | In progress | Integration, Session, Test infrastructure
+**Build and contracts** | Passed | Integration, Session, Test infrastructure
 
-- [ ] **S00.1** Pin the default devshell and both lockfiles. Scope the three-finger drag patch to Yambaru and verify the packaged binary loads it.
-- [ ] **S00.2** Provide build, runtime and guest dependencies. Probe input, color protocols, DMA-BUF import, fences and KMS properties, reporting required shims.
-- [ ] **S00.3** Wire the Rust workspace, CI and `cargo xtask` to seeded replay, a manual clock, XDG clients, simulated outputs, delayed GPU completion and a bootable VM.
-- [ ] **S00.4** Apply analytic gain once per pad to timestamped raw motion. Test fractional motion, both joins, the tail, calibration and history resets.
-- [ ] **Exit** Run `nix develop -c cargo xtask verify S00` in a clean checkout. Match two replays and equivalent motion at two resolutions. Boot `nix flake check` with VKMS and a recognized virtual touchpad.
+- [x] **S00.1** Pin the default devshell and both lockfiles. Scope the three-finger drag patch to Yambaru and verify the packaged binary loads it.
+- [x] **S00.2** Provide build, runtime and guest dependencies. Probe input, color protocols, DMA-BUF import, fences and KMS properties, reporting required shims.
+- [x] **S00.3** Wire the Rust workspace, CI and `cargo xtask` to seeded replay, a manual clock, XDG clients, simulated outputs, delayed GPU completion and a bootable VM.
+- [x] **S00.4** Apply analytic gain once per pad to timestamped raw motion. Test fractional motion, both joins, the tail, calibration and history resets.
+- [x] **Exit** `nix develop -c cargo xtask verify S00` reproduced seed 721 twice. Equivalent motion matched at two resolutions. `nix flake check -L` booted a KVM guest with VKMS and an internal 31 units/mm pad reporting native drag support.
+
+Physical drag and fast-start tests belong to S02. The VM confirmed device recognition only.
 
 ## S01
 
-**Wayland and IPC on Compio** | Needs S00 | Session, Services, Test infrastructure
+**Wayland and IPC on Compio** | S00 passed. S01.1 and S01.2 can start in parallel. | Session, Services, Test infrastructure
 
 - [ ] **S01.1** Run headless and nested XDG/SHM sessions with seats, popups, subsurfaces, callbacks and relative motion, including pointer lock.
 - [ ] **S01.2** Add `yam version`, `snapshot`, `subscribe` and a test action over authenticated, bounded Unix socket IPC.
@@ -34,7 +36,7 @@
 
 ## S03
 
-**Rendering and buffer lifetime** | S00 contracts for offscreen work, S01 clients and S02 flips for integration | Graphics, Display
+**Rendering and buffer lifetime** | S03.1 can start offscreen alongside S01. Integration needs S01 clients and S02 flips. | Graphics, Display
 
 - [ ] **S03.1** Match devices, validate SHM and DMA-BUF imports, compose linear RGBA16F with a cursor and submit on the session thread.
 - [ ] **S03.2** Honor acquire points and retire each lease only after all readers and scanout uses finish, including failure paths.

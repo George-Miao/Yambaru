@@ -6,4 +6,7 @@ Changes are grouped by [delivery stage](docs/TODO.md) and use the same item IDs 
 
 ### 2026-12-25
 
-- **S00.3** Set Rust 2024 formatting defaults and keep local Cargo build output and Nix result links out of version control.
+- **S00.1** Added a pinned default Nix devshell and locked Rust workspace. The shell, package and tests use libinput 1.32.0 with only the three-finger drag patch. The system library is unchanged.
+- **S00.2** Added `yambaru --probe` for input calibration and drag support, Wayland color protocols, Vulkan DMA-BUF import and fences. Use `--probe --kms-stdin` with an open DRM descriptor to inspect KMS properties without opening a display device automatically.
+- **S00.3** Added `cargo xtask verify S00` and `cargo xtask replay <trace>`, seeded replay, headless XDG/SHM clients and simulated display and GPU events. CI checks the workspace and boots a NixOS guest with VKMS, a keyboard, a mouse and an internal touchpad.
+- **S00.4** Added per-pad acceleration for timestamped raw motion. The filter preserves fractional deltas, defaults to speed `0.1` and resets its velocity estimate after idle or recalibration.
