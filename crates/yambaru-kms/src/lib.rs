@@ -6,6 +6,7 @@
 
 mod card;
 mod display;
+mod heads;
 mod modeset;
 mod scanout;
 mod seat;

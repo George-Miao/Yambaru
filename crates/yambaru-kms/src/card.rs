@@ -10,8 +10,8 @@ use drm::{ClientCapability, Device, DriverCapability};
 use rustix::fs::{Dev, FileType, Mode as FileMode, OFlags, fstat, major, minor, open};
 use rustix::io::Errno;
 
-use crate::Devices;
-use crate::scanout::Scanout;
+use crate::heads::Heads;
+use crate::{Devices, Event};
 
 pub(super) struct Card {
     fd: OwnedFd,
@@ -59,6 +59,9 @@ fn candidates(seat: &str, filter: Option<&str>) -> io::Result<Vec<udev::Device>>
             && !device.parent().is_some_and(|parent| {
                 parent.driver() == Some(OsStr::new("vkms"))
                     || parent.sysname().as_encoded_bytes().starts_with(b"vkms")
+                    // Configfs names a VKMS faux device after the user-selected
+                    // instance, not the driver. Verify DRM_VERSION below.
+                    || parent.subsystem() == Some(OsStr::new("faux"))
             })
         {
             continue;
@@ -80,11 +83,15 @@ pub(super) fn gone(error: &io::Error) -> bool {
     )
 }
 
-pub(super) fn connect(devices: &Devices, filter: Option<&str>) -> io::Result<Option<Scanout>> {
+pub(super) fn connect(
+    devices: &Devices,
+    filter: Option<&str>,
+    events: &mut Vec<Event>,
+) -> io::Result<Option<Heads>> {
     select(
         candidates(devices.name(), filter)?
             .iter()
-            .map(|device| Card::probe(devices, filter, device)),
+            .map(|device| Card::probe(devices, filter, device, events)),
     )
 }
 
@@ -113,7 +120,8 @@ impl Card {
         devices: &Devices,
         filter: Option<&str>,
         device: &udev::Device,
-    ) -> io::Result<Option<Scanout>> {
+        events: &mut Vec<Event>,
+    ) -> io::Result<Option<Heads>> {
         let Some(node) = device.devnode() else {
             return Ok(None);
         };
@@ -142,12 +150,7 @@ impl Card {
                 ));
             }
         }
-        let resources = card.resource_handles()?;
-        select(resources.connectors().iter().map(|&handle| {
-            card.link(&driver, handle)?
-                .map(|link| Scanout::start(card.clone(), &resources, link))
-                .transpose()
-        }))
+        Heads::probe(card, driver, events)
     }
 
     pub fn link(&self, driver: &str, handle: connector::Handle) -> io::Result<Option<Link>> {
@@ -262,16 +265,14 @@ pub(super) struct Link {
 }
 
 impl Link {
-    pub fn current(&self, card: &Card) -> io::Result<bool> {
-        let Some(link) = card.link(&self.driver, self.connector.handle())? else {
-            return Ok(false);
-        };
+    pub fn matches(&self, link: &Self) -> bool {
         // Connector object ids can survive a monitor swap. Conversely, a
         // connector's full mode list and current encoder can change on modeset.
-        Ok(link.connector.interface() == self.connector.interface()
+        link.connector.handle() == self.connector.handle()
+            && link.connector.interface() == self.connector.interface()
             && link.connector.interface_id() == self.connector.interface_id()
             && link.edid == self.edid
-            && link.mode == self.mode)
+            && link.mode == self.mode
     }
 }
 
