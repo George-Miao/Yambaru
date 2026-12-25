@@ -32,6 +32,7 @@ pkgs.testers.runNixOSTest {
     virtualisation.cores = 2;
     environment.systemPackages = [
       native-smoke
+      yambaru
       pkgs.wayland-utils
       check
     ];
