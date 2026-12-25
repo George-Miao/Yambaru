@@ -113,19 +113,9 @@ pub(super) fn exercise(socket: &Path, host: &mut Host) {
     check_capture(&public, PATCHES[0], 179);
     check_capture(&public, PATCHES[2], 255);
 
-    // Re-submit the same content after capture. Both displays must reproduce
-    // every byte, including the dither phase, not just retain the old frame.
     video.expect(Event::Release(1));
     video.commit(&image, 6);
-    let next = Frame::read(host, 0, Kind::Hdr10);
-    let peer = Frame::read(host, 1, Kind::Sdr);
-    assert_ne!(next.target, pq.target);
-    assert_ne!(peer.target, sdr.target);
-    same(&pq.pixels, &next.pixels);
-    same(&sdr.pixels, &peer.pixels);
-    host.flip(next.target);
-    host.flip(peer.target);
-    presented(&mut video, 6);
+    redisplayed(host, &mut video, 6, [pq, sdr]);
     eprintln!(
         "simulated PQ10 editor={white:?} patches=520,668,769; mirrored SDR and independent capture stable"
     );
@@ -155,14 +145,18 @@ pub(super) fn exercise(socket: &Path, host: &mut Host) {
         check_capture(&hidden, CHILD, 0);
         // Inside the panel, outside both private surfaces and the editor.
         assert_ne!(pixel(&hidden, 408, 240), pixel(&public, 408, 240));
-        (hidden, pixel(&left.pixels, 208, 160))
+        let backdrop = pixel(&left.pixels, 208, 160);
+        video.expect(Event::Release(id));
+        video.commit(&root, id + 20);
+        redisplayed(host, &mut video, id + 20, [left, right]);
+        (hidden, backdrop)
     };
     let (dark, before) = private(7, 0, 0);
     let (bright, after) = private(8, 769, 255);
     assert_ne!(before, after, "display backdrop did not update");
     same(&dark, &bright);
     eprintln!(
-        "fixed panel at 375 ms: private parent and child changed on both displays, identical permitted capture"
+        "fixed panel at 375 ms: private parent and child changed on both displays, identical permitted capture and stable display bytes after export"
     );
 
     // This is an injected controller failure, not evidence of physical HDR.
@@ -196,6 +190,18 @@ pub(super) fn exercise(socket: &Path, host: &mut Host) {
     drop(tags);
     video.close();
     editor.close();
+}
+
+// Re-submitting the same content after capture must reproduce every byte,
+// including the dither phase and any animated panel, on fresh display targets.
+fn redisplayed(host: &mut Host, video: &mut Client, id: u32, before: [Frame; 2]) {
+    for (output, frame) in before.into_iter().enumerate() {
+        let next = Frame::read(host, output, frame.kind);
+        assert_ne!(next.target, frame.target);
+        same(&frame.pixels, &next.pixels);
+        host.flip(next.target);
+    }
+    presented(video, id);
 }
 
 fn clipped_parent(host: &mut Host, video: &mut Client) {
