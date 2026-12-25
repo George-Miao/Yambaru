@@ -5,9 +5,9 @@ edition = "2024"
 publish = false
 
 [dependencies]
-compio = { version = "0.19.2", features = ["async-fd", "polling"] }
-drm = "0.15"
-drm-ffi = "0.9"
+compio = { workspace = true, features = ["async-fd"] }
+drm.workspace = true
+drm-ffi.workspace = true
 libseat = { version = "=0.2.4", default-features = false }
-rustix = { version = "1", features = ["fs"] }
-udev = "0.9"
+rustix = { workspace = true, features = ["fs"] }
+udev.workspace = true

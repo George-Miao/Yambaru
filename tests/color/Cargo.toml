@@ -5,5 +5,5 @@ edition = "2024"
 publish = false
 
 [dev-dependencies]
-yambaru-color = { path = "../../crates/yambaru-color" }
-yambaru-render = { path = "../../crates/yambaru-render" }
+yambaru-color.workspace = true
+yambaru-render.workspace = true

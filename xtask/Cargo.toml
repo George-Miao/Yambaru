@@ -5,4 +5,4 @@ edition = "2024"
 publish = false
 
 [dependencies]
-yambaru-harness = { path = "../tests/harness" }
+yambaru-harness = { workspace = true, default-features = true }

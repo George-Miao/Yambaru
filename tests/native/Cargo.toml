@@ -5,8 +5,8 @@ edition = "2024"
 publish = false
 
 [dependencies]
-rustix = { version = "1", features = ["event", "pipe"] }
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-wayland-client = "0.31"
-yambaru-harness = { path = "../harness" }
+rustix = { workspace = true, features = ["event", "pipe"] }
+serde.workspace = true
+serde_json.workspace = true
+wayland-client.workspace = true
+yambaru-harness = { workspace = true, default-features = true }

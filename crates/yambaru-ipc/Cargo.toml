@@ -5,14 +5,14 @@ edition = "2024"
 publish = false
 
 [dependencies]
-compio = { version = "0.19.2", features = ["net", "polling", "time"] }
-futures-channel = "0.3"
+compio = { workspace = true, features = ["net", "time"] }
+futures-channel.workspace = true
 futures-util = "0.3"
 getrandom = "0.4"
 local-event = "0.1"
-rustix = { version = "1", features = ["fs", "net", "process"] }
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+rustix = { workspace = true, features = ["fs", "net", "process"] }
+serde.workspace = true
+serde_json.workspace = true
 
 [dev-dependencies]
-tempfile = "3"
+tempfile.workspace = true
