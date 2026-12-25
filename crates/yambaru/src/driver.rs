@@ -9,12 +9,14 @@ use compio::time::sleep_until;
 use futures_lite::future::{or, poll_once, yield_now};
 
 /// Select the local completion driver. Only automatic selection permits fallback.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
 pub enum Driver {
     #[default]
     Auto,
 
+    #[value(name = "io-uring")]
     IoUring,
+
     Polling,
 }
 
