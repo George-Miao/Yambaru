@@ -1,3 +1,5 @@
+use std::io;
+
 use wayland_client::protocol::{wl_shm, wl_surface};
 use wayland_client::{Connection, Dispatch, Proxy, QueueHandle, WEnum::Value, delegate_noop};
 use wayland_protocols::wp::color_management::v1::client::{
@@ -63,15 +65,18 @@ impl Drop for Tags {
 }
 
 impl Client {
-    /// Four adjacent 32-pixel neutral patches in little-endian XR30.
-    pub fn patches(&self, id: u32, codes: [u32; 4]) -> Buffer {
+    /// Equal-width vertical neutral patches in little-endian XR30.
+    pub fn patches<const N: usize>(&self, id: u32, codes: [u32; N]) -> Buffer {
+        assert!(N > 0 && (super::SIDE as usize).is_multiple_of(N));
         assert!(self.state.colors.xr30, "no 10-bit SHM advertised");
         let buffer = self.shm_format(id, wl_shm::Format::Xrgb2101010);
         let pixels = codes.map(|n| {
             assert!(n < 1024);
             (0xc000_0000 | n << 20 | n << 10 | n).to_le_bytes()
         });
-        buffer.rows(std::array::from_fn(|x| pixels[x / 32]));
+        buffer.rows(std::array::from_fn(|x| {
+            pixels[x * N / super::SIDE as usize]
+        }));
         buffer
     }
 
@@ -102,6 +107,40 @@ impl Client {
         object
     }
 
+    pub(super) fn require_pq(&self) -> io::Result<()> {
+        let caps = &self.state.colors;
+        if !caps.xr30
+            || !caps.managed
+            || !caps.parametric
+            || !caps.perceptual
+            || !caps.primaries.contains(&Primaries::Bt2020)
+            || !caps.transfers.contains(&TransferFunction::St2084Pq)
+        {
+            return Err(io::Error::other(
+                "need XR30 SHM and parametric BT.2020/PQ with perceptual intent",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(super) fn tag_pq(&mut self) -> io::Result<WpColorManagementSurfaceV1> {
+        self.require_pq()?;
+        let (description, identity) =
+            self.describe(Primaries::Bt2020, TransferFunction::St2084Pq)?;
+        if identity.is_none() {
+            description.destroy();
+            return Err(io::Error::other("BT.2020/PQ image description rejected"));
+        }
+        let surface = self.state.colors.manager.as_ref().unwrap().get_surface(
+            self.window.surface(),
+            &self.queue.handle(),
+            (),
+        );
+        surface.set_image_description(&description, RenderIntent::Perceptual);
+        description.destroy();
+        Ok(surface)
+    }
+
     pub fn tags(&mut self) -> Tags {
         let caps = &self.state.colors;
         assert!(caps.managed && caps.parametric && caps.perceptual);
@@ -113,11 +152,17 @@ impl Client {
             .get_surface(self.window.surface(), &qh, ());
         let representation =
             self.represent(self.window.surface(), AlphaMode::PremultipliedElectrical);
-        let (srgb, s) = self.describe(Primaries::Srgb, TransferFunction::Srgb);
-        let (pq, p) = self.describe(Primaries::Bt2020, TransferFunction::St2084Pq);
+        let (srgb, s) = self
+            .describe(Primaries::Srgb, TransferFunction::Srgb)
+            .unwrap();
+        let (pq, p) = self
+            .describe(Primaries::Bt2020, TransferFunction::St2084Pq)
+            .unwrap();
         assert_ne!(s.unwrap(), p.unwrap());
         // Individually advertised traits need not form a supported combination.
-        let (bad, failed) = self.describe(Primaries::Srgb, TransferFunction::St2084Pq);
+        let (bad, failed) = self
+            .describe(Primaries::Srgb, TransferFunction::St2084Pq)
+            .unwrap();
         assert_eq!(failed, None, "unsupported cross-pair accepted");
         bad.destroy();
         Tags {
@@ -132,7 +177,7 @@ impl Client {
         &mut self,
         primaries: Primaries,
         tf: TransferFunction,
-    ) -> (WpImageDescriptionV1, Option<u32>) {
+    ) -> io::Result<(WpImageDescriptionV1, Option<u32>)> {
         let caps = &self.state.colors;
         assert!(caps.primaries.contains(&primaries) && caps.transfers.contains(&tf));
         let qh = self.queue.handle();
@@ -144,13 +189,14 @@ impl Client {
         creator.set_primaries_named(primaries);
         creator.set_tf_named(tf);
         let description = creator.create(&qh, ());
-        self.queue.flush().unwrap();
-        let Event::Description(id, identity) = self.take(|e| matches!(e, Event::Description(..)))
+        self.queue.flush().map_err(io::Error::other)?;
+        let Event::Description(id, identity) =
+            self.wait_for(|e| matches!(e, Event::Description(..)))?
         else {
             unreachable!()
         };
         assert_eq!(id, description.id().protocol_id());
-        (description, identity)
+        Ok((description, identity))
     }
 }
 

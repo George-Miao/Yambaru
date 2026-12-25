@@ -1,4 +1,5 @@
 use std::fs::File;
+use std::io;
 use std::os::fd::AsFd;
 use std::os::unix::fs::FileExt;
 use std::path::Path;
@@ -6,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::fs::{MemfdFlags, memfd_create};
+use wayland_client::backend::WaylandError;
 use wayland_client::protocol::{
     wl_buffer, wl_callback, wl_compositor, wl_registry, wl_shm, wl_shm_pool, wl_subcompositor,
     wl_subsurface, wl_surface,
@@ -20,6 +22,7 @@ use yambaru_harness::{ClientEvent, XdgClient};
 pub mod color;
 mod dmabuf;
 mod fence;
+pub mod patches;
 
 pub const TIMEOUT: Duration = Duration::from_secs(8);
 const SIDE: i32 = 128;
@@ -153,7 +156,13 @@ impl Client {
     }
 
     fn open(socket: &Path, name: &str, app: Option<&str>) -> Self {
-        let window = XdgClient::connect(socket, name).unwrap();
+        let mut client = Self::configured(socket, name, app).unwrap();
+        client.window.commit(SIDE, SIDE).unwrap();
+        client
+    }
+
+    fn configured(socket: &Path, name: &str, app: Option<&str>) -> io::Result<Self> {
+        let window = XdgClient::connect(socket, name)?;
         if let Some(id) = app {
             window.set_app_id(id);
         }
@@ -167,16 +176,13 @@ impl Client {
             queue,
             state: State::default(),
         };
-        client.sync();
-        client.take(|e| matches!(e, Event::Window(ClientEvent::Configure { .. })));
-        client.sync();
-        assert!(
-            client.state.presentation.is_some(),
-            "wp_presentation not advertised"
-        );
-        assert!(client.state.clock.is_some(), "missing presentation clock");
-        client.window.commit(SIDE, SIDE).unwrap();
-        client
+        client.roundtrip()?;
+        client.wait_for(|e| matches!(e, Event::Window(ClientEvent::Configure { .. })))?;
+        client.roundtrip()?;
+        if client.state.presentation.is_none() || client.state.clock.is_none() {
+            return Err(io::Error::other("missing wp_presentation or clock"));
+        }
+        Ok(client)
     }
 
     pub fn check_software_globals(&self) {
@@ -268,14 +274,20 @@ impl Client {
     }
 
     pub fn commit(&mut self, buffer: &Buffer, id: u32) {
-        self.commit_surface(self.window.surface(), buffer, id);
+        self.commit_surface(self.window.surface(), buffer, id)
+            .unwrap();
     }
 
     pub fn commit_transient(&self, transient: &Transient, buffer: &Buffer, id: u32) {
-        self.commit_surface(&transient.surface, buffer, id);
+        self.commit_surface(&transient.surface, buffer, id).unwrap();
     }
 
-    fn commit_surface(&self, surface: &wl_surface::WlSurface, buffer: &Buffer, id: u32) {
+    fn commit_surface(
+        &self,
+        surface: &wl_surface::WlSurface,
+        buffer: &Buffer,
+        id: u32,
+    ) -> io::Result<()> {
         let qh = self.queue.handle();
         surface.attach(Some(&buffer.proxy), 0, 0);
         surface.damage(0, 0, SIDE, SIDE);
@@ -286,7 +298,7 @@ impl Client {
             .unwrap()
             .feedback(surface, &qh, id);
         surface.commit();
-        self.queue.flush().unwrap();
+        self.queue.flush().map_err(io::Error::other)
     }
 
     pub fn unmap(&mut self) {
@@ -297,16 +309,17 @@ impl Client {
     }
 
     pub fn sync(&mut self) {
-        self.state.events.extend(
-            self.window
-                .roundtrip()
-                .unwrap()
-                .iter()
-                .copied()
-                .map(Event::Window),
-        );
-        self.queue.dispatch_pending(&mut self.state).unwrap();
-        self.queue.flush().unwrap();
+        self.roundtrip().unwrap();
+    }
+
+    fn roundtrip(&mut self) -> io::Result<()> {
+        self.state
+            .events
+            .extend(self.window.roundtrip()?.iter().copied().map(Event::Window));
+        self.queue
+            .dispatch_pending(&mut self.state)
+            .map_err(io::Error::other)?;
+        self.queue.flush().map_err(io::Error::other)
     }
 
     pub fn events(&self) -> &[Event] {
@@ -318,32 +331,50 @@ impl Client {
     }
 
     pub fn take(&mut self, matches: impl Fn(Event) -> bool) -> Event {
+        self.wait_for(matches).unwrap()
+    }
+
+    fn wait_for(&mut self, matches: impl Fn(Event) -> bool) -> io::Result<Event> {
         let deadline = Instant::now() + TIMEOUT;
         loop {
             if let Some(index) = self.state.events.iter().copied().position(&matches) {
-                return self.state.events.remove(index);
+                return Ok(self.state.events.remove(index));
             }
-            let guard = self.queue.prepare_read().unwrap();
-            let socket = guard.connection_fd();
-            let mut fds = [PollFd::new(&socket, PollFlags::IN)];
+            let mut fds = [PollFd::new(self.window.connection(), PollFlags::IN)];
             let remaining = deadline.saturating_duration_since(Instant::now());
-            assert!(
-                !remaining.is_zero()
-                    && poll(&mut fds, Some(&Timespec::try_from(remaining).unwrap())).unwrap() != 0,
-                "wire event timeout: {:?}",
-                self.events()
-            );
-            guard.read().unwrap();
-            self.queue.dispatch_pending(&mut self.state).unwrap();
-            self.state.events.extend(
-                self.window
-                    .dispatch_pending()
-                    .unwrap()
-                    .iter()
-                    .copied()
-                    .map(Event::Window),
-            );
+            if remaining.is_zero()
+                || poll(&mut fds, Some(&Timespec::try_from(remaining).unwrap()))? == 0
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!("wire event timeout: {:?}", self.events()),
+                ));
+            }
+            self.receive()?;
         }
+    }
+
+    fn receive(&mut self) -> io::Result<()> {
+        if let Some(guard) = self.queue.prepare_read() {
+            // Backend-only messages (such as delete_id) can leave the
+            // nonblocking read with no application event despite POLLIN.
+            match guard.read() {
+                Ok(_) => {}
+                Err(WaylandError::Io(error)) if error.kind() == io::ErrorKind::WouldBlock => {}
+                Err(error) => return Err(io::Error::other(error)),
+            }
+        }
+        self.queue
+            .dispatch_pending(&mut self.state)
+            .map_err(io::Error::other)?;
+        self.state.events.extend(
+            self.window
+                .dispatch_pending()?
+                .iter()
+                .copied()
+                .map(Event::Window),
+        );
+        Ok(())
     }
 
     pub fn close(self) -> Vec<Event> {

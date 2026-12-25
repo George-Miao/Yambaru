@@ -4,15 +4,22 @@ version = "0.1.0"
 edition = "2024"
 publish = false
 
-[dev-dependencies]
-async-channel = "2"
+[[bin]]
+name = "yambaru-patches"
+path = "src/main.rs"
+
+[dependencies]
 libc = "0.2"
-rustix = { version = "1", features = ["event", "fs", "process", "time"] }
-tempfile = "3"
+rustix = { version = "1", features = ["event", "fs"] }
 wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client", "unstable", "staging"] }
+yambaru-harness = { path = "../harness", default-features = false }
+
+[dev-dependencies]
+async-channel = "2"
+rustix = { version = "1", features = ["process", "time"] }
+tempfile = "3"
 yambaru = { path = "../../crates/yambaru" }
 yambaru-color = { path = "../../crates/yambaru-color" }
-yambaru-harness = { path = "../harness" }
 yambaru-render = { path = "../../crates/yambaru-render" }
 yambaru-wayland = { path = "../../crates/yambaru-wayland", features = ["test-input"] }
