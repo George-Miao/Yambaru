@@ -52,13 +52,15 @@ let
         test ! -w /dev/uinput
         test "$XDG_RUNTIME_DIR" = /run/user/1000
         echo "$XDG_SESSION_ID" > "$XDG_RUNTIME_DIR/tty-session"
-        read -r start < /run/start-yambaru
+        read -r connector < /run/start-yambaru
         exec > "$XDG_RUNTIME_DIR/yambaru.log" 2>&1
         echo $$ > "$XDG_RUNTIME_DIR/yambaru.pid"
         export LIBSEAT_BACKEND=logind WAYLAND_DISPLAY=yambaru-0
-        echo "version = 1" > "$XDG_RUNTIME_DIR/pads.toml"
+        printf 'version = 1\n[outputs."%s"]\nmode = "hdr"\nwhite_nits = 203\n' "$connector" \
+          > "$XDG_RUNTIME_DIR/output.toml"
+        cp "$XDG_RUNTIME_DIR/output.toml" "$XDG_RUNTIME_DIR/pads.toml"
         exec ${yambaru}/bin/yambaru --native --drm-driver vkms --socket yambaru-0 \
-          --config "$XDG_RUNTIME_DIR/pads.toml"
+          --config "$XDG_RUNTIME_DIR/pads.toml" --export-sdr "$connector"
       fi
     '';
   };
