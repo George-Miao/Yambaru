@@ -3,6 +3,7 @@
   deps,
   daemon,
   client,
+  patches,
 }:
 let
   runtime = "/run/export";
@@ -23,7 +24,7 @@ let
     mv session.tmp session
     read -r connector < /run/start-export
     rc=0
-    ${python}/bin/python -u ${../tests/export/guest.py} ${client} "$connector" || rc=$?
+    ${python}/bin/python -u ${../tests/export/guest.py} ${client} ${patches} "$connector" || rc=$?
     echo "$rc" > exit.tmp
     mv exit.tmp exit
     # Keep this PAM session active until the test driver collects its log.
@@ -88,6 +89,8 @@ pkgs.testers.runNixOSTest {
     finally:
         output = machine.succeed(f"cat {root}/results")
         print(output)
+    assert "patches: refused unsupported color management" in output
+    assert "patches: stable SDR editor before, during and after the PQ ramp" in output
     assert "armed=False: 0 owner-only exports, 0 responses" in output
     assert "armed=True: 2 owner-only exports, 4 responses" in output
   '';
