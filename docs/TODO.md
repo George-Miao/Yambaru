@@ -6,7 +6,7 @@ The local `docs/HANDOFF.md` defines the requirements and test fixtures. The [cha
 
 **Build and contracts** | Passed | Integration, Session, Test infrastructure
 
-- [x] **S00.1** Pin the default devshell and both lockfiles. Use nightly rustfmt for Rust 2024 with imports grouped by module and keep the compiler stable. Inherit shared dependencies from the workspace and retain per-crate features. Scope the three-finger drag patch to Yambaru and verify the packaged binary loads it.
+- [x] **S00.1** Pin the default devshell and both lockfiles. Use nightly rustfmt for the Rust 2024 style profile with a stable compiler. Inherit shared dependencies from the workspace and retain per-crate features. Scope the three-finger drag patch to Yambaru and verify the packaged binary loads it.
 - [x] **S00.2** Provide build, runtime and guest dependencies. Probe input, color protocols, DMA-BUF import, fences and KMS properties, reporting required shims.
 - [x] **S00.3** Wire the Rust workspace, CI and `cargo xtask` to seeded replay, a manual clock, XDG clients, simulated outputs, delayed GPU completion and a bootable VM.
 - [x] **S00.4** Apply analytic gain once per pad to timestamped raw motion. Test fractional motion, both joins, the tail, calibration and history resets.
