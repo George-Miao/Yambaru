@@ -42,6 +42,8 @@ On the Framework Laptop 13 Pro, the packaged nested session on niri 26.04 displa
 
 With motion pending, the patched library sent the press and movement in the same input frame that started a stock swipe. On fresh contact, libinput reset motion history and movement began on the next eligible sample. Tap-off and external-pad controls matched stock. The guest did not test a physical drop or four-finger navigation.
 
+The [optional native smoke test](../README.md#optional-native-smoke-test-linux) repeats the display and profile checks on Linux in a spare login. On the Framework, use `arm --require-pad`. Other machines can run the display check alone if no pad is present. After arming, `yambaru-native-smoke run` needs no sudo. The runner stays armed until `yambaru-native-smoke stop` or reboot. The 45-second limit applies to each trial, not idle time.
+
 The Framework Laptop 13 Pro ran the packaged compositor as an unprivileged user on a separate VT under Linux 7.3.9. On Intel `xe`, `eDP-1` presented SDR/XR24 at 2880x1920, 120 Hz and scale 1. Completed frame IDs advanced from 1 to 23 with a `foot` client. The run returned to the original niri session and its nested client stayed connected.
 
 The internal `PIXA3854:00 093A:1343 Touchpad` reported 24 units/mm from the device, Yambaru acceleration at speed `0.1` and native drag enabled. Two live reloads switched tapping off and back on. No physical pad motion or button presses occurred, so this checks the applied settings, not gesture behavior.
