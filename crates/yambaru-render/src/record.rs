@@ -1,7 +1,7 @@
 use ash::vk::{self, AccessFlags as Access, ImageLayout as Layout, PipelineStageFlags as Stage};
 
 use crate::frame::Slot;
-use crate::image::Source;
+use crate::image::{Backing, Source};
 use crate::{Error, Plan, Texture};
 
 impl Source {
@@ -12,17 +12,15 @@ impl Source {
             .barrier()
             .new_layout(Layout::SHADER_READ_ONLY_OPTIMAL)
             .dst_access_mask(Access::SHADER_READ);
-        let barrier = if self.external {
-            barrier
+        let barrier = match &self.backing {
+            Backing::DmaBuf(_) => barrier
                 .old_layout(Layout::GENERAL)
                 .src_queue_family_index(vk::QUEUE_FAMILY_FOREIGN_EXT)
-                .dst_queue_family_index(gpu.family)
-        } else if !self.uploaded.get() {
-            barrier
+                .dst_queue_family_index(gpu.family),
+            Backing::Shm { uploaded } if !uploaded.get() => barrier
                 .old_layout(Layout::PREINITIALIZED)
-                .src_access_mask(Access::HOST_WRITE)
-        } else {
-            return;
+                .src_access_mask(Access::HOST_WRITE),
+            Backing::Shm { .. } => return,
         };
         // SAFETY: Once per distinct source per command buffer. A successful SHM
         // submission permanently transitions the image; external images arrive
@@ -41,7 +39,7 @@ impl Source {
     }
 
     fn release(&self, cmd: vk::CommandBuffer) {
-        if !self.external {
+        if !matches!(self.backing, Backing::DmaBuf(_)) {
             return;
         }
         let gpu = &self.image.gpu;

@@ -3,6 +3,7 @@ use std::{cell::Cell, fmt, ptr, rc::Rc};
 use ash::vk;
 
 use crate::device::{Gpu, RGB, WORKING};
+use crate::lease::Read;
 use crate::{Error, Format, Layout, Renderer};
 
 pub(crate) const HOST: vk::MemoryPropertyFlags = vk::MemoryPropertyFlags::from_raw(
@@ -126,8 +127,12 @@ impl fmt::Debug for Texture {
 pub(crate) struct Source {
     pub image: Image,
     pub descriptor: vk::DescriptorSet,
-    pub external: bool,
-    pub uploaded: Cell<bool>,
+    pub backing: Backing,
+}
+
+pub(crate) enum Backing {
+    Shm { uploaded: Cell<bool> },
+    DmaBuf(Read),
 }
 
 impl Texture {
@@ -135,7 +140,7 @@ impl Texture {
         self.0.image.size
     }
 
-    pub(crate) fn new(image: Image, external: bool) -> Result<Self, Error> {
+    pub(crate) fn new(image: Image, backing: Backing) -> Result<Self, Error> {
         let gpu = &image.gpu;
         let layouts = [gpu.pipeline.descriptors];
         let allocation = vk::DescriptorSetAllocateInfo::default()
@@ -158,8 +163,7 @@ impl Texture {
         Ok(Self(Rc::new(Source {
             image,
             descriptor,
-            external,
-            uploaded: Cell::new(false),
+            backing,
         })))
     }
 }
@@ -216,6 +220,11 @@ impl Renderer {
             }
             gpu.raw.unmap_memory(image.memory);
         }
-        Texture::new(image, false)
+        Texture::new(
+            image,
+            Backing::Shm {
+                uploaded: Cell::new(false),
+            },
+        )
     }
 }

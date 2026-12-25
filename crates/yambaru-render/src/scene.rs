@@ -8,6 +8,7 @@ use crate::Texture;
 pub enum Error {
     NoDevice,
     ForeignTexture,
+    StaleCommit,
     InvalidLayout,
     UnsupportedModifier,
     InvalidDmaBuf,
@@ -22,6 +23,7 @@ impl fmt::Display for Error {
         f.write_str(match self {
             Self::NoDevice => "no matching Vulkan graphics device",
             Self::ForeignTexture => "texture belongs to another renderer",
+            Self::StaleCommit => "imported commit belongs to another session",
             Self::InvalidLayout => "invalid image size, stride, offset or plane extent",
             Self::UnsupportedModifier => "unsupported DMA-BUF format and modifier",
             Self::InvalidDmaBuf => "not a DMA-BUF",

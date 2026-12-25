@@ -7,7 +7,8 @@ use ash::vk;
 use half::f16;
 
 use crate::device::{Gpu, SYNC};
-use crate::image::Image;
+use crate::image::{Backing, Image};
+use crate::lease::Commit;
 use crate::readback::Readback;
 use crate::{DrmNode, Error, Plan, Target, Texture};
 
@@ -55,6 +56,7 @@ pub(crate) struct Slot {
     pub pool: vk::CommandPool,
     pub cmd: vk::CommandBuffer,
     pub queries: vk::QueryPool,
+    commits: Vec<Commit>,
     fence: vk::Fence,
     signal: vk::Semaphore,
 }
@@ -130,7 +132,8 @@ impl Renderer {
 
 impl Flight {
     fn submit(&mut self, plan: Plan<'_>, start: Instant) -> Result<Frame, Error> {
-        let slot = &self.slot;
+        let slot = Rc::get_mut(&mut self.slot).expect("admission selected an idle, unpinned slot");
+        slot.commits.clear();
         let gpu = &slot.target.gpu;
         for draw in plan.draws.iter().copied().chain(plan.cursor) {
             let texture = draw.texture;
@@ -140,6 +143,13 @@ impl Flight {
             if draw.clip(plan.size).is_some()
                 && !self.sources.iter().any(|t| Rc::ptr_eq(&t.0, &texture.0))
             {
+                if let Backing::DmaBuf(read) = &texture.0.backing {
+                    let commit = read.commit();
+                    if commit.epoch != plan.target.epoch {
+                        return Err(Error::StaleCommit);
+                    }
+                    slot.commits.push(commit);
+                }
                 self.sources.push(texture.clone());
             }
         }
@@ -162,7 +172,9 @@ impl Flight {
         self.pending = true;
         let submitted = Instant::now();
         for texture in &self.sources {
-            texture.0.uploaded.set(true);
+            if let Backing::Shm { uploaded } = &texture.0.backing {
+                uploaded.set(true);
+            }
         }
         // Export a separate binary signal: exporting the actual completion
         // fence as SYNC_FD would reset it. Keep the fence even on export failure.
@@ -193,7 +205,7 @@ impl Flight {
                 submit: submitted - submitting,
                 submitted,
             },
-            slot: Rc::clone(slot),
+            slot: Rc::clone(&self.slot),
             sync_file,
         })
     }
@@ -221,6 +233,7 @@ impl Slot {
             pool: vk::CommandPool::null(),
             cmd: vk::CommandBuffer::null(),
             queries: vk::QueryPool::null(),
+            commits: Vec::new(),
             fence: vk::Fence::null(),
             signal: vk::Semaphore::null(),
         };
@@ -272,6 +285,12 @@ impl Drop for Slot {
 }
 
 impl Frame {
+    /// Imported reads used by this frame. Metadata does not extend the lifetime
+    /// of the corresponding leases beyond GPU retirement.
+    pub fn commits(&self) -> &[Commit] {
+        &self.slot.commits
+    }
+
     /// For readiness registration only. Always check the authoritative fence
     /// after wakeup; a binary semaphore can signal slightly earlier.
     pub fn sync_file(&self) -> Option<BorrowedFd<'_>> {

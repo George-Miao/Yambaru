@@ -5,7 +5,8 @@ use std::os::fd::{AsRawFd, BorrowedFd, IntoRawFd};
 use ash::{ext, khr, vk};
 
 use crate::device::RGB;
-use crate::image::{Image, image_info};
+use crate::image::{Backing, Image, image_info};
+use crate::lease::Read;
 use crate::{Error, Format, Layout, Renderer, Texture};
 
 pub(crate) const EXTENSIONS: [&CStr; 4] = [
@@ -132,18 +133,19 @@ impl Renderer {
             && self.gpu.imports.is_some()
     }
 
-    /// Import one explicit linear RGB plane. The caller keeps the original FD.
+    /// Import one explicit linear RGB plane from an acquired commit. The
+    /// descriptor comes from that same read and remains owned by its lease.
+    /// Drop the texture on supersession; the queue retains it through GPU use.
     ///
     /// # Safety
     /// The DMA-BUF must originate on this device with the indicated layout.
-    /// Acquire must be satisfied, and the producer must not change the image
-    /// until the texture and all submissions referencing it retire.
     pub unsafe fn import(
         &self,
         layout: Layout,
         modifier: u64,
-        fd: BorrowedFd<'_>,
+        read: Read,
     ) -> Result<Texture, Error> {
+        let fd = read.dmabuf().ok_or(Error::InvalidDmaBuf)?;
         let gpu = &self.gpu;
         let imports = gpu
             .imports
@@ -205,7 +207,7 @@ impl Renderer {
                 Ok(memory)
             },
         )?;
-        Texture::new(image, true)
+        Texture::new(image, Backing::DmaBuf(read))
     }
 }
 

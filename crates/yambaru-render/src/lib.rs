@@ -5,6 +5,7 @@ mod device;
 mod dmabuf;
 mod frame;
 mod image;
+pub mod lease;
 mod pipeline;
 mod readback;
 mod record;
