@@ -1,11 +1,15 @@
-use std::io;
-use std::path::{Path, PathBuf};
+use std::{
+    io,
+    path::{Path, PathBuf},
+};
 
 use compio::net::UnixStream;
 
-use crate::endpoint::peer;
-use crate::protocol::{receive, send};
-use crate::{Command, Outcome, Reply, Request, Snapshot, VERSION};
+use crate::{
+    Command, Outcome, Reply, Request, Snapshot, VERSION,
+    endpoint::peer,
+    protocol::{receive, send},
+};
 
 /// Replies to a single request. A subscription owns a dedicated connection.
 #[derive(Debug)]
@@ -36,8 +40,9 @@ impl Client {
     }
 
     /// Read the reply or next event. A delta gap discards the old stream and
-    /// requests a fresh snapshot of the same session, never a replay of an action.
-    /// Dropping a pending read retires this client to avoid reusing a partial frame.
+    /// requests a fresh snapshot of the same session, never a replay of an
+    /// action. Dropping a pending read retires this client to avoid reusing a
+    /// partial frame.
     pub async fn next(&mut self) -> io::Result<Option<Reply>> {
         loop {
             let (stream, floor, live) = match std::mem::replace(&mut self.phase, Phase::Done) {
@@ -115,12 +120,9 @@ async fn connect(path: &Path, request: Request) -> io::Result<UnixStream> {
 
 #[cfg(test)]
 mod tests {
-    use std::fs::Permissions;
-    use std::os::unix::fs::PermissionsExt;
-    use std::time::Duration;
+    use std::{fs::Permissions, os::unix::fs::PermissionsExt, time::Duration};
 
-    use compio::runtime::Runtime;
-    use compio::time::timeout;
+    use compio::{runtime::Runtime, time::timeout};
     use futures_channel::oneshot;
     use futures_util::future::join;
 
@@ -156,7 +158,8 @@ mod tests {
                 assert!(matches!(missed.result, Outcome::Delta(c) if c.state.revision == 11));
 
                 // Redirect only the reconnect to another real listener, whose
-                // state in this epoch is older than the last delivered snapshot.
+                // state in this epoch is older than the last delivered
+                // snapshot.
                 std::fs::remove_file(&path).unwrap();
                 let behind = Handle::new(7, 16);
                 for _ in 0..9 {

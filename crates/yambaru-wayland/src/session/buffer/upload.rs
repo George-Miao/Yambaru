@@ -1,25 +1,35 @@
-use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
-use std::io;
-use std::pin::Pin;
-use std::rc::{Rc, Weak};
-use std::task::{Context, Poll, Waker};
-use std::time::Instant;
+use std::{
+    cell::{Cell, RefCell},
+    collections::HashMap,
+    io,
+    pin::Pin,
+    rc::{Rc, Weak},
+    task::{Context, Poll, Waker},
+    time::Instant,
+};
 
 use compio::runtime::{JoinHandle, spawn_blocking};
 use smithay::wayland::shm::with_buffer_contents;
-use wayland_protocols::wp::linux_drm_syncobj::v1::server::wp_linux_drm_syncobj_surface_v1;
-use wayland_protocols::wp::linux_explicit_synchronization::zv1::server::zwp_linux_buffer_release_v1::ZwpLinuxBufferReleaseV1;
-use wayland_server::Resource;
-use wayland_server::backend::ObjectId;
-use wayland_server::protocol::{wl_buffer::WlBuffer, wl_shm};
-use yambaru_render::lease::{Commit, Lease};
-use yambaru_render::{Error, Format, Layout, Pixels, Renderer, Texture};
+use wayland_protocols::wp::{
+    linux_drm_syncobj::v1::server::wp_linux_drm_syncobj_surface_v1,
+    linux_explicit_synchronization::zv1::server::zwp_linux_buffer_release_v1::ZwpLinuxBufferReleaseV1,
+};
+use wayland_server::{
+    Resource,
+    backend::ObjectId,
+    protocol::{wl_buffer::WlBuffer, wl_shm},
+};
+use yambaru_render::{
+    Error, Format, Layout, Pixels, Renderer, Texture,
+    lease::{Commit, Lease},
+};
 
-use super::dmabuf::{Dma, LINEAR};
-use super::fence::Fences;
-use super::syncobj::Points;
-use super::{REFRESH, Wake};
+use super::{
+    REFRESH, Wake,
+    dmabuf::{Dma, LINEAR},
+    fence::Fences,
+    syncobj::Points,
+};
 
 /// Multiple attachments of one wl_buffer share one implicit busy period.
 /// Explicit release points, in contrast, belong to individual commits.

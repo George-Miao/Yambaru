@@ -5,10 +5,12 @@
 mod fence;
 mod scanout;
 
-use std::cell::Cell;
-use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
-use std::rc::Rc;
-use std::{fmt, io};
+use std::{
+    cell::Cell,
+    fmt, io,
+    os::fd::{AsFd, BorrowedFd, OwnedFd},
+    rc::Rc,
+};
 
 use fence::Acquire;
 pub use fence::{Point, Timeline};
@@ -171,7 +173,8 @@ impl Lease {
     }
 
     /// Pass the currently latched identity, including after any asynchronous
-    /// wake. `WouldBlock` means no read was issued; monitor [`Self::acquire_fd`].
+    /// wake. `WouldBlock` means no read was issued; monitor
+    /// [`Self::acquire_fd`].
     pub fn read(&self, current: Commit) -> io::Result<Read> {
         if current != self.shared.commit {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "stale commit"));

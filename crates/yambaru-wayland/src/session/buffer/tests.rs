@@ -1,40 +1,51 @@
 mod metadata;
 
-use std::ffi::c_void;
-use std::fs::File;
-use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
-use std::os::unix::net::UnixStream;
-use std::sync::Arc;
-use std::time::Duration;
+use std::{
+    ffi::c_void,
+    fs::File,
+    os::{
+        fd::{AsFd, AsRawFd, FromRawFd, OwnedFd},
+        unix::net::UnixStream,
+    },
+    sync::Arc,
+    time::Duration,
+};
 
-use compio::runtime::Runtime;
-use compio::time::timeout;
-use rustix::fs::{MemfdFlags, SealFlags, fcntl_add_seals, memfd_create};
-use rustix::ioctl::{Ioctl, IoctlOutput, Opcode, ioctl, opcode};
-use wayland_client::protocol::{
-    wl_buffer, wl_callback, wl_compositor, wl_registry, wl_shm, wl_shm_pool, wl_subcompositor,
-    wl_subsurface, wl_surface,
+use compio::{runtime::Runtime, time::timeout};
+use rustix::{
+    fs::{MemfdFlags, SealFlags, fcntl_add_seals, memfd_create},
+    ioctl::{Ioctl, IoctlOutput, Opcode, ioctl, opcode},
 };
-use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, delegate_noop};
-use wayland_protocols::wp::linux_dmabuf::zv1::client::{
-    zwp_linux_buffer_params_v1 as params, zwp_linux_dmabuf_v1 as dma,
-};
-use wayland_protocols::wp::linux_drm_syncobj::v1::client::{
-    wp_linux_drm_syncobj_manager_v1::WpLinuxDrmSyncobjManagerV1 as Manager,
-    wp_linux_drm_syncobj_surface_v1::WpLinuxDrmSyncobjSurfaceV1 as SyncSurface,
-    wp_linux_drm_syncobj_timeline_v1::WpLinuxDrmSyncobjTimelineV1 as ClientTimeline,
-};
-use wayland_protocols::wp::linux_explicit_synchronization::zv1::client::{
-    zwp_linux_buffer_release_v1::{self as release, ZwpLinuxBufferReleaseV1 as Listener},
-    zwp_linux_explicit_synchronization_v1::{
-        self as fences, ZwpLinuxExplicitSynchronizationV1 as Fences,
-    },
-    zwp_linux_surface_synchronization_v1::{
-        Error as FenceError, ZwpLinuxSurfaceSynchronizationV1 as FenceSurface,
+use wayland_client::{
+    Connection, Dispatch, EventQueue, Proxy, QueueHandle, delegate_noop,
+    protocol::{
+        wl_buffer, wl_callback, wl_compositor, wl_registry, wl_shm, wl_shm_pool, wl_subcompositor,
+        wl_subsurface, wl_surface,
     },
 };
-use wayland_protocols::wp::presentation_time::client::{wp_presentation, wp_presentation_feedback};
-use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_wm_base};
+use wayland_protocols::{
+    wp::{
+        linux_dmabuf::zv1::client::{
+            zwp_linux_buffer_params_v1 as params, zwp_linux_dmabuf_v1 as dma,
+        },
+        linux_drm_syncobj::v1::client::{
+            wp_linux_drm_syncobj_manager_v1::WpLinuxDrmSyncobjManagerV1 as Manager,
+            wp_linux_drm_syncobj_surface_v1::WpLinuxDrmSyncobjSurfaceV1 as SyncSurface,
+            wp_linux_drm_syncobj_timeline_v1::WpLinuxDrmSyncobjTimelineV1 as ClientTimeline,
+        },
+        linux_explicit_synchronization::zv1::client::{
+            zwp_linux_buffer_release_v1::{self as release, ZwpLinuxBufferReleaseV1 as Listener},
+            zwp_linux_explicit_synchronization_v1::{
+                self as fences, ZwpLinuxExplicitSynchronizationV1 as Fences,
+            },
+            zwp_linux_surface_synchronization_v1::{
+                Error as FenceError, ZwpLinuxSurfaceSynchronizationV1 as FenceSurface,
+            },
+        },
+        presentation_time::client::{wp_presentation, wp_presentation_feedback},
+    },
+    xdg::shell::client::{xdg_surface, xdg_wm_base},
+};
 use wayland_server::ListeningSocket;
 
 use super::*;
@@ -689,6 +700,7 @@ fn shared_dma_release_waits_for_both_copies_and_destruction_never_replaces_curre
 #[ignore = "requires isolated Lavapipe"]
 fn retained_scene_reads_the_original_shm_pixel_after_release_rewrite_and_destroy() {
     use std::os::unix::fs::FileExt;
+
     use yambaru_render::{Draw, Plan};
 
     Runtime::new().unwrap().block_on(async {
@@ -1162,6 +1174,7 @@ struct Create {
 // returns a new owned descriptor, not a userspace pointer.
 unsafe impl Ioctl for Create {
     type Output = OwnedFd;
+
     const IS_MUTATING: bool = false;
 
     fn opcode(&self) -> Opcode {

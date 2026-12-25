@@ -1,11 +1,13 @@
-use std::cell::Cell;
-use std::os::unix::net::UnixStream;
-use std::sync::Arc;
+use std::{cell::Cell, os::unix::net::UnixStream, sync::Arc};
 
-use smithay::reexports::wayland_server::{ListeningSocket, protocol::wl_surface::WlSurface};
-use smithay::wayland::compositor::{SurfaceAttributes, add_pre_commit_hook, with_states};
-use wayland_client::protocol::{wl_callback, wl_compositor, wl_registry, wl_surface};
-use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, delegate_noop};
+use smithay::{
+    reexports::wayland_server::{ListeningSocket, protocol::wl_surface::WlSurface},
+    wayland::compositor::{SurfaceAttributes, add_pre_commit_hook, with_states},
+};
+use wayland_client::{
+    Connection, Dispatch, EventQueue, Proxy, QueueHandle, delegate_noop,
+    protocol::{wl_callback, wl_compositor, wl_registry, wl_surface},
+};
 use wayland_protocols::wp::presentation_time::client::{wp_presentation, wp_presentation_feedback};
 
 use super::super::{Feedback, install};

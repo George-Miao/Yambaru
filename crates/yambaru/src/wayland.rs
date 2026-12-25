@@ -1,14 +1,21 @@
-use std::env;
-use std::error::Error;
-use std::path::PathBuf;
-use std::time::{Duration, Instant};
+use std::{
+    env,
+    error::Error,
+    path::PathBuf,
+    time::{Duration, Instant},
+};
 
-use rustix::event::{PollFd, PollFlags, poll};
-use rustix::net::{self, AddressFamily, SocketAddrUnix, SocketFlags, SocketType};
-use wayland_client::protocol::wl_callback;
-
-use wayland_client::protocol::wl_registry::{Event, WlRegistry};
-use wayland_client::{Connection, Dispatch, QueueHandle};
+use rustix::{
+    event::{PollFd, PollFlags, poll},
+    net::{self, AddressFamily, SocketAddrUnix, SocketFlags, SocketType},
+};
+use wayland_client::{
+    Connection, Dispatch, QueueHandle,
+    protocol::{
+        wl_callback,
+        wl_registry::{Event, WlRegistry},
+    },
+};
 
 use crate::capability;
 

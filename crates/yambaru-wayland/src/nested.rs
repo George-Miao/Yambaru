@@ -19,8 +19,10 @@ use wayland_client::{
 };
 use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
 
-use self::buffers::{Buffers, Size};
-use self::input::Seat;
+use self::{
+    buffers::{Buffers, Size},
+    input::Seat,
+};
 
 pub(crate) struct Host {
     connection: PollFd<Connection>,
@@ -125,7 +127,8 @@ impl Host {
         Ok(self.state.events.drain(..))
     }
 
-    /// Draw directly into a free native XRGB8888 slot. Retain damage on `false`.
+    /// Draw directly into a free native XRGB8888 slot. Retain damage on
+    /// `false`.
     pub(crate) fn present(
         &mut self,
         draw: impl FnOnce(&mut [u8], i32, i32) -> io::Result<()>,

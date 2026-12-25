@@ -1,10 +1,11 @@
-use std::ffi::CStr;
-use std::fs::OpenOptions;
-use std::io;
-use std::mem::MaybeUninit;
-use std::os::fd::OwnedFd;
-use std::os::unix::fs::OpenOptionsExt;
-use std::path::Path;
+use std::{
+    ffi::CStr,
+    fs::OpenOptions,
+    io,
+    mem::MaybeUninit,
+    os::{fd::OwnedFd, unix::fs::OpenOptionsExt},
+    path::Path,
+};
 
 use evdev::AbsoluteAxisCode as Axis;
 use input::{DeviceCapability, Libinput, LibinputInterface, ffi};
@@ -14,9 +15,11 @@ use crate::{capability, pending};
 pub(super) fn library() {
     let mut info = MaybeUninit::<libc::Dl_info>::uninit();
     let getter = ffi::libinput_device_config_3fg_drag_get_finger_count;
-    // SAFETY: The linked function stays mapped and dladdr writes to our Dl_info on success.
+    // SAFETY: The linked function stays mapped and dladdr writes to our Dl_info
+    // on success.
     if unsafe { libc::dladdr(getter as *const _, info.as_mut_ptr()) } != 0 {
-        // SAFETY: The successful lookup provides the linked object's NUL-terminated path.
+        // SAFETY: The successful lookup provides the linked object's
+        // NUL-terminated path.
         let path = unsafe { CStr::from_ptr(info.assume_init().dli_fname) };
         println!("libinput.path={}", path.to_string_lossy());
         println!(
@@ -29,7 +32,8 @@ pub(super) fn library() {
         c"libinput_event_pointer_get_dx_unaccelerated",
         c"libinput_event_pointer_get_dy_unaccelerated",
     ] {
-        // SAFETY: The name is NUL-terminated; the result is only checked for symbol presence.
+        // SAFETY: The name is NUL-terminated; the result is only checked for
+        // symbol presence.
         let symbol = unsafe { libc::dlsym(libc::RTLD_DEFAULT, axis.as_ptr()) };
         capability(
             axis.to_string_lossy(),

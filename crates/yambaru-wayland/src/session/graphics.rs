@@ -1,9 +1,7 @@
-use std::collections::BTreeMap;
-use std::io;
+use std::{collections::BTreeMap, io};
 
 use yambaru_color::Target;
 use yambaru_kms::SignalPolicy;
-
 use yambaru_render::effects::Program;
 
 use super::{Session, State};

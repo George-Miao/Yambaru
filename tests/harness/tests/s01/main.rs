@@ -1,10 +1,11 @@
-use std::env;
-use std::process::{Child, Command};
+use std::{
+    env,
+    process::{Child, Command},
+};
 
 use rustix::io::Errno;
-use yambaru::{Backend, Driver};
-
 use support::{DISPLAY, IPC, Input, TIMEOUT, isolated, session};
+use yambaru::{Backend, Driver};
 
 mod foot;
 mod headless;

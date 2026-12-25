@@ -1,15 +1,19 @@
-use std::env;
-use std::fs::{self, Permissions};
-use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
-use std::process::Command;
-use std::sync::mpsc;
-use std::thread;
-use std::time::{Duration, Instant};
+use std::{
+    env,
+    fs::{self, Permissions},
+    os::unix::fs::PermissionsExt,
+    path::Path,
+    process::Command,
+    sync::mpsc,
+    thread,
+    time::{Duration, Instant},
+};
 
-use rustix::event::{PollFd, PollFlags, Timespec, poll};
-use rustix::process::{Pid, PidfdFlags, pidfd_open};
-use rustix::time::{ClockId, clock_gettime};
+use rustix::{
+    event::{PollFd, PollFlags, Timespec, poll},
+    process::{Pid, PidfdFlags, pidfd_open},
+    time::{ClockId, clock_gettime},
+};
 use yambaru::{Driver, next};
 use yambaru_color::{Kind, Target as Display};
 use yambaru_render::{Target, effects::Program};
@@ -251,7 +255,8 @@ impl Host {
     }
 
     pub fn flip(&mut self, target: Target) -> Stamp {
-        // Exercise both halves of the wire fields and non-millisecond precision.
+        // Exercise both halves of the wire fields and non-millisecond
+        // precision.
         self.sequence += 1;
         let time = Duration::new(1 << 32, 123_457)
             + Duration::from_nanos(16_666_666 * (self.sequence as u32 as u64));

@@ -1,13 +1,17 @@
-use std::cell::Cell;
-use std::os::fd::{AsFd, FromRawFd, OwnedFd};
-use std::rc::Rc;
-use std::thread;
-use std::time::{Duration, Instant};
+use std::{
+    cell::Cell,
+    os::fd::{AsFd, FromRawFd, OwnedFd},
+    rc::Rc,
+    thread,
+    time::{Duration, Instant},
+};
 
 use super::*;
-use crate::image::HOST;
-use crate::lease::{Commit, Flip, Lease, Output, Scanout};
-use crate::{Draw, Plan, Target};
+use crate::{
+    Draw, Plan, Target,
+    image::HOST,
+    lease::{Commit, Flip, Lease, Output, Scanout},
+};
 
 fn export(renderer: &Renderer) -> Result<(OwnedFd, Layout), Error> {
     export_format(renderer, Format::Xrgb8888)
@@ -47,8 +51,9 @@ fn export_format(renderer: &Renderer, format: Format) -> Result<(OwnedFd, Layout
     let get = vk::MemoryGetFdInfoKHR::default()
         .memory(memory)
         .handle_type(DMA);
-    // SAFETY: Explicit linear single-plane image in a private, coherent allocation.
-    // Only the host writes, using the driver's layout, before handing off the FD.
+    // SAFETY: Explicit linear single-plane image in a private, coherent
+    // allocation. Only the host writes, using the driver's layout, before
+    // handing off the FD.
     let (fd, plane) = unsafe {
         let plane = gpu
             .raw

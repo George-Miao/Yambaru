@@ -63,8 +63,9 @@ impl Input {
         for &event in events {
             let record = match event {
                 ClientEvent::Configure { width, height, .. } => {
-                    // Initial output-size hints may recur on activation. Only a new
-                    // explicit size after mapping overrides the fixture geometry.
+                    // Initial output-size hints may recur on activation. Only a
+                    // new explicit size after mapping overrides the fixture
+                    // geometry.
                     let hint = (width, height);
                     if let Some(last) = self.suggested.replace(hint)
                         && last != hint

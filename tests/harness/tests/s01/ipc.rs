@@ -1,10 +1,12 @@
-use std::env;
-use std::io::{BufRead, BufReader, Read, Write};
-use std::os::unix::net::UnixStream;
-use std::path::Path;
-use std::process::{Command, Stdio};
-use std::sync::mpsc;
-use std::thread;
+use std::{
+    env,
+    io::{BufRead, BufReader, Read, Write},
+    os::unix::net::UnixStream,
+    path::Path,
+    process::{Command, Stdio},
+    sync::mpsc,
+    thread,
+};
 
 use serde_json::Value;
 use yambaru::TestInput;
@@ -180,7 +182,8 @@ pub(super) fn under_load(runtime: &Path, subscription: &Subscription, exercise: 
             while running.try_recv() == Err(mpsc::TryRecvError::Empty) {
                 round(true);
             }
-            // One final refill after the receipt, then drain both queued bursts.
+            // One final refill after the receipt, then drain both queued
+            // bursts.
             round(true);
             round(false);
             round(false);

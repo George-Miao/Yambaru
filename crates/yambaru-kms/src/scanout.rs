@@ -1,16 +1,17 @@
-use std::io;
-use std::os::fd::AsFd;
-use std::rc::Rc;
+use std::{io, os::fd::AsFd, rc::Rc};
 
-use drm::buffer::{Buffer, DrmFourcc};
-use drm::control::dumbbuffer::DumbBuffer;
-use drm::control::{Device, PageFlipEvent, crtc, framebuffer, from_u32};
+use drm::{
+    buffer::{Buffer, DrmFourcc},
+    control::{Device, PageFlipEvent, crtc, dumbbuffer::DumbBuffer, framebuffer, from_u32},
+};
 
-use crate::card::{Card, Link, Nodes, refresh};
-use crate::modeset::{Modeset, Route};
-use crate::signal::Signal;
-use crate::stamp::Counter;
-use crate::{Encoding, Event, Output, OutputId, SignalFailure, SignalPolicy, SignalState};
+use crate::{
+    Encoding, Event, Output, OutputId, SignalFailure, SignalPolicy, SignalState,
+    card::{Card, Link, Nodes, refresh},
+    modeset::{Modeset, Route},
+    signal::Signal,
+    stamp::Counter,
+};
 
 #[cfg(test)]
 mod transaction;

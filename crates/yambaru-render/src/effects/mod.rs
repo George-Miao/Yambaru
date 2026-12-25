@@ -16,7 +16,6 @@ use naga::{
     front::wgsl,
     valid::{Capabilities, ValidationFlags, Validator},
 };
-
 pub use privacy::Privacy;
 pub(crate) use privacy::redactions;
 
@@ -73,9 +72,10 @@ impl Program {
     }
 
     /// Read a regular UTF-8 file of at most 16 KiB. Supply one straight-line
-    /// `fn effect(backdrop: vec4f, seconds: f32, progress: f32, white: f32) -> vec4f`.
-    /// The input and return value are premultiplied linear BT.2020, 100 nits
-    /// per unit. Invalid hooks return `InvalidData` without changing live state.
+    /// `fn effect(backdrop: vec4f, seconds: f32, progress: f32, white: f32) ->
+    /// vec4f`. The input and return value are premultiplied linear BT.2020, 100
+    /// nits per unit. Invalid hooks return `InvalidData` without changing live
+    /// state.
     pub fn load(path: &Path) -> io::Result<Self> {
         let file = File::options()
             .read(true)

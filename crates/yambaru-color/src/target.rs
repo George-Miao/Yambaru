@@ -4,8 +4,8 @@ use std::fmt;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(u32)]
 pub enum Kind {
-    Sdr = 0,
-    Hdr10 = 1,
+    Sdr     = 0,
+    Hdr10   = 1,
     Capture = 2,
 }
 
@@ -42,16 +42,15 @@ pub struct Target {
 }
 
 impl Target {
-    pub const SDR: Self = Self {
-        kind: Kind::Sdr,
-        white: 203,
-        peak_tenths: 2030,
-    };
-
     pub const CAPTURE: Self = Self {
         kind: Kind::Capture,
         white: 203,
         peak_tenths: 2233,
+    };
+    pub const SDR: Self = Self {
+        kind: Kind::Sdr,
+        white: 203,
+        peak_tenths: 2030,
     };
 
     /// An sRGB display with white in 1..=10000.

@@ -1,21 +1,24 @@
 mod client;
 mod snapshot;
 
-use std::cell::RefCell;
-use std::collections::HashSet;
-use std::ffi::CStr;
-use std::mem::MaybeUninit;
-use std::os::fd::{AsRawFd, BorrowedFd, IntoRawFd};
+use std::{
+    cell::RefCell,
+    collections::HashSet,
+    ffi::CStr,
+    mem::MaybeUninit,
+    os::fd::{AsRawFd, BorrowedFd, IntoRawFd},
+};
 
 use ash::{ext, khr, vk};
-
 pub(crate) use client::Copies;
 pub use client::{CopyJob, Pixels};
 
-use crate::device::{RGB, RGB10};
-use crate::image::{Backing, Image, image_info};
-use crate::lease::Read;
-use crate::{Error, Format, Layout, Renderer, Texture};
+use crate::{
+    Error, Format, Layout, Renderer, Texture,
+    device::{RGB, RGB10},
+    image::{Backing, Image, image_info},
+    lease::Read,
+};
 
 pub(crate) const EXTENSIONS: [&CStr; 4] = [
     khr::external_memory_fd::NAME,
@@ -86,7 +89,8 @@ fn probe_format(
         .push_next(&mut modifier);
     let mut imports = vk::ExternalImageFormatProperties::default();
     let mut props = vk::ImageFormatProperties2::default().push_next(&mut imports);
-    // SAFETY: Query the exact external handle, usage and modifier used at import.
+    // SAFETY: Query the exact external handle, usage and modifier used at
+    // import.
     match unsafe {
         instance.get_physical_device_image_format_properties2(physical, &info, &mut props)
     } {

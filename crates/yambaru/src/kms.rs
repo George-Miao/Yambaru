@@ -1,8 +1,12 @@
-use std::io;
-use std::os::fd::{AsFd, BorrowedFd};
+use std::{
+    io,
+    os::fd::{AsFd, BorrowedFd},
+};
 
-use drm::control::{Device as ControlDevice, ResourceHandle};
-use drm::{ClientCapability, Device, DriverCapability};
+use drm::{
+    ClientCapability, Device, DriverCapability,
+    control::{Device as ControlDevice, ResourceHandle},
+};
 
 use crate::{capability, pending};
 

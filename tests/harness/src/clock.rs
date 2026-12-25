@@ -1,6 +1,7 @@
 use std::io;
 
-/// A manual clock starting at zero. Events at the same instant retain caller order.
+/// A manual clock starting at zero. Events at the same instant retain caller
+/// order.
 #[derive(Debug, Default)]
 pub struct Clock {
     now_us: u64,

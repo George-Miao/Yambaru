@@ -1,8 +1,9 @@
-use std::io::ErrorKind;
-use std::time::Duration;
+use std::{io::ErrorKind, time::Duration};
 
-use compio::runtime::Runtime;
-use compio::time::{timeout, timeout_at};
+use compio::{
+    runtime::Runtime,
+    time::{timeout, timeout_at},
+};
 use wayland_server::ListeningSocket;
 use yambaru_color::Target;
 use yambaru_render::{Renderer, effects::Program};

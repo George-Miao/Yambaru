@@ -93,7 +93,8 @@ struct Record<'a> {
     event: Event<'a>,
 }
 
-// One observation order across both connections, not a claim about input timestamps.
+// One observation order across both connections, not a claim about input
+// timestamps.
 #[derive(Default)]
 pub struct Trace {
     seq: u32,
