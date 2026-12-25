@@ -41,6 +41,9 @@ pub(crate) struct Gpu {
     pub pipeline: Pipeline,
     pub imports: Option<dmabuf::Imports>,
     pub export: Option<khr::external_semaphore_fd::Device>,
+    pub ownership: vk::Semaphore,
+    pub released: Cell<u64>,
+    lost: Cell<bool>,
     pub timestamp_bits: u32,
     pub limits: vk::PhysicalDeviceLimits,
     pub name: String,
@@ -93,7 +96,10 @@ impl Gpu {
                 continue;
             };
             let mut dynamic = vk::PhysicalDeviceDynamicRenderingFeatures::default();
-            let mut features = vk::PhysicalDeviceFeatures2::default().push_next(&mut dynamic);
+            let mut timeline = vk::PhysicalDeviceTimelineSemaphoreFeatures::default();
+            let mut features = vk::PhysicalDeviceFeatures2::default()
+                .push_next(&mut dynamic)
+                .push_next(&mut timeline);
             // SAFETY: The device supports core 1.3 feature queries and both formats.
             let (source, target, memory) = unsafe {
                 vk.get_physical_device_features2(physical, &mut features);
@@ -116,7 +122,9 @@ impl Gpu {
                 continue;
             }
             let mut names = Vec::new();
-            let import = if dmabuf::EXTENSIONS.into_iter().all(supports) {
+            let import = if timeline.timeline_semaphore != 0
+                && dmabuf::EXTENSIONS.into_iter().all(supports)
+            {
                 dmabuf::probe(vk, physical)?
             } else {
                 None
@@ -130,7 +138,10 @@ impl Gpu {
             unsafe {
                 vk.get_physical_device_external_semaphore_properties(physical, &query, &mut export)
             };
-            let can_export = supports(khr::external_semaphore_fd::NAME)
+            // Lavapipe exports SYNC_FD by draining its device. Keep software
+            // drivers on nonblocking fence polling even if export is advertised.
+            let can_export = props.device_type != vk::PhysicalDeviceType::CPU
+                && supports(khr::external_semaphore_fd::NAME)
                 && export
                     .external_semaphore_features
                     .contains(vk::ExternalSemaphoreFeatureFlags::EXPORTABLE);
@@ -141,10 +152,13 @@ impl Gpu {
             let queues = [vk::DeviceQueueCreateInfo::default()
                 .queue_family_index(family)
                 .queue_priorities(&[1.0])];
+            let mut timeline = vk::PhysicalDeviceTimelineSemaphoreFeatures::default()
+                .timeline_semaphore(import.is_some());
             let info = vk::DeviceCreateInfo::default()
                 .queue_create_infos(&queues)
                 .enabled_extension_names(&names)
-                .push_next(&mut dynamic);
+                .push_next(&mut dynamic)
+                .push_next(&mut timeline);
             // SAFETY: Only supported features, extensions and one advertised queue requested.
             let raw = unsafe { vk.create_device(physical, &info, None)? };
             // SAFETY: The requested queue is at index zero in this family.
@@ -159,6 +173,9 @@ impl Gpu {
                 pipeline: Pipeline::default(),
                 imports,
                 export,
+                ownership: vk::Semaphore::null(),
+                released: Cell::new(0),
+                lost: Cell::new(false),
                 timestamp_bits: families[index].timestamp_valid_bits,
                 limits: props.limits,
                 name: props
@@ -169,10 +186,31 @@ impl Gpu {
                 memory,
                 allocated: Cell::new(0),
             };
+            if gpu.imports.is_some() {
+                let mut kind = vk::SemaphoreTypeCreateInfo::default()
+                    .semaphore_type(vk::SemaphoreType::TIMELINE);
+                let info = vk::SemaphoreCreateInfo::default().push_next(&mut kind);
+                // SAFETY: DMA-BUF support requires the enabled timeline feature.
+                gpu.ownership = unsafe { gpu.raw.create_semaphore(&info, None)? };
+            }
             gpu.pipeline.init(&gpu.raw)?;
             return Ok(gpu);
         }
         Err(Error::NoDevice)
+    }
+
+    pub fn alive(&self) -> Result<(), Error> {
+        if self.lost.get() {
+            return Err(vk::Result::ERROR_DEVICE_LOST.into());
+        }
+        Ok(())
+    }
+
+    pub fn track<T>(&self, result: Result<T, Error>) -> Result<T, Error> {
+        if matches!(result, Err(Error::Vulkan(vk::Result::ERROR_DEVICE_LOST))) {
+            self.lost.set(true);
+        }
+        result
     }
 
     pub fn check_size(&self, size: [u32; 2]) -> Result<(), Error> {
@@ -233,7 +271,10 @@ impl Drop for Gpu {
     fn drop(&mut self) {
         self.pipeline.destroy(&self.raw);
         // SAFETY: All GPU resources own this device through Rc and the queue was drained.
-        unsafe { self.raw.destroy_device(None) };
+        unsafe {
+            self.raw.destroy_semaphore(self.ownership, None);
+            self.raw.destroy_device(None);
+        }
     }
 }
 

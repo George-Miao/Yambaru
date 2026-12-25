@@ -132,7 +132,7 @@ pub(crate) struct Source {
 
 pub(crate) enum Backing {
     Shm { uploaded: Cell<bool> },
-    DmaBuf(Read),
+    DmaBuf { read: Read, released: Cell<u64> },
 }
 
 impl Texture {
@@ -185,6 +185,11 @@ impl Renderer {
     /// Copy visible SHM bytes while the producer's read lease is held. `bytes`
     /// starts at the pool base; no shared memory is referenced after this call.
     pub fn upload(&self, layout: Layout, bytes: &[u8]) -> Result<Texture, Error> {
+        self.gpu.alive()?;
+        self.gpu.track(self.upload_inner(layout, bytes))
+    }
+
+    fn upload_inner(&self, layout: Layout, bytes: &[u8]) -> Result<Texture, Error> {
         layout.validate(bytes.len() as u64)?;
         let gpu = &self.gpu;
         let info = image_info(layout.size, RGB)

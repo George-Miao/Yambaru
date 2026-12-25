@@ -78,6 +78,7 @@ impl Renderer {
     /// Reclaim signalled submissions even when their frame was discarded.
     /// Call on fence readiness, or from a timer if sync files are unavailable.
     pub fn retire(&mut self) -> Result<usize, Error> {
+        self.gpu.alive()?;
         let mut completed = 0;
         for flight in &mut self.flights {
             if flight.pending && flight.slot.ready()? {
@@ -92,6 +93,12 @@ impl Renderer {
     /// Record and submit without waiting. When all 32 slots are pending or
     /// pinned by live frame handles, returns [`Error::Busy`] before recording.
     pub fn submit(&mut self, plan: Plan<'_>) -> Result<Frame, Error> {
+        self.gpu.alive()?;
+        let result = self.submit_inner(plan);
+        self.gpu.track(result)
+    }
+
+    fn submit_inner(&mut self, plan: Plan<'_>) -> Result<Frame, Error> {
         let start = Instant::now();
         self.gpu.check_size(plan.size)?;
         self.retire()?;
@@ -122,8 +129,9 @@ impl Renderer {
             self.flights.last_mut().expect("just inserted a frame slot")
         };
         let result = flight.submit(plan, start);
-        if result.is_err() {
-            // No command reached the queue on error. Do not pin rejected inputs.
+        if !flight.pending {
+            // Ordinary errors leave the queue unchanged. Device loss during
+            // submission is different: the driver may already own the work.
             flight.sources.clear();
         }
         result
@@ -134,6 +142,7 @@ impl Flight {
     fn submit(&mut self, plan: Plan<'_>, start: Instant) -> Result<Frame, Error> {
         let slot = Rc::get_mut(&mut self.slot).expect("admission selected an idle, unpinned slot");
         slot.commits.clear();
+        let mut wait = 0;
         let gpu = &slot.target.gpu;
         for draw in plan.draws.iter().copied().chain(plan.cursor) {
             let texture = draw.texture;
@@ -143,7 +152,8 @@ impl Flight {
             if draw.clip(plan.size).is_some()
                 && !self.sources.iter().any(|t| Rc::ptr_eq(&t.0, &texture.0))
             {
-                if let Backing::DmaBuf(read) = &texture.0.backing {
+                if let Backing::DmaBuf { read, released } = &texture.0.backing {
+                    wait = wait.max(released.get());
                     let commit = read.commit();
                     if commit.epoch != plan.target.epoch {
                         return Err(Error::StaleCommit);
@@ -156,29 +166,51 @@ impl Flight {
         let recording = Instant::now();
         slot.record(plan, &self.sources)?;
         let commands = [slot.cmd];
-        let signals = [slot.signal];
-        let mut info = vk::SubmitInfo::default().command_buffers(&commands);
-        if gpu.export.is_some() {
-            info = info.signal_semaphores(&signals);
+        // A FOREIGN_EXT release and the next acquire must be ordered even
+        // on the same queue. Wait on the latest release among this frame's
+        // inputs, not on disjoint draws. The GPU waits, never the session.
+        let foreign = !slot.commits.is_empty();
+        let next = gpu.released.get() + 1;
+        let signals = [gpu.ownership, slot.signal];
+        let values = [next, 0];
+        let range = usize::from(!foreign)..1 + usize::from(gpu.export.is_some());
+        let mut info = vk::SubmitInfo::default()
+            .command_buffers(&commands)
+            .signal_semaphores(&signals[range.clone()]);
+        let waits = [wait];
+        let mut timeline =
+            vk::TimelineSemaphoreSubmitInfo::default().signal_semaphore_values(&values[range]);
+        if wait != 0 {
+            timeline = timeline.wait_semaphore_values(&waits);
+            info = info
+                .wait_semaphores(&signals[..1])
+                .wait_dst_stage_mask(&[vk::PipelineStageFlags::ALL_COMMANDS]);
+        }
+        if foreign {
+            info = info.push_next(&mut timeline);
         }
         let submitting = Instant::now();
         let thread = thread::current().id();
-        // SAFETY: Exclusive access to this queue and an idle slot, no wait
-        // operations. The renderer retains every referenced object until ready.
-        unsafe {
+        // SAFETY: Exclusive queue and idle slot. Timeline waits target earlier
+        // submissions; each signal increases the value in queue submission order.
+        let result = unsafe {
             gpu.raw.reset_fences(&[slot.fence])?;
-            gpu.raw.queue_submit(gpu.queue, &[info], slot.fence)?;
+            gpu.raw.queue_submit(gpu.queue, &[info], slot.fence)
+        };
+        self.pending = matches!(result, Ok(()) | Err(vk::Result::ERROR_DEVICE_LOST));
+        result?;
+        if foreign {
+            gpu.released.set(next);
         }
-        self.pending = true;
-        let submitted = Instant::now();
         for texture in &self.sources {
-            if let Backing::Shm { uploaded } = &texture.0.backing {
-                uploaded.set(true);
+            match &texture.0.backing {
+                Backing::Shm { uploaded } => uploaded.set(true),
+                Backing::DmaBuf { released, .. } => released.set(next),
             }
         }
         // Export a separate binary signal: exporting the actual completion
         // fence as SYNC_FD would reset it. Keep the fence even on export failure.
-        let sync_file = gpu.export.as_ref().and_then(|export| {
+        let sync_file = if let Some(export) = &gpu.export {
             let info = vk::SemaphoreGetFdInfoKHR::default()
                 .handle_type(SYNC)
                 .semaphore(slot.signal);
@@ -188,13 +220,17 @@ impl Flight {
                 // SAFETY: Vulkan transferred the new descriptor on success.
                 Ok(fd) if fd >= 0 => Some(unsafe { OwnedFd::from_raw_fd(fd) }),
                 Ok(_) => None,
+                Err(err @ vk::Result::ERROR_DEVICE_LOST) => return Err(err.into()),
                 Err(_) => {
                     // An unexported signal must never be signalled a second time.
                     self.reusable = false;
                     None
                 }
             }
-        });
+        } else {
+            None
+        };
+        let submitted = Instant::now();
         Ok(Frame {
             target: plan.target,
             deadline: plan.deadline,
@@ -266,8 +302,10 @@ impl Slot {
     }
 
     fn ready(&self) -> Result<bool, Error> {
-        // SAFETY: The slot pins this submitted fence; it cannot be reset while borrowed.
-        Ok(unsafe { self.target.gpu.raw.get_fence_status(self.fence)? })
+        let gpu = &self.target.gpu;
+        gpu.alive()?;
+        // SAFETY: The fence is pinned by this slot until completion.
+        gpu.track(unsafe { gpu.raw.get_fence_status(self.fence) }.map_err(Error::from))
     }
 }
 
@@ -332,14 +370,15 @@ impl Frame {
         let mut ticks = [0_u64; 2];
         // SAFETY: Both queries finished before this slot's fence and no reset
         // can occur while this frame exists. No WAIT flag is used.
-        unsafe {
+        let result = unsafe {
             gpu.raw.get_query_pool_results(
                 self.slot.queries,
                 0,
                 &mut ticks,
                 vk::QueryResultFlags::TYPE_64,
-            )?
+            )
         };
+        gpu.track(result.map_err(Error::from))?;
         let mask = u64::MAX >> (64 - gpu.timestamp_bits);
         let delta = ticks[1].wrapping_sub(ticks[0]) & mask;
         Ok(Some(Duration::from_nanos(

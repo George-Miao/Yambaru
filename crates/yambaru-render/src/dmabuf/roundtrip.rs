@@ -83,6 +83,109 @@ fn renderer() -> Renderer {
 
 #[test]
 #[ignore = "requires isolated Lavapipe with real DMA-BUF export"]
+fn submission_failure_releases_only_unsubmitted_reads() {
+    // Fault the real device's dispatch on this test thread only. Report OOM
+    // before the driver sees work, then device loss after a real submission.
+    thread_local! {
+        static FORWARD: Cell<Option<vk::PFN_vkQueueSubmit>> = const { Cell::new(None) };
+    }
+    unsafe extern "system" fn submit(
+        queue: vk::Queue,
+        count: u32,
+        submits: *const vk::SubmitInfo<'_>,
+        fence: vk::Fence,
+    ) -> vk::Result {
+        let Some(forward) = FORWARD.get() else {
+            return vk::Result::ERROR_OUT_OF_DEVICE_MEMORY;
+        };
+        // SAFETY: The dispatch arguments and PFN belong to this same device.
+        let result = unsafe { forward(queue, count, submits, fence) };
+        if result == vk::Result::SUCCESS {
+            vk::Result::ERROR_DEVICE_LOST
+        } else {
+            result
+        }
+    }
+    let mut renderer = renderer();
+    let gpu = Rc::get_mut(&mut renderer.gpu).unwrap();
+    let raw = &gpu.raw;
+    let mut dispatch = raw.fp_v1_0().clone();
+    let original = dispatch.queue_submit;
+    dispatch.queue_submit = submit;
+    gpu.raw = ash::Device::from_parts_1_3(
+        raw.handle(),
+        dispatch,
+        raw.fp_v1_1().clone(),
+        raw.fp_v1_2().clone(),
+        raw.fp_v1_3().clone(),
+    );
+    let (fd, layout) = export(&renderer).unwrap();
+    let releases = Rc::new(Cell::new(0));
+    for serial in 1..=2 {
+        let commit = Commit {
+            epoch: 1,
+            generation: 1,
+            surface: 1,
+            serial,
+        };
+        let count = releases.clone();
+        let lease = Lease::implicit(commit, fd.try_clone().unwrap(), move |_, result| {
+            result.unwrap();
+            count.set(count.get() + 1);
+        })
+        .unwrap();
+        // SAFETY: Same device, producer finished before export and no writers.
+        let texture =
+            unsafe { renderer.import(layout, LINEAR, lease.read(commit).unwrap()) }.unwrap();
+        drop(lease);
+        let draws = [Draw {
+            texture: &texture,
+            origin: [0, 0],
+        }];
+        let plan = Plan {
+            target: Target {
+                epoch: 1,
+                output: 1,
+                generation: 1,
+                frame: serial,
+                revision: 1,
+            },
+            size: layout.size,
+            deadline: Instant::now() + Duration::from_millis(16),
+            draws: &draws,
+            cursor: None,
+            readback: false,
+        };
+        if serial == 1 {
+            assert!(matches!(
+                renderer.submit(plan),
+                Err(Error::Vulkan(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY))
+            ));
+            FORWARD.set(Some(original));
+        } else {
+            assert!(matches!(
+                renderer.submit(plan),
+                Err(Error::Vulkan(vk::Result::ERROR_DEVICE_LOST))
+            ));
+            FORWARD.set(None);
+            assert!(matches!(
+                renderer.submit(plan),
+                Err(Error::Vulkan(vk::Result::ERROR_DEVICE_LOST))
+            ));
+            assert!(matches!(
+                renderer.retire(),
+                Err(Error::Vulkan(vk::Result::ERROR_DEVICE_LOST))
+            ));
+        }
+        drop(texture);
+        assert_eq!(releases.get(), 1);
+    }
+    drop(renderer);
+    assert_eq!(releases.get(), 2);
+}
+
+#[test]
+#[ignore = "requires isolated Lavapipe with real DMA-BUF export"]
 fn exported_linear_rgb_plane_is_imported_not_copied_as_shm() {
     let mut renderer = renderer();
     let (fd, layout) = export(&renderer).unwrap();
@@ -109,35 +212,41 @@ fn exported_linear_rgb_plane_is_imported_not_copied_as_shm() {
         texture: &texture,
         origin: [0, 0],
     }];
-    let frame = renderer
-        .submit(Plan {
-            target: Target {
-                epoch: 1,
-                output: 1,
-                generation: 1,
-                frame: 1,
-                revision: 1,
-            },
-            size: layout.size,
-            draws: &draws,
-            cursor: None,
-            deadline: Instant::now() + Duration::from_millis(16),
-            readback: true,
-        })
-        .unwrap();
+    // Submit two displays against the same imported image without a CPU
+    // wait between its FOREIGN_EXT release and the subsequent reacquire.
+    let frames = [1, 2].map(|output| {
+        renderer
+            .submit(Plan {
+                target: Target {
+                    epoch: 1,
+                    output,
+                    generation: 1,
+                    frame: 1,
+                    revision: 1,
+                },
+                size: layout.size,
+                draws: &draws,
+                cursor: None,
+                deadline: Instant::now() + Duration::from_millis(16),
+                readback: true,
+            })
+            .unwrap()
+    });
     drop(texture);
-    assert_eq!(frame.commits(), &[commit]);
     assert!(!released.get());
     let timeout = Instant::now() + Duration::from_secs(3);
-    while !frame.is_ready().unwrap() {
-        assert!(Instant::now() < timeout);
-        thread::sleep(Duration::from_micros(100));
+    for frame in frames.iter().rev() {
+        assert_eq!(frame.commits(), &[commit]);
+        while !frame.is_ready().unwrap() {
+            assert!(Instant::now() < timeout);
+            thread::sleep(Duration::from_micros(100));
+        }
+        let pixels = frame.pixels().unwrap().unwrap();
+        assert_eq!(pixels[0].map(half::f16::to_f32), [0.0, 0.0, 0.0, 1.0]);
+        assert!((pixels[255][0].to_f32() - 2.03).abs() < 0.002);
     }
-    assert_eq!(renderer.retire().unwrap(), 1);
+    renderer.retire().unwrap();
     assert!(released.get());
-    let pixels = frame.pixels().unwrap().unwrap();
-    assert_eq!(pixels[0].map(half::f16::to_f32), [0.0, 0.0, 0.0, 1.0]);
-    assert!((pixels[255][0].to_f32() - 2.03).abs() < 0.002);
     assert_eq!(dmabuf_size(fd.as_fd()).unwrap(), bytes);
 }
 

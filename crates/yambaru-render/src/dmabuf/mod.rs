@@ -145,6 +145,11 @@ impl Renderer {
         modifier: u64,
         read: Read,
     ) -> Result<Texture, Error> {
+        self.gpu.alive()?;
+        self.gpu.track(self.import_inner(layout, modifier, read))
+    }
+
+    fn import_inner(&self, layout: Layout, modifier: u64, read: Read) -> Result<Texture, Error> {
         let fd = read.dmabuf().ok_or(Error::InvalidDmaBuf)?;
         let gpu = &self.gpu;
         let imports = gpu
@@ -207,7 +212,13 @@ impl Renderer {
                 Ok(memory)
             },
         )?;
-        Texture::new(image, Backing::DmaBuf(read))
+        Texture::new(
+            image,
+            Backing::DmaBuf {
+                read,
+                released: std::cell::Cell::new(0),
+            },
+        )
     }
 }
 

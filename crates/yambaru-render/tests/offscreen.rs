@@ -229,12 +229,23 @@ fn offscreen_baseline() {
     let mut plan = plan([96, 96], &draws);
     plan.readback = false;
     let mut timings = Vec::new();
+    let mut elapsed = Vec::new();
+    let mut pending = 0;
     let mut gpu = Vec::new();
     let mut missed = 0;
     for i in 0..=128 {
         plan.target.frame = i;
-        plan.deadline = Instant::now() + Duration::from_millis(16);
+        let start = Instant::now();
+        plan.deadline = start + Duration::from_millis(16);
         let frame = renderer.submit(plan).unwrap();
+        let total = start.elapsed();
+        // Lavapipe's sync-file export blocks on device idle; leave that path
+        // to hardware and poll the nonblocking completion fence on software.
+        assert!(frame.sync_file().is_none());
+        if i > 0 {
+            elapsed.push(total);
+            pending += usize::from(!frame.is_ready().unwrap());
+        }
         wait(&frame);
         assert_eq!(frame.target, plan.target);
         if i == 0 {
@@ -251,6 +262,8 @@ fn offscreen_baseline() {
         gpu.push(frame.gpu_time().unwrap().unwrap());
     }
     eprintln!("output 7, 128 warm frames, 96x96, two draws, completion observed >16ms: {missed}");
+    eprintln!("pending on first poll: {pending}/128");
+    report("end-to-end submit", elapsed);
     report("prepare", timings.iter().map(|t| t.prepare).collect());
     report("record", timings.iter().map(|t| t.record).collect());
     report("submit", timings.iter().map(|t| t.submit).collect());

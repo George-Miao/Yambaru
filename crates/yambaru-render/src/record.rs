@@ -13,7 +13,7 @@ impl Source {
             .new_layout(Layout::SHADER_READ_ONLY_OPTIMAL)
             .dst_access_mask(Access::SHADER_READ);
         let barrier = match &self.backing {
-            Backing::DmaBuf(_) => barrier
+            Backing::DmaBuf { .. } => barrier
                 .old_layout(Layout::GENERAL)
                 .src_queue_family_index(vk::QUEUE_FAMILY_FOREIGN_EXT)
                 .dst_queue_family_index(gpu.family),
@@ -39,7 +39,7 @@ impl Source {
     }
 
     fn release(&self, cmd: vk::CommandBuffer) {
-        if !matches!(self.backing, Backing::DmaBuf(_)) {
+        if !matches!(self.backing, Backing::DmaBuf { .. }) {
             return;
         }
         let gpu = &self.image.gpu;
