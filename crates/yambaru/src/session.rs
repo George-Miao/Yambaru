@@ -53,12 +53,11 @@ async fn serve(
     let server = Server::bind()?;
     let handle = server.handle();
     let mut session = Session::bind(socket, backend, move || handle.binding())?;
-    if !session.dispatch()? {
-        return Ok(());
-    }
-    ready();
-
     let display = async {
+        if !session.dispatch()? {
+            return Ok(());
+        }
+        ready();
         loop {
             if let Some(event) = next(session.ready(), session.deadline(), input()).await? {
                 session.input(event);
@@ -74,5 +73,7 @@ async fn serve(
     let settled = server
         .run(async { result = or(shutdown, display).await })
         .await;
-    result.and(settled)
+    // Drain even on an initial dispatch error, preserving the first failure.
+    let drained = session.drain().await;
+    result.and(settled).and(drained)
 }

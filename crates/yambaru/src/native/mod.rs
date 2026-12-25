@@ -34,16 +34,16 @@ pub(super) async fn run(
     };
     let server = Server::bind()?;
     let handle = server.handle();
-    let mut session = Session::bind_native(socket, driver, config, move || handle.binding())?;
-    if !session.dispatch()? {
-        return Ok(());
-    }
-    ready();
+    let session = Session::bind_native(socket, driver, config, move || handle.binding())?;
 
     // The display, reload and explicit snapshot callback share one thread.
     // Never hold a borrow while another source can be polled.
     let session = RefCell::new(session);
     let display = async {
+        if !session.borrow_mut().dispatch()? {
+            return Ok(());
+        }
+        ready();
         loop {
             let deadline = session.borrow().deadline();
             let ready = poll_fn(|cx| session.borrow().poll_ready(cx));
@@ -66,5 +66,8 @@ pub(super) async fn run(
     let settled = server
         .run_native(stop, || report::sample(&session.borrow()))
         .await;
-    result.and(settled)
+    // All snapshot and hot-reload callbacks are gone. Retire outstanding GPU
+    // and scanout uses before dropping the display or releasing its seat.
+    let drained = session.into_inner().drain().await;
+    result.and(settled).and(drained)
 }

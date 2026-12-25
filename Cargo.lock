@@ -2127,7 +2127,24 @@ dependencies = [
  "drm-ffi",
  "half",
  "libc",
+ "memmap2",
  "naga",
+]
+
+[[package]]
+name = "yambaru-render-tests"
+version = "0.1.0"
+dependencies = [
+ "async-channel",
+ "libc",
+ "rustix",
+ "tempfile",
+ "wayland-client",
+ "wayland-protocols",
+ "yambaru",
+ "yambaru-harness",
+ "yambaru-render",
+ "yambaru-wayland",
 ]
 
 [[package]]
@@ -2135,6 +2152,7 @@ name = "yambaru-wayland"
 version = "0.1.0"
 dependencies = [
  "compio",
+ "drm-ffi",
  "input",
  "libc",
  "memmap2",
@@ -2145,6 +2163,7 @@ dependencies = [
  "wayland-protocols",
  "wayland-server",
  "yambaru-kms",
+ "yambaru-render",
 ]
 
 [[package]]

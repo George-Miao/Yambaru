@@ -9,6 +9,7 @@ members = [
     "crates/yambaru-wayland",
     "tests/harness",
     "tests/native",
+    "tests/render",
     "tests/wlcs",
     "xtask",
 ]
