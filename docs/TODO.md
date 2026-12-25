@@ -55,12 +55,18 @@ On Linux 7.3.9, five client presentation receipts matched real flips on two 1280
 
 ## S04
 
-**Gate A: HDR, effects and SDR capture** | Needs S02 and S03 | Graphics, Display
+**Gate A: HDR, effects and SDR capture** | Software checks passed. Physical checks pending. | Graphics, Display, Session, Test infrastructure
 
-- [ ] **S04.1** Latch color with each buffer and blend premultiplied linear BT.2020 with 203-nit SDR white.
-- [ ] **S04.2** Apply privacy before effects and caching. Validate WGSL and map each output and capture separately.
-- [ ] **S04.3** Commit a complete 10-bit PQ display state, verify actual link depth and restore SDR on failure.
-- [ ] **Exit** Pass S02 hardware checks, independent color and privacy fixtures, then mixed HDR/SDR display and capture tests including reconnect and rollback.
+- [x] **S04.1** Latch color, intent, alpha and damage with each buffer. Blend premultiplied linear BT.2020 with 203-nit SDR white.
+- [x] **S04.2** Exclude private content before blur, effects and caching. Validate WGSL and map each output and SDR capture separately.
+- [ ] **S04.3** On the Radeon RX 6900 XT, confirm an actual PQ flip and measure the active link independently. Require RGB at 10 or more bits per component, BT.2020, ST 2084 and type 1 metadata. Force a failed transition and verify a fresh SDR frame with restored connector settings.
+- [ ] **Exit** Pass the [S02 physical pad checks](#s02) on the Framework and the [mixed display procedure](../README.md#physical-hdr-and-mixed-displays-pending). Start with one PQ display, then add SDR output and SDR capture. Require editor white stable within one output code, distinct highlights below peak and clean fallback and recovery after reconnect.
+
+`nix develop -c cargo xtask verify S04` and `nix flake check -L` passed. The independent CPU reference encoded 0, 100, 203, 400 and 1,000 nits as PQ10 codes 0, 520, 594, 668 and 769. Lavapipe preserved input codes 0 through 769 within one code. Before mapping, its half-opaque SDR white over black was within 0.1 nit of 101.5 nits.
+
+With animation time and dithering fixed, changing protected pixels under blur left permitted captures byte-identical. Export left both display buffers unchanged. In the VKMS guest, `yambaru-patches` kept the editor at 244-245 in the 8-bit SDR PNG before, during and after the tagged PQ ramp. These are capture values, not panel measurements.
+
+The complete atomic request passed simulated TEST_ONLY and commit checks. Injecting `ENOSPC` at either step required fresh SDR recovery. VKMS confirmed only SDR/XR24 flips, including after replug. Neither the framebuffer format nor `max bpc` proves link depth.
 
 ## S05
 

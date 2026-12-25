@@ -8,6 +8,14 @@ Changes are grouped by [delivery stage](docs/TODO.md) and use the same item IDs 
 
 - **S10.1** Added a single-thread baseline to `cargo xtask verify S03`. It reports input, CPU preparation, Vulkan recording and submission, GPU time and missed deadlines per output, separately from the stalled-output test.
 
+## [S04](docs/TODO.md#s04) - HDR, effects and SDR capture
+
+### Unreleased
+
+- **S04.1** Vulkan sessions now display untagged sRGB and tagged PQ clients together. Color and alpha follow each buffer, with 203-nit SDR white by default. `yambaru-patches` presents a fixed editor reference and a switchable HDR ramp on an explicitly selected Wayland socket.
+- **S04.2** Added local WGSL panels and one-shot SDR export. Start a native Vulkan session with `--export-sdr CONNECTOR`, then send SIGUSR1 for a private PNG. Protected windows and their transients stay out of the export, including its blurred backdrop. A failed effect reload keeps the previous panel.
+- **S04.3** Added per-connector `sdr`, `auto` and `hdr` policies with SDR as the default. `yam snapshot` distinguishes the requested setting, render target and confirmed signal, and reports fallback reasons. A failed SDR restore stops that output and cancels pending exports. Link depth stays unknown without independent measurement.
+
 ## [S03](docs/TODO.md#s03) - Rendering and buffer lifetime
 
 ### 2026-12-25
