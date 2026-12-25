@@ -5,8 +5,9 @@ use std::path::PathBuf;
 use std::rc::Rc;
 
 use drm::control::{Device as ControlDevice, Mode, ModeFlags, ModeTypeFlags, connector};
+use drm::node::{self, NodeType};
 use drm::{ClientCapability, Device, DriverCapability};
-use rustix::fs::OFlags;
+use rustix::fs::{Dev, Mode as FileMode, OFlags, fstat, major, minor, open};
 use rustix::io::Errno;
 
 use crate::Devices;
@@ -122,6 +123,7 @@ impl Card {
         for capability in [
             DriverCapability::DumbBuffer,
             DriverCapability::CRTCInVBlankEvent,
+            DriverCapability::MonotonicTimestamp,
         ] {
             if card.get_driver_capability(capability)? == 0 {
                 return Err(io::Error::new(
@@ -177,6 +179,61 @@ impl Card {
             mode,
         }))
     }
+}
+
+pub(super) struct Nodes {
+    primary: Dev,
+    pub timeline: bool,
+}
+
+impl Nodes {
+    pub fn query(card: &Card) -> io::Result<Self> {
+        Ok(Self {
+            primary: fstat(card)?.st_rdev,
+            timeline: timeline(card)?,
+        })
+    }
+
+    pub fn primary(&self) -> (u32, u32) {
+        (major(self.primary), minor(self.primary))
+    }
+
+    pub fn open_render(&self) -> io::Result<Option<OwnedFd>> {
+        if !self.timeline {
+            return Ok(None);
+        }
+        let path = match node::dev_path(self.primary, NodeType::Render) {
+            Ok(path) => path,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let fd = open(
+            path,
+            OFlags::RDWR | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+            FileMode::empty(),
+        )?;
+        // Device removal can race path lookup. Check the actual opened node
+        // and its reverse sibling lookup before returning the capability.
+        let render = node::DrmNode::from_file(&fd).map_err(io::Error::other)?;
+        if render.ty() != NodeType::Render
+            || !matches!(render.node_with_type(NodeType::Primary), Some(Ok(node)) if node.dev_id() == self.primary)
+        {
+            return Err(io::ErrorKind::NotFound.into());
+        }
+        Ok(timeline(&fd)?.then_some(fd))
+    }
+}
+
+fn timeline(fd: &impl AsFd) -> io::Result<bool> {
+    for capability in [DriverCapability::SyncObj, DriverCapability::TimelineSyncObj] {
+        match drm_ffi::get_capability(fd.as_fd(), capability as u64) {
+            Ok(cap) if cap.value != 0 => {}
+            Ok(_) => return Ok(false),
+            Err(e) if e.kind() == io::ErrorKind::InvalidInput => return Ok(false),
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(true)
 }
 
 pub(super) struct Link {
