@@ -1,0 +1,212 @@
+//! Guest only: the client may inspect the controller, never complete a flip.
+
+use std::collections::{BTreeMap, VecDeque};
+use std::env;
+use std::io;
+use std::path::Path;
+use std::sync::mpsc;
+use std::thread;
+use std::time::Duration;
+
+use yambaru::{Driver, next};
+use yambaru_render::{Renderer, Target};
+use yambaru_wayland::{Session, native::Config};
+
+const SOCKET: &str = "yambaru-0";
+
+#[derive(Debug)]
+pub(super) struct Output {
+    pub id: u64,
+    pub connector: String,
+    pub width: i32,
+    pub height: i32,
+    pub refresh_mhz: u32,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Presented {
+    pub target: Target,
+    pub sent: [u8; 4],
+    pub flags: u32,
+}
+
+enum Request {
+    Outputs,
+    Presented(u64, Duration, u64),
+}
+
+enum Reply {
+    Ready,
+    Outputs(Vec<Output>),
+    Presented(Option<Presented>),
+}
+
+pub(super) struct Host {
+    requests: async_channel::Sender<Request>,
+    replies: mpsc::Receiver<Reply>,
+}
+
+impl Host {
+    fn reply(&self) -> Reply {
+        self.replies
+            .recv_timeout(Duration::from_secs(15))
+            .expect("VKMS session stalled")
+    }
+
+    pub fn outputs(&self) -> Vec<Output> {
+        self.requests.try_send(Request::Outputs).unwrap();
+        let Reply::Outputs(outputs) = self.reply() else {
+            unreachable!()
+        };
+        outputs
+    }
+
+    pub fn presented(&self, id: u64, time: Duration, sequence: u64) -> Presented {
+        self.requests
+            .try_send(Request::Presented(id, time, sequence))
+            .unwrap();
+        let Reply::Presented(flip) = self.reply() else {
+            unreachable!()
+        };
+        flip.expect("client feedback has no matching observed KMS flip")
+    }
+}
+
+pub(super) fn run(test: impl FnOnce(&Path, &Host)) {
+    assert_eq!(env::var("YAMBARU_RENDER_KVM").as_deref(), Ok("1"));
+    assert_eq!(env::var("YAMBARU_RENDER_VKMS").as_deref(), Ok("1"));
+    assert_eq!(env::var("LIBSEAT_BACKEND").as_deref(), Ok("logind"));
+    let icd = env::var("YAMBARU_LAVAPIPE").unwrap();
+    assert_eq!(env::var("VK_DRIVER_FILES").unwrap(), icd);
+    assert!(icd.contains("lvp_icd") && !icd.contains(':'));
+    let runtime = env::var_os("XDG_RUNTIME_DIR").unwrap();
+    let socket = Path::new(&runtime).join(SOCKET);
+    let (requests, commands) = async_channel::bounded(1);
+    let (results, replies) = mpsc::sync_channel(1);
+    thread::scope(|scope| {
+        let server = scope.spawn(move || {
+            Driver::Polling.runtime().unwrap().block_on(async move {
+                let renderer = Renderer::new(None).unwrap();
+                eprintln!("VKMS software renderer: {}", renderer.device_name());
+                let mut session =
+                    Session::bind_vkms(SOCKET, Config::default(), renderer, || {}).unwrap();
+                let served = serve(&mut session, commands, results).await;
+                let drained = session.drain().await;
+                served.and(drained).unwrap();
+            });
+        });
+        let host = Host { requests, replies };
+        assert!(matches!(host.reply(), Reply::Ready));
+        test(&socket, &host);
+        drop(host);
+        server.join().unwrap();
+    });
+    assert!(!socket.exists());
+}
+
+#[derive(Default)]
+struct Observations {
+    pending: BTreeMap<u64, (Target, [u8; 4])>,
+    flips: VecDeque<(Duration, u64, Presented)>,
+}
+
+impl Observations {
+    fn observe(&mut self, session: &Session) -> bool {
+        let status = session.native_status().unwrap();
+        self.pending
+            .retain(|id, _| status.outputs().any(|out| out.generation == *id));
+        let mut active = 0;
+        for out in status.outputs() {
+            assert_eq!(out.driver, "vkms");
+            let id = out.generation;
+            if let Some((target, time, msc, flags)) = session.last_flip(id as usize) {
+                active += 1;
+                assert_eq!(out.presented_frame, Some(target.frame));
+                assert_eq!(target.output, id);
+                assert_eq!(flags, 0);
+                if self
+                    .pending
+                    .get(&id)
+                    .is_some_and(|(held, _)| *held == target)
+                {
+                    let (_, sent) = self.pending.remove(&id).unwrap();
+                    if self.flips.len() == 32 {
+                        self.flips.pop_front();
+                    }
+                    self.flips.push_back((
+                        time,
+                        msc,
+                        Presented {
+                            target,
+                            sent,
+                            flags,
+                        },
+                    ));
+                    eprintln!(
+                        "vkms presented generation={id} connector={} frame={} revision={} time_ns={} msc={msc} sent_bgra_88_100={:08x}",
+                        out.connector,
+                        target.frame,
+                        target.revision,
+                        time.as_nanos(),
+                        u32::from_be_bytes(sent)
+                    );
+                }
+            }
+            // This is a sample of the completed SDR resolve copied to the
+            // submitted dumb buffer, not panel readback or evidence of a flip.
+            if let Some(sample) = session.submission(id as usize, 88, 100) {
+                self.pending.insert(id, sample);
+            }
+        }
+        active == 2
+    }
+}
+
+async fn serve(
+    session: &mut Session,
+    commands: async_channel::Receiver<Request>,
+    replies: mpsc::SyncSender<Reply>,
+) -> io::Result<()> {
+    let mut observations = Observations::default();
+    let mut ready = false;
+    let mut command = None;
+    while session.dispatch()? {
+        let active = observations.observe(session);
+        let reply = match command.take() {
+            None if active && !ready => {
+                ready = true;
+                Some(Reply::Ready)
+            }
+            Some(Request::Outputs) => Some(Reply::Outputs(
+                session
+                    .native_status()
+                    .unwrap()
+                    .outputs()
+                    .map(|out| Output {
+                        id: out.generation,
+                        connector: out.connector.to_owned(),
+                        width: out.width,
+                        height: out.height,
+                        refresh_mhz: out.refresh_mhz,
+                    })
+                    .collect(),
+            )),
+            Some(Request::Presented(id, time, sequence)) => Some(Reply::Presented(
+                observations.flips.iter().find_map(|&(stamp, msc, frame)| {
+                    (stamp == time && msc == sequence && frame.target.output == id).then_some(frame)
+                }),
+            )),
+            None => None,
+        };
+        if let Some(reply) = reply
+            && replies.try_send(reply).is_err()
+        {
+            break;
+        }
+        if let Some(request) = next(session.ready(), session.deadline(), commands.recv()).await? {
+            let Ok(request) = request else { break };
+            command = Some(request);
+        }
+    }
+    Ok(())
+}

@@ -1,20 +1,19 @@
 //! Front to back, shared by pixel composition and cursor targeting. A commit
 //! does not replace these bounds until its presentation is confirmed.
 
-use std::mem;
-
-use smithay::backend::renderer::utils::RendererSurfaceStateUserData;
 use smithay::desktop::{PopupManager, Space, Window};
 use smithay::input::pointer::CursorImageStatus;
 use smithay::reexports::wayland_server::Resource;
-use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
+use smithay::reexports::wayland_server::protocol::{
+    wl_callback::WlCallback, wl_surface::WlSurface,
+};
 use smithay::utils::{Logical, Point, Rectangle};
 use smithay::wayland::compositor::{
     RegionAttributes, SurfaceAttributes, SurfaceData, TraversalAction, with_states,
     with_surface_tree_downward,
 };
 
-use super::State;
+use super::{State, buffer};
 
 type Location = Point<i32, Logical>;
 
@@ -23,7 +22,7 @@ pub(super) struct Layer {
     pub bounds: Rectangle<i32, Logical>,
     pub(super) window: Window,
     input: Option<RegionAttributes>,
-    callbacks: usize,
+    pub output: Option<usize>,
 }
 
 // Pending layers participate in destruction, but never in hit testing. The
@@ -33,53 +32,90 @@ pub(super) struct Layer {
 pub(super) struct Queued {
     pub layers: Vec<Layer>,
     pub key: Option<(u64, u64)>,
-    overlays: Vec<(WlSurface, usize)>,
+    pub rendering: Option<yambaru_render::Target>,
+    withdrawn: bool,
+    callbacks: Vec<(WlSurface, WlCallback)>,
 }
 
 impl Queued {
     pub fn discard(&mut self) {
         self.layers.clear();
-        self.overlays.clear();
+        self.callbacks.clear();
         self.key = None;
+        self.rendering = None;
+        self.withdrawn = false;
     }
 
-    fn overlay(&mut self, root: &WlSurface, drawn: &super::render::DrawnOverlays) {
-        overlay_callbacks(root, |surface, count| {
-            if drawn.contains(surface) {
-                self.overlays.push((surface.clone(), count));
-            }
-        });
+    // Once KMS accepts a buffer only a real flip or teardown can retire it.
+    // Before that point, never submit pixels from a withdrawn role.
+    pub fn revoked(&mut self) -> Option<yambaru_render::Target> {
+        if !self.withdrawn {
+            return None;
+        }
+        let target = self.rendering?;
+        self.discard();
+        Some(target)
+    }
+
+    pub fn pace(&mut self, surface: &WlSurface, data: &SurfaceData) {
+        if let Some(last) = last_callback(data) {
+            self.callbacks.push((surface.clone(), last));
+        }
+    }
+
+    pub fn overlays(&mut self, state: &State, drawn: &super::render::DrawnOverlays) {
+        let mut overlay = |root| {
+            overlay_callbacks(root, |surface, last| {
+                if drawn.contains(surface) {
+                    self.callbacks.push((surface.clone(), last));
+                }
+            });
+        };
+        if let CursorImageStatus::Surface(cursor) = state.visible_cursor() {
+            overlay(cursor);
+        }
+        if let Some(icon) = state.drag_icon() {
+            overlay(icon);
+        }
     }
 }
 
-fn overlay_callbacks(root: &WlSurface, mut pending: impl FnMut(&WlSurface, usize)) {
-    with_surface_tree_downward(
+fn last_callback(data: &SurfaceData) -> Option<WlCallback> {
+    data.cached_state
+        .get::<SurfaceAttributes>()
+        .current()
+        .frame_callbacks
+        .last()
+        .cloned()
+}
+
+fn overlay_callbacks(root: &WlSurface, mut pending: impl FnMut(&WlSurface, WlCallback)) {
+    buffer::with_tree(
         root,
         (),
         |_, _, _| TraversalAction::DoChildren(()),
         |surface, data, _| {
-            let count = data
-                .cached_state
-                .get::<SurfaceAttributes>()
-                .current()
-                .frame_callbacks
-                .len();
-            if count != 0 {
-                pending(surface, count);
+            if let Some(last) = last_callback(data) {
+                pending(surface, last);
             }
         },
         |_, _, _| true,
     );
 }
 
-fn complete(surface: &WlSurface, count: usize, time: u32) {
-    if count == 0 || !surface.is_alive() {
+fn complete(surface: &WlSurface, last: &WlCallback, time: u32) {
+    if !surface.is_alive() || !last.is_alive() {
         return;
     }
     with_states(surface, |data| {
         let mut attrs = data.cached_state.get::<SurfaceAttributes>();
         let callbacks = &mut attrs.current().frame_callbacks;
-        for callback in callbacks.drain(..count) {
+        // Another head may already have drained any prefix, including all
+        // of it. A count would then incorrectly grant a newer commit's frame.
+        let Some(end) = callbacks.iter().position(|callback| callback == last) else {
+            return;
+        };
+        for callback in callbacks.drain(..=end) {
             callback.done(time);
         }
     });
@@ -89,17 +125,12 @@ fn bounds(data: &SurfaceData, origin: &Location) -> Option<Rectangle<i32, Logica
     if !super::subsurface::visible(data) {
         return None;
     }
-    let view = data
-        .data_map
-        .get::<RendererSurfaceStateUserData>()?
-        .lock()
-        .unwrap()
-        .view()?;
+    let view = buffer::view(data)?;
     Some(Rectangle::new(*origin + view.offset, view.dst))
 }
 
 fn tree(layers: &mut Vec<Layer>, window: &Window, root: &WlSurface, origin: Location) {
-    with_surface_tree_downward(
+    buffer::with_tree(
         root,
         origin,
         |_, data, origin| match bounds(data, origin) {
@@ -108,14 +139,21 @@ fn tree(layers: &mut Vec<Layer>, window: &Window, root: &WlSurface, origin: Loca
         },
         |surface, data, origin| {
             if let Some(bounds) = bounds(data, origin) {
-                let mut attrs = data.cached_state.get::<SurfaceAttributes>();
-                let current = attrs.current();
+                let input = match buffer::sample(data) {
+                    Some(sample) => sample.input,
+                    None => data
+                        .cached_state
+                        .get::<SurfaceAttributes>()
+                        .current()
+                        .input_region
+                        .clone(),
+                };
                 layers.push(Layer {
                     surface: surface.clone(),
                     bounds,
                     window: window.clone(),
-                    input: current.input_region.clone(),
-                    callbacks: current.frame_callbacks.len(),
+                    input,
+                    output: None,
                 });
             }
         },
@@ -148,7 +186,7 @@ impl State {
         // Cursor surfaces are drawn separately from the window layers. The
         // frame grant covers their entire tree, not just the cursor root.
         let mut found = false;
-        with_surface_tree_downward(
+        buffer::with_tree(
             cursor,
             (),
             |_, data, _| {
@@ -195,14 +233,18 @@ impl State {
                 })
             });
             for (popup, location) in popups.into_iter().rev() {
+                let offset = with_states(popup.wl_surface(), |data| {
+                    buffer::sample(data).map(|sample| sample.geometry.unwrap_or_default().loc)
+                })
+                .unwrap_or_else(|| popup.geometry().loc);
                 tree(
                     layers,
                     window,
                     popup.wl_surface(),
-                    origin + location - popup.geometry().loc,
+                    origin + location - offset,
                 );
             }
-            tree(layers, window, root, origin - window.geometry().loc);
+            tree(layers, window, root, origin - buffer::geometry(window).loc);
         }
     }
 
@@ -211,44 +253,61 @@ impl State {
         self.refocus();
     }
 
-    pub(super) fn stage(&mut self, bounds: Rectangle<i32, Logical>) {
-        Self::collect_layers(&self.space, &mut self.queued.layers);
-        self.queued
-            .layers
-            .retain(|layer| layer.bounds.overlaps(bounds));
+    pub(super) fn stage(&self, id: usize, bounds: Rectangle<i32, Logical>, queued: &mut Queued) {
+        queued.discard();
+        Self::collect_layers(&self.space, &mut queued.layers);
+        queued.layers.retain_mut(|layer| {
+            if !layer.bounds.overlaps(bounds) {
+                return false;
+            }
+            layer.output = Some(id);
+            if let Some(last) = with_states(&layer.surface, last_callback) {
+                queued.callbacks.push((layer.surface.clone(), last));
+            }
+            true
+        });
     }
 
-    pub(super) fn stage_overlays(&mut self, drawn: &super::render::DrawnOverlays) {
-        if let CursorImageStatus::Surface(cursor) = self.visible_cursor() {
-            let cursor = cursor.clone();
-            self.queued.overlay(&cursor, drawn);
-        }
-        if let Some(icon) = self.drag_icon().cloned() {
-            self.queued.overlay(&icon, drawn);
-        }
-    }
-
-    pub(super) fn flipped(&mut self, generation: u64, frame: u64) -> bool {
-        if self.queued.key != Some((generation, frame)) {
+    pub(super) fn flipped(&mut self, generation: u64, frame: u64, time: u32) -> bool {
+        let Some(head) = self
+            .heads
+            .iter_mut()
+            .find(|head| head.queued.key == Some((generation, frame)))
+        else {
             return false;
+        };
+        self.layers.retain(|layer| {
+            if layer.output.is_some_and(|id| id != head.id) {
+                return true;
+            }
+            if !head
+                .queued
+                .layers
+                .iter()
+                .any(|next| next.surface == layer.surface)
+            {
+                head.output.leave(&layer.surface);
+            }
+            false
+        });
+        for layer in &head.queued.layers {
+            head.output.enter(&layer.surface);
         }
-        let time = self.time();
-        mem::swap(&mut self.layers, &mut self.queued.layers);
-        for layer in &self.layers {
-            complete(&layer.surface, layer.callbacks, time);
+        self.layers.append(&mut head.queued.layers);
+        for (surface, last) in head.queued.callbacks.drain(..) {
+            complete(&surface, &last, time);
         }
-        for (surface, count) in &self.queued.overlays {
-            complete(surface, *count, time);
-        }
-        self.queued.discard();
+        head.queued.key = None;
         self.refocus();
         true
     }
 
     pub(super) fn layer_at(&self, location: Point<f64, Logical>) -> Option<&Layer> {
-        self.space.output_under(location).next()?;
+        let output = self.space.output_under(location).next()?;
+        let head = self.heads.iter().find(|head| head.output == *output)?;
         self.layers.iter().find(|layer| {
-            layer.bounds.to_f64().contains(location)
+            layer.output.is_none_or(|id| id == head.id)
+                && layer.bounds.to_f64().contains(location)
                 && layer.surface.is_alive()
                 && layer.input.as_ref().is_none_or(|region| {
                     region.contains((location - layer.bounds.loc.to_f64()).to_i32_floor())
@@ -261,8 +320,28 @@ impl State {
     }
 
     pub(super) fn retire_window(&mut self, window: &Window) {
-        self.layers.retain(|layer| layer.window != *window);
-        self.queued.layers.retain(|layer| layer.window != *window);
+        self.layers.retain(|layer| {
+            if layer.window != *window {
+                return true;
+            }
+            for head in &self.heads {
+                head.output.leave(&layer.surface);
+            }
+            false
+        });
+        for head in &mut self.heads {
+            let queued = &mut head.queued;
+            queued.layers.retain(|layer| {
+                if layer.window != *window {
+                    return true;
+                }
+                queued.withdrawn = true;
+                queued
+                    .callbacks
+                    .retain(|(surface, _)| surface != &layer.surface);
+                false
+            });
+        }
     }
 
     pub(super) fn retire_tree(&mut self, root: &WlSurface) {
@@ -275,8 +354,18 @@ impl State {
             |_, _, _| TraversalAction::DoChildren(()),
             |surface, _, _| {
                 self.layers.retain(|layer| layer.surface != *surface);
-                self.queued.layers.retain(|layer| layer.surface != *surface);
-                self.queued.overlays.retain(|(root, _)| root != surface);
+                for head in &mut self.heads {
+                    head.output.leave(surface);
+                    let queued = &mut head.queued;
+                    queued.layers.retain(|layer| {
+                        queued.withdrawn |= layer.surface == *surface;
+                        layer.surface != *surface
+                    });
+                    queued.callbacks.retain(|(root, _)| {
+                        queued.withdrawn |= root == surface;
+                        root != surface
+                    });
+                }
             },
             |_, _, _| true,
         );

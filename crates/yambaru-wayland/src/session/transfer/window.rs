@@ -156,7 +156,7 @@ impl State {
         {
             cell.set(None);
         }
-        let size = window.geometry().size;
+        let size = super::super::buffer::geometry(window).size;
         if has(anchor.edge, ResizeEdge::Left) {
             location.x = anchor.opposite.x - size.w;
         }

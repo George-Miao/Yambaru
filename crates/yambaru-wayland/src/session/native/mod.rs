@@ -2,14 +2,17 @@
 //! libinput can have queued work even after its descriptor stops being readable.
 
 use std::io;
+use std::rc::Rc;
 use std::task::{Context, Poll};
 
 use smithay::backend::renderer::pixman::PixmanRenderer;
 use smithay::output::{Mode, Output, PhysicalProperties, Subpixel};
 use smithay::wayland::pointer_gestures::PointerGesturesState;
-use yambaru_kms::{Display, Event};
+use smithay::reexports::wayland_protocols::wp::presentation_time::server::wp_presentation_feedback::Kind;
+use yambaru_kms::{Display, Event, OutputId};
+use yambaru_render::{DrmNode, Frame, Renderer};
 
-use super::{Session, State, server};
+use super::{Session, State, gpu::Pipeline, presentation::Stamp, server};
 use crate::native::{Config, Input, Pad, Stats};
 
 mod input;
@@ -18,10 +21,9 @@ mod present;
 #[cfg(test)]
 mod tests;
 
-const HEAD: usize = 0;
 const SCALE: f64 = 1.0;
 
-/// A borrowed observation of the single native SDR output.
+/// A borrowed observation of one connected native SDR output.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct NativeOutput<'a> {
     pub generation: u64,
@@ -39,7 +41,7 @@ pub struct NativeOutput<'a> {
 /// A point-in-time view of native devices and the shared Wayland seat.
 pub struct NativeStatus<'a> {
     pub active: bool,
-    pub output: Option<NativeOutput<'a>>,
+    screens: &'a [Screen],
     pub pointer: [f64; 2],
 
     /// Session-local identity of the keyboard-focused toplevel.
@@ -54,6 +56,20 @@ pub struct NativeStatus<'a> {
 }
 
 impl NativeStatus<'_> {
+    /// In connection order. The first connected head is primary.
+    pub fn outputs(&self) -> impl Iterator<Item = NativeOutput<'_>> {
+        self.screens.iter().map(|screen| NativeOutput {
+            generation: screen.mode.id.get(),
+            driver: &screen.mode.driver,
+            connector: &screen.mode.connector,
+            width: screen.mode.width,
+            height: screen.mode.height,
+            refresh_mhz: screen.mode.refresh_mhz,
+            scale: SCALE,
+            presented_frame: screen.presented,
+        })
+    }
+
     pub fn pads(&self) -> impl Iterator<Item = &Pad> {
         self.input.into_iter().flat_map(Input::pads)
     }
@@ -64,7 +80,10 @@ pub(super) struct Native {
     input: Option<Input>,
     display: Display,
     seat: Activation,
-    output: Option<Screen>,
+    screens: Vec<Screen>,
+    software: bool,
+    #[cfg(feature = "test-input")]
+    vkms_fixture: bool,
     next_frame: u64,
     pending_config: Option<Config>,
 }
@@ -80,6 +99,7 @@ struct Screen {
     mode: yambaru_kms::Output,
     head: Output,
     presented: Option<u64>,
+    dirty: bool,
 }
 
 impl Session {
@@ -105,10 +125,38 @@ impl Session {
             input: None,
             display,
             seat: Activation::Disabled,
-            output: None,
+            screens: Vec::new(),
+            software: false,
+            #[cfg(feature = "test-input")]
+            vkms_fixture: false,
             next_frame: 1,
             pending_config: Some(config),
         }));
+        Ok(session)
+    }
+
+    /// Exercise the native display controller with a pinned software GPU in
+    /// an isolated VKMS guest. No render node or timeline capability is used.
+    #[cfg(feature = "test-input")]
+    pub fn bind_vkms(
+        socket: &str,
+        config: Config,
+        renderer: Renderer,
+        binding: impl FnMut() + 'static,
+    ) -> io::Result<Self> {
+        let icd = std::env::var("VK_DRIVER_FILES").map_err(io::Error::other)?;
+        if std::env::var("YAMBARU_RENDER_KVM").as_deref() != Ok("1")
+            || std::env::var("YAMBARU_RENDER_VKMS").as_deref() != Ok("1")
+            || std::env::var("YAMBARU_LAVAPIPE").as_ref() != Ok(&icd)
+            || icd.contains(':')
+            || !icd.contains("lvp_icd")
+            || !renderer.device_name().contains("llvmpipe")
+        {
+            return Err(io::Error::other("VKMS fixture requires isolated Lavapipe"));
+        }
+        let mut session = Self::bind_native(socket, Some("vkms"), config, binding)?;
+        session.gpu = Some(Pipeline::new(&mut session.state, renderer, None)?);
+        session.native.as_mut().unwrap().vkms_fixture = true;
         Ok(session)
     }
 
@@ -131,16 +179,7 @@ impl Session {
         let input = native.input.as_ref();
         Some(NativeStatus {
             active: native.seat != Activation::Disabled,
-            output: native.output.as_ref().map(|screen| NativeOutput {
-                generation: screen.mode.id.get(),
-                driver: &screen.mode.driver,
-                connector: &screen.mode.connector,
-                width: screen.mode.width,
-                height: screen.mode.height,
-                refresh_mhz: screen.mode.refresh_mhz,
-                scale: SCALE,
-                presented_frame: screen.presented,
-            }),
+            screens: &native.screens,
             pointer: [pointer.x, pointer.y],
             focus: state.focus_id(),
             buttons_down: input.map_or(0, Input::buttons_down),
@@ -156,61 +195,77 @@ impl Session {
 impl Drop for Session {
     fn drop(&mut self) {
         if let Some(native) = &mut self.native {
-            native.suspend(&mut self.state);
+            native.suspend(&mut self.state, self.gpu.as_deref_mut());
         }
     }
 }
 
 impl Native {
     pub(super) fn poll_ready(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        if let Poll::Ready(result) = self.display.poll_ready(cx) {
-            return Poll::Ready(result);
-        }
-        if let Some(input) = &self.input {
-            return input.poll_ready(cx);
-        }
-        Poll::Pending
+        super::any_ready([
+            self.display.poll_ready(cx),
+            self.input
+                .as_ref()
+                .map_or(Poll::Pending, |input| input.poll_ready(cx)),
+        ])
     }
 
     pub(super) fn dispatch(
         &mut self,
         state: &mut State,
-        renderer: &mut PixmanRenderer,
+        gpu: &mut Option<Box<Pipeline>>,
     ) -> io::Result<()> {
+        let mut topology = false;
         for event in self.display.dispatch()? {
             match event {
                 Event::Enabled => self.seat = Activation::Enabling,
                 Event::Disabled => {
-                    self.suspend(state);
+                    self.suspend(state, gpu.as_deref_mut());
                     self.display.acknowledge_disable()?;
                 }
-                Event::Added(mode) => self.add(state, mode)?,
-                Event::Removed(id) => {
-                    if self
-                        .output
-                        .as_ref()
-                        .is_some_and(|screen| screen.mode.id == id)
-                    {
-                        self.remove(state);
-                    }
+                Event::Added(mode) => {
+                    self.add(state, gpu, mode)?;
+                    topology = true;
                 }
-                Event::Flipped { id, frame } => {
-                    if let Some(screen) = &mut self.output
-                        && screen.mode.id == id
-                        && state.flipped(id.get(), frame)
-                    {
+                Event::Removed(id) => {
+                    self.remove(state, gpu.as_deref_mut(), id);
+                    topology = true;
+                }
+                Event::Flipped { id, frame, stamp } => {
+                    let Some(screen) = self.screens.iter_mut().find(|s| s.mode.id == id) else {
+                        continue;
+                    };
+                    let mut flags = Kind::empty();
+                    flags.set(Kind::Vsync, stamp.vsync);
+                    flags.set(Kind::HwClock, stamp.hardware_clock);
+                    flags.set(Kind::HwCompletion, stamp.hardware_completion);
+                    let confirmed = match gpu {
+                        Some(gpu) => gpu.flipped(
+                            state,
+                            id.get(),
+                            frame,
+                            Stamp {
+                                time: stamp.time,
+                                sequence: stamp.sequence,
+                                flags,
+                            },
+                        ),
+                        None => state.flipped(id.get(), frame, stamp.time.as_millis() as u32),
+                    };
+                    if confirmed {
                         screen.presented = Some(frame);
                     }
                 }
             }
         }
-        let visible = self
-            .output
-            .as_ref()
-            .is_some_and(|screen| screen.presented.is_some());
-        // On startup with a connector, open input only when the first image
-        // is visible. With no connectors the enabled seat still tracks pads.
-        if self.seat == Activation::Enabling && (visible || self.output.is_none()) {
+        // A VT transition retires all heads together. Do not push every
+        // window onto a transient survivor while the batch is still changing.
+        if topology {
+            state.rehome_scanouts();
+        }
+        let visible = self.screens.iter().any(|screen| screen.presented.is_some());
+        // A seat with no connector still owns input and tracks device changes.
+        if self.seat == Activation::Enabling && (visible || self.screens.is_empty()) {
             self.enable()?;
         } else if visible && !state.keyboard_active {
             // Replug on a continuously enabled seat. Revoke any input queued
@@ -226,25 +281,55 @@ impl Native {
         if let Some(input) = &mut self.input {
             input.dispatch(|event| state.native_event(event))?;
         }
-        self.apply_config(state)?;
-        let Some(screen) = &self.output else {
-            return Ok(());
-        };
-        if !state.dirty || state.queued.key.is_some() {
-            return Ok(());
+        self.apply_config(state)
+    }
+
+    pub(super) fn paint(
+        &mut self,
+        state: &mut State,
+        renderer: &mut PixmanRenderer,
+    ) -> io::Result<()> {
+        if std::mem::take(&mut state.dirty) {
+            state.refresh();
+            for screen in &mut self.screens {
+                screen.dirty = true;
+            }
         }
-        let id = screen.mode.id;
-        let frame = self.next_frame;
-        let result = self.display.present(id, frame, |bytes, w, h, stride| {
-            state.draw_scanout(renderer, &screen.head, bytes, w, h, stride)
-        });
-        match state.submitted(id.get(), frame, result) {
-            Ok(true) => self.next_frame += 1,
-            Ok(false) => (),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => self.remove(state),
-            Err(error) => return Err(error),
+        for screen in &mut self.screens {
+            let id = screen.mode.id;
+            let index = id.get() as usize;
+            if !screen.dirty || state.head(index).queued.key.is_some() {
+                continue;
+            }
+            let frame = self.next_frame;
+            let result = self.display.present(id, frame, |bytes, w, h, stride| {
+                state.draw_scanout(renderer, &screen.head, bytes, w, h, stride)
+            });
+            if state.submitted(index, id.get(), frame, result)? {
+                screen.dirty = false;
+                self.next_frame += 1;
+            }
         }
         Ok(())
+    }
+
+    pub(super) fn present(&mut self, frame: &Frame) -> io::Result<bool> {
+        let screen = self
+            .screens
+            .iter()
+            .find(|s| s.mode.id.get() == frame.target.output)
+            .ok_or(io::ErrorKind::NotFound)?;
+        self.display
+            .present(screen.mode.id, frame.target.frame, |dst, w, h, stride| {
+                if frame.size() != [w as u32, h as u32] {
+                    return Err(io::Error::other("frame and scanout have different sizes"));
+                }
+                let stride = u32::try_from(stride).map_err(io::Error::other)?;
+                if !frame.copy_xrgb8888(dst, stride).map_err(io::Error::other)? {
+                    return Err(io::Error::other("incomplete frame at scanout"));
+                }
+                Ok(())
+            })
     }
 
     fn apply_config(&mut self, state: &State) -> io::Result<()> {
@@ -279,15 +364,61 @@ impl Native {
         Ok(())
     }
 
-    fn suspend(&mut self, state: &mut State) {
+    pub(super) fn suspend(&mut self, state: &mut State, mut gpu: Option<&mut Pipeline>) {
         if let Some(input) = &mut self.input {
             input.suspend(|event| state.native_event(event));
         }
         self.seat = Activation::Disabled;
-        self.remove(state);
+        while let Some(screen) = self.screens.last() {
+            self.remove(state, gpu.as_deref_mut(), screen.mode.id);
+        }
     }
 
-    fn add(&mut self, state: &mut State, mode: yambaru_kms::Output) -> io::Result<()> {
+    fn add(
+        &mut self,
+        state: &mut State,
+        gpu: &mut Option<Box<Pipeline>>,
+        mode: yambaru_kms::Output,
+    ) -> io::Result<()> {
+        let (major, minor) = mode.primary;
+        let node = DrmNode { major, minor };
+        #[cfg(feature = "test-input")]
+        let software_fixture = self.vkms_fixture && mode.driver == "vkms";
+        #[cfg(not(feature = "test-input"))]
+        let software_fixture = false;
+        if gpu.is_some() && !software_fixture {
+            // UUIDs as well as device numbers must match after a reprobe.
+            // Never migrate live client resources to a different device.
+            if !state
+                .buffers
+                .renderer()
+                .matches_node(node)
+                .map_err(io::Error::other)?
+            {
+                return Err(io::Error::other(
+                    "DRM device changed; restart the graphics session",
+                ));
+            }
+            if self.screens.is_empty() {
+                let device = self.display.open_render(mode.id)?.map(Rc::new);
+                state.buffers.set_device(&state.display, device);
+            }
+        } else if gpu.is_none() && !self.software {
+            // A zero-output session may already own Smithay SHM attachments.
+            // Never mix buffer owners or change the backend underneath them.
+            if !state.committed && mode.driver != "vkms" {
+                match Renderer::new(Some(node)) {
+                    Ok(renderer) => {
+                        let device = self.display.open_render(mode.id)?.map(Rc::new);
+                        *gpu = Some(Pipeline::new(state, renderer, device)?);
+                    }
+                    Err(error) => eprintln!(
+                        "Vulkan unavailable for DRM {major}:{minor}: {error}; using Pixman"
+                    ),
+                }
+            }
+            self.software = gpu.is_none();
+        }
         let output = Output::new(
             mode.connector.clone(),
             PhysicalProperties {
@@ -301,18 +432,45 @@ impl Native {
             size: (mode.width, mode.height).into(),
             refresh: i32::try_from(mode.refresh_mhz).map_err(io::Error::other)?,
         };
-        let head = state.map_output(HEAD, output, (0, 0).into(), SCALE, timing);
-        self.output = Some(Screen {
+        let id = mode.id.get() as usize;
+        // Reuse gaps left by departed heads without shifting any live output.
+        let mut x = 0_i32;
+        while let Some(screen) = self.screens.iter().find(|screen| {
+            let left = screen.head.current_location().x;
+            left < x.saturating_add(mode.width) && left + screen.mode.width > x
+        }) {
+            x = screen.head.current_location().x + screen.mode.width;
+        }
+        x.checked_add(mode.width)
+            .ok_or(io::ErrorKind::InvalidInput)?;
+        let head = state.map_output(id, output, (x, 0).into(), SCALE, timing);
+        if let Some(gpu) = gpu {
+            gpu.add(id, head.clone())?;
+        }
+        self.screens.push(Screen {
             mode,
             head,
             presented: None,
+            dirty: true,
         });
         state.dirty = true;
         Ok(())
     }
 
-    fn remove(&mut self, state: &mut State) {
-        if self.output.take().is_none() {
+    fn remove(&mut self, state: &mut State, gpu: Option<&mut Pipeline>, id: OutputId) {
+        let Some(index) = self.screens.iter().position(|s| s.mode.id == id) else {
+            return;
+        };
+        self.screens.remove(index);
+        let head = id.get() as usize;
+        if let Some(gpu) = gpu {
+            gpu.remove(head);
+            if self.screens.is_empty() {
+                state.buffers.set_device(&state.display, None);
+            }
+        }
+        if self.screens.iter().any(|screen| screen.presented.is_some()) {
+            state.remove_output(head);
             return;
         }
         // A hot-unplug revokes focus, not the seat. Keep draining libinput
@@ -322,6 +480,6 @@ impl Native {
         {
             input.cancel(|event| state.native_event(event));
         }
-        state.retire_scanout();
+        state.retire_scanout(head);
     }
 }

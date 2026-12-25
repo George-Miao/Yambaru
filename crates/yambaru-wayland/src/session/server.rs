@@ -75,6 +75,8 @@ pub(super) struct Server {
     requests: PollFd<OwnedFd>,
     listener: ListeningSocket,
     pub display: Display<State>,
+    #[cfg(feature = "test-input")]
+    pub next_key: Option<u64>,
 }
 
 impl Server {
@@ -85,6 +87,8 @@ impl Server {
             requests: PollFd::new(display.as_fd().try_clone_to_owned()?)?,
             listener,
             display,
+            #[cfg(feature = "test-input")]
+            next_key: None,
         })
     }
 
@@ -111,7 +115,14 @@ impl Server {
             let Some(stream) = self.listener.accept()? else {
                 break;
             };
-            self.connect(None, stream)?;
+            #[cfg(feature = "test-input")]
+            let key = self.next_key.as_mut().map(|next| {
+                *next += 1;
+                *next
+            });
+            #[cfg(not(feature = "test-input"))]
+            let key = None;
+            self.connect(key, stream)?;
         }
         // The system backend takes one nonblocking event-loop turn. Bytes
         // still in a client's socket keep the display fd readable, and

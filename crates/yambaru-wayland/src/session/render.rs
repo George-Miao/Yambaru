@@ -35,8 +35,9 @@ impl DrawnOverlays {
 }
 
 pub(super) struct Head {
-    id: usize,
-    output: Output,
+    pub id: usize,
+    pub output: Output,
+    pub queued: super::scene::Queued,
     global: GlobalId,
 }
 
@@ -47,6 +48,13 @@ pub(super) struct VirtualOutput {
 }
 
 impl State {
+    pub(super) fn head(&mut self, id: usize) -> &mut Head {
+        self.heads
+            .iter_mut()
+            .find(|head| head.id == id)
+            .expect("connected output")
+    }
+
     pub(super) fn virtual_output(
         &mut self,
         id: usize,
@@ -87,7 +95,11 @@ impl State {
             size: size.into(),
             refresh: 60_000,
         };
-        self.map_output(id, output, origin, scale, mode)
+        let output = self.map_output(id, output, origin, scale, mode);
+        if self.native {
+            self.rehome_scanouts();
+        }
+        output
     }
 
     pub(super) fn map_output(
@@ -106,12 +118,10 @@ impl State {
         );
         output.set_preferred(mode);
         self.space.map_output(&output, origin);
-        if self.native {
-            self.rehome_windows(self.space.output_geometry(&output).expect("mapped scanout"));
-        }
         self.heads.push(Head {
             id,
             output: output.clone(),
+            queued: super::scene::Queued::default(),
             global: output.create_global::<Self>(&self.display),
         });
         output
@@ -122,11 +132,25 @@ impl State {
             return;
         };
         let head = self.heads.remove(index);
+        self.layers.retain(|layer| {
+            if layer.output == Some(id) {
+                head.output.leave(&layer.surface);
+                false
+            } else {
+                true
+            }
+        });
         self.space.unmap_output(&head.output);
         self.space.refresh();
         self.display.remove_global::<Self>(head.global);
-        let fallback = self.space.outputs().next().map(Output::current_location);
-        if let Some(fallback) = fallback {
+        let fallback = self
+            .space
+            .outputs()
+            .next()
+            .and_then(|head| self.space.output_geometry(head));
+        if !self.native
+            && let Some(fallback) = fallback.map(|bounds| bounds.loc)
+        {
             for (window, origin) in &mut self.windows {
                 if self.space.output_under(origin.to_f64()).next().is_none() {
                     *origin = fallback;

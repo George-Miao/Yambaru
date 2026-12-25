@@ -1,0 +1,452 @@
+use std::future::poll_fn;
+use std::io::Write;
+use std::os::fd::AsFd;
+use std::os::unix::net::UnixStream;
+use std::task::Poll;
+use std::time::Duration;
+
+use compio::runtime::Runtime;
+use compio::time::{timeout, timeout_at};
+use wayland_client::protocol::{
+    wl_buffer, wl_callback, wl_compositor, wl_output, wl_region, wl_registry, wl_shm, wl_shm_pool,
+    wl_subcompositor, wl_subsurface, wl_surface,
+};
+use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, delegate_noop};
+use wayland_protocols::wp::presentation_time::client::{wp_presentation, wp_presentation_feedback};
+use wayland_protocols::wp::viewporter::client::{wp_viewport, wp_viewporter};
+use wayland_server::ListeningSocket;
+use yambaru_render::{Renderer, Target};
+
+use super::super::{Session, TestInput, any_ready, presentation::Wake, tests::attach};
+
+#[test]
+fn continuous_input_and_retirement_do_not_starve_later_fences() {
+    Runtime::new().unwrap().block_on(async {
+        let (a, mut retiring) = UnixStream::pair().unwrap();
+        let (b, mut active) = UnixStream::pair().unwrap();
+        let watches = [Wake::new(a.as_fd()).unwrap(), Wake::new(b.as_fd()).unwrap()];
+        retiring.write_all(&[1]).unwrap();
+        let mut armed = false;
+        let mut ready = [false; 2];
+        let progress = poll_fn(|cx| {
+            let seat = std::iter::once(Poll::Ready(Ok(())));
+            let outputs = std::iter::once_with(|| {
+                any_ready(watches.iter().enumerate().map(|(id, wake)| {
+                    let poll = wake.poll_ready(cx);
+                    ready[id] = matches!(poll, Poll::Ready(Ok(())));
+                    poll
+                }))
+            });
+            assert!(matches!(
+                any_ready(seat.chain(outputs)),
+                Poll::Ready(Ok(()))
+            ));
+            if ready[0] && !armed {
+                assert!(!ready[1]);
+                active.write_all(&[2]).unwrap();
+                armed = true;
+            }
+            if ready[1] {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
+        });
+        timeout(Duration::from_secs(2), progress).await.unwrap();
+        assert_eq!(ready, [true, true]);
+    });
+}
+
+#[derive(Default)]
+struct Client {
+    compositor: Option<wl_compositor::WlCompositor>,
+    shm: Option<wl_shm::WlShm>,
+    sub: Option<wl_subcompositor::WlSubcompositor>,
+    viewporter: Option<wp_viewporter::WpViewporter>,
+    presentation: Option<wp_presentation::WpPresentation>,
+    feedback: Vec<(u32, Option<u32>)>,
+    done: Vec<(u32, u32)>,
+}
+
+impl Dispatch<wl_registry::WlRegistry, ()> for Client {
+    fn event(
+        state: &mut Self,
+        reg: &wl_registry::WlRegistry,
+        event: wl_registry::Event,
+        _: &(),
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        if let wl_registry::Event::Global {
+            name, interface, ..
+        } = event
+        {
+            match interface.as_str() {
+                "wl_compositor" => state.compositor = Some(reg.bind(name, 4, qh, ())),
+                "wl_shm" => state.shm = Some(reg.bind(name, 1, qh, ())),
+                "wl_subcompositor" => state.sub = Some(reg.bind(name, 1, qh, ())),
+                "wp_viewporter" => state.viewporter = Some(reg.bind(name, 1, qh, ())),
+                "wp_presentation" => state.presentation = Some(reg.bind(name, 1, qh, ())),
+                _ => (),
+            }
+        }
+    }
+}
+
+impl Dispatch<wl_callback::WlCallback, u32> for Client {
+    fn event(
+        state: &mut Self,
+        _: &wl_callback::WlCallback,
+        event: wl_callback::Event,
+        id: &u32,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wl_callback::Event::Done { callback_data } = event {
+            state.done.push((*id, callback_data));
+        }
+    }
+}
+
+impl Dispatch<wp_presentation_feedback::WpPresentationFeedback, u32> for Client {
+    fn event(
+        state: &mut Self,
+        _: &wp_presentation_feedback::WpPresentationFeedback,
+        event: wp_presentation_feedback::Event,
+        id: &u32,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        use wp_presentation_feedback::Event;
+        match event {
+            Event::Presented { seq_lo, .. } => state.feedback.push((*id, Some(seq_lo))),
+            Event::Discarded => state.feedback.push((*id, None)),
+            _ => (),
+        }
+    }
+}
+
+delegate_noop!(Client: ignore wp_presentation::WpPresentation);
+delegate_noop!(Client: ignore wl_region::WlRegion);
+delegate_noop!(Client: ignore wl_compositor::WlCompositor);
+delegate_noop!(Client: ignore wl_surface::WlSurface);
+delegate_noop!(Client: ignore wl_subcompositor::WlSubcompositor);
+delegate_noop!(Client: ignore wl_subsurface::WlSubsurface);
+delegate_noop!(Client: ignore wl_shm::WlShm);
+delegate_noop!(Client: ignore wl_shm_pool::WlShmPool);
+delegate_noop!(Client: ignore wl_buffer::WlBuffer);
+delegate_noop!(Client: ignore wp_viewporter::WpViewporter);
+delegate_noop!(Client: ignore wp_viewport::WpViewport);
+
+fn sync(
+    session: &mut Session,
+    conn: &Connection,
+    queue: &mut EventQueue<Client>,
+    client: &mut Client,
+) -> Vec<(u32, u32)> {
+    conn.display().sync(&queue.handle(), 0);
+    conn.flush().unwrap();
+    session.dispatch().unwrap();
+    queue.prepare_read().unwrap().read().unwrap();
+    queue.dispatch_pending(client).unwrap();
+    assert_eq!(client.done.pop().unwrap().0, 0);
+    std::mem::take(&mut client.done)
+}
+
+async fn wait(session: &mut Session, id: usize) -> Target {
+    loop {
+        session.dispatch().unwrap();
+        if let Some(frame) = session.gpu_frame(id) {
+            return frame.target;
+        }
+        if let Some(deadline) = session.deadline() {
+            if let Ok(result) = timeout_at(deadline, session.ready()).await {
+                result.unwrap();
+            }
+        } else {
+            session.ready().await.unwrap();
+        }
+    }
+}
+
+fn pixel(session: &Session, id: usize, x: u32, y: u32) -> [u8; 4] {
+    session.submission(id, x, y).unwrap().1
+}
+
+#[test]
+#[ignore = "requires isolated Lavapipe"]
+fn hidden_feedback_waits_for_reveal_or_supersession_without_stalling_callbacks() {
+    let icd = std::env::var("VK_DRIVER_FILES").unwrap();
+    assert!(icd.contains("lvp_icd") && !icd.contains(':'));
+    Runtime::new().unwrap().block_on(async {
+        timeout(Duration::from_secs(4), overlap()).await.unwrap();
+    });
+}
+
+async fn overlap() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = ListeningSocket::bind_absolute(dir.path().join("overlap")).unwrap();
+    let mut session = Session::create(socket, "seat0", || {}).unwrap();
+    let renderer = Renderer::new(None).unwrap();
+    assert!(renderer.device_name().contains("llvmpipe"));
+    session.enable_gpu(renderer, None).unwrap();
+    let output = session.state.output(0, (0, 0).into(), 1.5, (96, 96));
+    session.add_gpu_output(0, output).unwrap();
+    let mut file = tempfile::tempfile().unwrap();
+    file.write_all(&[0x40; 16384]).unwrap();
+    let (conn, _, _, root) = attach(&mut session, &file);
+    let mut client = Client::default();
+    let mut queue = conn.new_event_queue();
+    let qh = queue.handle();
+    conn.display().get_registry(&qh, ());
+    sync(&mut session, &conn, &mut queue, &mut client);
+    let initial = wait(&mut session, 0).await;
+    session.input(TestInput::Position {
+        client: 1,
+        surface: root.id().protocol_id(),
+        x: 32,
+        y: 0,
+    });
+    let compositor = client.compositor.clone().unwrap();
+    let front = compositor.create_surface(&qh, ());
+    let sub = client
+        .sub
+        .as_ref()
+        .unwrap()
+        .get_subsurface(&front, &root, &qh, ());
+    let viewport = client
+        .viewporter
+        .as_ref()
+        .unwrap()
+        .get_viewport(&front, &qh, ());
+    let requests = client.presentation.clone().unwrap();
+    let mut pixels = tempfile::tempfile().unwrap();
+    pixels.write_all(&[0xff; 8192]).unwrap();
+    pixels.write_all(&[0; 8192]).unwrap();
+    // The last row of transparent pixels becomes the first of a 32-row
+    // ARGB buffer, exposing the rightmost column after the rotation.
+    pixels.write_all(&[0xff; 31 * 256]).unwrap();
+    let pool = client
+        .shm
+        .as_ref()
+        .unwrap()
+        .create_pool(pixels.as_fd(), 16384 + 31 * 256, &qh, ());
+    let make = |offset, format| pool.create_buffer(offset, 64, 32, 256, format, &qh, ());
+    let xrgb = make(0, wl_shm::Format::Xrgb8888);
+    let alpha = make(0, wl_shm::Format::Argb8888);
+    let transparent = make(8192, wl_shm::Format::Argb8888);
+    let strip = make(16384 - 256, wl_shm::Format::Argb8888);
+
+    // Only the left half of the rear surface intersects this output. A
+    // rotated child covers precisely that part, including the last column.
+    front.set_buffer_transform(wl_output::Transform::_90);
+    viewport.set_destination(32, 64);
+    front.attach(Some(&xrgb), 0, 0);
+    requests.feedback(&front, &qh, 1);
+    front.commit();
+    root.frame(&qh, 2);
+    requests.feedback(&root, &qh, 2);
+    root.commit();
+    conn.flush().unwrap();
+    assert!(session.flip(initial, Duration::ZERO, 0));
+    let target = wait(&mut session, 0).await;
+    assert_eq!(pixel(&session, 0, 95, 20), [255; 4]);
+    assert!(session.flip(target, Duration::from_millis(100), 1));
+    assert_eq!(
+        sync(&mut session, &conn, &mut queue, &mut client),
+        [(2, 100)]
+    );
+    assert_eq!(client.feedback, [(1, Some(1))]);
+
+    requests.feedback(&root, &qh, 3);
+    root.commit();
+    conn.flush().unwrap();
+    let target = wait(&mut session, 0).await;
+    assert!(session.flip(target, Duration::from_millis(120), 2));
+    sync(&mut session, &conn, &mut queue, &mut client);
+    assert_eq!(client.feedback, [(1, Some(1)), (2, None)]);
+
+    // Only the covering child changes; the unchanged rear commit is
+    // presented on the first flip that exposes even a narrow strip.
+    sub.set_desync();
+    viewport.set_destination(31, 64);
+    front.commit();
+    conn.flush().unwrap();
+    let target = wait(&mut session, 0).await;
+    assert_eq!(pixel(&session, 0, 95, 20), [64, 64, 64, 255]);
+    assert!(session.flip(target, Duration::from_millis(140), 3));
+    sync(&mut session, &conn, &mut queue, &mut client);
+    assert_eq!(client.feedback, [(1, Some(1)), (2, None), (3, Some(3))]);
+    client.feedback.clear();
+
+    // ARGB alone makes no promise of coverage.
+    sub.set_sync();
+    viewport.set_destination(32, 64);
+    front.attach(Some(&transparent), 0, 0);
+    front.commit();
+    requests.feedback(&root, &qh, 4);
+    root.commit();
+    conn.flush().unwrap();
+    let target = wait(&mut session, 0).await;
+    assert_eq!(pixel(&session, 0, 95, 20), [64, 64, 64, 255]);
+    assert!(session.flip(target, Duration::from_millis(160), 4));
+    sync(&mut session, &conn, &mut queue, &mut client);
+    assert_eq!(client.feedback, [(4, Some(4))]);
+
+    // A committed opacity guarantee does cover ARGB. Opening a hole in
+    // that region on a later child-only commit restores eligibility.
+    let region = compositor.create_region(&qh, ());
+    region.add(0, 0, 16, 64);
+    region.add(16, 0, 16, 64);
+    front.set_opaque_region(Some(&region));
+    front.attach(Some(&alpha), 0, 0);
+    front.commit();
+    requests.feedback(&root, &qh, 5);
+    root.commit();
+    conn.flush().unwrap();
+    let target = wait(&mut session, 0).await;
+    assert!(session.flip(target, Duration::from_millis(180), 5));
+    sync(&mut session, &conn, &mut queue, &mut client);
+    assert_eq!(client.feedback, [(4, Some(4))]);
+
+    sub.set_desync();
+    region.subtract(31, 0, 1, 64);
+    front.attach(Some(&strip), 0, 0);
+    front.set_opaque_region(Some(&region));
+    front.commit();
+    conn.flush().unwrap();
+    let target = wait(&mut session, 0).await;
+    assert_eq!(pixel(&session, 0, 95, 20), [64, 64, 64, 255]);
+    assert!(session.flip(target, Duration::from_millis(200), 6));
+    sync(&mut session, &conn, &mut queue, &mut client);
+    assert_eq!(client.feedback, [(4, Some(4)), (5, Some(6))]);
+    session.drain().await.unwrap();
+}
+
+#[test]
+#[ignore = "requires isolated Lavapipe"]
+fn straddling_commits_keep_per_head_pixels_hits_and_callback_watermarks() {
+    let icd = std::env::var("VK_DRIVER_FILES").unwrap();
+    assert!(icd.contains("lvp_icd") && !icd.contains(':'));
+    Runtime::new().unwrap().block_on(async {
+        timeout(Duration::from_secs(4), exercise()).await.unwrap();
+    });
+}
+
+async fn exercise() {
+    let dir = tempfile::tempdir().unwrap();
+    let listener = ListeningSocket::bind_absolute(dir.path().join("gpu")).unwrap();
+    let mut session = Session::create(listener, "seat0", || {}).unwrap();
+    let renderer = Renderer::new(None).unwrap();
+    assert!(renderer.device_name().contains("llvmpipe"));
+    session.enable_gpu(renderer, None).unwrap();
+    for (id, x, scale, size) in [(0, 0, 1.0, 64), (1, 64, 1.5, 96)] {
+        let output = session.state.output(id, (x, 0).into(), scale, (size, size));
+        session.add_gpu_output(id, output).unwrap();
+    }
+    let file = tempfile::tempfile().unwrap();
+    file.set_len(16384).unwrap();
+    let (conn, _, _, root) = attach(&mut session, &file);
+    let mut client = Client::default();
+    let mut queue = conn.new_event_queue();
+    let qh = queue.handle();
+    conn.display().get_registry(&qh, ());
+    assert!(sync(&mut session, &conn, &mut queue, &mut client).is_empty());
+    // The two initial blank frames are still held. Map a child crossing the
+    // seam with a non-square crop in *transformed* surface coordinates.
+    let child = client.compositor.as_ref().unwrap().create_surface(&qh, ());
+    let sub = client
+        .sub
+        .as_ref()
+        .unwrap()
+        .get_subsurface(&child, &root, &qh, ());
+    sub.set_position(24, 4);
+    let viewport = client
+        .viewporter
+        .as_ref()
+        .unwrap()
+        .get_viewport(&child, &qh, ());
+    viewport.set_source(1.0, 0.0, 1.0, 2.0);
+    viewport.set_destination(16, 16);
+    let mut pixels = tempfile::tempfile().unwrap();
+    let red = [0, 0, 255, 255];
+    let green = [0, 255, 0, 255];
+    let blue = [255, 0, 0, 255];
+    pixels
+        .write_all(&[red, green, blue, blue, blue, blue].concat())
+        .unwrap();
+    let pool = client
+        .shm
+        .as_ref()
+        .unwrap()
+        .create_pool(pixels.as_fd(), 24, &qh, ());
+    let buffer = pool.create_buffer(0, 3, 2, 12, wl_shm::Format::Xrgb8888, &qh, ());
+    child.set_buffer_transform(wl_output::Transform::_90);
+    child.attach(Some(&buffer), 0, 0);
+    child.commit();
+    root.frame(&qh, 1);
+    root.commit();
+    conn.flush().unwrap();
+    session.input(TestInput::Position {
+        client: 1,
+        surface: root.id().protocol_id(),
+        x: 32,
+        y: 0,
+    });
+    for id in [0, 1] {
+        let initial = wait(&mut session, id).await;
+        assert!(session.flip(initial, Duration::ZERO, 0));
+    }
+    let left = wait(&mut session, 0).await;
+    let right = wait(&mut session, 1).await;
+    assert_eq!(pixel(&session, 0, 60, 6), red);
+    assert_eq!(pixel(&session, 1, 6, 24), green);
+    assert_eq!(pixel(&session, 0, 32, 32), [255; 4]);
+    assert!(session.state.layer_at((60.0, 6.0).into()).is_none());
+    assert!(session.flip(left, Duration::from_millis(100), 1));
+    assert!(session.state.layer_at((60.0, 6.0).into()).is_some());
+    assert!(session.state.layer_at((68.0, 6.0).into()).is_none());
+    assert_eq!(
+        sync(&mut session, &conn, &mut queue, &mut client),
+        [(1, 100)]
+    );
+
+    // A late flip of the same commit must not consume callback 2 merely
+    // because its old prefix length was also one.
+    sub.set_position(0, 4);
+    root.frame(&qh, 2);
+    root.commit();
+    assert!(sync(&mut session, &conn, &mut queue, &mut client).is_empty());
+    assert!(session.flip(right, Duration::from_millis(120), 2));
+    let hit = session.state.layer_at((68.0, 6.0).into()).unwrap();
+    assert_eq!(
+        wayland_server::Resource::id(&hit.surface).protocol_id(),
+        child.id().protocol_id()
+    );
+    assert!(sync(&mut session, &conn, &mut queue, &mut client).is_empty());
+    let next = wait(&mut session, 0).await;
+    assert_eq!(pixel(&session, 0, 36, 6), red);
+    assert!(session.flip(next, Duration::from_millis(130), 3));
+    assert_eq!(
+        sync(&mut session, &conn, &mut queue, &mut client),
+        [(2, 130)]
+    );
+
+    let old = wait(&mut session, 1).await;
+    session.input(TestInput::RemoveOutput(1));
+    let output = session.state.output(1, (64, 0).into(), 1.0, (64, 64));
+    session.add_gpu_output(1, output).unwrap();
+    let new = wait(&mut session, 1).await;
+    assert_ne!(old.generation, new.generation);
+    assert!(!session.flip(old, Duration::from_millis(140), 4));
+    assert!(session.state.layer_at((68.0, 6.0).into()).is_none());
+    assert!(session.flip(new, Duration::from_millis(160), 5));
+    assert!(session.state.layer_at((68.0, 6.0).into()).is_some());
+    session.input(TestInput::Motion(80.0, 20.0, 1));
+    session.dispatch().unwrap();
+    session.input(TestInput::RemoveOutput(0));
+    session.input(TestInput::RemoveOutput(1));
+    session.drain().await.unwrap();
+    assert_eq!(session.deadline(), None);
+    assert!(session.gpu.as_ref().unwrap().retiring.is_empty());
+}
