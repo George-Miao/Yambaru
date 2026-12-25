@@ -18,6 +18,7 @@ pub struct Client {
 #[derive(Debug)]
 enum Phase {
     First(UnixStream),
+    Resync(UnixStream, Snapshot),
     Live(UnixStream, Snapshot),
     Done,
 }
@@ -39,13 +40,14 @@ impl Client {
     /// Dropping a pending read retires this client to avoid reusing a partial frame.
     pub async fn next(&mut self) -> io::Result<Option<Reply>> {
         loop {
-            let (stream, cursor) = match std::mem::replace(&mut self.phase, Phase::Done) {
-                Phase::First(stream) => (stream, None),
-                Phase::Live(stream, last) => (stream, Some(last)),
+            let (stream, floor, live) = match std::mem::replace(&mut self.phase, Phase::Done) {
+                Phase::First(stream) => (stream, None, false),
+                Phase::Resync(stream, last) => (stream, Some(last), false),
+                Phase::Live(stream, last) => (stream, Some(last), true),
                 Phase::Done => return Ok(None),
             };
-            let Some(reply) = receive::<Reply>(&stream).await? else {
-                if cursor.is_some() {
+            let Some(reply) = receive(&stream).await? else {
+                if live {
                     return Ok(None);
                 }
                 return Err(io::Error::new(
@@ -59,7 +61,7 @@ impl Client {
                     "mismatched IPC reply",
                 ));
             }
-            match (cursor, self.request.command, &reply.result) {
+            match (floor, self.request.command, &reply.result) {
                 (_, _, Outcome::Error { .. })
                 | (None, Command::Version, Outcome::Version { .. })
                 | (None, Command::Snapshot, Outcome::Snapshot(_))
@@ -72,7 +74,7 @@ impl Client {
                 {
                     self.phase = Phase::Live(stream, *state);
                 }
-                (Some(last), Command::Subscribe, Outcome::Delta(change)) => {
+                (Some(last), Command::Subscribe, Outcome::Delta(change)) if live => {
                     let state = change.state;
                     if state.epoch != last.epoch
                         || last.revision.checked_add(1) != Some(state.revision)
@@ -80,7 +82,7 @@ impl Client {
                         self.request.epoch = Some(last.epoch);
                         self.request.expected_revision = None;
                         drop(stream);
-                        self.phase = Phase::First(connect(&self.path, self.request).await?);
+                        self.phase = Phase::Resync(connect(&self.path, self.request).await?, last);
                         continue;
                     }
                     self.phase = Phase::Live(stream, state);
@@ -116,7 +118,61 @@ mod tests {
     use futures_util::future::join;
 
     use super::*;
-    use crate::Server;
+    use crate::{Handle, Server};
+
+    #[test]
+    fn resubscription_rejects_an_older_snapshot_from_the_same_epoch() {
+        Runtime::new().unwrap().block_on(async {
+            let dir = tempfile::Builder::new()
+                .permissions(Permissions::from_mode(0o700))
+                .tempdir()
+                .unwrap();
+            let path = dir.path().join("session");
+            let old = Handle::new(7, 16);
+            let server = Server::bind_session(&path, old.clone()).unwrap();
+            for _ in 0..10 {
+                old.binding();
+            }
+            let (stop, shutdown) = oneshot::channel();
+            let run = server.run(async { shutdown.await.unwrap() });
+            let check = async {
+                let mut events = Client::send(&path, Request::new(2, Command::Subscribe))
+                    .await
+                    .unwrap();
+                let first = events.next().await.unwrap().unwrap();
+                assert!(matches!(first.result, Outcome::Snapshot(s) if s.revision == 10));
+                old.binding();
+                let Phase::Live(stream, _) = &events.phase else {
+                    panic!("expected an active subscription");
+                };
+                let missed = receive(stream).await.unwrap().unwrap();
+                assert!(matches!(missed.result, Outcome::Delta(c) if c.state.revision == 11));
+
+                // Redirect only the reconnect to another real listener, whose
+                // state in this epoch is older than the last delivered snapshot.
+                std::fs::remove_file(&path).unwrap();
+                let behind = Handle::new(7, 16);
+                for _ in 0..9 {
+                    behind.binding();
+                }
+                let replacement = Server::bind_session(&path, behind).unwrap();
+                old.binding();
+                let (end, done) = oneshot::channel();
+                let read = async {
+                    let err = events.next().await.unwrap_err();
+                    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+                    end.send(()).unwrap();
+                };
+                let (result, ()) = join(replacement.run(async { done.await.unwrap() }), read).await;
+                result.unwrap();
+                stop.send(()).unwrap();
+            };
+            let (result, ()) = timeout(Duration::from_secs(3), join(run, check))
+                .await
+                .unwrap();
+            result.unwrap();
+        });
+    }
 
     #[test]
     fn missing_wire_delta_resubscribes_without_replaying_an_action() {
@@ -143,7 +199,7 @@ mod tests {
                 let Phase::Live(stream, _) = &events.phase else {
                     panic!("expected an active subscription");
                 };
-                let missed = receive::<Reply>(stream).await.unwrap().unwrap();
+                let missed = receive(stream).await.unwrap().unwrap();
                 assert!(matches!(missed.result, Outcome::Delta(c) if c.state.revision == 1));
                 handle.binding();
                 let reset = events.next().await.unwrap().unwrap();

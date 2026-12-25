@@ -3,7 +3,6 @@ use std::io;
 use compio::buf::{BufResult, IntoInner, IoBuf};
 use compio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use compio::net::UnixStream;
-use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 pub const VERSION: u32 = 1;
@@ -113,7 +112,38 @@ impl Reply {
     }
 }
 
-pub(crate) async fn receive<T: DeserializeOwned>(mut stream: &UnixStream) -> io::Result<Option<T>> {
+#[derive(Deserialize)]
+struct Envelope {
+    version: u32,
+    id: u64,
+}
+
+pub(crate) enum Incoming {
+    Request(Request),
+    Unsupported(u64),
+}
+
+pub(crate) async fn incoming(stream: &UnixStream) -> io::Result<Option<Incoming>> {
+    let Some(body) = frame(stream).await? else {
+        return Ok(None);
+    };
+    // Version negotiation only relies on the stable envelope. Never apply
+    // version 1's payload schema to an incompatible client's command.
+    let envelope: Envelope = serde_json::from_slice(&body)?;
+    if envelope.version != VERSION {
+        return Ok(Some(Incoming::Unsupported(envelope.id)));
+    }
+    Ok(Some(Incoming::Request(serde_json::from_slice(&body)?)))
+}
+
+pub(crate) async fn receive(stream: &UnixStream) -> io::Result<Option<Reply>> {
+    let Some(body) = frame(stream).await? else {
+        return Ok(None);
+    };
+    Ok(Some(serde_json::from_slice(&body)?))
+}
+
+async fn frame(mut stream: &UnixStream) -> io::Result<Option<Vec<u8>>> {
     let BufResult(n, mut header) = stream.read([0_u8; 4]).await;
     let n = n?;
     if n == 0 {
@@ -134,7 +164,7 @@ pub(crate) async fn receive<T: DeserializeOwned>(mut stream: &UnixStream) -> io:
     let body = Vec::<u8>::with_capacity(len).slice(..len);
     let BufResult(result, body) = stream.read_exact(body).await;
     result?;
-    Ok(Some(serde_json::from_slice(&body)?))
+    Ok(Some(body.into_inner()))
 }
 
 pub(crate) async fn send(mut stream: &UnixStream, value: &impl Serialize) -> io::Result<()> {

@@ -4,7 +4,7 @@ use std::rc::Rc;
 
 use local_event::Event;
 
-use crate::{Change, Command, Failure, Outcome, Reply, Request, Snapshot, Source, VERSION};
+use crate::{Change, Command, Failure, Outcome, Reply, Request, Snapshot, Source};
 
 /// Counts authenticated requests accepted into the inbox. Settlement is the
 /// final decision, not delivery over a socket that may already have closed.
@@ -78,9 +78,6 @@ impl Handle {
         let reject = |error| Reply::error(request.id, error);
         if self.0.closed.get() {
             return reject(Failure::Cancelled);
-        }
-        if request.version != VERSION {
-            return reject(Failure::UnsupportedVersion);
         }
         if request.epoch.is_some_and(|epoch| epoch != current.epoch) {
             return reject(Failure::StaleEpoch);

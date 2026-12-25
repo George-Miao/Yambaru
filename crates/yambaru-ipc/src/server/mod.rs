@@ -20,8 +20,8 @@ use futures_util::{StreamExt, TryStreamExt, stream};
 
 use self::inbox::Inbox;
 use crate::endpoint::{Endpoint, peer, socket_path};
-use crate::protocol::{receive, send};
-use crate::{Command, Failure, Handle, Outcome, Reply, Request, Source};
+use crate::protocol::{Incoming, incoming, send};
+use crate::{Command, Failure, Handle, Outcome, Reply, Source};
 
 const TURN: usize = 16;
 const DEADLINE: Duration = Duration::from_secs(10);
@@ -44,9 +44,13 @@ impl Server {
     /// Bind a fresh socket in a private directory. Never remove a predecessor.
     pub fn bind_at(path: impl AsRef<Path>) -> io::Result<Self> {
         let epoch = getrandom::u64().map_err(|e| io::Error::other(e.to_string()))?;
+        Self::bind_session(path.as_ref(), Handle::new(epoch, 64))
+    }
+
+    pub(crate) fn bind_session(path: &Path, handle: Handle) -> io::Result<Self> {
         Ok(Self {
-            endpoint: Endpoint::bind(path.as_ref())?,
-            handle: Handle::new(epoch, 64),
+            endpoint: Endpoint::bind(path)?,
+            handle,
             slots: 64,
             jobs: 32,
         })
@@ -122,37 +126,50 @@ impl Server {
     ) -> io::Result<()> {
         let cred = peer(&stream)?;
         let Some(_job) = Active::acquire(&self.handle, self.jobs) else {
-            if let Ok(Ok(Some(request))) =
-                timeout(Duration::from_secs(1), receive::<Request>(&stream)).await
+            if let Ok(Ok(Some(message))) = timeout(Duration::from_secs(1), incoming(&stream)).await
             {
-                send(&stream, &Reply::error(request.id, Failure::Busy)).await?;
+                let reply = match message {
+                    Incoming::Request(request) => Reply::error(request.id, Failure::Busy),
+                    Incoming::Unsupported(id) => Reply::error(id, Failure::UnsupportedVersion),
+                };
+                send(&stream, &reply).await?;
             }
             return Ok(());
         };
         loop {
-            let read = timeout(DEADLINE, receive::<Request>(&stream));
+            let read = timeout(DEADLINE, incoming(&stream));
             let Either::Right((result, _)) = select(pin!(stop.clone().wait()), pin!(read)).await
             else {
                 return Ok(());
             };
-            let Ok(Ok(Some(request))) = result else {
+            let Ok(Ok(Some(message))) = result else {
                 return Ok(());
             };
-            let source = Source::Ipc {
-                pid: cred.pid.as_raw_pid() as u32,
-                request_id: request.id,
+            let (reply, subscribe) = match message {
+                Incoming::Request(request) => {
+                    let source = Source::Ipc {
+                        pid: cred.pid.as_raw_pid() as u32,
+                        request_id: request.id,
+                    };
+                    (
+                        inbox.request(request, source).await,
+                        request.command == Command::Subscribe,
+                    )
+                }
+                Incoming::Unsupported(id) => {
+                    turn.permit().await;
+                    (Reply::error(id, Failure::UnsupportedVersion), false)
+                }
             };
-            let reply = inbox.request(request, source).await;
             timeout(DEADLINE, send(&stream, &reply))
                 .await
                 .map_err(|_| io::ErrorKind::TimedOut)??;
-            if let (Command::Subscribe, Outcome::Snapshot(state)) = (request.command, &reply.result)
-            {
+            if subscribe && let Outcome::Snapshot(state) = &reply.result {
                 // Watch for EOF even while no changes are being published.
                 let mut reader = &stream;
                 let peer_closed = pin!(reader.read_u8());
                 let cancelled = pin!(stop.clone().wait());
-                let events = self.publish(&stream, request.id, state.revision, turn);
+                let events = self.publish(&stream, reply.id, state.revision, turn);
                 let ended = select(cancelled, peer_closed);
                 return match select(ended, pin!(events)).await {
                     Either::Left(_) => Ok(()),

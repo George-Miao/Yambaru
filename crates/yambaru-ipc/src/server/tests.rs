@@ -9,7 +9,7 @@ use futures_channel::oneshot;
 use futures_util::future::join;
 
 use super::*;
-use crate::{Client, Stats};
+use crate::{Client, Request, Stats};
 
 fn private_dir() -> tempfile::TempDir {
     tempfile::Builder::new()

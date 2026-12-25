@@ -73,6 +73,9 @@ fn fragmented_and_invalid_frames_do_not_stall_other_connections_or_mutate_state(
             drop(aborted);
             let mut control = UnixStream::connect(&path).await.unwrap();
             let mut requests = frame(br#"{"version":2,"id":5,"command":"test-action"}"#);
+            requests.extend(frame(
+                br#"{"command":"next-action","new-field":[1,2],"id":19,"version":2}"#,
+            ));
             let stale = serde_json::json!({
                 "version": 1, "id": 6, "command": "test-action", "epoch": !handle.snapshot().epoch,
             });
@@ -80,6 +83,9 @@ fn fragmented_and_invalid_frames_do_not_stall_other_connections_or_mutate_state(
             requests.extend(frame(br#"{"version":1,"id":7,"command":"snapshot"}"#));
             control.write_all(requests).await.unwrap();
             assert_eq!(reply(&mut control).await["error"], "unsupported-version");
+            let unknown = reply(&mut control).await;
+            assert_eq!(unknown["id"], 19);
+            assert_eq!(unknown["error"], "unsupported-version");
             assert_eq!(reply(&mut control).await["error"], "stale-epoch");
             assert_eq!(reply(&mut control).await["revision"], 0);
 
@@ -100,6 +106,6 @@ fn fragmented_and_invalid_frames_do_not_stall_other_connections_or_mutate_state(
             .unwrap();
         result.unwrap();
         let stats = handle.stats();
-        assert_eq!((stats.admitted, stats.settled, stats.active), (5, 5, 0));
+        assert_eq!((stats.admitted, stats.settled, stats.active), (4, 4, 0));
     });
 }
