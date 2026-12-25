@@ -24,7 +24,7 @@ mod tests;
 
 const SCALE: f64 = 1.0;
 
-/// A borrowed observation of one connected native SDR output.
+/// A borrowed observation of one connected native output.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct NativeOutput<'a> {
     pub generation: u64,
@@ -246,12 +246,20 @@ impl Native {
                     topology = true;
                 }
                 Event::Discarded { id, frame } => {
-                    if let Some(pipeline) = gpu.as_mut()
-                        && let Some(screen) = self.screens.iter_mut().find(|s| s.mode.id == id)
-                        && pipeline.discarded(state, id.get(), frame)
-                    {
+                    let Some(screen) = self.screens.iter_mut().find(|s| s.mode.id == id) else {
+                        continue;
+                    };
+                    let discarded = match gpu {
+                        Some(pipeline) => pipeline.discarded(state, id.get(), frame),
+                        None => state.discard_scanout(id.get(), frame),
+                    };
+                    if discarded {
                         screen.signal = self.display.signal(id)?;
-                        pipeline.retarget(state, id.get() as usize, screen.destination()?);
+                        if let Some(pipeline) = gpu.as_mut() {
+                            pipeline.retarget(state, id.get() as usize, screen.destination()?);
+                        } else {
+                            screen.dirty = !screen.parked();
+                        }
                     }
                 }
                 Event::Flipped { id, frame, stamp } => {
@@ -292,7 +300,8 @@ impl Native {
         }
         let visible = self.screens.iter().any(|screen| screen.presented.is_some());
         // A seat with no connector still owns input and tracks device changes.
-        if self.seat == Activation::Enabling && (visible || self.screens.is_empty()) {
+        if self.seat == Activation::Enabling && (visible || self.screens.iter().all(Screen::parked))
+        {
             self.enable()?;
         } else if visible && !state.keyboard_active {
             // Replug on a continuously enabled seat. Revoke any input queued
@@ -325,7 +334,7 @@ impl Native {
         for screen in &mut self.screens {
             let id = screen.mode.id;
             let index = id.get() as usize;
-            if !screen.dirty || state.head(index).queued.key.is_some() {
+            if screen.parked() || !screen.dirty || state.head(index).queued.key.is_some() {
                 continue;
             }
             let frame = self.next_frame;
@@ -335,6 +344,8 @@ impl Native {
             if state.submitted(index, id.get(), frame, result)? {
                 screen.dirty = false;
                 self.next_frame += 1;
+            } else {
+                screen.signal = self.display.signal(id)?;
             }
         }
         Ok(())
@@ -381,8 +392,7 @@ impl Native {
             return Ok(Submission::Accepted);
         }
         screen.signal = self.display.signal(id)?;
-        if screen.signal.target != encoding || screen.signal.failure == Some(SignalFailure::Restore)
-        {
+        if screen.signal.target != encoding || screen.parked() {
             return Ok(Submission::Repaint(screen.destination()?));
         }
         Ok(Submission::Busy)
@@ -564,8 +574,12 @@ pub(super) enum Submission {
 }
 
 impl Screen {
+    fn parked(&self) -> bool {
+        self.signal.failure == Some(SignalFailure::Restore)
+    }
+
     fn destination(&self) -> io::Result<Option<Destination>> {
-        if self.signal.failure == Some(SignalFailure::Restore) {
+        if self.parked() {
             // Failed rollback: stop sending pixels until the next generation.
             return Ok(None);
         }
