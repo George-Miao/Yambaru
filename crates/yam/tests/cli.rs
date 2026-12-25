@@ -105,7 +105,7 @@ fn snapshot_exposes_the_current_native_sample_at_the_top_level() {
     let socket = dir.path().join("yambaru.sock");
     let report = Report {
         active: true,
-        output: Some(Output {
+        outputs: vec![Output {
             generation: 2,
             driver: "vkms".into(),
             connector: "Virtual-1".into(),
@@ -114,7 +114,7 @@ fn snapshot_exposes_the_current_native_sample_at_the_top_level() {
             refresh_mhz: 60_000,
             scale: 1.0,
             presented_frame: Some(9),
-        }),
+        }],
         pads: vec![Pad {
             id: 3,
             name: "Internal touchpad".into(),
@@ -151,7 +151,11 @@ fn snapshot_exposes_the_current_native_sample_at_the_top_level() {
     let snapshot: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(snapshot["type"], "snapshot");
     let native = &snapshot["native"];
-    assert_eq!(native["output"]["presented_frame"], 9);
+    assert!(native.get("output").is_none());
+    let outputs = native["outputs"].as_array().unwrap();
+    assert_eq!(outputs.len(), 1);
+    assert_eq!(outputs[0]["generation"], 2);
+    assert_eq!(outputs[0]["presented_frame"], 9);
     let pad = &native["pads"][0];
     assert_eq!(pad["native_drag"], true);
     assert_eq!(pad["acceleration"], "yambaru");
