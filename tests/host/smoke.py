@@ -45,6 +45,16 @@ def discover(drm):
     return connector
 
 
+def discover_vkms(drm):
+    # The kernel exposes VKMS separately from the guest's emulated display.
+    connected = [status.parent.name for status in drm.glob("card[0-9]*/card*-*/status")
+                 if status.read_text().strip() == "connected"]
+    require(len(connected) == 1, "requires exactly one connected VKMS display")
+    match = re.fullmatch(r"card[0-9]+-(Virtual-[0-9]+)", connected[0])
+    require(match, "unsupported VKMS connector")
+    return match[1]
+
+
 def active_tty():
     tty = os.ttyname(0)
     require(re.fullmatch(r"/dev/tty[1-9][0-9]*", tty)
@@ -54,7 +64,9 @@ def active_tty():
 
 def preflight():
     uid = os.getuid()
-    require(sys.argv[1:] in ([], ["--require-pad"]), "unexpected argument")
+    flags = sys.argv[1:]
+    require(flags in ([], ["--require-pad"], ["--vkms"], ["--require-pad", "--vkms"]),
+            "unexpected argument")
     require(uid == os.geteuid() != 0, "requires an unprivileged runner")
     runtime = Path(os.environ["XDG_RUNTIME_DIR"])
     info = runtime.stat()
@@ -67,7 +79,10 @@ def preflight():
     )
     require({f"User={uid}", f"TTY={tty}", f"VTNr={tty[3:]}", "Active=yes", "Remote=no"}
             .issubset(session.splitlines()), "wrong local session")
-    return runtime, discover(Path("/sys/class/drm")), bool(sys.argv[1:])
+    vkms = "--vkms" in flags
+    connector = (discover_vkms(Path("/sys/bus/faux/devices/vkms/drm")) if vkms
+                 else discover(Path("/sys/class/drm")))
+    return runtime, connector, "--require-pad" in flags, vkms
 
 
 def configure(run, connector, tap):
@@ -96,14 +111,15 @@ def initial_wait(state, require_pad):
     return None
 
 
-def observe(state, connector, tap, previous=None, require_pad=False):
+def observe(state, connector, tap, previous=None, require_pad=False, vkms=False):
     """Wait only for enumeration, client focus, a confirmed flip or a deferred reload."""
     if previous is None and initial_wait(state, require_pad):
         return None
     require(state["active"], "seat inactive")
     require(len(state["outputs"]) == 1, "expected one output")
     head, = state["outputs"]
-    require(head["driver"] and head["connector"] == connector, "unexpected output")
+    require(head["driver"] and (head["driver"] == "vkms") == vkms
+            and head["connector"] == connector, "unexpected output")
     require(all(head[k] > 0 for k in ("width", "height", "refresh_mhz")), "invalid mode")
     pads = state["pads"]
     for pad in pads:
@@ -154,7 +170,7 @@ def child(command, run, env, stdin=sp.DEVNULL):
                 process.wait(timeout=1)
 
 
-def trial(run, connector, require_pad):
+def trial(run, connector, require_pad, vkms):
     env = dict(PATH=os.environ["PATH"], HOME=str(run), XDG_RUNTIME_DIR=str(run),
                LANG="C.UTF-8", LIBSEAT_BACKEND="logind")
     for key in ("XDG_DATA_DIRS", "XKB_CONFIG_ROOT", "FONTCONFIG_FILE"):
@@ -163,6 +179,8 @@ def trial(run, connector, require_pad):
     configure(run, connector, True)
     server = ["yambaru", "--native", "--socket", DISPLAY,
               "--config", run / "profile.toml"]
+    if vkms:
+        server.extend(("--drm-driver", "vkms"))
     client = ["foot", "--config=/dev/null", "-f", "monospace:size=19", "-W", "96x30",
               "-T", "Yambaru native smoke", sys.executable, "-I", "-B", "-c", PANEL]
     deadline = monotonic() + 25
@@ -180,7 +198,7 @@ def trial(run, connector, require_pad):
                 reply = sp.check_output(["yam", "snapshot"], cwd=run, env=env,
                                         stdin=sp.DEVNULL, stderr=sp.DEVNULL, timeout=2)
                 snapshot = json.loads(reply)["native"]
-                state = observe(snapshot, connector, tap, previous, require_pad)
+                state = observe(snapshot, connector, tap, previous, require_pad, vkms)
                 require(not cancelled, "trial interrupted")
                 if state:
                     return state
@@ -210,6 +228,8 @@ def trial(run, connector, require_pad):
     require(not cancelled, "trial interrupted")
     print(f"PASS {head['driver']} {connector} {head['width']}x{head['height']}@{head['refresh_mhz']/1000:g}Hz "
           f"SDR XR24 frames={frames}; foot focused.")
+    if vkms:
+        print("Virtual display only; no physical scanout tested.")
     if not state["pads"]:
         print("SKIP touchpad profile: no touchpad detected.")
     for pad in state["pads"]:
@@ -232,10 +252,10 @@ if __name__ == "__main__":
         signal.signal(sig, cancel)
     os.umask(0o077)
     try:
-        runtime, connector, require_pad = preflight()
+        runtime, connector, require_pad, vkms = preflight()
         with TemporaryDirectory(dir=runtime, prefix="smoke-") as directory:
             require(not cancelled, "trial interrupted")
-            trial(Path(directory), connector, require_pad)
+            trial(Path(directory), connector, require_pad, vkms)
     except (OSError, RuntimeError, ValueError, TypeError, KeyError, sp.SubprocessError) as exc:
         print(f"Native smoke failed: {str(exc)[:300]}", file=sys.stderr)
         sys.exit(1)

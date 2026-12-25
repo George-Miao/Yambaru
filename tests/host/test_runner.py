@@ -71,6 +71,15 @@ class SeatTests(unittest.TestCase):
 
 
 class ControlTests(unittest.TestCase):
+    def test_virtual_mode_is_fixed_at_arm(self):
+        self.assertEqual(runner.parse(["arm", "--vkms"]), ("arm", ("--vkms",)))
+        self.assertEqual(runner.parse(["arm", "--vkms", "--require-pad"]),
+                         ("arm", ("--require-pad", "--vkms")))
+        for args in (["run", "--vkms"], ["stop", "--vkms"], ["run", "--require-pad"],
+                     ["arm", "--vkms", "--vkms"], ["arm", "--vkms", "--drm-driver", "xe"]):
+            with self.subTest(args=args), self.assertRaises(RuntimeError):
+                runner.parse(args)
+
     def test_no_socket_takeover_or_deleting_replacement(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "control"
@@ -89,10 +98,12 @@ class ControlTests(unittest.TestCase):
             path = Path(directory) / "control"
             stopping = threading.Event()
             with runner.endpoint(path, lambda: None) as server:
-                thread = threading.Thread(target=runner.serve, args=(server, None, stopping, False))
+                thread = threading.Thread(target=runner.serve, args=(server, None, stopping, ()))
                 thread.start()
                 try:
                     for command, response in [(b"run /tmp/path", b"invalid request"),
+                                              (b"run --vkms", b"invalid request"),
+                                              (b"stop --vkms", b"invalid request"),
                                               (b"stop\x00", b"invalid request"),
                                               (b"", b""), (b"stop", b"ok\nstopped")]:
                         with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as peer:

@@ -134,11 +134,9 @@ def check_request(peer, stopping, deadline):
     require(time.monotonic() < deadline, "trial timed out")
 
 
-def smoke(peer, stopping, deadline, seat, require_pad):
+def smoke(peer, stopping, deadline, seat, flags):
     check_request(peer, stopping, deadline - GRACE - REAP)
-    command = [sys.executable, "-I", "-B", SMOKE]
-    if require_pad:
-        command.append("--require-pad")
+    command = [sys.executable, "-I", "-B", SMOKE, *flags]
     keys = ("PATH", "HOME", "XDG_RUNTIME_DIR", "XDG_DATA_DIRS", "FONTCONFIG_FILE", "XKB_CONFIG_ROOT")
     child = subprocess.Popen(
         command, cwd="/", process_group=0, env={k: os.environ[k] for k in keys if k in os.environ},
@@ -191,14 +189,14 @@ def monitor(child, peer, stopping, deadline, seat):
     return bytes(output)
 
 
-def trial(peer, stopping, seat, require_pad):
+def trial(peer, stopping, seat, flags):
     deadline = time.monotonic() + LIMIT
     cutoff = deadline - RETURN - GRACE - REAP
     require(seat.active(cutoff) == seat.desktop, "original desktop not active")
     check_request(peer, stopping, cutoff)
     try:
         seat.switch(seat.desktop, cutoff)
-        return smoke(peer, stopping, deadline - RETURN, seat, require_pad)
+        return smoke(peer, stopping, deadline - RETURN, seat, flags)
     finally:
         seat.restore(deadline)
 
@@ -208,9 +206,9 @@ def reply(peer, message):
         peer.send(message)
 
 
-def serve_trial(peer, stopping, seat, require_pad):
+def serve_trial(peer, stopping, seat, flags):
     try:
-        output = trial(peer, stopping, seat, require_pad)
+        output = trial(peer, stopping, seat, flags)
     except ERRORS as error:
         print(error, file=sys.stderr, flush=True)
         reply(peer, b"error: " + str(error).encode()[:OUTPUT])
@@ -240,7 +238,7 @@ def endpoint(path, prepare):
                     path.unlink()
 
 
-def serve(server, seat, stopping, require_pad):
+def serve(server, seat, stopping, flags):
     worker = None
     stop = None
     try:
@@ -264,7 +262,7 @@ def serve(server, seat, stopping, require_pad):
             elif busy:
                 reply(peer, b"busy")
             else:
-                worker = threading.Thread(target=serve_trial, args=(peer, stopping, seat, require_pad))
+                worker = threading.Thread(target=serve_trial, args=(peer, stopping, seat, flags))
                 worker.start()
     finally:
         stopping.set()
@@ -274,9 +272,16 @@ def serve(server, seat, stopping, require_pad):
             reply(stop, b"ok\nstopped")
 
 
+def parse(args):
+    # Only the console operator selects trial options. The socket accepts no flags.
+    flags = tuple(flag for flag in ("--require-pad", "--vkms") if flag in args[1:])
+    require(args in (["run"], ["stop"]) or (args[:1] == ["arm"] and len(args) == len(flags) + 1),
+            "usage: yambaru-native-smoke arm [--require-pad] [--vkms] | run | stop")
+    return args[0], flags
+
+
 def main(args):
-    require(args in (["arm"], ["arm", "--require-pad"], ["run"], ["stop"]),
-            "usage: yambaru-native-smoke arm [--require-pad] | run | stop")
+    action, flags = parse(args)
     require(0 not in os.getresuid() and len(set(os.getresuid())) == 1, "ordinary user required")
     runtime = Path(os.environ.get("XDG_RUNTIME_DIR", ""))
     require(runtime.is_absolute(), "missing XDG_RUNTIME_DIR")
@@ -284,7 +289,7 @@ def main(args):
     require(stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid() and
             stat.S_IMODE(info.st_mode) == 0o700, "private runtime directory required")
     path = runtime / "yambaru-native-smoke.sock"
-    if args[0] == "arm":
+    if action == "arm":
         os.umask(0o077)
         stopping = threading.Event()
         for sig in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
@@ -292,14 +297,14 @@ def main(args):
         seat = Seat.discover()
         with endpoint(path, lambda: seat.restore(time.monotonic() + RETURN)) as server:
             print("Native smoke runner armed", flush=True)
-            serve(server, seat, stopping, "--require-pad" in args)
+            serve(server, seat, stopping, flags)
         return 0
 
     with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as peer:
         peer.settimeout(1)
         peer.connect(str(path))
         require(same_user(peer), "wrong runner owner")
-        peer.send(args[0].encode())
+        peer.send(action.encode())
         peer.settimeout(LIMIT + 20)
         result = peer.recv(OUTPUT + 32)
         require(result.startswith(b"ok\n"), result.decode(errors="replace") or "runner disconnected")

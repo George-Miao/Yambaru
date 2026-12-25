@@ -5,7 +5,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
-from smoke import discover, initial_wait, observe
+from smoke import discover, discover_vkms, initial_wait, observe
 
 DISPLAY = "HDMI-A-2"
 
@@ -28,6 +28,49 @@ def focused():
 
 
 class Trial(unittest.TestCase):
+    def test_vkms_requires_one_connected_virtual_port_and_no_fallback(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            vga = root / "card0-VGA-1"
+            vga.mkdir()
+            (vga / "status").write_text("connected")
+            drm = root / "vkms" / "drm"
+            with self.assertRaises(RuntimeError):
+                discover_vkms(drm)
+            port = drm / "card7" / "card7-Virtual-4"
+            port.mkdir(parents=True)
+            (port / "status").write_text("connected")
+            self.assertEqual(discover_vkms(drm), "Virtual-4")
+            (root / port.name).symlink_to(port)
+            with self.assertRaises(RuntimeError):
+                discover(root)
+            (vga / "status").write_text("disconnected")
+            with self.assertRaises(RuntimeError):
+                discover(root)
+            other = drm / "card8" / "card8-Virtual-1"
+            other.mkdir(parents=True)
+            (other / "status").write_text("connected")
+            with self.assertRaises(RuntimeError):
+                discover_vkms(drm)
+            (port / "status").write_text("disconnected")
+            other.rename(other.with_name("card8-HDMI-A-1"))
+            with self.assertRaises(RuntimeError):
+                discover_vkms(drm)
+
+    def test_vkms_requires_matching_presented_driver_and_connector(self):
+        state = focused()
+        state["seat"]["focus"] = None
+        head = state["outputs"][0]
+        head.update(driver="vkms", connector="Virtual-4")
+        self.assertIs(observe(state, "Virtual-4", True, vkms=True), state)
+        with self.assertRaises(RuntimeError):
+            observe(state, "Virtual-4", True)
+        with self.assertRaises(RuntimeError):
+            observe(state, "Virtual-1", True, vkms=True)
+        head["driver"] = "virtio_gpu"
+        with self.assertRaises(RuntimeError):
+            observe(state, "Virtual-4", True, vkms=True)
+
     def test_select_only_connected_card(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
