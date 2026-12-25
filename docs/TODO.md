@@ -50,7 +50,12 @@ The internal `PIXA3854:00 093A:1343 Touchpad` reported 24 units/mm from the devi
 
 Two follow-up trials on the Framework returned to niri but reported a missing pad. The captured failure showed `eDP-1` before its first flip, with no pads listed yet. The runner now waits for a confirmed presentation and any required pad. The corrected check passed with the captured startup state and five samples from the successful run. A live rerun of the corrected build is still pending.
 
-The `yambaru-native-smoke` NixOS guest restored the original desktop when the caller disconnected during startup. The same armed login then completed two trials: one with a virtual pad attached after the first VKMS flip and one with the pad already present. Each confirmed five increasing frame IDs, focused `foot`, switched tapping on/off/on on the 31 counts/mm pad and returned to the same Wayland login. After `stop`, another run was refused. This checks automation, not physical gestures or link depth.
+The `yambaru-native-smoke` NixOS guest exercised both pad policies on VKMS:
+
+- With `--require-pad`, a missing pad failed at the startup deadline. Disconnecting the caller during the next trial also returned to the original desktop. The same armed login then passed with a pad attached after the first flip and again with the pad already present. Each run confirmed five increasing frame IDs, focused `foot` and switched tapping on/off/on on the 31 counts/mm pad.
+- Without `--require-pad`, the display-only trial focused `foot`, confirmed three increasing frame IDs and reported the absent touchpad as skipped.
+
+Both logins released the devices and restored the original Wayland desktop. After each `stop`, a fresh run was refused. An independent guest run used `python3 -I -B tests/host/runner.py` from a read-only checkout on a different spare VT. The same unprivileged login handled two successful runs without sudo. These checks cover automation, not physical gestures or link depth.
 
 ## S03
 
