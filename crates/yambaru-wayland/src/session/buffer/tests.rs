@@ -1,0 +1,899 @@
+use std::ffi::c_void;
+use std::fs::File;
+use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::net::UnixStream;
+use std::sync::Arc;
+use std::time::Duration;
+
+use compio::runtime::Runtime;
+use compio::time::timeout;
+use rustix::fs::{MemfdFlags, SealFlags, fcntl_add_seals, memfd_create};
+use rustix::ioctl::{Ioctl, IoctlOutput, Opcode, ioctl, opcode};
+use wayland_client::protocol::{
+    wl_buffer, wl_callback, wl_compositor, wl_registry, wl_shm, wl_shm_pool, wl_subcompositor,
+    wl_subsurface, wl_surface,
+};
+use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, delegate_noop};
+use wayland_protocols::wp::linux_dmabuf::zv1::client::{
+    zwp_linux_buffer_params_v1 as params, zwp_linux_dmabuf_v1 as dma,
+};
+use wayland_protocols::wp::linux_drm_syncobj::v1::client::{
+    wp_linux_drm_syncobj_manager_v1::WpLinuxDrmSyncobjManagerV1 as Manager,
+    wp_linux_drm_syncobj_surface_v1::WpLinuxDrmSyncobjSurfaceV1 as SyncSurface,
+    wp_linux_drm_syncobj_timeline_v1::WpLinuxDrmSyncobjTimelineV1 as ClientTimeline,
+};
+use wayland_protocols::wp::presentation_time::client::{wp_presentation, wp_presentation_feedback};
+use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_wm_base};
+use wayland_server::ListeningSocket;
+
+use super::*;
+use crate::session::{Session, Target, server};
+
+const XR24: u32 = u32::from_le_bytes(*b"XR24");
+
+#[derive(Default)]
+struct Client {
+    compositor: Option<wl_compositor::WlCompositor>,
+    xdg: Option<xdg_wm_base::XdgWmBase>,
+    sub: Option<wl_subcompositor::WlSubcompositor>,
+    shm: Option<wl_shm::WlShm>,
+    dma: Option<dma::ZwpLinuxDmabufV1>,
+    presentation: Option<wp_presentation::WpPresentation>,
+    discarded: Vec<u32>,
+    explicit: Option<Manager>,
+    sync_global: Option<u32>,
+    formats: Vec<(u32, u32, u32)>,
+    released: Vec<u32>,
+    failed: usize,
+}
+
+impl Dispatch<wl_registry::WlRegistry, ()> for Client {
+    fn event(
+        state: &mut Self,
+        registry: &wl_registry::WlRegistry,
+        event: wl_registry::Event,
+        _: &(),
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        if let wl_registry::Event::GlobalRemove { name } = event
+            && state.sync_global == Some(name)
+        {
+            state.explicit = None;
+            state.sync_global = None;
+        }
+        if let wl_registry::Event::Global {
+            name, interface, ..
+        } = event
+        {
+            match interface.as_str() {
+                "wl_compositor" => state.compositor = Some(registry.bind(name, 4, qh, ())),
+                "xdg_wm_base" => state.xdg = Some(registry.bind(name, 1, qh, ())),
+                "wl_subcompositor" => state.sub = Some(registry.bind(name, 1, qh, ())),
+                "wl_shm" => state.shm = Some(registry.bind(name, 1, qh, ())),
+                "zwp_linux_dmabuf_v1" => state.dma = Some(registry.bind(name, 3, qh, ())),
+                "wp_linux_drm_syncobj_manager_v1" => {
+                    state.sync_global = Some(name);
+                    state.explicit = Some(registry.bind(name, 1, qh, ()))
+                }
+                "wp_presentation" => state.presentation = Some(registry.bind(name, 1, qh, ())),
+                _ => {}
+            }
+        }
+    }
+}
+
+delegate_noop!(Client: ignore xdg_wm_base::XdgWmBase);
+delegate_noop!(Client: ignore xdg_surface::XdgSurface);
+delegate_noop!(Client: ignore Manager);
+delegate_noop!(Client: ignore SyncSurface);
+delegate_noop!(Client: ignore ClientTimeline);
+delegate_noop!(Client: ignore wp_presentation::WpPresentation);
+
+impl Dispatch<wp_presentation_feedback::WpPresentationFeedback, u32> for Client {
+    fn event(
+        state: &mut Self,
+        _: &wp_presentation_feedback::WpPresentationFeedback,
+        event: wp_presentation_feedback::Event,
+        id: &u32,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        assert!(matches!(event, wp_presentation_feedback::Event::Discarded));
+        state.discarded.push(*id);
+    }
+}
+
+impl Dispatch<dma::ZwpLinuxDmabufV1, ()> for Client {
+    fn event(
+        state: &mut Self,
+        _: &dma::ZwpLinuxDmabufV1,
+        event: dma::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let dma::Event::Modifier {
+            format,
+            modifier_hi,
+            modifier_lo,
+        } = event
+        {
+            state.formats.push((format, modifier_hi, modifier_lo));
+        }
+    }
+}
+
+impl Dispatch<params::ZwpLinuxBufferParamsV1, ()> for Client {
+    fn event(
+        state: &mut Self,
+        _: &params::ZwpLinuxBufferParamsV1,
+        event: params::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        assert!(matches!(event, params::Event::Failed));
+        state.failed += 1;
+    }
+}
+
+impl Dispatch<wl_buffer::WlBuffer, u32> for Client {
+    fn event(
+        state: &mut Self,
+        _: &wl_buffer::WlBuffer,
+        event: wl_buffer::Event,
+        id: &u32,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wl_buffer::Event::Release = event {
+            state.released.push(*id);
+        }
+    }
+}
+
+delegate_noop!(Client: ignore wl_compositor::WlCompositor);
+delegate_noop!(Client: ignore wl_subcompositor::WlSubcompositor);
+delegate_noop!(Client: ignore wl_subsurface::WlSubsurface);
+delegate_noop!(Client: ignore wl_surface::WlSurface);
+delegate_noop!(Client: ignore wl_callback::WlCallback);
+delegate_noop!(Client: ignore wl_shm::WlShm);
+delegate_noop!(Client: ignore wl_shm_pool::WlShmPool);
+
+struct Peer {
+    session: Session,
+    peer: wayland_server::Client,
+    conn: Connection,
+    events: EventQueue<Client>,
+    client: Client,
+    dir: tempfile::TempDir,
+}
+
+impl Peer {
+    fn new(gpu: bool) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let listener = ListeningSocket::bind_absolute(dir.path().join("test")).unwrap();
+        let mut session = Session::new(listener, Target::Headless, || {}).unwrap();
+        let mut display = session.server.display.handle();
+        if gpu {
+            let driver = std::env::var("VK_DRIVER_FILES").unwrap();
+            assert!(driver.contains("lvp_icd") && !driver.contains(':'));
+            let renderer = Renderer::new(None).unwrap();
+            assert!(renderer.device_name().contains("llvmpipe"));
+            session.state.buffers = Buffers::new(&display, 17, renderer, None);
+            crate::session::presentation::install(&display);
+        }
+        let (remote, local) = UnixStream::pair().unwrap();
+        let peer = display
+            .insert_client(local, Arc::new(server::Client::default()))
+            .unwrap();
+        let conn = Connection::from_socket(remote).unwrap();
+        let events = conn.new_event_queue();
+        conn.display().get_registry(&events.handle(), ());
+        let mut peer = Self {
+            session,
+            peer,
+            conn,
+            events,
+            client: Client::default(),
+            dir,
+        };
+        peer.turn();
+        peer.turn();
+        peer
+    }
+
+    fn protocol_error(&mut self) -> Option<wayland_client::backend::protocol::ProtocolError> {
+        self.conn.display().sync(&self.events.handle(), ());
+        self.conn.flush().unwrap();
+        self.session
+            .server
+            .dispatch(&mut self.session.state)
+            .unwrap();
+        self.session.server.display.flush_clients().unwrap();
+        let _ = self.events.prepare_read().unwrap().read();
+        self.conn.protocol_error()
+    }
+
+    fn stacking(&self, root: &wl_surface::WlSurface) -> Vec<u32> {
+        let root: WlSurface = self
+            .peer
+            .object_from_protocol_id(
+                &self.session.server.display.handle(),
+                root.id().protocol_id(),
+            )
+            .unwrap();
+        let mut order = Vec::new();
+        with_tree(
+            &root,
+            (),
+            |_, _, _| TraversalAction::DoChildren(()),
+            |surface, _, _| order.push(surface.id().protocol_id()),
+            |_, _, _| true,
+        );
+        order
+    }
+
+    async fn wait_for_change(&mut self, surface: &wl_surface::WlSurface, old: Commit) {
+        timeout(Duration::from_secs(2), async {
+            while self.current(surface).unwrap().commit == old {
+                poll_fn(|cx| self.session.state.buffers.poll_ready(cx))
+                    .await
+                    .unwrap();
+                self.turn();
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    fn surface(&self) -> wl_surface::WlSurface {
+        self.client
+            .compositor
+            .as_ref()
+            .unwrap()
+            .create_surface(&self.events.handle(), ())
+    }
+
+    fn current(&self, surface: &wl_surface::WlSurface) -> Option<Sample> {
+        let object: WlSurface = self
+            .peer
+            .object_from_protocol_id(
+                &self.session.server.display.handle(),
+                surface.id().protocol_id(),
+            )
+            .unwrap();
+        with_states(&object, sample)
+    }
+
+    fn turn(&mut self) {
+        self.conn.display().sync(&self.events.handle(), ());
+        self.conn.flush().unwrap();
+        self.session
+            .server
+            .dispatch(&mut self.session.state)
+            .unwrap();
+        self.session.state.buffers.dispatch().unwrap();
+        self.session.server.display.flush_clients().unwrap();
+        self.events.prepare_read().unwrap().read().unwrap();
+        self.events.dispatch_pending(&mut self.client).unwrap();
+    }
+
+    fn shm(&self, id: u32, width: i32) -> wl_buffer::WlBuffer {
+        let qh = self.events.handle();
+        let file = tempfile::tempfile_in(self.dir.path()).unwrap();
+        file.set_len(4096).unwrap();
+        let pool = self
+            .client
+            .shm
+            .as_ref()
+            .unwrap()
+            .create_pool(file.as_fd(), 4096, &qh, ());
+        let buffer = pool.create_buffer(8, width, 2, 256, wl_shm::Format::Xrgb8888, &qh, id);
+        pool.destroy();
+        buffer
+    }
+
+    fn dma(&self, id: u32) -> wl_buffer::WlBuffer {
+        let qh = self.events.handle();
+        let params = self.client.dma.as_ref().unwrap().create_params(&qh, ());
+        let plane = plane();
+        params.add(plane.as_fd(), 0, 4, 128, 0, 0);
+        let buffer = params.create_immed(24, 16, XR24, params::Flags::empty(), &qh, id);
+        params.destroy();
+        buffer
+    }
+}
+
+fn attach(surface: &wl_surface::WlSurface, buffer: &wl_buffer::WlBuffer) {
+    surface.attach(Some(buffer), 0, 0);
+    surface.commit();
+}
+
+#[test]
+#[ignore = "requires isolated Lavapipe"]
+fn xdg_assignment_sees_committed_attach_and_detach_before_any_upload() {
+    for detach in [false, true] {
+        let mut peer = Peer::new(true);
+        let surface = peer.surface();
+        attach(&surface, &peer.shm(1, 16));
+        if detach {
+            surface.attach(None, 0, 0);
+            surface.commit();
+        }
+        peer.client
+            .xdg
+            .as_ref()
+            .unwrap()
+            .get_xdg_surface(&surface, &peer.events.handle(), ());
+        let error = peer.protocol_error();
+        if detach {
+            assert!(error.is_none());
+        } else {
+            assert_eq!(
+                error.unwrap().code,
+                xdg_wm_base::Error::InvalidSurfaceState as u32
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires isolated Lavapipe and /dev/udmabuf"]
+fn drawable_parent_owns_child_positions_order_and_membership() {
+    Runtime::new().unwrap().block_on(async {
+        let mut peer = Peer::new(true);
+        let root = peer.surface();
+        let child = peer.surface();
+        let qh = peer.events.handle();
+        let sub = peer.client.sub.clone().unwrap();
+        let role = sub.get_subsurface(&child, &root, &qh, ());
+        attach(&child, &peer.shm(1, 8));
+        attach(&root, &peer.shm(2, 12));
+        role.set_desync();
+        peer.turn();
+        let first = peer.current(&child).unwrap();
+        let before = peer.current(&root).unwrap();
+        attach(&child, &peer.dma(3));
+        role.set_position(8, 6);
+        root.commit();
+        peer.turn();
+        let moved = peer.current(&child).unwrap();
+        assert_ne!(peer.current(&root).unwrap().commit, before.commit);
+        assert_eq!(moved.commit, first.commit);
+        assert_eq!(moved.view.offset, (8, 6).into());
+        peer.wait_for_change(&child, first.commit).await;
+        assert_eq!(peer.current(&child).unwrap().view.offset, (8, 6).into());
+
+        let top = peer.surface();
+        let new_role = sub.get_subsurface(&top, &root, &qh, ());
+        new_role.set_desync();
+        attach(&top, &peer.shm(4, 16));
+        let parent = peer.current(&root).unwrap();
+        let previous = peer.stacking(&root);
+        role.place_below(&root);
+        role.set_position(20, 12);
+        attach(&root, &peer.dma(5));
+        peer.turn();
+        assert_eq!(peer.stacking(&root), previous);
+        assert_eq!(peer.current(&child).unwrap().view.offset, (8, 6).into());
+        peer.wait_for_change(&root, parent.commit).await;
+        assert_eq!(
+            peer.stacking(&root),
+            [
+                top.id().protocol_id(),
+                root.id().protocol_id(),
+                child.id().protocol_id()
+            ]
+        );
+        assert_eq!(peer.current(&child).unwrap().view.offset, (20, 12).into());
+        new_role.destroy();
+        peer.turn();
+        assert_eq!(
+            peer.stacking(&root),
+            [root.id().protocol_id(), child.id().protocol_id()]
+        );
+    });
+}
+
+#[test]
+fn pixman_has_no_dma_or_explicit_sync_global() {
+    let peer = Peer::new(false);
+    assert!(peer.client.shm.is_some());
+    assert!(peer.client.dma.is_none() && peer.client.explicit.is_none());
+}
+
+#[test]
+#[ignore = "requires isolated Lavapipe"]
+fn synchronized_children_keep_committed_content_and_release_only_displaced_attachments() {
+    let mut peer = Peer::new(true);
+    let root = peer.surface();
+    let child = peer.surface();
+    let role =
+        peer.client
+            .sub
+            .as_ref()
+            .unwrap()
+            .get_subsurface(&child, &root, &peer.events.handle(), ());
+    let first = peer.shm(1, 16);
+    let second = peer.shm(2, 32);
+    attach(&child, &first);
+    peer.turn();
+    assert!(peer.current(&child).is_none());
+    assert!(peer.client.released.is_empty());
+    attach(&child, &second);
+    child.attach(Some(&first), 0, 0);
+    peer.turn();
+    assert_eq!(peer.client.released, [1]);
+    root.commit();
+    peer.turn();
+    let previous = peer.current(&child).unwrap();
+    assert_eq!(previous.content.texture().unwrap().size(), [32, 2]);
+    assert_eq!(peer.client.released, [1, 2]);
+    role.set_position(12, 6);
+    root.commit();
+    peer.turn();
+    let moved = peer.current(&child).unwrap();
+    assert_eq!(moved.commit, previous.commit);
+    assert_eq!(moved.view.offset, (12, 6).into());
+    child.commit();
+    role.set_desync();
+    peer.turn();
+    let next = peer.current(&child).unwrap();
+    assert_ne!(previous.commit, next.commit);
+    assert_eq!(next.content.texture().unwrap().size(), [16, 2]);
+    assert_eq!(previous.content.texture().unwrap().size(), [32, 2]);
+    child.commit();
+    peer.turn();
+    let reused = peer.current(&child).unwrap();
+    assert_ne!(next.commit, reused.commit);
+    assert!(Rc::ptr_eq(&next.content, &reused.content));
+    child.attach(None, 0, 0);
+    child.commit();
+    peer.turn();
+    assert!(peer.current(&child).is_none());
+    assert_eq!(peer.client.released, [1, 2, 1]);
+}
+
+#[test]
+#[ignore = "requires isolated Lavapipe"]
+fn child_feedback_belongs_to_explicit_commits_not_parent_flushes() {
+    let mut peer = Peer::new(true);
+    let root = peer.surface();
+    let child = peer.surface();
+    let qh = peer.events.handle();
+    let role = peer
+        .client
+        .sub
+        .as_ref()
+        .unwrap()
+        .get_subsurface(&child, &root, &qh, ());
+    let presentation = peer.client.presentation.clone().unwrap();
+    presentation.feedback(&child, &qh, 1);
+    attach(&child, &peer.shm(1, 8));
+    presentation.feedback(&child, &qh, 2);
+    root.commit();
+    peer.turn();
+    let first = peer.current(&child).unwrap();
+    assert!(first.feedback.is_some());
+    drop(first);
+    assert!(peer.client.discarded.is_empty());
+    child.commit();
+    root.commit();
+    peer.turn();
+    assert_eq!(peer.client.discarded, [1]);
+    assert!(peer.current(&child).unwrap().feedback.is_some());
+    attach(&child, &peer.shm(2, 32));
+    role.destroy();
+    peer.turn();
+    assert_eq!(peer.client.released, [1, 2]);
+    assert_eq!(peer.client.discarded, [1, 2]);
+}
+
+#[test]
+#[ignore = "requires isolated Lavapipe and /dev/udmabuf"]
+fn unsupported_modifier_and_non_dma_descriptors_fail_without_creating_buffers() {
+    let mut peer = Peer::new(true);
+    assert!(peer.client.formats.contains(&(XR24, 0, 0)));
+    assert!(
+        peer.client
+            .formats
+            .iter()
+            .all(|&(_, hi, lo)| hi == 0 && lo == 0)
+    );
+    assert!(peer.client.explicit.is_none());
+    let file = tempfile::tempfile().unwrap();
+    file.set_len(4096).unwrap();
+    let dma = plane();
+    for (fd, modifier) in [(file.as_fd(), 0), (dma.as_fd(), 1)] {
+        let params = peer
+            .client
+            .dma
+            .as_ref()
+            .unwrap()
+            .create_params(&peer.events.handle(), ());
+        params.add(fd, 0, 0, 32, 0, modifier);
+        params.create(8, 8, XR24, params::Flags::empty());
+        peer.turn();
+        params.destroy();
+    }
+    assert_eq!(peer.client.failed, 2);
+}
+
+#[test]
+#[ignore = "requires isolated Lavapipe and /dev/udmabuf"]
+fn shared_dma_release_waits_for_both_copies_and_destruction_never_replaces_current_pixels() {
+    Runtime::new().unwrap().block_on(async {
+        let mut peer = Peer::new(true);
+        let first = peer.surface();
+        let second = peer.surface();
+        let buffer = peer.dma(7);
+        let old = peer.shm(1, 8);
+        attach(&first, &old);
+        peer.turn();
+        let before = peer.current(&first).unwrap();
+        attach(&first, &buffer);
+        attach(&second, &buffer);
+        peer.turn();
+        assert_eq!(peer.current(&first).unwrap().commit, before.commit);
+        assert!(peer.current(&second).is_none());
+        assert_eq!(peer.client.released, [1]);
+        first.destroy();
+        peer.turn();
+        assert_eq!(peer.client.released, [1]);
+        timeout(Duration::from_secs(2), async {
+            while peer.current(&second).is_none() {
+                poll_fn(|cx| peer.session.state.buffers.poll_ready(cx))
+                    .await
+                    .unwrap();
+                peer.turn();
+            }
+        })
+        .await
+        .unwrap();
+        let uploaded = peer.current(&second).unwrap();
+        assert_eq!(uploaded.content.texture().unwrap().size(), [24, 16]);
+        assert_eq!(peer.client.released, [1, 7]);
+        attach(&second, &buffer);
+        peer.turn();
+        attach(&second, &old);
+        peer.turn();
+        assert_eq!(
+            peer.current(&second)
+                .unwrap()
+                .content
+                .texture()
+                .unwrap()
+                .size(),
+            [8, 2]
+        );
+        assert_eq!(peer.client.released, [1, 7, 1]);
+        peer.session.state.buffers.drain().await.unwrap();
+        peer.turn();
+        assert_eq!(peer.client.released, [1, 7, 1, 7]);
+        assert_eq!(peer.session.state.buffers.renderer().retire_copies(), 0);
+    });
+}
+
+#[test]
+#[ignore = "requires isolated Lavapipe"]
+fn retained_scene_reads_the_original_shm_pixel_after_release_rewrite_and_destroy() {
+    use std::os::unix::fs::FileExt;
+    use yambaru_render::{Draw, Plan};
+
+    Runtime::new().unwrap().block_on(async {
+        let mut peer = Peer::new(true);
+        let surface = peer.surface();
+        let file = tempfile::tempfile_in(peer.dir.path()).unwrap();
+        file.set_len(4096).unwrap();
+        file.write_all_at(&[255; 4], 16).unwrap();
+        let qh = peer.events.handle();
+        let pool = peer
+            .client
+            .shm
+            .as_ref()
+            .unwrap()
+            .create_pool(file.as_fd(), 4096, &qh, ());
+        let buffer = pool.create_buffer(16, 1, 1, 8, wl_shm::Format::Xrgb8888, &qh, 5);
+        pool.destroy();
+        attach(&surface, &buffer);
+        peer.turn();
+        let first = peer.current(&surface).unwrap();
+        assert_eq!(peer.client.released, [5]);
+        file.write_all_at(&[0; 4], 16).unwrap();
+        attach(&surface, &buffer);
+        buffer.destroy();
+        peer.turn();
+        let second = peer.current(&surface).unwrap();
+        assert_ne!(first.commit, second.commit);
+        let white = first.content.texture().unwrap();
+        let black = second.content.texture().unwrap();
+        let frame = peer
+            .session
+            .state
+            .buffers
+            .renderer()
+            .submit_sdr(Plan {
+                target: yambaru_render::Target {
+                    epoch: 17,
+                    output: 1,
+                    generation: 1,
+                    frame: 1,
+                    revision: 2,
+                },
+                size: [2, 1],
+                deadline: Instant::now(),
+                draws: &[Draw::new(&white, [0, 0]), Draw::new(&black, [1, 0])],
+                cursor: None,
+                readback: false,
+            })
+            .unwrap();
+        timeout(Duration::from_secs(2), async {
+            while !frame.is_ready().unwrap() {
+                compio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            frame.xrgb8888().unwrap().unwrap(),
+            &[255, 255, 255, 255, 0, 0, 0, 255]
+        );
+    });
+}
+
+#[test]
+#[ignore = "requires isolated Lavapipe and /dev/udmabuf"]
+fn client_disconnect_during_copy_drains_without_retaining_a_surface() {
+    Runtime::new().unwrap().block_on(async {
+        let mut peer = Peer::new(true);
+        let surface = peer.surface();
+        let buffer = peer.dma(1);
+        attach(&surface, &buffer);
+        peer.turn();
+        assert!(peer.current(&surface).is_none());
+        rustix::net::shutdown(&peer.conn, rustix::net::Shutdown::Both).unwrap();
+        let session = &mut peer.session;
+        session.server.dispatch(&mut session.state).unwrap();
+        let buffers = &mut session.state.buffers;
+        assert!(buffers.gpu_mut().surfaces.is_empty());
+        buffers.drain().await.unwrap();
+        assert_eq!(buffers.renderer().retire_copies(), 0);
+        assert_eq!(buffers.deadline(), None);
+    });
+}
+
+fn open_timeline_device() -> File {
+    assert_eq!(std::env::var("YAMBARU_RENDER_KVM").as_deref(), Ok("1"));
+    let path = std::env::var("YAMBARU_RENDER_TIMELINE").unwrap();
+    File::options().read(true).write(true).open(path).unwrap()
+}
+
+fn timeline_device(peer: &mut Peer) -> File {
+    assert!(peer.client.explicit.is_none());
+    // Exercise real timeline operations in isolation. The guest's VirtIO
+    // device neither matches Lavapipe nor guarantees cross-export identity.
+    let display = peer.session.server.display.handle();
+    peer.session
+        .state
+        .buffers
+        .gpu_mut()
+        .timelines
+        .install(&display, Some(Rc::new(open_timeline_device().into())));
+    peer.turn();
+    open_timeline_device()
+}
+
+fn timeline(client: &File) -> (u32, OwnedFd) {
+    let handle = drm_ffi::syncobj::create(client.as_fd(), false)
+        .unwrap()
+        .handle;
+    let export = drm_ffi::syncobj::handle_to_fd(client.as_fd(), handle, false).unwrap();
+    // SAFETY: successful HANDLE_TO_FD returned a new owned syncobj FD.
+    (handle, unsafe { OwnedFd::from_raw_fd(export.fd) })
+}
+
+#[test]
+#[ignore = "requires the isolated KVM timeline device"]
+fn independent_exports_without_identity_withhold_the_timeline_manager() {
+    let mut peer = Peer::new(true);
+    let client = open_timeline_device();
+    let (handle, first) = timeline(&client);
+    let export = drm_ffi::syncobj::handle_to_fd(client.as_fd(), handle, false).unwrap();
+    // SAFETY: successful HANDLE_TO_FD transferred a new descriptor.
+    let second = unsafe { OwnedFd::from_raw_fd(export.fd) };
+    let (_, separate) = timeline(&client);
+    // This is the actual alias case on the pinned guest kernel.
+    assert!(syncobj::same_file(&first, &first));
+    assert!(!syncobj::same_file(&first, &second));
+    assert!(!syncobj::same_file(&first, &separate));
+    let display = peer.session.server.display.handle();
+    peer.session
+        .state
+        .buffers
+        .set_device(&display, Some(Rc::new(open_timeline_device().into())));
+    peer.turn();
+    assert!(peer.client.explicit.is_none());
+    let mut point = [0];
+    drm_ffi::syncobj::query(client.as_fd(), &[handle], &mut point, false).unwrap();
+    assert_eq!(point, [0]);
+}
+
+#[test]
+#[ignore = "requires the isolated KVM timeline device and /dev/udmabuf"]
+fn loss_of_timeline_support_withdraws_only_explicit_sync() {
+    Runtime::new().unwrap().block_on(async {
+        let mut peer = Peer::new(true);
+        let _device = timeline_device(&mut peer);
+        assert!(peer.client.explicit.is_some());
+        let display = peer.session.server.display.handle();
+        peer.session.state.buffers.set_device(&display, None);
+        peer.turn();
+        assert!(peer.client.explicit.is_none());
+        let surface = peer.surface();
+        attach(&surface, &peer.dma(12));
+        peer.turn();
+        timeout(Duration::from_secs(2), async {
+            while peer.current(&surface).is_none() {
+                poll_fn(|cx| peer.session.state.buffers.poll_ready(cx))
+                    .await
+                    .unwrap();
+                peer.turn();
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(peer.client.released, [12]);
+    });
+}
+
+#[test]
+#[ignore = "requires the isolated KVM timeline device and /dev/udmabuf"]
+fn equal_points_conflict_only_on_the_same_opaque_timeline() {
+    use drm_ffi::syncobj;
+    use wayland_protocols::wp::linux_drm_syncobj::v1::client::wp_linux_drm_syncobj_surface_v1::Error;
+    for alias in [true, false] {
+        let mut peer = Peer::new(true);
+        let client = timeline_device(&mut peer);
+        let (_, first) = timeline(&client);
+        let (other, second) = timeline(&client);
+        let manager = peer.client.explicit.as_ref().unwrap();
+        let qh = peer.events.handle();
+        let surface = peer.surface();
+        let extension = manager.get_surface(&surface, &qh, ());
+        let acquire = manager.import_timeline(first.as_fd(), &qh, ());
+        extension.set_acquire_point(&acquire, 0, 7);
+        acquire.destroy();
+        let release =
+            manager.import_timeline(if alias { first.as_fd() } else { second.as_fd() }, &qh, ());
+        extension.set_release_point(&release, 0, 7);
+        release.destroy();
+        attach(&surface, &peer.dma(9));
+        surface.destroy();
+        let error = peer.protocol_error();
+        if alias {
+            assert_eq!(error.unwrap().code, Error::ConflictingPoints as u32);
+        } else {
+            assert!(error.is_none());
+            let mut point = [0];
+            syncobj::query(client.as_fd(), &[other], &mut point, false).unwrap();
+            assert_eq!(point, [7]);
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires the isolated KVM timeline device and /dev/udmabuf"]
+fn explicit_points_cross_independent_drm_handles() {
+    use drm_ffi::syncobj;
+
+    Runtime::new().unwrap().block_on(async {
+        let mut peer = Peer::new(true);
+        let client = timeline_device(&mut peer);
+        let (handle, export) = timeline(&client);
+        let query = || {
+            let mut point = [0];
+            syncobj::query(client.as_fd(), &[handle], &mut point, false).unwrap();
+            point[0]
+        };
+        let display = peer.session.server.display.handle();
+        let manager = peer.client.explicit.as_ref().unwrap();
+        let qh = peer.events.handle();
+        let surface = peer.surface();
+        let extension = manager.get_surface(&surface, &qh, ());
+        let timeline = manager.import_timeline(export.as_fd(), &qh, ());
+        drop(export);
+        let buffer = peer.dma(9);
+        extension.set_acquire_point(&timeline, 1, 7);
+        extension.set_release_point(&timeline, 1, 11);
+        attach(&surface, &buffer);
+        timeline.destroy();
+        extension.destroy();
+        peer.turn();
+        let retry = peer
+            .session
+            .state
+            .buffers
+            .deadline()
+            .expect("producer has not submitted the point");
+        assert!(peer.current(&surface).is_none());
+        assert_eq!(query(), 0);
+        // A client must retain both points after destroying its resources.
+        // Removing the compositor's admission device must not revoke them.
+        peer.session.state.buffers.set_device(&display, None);
+        let base = 1_u64 << 32;
+        syncobj::timeline_signal(client.as_fd(), &[handle], &[base + 7]).unwrap();
+        compio::time::sleep(retry.saturating_duration_since(Instant::now())).await;
+        peer.turn();
+        assert_eq!(query(), base + 7);
+        timeout(Duration::from_secs(2), async {
+            while peer.current(&surface).is_none() {
+                poll_fn(|cx| peer.session.state.buffers.poll_ready(cx))
+                    .await
+                    .unwrap();
+                peer.turn();
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            peer.current(&surface)
+                .unwrap()
+                .content
+                .texture()
+                .unwrap()
+                .size(),
+            [24, 16]
+        );
+        assert_eq!(query(), base + 11);
+        assert!(peer.client.released.is_empty());
+        syncobj::destroy(client.as_fd(), handle).unwrap();
+    });
+}
+
+// Linux uapi/linux/udmabuf.h. Only export private, shrink-sealed memory.
+#[repr(C)]
+struct Create {
+    memfd: u32,
+    flags: u32,
+    offset: u64,
+    size: u64,
+}
+
+// SAFETY: UDMABUF_CREATE reads exactly one repr(C) request synchronously and
+// returns a new owned descriptor, not a userspace pointer.
+unsafe impl Ioctl for Create {
+    type Output = OwnedFd;
+    const IS_MUTATING: bool = false;
+
+    fn opcode(&self) -> Opcode {
+        opcode::write::<Self>(b'u', 0x42)
+    }
+
+    fn as_ptr(&mut self) -> *mut c_void {
+        std::ptr::from_mut(self).cast()
+    }
+
+    unsafe fn output_from_ptr(out: IoctlOutput, _: *mut c_void) -> rustix::io::Result<OwnedFd> {
+        // SAFETY: Only called on a successful UDMABUF_CREATE.
+        Ok(unsafe { OwnedFd::from_raw_fd(out) })
+    }
+}
+
+fn plane() -> OwnedFd {
+    let device = File::open("/dev/udmabuf").unwrap();
+    let memory = File::from(
+        memfd_create("client", MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING).unwrap(),
+    );
+    memory.set_len(4096).unwrap();
+    fcntl_add_seals(&memory, SealFlags::SHRINK).unwrap();
+    let request = Create {
+        memfd: memory.as_raw_fd() as u32,
+        flags: 1,
+        offset: 0,
+        size: 4096,
+    };
+    // SAFETY: The device and sealed backing file are live during the ioctl.
+    unsafe { ioctl(device, request).unwrap() }
+}

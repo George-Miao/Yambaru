@@ -1,0 +1,541 @@
+//! Keep three clocks separate: explicit wl_surface.commit, application of a
+//! synchronized tree, and availability of a detached, immutable GPU texture.
+//! Smithay owns the Pixman path. On the GPU path only our leases may release
+//! a client buffer; the displayed texture and feedback have independent lives.
+
+mod dmabuf;
+mod geometry;
+mod stack;
+mod syncobj;
+mod upload;
+
+#[cfg(test)]
+mod tests;
+
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::future::poll_fn;
+use std::io;
+use std::os::fd::OwnedFd;
+use std::rc::Rc;
+use std::task::{Context, Poll};
+use std::time::Instant;
+
+use smithay::backend::renderer::utils::{SurfaceView, on_commit_buffer_handler};
+use smithay::utils::{Logical, Rectangle, Transform};
+use smithay::wayland::compositor::{
+    BufferAssignment, Cacheable, RegionAttributes, SurfaceAttributes, SurfaceData, TraversalAction,
+    with_states, with_surface_tree_downward,
+};
+use wayland_server::backend::GlobalId;
+use wayland_server::protocol::{wl_callback::WlCallback, wl_surface::WlSurface};
+use wayland_server::{DisplayHandle, Resource, Weak};
+use yambaru_render::Renderer;
+use yambaru_render::lease::Commit;
+
+use super::presentation::{Feedback, Wake};
+use super::{REFRESH, State};
+pub(super) use geometry::{bbox, geometry, has_explicit_geometry, mapped, view};
+pub(super) use stack::with_tree;
+use upload::{Content, Job, Releases};
+
+#[derive(Default)]
+pub(super) struct Buffers(Option<Box<Gpu>>);
+
+struct Gpu {
+    display: DisplayHandle,
+    renderer: Renderer,
+    epoch: u64,
+    generation: u64,
+    global: Option<GlobalId>,
+    timelines: syncobj::Timelines,
+    releases: Rc<Releases>,
+    surfaces: BTreeMap<u64, Weak<WlSurface>>,
+    batches: BTreeMap<u64, Batch>,
+    jobs: Vec<Job>,
+}
+
+/// A new commit without an attach gets a fresh feedback identity while
+/// continuing to name the same immutable content.
+#[derive(Clone)]
+pub(super) struct Sample {
+    pub commit: Commit,
+    pub feedback: Option<Feedback>,
+    pub content: Rc<Content>,
+    pub view: SurfaceView,
+    pub scale: i32,
+    pub transform: Transform,
+    pub input: Option<RegionAttributes>,
+    pub geometry: Option<Rectangle<i32, Logical>>,
+}
+
+/// Sendable marker follows Smithay's actual transaction, including the
+/// implicit re-commit of synchronized children. The payload stays local.
+#[derive(Default)]
+struct Submitted(bool);
+
+impl Cacheable for Submitted {
+    fn commit(&mut self, _: &DisplayHandle) -> Self {
+        std::mem::take(self)
+    }
+
+    fn merge_into(self, current: &mut Self, _: &DisplayHandle) {
+        current.0 |= self.0;
+    }
+}
+
+struct Update {
+    commit: Commit,
+    content: Option<Rc<Content>>,
+    feedback: Option<Feedback>,
+    callbacks: Vec<WlCallback>,
+}
+
+struct Pending {
+    root: u64,
+    stack: stack::Stack,
+    sample: Option<Sample>,
+    callbacks: Vec<WlCallback>,
+}
+
+#[derive(Default)]
+struct Slot {
+    generation: u64,
+    serial: u64,
+    attached: bool,
+    stack: stack::Stack,
+    queued: Option<Update>,
+    pending: Option<Pending>,
+    current: Option<Sample>,
+}
+
+type Local = RefCell<Slot>;
+
+pub(super) fn sample(data: &SurfaceData) -> Option<Sample> {
+    data.data_map.get::<Local>()?.borrow().current.clone()
+}
+
+/// Submission tokens are independent clones. Do not discard a newer update
+/// after a previous frame's target disappears.
+pub(super) fn discard(data: &SurfaceData, id: Commit) {
+    if let Some(slot) = data.data_map.get::<Local>()
+        && let Some(sample) = &mut slot.borrow_mut().current
+        && sample.commit == id
+    {
+        sample.feedback = None;
+    }
+}
+
+pub(super) fn discard_tree(root: &WlSurface) {
+    with_surface_tree_downward(
+        root,
+        (),
+        |_, _, _| TraversalAction::DoChildren(()),
+        |_, data, _| {
+            if let Some(slot) = data.data_map.get::<Local>() {
+                let mut slot = slot.borrow_mut();
+                if let Some(sample) = &mut slot.current {
+                    sample.feedback = None;
+                }
+                if let Some(pending) = &mut slot.pending
+                    && let Some(sample) = &mut pending.sample
+                {
+                    sample.feedback = None;
+                }
+            }
+        },
+        |_, _, _| true,
+    );
+}
+
+/// XDG validates previously committed attachments, not render visibility.
+pub(super) fn attached(surface: &WlSurface) -> bool {
+    with_states(surface, |data| {
+        data.data_map
+            .get::<Local>()
+            .map_or_else(|| view(data).is_some(), |slot| slot.borrow().attached)
+    })
+}
+
+impl Slot {
+    fn content(&self) -> Option<Rc<Content>> {
+        if let Some(queued) = &self.queued {
+            return queued.content.clone();
+        }
+        let sample = match &self.pending {
+            Some(pending) => pending.sample.as_ref(),
+            None => self.current.as_ref(),
+        }?;
+        Some(sample.content.clone())
+    }
+
+    fn apply(&mut self, root: u64, data: &SurfaceData) {
+        let Some(mut update) = self.queued.take() else {
+            return;
+        };
+        let callbacks = if let Some(old) = self.pending.take() {
+            let mut callbacks = old.callbacks;
+            callbacks.append(&mut update.callbacks);
+            callbacks
+        } else {
+            update.callbacks
+        };
+        let sample = update
+            .content
+            .and_then(|content| geometry::build(data, content, update.commit, update.feedback));
+        self.pending = Some(Pending {
+            root,
+            stack: stack::Stack::default(),
+            sample,
+            callbacks,
+        });
+    }
+}
+
+struct Batch {
+    root: Weak<WlSurface>,
+    members: Vec<Weak<WlSurface>>,
+}
+
+impl Batch {
+    fn visit(&self, root: u64, mut visit: impl FnMut(&Rc<Content>)) {
+        for member in &self.members {
+            if let Ok(surface) = member.upgrade() {
+                with_states(&surface, |data| {
+                    let slot = data.data_map.get::<Local>().unwrap().borrow();
+                    if let Some(pending) = &slot.pending
+                        && pending.root == root
+                        && let Some(sample) = &pending.sample
+                    {
+                        visit(&sample.content);
+                    }
+                });
+            }
+        }
+    }
+
+    fn publish(self, root: u64) -> Option<WlSurface> {
+        for member in self.members {
+            let Ok(surface) = member.upgrade() else {
+                continue;
+            };
+            with_states(&surface, |data| {
+                let mut slot = data.data_map.get::<Local>().unwrap().borrow_mut();
+                let Some(mut pending) = slot.pending.take_if(|pending| pending.root == root) else {
+                    return;
+                };
+                if !pending
+                    .sample
+                    .as_ref()
+                    .is_some_and(|sample| sample.content.failed())
+                {
+                    pending.stack.publish();
+                    slot.stack = pending.stack;
+                    slot.current = pending.sample;
+                }
+                data.cached_state
+                    .get::<SurfaceAttributes>()
+                    .current()
+                    .frame_callbacks
+                    .append(&mut pending.callbacks);
+            });
+        }
+        self.root.upgrade().ok()
+    }
+}
+
+impl Buffers {
+    pub fn new(
+        display: &DisplayHandle,
+        epoch: u64,
+        renderer: Renderer,
+        device: Option<Rc<OwnedFd>>,
+    ) -> Self {
+        let global = dmabuf::register(display, &renderer);
+        let mut buffers = Self(Some(Box::new(Gpu {
+            display: display.clone(),
+            renderer,
+            epoch,
+            generation: 0,
+            global,
+            timelines: syncobj::Timelines::default(),
+            releases: Rc::default(),
+            surfaces: BTreeMap::new(),
+            batches: BTreeMap::new(),
+            jobs: Vec::new(),
+        })));
+        buffers.set_device(display, device);
+        buffers
+    }
+
+    fn gpu_mut(&mut self) -> &mut Gpu {
+        self.0.as_deref_mut().expect("the Vulkan target is active")
+    }
+
+    pub fn renderer(&mut self) -> &mut Renderer {
+        &mut self.gpu_mut().renderer
+    }
+
+    /// Only a timeline-capable device matching the active renderer is provided.
+    /// Existing points retain their own DRM handle through hotplug and VT loss.
+    pub fn set_device(&mut self, display: &DisplayHandle, device: Option<Rc<OwnedFd>>) {
+        if let Some(gpu) = &mut self.0
+            && gpu.global.is_some()
+        {
+            gpu.timelines.set_device(display, device);
+        }
+    }
+
+    /// Called exactly once for each explicit commit, never on tree flushes.
+    pub fn stage(&mut self, surface: &WlSurface) -> bool {
+        let Some(gpu) = &mut self.0 else { return true };
+        with_states(surface, |data| {
+            let mut slot = data
+                .data_map
+                .get_or_insert(|| {
+                    gpu.generation += 1;
+                    gpu.surfaces.insert(gpu.generation, surface.downgrade());
+                    RefCell::new(Slot {
+                        generation: gpu.generation,
+                        ..Slot::default()
+                    })
+                })
+                .borrow_mut();
+            slot.serial += 1;
+            let commit = Commit {
+                epoch: gpu.epoch,
+                surface: u64::from(surface.id().protocol_id()),
+                generation: slot.generation,
+                serial: slot.serial,
+            };
+            let mut attrs = data.cached_state.get::<SurfaceAttributes>();
+            let attrs = attrs.pending();
+            let assignment = attrs.buffer.take();
+            let Ok(points) = syncobj::take(data, assignment.as_ref()) else {
+                return false;
+            };
+            if let Some(assignment) = &assignment {
+                slot.attached = matches!(assignment, BufferAssignment::NewBuffer(_));
+            }
+            let content = match assignment {
+                Some(BufferAssignment::NewBuffer(buffer)) => {
+                    gpu.releases.attach(&gpu.renderer, commit, buffer, points)
+                }
+                Some(BufferAssignment::Removed) => None,
+                None => slot.content(),
+            };
+            let mut callbacks = slot
+                .queued
+                .take()
+                .map(|old| old.callbacks)
+                .unwrap_or_default();
+            callbacks.append(&mut attrs.frame_callbacks);
+            slot.queued = Some(Update {
+                commit,
+                content,
+                callbacks,
+                feedback: Feedback::capture(data),
+            });
+            data.cached_state.get::<Submitted>().pending().0 = true;
+            true
+        })
+    }
+
+    /// Called after Smithay has applied the root and all synchronized children.
+    /// False defers role handling until dispatch returns this root. In
+    /// particular a detach must take effect before the next client request.
+    pub fn apply(&mut self, surface: &WlSurface) -> bool {
+        let Some(gpu) = &mut self.0 else {
+            on_commit_buffer_handler::<State>(surface);
+            return true;
+        };
+        let Some(root) = with_states(surface, |data| {
+            data.data_map
+                .get::<Local>()
+                .map(|slot| slot.borrow().generation)
+        }) else {
+            return true;
+        };
+        let mut deferred = false;
+        let mut unmapped = false;
+        let mut batch = Batch {
+            root: surface.downgrade(),
+            members: Vec::new(),
+        };
+        with_surface_tree_downward(
+            surface,
+            (),
+            |_, _, _| TraversalAction::DoChildren(()),
+            |child, data, _| {
+                let Some(slot) = data.data_map.get::<Local>() else {
+                    return;
+                };
+                let mut slot = slot.borrow_mut();
+                if std::mem::take(&mut data.cached_state.get::<Submitted>().current().0) {
+                    slot.apply(root, data);
+                }
+                if let Some(pending) = &slot.pending
+                    && pending.root == root
+                {
+                    if let Some(sample) = &pending.sample {
+                        deferred |= sample.content.pending();
+                    } else if child == surface {
+                        unmapped = true;
+                    }
+                    batch.members.push(child.downgrade());
+                }
+            },
+            |_, _, _| true,
+        );
+        for member in &batch.members {
+            if let Ok(parent) = member.upgrade() {
+                let stack = stack::Stack::capture(&parent);
+                with_states(&parent, |data| {
+                    let mut slot = data.data_map.get::<Local>().unwrap().borrow_mut();
+                    slot.pending.as_mut().unwrap().stack = stack;
+                });
+            }
+        }
+        if deferred {
+            if unmapped {
+                with_states(surface, |data| {
+                    data.data_map.get::<Local>().unwrap().borrow_mut().current = None;
+                });
+            }
+            gpu.batches.insert(root, batch);
+            unmapped
+        } else {
+            gpu.batches.remove(&root);
+            batch.publish(root);
+            true
+        }
+    }
+
+    pub fn unparented(&self, surface: &WlSurface) {
+        if self.0.is_none() {
+            return;
+        }
+        // A synchronized commit waiting for its parent can no longer apply.
+        // Detach from issued jobs without dropping their renderer-owned Read.
+        with_surface_tree_downward(
+            surface,
+            (),
+            |_, _, _| TraversalAction::DoChildren(()),
+            |_, data, _| {
+                if let Some(slot) = data.data_map.get::<Local>() {
+                    let mut slot = slot.borrow_mut();
+                    slot.queued = None;
+                    slot.pending = None;
+                    if let Some(sample) = &mut slot.current {
+                        sample.feedback = None;
+                    }
+                }
+            },
+            |_, _, _| true,
+        );
+    }
+
+    pub fn destroyed(&mut self, surface: &WlSurface) {
+        self.unparented(surface);
+        let Some(gpu) = &mut self.0 else { return };
+        with_states(surface, |data| {
+            if let Some(slot) = data.data_map.get::<Local>() {
+                let old = slot.take();
+                gpu.surfaces.remove(&old.generation);
+            }
+        });
+    }
+
+    pub fn deadline(&self) -> Option<Instant> {
+        let gpu = self.0.as_ref()?;
+        let mut next = None;
+        for (&root, batch) in &gpu.batches {
+            batch.visit(root, |content| {
+                if let Some(time) = content.deadline() {
+                    next = Some(next.map_or(time, |old: Instant| old.min(time)));
+                }
+            });
+        }
+        next
+    }
+
+    pub fn poll_ready(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let Some(gpu) = &self.0 else {
+            return Poll::Pending;
+        };
+        for job in &gpu.jobs {
+            if job.poll_ready(cx).is_ready() {
+                return Poll::Ready(Ok(()));
+            }
+        }
+        let mut ready = Poll::Pending;
+        for (&root, batch) in &gpu.batches {
+            batch.visit(root, |content| {
+                if ready.is_pending() {
+                    ready = content.poll_ready(cx);
+                }
+            });
+        }
+        ready
+    }
+
+    /// Return exactly the roots whose complete transaction became drawable.
+    pub fn dispatch(&mut self) -> io::Result<Vec<WlSurface>> {
+        let mut changed = Vec::new();
+        let Some(gpu) = &mut self.0 else {
+            return Ok(changed);
+        };
+        for index in (0..gpu.jobs.len()).rev() {
+            if gpu.jobs[index].finished() {
+                gpu.jobs.swap_remove(index).finish(&gpu.renderer)?;
+            }
+        }
+        let mut result = Ok(());
+        for (root, batch) in gpu.batches.extract_if(.., |&root, batch| {
+            let mut complete = true;
+            batch.visit(root, |content| {
+                if result.is_ok() {
+                    result = content.start(&gpu.renderer, &mut gpu.jobs);
+                }
+                complete &= !content.pending();
+            });
+            complete
+        }) {
+            if let Some(surface) = batch.publish(root) {
+                changed.push(surface);
+            }
+        }
+        result?;
+        gpu.releases.check()?;
+        Ok(changed)
+    }
+
+    /// Terminal shutdown: stop admissions, abandon unread commits, then join
+    /// every issued copy. Cancelling this wait leaves all handles in place.
+    pub async fn drain(&mut self) -> io::Result<()> {
+        let Some(gpu) = &mut self.0 else {
+            return Ok(());
+        };
+        if let Some(global) = gpu.global.take() {
+            gpu.display.disable_global::<State>(global);
+        }
+        gpu.timelines.set_device(&gpu.display, None);
+        gpu.batches.clear();
+        for surface in gpu
+            .surfaces
+            .values()
+            .filter_map(|surface| surface.upgrade().ok())
+        {
+            with_states(&surface, |data| {
+                drop(data.data_map.get::<Local>().unwrap().take())
+            });
+        }
+        gpu.surfaces.clear();
+        let mut result = Ok(());
+        while let Some(job) = gpu.jobs.last() {
+            poll_fn(|cx| job.poll_ready(cx)).await;
+            result = result.and(gpu.jobs.pop().unwrap().finish(&gpu.renderer));
+        }
+        result.and(gpu.releases.check())
+    }
+}

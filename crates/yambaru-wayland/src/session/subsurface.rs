@@ -18,6 +18,7 @@ use smithay::wayland::compositor::{
     SurfaceData, TraversalAction, get_children, get_parent, is_sync_subsurface, with_states,
     with_surface_tree_downward,
 };
+use smithay::wayland::presentation::PresentationFeedbackCachedState;
 use smithay::wayland::viewporter::ViewportCachedState;
 
 use super::State;
@@ -36,17 +37,22 @@ struct Restacks {
 
 #[derive(Default)]
 struct Child {
+    role: Cell<u64>,
+    presented: Cell<Point<i32, Logical>>,
     introduced: Cell<bool>,
     visible: Cell<bool>,
     location: Cell<Point<i32, Logical>>,
     queued: Cell<bool>,
     content: RefCell<SurfaceAttributes>,
+    feedback: RefCell<PresentationFeedbackCachedState>,
     viewport: Cell<ViewportCachedState>,
 }
 
 pub(super) fn new_child(surface: &WlSurface) {
     with_states(surface, |data| {
         let child = data.data_map.get_or_insert(Child::default);
+        child.role.set(child.role.get() + 1);
+        child.presented.set(Point::default());
         child.introduced.set(false);
         child.visible.set(false);
         child.location.set(Point::default());
@@ -57,6 +63,26 @@ pub(super) fn visible(data: &SurfaceData) -> bool {
     data.data_map
         .get::<Child>()
         .is_none_or(|child| child.visible.get())
+}
+
+pub(super) fn role(data: &SurfaceData) -> Option<u64> {
+    let child = data.data_map.get::<Child>()?;
+    child.visible.get().then(|| child.role.get())
+}
+
+pub(super) fn position(data: &SurfaceData) -> Point<i32, Logical> {
+    data.data_map
+        .get::<Child>()
+        .map(|child| child.presented.get())
+        .unwrap_or_default()
+}
+
+pub(super) fn set_position(data: &SurfaceData, position: Point<i32, Logical>) {
+    data.data_map
+        .get::<Child>()
+        .unwrap()
+        .presented
+        .set(position);
 }
 
 fn latch(parent: &WlSurface) {
@@ -147,6 +173,14 @@ fn exchange(data: &SurfaceData) {
             data.cached_state.get::<SurfaceAttributes>().pending(),
             &mut child.content.borrow_mut(),
         );
+        if data.cached_state.has::<PresentationFeedbackCachedState>() {
+            mem::swap(
+                data.cached_state
+                    .get::<PresentationFeedbackCachedState>()
+                    .pending(),
+                &mut child.feedback.borrow_mut(),
+            );
+        }
         if data.cached_state.has::<ViewportCachedState>() {
             let mut viewport = data.cached_state.get::<ViewportCachedState>();
             *viewport.pending() = child.viewport.replace(*viewport.pending());
@@ -174,6 +208,9 @@ pub(super) fn commit(
     explicit: bool,
 ) {
     if explicit {
+        if !state.buffers.stage(surface) {
+            return;
+        }
         latch(surface);
     }
     let sync = is_sync_subsurface(surface);
@@ -315,6 +352,14 @@ impl Dispatch<WlSubsurface, SubsurfaceUserData> for State {
         data: &SubsurfaceUserData,
     ) {
         let parent = get_parent(data.surface());
+        if parent.is_some() {
+            with_states(data.surface(), |data| {
+                let child = data.data_map.get::<Child>().unwrap();
+                child.visible.set(false);
+                child.introduced.set(false);
+            });
+            state.buffers.unparented(data.surface());
+        }
         CompositorState::destroyed(state, client, role, data);
         if let Some(parent) = parent {
             state.retire_tree(data.surface());

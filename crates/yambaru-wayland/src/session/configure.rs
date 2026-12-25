@@ -34,7 +34,7 @@ use smithay::wayland::shell::xdg::{
     XdgWmBaseUserData,
 };
 
-use super::{State, shell};
+use super::{State, buffer};
 
 #[derive(Default)]
 pub(super) struct ShellObjects {
@@ -76,7 +76,7 @@ fn validate(base: &XdgWmBase, surface: &WlSurface) -> bool {
     });
     if assigned {
         base.post_error(xdg_wm_base::Error::Role, "surface already assigned");
-    } else if attached || shell::mapped(surface) {
+    } else if attached || buffer::attached(surface) {
         base.post_error(
             xdg_wm_base::Error::InvalidSurfaceState,
             "surface already has a buffer",
@@ -187,6 +187,7 @@ impl Dispatch<WlSurface, SurfaceUserData> for State {
     }
 
     fn destroyed(state: &mut Self, client: ClientId, surface: &WlSurface, data: &SurfaceUserData) {
+        state.buffers.destroyed(surface);
         CompositorState::destroyed(state, client, surface, data);
     }
 }
