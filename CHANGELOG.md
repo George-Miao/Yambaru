@@ -14,7 +14,7 @@ Changes are grouped by [delivery stage](docs/TODO.md) and use the same item IDs 
 
 - **S04.1** Vulkan sessions now display untagged sRGB and tagged PQ clients together. Color and alpha follow each buffer, with 203-nit SDR white by default. `yambaru-patches` presents a fixed editor reference and a switchable HDR ramp on an explicitly selected Wayland socket.
 - **S04.2** Added local WGSL panels and one-shot SDR export. Start a native Vulkan session with `--export-sdr CONNECTOR`, then send SIGUSR1 for a private PNG. Protected windows and their transients stay out of the export, including its blurred backdrop. A failed effect reload keeps the previous panel.
-- **S04.3** Added per-connector `sdr`, `auto` and `hdr` policies with SDR as the default. `yam snapshot` distinguishes the requested setting, render target and confirmed signal, and reports fallback reasons. A failed SDR restore stops that output and cancels pending exports. Link depth stays unknown without independent measurement.
+- **S04.3** Added per-connector `sdr`, `auto` and `hdr` policies with SDR as the default. `yam snapshot` distinguishes the requested setting, render target and confirmed signal, and reports fallback reasons. A failed SDR restore stops that output and cancels pending exports. The Framework run confirmed SDR/XR24 only. The RX 6900 XT was skipped and link depth remains unmeasured.
 
 ## [S03](docs/TODO.md#s03) - Rendering and buffer lifetime
 
@@ -28,16 +28,16 @@ Changes are grouped by [delivery stage](docs/TODO.md) and use the same item IDs 
 
 ### Unreleased
 
-- **S02.1** Added `yambaru --native` for SDR output through libseat and DRM. Use `--drm-driver` to select a driver. `yam snapshot` reports the active connector, mode and last completed flip.
-- **S02.2** Added native three-finger drag, pointer selection, serial-checked window moves and file URI transfers between clients. Set tap and drag independently in `--config PATH`. Send SIGHUP to reload. Changes wait for the current grab to finish.
+- **S02.1** Added `yambaru --native` for SDR output through libseat and DRM. Use `--drm-driver` to select a driver. `yam snapshot` reports the active connector, mode and last completed flip. Verified native presentation on the Framework Laptop 13 Pro at 2880x1920 and 120 Hz with Intel `xe`.
+- **S02.2** Added native three-finger drag, pointer selection, serial-checked window moves and file URI transfers between clients. Set tap and drag independently in `--config PATH`. Send SIGHUP to reload. Changes wait for the current grab to finish. On the Framework, native drag stayed enabled as tapping switched off and back on.
 - **S02.3** Added a VM comparison against stock libinput for fast starts, lift and recontact. On an internal pad with tapping enabled, the patched library presses the left button and delivers any pending motion in the decision frame. Four-finger gestures remain separate.
-- **S02.4** Pointing and three-finger dragging now use the same per-pad acceleration. `yam snapshot` reports the effective speed, X-axis resolution and calibration source. An explicit resolution overrides the device value; unavailable calibration falls back to libinput.
+- **S02.4** Pointing and three-finger dragging now use the same per-pad acceleration. `yam snapshot` reports the effective speed, X-axis resolution and calibration source. The Framework's internal pad supplied 24 units/mm. An explicit resolution overrides the device value; unavailable calibration falls back to libinput.
 
 ## [S01](docs/TODO.md#s01) - Wayland and IPC on Compio
 
 ### 2026-12-25
 
-- **S01.1** Added headless and nested SDR sessions for XDG clients using shared memory. Clients can open popups, use subsurfaces and cursors, receive frame callbacks and get accelerated and raw relative motion while the pointer is locked.
+- **S01.1** Added headless and nested SDR sessions for XDG clients using shared memory. Clients can open popups, use subsurfaces and cursors, receive frame callbacks and get accelerated and raw relative motion while the pointer is locked. Fixed nested startup on niri when a legacy Wayland seat supplies a valid keyboard map without a trailing NUL.
 - **S01.2** Added `yam version`, `yam snapshot`, `yam subscribe` and `yam test-action`. The compositor authenticates local peers on a private Unix socket and rejects frames over 1 MiB.
 - **S01.3** Subscriptions start with a snapshot and stream ordered changes. `yam` resynchronizes after a gap without accepting older state from the same session. Accepted actions get one revision and one matching event.
 - **S01.4** Added `--driver auto`, `--driver io-uring` and `--driver polling`. Direct Compio readiness keeps timers, input and parent-window events moving under load without a calloop adapter.
