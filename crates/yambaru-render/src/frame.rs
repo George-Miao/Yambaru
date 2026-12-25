@@ -152,7 +152,7 @@ impl Flight {
             if draw.clip(plan.size).is_some()
                 && !self.sources.iter().any(|t| Rc::ptr_eq(&t.0, &texture.0))
             {
-                if let Backing::DmaBuf { read, released } = &texture.0.backing {
+                if let Backing::DmaBuf { read, released, .. } = &texture.0.backing {
                     wait = wait.max(released.get());
                     let commit = read.commit();
                     if commit.epoch != plan.target.epoch {
@@ -249,11 +249,30 @@ impl Flight {
 
 impl Drop for Renderer {
     fn drop(&mut self) {
-        if self.flights.iter().any(|flight| flight.pending) {
-            // SAFETY: Last queue owner; shutdown must complete before flights
-            // are dropped. A lost device has terminated outstanding work.
-            unsafe {
-                let _ = self.gpu.raw.device_wait_idle();
+        if !self.flights.iter().any(|flight| flight.pending) {
+            return;
+        }
+        // SAFETY: Last queue owner. Only a successful drain or terminal device
+        // loss can certify completion of all submitted commands at once.
+        let drained = unsafe { self.gpu.raw.device_wait_idle() };
+        if matches!(drained, Ok(()) | Err(vk::Result::ERROR_DEVICE_LOST)) {
+            return;
+        }
+        // A live device can fail a global wait (e.g. host OOM). Obtain proof
+        // separately for each outstanding submission without allocating.
+        for flight in self.flights.drain(..).filter(|f| f.pending) {
+            // SAFETY: The flight owns the submitted fence, which cannot be reset.
+            let result = unsafe {
+                self.gpu
+                    .raw
+                    .wait_for_fences(&[flight.slot.fence], true, u64::MAX)
+            };
+            match result {
+                Ok(()) => {}
+                Err(vk::Result::ERROR_DEVICE_LOST) => break,
+                // No remaining owner can retry retirement after Drop. Preserve
+                // this flight, device and input leases rather than free in use.
+                Err(_) => std::mem::forget(flight),
             }
         }
     }

@@ -1,3 +1,5 @@
+use std::cell::RefCell;
+use std::collections::HashSet;
 use std::ffi::CStr;
 use std::mem::MaybeUninit;
 use std::os::fd::{AsRawFd, BorrowedFd, IntoRawFd};
@@ -90,9 +92,15 @@ pub(crate) struct Support {
     exportable: bool,
 }
 
+// A dup or a descriptor received over SCM_RIGHTS denotes the same kernel
+// object. Unlike an fd number, this identity survives descriptor recycling.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct Allocation(libc::dev_t, libc::ino_t);
+
 pub(crate) struct Imports {
     fd: khr::external_memory_fd::Device,
     support: Support,
+    live: RefCell<HashSet<Allocation>>,
 }
 
 impl Imports {
@@ -100,11 +108,16 @@ impl Imports {
         Self {
             fd: khr::external_memory_fd::Device::new(instance, raw),
             support,
+            live: RefCell::new(HashSet::new()),
         }
+    }
+
+    pub fn remove(&self, allocation: Allocation) {
+        self.live.borrow_mut().remove(&allocation);
     }
 }
 
-fn dmabuf_size(fd: BorrowedFd<'_>) -> Result<u64, Error> {
+fn dmabuf_info(fd: BorrowedFd<'_>) -> Result<(Allocation, u64), Error> {
     const DMA_BUF_MAGIC: libc::c_long = 0x444d4142;
     let mut fs = MaybeUninit::uninit();
     let mut stat = MaybeUninit::uninit();
@@ -120,7 +133,9 @@ fn dmabuf_size(fd: BorrowedFd<'_>) -> Result<u64, Error> {
         if fs.assume_init().f_type != DMA_BUF_MAGIC {
             return Err(Error::InvalidDmaBuf);
         }
-        u64::try_from(stat.assume_init().st_size).map_err(|_| Error::InvalidDmaBuf)
+        let stat = stat.assume_init();
+        let bytes = u64::try_from(stat.st_size).map_err(|_| Error::InvalidDmaBuf)?;
+        Ok((Allocation(stat.st_dev, stat.st_ino), bytes))
     }
 }
 
@@ -136,6 +151,8 @@ impl Renderer {
     /// Import one explicit linear RGB plane from an acquired commit. The
     /// descriptor comes from that same read and remains owned by its lease.
     /// Drop the texture on supersession; the queue retains it through GPU use.
+    /// Clone that texture for repeated draws. A second import of the same
+    /// live allocation (even via a duplicate FD) returns [`Error::Busy`].
     ///
     /// # Safety
     /// The DMA-BUF must originate on this device with the indicated layout.
@@ -157,7 +174,10 @@ impl Renderer {
             .as_ref()
             .filter(|_| self.accepts(layout.format, modifier))
             .ok_or(Error::UnsupportedModifier)?;
-        let bytes = dmabuf_size(fd)?;
+        let (allocation, bytes) = dmabuf_info(fd)?;
+        if imports.live.borrow().contains(&allocation) {
+            return Err(Error::Busy);
+        }
         layout.validate(bytes)?;
         if !layout.offset.is_multiple_of(4)
             || !layout.stride.is_multiple_of(4)
@@ -212,13 +232,18 @@ impl Renderer {
                 Ok(memory)
             },
         )?;
-        Texture::new(
+        let texture = Texture::new(
             image,
             Backing::DmaBuf {
+                allocation,
                 read,
                 released: std::cell::Cell::new(0),
             },
-        )
+        )?;
+        // No user callbacks or yield between validation and registration. One
+        // live source per allocation bounds this set by the descriptor pool.
+        imports.live.borrow_mut().insert(allocation);
+        Ok(texture)
     }
 }
 
@@ -246,9 +271,9 @@ mod tests {
 
     #[test]
     fn incompatible_fd_is_neither_imported_nor_consumed() {
-        let file = std::fs::File::open(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let file = std::fs::File::open(".").unwrap();
         assert!(matches!(
-            dmabuf_size(file.as_fd()),
+            dmabuf_info(file.as_fd()),
             Err(Error::InvalidDmaBuf)
         ));
         assert!(file.metadata().unwrap().is_dir());

@@ -3,6 +3,7 @@ use std::{cell::Cell, fmt, ptr, rc::Rc};
 use ash::vk;
 
 use crate::device::{Gpu, RGB, WORKING};
+use crate::dmabuf::Allocation;
 use crate::lease::Read;
 use crate::{Error, Format, Layout, Renderer};
 
@@ -131,8 +132,14 @@ pub(crate) struct Source {
 }
 
 pub(crate) enum Backing {
-    Shm { uploaded: Cell<bool> },
-    DmaBuf { read: Read, released: Cell<u64> },
+    Shm {
+        uploaded: Cell<bool>,
+    },
+    DmaBuf {
+        allocation: Allocation,
+        read: Read,
+        released: Cell<u64>,
+    },
 }
 
 impl Texture {
@@ -171,6 +178,14 @@ impl Texture {
 impl Drop for Source {
     fn drop(&mut self) {
         let gpu = &self.image.gpu;
+        if let Backing::DmaBuf { allocation, .. } = self.backing {
+            // No live texture or submission remains. Remove before dropping
+            // the read, whose release callback may immediately reuse the buffer.
+            gpu.imports
+                .as_ref()
+                .expect("imported image")
+                .remove(allocation);
+        }
         // SAFETY: FREE_DESCRIPTOR_SET was enabled; in-flight submissions own
         // references to every sampled source, including discarded frames.
         unsafe {
