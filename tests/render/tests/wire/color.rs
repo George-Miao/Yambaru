@@ -1,0 +1,244 @@
+//! Simulated destinations, real Wayland metadata and Vulkan resolves.
+//! All codes below are independent neutral anchors, not the renderer's transform.
+
+use std::path::Path;
+use std::time::Instant;
+
+use yambaru_color::{Kind, Target as Display};
+use yambaru_render::Target;
+use yambaru_wayland::TestInput::{Position, RemoveOutput};
+
+use super::Window;
+use super::client::{Client, Event, TIMEOUT};
+use super::host::Host;
+
+const VIDEO: &str = "org.example.Video";
+const EDITOR: usize = 80;
+const PATCHES: [usize; 3] = [176, 208, 240];
+const ROW: usize = 96;
+const CODES: [u32; 4] = [520, 668, 769, 0];
+
+pub(super) fn exercise(socket: &Path, host: &mut Host) {
+    let mut editor = Client::connect_app(socket, "Editor", "org.example.Editor");
+    let paper = editor.shm(1);
+    paper.paint([255; 4]);
+    let text = editor.tags();
+    text.srgb();
+    editor.commit(&paper, 1);
+    let first = find(host, 0, Kind::Hdr10, EDITOR, 594);
+    let white = first.check(EDITOR, 594);
+    host.flip(first.target);
+    presented(&mut editor, 1);
+    let Event::Output(_, primary) = editor.take(|e| matches!(e, Event::Output(1, _))) else {
+        unreachable!()
+    };
+
+    let mut video = Client::connect_app(socket, "Player", VIDEO);
+    let tags = video.tags();
+    host.input(Position {
+        client: 2,
+        surface: video.surface_id(),
+        x: 160,
+        y: 64,
+    });
+    let image = video.patches(1, CODES);
+    tags.pq();
+    video.commit(&image, 1);
+    let held = find(host, 0, Kind::Hdr10, PATCHES[2], 769);
+    held.pq(white);
+
+    // Hold a real submission while replacing an unpresented sRGB commit. A
+    // pending, uncommitted description must not relabel either queued image.
+    tags.srgb();
+    let transient = video.patches(2, [1023; 4]);
+    video.commit(&transient, 2);
+    tags.pq();
+    let swapped = video.patches(3, [520, 769, 668, 0]);
+    video.commit(&swapped, 3);
+    tags.srgb();
+    video.sync();
+    held.unchanged(host);
+    host.fail(held.target);
+    video.expect(Event::Discarded(1));
+    video.expect(Event::Discarded(2));
+    let pending = Frame::read(host, 0, Kind::Hdr10);
+    pending.check(PATCHES[1], 769);
+    pending.check(PATCHES[2], 668);
+    host.flip(pending.target);
+    presented(&mut video, 3);
+    assert!(
+        !video
+            .events()
+            .iter()
+            .any(|e| matches!(e, Event::Displayed { id: 1 | 2, .. }))
+    );
+
+    tags.pq();
+    tags.clear();
+    let untagged = video.patches(4, [1023; 4]);
+    video.commit(&untagged, 4);
+    let default = Frame::read(host, 0, Kind::Hdr10);
+    default.check(PATCHES[1], 594);
+    host.flip(default.target);
+    presented(&mut video, 4);
+
+    let child = video.child(96, 0);
+    let alpha = video.straight(&child);
+    let glass = video.translucent(5);
+    child.attach(&glass);
+    tags.pq();
+    video.expect(Event::Release(1));
+    video.commit(&image, 5);
+    let pq = Frame::read(host, 0, Kind::Hdr10);
+    pq.pq(white);
+    // Straight sRGB gray 188, alpha 128/255 over the fourth (black) patch.
+    pq.check(272, 453);
+    host.mirror(1, Display::SDR);
+    let sdr = Frame::read(host, 1, Kind::Sdr);
+    sdr.sdr();
+    host.flip(pq.target);
+    host.flip(sdr.target);
+    presented(&mut video, 5);
+    eprintln!("simulated PQ10 editor={white:?} patches=520,668,769; mirrored SDR");
+
+    // This is an injected controller failure, not evidence of physical HDR.
+    video.expect(Event::Release(1));
+    video.commit(&image, 6);
+    let failed = Frame::read(host, 0, Kind::Hdr10);
+    failed.pq(white);
+    let survivor = Frame::read(host, 1, Kind::Sdr);
+    survivor.sdr();
+    host.fallback(failed.target);
+    host.flip(survivor.target);
+    let fallback = Frame::read(host, 0, Kind::Sdr);
+    fallback.sdr();
+    host.flip(fallback.target);
+    presented(&mut video, 6);
+    host.input(RemoveOutput(0));
+    editor.expect(Event::Window(Window::GlobalRemoved(primary)));
+    host.mirror(0, Display::hdr10(203, 2000).unwrap());
+    let restored = Frame::read(host, 0, Kind::Hdr10);
+    assert_ne!(restored.target.generation, failed.target.generation);
+    restored.pq(white);
+    eprintln!(
+        "simulated PQ10 {:?} rejected, SDR fallback {:?}, replug {:?}",
+        failed.target, fallback.target, restored.target
+    );
+    host.stale(failed.target);
+    host.flip(restored.target);
+    alpha.destroy();
+    drop(child);
+    drop(tags);
+    video.close();
+    drop(text);
+    editor.close();
+}
+
+fn presented(client: &mut Client, id: u32) {
+    let event = client.take(|e| matches!(e, Event::Displayed { .. } | Event::Discarded(_)));
+    assert!(
+        matches!(event, Event::Displayed { id: n, .. } if n == id),
+        "commit {id}: {event:?}"
+    );
+}
+
+struct Frame {
+    target: Target,
+    kind: Kind,
+    pixels: Vec<u8>,
+}
+
+impl Frame {
+    fn read(host: &Host, output: usize, kind: Kind) -> Self {
+        let (target, pixels) = host.resolve(output, kind);
+        assert_eq!(pixels.len(), 640 * 480 * 4);
+        Self {
+            target,
+            kind,
+            pixels,
+        }
+    }
+
+    fn unchanged(&self, host: &Host) {
+        let other = Self::read(host, self.target.output as usize, self.kind);
+        assert_eq!(other.target, self.target);
+        same(&self.pixels, &other.pixels);
+    }
+
+    fn channels(&self, x: usize) -> [u32; 3] {
+        let bytes = pixel(&self.pixels, x, ROW);
+        if self.kind == Kind::Hdr10 {
+            let packed = u32::from_le_bytes(bytes);
+            assert_eq!(packed >> 30, 3);
+            [0, 10, 20].map(|shift| (packed >> shift) & 1023u32)
+        } else {
+            rgb8(bytes)
+        }
+    }
+
+    fn check(&self, x: usize, expected: u32) -> [u32; 3] {
+        let actual = self.channels(x);
+        assert!(
+            near(actual, expected),
+            "{:?} x={x}: {actual:?} not {expected}",
+            self.target
+        );
+        actual
+    }
+
+    fn pq(&self, white: [u32; 3]) {
+        let paper = self.check(EDITOR, 594);
+        assert!(
+            white
+                .into_iter()
+                .zip(paper)
+                .all(|(a, b)| a.abs_diff(b) <= 1)
+        );
+        for (x, code) in PATCHES.into_iter().zip(CODES) {
+            self.check(x, code);
+        }
+    }
+
+    fn sdr(&self) {
+        self.check(EDITOR, 255);
+        self.check(PATCHES[0], 187);
+        self.check(PATCHES[1], 255);
+        self.check(PATCHES[2], 255);
+    }
+}
+
+// Mapping and configuration may produce earlier frames before the commit.
+fn find(host: &mut Host, id: usize, kind: Kind, x: usize, code: u32) -> Frame {
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        let frame = Frame::read(host, id, kind);
+        let sample = frame.channels(x);
+        if near(sample, code) {
+            return frame;
+        }
+        assert!(Instant::now() < deadline, "{sample:?} not {code}");
+        eprintln!("prior {:?} x={x}: {sample:?} awaiting {code}", frame.target);
+        host.flip(frame.target);
+    }
+}
+
+fn near(actual: [u32; 3], expected: u32) -> bool {
+    actual.into_iter().all(|a| a.abs_diff(expected) <= 1)
+}
+
+fn pixel(bytes: &[u8], x: usize, y: usize) -> [u8; 4] {
+    let start = (y * 640 + x) * 4;
+    bytes[start..start + 4].try_into().unwrap()
+}
+
+fn rgb8([b, g, r, a]: [u8; 4]) -> [u32; 3] {
+    assert_eq!(a, 255);
+    [b, g, r].map(u32::from)
+}
+
+fn same(before: &[u8], after: &[u8]) {
+    assert_eq!(before.len(), after.len());
+    if let Some(i) = before.iter().zip(after).position(|(a, b)| a != b) {
+        panic!("byte {i} changed from {} to {}", before[i], after[i]);
+    }
+}

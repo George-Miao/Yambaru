@@ -1,5 +1,6 @@
 #[path = "../client/mod.rs"]
 pub mod client;
+mod color;
 mod host;
 
 use std::env;
@@ -20,6 +21,13 @@ const GREEN: Color = [0, 255, 0, 255];
 const BLUE: Color = [255, 0, 0, 255];
 const GOLD: Color = [16, 174, 236, 255];
 const LILAC: Color = [205, 155, 200, 255];
+
+#[test]
+#[ignore = "requires the pinned Lavapipe and validation environment"]
+fn mixed_color() {
+    host::isolated_color("mixed_color", color::exercise);
+    println!("mixed color: tagged and restored");
+}
 
 #[test]
 #[ignore = "requires the pinned Lavapipe and validation environment"]

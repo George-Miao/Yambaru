@@ -10,8 +10,9 @@ libc = "0.2"
 rustix = { version = "1", features = ["event", "fs", "process", "time"] }
 tempfile = "3"
 wayland-client = "0.31"
-wayland-protocols = { version = "0.32", features = ["client", "unstable"] }
+wayland-protocols = { version = "0.32", features = ["client", "unstable", "staging"] }
 yambaru = { path = "../../crates/yambaru" }
+yambaru-color = { path = "../../crates/yambaru-color" }
 yambaru-harness = { path = "../harness" }
 yambaru-render = { path = "../../crates/yambaru-render" }
 yambaru-wayland = { path = "../../crates/yambaru-wayland", features = ["test-input"] }

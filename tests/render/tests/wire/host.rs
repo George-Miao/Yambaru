@@ -11,6 +11,7 @@ use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::process::{Pid, PidfdFlags, pidfd_open};
 use rustix::time::{ClockId, clock_gettime};
 use yambaru::{Driver, next};
+use yambaru_color::{Kind, Target as Display};
 use yambaru_render::Target;
 use yambaru_wayland::{FrameMetrics, Session, TestInput};
 
@@ -20,6 +21,16 @@ const DISPLAY: &str = "render";
 
 // No env mutation in the test runner and no renderer in the calling process.
 pub(super) fn isolated(test: &str, run: impl FnOnce(&Path, &mut Host)) {
+    let setup = || Session::bind_render(DISPLAY, || panic!("unexpected binding")).unwrap();
+    launch(test, setup, run);
+}
+
+pub(super) fn isolated_color(test: &str, run: impl FnOnce(&Path, &mut Host)) {
+    let setup = || Session::bind_color(DISPLAY, Display::hdr10(203, 2000).unwrap()).unwrap();
+    launch(test, setup, run);
+}
+
+fn launch(test: &str, setup: fn() -> Session, run: impl FnOnce(&Path, &mut Host)) {
     if let Some(dir) = env::var_os("YAMBARU_WIRE_RUNTIME") {
         assert_eq!(env::var_os("XDG_RUNTIME_DIR"), Some(dir.clone()));
         let runtime = Path::new(&dir);
@@ -29,7 +40,7 @@ pub(super) fn isolated(test: &str, run: impl FnOnce(&Path, &mut Host)) {
             Driver::Polling
                 .runtime()
                 .unwrap()
-                .block_on(serve(commands, results));
+                .block_on(serve(commands, results, setup));
         });
         let mut host = Host {
             requests,
@@ -119,6 +130,9 @@ enum Request {
     Sample { output: usize, x: u32, y: u32 },
     Flip(Target, Stamp),
     Fail(Target),
+    Fallback(Target),
+    Mirror(usize, Display),
+    Resolve(usize, Kind),
     Metrics(usize),
     Automatic,
     Reset,
@@ -129,6 +143,7 @@ enum Request {
 enum Reply {
     Ready,
     Frame(Target, [u8; 4]),
+    Resolved(Target, Vec<u8>),
     Applied(bool),
     Metrics(FrameMetrics),
 }
@@ -179,6 +194,29 @@ impl Host {
         (target, pixel)
     }
 
+    pub fn resolve(&self, id: usize, kind: Kind) -> (Target, Vec<u8>) {
+        let Reply::Resolved(target, pixels) = self.request(Request::Resolve(id, kind)) else {
+            unreachable!()
+        };
+        assert_eq!(target.output, id as u64);
+        (target, pixels)
+    }
+
+    pub fn mirror(&self, id: usize, display: Display) {
+        assert!(matches!(
+            self.request(Request::Mirror(id, display)),
+            Reply::Ready
+        ));
+    }
+
+    pub fn fallback(&self, target: Target) {
+        assert!(matches!(
+            self.request(Request::Fallback(target)),
+            Reply::Ready
+        ));
+        self.stale(target);
+    }
+
     pub fn fail(&self, target: Target) {
         assert!(matches!(
             self.request(Request::Fail(target)),
@@ -218,8 +256,13 @@ impl Host {
 
 // The same session and readiness race as the installed runtime. Waiting for a
 // GPU submission never occupies a turn: the next fence or deadline wakes it.
-async fn serve(commands: async_channel::Receiver<Request>, results: mpsc::Sender<Reply>) {
-    let mut session = Session::bind_render(DISPLAY, || panic!("unexpected binding")).unwrap();
+async fn serve(
+    commands: async_channel::Receiver<Request>,
+    results: mpsc::Sender<Reply>,
+    setup: fn() -> Session,
+) {
+    let mut session = setup();
+    let mut resolve = None;
     let mut sample = None;
     let mut timer = None;
     let mut automatic = None;
@@ -244,6 +287,12 @@ async fn serve(commands: async_channel::Receiver<Request>, results: mpsc::Sender
             sample = None;
             reply = Some(Reply::Frame(target, pixel));
         }
+        if let Some((id, kind)) = resolve
+            && let Some((target, pixels)) = session.resolved(id, kind)
+        {
+            resolve = None;
+            reply = Some(Reply::Resolved(target, pixels.to_vec()));
+        }
         if timer.is_some_and(|at| Instant::now() >= at) {
             timer = None;
             reply = Some(Reply::Ready);
@@ -265,6 +314,18 @@ async fn serve(commands: async_channel::Receiver<Request>, results: mpsc::Sender
             Request::Sample { output, x, y } => {
                 sample = Some((output, x, y));
                 None
+            }
+            Request::Resolve(id, kind) => {
+                resolve = Some((id, kind));
+                None
+            }
+            Request::Mirror(id, display) => {
+                session.mirror(id, display).unwrap();
+                Some(Reply::Ready)
+            }
+            Request::Fallback(target) => {
+                session.fallback(target).unwrap();
+                Some(Reply::Ready)
             }
             Request::Timer => {
                 timer = Some(Instant::now() + Duration::from_millis(5));
