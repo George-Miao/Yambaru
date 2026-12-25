@@ -1,5 +1,4 @@
 use std::io;
-use std::os::fd::AsFd;
 
 use drm::buffer::DrmFourcc;
 use drm::control::atomic::AtomicModeReq;
@@ -7,6 +6,7 @@ use drm::control::{
     AtomicCommitFlags as Flags, Device, PlaneType, ResourceHandle, ResourceHandles, crtc,
     framebuffer, plane, property,
 };
+use rustix::ioctl::{Opcode, Updater, ioctl, opcode};
 
 use crate::card::{Card, Link};
 
@@ -49,51 +49,67 @@ impl<H: ResourceHandle> Properties<H> {
     }
 }
 
-fn primary(
-    card: &Card,
-    resources: &ResourceHandles,
-    link: &Link,
-) -> io::Result<(crtc::Handle, Properties<plane::Handle>)> {
-    let mut crtcs = Vec::new();
-    for &handle in link.connector.encoders() {
-        let encoder = card.get_encoder(handle)?;
-        crtcs.extend(resources.filter_crtcs(encoder.possible_crtcs()));
-        if link.connector.current_encoder() == Some(handle)
-            && let Some(crtc) = encoder.crtc()
-        {
-            crtcs.insert(0, crtc);
-        }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Route {
+    pub crtc: crtc::Handle,
+    pub plane: plane::Handle,
+}
+
+impl Route {
+    pub fn conflicts(self, other: Self) -> bool {
+        self.crtc == other.crtc || self.plane == other.plane
     }
-    let planes = card.plane_handles()?;
-    for crtc in crtcs {
-        for &handle in &planes {
-            let plane = card.get_plane(handle)?;
-            if !plane.formats().contains(&(DrmFourcc::Xrgb8888 as u32))
-                || !resources
-                    .filter_crtcs(plane.possible_crtcs())
-                    .contains(&crtc)
-                || plane.crtc().is_some_and(|active| active != crtc)
+
+    pub fn available(
+        card: &Card,
+        resources: &ResourceHandles,
+        link: &Link,
+    ) -> io::Result<Vec<Self>> {
+        let mut crtcs = Vec::new();
+        for &handle in link.connector.encoders() {
+            let encoder = card.get_encoder(handle)?;
+            for crtc in resources.filter_crtcs(encoder.possible_crtcs()) {
+                if !crtcs.contains(&crtc) {
+                    crtcs.push(crtc);
+                }
+            }
+            if link.connector.current_encoder() == Some(handle)
+                && let Some(crtc) = encoder.crtc()
+                && let Some(index) = crtcs.iter().position(|&id| id == crtc)
             {
+                crtcs.swap(0, index);
+            }
+        }
+        let mut routes = Vec::new();
+        for handle in card.plane_handles()? {
+            let plane = card.get_plane(handle)?;
+            if !plane.formats().contains(&(DrmFourcc::Xrgb8888 as u32)) {
                 continue;
             }
+            let possible = resources.filter_crtcs(plane.possible_crtcs());
             let props = Properties::read(card, handle)?;
-            if props
+            if !props
                 .get("type")
                 .is_some_and(|(_, ty)| *ty == PlaneType::Primary as u64)
             {
-                return Ok((crtc, props));
+                continue;
+            }
+            for &crtc in &crtcs {
+                if possible.contains(&crtc) && plane.crtc().is_none_or(|active| active == crtc) {
+                    routes.push(Self {
+                        crtc,
+                        plane: handle,
+                    });
+                }
             }
         }
+        routes.sort_by_key(|route| Some(&route.crtc) != crtcs.first());
+        Ok(routes)
     }
-    Err(io::Error::new(
-        io::ErrorKind::Unsupported,
-        "no compatible XRGB8888 primary plane",
-    ))
 }
 
 pub(super) struct Modeset {
-    pub crtc: crtc::Handle,
-    plane: plane::Handle,
+    pub route: Route,
     fb: property::Handle,
     off: AtomicModeReq,
 }
@@ -101,11 +117,12 @@ pub(super) struct Modeset {
 impl Modeset {
     pub fn enable(
         card: &Card,
-        resources: &ResourceHandles,
+        route: Route,
         link: &Link,
         initial: framebuffer::Handle,
     ) -> io::Result<Self> {
-        let (crtc, plane) = primary(card, resources, link)?;
+        let crtc = route.crtc;
+        let plane = Properties::read(card, route.plane)?;
         let connector = Properties::read(card, link.connector.handle())?;
         let controller = Properties::read(card, crtc)?;
         let mut off = AtomicModeReq::new();
@@ -156,25 +173,33 @@ impl Modeset {
         // The kernel holds its own reference after a successful modeset.
         let _ = card.destroy_property_blob(blob.into());
         result?;
-        Ok(Self {
-            crtc,
-            plane: plane.object,
-            fb,
-            off,
-        })
+        Ok(Self { route, fb, off })
     }
 
-    pub fn flip(&self, card: &Card, fb: framebuffer::Handle) -> io::Result<()> {
-        // The steady-state request changes exactly one property. Pass fixed
-        // arrays to drm-rs rather than allocating an AtomicModeReq per frame.
-        drm_ffi::mode::atomic_commit(
-            card.as_fd(),
-            (Flags::NONBLOCK | Flags::PAGE_FLIP_EVENT).bits(),
-            &mut [self.plane.into()],
-            &mut [1],
-            &mut [self.fb.into()],
-            &mut [u64::from(u32::from(fb))],
-        )
+    pub fn flip(&self, card: &Card, fb: framebuffer::Handle, cookie: u64) -> io::Result<()> {
+        // drm-ffi's atomic_commit unconditionally zeros user_data. Keep the
+        // exact same UAPI and pass a non-reused submission cookie instead.
+        use drm_ffi::drm_mode_atomic as Atomic;
+        const ATOMIC: Opcode = opcode::read_write::<Atomic>(b'd', 0xbc);
+        let plane = u32::from(self.route.plane);
+        let count = 1_u32;
+        let property = u32::from(self.fb);
+        let value = u64::from(u32::from(fb));
+        let mut request = Atomic {
+            flags: (Flags::NONBLOCK | Flags::PAGE_FLIP_EVENT).bits(),
+            count_objs: 1,
+            objs_ptr: (&raw const plane) as u64,
+            count_props_ptr: (&raw const count) as u64,
+            props_ptr: (&raw const property) as u64,
+            prop_values_ptr: (&raw const value) as u64,
+            user_data: cookie,
+            ..Default::default()
+        };
+        // SAFETY: DRM_IOCTL_MODE_ATOMIC takes drm_mode_atomic by reference.
+        // The kernel copies all four one-element arrays before returning;
+        // only the integer cookie, not a pointer, survives the ioctl.
+        unsafe { ioctl(card, Updater::<ATOMIC, _>::new(&mut request))? };
+        Ok(())
     }
 
     pub fn disable(&mut self, card: &Card) -> io::Result<()> {

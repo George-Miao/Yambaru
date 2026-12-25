@@ -10,8 +10,8 @@ use drm::{ClientCapability, Device, DriverCapability};
 use rustix::fs::{Dev, FileType, Mode as FileMode, OFlags, fstat, major, minor, open};
 use rustix::io::Errno;
 
-use crate::Devices;
-use crate::scanout::Scanout;
+use crate::heads::Heads;
+use crate::{Devices, Event};
 
 pub(super) struct Card {
     fd: OwnedFd,
@@ -59,6 +59,9 @@ fn candidates(seat: &str, filter: Option<&str>) -> io::Result<Vec<udev::Device>>
             && !device.parent().is_some_and(|parent| {
                 parent.driver() == Some(OsStr::new("vkms"))
                     || parent.sysname().as_encoded_bytes().starts_with(b"vkms")
+                    // Configfs names a VKMS faux device after the user-selected
+                    // instance, not the driver. Verify DRM_VERSION below.
+                    || parent.subsystem() == Some(OsStr::new("faux"))
             })
         {
             continue;
@@ -80,11 +83,30 @@ pub(super) fn gone(error: &io::Error) -> bool {
     )
 }
 
-pub(super) fn connect(devices: &Devices, filter: Option<&str>) -> io::Result<Option<Scanout>> {
+pub(super) struct Primary {
+    path: PathBuf,
+    dev: Dev,
+}
+
+impl Primary {
+    fn matches(&self, path: &Path, dev: Option<Dev>) -> bool {
+        self.path == path && Some(self.dev) == dev
+    }
+}
+
+pub(super) fn connect(
+    devices: &Devices,
+    filter: Option<&str>,
+    primary: Option<&Primary>,
+    events: &mut Vec<Event>,
+) -> io::Result<Option<Heads>> {
     select(
         candidates(devices.name(), filter)?
             .iter()
-            .map(|device| Card::probe(devices, filter, device)),
+            .filter(|device| {
+                primary.is_none_or(|pin| pin.matches(device.syspath(), device.devnum()))
+            })
+            .map(|device| Card::probe(devices, filter, device, events)),
     )
 }
 
@@ -113,7 +135,8 @@ impl Card {
         devices: &Devices,
         filter: Option<&str>,
         device: &udev::Device,
-    ) -> io::Result<Option<Scanout>> {
+        events: &mut Vec<Event>,
+    ) -> io::Result<Option<Heads>> {
         let Some(node) = device.devnode() else {
             return Ok(None);
         };
@@ -122,6 +145,22 @@ impl Card {
             devices: devices.clone(),
             path: device.syspath().to_owned(),
         });
+        // Enumeration predates the seat open. A replacement can reuse both
+        // /dev/dri/cardN and its dev_t. Bind this fd to the selected sysfs
+        // device before issuing any DRM ioctl on it.
+        let stat = fstat(&card)?;
+        if stat.st_nlink == 0 || Some(stat.st_rdev) != device.devnum() {
+            return Ok(None);
+        }
+        if FileType::from_raw_mode(stat.st_mode) != FileType::CharacterDevice {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        match sysfs_device(stat.st_rdev) {
+            Ok(path) if path != card.path => return Ok(None),
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        }
         let driver =
             card.get_driver()?.name.into_string().map_err(|_| {
                 io::Error::new(io::ErrorKind::InvalidData, "invalid DRM driver name")
@@ -142,12 +181,23 @@ impl Card {
                 ));
             }
         }
-        let resources = card.resource_handles()?;
-        select(resources.connectors().iter().map(|&handle| {
-            card.link(&driver, handle)?
-                .map(|link| Scanout::start(card.clone(), &resources, link))
-                .transpose()
-        }))
+        let nodes = Nodes {
+            primary: stat.st_rdev,
+            timeline: timeline(&card)?,
+        };
+        Heads::probe(card, driver, nodes, events)
+    }
+
+    // During unregister GETRESOURCES can still report live-looking links on
+    // the deleted node. Check the seat fd's inode, not a reusable card name.
+    pub fn detached(&self) -> io::Result<bool> {
+        Ok(fstat(self)?.st_nlink == 0)
+    }
+
+    pub fn lost(&self, error: &io::Error) -> bool {
+        gone(error)
+            || (error.kind() == io::ErrorKind::PermissionDenied
+                && matches!(self.detached(), Ok(true)))
     }
 
     pub fn link(&self, driver: &str, handle: connector::Handle) -> io::Result<Option<Link>> {
@@ -185,12 +235,16 @@ pub(super) struct Nodes {
     pub timeline: bool,
 }
 
+fn sysfs_device(dev: Dev) -> io::Result<PathBuf> {
+    std::fs::canonicalize(format!("/sys/dev/char/{}:{}", major(dev), minor(dev)))
+}
+
 impl Nodes {
-    pub fn query(card: &Card) -> io::Result<Self> {
-        Ok(Self {
-            primary: fstat(card)?.st_rdev,
-            timeline: timeline(card)?,
-        })
+    pub fn pin(&self, card: &Card) -> Primary {
+        Primary {
+            path: card.path.clone(),
+            dev: self.primary,
+        }
     }
 
     pub fn primary(&self) -> (u32, u32) {
@@ -218,8 +272,7 @@ impl Nodes {
             return Err(io::ErrorKind::InvalidData.into());
         }
         let actual = stat.st_rdev;
-        let sysfs =
-            std::fs::canonicalize(format!("/sys/dev/char/{}:{}", major(actual), minor(actual)))?;
+        let sysfs = sysfs_device(actual)?;
         if !render_sibling(&card.path, self.primary, &path, &sysfs, actual) {
             return Err(io::ErrorKind::NotFound.into());
         }
@@ -262,16 +315,14 @@ pub(super) struct Link {
 }
 
 impl Link {
-    pub fn current(&self, card: &Card) -> io::Result<bool> {
-        let Some(link) = card.link(&self.driver, self.connector.handle())? else {
-            return Ok(false);
-        };
+    pub fn matches(&self, link: &Self) -> bool {
         // Connector object ids can survive a monitor swap. Conversely, a
         // connector's full mode list and current encoder can change on modeset.
-        Ok(link.connector.interface() == self.connector.interface()
+        link.connector.handle() == self.connector.handle()
+            && link.connector.interface() == self.connector.interface()
             && link.connector.interface_id() == self.connector.interface_id()
             && link.edid == self.edid
-            && link.mode == self.mode)
+            && link.mode == self.mode
     }
 }
 
@@ -302,6 +353,22 @@ mod tests {
     use drm_ffi::drm_mode_modeinfo;
 
     use super::*;
+
+    #[test]
+    fn primary_affinity_does_not_follow_a_reused_minor_or_a_renumbered_device() {
+        use rustix::fs::makedev;
+
+        let path = Path::new("/sys/devices/gpu/drm/card1");
+        let dev = makedev(226, 1);
+        let pin = Primary {
+            path: path.to_owned(),
+            dev,
+        };
+        assert!(pin.matches(path, Some(dev)));
+        assert!(!pin.matches(Path::new("/sys/devices/other/drm/card1"), Some(dev)));
+        assert!(!pin.matches(path, Some(makedev(226, 2))));
+        assert!(!pin.matches(path, None));
+    }
 
     #[test]
     fn render_identity_requires_the_opened_sibling_even_for_dynamic_minors() {

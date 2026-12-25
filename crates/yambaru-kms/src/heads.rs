@@ -1,0 +1,271 @@
+use std::io;
+use std::os::fd::{AsFd, OwnedFd};
+use std::rc::Rc;
+use std::task::{Context, Poll};
+use std::time::Duration;
+
+use compio::runtime::fd::PollFd;
+use drm::control::{Device, PageFlipEvent, connector, from_u32};
+use drm_ffi::{DRM_EVENT_FLIP_COMPLETE, drm_event, drm_event_vblank};
+use rustix::io::{Errno, read};
+
+use crate::card::{self, Card, Nodes};
+use crate::display::Change;
+use crate::modeset::Route;
+use crate::scanout::{PresentError, Scanout};
+use crate::{Event, OutputId};
+
+/// One open file description, hence one kernel event queue, across all
+/// connectors. Drop scanouts before the watch and the seat's master fd.
+pub(super) struct Heads {
+    pub active: Vec<Scanout>,
+    watch: PollFd<OwnedFd>,
+    pub card: Rc<Card>,
+    driver: String,
+    unsupported: Vec<connector::Handle>,
+    nodes: Nodes,
+    cookie: u64,
+}
+
+impl Heads {
+    pub fn probe(
+        card: Rc<Card>,
+        driver: String,
+        nodes: Nodes,
+        events: &mut Vec<Event>,
+    ) -> io::Result<Option<Self>> {
+        let mut heads = Self {
+            active: Vec::new(),
+            unsupported: Vec::new(),
+            watch: PollFd::new(card.as_fd().try_clone_to_owned()?)?,
+            nodes,
+            card,
+            driver,
+            cookie: 0,
+        };
+        heads.refresh(Change::Probe, events)?;
+        Ok((!heads.active.is_empty()).then_some(heads))
+    }
+
+    pub fn nodes(&self, id: OutputId) -> io::Result<&Nodes> {
+        if !self.active.iter().any(|head| !head.lost && head.id() == id) {
+            return Err(io::ErrorKind::NotFound.into());
+        }
+        Ok(&self.nodes)
+    }
+
+    /// One anonymous hotplug can be attributed to a visible topology
+    /// change. Multiple anonymous notifications have no reliable mapping
+    /// to the final snapshot, even when a different head disappeared.
+    pub fn refresh(&mut self, change: Change, events: &mut Vec<Event>) -> io::Result<()> {
+        if self.card.detached()? {
+            return Err(Errno::NODEV.into());
+        }
+        let resources = self.card.resource_handles()?;
+        let mut links = Vec::new();
+        let mut unsupported = Vec::new();
+        let mut failure = None;
+        for &handle in resources.connectors() {
+            match self.card.link(&self.driver, handle) {
+                Ok(Some(link)) => links.push(link),
+                Ok(None) => {}
+                Err(e) if card::gone(&e) => {}
+                Err(e) => {
+                    unsupported.push(handle);
+                    failure.get_or_insert(e);
+                }
+            }
+        }
+        // A change to an unsupported connector also explains a card-wide
+        // hotplug. Do not tear down its usable peers just because the newly
+        // connected screen has no SDR timing.
+        let hotplug = change == Change::Hotplug && self.unsupported == unsupported;
+        self.unsupported = unsupported;
+        let unchanged =
+            |head: &Scanout| !head.lost && links.iter().any(|link| head.link.matches(link));
+        let ambiguous = change == Change::Ambiguous
+            || (hotplug && self.active.len() == links.len() && self.active.iter().all(unchanged));
+        self.active.retain(|head| {
+            if !ambiguous && unchanged(head) {
+                return true;
+            }
+            events.push(Event::Removed(head.id()));
+            false
+        });
+        // Release superseded routes first. Constrained connectors get first
+        // choice among the remaining compatible CRTC/primary-plane pairs.
+        let mut candidates = Vec::new();
+        for link in links {
+            if self.active.iter().any(|head| head.link.matches(&link)) {
+                continue;
+            }
+            match Route::available(&self.card, &resources, &link) {
+                Ok(mut routes) => {
+                    self.exclude_active(&mut routes);
+                    candidates.push((link, routes));
+                }
+                Err(e) => {
+                    failure.get_or_insert(e);
+                }
+            }
+        }
+        candidates.sort_by_key(|(_, routes)| routes.len());
+        for (link, mut routes) in candidates {
+            self.exclude_active(&mut routes);
+            if routes.is_empty() {
+                failure.get_or_insert_with(|| {
+                    io::Error::new(io::ErrorKind::Unsupported, "no free XRGB8888 primary route")
+                });
+                continue;
+            }
+            match Scanout::start(self.card.clone(), link, &routes) {
+                Ok(head) => {
+                    events.push(Event::Added(head.output(&self.nodes)));
+                    self.active.push(head);
+                }
+                Err(e) => {
+                    failure.get_or_insert(e);
+                }
+            }
+        }
+        if self.active.is_empty()
+            && let Some(e) = failure
+        {
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    fn exclude_active(&self, routes: &mut Vec<Route>) {
+        routes.retain(|route| {
+            !self
+                .active
+                .iter()
+                .any(|head| head.route().conflicts(*route))
+        });
+    }
+
+    pub fn present(
+        &mut self,
+        id: OutputId,
+        frame: u64,
+        draw: impl FnOnce(&mut [u8], i32, i32, usize) -> io::Result<()>,
+    ) -> io::Result<bool> {
+        let head = self
+            .active
+            .iter_mut()
+            .find(|head| head.id() == id)
+            .ok_or(io::ErrorKind::NotFound)?;
+        if head.lost {
+            return Ok(false);
+        }
+        match head.present(id, frame, &mut self.cookie, draw) {
+            Ok(submitted) => Ok(submitted),
+            Err(PresentError::Device(e)) if self.card.lost(&e) => {
+                head.lost = true;
+                Ok(false)
+            }
+            Err(PresentError::Device(e) | PresentError::Draw(e)) => Err(e),
+        }
+    }
+
+    pub fn lost(&self) -> bool {
+        self.active.iter().any(|head| head.lost)
+    }
+
+    pub fn poll_ready(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if self.lost() {
+            return Poll::Ready(Ok(()));
+        }
+        // A retired CRTC can still have a completion queued on this fd
+        // even with no pending frames on the remaining heads.
+        self.watch.poll_read_ready(cx)
+    }
+
+    pub fn dispatch(&mut self, events: &mut Vec<Event>) -> io::Result<()> {
+        // One bounded nonblocking read per turn. Unlike drm-rs receive_events,
+        // retain the 64-bit user_data so a recycled CRTC cannot steal a flip.
+        let mut buf = [0; 1024];
+        let len = match read(&self.watch, &mut buf) {
+            Ok(0) => return Err(Errno::NODEV.into()),
+            Ok(len) => len,
+            Err(Errno::AGAIN | Errno::INTR) => return Ok(()),
+            Err(e) => return Err(e.into()),
+        };
+        flips(&buf[..len], |cookie, flip| {
+            if let Some(head) = self
+                .active
+                .iter_mut()
+                .find(|head| head.route().crtc == flip.crtc)
+                && let Some(event) = head.complete(cookie, flip)
+            {
+                events.push(event);
+            }
+        })
+    }
+}
+
+fn flips(mut bytes: &[u8], mut deliver: impl FnMut(u64, PageFlipEvent)) -> io::Result<()> {
+    // A DRM read returns whole records, including any driver-specific events.
+    while !bytes.is_empty() {
+        if bytes.len() < size_of::<drm_event>() {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        // SAFETY: The checked header is a C struct of two unrestricted u32s.
+        let header = unsafe { bytes.as_ptr().cast::<drm_event>().read_unaligned() };
+        let len = header.length as usize;
+        if len < size_of::<drm_event>() || len > bytes.len() {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let (record, rest) = bytes.split_at(len);
+        bytes = rest;
+        if header.type_ != DRM_EVENT_FLIP_COMPLETE {
+            continue;
+        }
+        if record.len() < size_of::<drm_event_vblank>() {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        // SAFETY: The complete UAPI payload above is plain integer data.
+        let event = unsafe { record.as_ptr().cast::<drm_event_vblank>().read_unaligned() };
+        let crtc = from_u32(event.crtc_id).ok_or(io::ErrorKind::InvalidData)?;
+        deliver(
+            event.user_data,
+            PageFlipEvent {
+                crtc,
+                frame: event.sequence,
+                duration: Duration::from_micros(
+                    u64::from(event.tv_sec) * 1_000_000 + u64::from(event.tv_usec),
+                ),
+            },
+        );
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_read_routes_reversed_completions_with_full_width_cookies() {
+        let mut bytes = Vec::new();
+        bytes.extend(1_u32.to_ne_bytes());
+        bytes.extend(8_u32.to_ne_bytes());
+        for (cookie, crtc) in [(1_u64 << 48 | 1, 27_u32), (1, 13)] {
+            bytes.extend(DRM_EVENT_FLIP_COMPLETE.to_ne_bytes());
+            bytes.extend(32_u32.to_ne_bytes());
+            bytes.extend(cookie.to_ne_bytes());
+            for field in [23, 123_456, 101, crtc] {
+                bytes.extend(field.to_ne_bytes());
+            }
+        }
+        let mut seen = Vec::new();
+        flips(&bytes, |cookie, event| {
+            assert_eq!(event.frame, 101);
+            assert_eq!(event.duration, Duration::from_micros(23_123_456));
+            seen.push((cookie, u32::from(event.crtc)));
+        })
+        .unwrap();
+        assert_eq!(seen, [(1 << 48 | 1, 27), (1, 13)]);
+    }
+}
