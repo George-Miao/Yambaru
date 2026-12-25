@@ -1,6 +1,6 @@
 # Yambaru delivery checklist
 
-[Handoff](HANDOFF.md) defines the requirements and test fixtures. [Changelog](../CHANGELOG.md) records what landed under the same item IDs. Check an item after review, integration and its checks. Keep the stage exit open until its evidence is available, including any required hardware runs.
+The local `docs/HANDOFF.md` defines the requirements and test fixtures. The [changelog](../CHANGELOG.md) records what landed under the same item IDs. Check an item after review, integration and its checks. Keep the stage exit open until its evidence is available, including any required hardware runs.
 
 ## S00
 
@@ -16,7 +16,7 @@ Physical drag and fast-start tests belong to S02. The VM confirmed device recogn
 
 ## S01
 
-**Wayland and IPC on Compio** | S00 passed. S01.1 and S01.2 can start in parallel. | Session, Services, Test infrastructure
+**Wayland and IPC on Compio** | In progress after S00 | Session, Services, Test infrastructure
 
 - [ ] **S01.1** Run headless and nested XDG/SHM sessions with seats, popups, subsurfaces, callbacks and relative motion, including pointer lock.
 - [ ] **S01.2** Add `yam version`, `snapshot`, `subscribe` and a test action over authenticated, bounded Unix socket IPC.
@@ -36,7 +36,7 @@ Physical drag and fast-start tests belong to S02. The VM confirmed device recogn
 
 ## S03
 
-**Rendering and buffer lifetime** | S03.1 can start offscreen alongside S01. Integration needs S01 clients and S02 flips. | Graphics, Display
+**Rendering and buffer lifetime** | S03.1 in progress offscreen. Integration needs S01 clients and S02 flips. | Graphics, Display
 
 - [ ] **S03.1** Match devices, validate SHM and DMA-BUF imports, compose linear RGBA16F with a cursor and submit on the session thread.
 - [ ] **S03.2** Honor acquire points and retire each lease only after all readers and scanout uses finish, including failure paths.
