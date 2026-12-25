@@ -1,4 +1,4 @@
-name: S02
+name: S03
 on:
   push:
   pull_request:
@@ -18,13 +18,13 @@ jobs:
       - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
         with:
           enable_kvm: true
-      - name: Verify workspace, replay, private sessions and native KVM drag
+      - name: Verify workspace, sessions, native input and validated presentation guests
         shell: bash
         run: |
           mkdir -p target/ci
           echo "$GITHUB_SHA" > target/ci/commit
           sha256sum Cargo.lock flake.lock > target/ci/locks.sha256
-          nix develop --no-update-lock-file -c cargo xtask verify S02 2>&1 | tee target/ci/verify.log
+          nix develop --no-update-lock-file -c cargo xtask verify S03 2>&1 | tee target/ci/verify.log
       - name: Expand replay seeds
         if: github.event_name == 'schedule'
         shell: bash
@@ -37,19 +37,19 @@ jobs:
               cargo xtask replay target/ci/nightly.trace
             done
           SEEDS
-      - name: Validate release renderer with Lavapipe and guest DMA-BUF
-        shell: bash
-        run: nix build --no-update-lock-file --no-link -L .#checks.x86_64-linux.yambaru-offscreen 2>&1 | tee target/ci/offscreen.log
       - name: Check package, isolated headless sessions and KVM guests
         shell: bash
         run: nix flake check --no-update-lock-file -L 2>&1 | tee target/ci/flake.log
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: failure()
         with:
-          name: s02-failure
+          name: s03-failure
           path: |
             target/ci/
             tests/traces/
             tests/vm/
             tests/harness/tests/s02.rs
             tests/native/src/
+            tests/render/tests/
+            nix/multihead.nix
+            nix/wire.nix

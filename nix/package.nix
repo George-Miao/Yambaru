@@ -12,6 +12,7 @@ let
         ../crates
         ../tests/harness
         ../tests/native
+        ../tests/render
         ../tests/traces
         ../tests/wlcs
         ../xtask
@@ -61,7 +62,7 @@ in
     }
   );
 
-  offscreen = import ./offscreen.nix { inherit pkgs deps common; };
+  renderChecks = import ./render.nix { inherit pkgs deps common; };
 
   nativeClients = pkgs.rustPlatform.buildRustPackage (
     package "yambaru-native-clients" [ "yambaru-native-clients" ]

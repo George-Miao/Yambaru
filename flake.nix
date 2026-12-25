@@ -20,7 +20,7 @@
         yambaru
         headless
         nativeClients
-        offscreen
+        renderChecks
         ;
     in
     {
@@ -29,10 +29,9 @@
         inherit yambaru;
         default = yambaru;
       };
-      checks.${system} = {
+      checks.${system} = renderChecks // {
         inherit yambaru;
         yambaru-headless = headless;
-        yambaru-offscreen = offscreen;
         yambaru-vm = import ./tests/vm {
           inherit pkgs yambaru;
           inherit (deps) libinput;

@@ -6,7 +6,7 @@ use std::io::{self, Write};
 use std::path::Path;
 use std::process::{Command, ExitCode, Output};
 
-const USAGE: &str = "Usage: cargo xtask verify S00|S01|S02 | cargo xtask headless | cargo xtask offscreen | cargo xtask replay <trace>";
+const USAGE: &str = "Usage: cargo xtask verify S00|S01|S02|S03 | cargo xtask headless | cargo xtask offscreen | cargo xtask replay <trace>";
 
 type Result<T, E = Box<dyn Error>> = std::result::Result<T, E>;
 
@@ -16,6 +16,7 @@ fn main() -> ExitCode {
         (Some(cmd), Some(stage), None) if cmd == "verify" && stage == "S00" => verify(),
         (Some(cmd), Some(stage), None) if cmd == "verify" && stage == "S01" => verify_s01(),
         (Some(cmd), Some(stage), None) if cmd == "verify" && stage == "S02" => verify_s02(),
+        (Some(cmd), Some(stage), None) if cmd == "verify" && stage == "S03" => verify_s03(),
         (Some(cmd), None, None) if cmd == "headless" => headless(),
         (Some(cmd), dir, None) if cmd == "offscreen" => {
             offscreen::check(dir.as_deref().map(Path::new))
@@ -71,13 +72,20 @@ fn verify_s01() -> Result<()> {
 fn verify_s02() -> Result<()> {
     verify_s01()?;
     sessions(cargo_command()?, "s02")?;
-    run(Command::new("nix").args([
-        "build",
-        "--no-update-lock-file",
-        "--no-link",
-        "-L",
-        ".#checks.x86_64-linux.yambaru-vm",
-    ]))
+    guest("yambaru-vm")
+}
+
+fn verify_s03() -> Result<()> {
+    verify_s02()?;
+    guest("yambaru-offscreen")?;
+    guest("yambaru-wire")?;
+    guest("yambaru-multihead")
+}
+
+fn guest(name: &str) -> Result<()> {
+    run(Command::new("nix")
+        .args(["build", "--no-update-lock-file", "--no-link", "-L"])
+        .arg(format!(".#checks.x86_64-linux.{name}")))
 }
 
 fn headless() -> Result<()> {

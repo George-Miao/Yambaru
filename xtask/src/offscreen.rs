@@ -27,11 +27,12 @@ pub(super) fn check(prebuilt: Option<&Path>) -> Result<()> {
     let layers = env::var_os("YAMBARU_VALIDATION").ok_or("missing pinned validation layers")?;
     suite(&mut tests("yambaru_render")?)?;
     suite(&mut tests("retirement")?)?;
-    // Both GPU suites must create devices through the validation layer. Merely
-    // requesting it via VK_INSTANCE_LAYERS does not guarantee activation.
-    for name in ["yambaru_render", "offscreen"] {
+    // Requesting validation does not guarantee it was actually loaded.
+    for name in ["yambaru_render", "dmabuf", "offscreen"] {
         let output = suite(
             tests(name)?
+                .env_remove("VK_ADD_DRIVER_FILES")
+                .env_remove("VK_ICD_FILENAMES")
                 .env("VK_DRIVER_FILES", &icd)
                 .env("VK_LAYER_PATH", &layers)
                 .env("VK_INSTANCE_LAYERS", "VK_LAYER_KHRONOS_validation")
