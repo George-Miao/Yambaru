@@ -9,10 +9,9 @@ use smithay::wayland::compositor::{
 use smithay::wayland::shell::xdg::SurfaceCachedState;
 use smithay::wayland::viewporter::{ViewportCachedState, ensure_viewport_valid};
 use wayland_server::protocol::wl_surface::WlSurface;
-use yambaru_render::lease::Commit;
 
 use super::super::subsurface;
-use super::{Content, Feedback, Local, Sample};
+use super::{Local, Sample, Update};
 
 pub(super) fn offset(data: &SurfaceData) -> Point<i32, Logical> {
     if data.role == Some("subsurface") {
@@ -25,16 +24,11 @@ pub(super) fn offset(data: &SurfaceData) -> Point<i32, Logical> {
     }
 }
 
-pub(super) fn build(
-    data: &SurfaceData,
-    content: Rc<Content>,
-    commit: Commit,
-    feedback: Option<Feedback>,
-) -> Option<Sample> {
+pub(super) fn build(data: &SurfaceData, update: Update) -> Option<Sample> {
+    let content = update.content?;
     let (scale, transform, input, opaque) = {
         let mut attrs = data.cached_state.get::<SurfaceAttributes>();
         let attrs = attrs.current();
-        attrs.damage.clear();
         (
             attrs.buffer_scale,
             Transform::from(attrs.buffer_transform),
@@ -58,8 +52,10 @@ pub(super) fn build(
         offset: subsurface::position(data),
     };
     Some(Sample {
-        commit,
-        feedback,
+        commit: update.commit,
+        feedback: update.feedback,
+        color: update.color,
+        damage: Rc::new(update.damage),
         content,
         view,
         scale,

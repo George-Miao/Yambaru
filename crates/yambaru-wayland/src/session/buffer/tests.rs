@@ -1,3 +1,5 @@
+mod metadata;
+
 use std::ffi::c_void;
 use std::fs::File;
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
@@ -42,6 +44,7 @@ const XR24: u32 = u32::from_le_bytes(*b"XR24");
 
 #[derive(Default)]
 struct Client {
+    colors: metadata::Wire,
     compositor: Option<wl_compositor::WlCompositor>,
     xdg: Option<xdg_wm_base::XdgWmBase>,
     sub: Option<wl_subcompositor::WlSubcompositor>,
@@ -91,7 +94,7 @@ impl Dispatch<wl_registry::WlRegistry, ()> for Client {
                     state.explicit = Some(registry.bind(name, 1, qh, ()))
                 }
                 "wp_presentation" => state.presentation = Some(registry.bind(name, 1, qh, ())),
-                _ => {}
+                _ => state.colors.bind(registry, name, &interface, qh),
             }
         }
     }
@@ -190,7 +193,6 @@ delegate_noop!(Client: ignore wl_subsurface::WlSubsurface);
 delegate_noop!(Client: ignore wl_surface::WlSurface);
 delegate_noop!(Client: ignore wayland_client::protocol::wl_region::WlRegion);
 delegate_noop!(Client: ignore wl_callback::WlCallback);
-delegate_noop!(Client: ignore wl_shm::WlShm);
 delegate_noop!(Client: ignore wl_shm_pool::WlShmPool);
 
 struct Peer {
@@ -213,6 +215,7 @@ impl Peer {
             assert!(driver.contains("lvp_icd") && !driver.contains(':'));
             let renderer = Renderer::new(None).unwrap();
             assert!(renderer.device_name().contains("llvmpipe"));
+            session.state.shm.update_formats(shm_formats(&renderer));
             session.state.buffers = Buffers::new(&display, 17, renderer, None);
             crate::session::presentation::install(&display);
         }
@@ -506,6 +509,8 @@ fn pixman_has_no_dma_or_explicit_sync_global() {
     assert!(peer.client.shm.is_some());
     assert!(peer.client.dma.is_none() && peer.client.explicit.is_none());
     assert!(peer.client.fences.is_none());
+    assert!(peer.client.colors.manager.is_none());
+    assert!(peer.client.colors.representation.is_none());
 }
 
 #[test]
@@ -730,7 +735,7 @@ fn retained_scene_reads_the_original_shm_pixel_after_release_rewrite_and_destroy
                 deadline: Instant::now(),
                 draws: &[Draw::new(&white, [0, 0]), Draw::new(&black, [1, 0])],
                 cursor: None,
-                readback: false,
+                readback: true,
             })
             .unwrap();
         timeout(Duration::from_secs(2), async {
@@ -740,9 +745,18 @@ fn retained_scene_reads_the_original_shm_pixel_after_release_rewrite_and_destroy
         })
         .await
         .unwrap();
+        let linear = frame.pixels().unwrap().unwrap();
+        assert!(
+            linear[0][..3]
+                .iter()
+                .all(|value| (value.to_f32() - 2.03).abs() < 0.002)
+        );
+        assert!(linear[1][..3].iter().all(|value| value.to_f32() == 0.0));
+        // The SDR shoulder maps white to 99.5% of peak. At the origin
+        // the fixed dither rounds the resulting sRGB code 254.44 down.
         assert_eq!(
             frame.xrgb8888().unwrap().unwrap(),
-            &[255, 255, 255, 255, 0, 0, 0, 255]
+            &[254, 254, 254, 255, 0, 0, 0, 255]
         );
     });
 }

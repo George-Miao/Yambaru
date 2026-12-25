@@ -10,16 +10,28 @@ use wayland_protocols::wp::linux_dmabuf::zv1::server::{
     zwp_linux_dmabuf_v1::{self, ZwpLinuxDmabufV1 as Factory},
 };
 use wayland_server::protocol::wl_buffer::{self, WlBuffer};
+use wayland_server::protocol::wl_shm;
 use wayland_server::{Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, Resource};
 use yambaru_render::{Format, Layout, Renderer};
 
 use super::State;
 
 pub(super) const LINEAR: u64 = 0;
-const RGB: [(Fourcc, Format); 2] = [
+const RGB: [(Fourcc, Format); 4] = [
     (Fourcc::Argb8888, Format::Argb8888),
     (Fourcc::Xrgb8888, Format::Xrgb8888),
+    (Fourcc::Argb2101010, Format::Argb2101010),
+    (Fourcc::Xrgb2101010, Format::Xrgb2101010),
 ];
+
+pub(in crate::session) fn shm_formats(renderer: &Renderer) -> impl Iterator<Item = wl_shm::Format> {
+    RGB.into_iter().filter_map(|(fourcc, format)| {
+        renderer
+            .supports_shm(format)
+            .then(|| smithay::wayland::shm::fourcc_to_shm_format(fourcc))
+            .flatten()
+    })
+}
 
 pub(super) struct Dma {
     pub layout: Layout,
