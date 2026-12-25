@@ -1,0 +1,15 @@
+[package]
+name = "yam"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+compio = { version = "0.19.2", features = ["polling"] }
+serde_json = "1"
+yambaru-ipc = { path = "../yambaru-ipc" }
+
+[dev-dependencies]
+futures-channel = "0.3"
+tempfile = "3"
