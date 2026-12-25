@@ -13,6 +13,7 @@ use rustix::io::Errno;
 use rustix::process::{Pid, PidfdFlags, Signal, kill_process_group, pidfd_open};
 use yambaru::{Backend, Driver, TestInput};
 
+mod foot;
 mod headless;
 mod ipc;
 
@@ -23,36 +24,49 @@ const IPC: &str = "control.sock";
 #[test]
 #[ignore = "requires the pinned shell and YAM_BIN; run cargo xtask verify S01"]
 fn two_clients() {
-    isolated("two_clients", |runtime| {
-        let run = |driver| {
-            session(runtime, driver, Backend::Headless, |input| {
-                let subscription = ipc::exercise(input);
-                headless::run(runtime, input);
-                subscription
-            })
-            .finish();
-        };
-        run(Driver::Polling);
-        match Driver::IoUring.runtime() {
-            Ok(driver) => assert!(driver.driver_type().is_iouring()),
-            Err(error)
-                if matches!(
-                    Errno::from_io_error(&error),
-                    Some(Errno::PERM | Errno::ACCESS | Errno::NOSYS)
-                ) =>
-            {
-                eprintln!("io_uring unavailable: {error}");
-                return;
+    isolated(
+        "two_clients",
+        |_, exe| Command::new(exe),
+        |runtime| {
+            let run = |driver| {
+                session(runtime, driver, Backend::Headless, |input| {
+                    let subscription = ipc::exercise(input);
+                    headless::run(runtime, input);
+                    subscription
+                })
+                .finish();
+            };
+            run(Driver::Polling);
+            match Driver::IoUring.runtime() {
+                Ok(driver) => assert!(driver.driver_type().is_iouring()),
+                Err(error)
+                    if matches!(
+                        Errno::from_io_error(&error),
+                        Some(Errno::PERM | Errno::ACCESS | Errno::NOSYS)
+                    ) =>
+                {
+                    eprintln!("io_uring unavailable: {error}");
+                    return;
+                }
+                Err(error) => panic!("io_uring startup failed: {error}"),
             }
-            Err(error) => panic!("io_uring startup failed: {error}"),
-        }
-        run(Driver::IoUring);
+            run(Driver::IoUring);
+        },
+    );
+}
+
+#[test]
+#[ignore = "requires Weston, foot and pinned fonts; run cargo xtask verify S01"]
+fn nested_foot() {
+    isolated("nested_foot", foot::weston, |runtime| {
+        assert_eq!(env::var("WAYLAND_DISPLAY").unwrap(), "parent");
+        session(runtime, Driver::Auto, Backend::Nested, foot::run);
     });
 }
 
 // Re-exec rather than mutating the multithreaded test runner's process environment.
 // Check a completion marker as well as exit status: --exact accepts zero tests.
-fn isolated(name: &str, run: impl FnOnce(&Path)) {
+fn isolated(name: &str, launch: fn(&Path, &Path) -> Command, run: impl FnOnce(&Path)) {
     if let Some(runtime) = env::var_os("YAMBARU_S01_RUNTIME") {
         let runtime = Path::new(&runtime);
         assert_eq!(runtime, Path::new(&env::var_os("XDG_RUNTIME_DIR").unwrap()));
@@ -65,7 +79,7 @@ fn isolated(name: &str, run: impl FnOnce(&Path)) {
         .tempdir()
         .unwrap();
     let runtime = directory.path();
-    let mut child = Command::new(env::current_exe().unwrap())
+    let mut child = launch(runtime, &env::current_exe().unwrap())
         .args(["--ignored", "--exact", name, "--nocapture"])
         .env("YAMBARU_S01_RUNTIME", runtime)
         .env("XDG_RUNTIME_DIR", runtime)
