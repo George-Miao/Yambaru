@@ -1,0 +1,11 @@
+[package]
+name = "yambaru-render-tests"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dev-dependencies]
+rustix = { version = "1", features = ["event", "fs"] }
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client"] }
+yambaru-harness = { path = "../harness" }
