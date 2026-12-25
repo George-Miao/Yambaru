@@ -59,6 +59,17 @@ evidence of support or failure. Run the probe in the target session for native
 results. The shell makes Mesa Lavapipe available alongside native Vulkan drivers;
 set `VK_DRIVER_FILES` to select a specific ICD.
 
+To test the native smoke runner without switching the host VT, run:
+
+```sh
+nix build -L .#checks.x86_64-linux.yambaru-native-smoke
+```
+
+This guest arms the runner once in a second PAM login for the same user.
+It runs two trials with a virtual touchpad and VKMS, checks that logind
+returns to the original Wayland session after each trial, then stops the
+runner. Virtual scanout does not prove physical display or touchpad behavior.
+
 ## Run a session
 
 Use a private `XDG_RUNTIME_DIR` owned by your user with mode `0700`. To run
@@ -238,20 +249,26 @@ A drop already received while the device was connected stays committed.
 
 ### Optional native smoke test (Linux)
 
-This switches the real display and requires Linux 5.3 or newer for pidfds.
-Save your work, leave one display connected and note your desktop's
-virtual terminal (VT) for recovery. Use a private
-machine with one local Wayland or X11 desktop for your user on `seat0`.
+Unlike the [NixOS guest check](#build-and-check), a trial on your host
+switches the active virtual terminal (VT). It requires Linux 5.3 or newer
+for pidfds. Save your work, leave one display connected and note your
+desktop's VT for recovery. Use a private machine with one local Wayland
+or X11 desktop for your user on `seat0`.
 The runner discovers that desktop, the spare login's VT, DRM driver and
 display. While armed, other processes under your account can request a switch
 through `$XDG_RUNTIME_DIR/yambaru-native-smoke.sock`. A locked, missing or
 changed desktop blocks a trial. The runner never unlocks it or changes idle
-policy. It stays armed until you stop it or reboot.
+policy. There is no idle timeout. Rebuilding does not update the running
+Nix controller: use `stop`, then manually `arm` the new build.
 
 **Without sudo**, log in on a spare VT as the same user. From the checkout
 root choose one of these commands. `exec` replaces the spare login shell.
 The runner returns you to your desktop. Add `--require-pad` after `arm` on
 the Framework or whenever a missing touchpad should fail the test.
+
+The guest uses `arm --require-pad --vkms` to select a single virtual output
+instead of physical scanout. Both flags are accepted only by `arm`, not by
+`run` or `stop`. `--vkms` alone does not isolate VT switches from the host.
 
 ```sh
 # From source: Python 3.11+, yambaru, yam, foot, coreutils and systemd's
