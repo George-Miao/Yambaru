@@ -167,14 +167,14 @@ impl Acquire {
 fn readable(fd: BorrowedFd<'_>) -> io::Result<bool> {
     let mut poll = libc::pollfd {
         fd: fd.as_raw_fd(),
-        events: libc::POLLIN,
+        events: libc::POLLIN | libc::POLLRDHUP,
         revents: 0,
     };
     // SAFETY: poll gets one writable entry with a live descriptor, no timeout.
     if unsafe { libc::poll(&mut poll, 1, 0) } == -1 {
         return Err(io::Error::last_os_error());
     }
-    if poll.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
+    if poll.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLRDHUP | libc::POLLNVAL) != 0 {
         return Err(io::ErrorKind::BrokenPipe.into());
     }
     Ok(poll.revents & libc::POLLIN != 0)
@@ -186,28 +186,102 @@ fn fence_ready(fd: BorrowedFd<'_>) -> io::Result<bool> {
     Ok(readable(fd)? && signaled(fd)?)
 }
 
-fn signaled(fd: BorrowedFd<'_>) -> io::Result<bool> {
-    // linux/sync_file.h: status is positive on success, zero while pending,
-    // negative on producer failure. POLLIN alone would accept failed fences.
-    #[derive(Default)]
-    #[repr(C)]
-    struct FileInfo {
-        name: [u8; 32],
-        status: i32,
-        flags: u32,
-        num_fences: u32,
-        pad: u32,
-        sync_fence_info: u64,
-    }
-    let mut info = FileInfo::default();
+// linux/sync_file.h
+#[derive(Default)]
+#[repr(C)]
+struct FileInfo {
+    name: [u8; 32],
+    status: i32,
+    flags: u32,
+    num_fences: u32,
+    pad: u32,
+    sync_fence_info: u64,
+}
+
+#[derive(Clone, Copy, Default)]
+#[repr(C)]
+struct FenceInfo {
+    object: [u8; 32],
+    driver: [u8; 32],
+    status: i32,
+    flags: u32,
+    timestamp_ns: u64,
+}
+
+fn query(fd: BorrowedFd<'_>, fences: &mut [FenceInfo]) -> io::Result<FileInfo> {
+    let mut info = FileInfo {
+        num_fences: fences.len() as u32,
+        sync_fence_info: fences.as_mut_ptr() as u64,
+        ..FileInfo::default()
+    };
     let request = libc::_IOWR::<FileInfo>(b'>' as u32, 4);
-    // SAFETY: zero num_fences asks SYNC_IOC_FILE_INFO to write only the
-    // fixed-size struct. No nested pointer or temporary buffer is passed.
+    // SAFETY: SYNC_IOC_FILE_INFO writes the header and at most num_fences
+    // entries into the live, exclusively borrowed slice. Zero requests only
+    // the header. Neither pointer is retained after the ioctl returns.
     if unsafe { libc::ioctl(fd.as_raw_fd(), request, &mut info) } == -1 {
         return Err(io::Error::last_os_error());
     }
-    if info.status < 0 {
-        return Err(io::Error::from_raw_os_error(-info.status));
+    Ok(info)
+}
+
+fn signaled(fd: BorrowedFd<'_>) -> io::Result<bool> {
+    let header = query(fd, &mut [])?;
+    if header.status < 0 {
+        return Err(io::Error::from_raw_os_error(-header.status));
     }
-    Ok(info.status > 0)
+    if header.status == 0 {
+        return Ok(false);
+    }
+    // A signaled timeline chain can hide a failed producer. Request the
+    // unwrapped statuses, keeping the common single-fence path on the stack.
+    // Bound temporary storage for client-supplied merged fences.
+    let mut single = [FenceInfo::default()];
+    let mut merged;
+    let fences = match header.num_fences {
+        1 => &mut single[..],
+        n @ 2..=4096 => {
+            merged = vec![FenceInfo::default(); n as usize];
+            &mut merged[..]
+        }
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid fence count",
+            ));
+        }
+    };
+    let details = query(fd, fences)?;
+    // Chain entries can disappear between calls as earlier points retire.
+    completed(&fences[..details.num_fences as usize])
+}
+
+fn completed(fences: &[FenceInfo]) -> io::Result<bool> {
+    let mut ready = !fences.is_empty();
+    for fence in fences {
+        if fence.status < 0 {
+            return Err(io::Error::from_raw_os_error(-fence.status));
+        }
+        ready &= fence.status > 0;
+    }
+    Ok(ready)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{FenceInfo, completed};
+
+    #[test]
+    fn a_failed_producer_invalidates_the_chain_even_after_a_pending_point() {
+        let mut fences = [FenceInfo::default(); 3];
+        fences[0].status = 1;
+        fences[2].status = -libc::EIO;
+        assert_eq!(
+            completed(&fences).unwrap_err().raw_os_error(),
+            Some(libc::EIO)
+        );
+        fences[2].status = 1;
+        assert!(!completed(&fences).unwrap());
+        fences[1].status = 1;
+        assert!(completed(&fences).unwrap());
+    }
 }

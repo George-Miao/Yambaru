@@ -115,6 +115,21 @@ fn supersession_and_shutdown_close_pending_waits_without_producer_progress() -> 
 }
 
 #[test]
+fn producer_write_half_close_is_not_an_acquire() -> io::Result<()> {
+    let releases = Releases::default();
+    let (wait, producer) = UnixStream::pair()?;
+    let lease = Lease::after(COMMIT, wait.into(), releases.record());
+    producer.shutdown(std::net::Shutdown::Write)?;
+    assert_eq!(
+        lease.read(COMMIT).unwrap_err().kind(),
+        ErrorKind::BrokenPipe
+    );
+    drop(lease);
+    releases.expect(&[COMMIT]);
+    Ok(())
+}
+
+#[test]
 fn producer_hangup_is_not_an_acquire() -> io::Result<()> {
     let releases = Releases::default();
     let (wait, producer) = UnixStream::pair()?;
