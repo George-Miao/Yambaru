@@ -57,6 +57,9 @@ impl Heads {
     /// change. Multiple anonymous notifications have no reliable mapping
     /// to the final snapshot, even when a different head disappeared.
     pub fn refresh(&mut self, change: Change, events: &mut Vec<Event>) -> io::Result<()> {
+        if self.card.detached()? {
+            return Err(Errno::NODEV.into());
+        }
         let resources = self.card.resource_handles()?;
         let mut links = Vec::new();
         let mut unsupported = Vec::new();
@@ -157,7 +160,7 @@ impl Heads {
         }
         match head.present(id, frame, &mut self.cookie, draw) {
             Ok(submitted) => Ok(submitted),
-            Err(PresentError::Device(e)) if card::gone(&e) => {
+            Err(PresentError::Device(e)) if self.card.lost(&e) => {
                 head.lost = true;
                 Ok(false)
             }

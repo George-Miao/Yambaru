@@ -153,6 +153,18 @@ impl Card {
         Heads::probe(card, driver, events)
     }
 
+    // During unregister GETRESOURCES can still report live-looking links on
+    // the deleted node. Check the seat fd's inode, not a reusable card name.
+    pub fn detached(&self) -> io::Result<bool> {
+        Ok(fstat(self)?.st_nlink == 0)
+    }
+
+    pub fn lost(&self, error: &io::Error) -> bool {
+        gone(error)
+            || (error.kind() == io::ErrorKind::PermissionDenied
+                && matches!(self.detached(), Ok(true)))
+    }
+
     pub fn link(&self, driver: &str, handle: connector::Handle) -> io::Result<Option<Link>> {
         let connector = self.get_connector(handle, true)?;
         if connector.state() != connector::State::Connected {

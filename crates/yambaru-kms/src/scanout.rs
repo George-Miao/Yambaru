@@ -202,7 +202,9 @@ impl Drop for Scanout {
         // A synchronous disable orders retirement after any in-flight flip.
         // If the fd has already been revoked, the kernel retains active FB
         // references until replacement; neither buffer is ever written again.
-        let _ = self.modeset.disable(&self.card);
+        if !matches!(self.card.detached(), Ok(true)) {
+            let _ = self.modeset.disable(&self.card);
+        }
     }
 }
 

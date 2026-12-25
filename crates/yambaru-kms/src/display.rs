@@ -294,10 +294,14 @@ impl Display {
                 match heads.refresh(change, &mut events) {
                     Ok(()) if heads.active.is_empty() => self.heads = None,
                     Ok(()) => {}
-                    Err(e) if card::gone(&e) => self.remove(&mut events),
+                    Err(e) if heads.card.lost(&e) => self.remove(&mut events),
                     Err(e) => return Err(e),
                 }
-            } else {
+            }
+            // An already-connected alternative will not send a new uevent.
+            // Release the old card first, then try the filtered candidates
+            // once. An empty result sleeps until the next seat or DRM change.
+            if self.heads.is_none() {
                 self.connect(&mut events)?;
             }
             // Suppress trailing notifications for an already reconciled
@@ -309,7 +313,7 @@ impl Display {
         if let Some(heads) = &mut self.heads
             && let Err(e) = heads.dispatch(&mut events)
         {
-            if !card::gone(&e) {
+            if !heads.card.lost(&e) {
                 return Err(e);
             }
             self.remove(&mut events);
