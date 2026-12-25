@@ -64,8 +64,8 @@ def attached():
 
 
 @contextmanager
-def launch(log, args, env=None):
-    with log.open("w") as stream, Popen(args, stdin=PIPE, stdout=stream, stderr=STDOUT, env=env) as child:
+def launch(log, args, env=None, stderr=STDOUT):
+    with log.open("w") as stream, Popen(args, stdin=PIPE, stdout=stream, stderr=stderr, env=env) as child:
         try:
             yield child
             assert child.wait(timeout=8) == 0
@@ -204,7 +204,7 @@ def exercise(armed):
         assert "1 passed; 0 failed; 0 ignored" in client_log.read_text()
 
 
-def patch_samples(path, mixed):
+def patch_samples(path, state):
     # Interior tiles span complete dither periods, clear of the default cursor.
     # These are mapped SDR codes, not measurements of an HDR signal.
     with capture(path) as image:
@@ -216,13 +216,13 @@ def patch_samples(path, mixed):
             assert high - low <= 1 and target - 1 <= low <= high <= target + 1, (x, extrema)
             return low, high
 
-        white = neutral(64, 245)
+        white = neutral(64, 0 if state == "closed" else 245)
         # XR30 PQ 0/520/594/616/636/668/712/769 through the SDR shoulder.
         # The brightest steps can coincide after 8-bit quantization.
-        targets = [0, 179, 244, 252, 253, 254, 255, 255] if mixed else [0] * 8
+        targets = [0, 179, 244, 252, 253, 254, 255, 255] if state == "mixed" else [0] * 8
         ramp = [neutral(136 + 16 * n, value) for n, value in enumerate(targets)]
         assert all(a[0] <= b[0] and a[1] <= b[1] for a, b in zip(ramp, ramp[1:])), ramp
-        print(f"patches: editor={white} ramp={ramp}")
+        print(f"patches: {state} editor={white} ramp={ramp}")
         return white
 
 
@@ -242,19 +242,28 @@ def patches():
         pixman.terminate()
     print("patches: refused unsupported color management")
 
-    CONFIG.write_text(f'version=1\\n[outputs."{CONNECTOR}"]\\nmode="hdr"\\nwhite_nits=203\\n')
+    CONFIG.write_text(f"""
+        version = 1
+        [outputs."{CONNECTOR}"]
+        mode = "hdr"
+        white_nits = 203
+    """)
     frames = []
     whites = []
     with exports(True) as (_, request, _):
-        with launch(log, command, env) as client:
+        # Read only stdout as the transition protocol. Keep presentation
+        # receipts on stderr in the guest transcript.
+        with launch(log, command, env, stderr=None) as client:
             for state, step in [("editor", b"show"), ("mixed", b"hide"), ("editor", b"quit")]:
                 until(client, lambda: log.read_text().endswith(f"READY {state}\n"))
                 frames.append(request())
-                whites.append(patch_samples(frames[-1], state == "mixed"))
-                client.stdin.write(step + b"\\n")
+                whites.append(patch_samples(frames[-1], state))
+                client.stdin.write(step + b"\n")
                 client.stdin.flush()
         assert log.read_text().splitlines() == ["READY editor", "READY mixed", "READY editor", "CLOSED"]
         assert max(high for _, high in whites) - min(low for low, _ in whites) <= 1, whites
+        frames.append(request())
+        patch_samples(frames[-1], "closed")
     archive = RUNTIME / "patches"
     archive.mkdir()
     for path in frames:
