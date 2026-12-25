@@ -2,6 +2,7 @@
   pkgs,
   deps,
   common,
+  daemon,
 }:
 let
   # Builders have no display, seat or DMA-BUF devices. Compile once, without
@@ -15,7 +16,8 @@ let
         runHook preBuild
         export CARGO_NET_OFFLINE=true CARGO_BUILD_JOBS="$NIX_BUILD_CORES"
         cargo build --release --locked -p xtask
-        cargo test --release --locked -p yambaru-render -p yambaru-wayland -p yambaru-render-tests \
+        cargo test --release --locked -p yambaru-render -p yambaru-wayland \
+          -p yambaru-render-tests -p yambaru-color-tests \
           --tests --no-run --message-format=json-render-diagnostics > suites.json
         runHook postBuild
       '';
@@ -34,6 +36,15 @@ let
     set -eu
     ${tests}/weston --ignored --exact feedback --nocapture > "$XDG_RUNTIME_DIR/feedback" 2>&1
   '';
+  validation = ''
+    validated() {
+      "$@" --nocapture --test-threads=1 > results 2>&1 || { cat results; exit 1; }
+      cat results
+      grep -Eq 'test result: ok\. [1-9][0-9]* passed; 0 failed; 0 ignored' results
+      grep -Fq 'Inserted device layer "VK_LAYER_KHRONOS_validation"' results
+      if grep -E 'Validation Error|VUID-|SYNC-HAZARD|ERROR: \[Loader' results; then exit 1; fi
+    }
+  '';
   wire = pkgs.writeShellScript "test-wire" ''
     set -eu
     XDG_RUNTIME_DIR=$(mktemp -d)
@@ -45,13 +56,7 @@ let
     cat "$XDG_RUNTIME_DIR/feedback"
     grep -Fq 'test result: ok. 1 passed;' "$XDG_RUNTIME_DIR/feedback"
 
-    validated() {
-      "$@" --nocapture --test-threads=1 > results 2>&1 || { cat results; exit 1; }
-      cat results
-      grep -Eq 'test result: ok\. [1-9][0-9]* passed; 0 failed; 0 ignored' results
-      grep -Fq 'Inserted device layer "VK_LAYER_KHRONOS_validation"' results
-      if grep -E 'Validation Error|VUID-|SYNC-HAZARD|ERROR: \[Loader' results; then exit 1; fi
-    }
+    ${validation}
     validated ${tests}/yambaru_wayland session::buffer::tests:: --include-ignored
     grep -Fq 'explicit_points_cross_independent_drm_handles' results
     validated ${tests}/wire --ignored --exact presentation
@@ -69,6 +74,29 @@ let
   '';
 in
 {
+  yambaru-color =
+    pkgs.runCommand "yambaru-color"
+      {
+        YAMBARU_LAVAPIPE = deps.lavapipe;
+        YAMBARU_VALIDATION = deps.validation;
+        VK_DRIVER_FILES = deps.lavapipe;
+        VK_LAYER_PATH = deps.validation;
+        VK_INSTANCE_LAYERS = "VK_LAYER_KHRONOS_validation";
+        VK_LAYER_VALIDATE_SYNC = "1";
+        VK_LOADER_DEBUG = "layer";
+      }
+      ''
+        ${validation}
+        export XDG_RUNTIME_DIR=$(mktemp -d)
+        validated ${tests}/optical --include-ignored
+        validated ${tests}/wire --ignored --exact mixed_color
+        grep -Fq 'mixed color: tagged, captured and restored' results
+        touch "$out"
+      '';
+  yambaru-export = import ./export.nix {
+    inherit pkgs deps daemon;
+    client = "${tests}/export";
+  };
   yambaru-offscreen = import ./offscreen.nix { inherit pkgs deps fixtures; };
   yambaru-wire = import ./wire.nix {
     inherit pkgs deps;

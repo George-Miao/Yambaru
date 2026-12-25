@@ -12,11 +12,15 @@ features enabled. Run these commands from the checkout root. No global Rust or
 libinput installation is needed.
 
 ```sh
-nix develop -c cargo xtask verify S03
+nix develop -c cargo xtask verify S04
 nix build
 ./result/bin/yambaru --probe
 nix flake check -L
 ```
+
+`verify S04` runs S03, compares the Vulkan color path against a CPU reference,
+exercises tagged Wayland surfaces and checks protected SDR exports. The VKMS
+guests check HDR fallback through replug. They cannot prove physical HDR.
 
 `verify S03` runs S02 and three release-renderer checks: offscreen composition,
 Wayland clients with delayed DMA-BUF producers, and two virtual displays with
@@ -97,7 +101,7 @@ This is a test session, not an installable desktop. Only `--native` takes
 control of a seat. Use a spare active tty as an unprivileged user with
 libseat access (the guest uses logind), a connected DRM display and a private
 `XDG_RUNTIME_DIR`. Do not take over a seat running an existing desktop.
-Native output is SDR. The compositor selects a Vulkan device matching the DRM
+Native output defaults to SDR. Yambaru selects a Vulkan device matching the DRM
 display when available. The regular VKMS input guest uses software composition
 without requiring a matching Vulkan device.
 
@@ -140,6 +144,73 @@ nix develop -c env WAYLAND_DISPLAY=yambaru-0 foot &
 
 When finished, send `kill -TERM "$pid"` from that terminal and wait for the
 first terminal to return to its prompt.
+
+### Output color and protected windows
+
+Optional additions to the same version 1 file:
+
+```toml
+[outputs."DP-1"]
+mode = "auto"
+white_nits = 203
+
+[outputs."HDMI-A-1"]
+mode = "sdr"
+
+[scene]
+private_apps = ["org.example.Vault"]
+# effect = "/absolute/path/to/panel.wgsl"
+```
+
+Use the exact connector names from `yam snapshot`. `sdr` is the safe default.
+`auto` and an explicit `hdr` request both require a capable display, Vulkan
+renderer, 10-bit framebuffer and a successful KMS transition. Neither forces
+PQ onto an unsupported display. `white_nits` sets SDR reference white
+(default 203, whole nits from 1 to 9090). Keep white below the display peak
+with room for highlights. Unknown or insufficient capabilities keep that
+head in SDR, independently of its neighbors.
+
+Read `native.outputs[].signal` in an explicit snapshot. `requested` is policy,
+`target` is the next render encoding, and `presented` and `format` describe
+a confirmed flip, not a pending submission. Check `fallback_reason` and
+`errno` after a rejected request. An `XR30` framebuffer and a `max bpc`
+setting do not measure the link. `link_bpc` stays null without independent
+evidence. If SDR restoration fails, do not treat the head as usable.
+
+`private_apps` matches exact Wayland app IDs, not window titles. Protected
+windows and their transients are excluded from the export and its effect
+inputs. IDs are client supplied, not authenticated identities. Output rules
+and protected IDs are startup settings. Retain them when reloading touchpad
+or effect settings; restart the session to change them.
+
+To try an animated panel over the middle of each output, set `scene.effect`
+to the absolute path of [panel.wgsl](crates/yambaru-render/src/effects/panel.wgsl)
+or your own regular UTF-8 WGSL file (up to 16 KiB). The hook takes a blurred
+backdrop, time in seconds, progress and reference white. It returns a
+premultiplied linear BT.2020 pixel, in units of 100 nits. It cannot choose
+other samples. Send `kill -HUP "$pid"` after replacing the effect or config.
+Remove `effect` and reload to turn the panel off. A rejected reload retains
+the previous effect and touchpad settings together.
+
+### One-shot SDR export
+
+On a Vulkan session, append `--export-sdr DP-1` to the **native** launch
+command to arm that connector. Arming does not create a file. From the
+second terminal, with the PID of that session:
+
+```sh
+kill -USR1 "$pid"
+```
+
+Each accepted request exports one independently rendered sRGB PNG to a new
+`$XDG_RUNTIME_DIR/yambaru-sdr-*.png` file (mode `0600`). Read the path or
+failure in the compositor log. Wait for that result before sending another
+signal. No capture is available over IPC. Without the option, SIGUSR1 does
+nothing. Neither the unarmed nor the software-only Pixman session writes an
+image. The runtime directory must support unnamed temporary files. Missing
+or replaced heads, write failures and unsupported sizes (over 8192 x 4320
+pixels in total) cannot publish a partial image. Use only non-sensitive test
+content and remove the image when finished.
 
 ### Touchpad settings
 
@@ -235,12 +306,42 @@ Wayland syncobj global unless the matching device supports timelines and
 separately exported handles for the same timeline can be identified reliably.
 The stock guest kernel does not provide that identity guarantee.
 
-Only the multihead guest uses the newer kernel in the Nix pin for configurable
-VKMS. It runs a test-only Lavapipe session on two SDR heads, disconnects one,
+The multihead and export guests use the newer pinned kernel for configurable
+VKMS. The multihead guest runs Lavapipe on two SDR heads, disconnects one,
 and checks its replacement and the surviving head. The client compares
 presentation times and sequences against DRM flip completions. The color samples
 are from images submitted to KMS, not read back from a panel. This test does
 not claim hardware timestamps, physical refresh timing or HDR support.
+
+## Color qualification
+
+```sh
+nix build -L .#checks.x86_64-linux.yambaru-color
+nix build -L .#checks.x86_64-linux.yambaru-export
+```
+
+These checks use pinned Lavapipe and Vulkan validation. Only the test build
+can pair a virtual DRM display with an unrelated software Vulkan device.
+The export guest runs the actual daemon, presents private and public windows,
+checks exported pixels and exercises failed requests.
+
+### Physical HDR and mixed displays (pending)
+
+On a dedicated seat, start with one PQ display. Record the model, EDID,
+connector and mode including refresh. Save snapshots before and after each
+measurement. Match the same output generation and confirmed PQ frame;
+record white, peak and framebuffer format. Check the active link separately
+with an inline DP or HDMI analyzer at that timing: RGB at least 10 bits per
+component, BT.2020 RGB, ST 2084 EOTF and static metadata type 1. Save the
+analyzer trace with the snapshots.
+
+Add an SDR display and make an SDR export. With a fixed transform, compare
+an SDR editor patch before and after opening a tagged HDR client. Require
+stability within one output code and distinct highlights below peak. Force
+a failed HDR transition, reconnect and repeat across seat suspend and resume.
+Verify that fallback restores SDR with default colorimetry and no HDR
+metadata and that the other head stays usable. No physical link or panel
+measurement is implied by the software checks.
 
 ## Native probes
 
@@ -272,7 +373,7 @@ The first record sets the seed. Each following record starts with an absolute
 microsecond timestamp. `motion` takes raw unaccelerated X and Y counts; `sample`
 draws a pair from the seeded generator. `pad` and `recalibrate` use the X-axis
 resolution in counts per millimeter. Replay compares state and effects and prints
-the resulting motions. For CI failures, download the `s03-failure` artifact and
+the resulting motions. For CI failures, download the `s04-failure` artifact and
 pass the saved trace path to the same command at the recorded commit. For raw
 device failures, use the VM check instead. Its log in `target/ci/verify.log`
 includes the client events and session snapshots with revisions and frames.

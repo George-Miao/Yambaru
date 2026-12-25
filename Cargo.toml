@@ -3,10 +3,12 @@ resolver = "3"
 members = [
     "crates/yam",
     "crates/yambaru",
+    "crates/yambaru-color",
     "crates/yambaru-ipc",
     "crates/yambaru-kms",
     "crates/yambaru-render",
     "crates/yambaru-wayland",
+    "tests/color",
     "tests/harness",
     "tests/native",
     "tests/render",
