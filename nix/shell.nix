@@ -2,7 +2,7 @@
 let
   inherit (pkgs) lib;
   headers = map lib.getDev deps.libraries ++ [
-    pkgs.wlcs
+    deps.wlcs
     pkgs.wayland-scanner.dev
   ];
   libraries = lib.makeLibraryPath deps.libraries;
@@ -40,7 +40,7 @@ pkgs.devshell.mkShell {
     }
     {
       name = "PATH";
-      prefix = "${pkgs.wlcs}/libexec/wlcs";
+      prefix = "${deps.wlcs}/libexec/wlcs";
     }
     {
       name = "PKG_CONFIG_PATH";

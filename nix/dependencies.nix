@@ -8,6 +8,10 @@ let
 in
 {
   inherit libinput;
+  # Scoped to the conformance runner. Keep fixture fixes off the user's system.
+  wlcs = pkgs.wlcs.overrideAttrs (old: {
+    patches = (old.patches or [ ]) ++ [ ./patches/wlcs-s01-fixtures.patch ];
+  });
   lavapipe = "${pkgs.mesa}/share/vulkan/icd.d/lvp_icd.x86_64.json";
   testTools = [
     pkgs.foot
