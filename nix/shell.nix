@@ -1,4 +1,8 @@
-{ pkgs, deps }:
+{
+  pkgs,
+  deps,
+  rustfmt,
+}:
 let
   inherit (pkgs) lib;
   headers = map lib.getDev deps.libraries ++ [
@@ -15,7 +19,7 @@ pkgs.devshell.mkShell {
     ++ [
       pkgs.rustc
       pkgs.cargo
-      pkgs.rustfmt
+      rustfmt
       pkgs.clippy
       pkgs.stdenv.cc
       pkgs.wayland-utils
