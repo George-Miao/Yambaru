@@ -24,7 +24,63 @@ const LILAC: Color = [205, 155, 200, 255];
 #[test]
 #[ignore = "requires the pinned Lavapipe and validation environment"]
 fn presentation() {
-    host::isolated(exercise);
+    host::isolated("presentation", exercise);
+}
+
+#[test]
+#[ignore = "requires the pinned Lavapipe and validation environment"]
+fn baseline() {
+    host::isolated("baseline", |socket, host| {
+        const WARMUP: u32 = 4;
+        const SAMPLES: u32 = 100;
+        host.automatic();
+        let mut left = WindowTest::new(socket, "left", 0);
+        let mut right = WindowTest::new(socket, "right", 1);
+        let mut previous = [None; 2];
+        for id in 1..=WARMUP + SAMPLES {
+            if id == WARMUP + 1 {
+                host.reset();
+            }
+            // Queue both redraws before waiting for either presentation.
+            // The pointer stays inside the 128x128 SHM surfaces on both heads.
+            let x = 40.0 + f64::from(id % 48);
+            motion(host, &mut left, x);
+            motion(host, &mut right, x);
+            left.commit(id, if id % 2 == 0 { RED } else { BLUE });
+            right.commit(id, if id % 2 == 0 { GREEN } else { GOLD });
+            for window in [&mut left, &mut right] {
+                let stamp = window.receipt(id);
+                if let Some(last) = previous[window.output].replace(stamp) {
+                    assert!(stamp.sequence > last.sequence);
+                    assert!(stamp.time > last.time);
+                }
+            }
+        }
+        assert_ne!(left.global, right.global);
+        let results = [host.metrics(0), host.metrics(1)];
+        left.close();
+        right.close();
+        eprintln!(
+            "steady: single session thread, Lavapipe, synthetic pointer and flips, 128x128 SHM per head; durations in us [p50, p99]"
+        );
+        for (head, result) in results.into_iter().enumerate() {
+            assert_eq!(result.input_samples, SAMPLES as usize);
+            assert!(result.samples >= u64::from(SAMPLES));
+            assert_eq!(result.gpu_samples as u64, result.samples);
+            let gpu_us = result.gpu_us.unwrap();
+            eprintln!(
+                "steady synthetic head={head} frame_n={} input_n={} gpu_n={} missed={} input_delay_us={:?} prepare_us={:?} record_us={:?} submit_us={:?} gpu_us={gpu_us:?}",
+                result.samples,
+                result.input_samples,
+                result.gpu_samples,
+                result.missed,
+                result.input_delay_us,
+                result.prepare_us,
+                result.record_us,
+                result.submit_us
+            );
+        }
+    });
 }
 
 fn exercise(socket: &Path, host: &mut Host) {
@@ -360,6 +416,10 @@ impl WindowTest {
     }
 
     fn displayed(&mut self, id: u32, stamp: Stamp) {
+        assert_eq!(self.receipt(id), stamp);
+    }
+
+    fn receipt(&mut self, id: u32) -> Stamp {
         if self.global == 0 {
             let Event::Window(Window::EnteredOutput(output)) = self
                 .client
@@ -370,16 +430,23 @@ impl WindowTest {
             self.global = output;
         }
         self.client.expect(Event::Output(id, self.global));
-        self.client.expect(Event::Displayed {
-            id,
-            time: stamp.time,
-            sequence: stamp.sequence,
+        let result = self.client.take(|event| {
+            matches!(event, Event::Displayed { id: n, .. } | Event::Discarded(n) if n == id)
+        });
+        let Event::Displayed {
+            time,
+            sequence,
             refresh: 16_666_666,
             flags: 0,
-        });
+            ..
+        } = result
+        else {
+            panic!("unexpected feedback: {result:?}");
+        };
         self.client
-            .expect(Event::Frame(id, stamp.time.as_millis() as u32));
+            .expect(Event::Frame(id, time.as_millis() as u32));
         self.pending(id);
+        Stamp { time, sequence }
     }
 }
 

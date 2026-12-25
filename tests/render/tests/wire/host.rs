@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::process::{Pid, PidfdFlags, pidfd_open};
+use rustix::time::{ClockId, clock_gettime};
 use yambaru::{Driver, next};
 use yambaru_render::Target;
 use yambaru_wayland::{FrameMetrics, Session, TestInput};
@@ -18,7 +19,7 @@ use super::client::TIMEOUT;
 const DISPLAY: &str = "render";
 
 // No env mutation in the test runner and no renderer in the calling process.
-pub(super) fn isolated(run: impl FnOnce(&Path, &mut Host)) {
+pub(super) fn isolated(test: &str, run: impl FnOnce(&Path, &mut Host)) {
     if let Some(dir) = env::var_os("YAMBARU_WIRE_RUNTIME") {
         assert_eq!(env::var_os("XDG_RUNTIME_DIR"), Some(dir.clone()));
         let runtime = Path::new(&dir);
@@ -59,7 +60,7 @@ pub(super) fn isolated(run: impl FnOnce(&Path, &mut Host)) {
     let log = runtime.join("validation.log");
     let output = fs::File::create(&log).unwrap();
     let mut child = Command::new(env::current_exe().unwrap())
-        .args(["--exact", "presentation", "--ignored", "--nocapture"])
+        .args(["--exact", test, "--ignored", "--nocapture"])
         .env("YAMBARU_WIRE_RUNTIME", runtime)
         .env("XDG_RUNTIME_DIR", runtime)
         .env("XDG_CACHE_HOME", runtime)
@@ -107,7 +108,7 @@ pub(super) fn isolated(run: impl FnOnce(&Path, &mut Host)) {
     assert_eq!(fs::read(runtime.join("complete")).unwrap(), b"ok");
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Stamp {
     pub time: Duration,
     pub sequence: u64,
@@ -119,6 +120,8 @@ enum Request {
     Flip(Target, Stamp),
     Fail(Target),
     Metrics(usize),
+    Automatic,
+    Reset,
     Timer,
 }
 
@@ -148,6 +151,14 @@ impl Host {
 
     pub fn input(&self, event: TestInput) {
         assert!(matches!(self.request(Request::Input(event)), Reply::Ready));
+    }
+
+    pub fn automatic(&self) {
+        assert!(matches!(self.request(Request::Automatic), Reply::Ready));
+    }
+
+    pub fn reset(&self) {
+        assert!(matches!(self.request(Request::Reset), Reply::Ready));
     }
 
     pub fn timer(&self) {
@@ -211,9 +222,22 @@ async fn serve(commands: async_channel::Receiver<Request>, results: mpsc::Sender
     let mut session = Session::bind_render(DISPLAY, || panic!("unexpected binding")).unwrap();
     let mut sample = None;
     let mut timer = None;
+    let mut automatic = None;
+    let mut reset = false;
     let mut reply = Some(Reply::Ready);
     loop {
         assert!(session.dispatch().unwrap());
+        if let Some(counts) = &mut automatic {
+            if present_ready(&mut session, counts) {
+                // Flush callbacks even if both clients are now waiting on us.
+                continue;
+            }
+            if reset && session.reset_metrics() {
+                *counts = [0; 2];
+                reset = false;
+                reply = Some(Reply::Ready);
+            }
+        }
         if let Some((id, x, y)) = sample
             && let Some((target, pixel)) = session.submission(id, x, y)
         {
@@ -256,9 +280,21 @@ async fn serve(commands: async_channel::Receiver<Request>, results: mpsc::Sender
                 stamp.sequence,
             ))),
             Request::Fail(target) => Some(Reply::Applied(session.fail(target))),
+            Request::Automatic => {
+                automatic = Some([0; 2]);
+                Some(Reply::Ready)
+            }
+            Request::Reset => {
+                reset = true;
+                None
+            }
             Request::Metrics(id) => {
                 let metrics = session.metrics(id).expect("output metrics");
-                eprintln!("output {id}: {metrics:?}");
+                if let Some(counts) = automatic {
+                    assert_eq!(counts[id], metrics.samples, "submitted without flip");
+                } else {
+                    eprintln!("output {id}: {metrics:?}");
+                }
                 assert!(metrics.missed <= metrics.samples);
                 for [median, tail] in [
                     metrics.input_delay_us,
@@ -274,4 +310,20 @@ async fn serve(commands: async_channel::Receiver<Request>, results: mpsc::Sender
         };
     }
     session.drain().await.unwrap();
+}
+
+// The steady controller confirms each head as soon as its GPU work completes.
+// No pixel readback, sibling barrier or extra frame clock in the measured path.
+fn present_ready(session: &mut Session, counts: &mut [u64; 2]) -> bool {
+    let mut presented = false;
+    for (id, count) in counts.iter_mut().enumerate() {
+        if let Some(target) = session.pending_target(id) {
+            let now = clock_gettime(ClockId::Monotonic);
+            let time = Duration::try_from(now).unwrap();
+            assert!(session.flip(target, time, target.frame));
+            *count += 1;
+            presented = true;
+        }
+    }
+    presented
 }
