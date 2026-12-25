@@ -5,7 +5,6 @@ use smithay::desktop::Window;
 use smithay::utils::{Buffer, Logical, Point, Rectangle, Size, Transform};
 use smithay::wayland::compositor::{
     SubsurfaceCachedState, SurfaceAttributes, SurfaceData, TraversalAction, with_states,
-    with_surface_tree_downward,
 };
 use smithay::wayland::shell::xdg::SurfaceCachedState;
 use smithay::wayland::viewporter::{ViewportCachedState, ensure_viewport_valid};
@@ -55,7 +54,7 @@ pub(super) fn build(
             .src
             .unwrap_or_else(|| Rectangle::from_size(size.to_f64())),
         dst: viewport.size().unwrap_or(size),
-        offset: offset(data),
+        offset: subsurface::position(data),
     };
     Some(Sample {
         commit,
@@ -95,7 +94,7 @@ pub(in crate::session) fn bbox(window: &Window) -> Rectangle<i32, Logical> {
         return window.bbox();
     }
     let mut bounds = None;
-    with_surface_tree_downward(
+    super::with_tree(
         root,
         Point::default(),
         |_, data, origin| {

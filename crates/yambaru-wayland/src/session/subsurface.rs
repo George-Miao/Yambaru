@@ -37,6 +37,8 @@ struct Restacks {
 
 #[derive(Default)]
 struct Child {
+    role: Cell<u64>,
+    presented: Cell<Point<i32, Logical>>,
     introduced: Cell<bool>,
     visible: Cell<bool>,
     location: Cell<Point<i32, Logical>>,
@@ -49,6 +51,8 @@ struct Child {
 pub(super) fn new_child(surface: &WlSurface) {
     with_states(surface, |data| {
         let child = data.data_map.get_or_insert(Child::default);
+        child.role.set(child.role.get() + 1);
+        child.presented.set(Point::default());
         child.introduced.set(false);
         child.visible.set(false);
         child.location.set(Point::default());
@@ -59,6 +63,26 @@ pub(super) fn visible(data: &SurfaceData) -> bool {
     data.data_map
         .get::<Child>()
         .is_none_or(|child| child.visible.get())
+}
+
+pub(super) fn role(data: &SurfaceData) -> Option<u64> {
+    let child = data.data_map.get::<Child>()?;
+    child.visible.get().then(|| child.role.get())
+}
+
+pub(super) fn position(data: &SurfaceData) -> Point<i32, Logical> {
+    data.data_map
+        .get::<Child>()
+        .map(|child| child.presented.get())
+        .unwrap_or_default()
+}
+
+pub(super) fn set_position(data: &SurfaceData, position: Point<i32, Logical>) {
+    data.data_map
+        .get::<Child>()
+        .unwrap()
+        .presented
+        .set(position);
 }
 
 fn latch(parent: &WlSurface) {
@@ -329,6 +353,11 @@ impl Dispatch<WlSubsurface, SubsurfaceUserData> for State {
     ) {
         let parent = get_parent(data.surface());
         if parent.is_some() {
+            with_states(data.surface(), |data| {
+                let child = data.data_map.get::<Child>().unwrap();
+                child.visible.set(false);
+                child.introduced.set(false);
+            });
             state.buffers.unparented(data.surface());
         }
         CompositorState::destroyed(state, client, role, data);

@@ -5,6 +5,7 @@
 
 mod dmabuf;
 mod geometry;
+mod stack;
 mod syncobj;
 mod upload;
 
@@ -35,6 +36,7 @@ use yambaru_render::lease::Commit;
 use super::presentation::{Feedback, Wake};
 use super::{REFRESH, State};
 pub(super) use geometry::{bbox, geometry, has_explicit_geometry, mapped, view};
+pub(super) use stack::with_tree;
 use upload::{Content, Job, Releases};
 
 #[derive(Default)]
@@ -91,6 +93,7 @@ struct Update {
 
 struct Pending {
     root: u64,
+    stack: stack::Stack,
     sample: Option<Sample>,
     callbacks: Vec<WlCallback>,
 }
@@ -99,6 +102,8 @@ struct Pending {
 struct Slot {
     generation: u64,
     serial: u64,
+    attached: bool,
+    stack: stack::Stack,
     queued: Option<Update>,
     pending: Option<Pending>,
     current: Option<Sample>,
@@ -143,6 +148,15 @@ pub(super) fn discard_tree(root: &WlSurface) {
     );
 }
 
+/// XDG validates previously committed attachments, not render visibility.
+pub(super) fn attached(surface: &WlSurface) -> bool {
+    with_states(surface, |data| {
+        data.data_map
+            .get::<Local>()
+            .map_or_else(|| view(data).is_some(), |slot| slot.borrow().attached)
+    })
+}
+
 impl Slot {
     fn content(&self) -> Option<Rc<Content>> {
         if let Some(queued) = &self.queued {
@@ -171,6 +185,7 @@ impl Slot {
             .and_then(|content| geometry::build(data, content, update.commit, update.feedback));
         self.pending = Some(Pending {
             root,
+            stack: stack::Stack::default(),
             sample,
             callbacks,
         });
@@ -214,6 +229,8 @@ impl Batch {
                     .as_ref()
                     .is_some_and(|sample| sample.content.failed())
                 {
+                    pending.stack.publish();
+                    slot.stack = pending.stack;
                     slot.current = pending.sample;
                 }
                 data.cached_state
@@ -297,6 +314,9 @@ impl Buffers {
             let Ok(points) = syncobj::take(data, assignment.as_ref()) else {
                 return false;
             };
+            if let Some(assignment) = &assignment {
+                slot.attached = matches!(assignment, BufferAssignment::NewBuffer(_));
+            }
             let content = match assignment {
                 Some(BufferAssignment::NewBuffer(buffer)) => {
                     gpu.releases.attach(&gpu.renderer, commit, buffer, points)
@@ -353,25 +373,6 @@ impl Buffers {
                 let mut slot = slot.borrow_mut();
                 if std::mem::take(&mut data.cached_state.get::<Submitted>().current().0) {
                     slot.apply(root, data);
-                } else {
-                    // A position-only parent commit must not invent a child
-                    // commit, reuse feedback for a new serial or re-read it.
-                    let offset = geometry::offset(data);
-                    if let Some(pending) = &mut slot.pending {
-                        if let Some(sample) = &mut pending.sample {
-                            sample.view.offset = offset;
-                        }
-                    } else if let Some(sample) = &slot.current
-                        && sample.view.offset != offset
-                    {
-                        let mut sample = sample.clone();
-                        sample.view.offset = offset;
-                        slot.pending = Some(Pending {
-                            root,
-                            sample: Some(sample),
-                            callbacks: Vec::new(),
-                        });
-                    }
                 }
                 if let Some(pending) = &slot.pending
                     && pending.root == root
@@ -386,6 +387,15 @@ impl Buffers {
             },
             |_, _, _| true,
         );
+        for member in &batch.members {
+            if let Ok(parent) = member.upgrade() {
+                let stack = stack::Stack::capture(&parent);
+                with_states(&parent, |data| {
+                    let mut slot = data.data_map.get::<Local>().unwrap().borrow_mut();
+                    slot.pending.as_mut().unwrap().stack = stack;
+                });
+            }
+        }
         if deferred {
             if unmapped {
                 with_states(surface, |data| {

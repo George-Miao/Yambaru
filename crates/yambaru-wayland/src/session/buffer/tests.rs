@@ -23,6 +23,7 @@ use wayland_protocols::wp::linux_drm_syncobj::v1::client::{
     wp_linux_drm_syncobj_timeline_v1::WpLinuxDrmSyncobjTimelineV1 as ClientTimeline,
 };
 use wayland_protocols::wp::presentation_time::client::{wp_presentation, wp_presentation_feedback};
+use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_wm_base};
 use wayland_server::ListeningSocket;
 
 use super::*;
@@ -33,12 +34,14 @@ const XR24: u32 = u32::from_le_bytes(*b"XR24");
 #[derive(Default)]
 struct Client {
     compositor: Option<wl_compositor::WlCompositor>,
+    xdg: Option<xdg_wm_base::XdgWmBase>,
     sub: Option<wl_subcompositor::WlSubcompositor>,
     shm: Option<wl_shm::WlShm>,
     dma: Option<dma::ZwpLinuxDmabufV1>,
     presentation: Option<wp_presentation::WpPresentation>,
     discarded: Vec<u32>,
     explicit: Option<Manager>,
+    sync_global: Option<u32>,
     formats: Vec<(u32, u32, u32)>,
     released: Vec<u32>,
     failed: usize,
@@ -53,16 +56,24 @@ impl Dispatch<wl_registry::WlRegistry, ()> for Client {
         _: &Connection,
         qh: &QueueHandle<Self>,
     ) {
+        if let wl_registry::Event::GlobalRemove { name } = event
+            && state.sync_global == Some(name)
+        {
+            state.explicit = None;
+            state.sync_global = None;
+        }
         if let wl_registry::Event::Global {
             name, interface, ..
         } = event
         {
             match interface.as_str() {
                 "wl_compositor" => state.compositor = Some(registry.bind(name, 4, qh, ())),
+                "xdg_wm_base" => state.xdg = Some(registry.bind(name, 1, qh, ())),
                 "wl_subcompositor" => state.sub = Some(registry.bind(name, 1, qh, ())),
                 "wl_shm" => state.shm = Some(registry.bind(name, 1, qh, ())),
                 "zwp_linux_dmabuf_v1" => state.dma = Some(registry.bind(name, 3, qh, ())),
                 "wp_linux_drm_syncobj_manager_v1" => {
+                    state.sync_global = Some(name);
                     state.explicit = Some(registry.bind(name, 1, qh, ()))
                 }
                 "wp_presentation" => state.presentation = Some(registry.bind(name, 1, qh, ())),
@@ -72,6 +83,8 @@ impl Dispatch<wl_registry::WlRegistry, ()> for Client {
     }
 }
 
+delegate_noop!(Client: ignore xdg_wm_base::XdgWmBase);
+delegate_noop!(Client: ignore xdg_surface::XdgSurface);
 delegate_noop!(Client: ignore Manager);
 delegate_noop!(Client: ignore SyncSurface);
 delegate_noop!(Client: ignore ClientTimeline);
@@ -191,6 +204,50 @@ impl Peer {
         peer
     }
 
+    fn protocol_error(&mut self) -> Option<wayland_client::backend::protocol::ProtocolError> {
+        self.conn.display().sync(&self.events.handle(), ());
+        self.conn.flush().unwrap();
+        self.session
+            .server
+            .dispatch(&mut self.session.state)
+            .unwrap();
+        self.session.server.display.flush_clients().unwrap();
+        let _ = self.events.prepare_read().unwrap().read();
+        self.conn.protocol_error()
+    }
+
+    fn stacking(&self, root: &wl_surface::WlSurface) -> Vec<u32> {
+        let root: WlSurface = self
+            .peer
+            .object_from_protocol_id(
+                &self.session.server.display.handle(),
+                root.id().protocol_id(),
+            )
+            .unwrap();
+        let mut order = Vec::new();
+        with_tree(
+            &root,
+            (),
+            |_, _, _| TraversalAction::DoChildren(()),
+            |surface, _, _| order.push(surface.id().protocol_id()),
+            |_, _, _| true,
+        );
+        order
+    }
+
+    async fn wait_for_change(&mut self, surface: &wl_surface::WlSurface, old: Commit) {
+        timeout(Duration::from_secs(2), async {
+            while self.current(surface).unwrap().commit == old {
+                poll_fn(|cx| self.session.state.buffers.poll_ready(cx))
+                    .await
+                    .unwrap();
+                self.turn();
+            }
+        })
+        .await
+        .unwrap();
+    }
+
     fn surface(&self) -> wl_surface::WlSurface {
         self.client
             .compositor
@@ -252,6 +309,92 @@ impl Peer {
 fn attach(surface: &wl_surface::WlSurface, buffer: &wl_buffer::WlBuffer) {
     surface.attach(Some(buffer), 0, 0);
     surface.commit();
+}
+
+#[test]
+#[ignore = "requires isolated Lavapipe"]
+fn xdg_assignment_sees_committed_attach_and_detach_before_any_upload() {
+    for detach in [false, true] {
+        let mut peer = Peer::new(true);
+        let surface = peer.surface();
+        attach(&surface, &peer.shm(1, 16));
+        if detach {
+            surface.attach(None, 0, 0);
+            surface.commit();
+        }
+        peer.client
+            .xdg
+            .as_ref()
+            .unwrap()
+            .get_xdg_surface(&surface, &peer.events.handle(), ());
+        let error = peer.protocol_error();
+        if detach {
+            assert!(error.is_none());
+        } else {
+            assert_eq!(
+                error.unwrap().code,
+                xdg_wm_base::Error::InvalidSurfaceState as u32
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires isolated Lavapipe and /dev/udmabuf"]
+fn drawable_parent_owns_child_positions_order_and_membership() {
+    Runtime::new().unwrap().block_on(async {
+        let mut peer = Peer::new(true);
+        let root = peer.surface();
+        let child = peer.surface();
+        let qh = peer.events.handle();
+        let sub = peer.client.sub.clone().unwrap();
+        let role = sub.get_subsurface(&child, &root, &qh, ());
+        attach(&child, &peer.shm(1, 8));
+        attach(&root, &peer.shm(2, 12));
+        role.set_desync();
+        peer.turn();
+        let first = peer.current(&child).unwrap();
+        let before = peer.current(&root).unwrap();
+        attach(&child, &peer.dma(3));
+        role.set_position(8, 6);
+        root.commit();
+        peer.turn();
+        let moved = peer.current(&child).unwrap();
+        assert_ne!(peer.current(&root).unwrap().commit, before.commit);
+        assert_eq!(moved.commit, first.commit);
+        assert_eq!(moved.view.offset, (8, 6).into());
+        peer.wait_for_change(&child, first.commit).await;
+        assert_eq!(peer.current(&child).unwrap().view.offset, (8, 6).into());
+
+        let top = peer.surface();
+        let new_role = sub.get_subsurface(&top, &root, &qh, ());
+        new_role.set_desync();
+        attach(&top, &peer.shm(4, 16));
+        let parent = peer.current(&root).unwrap();
+        let previous = peer.stacking(&root);
+        role.place_below(&root);
+        role.set_position(20, 12);
+        attach(&root, &peer.dma(5));
+        peer.turn();
+        assert_eq!(peer.stacking(&root), previous);
+        assert_eq!(peer.current(&child).unwrap().view.offset, (8, 6).into());
+        peer.wait_for_change(&root, parent.commit).await;
+        assert_eq!(
+            peer.stacking(&root),
+            [
+                top.id().protocol_id(),
+                root.id().protocol_id(),
+                child.id().protocol_id()
+            ]
+        );
+        assert_eq!(peer.current(&child).unwrap().view.offset, (20, 12).into());
+        new_role.destroy();
+        peer.turn();
+        assert_eq!(
+            peer.stacking(&root),
+            [root.id().protocol_id(), child.id().protocol_id()]
+        );
+    });
 }
 
 #[test]
@@ -521,44 +664,109 @@ fn client_disconnect_during_copy_drains_without_retaining_a_surface() {
     });
 }
 
+fn timeline_device(peer: &mut Peer) -> File {
+    assert_eq!(std::env::var("YAMBARU_RENDER_KVM").as_deref(), Ok("1"));
+    let path = std::env::var("YAMBARU_RENDER_TIMELINE").unwrap();
+    let open = || File::options().read(true).write(true).open(&path).unwrap();
+    assert!(peer.client.explicit.is_none());
+    // The guest's VirtIO render node supplies synchronization only. It is
+    // not claimed as a physical-device match for software Lavapipe.
+    let display = peer.session.server.display.handle();
+    peer.session
+        .state
+        .buffers
+        .set_device(&display, Some(Rc::new(open().into())));
+    peer.turn();
+    open()
+}
+
+fn timeline(client: &File) -> (u32, OwnedFd) {
+    let handle = drm_ffi::syncobj::create(client.as_fd(), false)
+        .unwrap()
+        .handle;
+    let export = drm_ffi::syncobj::handle_to_fd(client.as_fd(), handle, false).unwrap();
+    // SAFETY: successful HANDLE_TO_FD returned a new owned syncobj FD.
+    (handle, unsafe { OwnedFd::from_raw_fd(export.fd) })
+}
+
+#[test]
+#[ignore = "requires the isolated KVM timeline device and /dev/udmabuf"]
+fn loss_of_timeline_support_withdraws_only_explicit_sync() {
+    Runtime::new().unwrap().block_on(async {
+        let mut peer = Peer::new(true);
+        let _device = timeline_device(&mut peer);
+        assert!(peer.client.explicit.is_some());
+        let display = peer.session.server.display.handle();
+        peer.session.state.buffers.set_device(&display, None);
+        peer.turn();
+        assert!(peer.client.explicit.is_none());
+        let surface = peer.surface();
+        attach(&surface, &peer.dma(12));
+        peer.turn();
+        timeout(Duration::from_secs(2), async {
+            while peer.current(&surface).is_none() {
+                poll_fn(|cx| peer.session.state.buffers.poll_ready(cx))
+                    .await
+                    .unwrap();
+                peer.turn();
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(peer.client.released, [12]);
+    });
+}
+
+#[test]
+#[ignore = "requires the isolated KVM timeline device and /dev/udmabuf"]
+fn equal_points_conflict_only_on_the_same_opaque_timeline() {
+    use drm_ffi::syncobj;
+    use wayland_protocols::wp::linux_drm_syncobj::v1::client::wp_linux_drm_syncobj_surface_v1::Error;
+    for alias in [true, false] {
+        let mut peer = Peer::new(true);
+        let client = timeline_device(&mut peer);
+        let (_, first) = timeline(&client);
+        let (other, second) = timeline(&client);
+        let manager = peer.client.explicit.as_ref().unwrap();
+        let qh = peer.events.handle();
+        let surface = peer.surface();
+        let extension = manager.get_surface(&surface, &qh, ());
+        let acquire = manager.import_timeline(first.as_fd(), &qh, ());
+        extension.set_acquire_point(&acquire, 0, 7);
+        acquire.destroy();
+        let release =
+            manager.import_timeline(if alias { first.as_fd() } else { second.as_fd() }, &qh, ());
+        extension.set_release_point(&release, 0, 7);
+        release.destroy();
+        attach(&surface, &peer.dma(9));
+        surface.destroy();
+        let error = peer.protocol_error();
+        if alias {
+            assert_eq!(error.unwrap().code, Error::ConflictingPoints as u32);
+        } else {
+            assert!(error.is_none());
+            let mut point = [0];
+            syncobj::query(client.as_fd(), &[other], &mut point, false).unwrap();
+            assert_eq!(point, [7]);
+        }
+    }
+}
+
 #[test]
 #[ignore = "requires the isolated KVM timeline device and /dev/udmabuf"]
 fn explicit_points_cross_independent_drm_handles() {
-    use std::fs::OpenOptions;
-
     use drm_ffi::syncobj;
 
-    assert_eq!(std::env::var("YAMBARU_RENDER_KVM").as_deref(), Ok("1"));
-    let path = std::env::var("YAMBARU_RENDER_TIMELINE").unwrap();
-    let open = || {
-        OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&path)
-            .unwrap()
-    };
     Runtime::new().unwrap().block_on(async {
         let mut peer = Peer::new(true);
-        assert!(peer.client.explicit.is_none());
-        // The guest's VirtIO render node supplies synchronization only. It
-        // is not claimed as a physical-device match for software Lavapipe.
-        let server = open();
-        let client = open();
-        let handle = syncobj::create(client.as_fd(), false).unwrap().handle;
-        let export = syncobj::handle_to_fd(client.as_fd(), handle, false).unwrap();
-        // SAFETY: successful HANDLE_TO_FD returned a new owned syncobj FD.
-        let export = unsafe { OwnedFd::from_raw_fd(export.fd) };
+        let client = timeline_device(&mut peer);
+        let (handle, export) = timeline(&client);
         let query = || {
             let mut point = [0];
             syncobj::query(client.as_fd(), &[handle], &mut point, false).unwrap();
             point[0]
         };
         let display = peer.session.server.display.handle();
-        peer.session
-            .state
-            .buffers
-            .set_device(&display, Some(Rc::new(server.into())));
-        peer.turn();
         let manager = peer.client.explicit.as_ref().unwrap();
         let qh = peer.events.handle();
         let surface = peer.surface();
