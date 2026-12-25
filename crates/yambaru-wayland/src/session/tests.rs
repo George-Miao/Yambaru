@@ -77,7 +77,7 @@ fn binding_consumes_repeat_and_removal_cancels_deadlines() {
 }
 
 #[derive(Default)]
-struct Client {
+pub(super) struct Client {
     compositor: Option<wl_compositor::WlCompositor>,
     shell: Option<xdg_wm_base::XdgWmBase>,
     shm: Option<wl_shm::WlShm>,
@@ -150,7 +150,7 @@ fn receive(queue: &mut EventQueue<Client>, client: &mut Client) {
     queue.dispatch_pending(client).unwrap();
 }
 
-fn attach(
+pub(super) fn attach(
     session: &mut Session,
     file: &File,
 ) -> (

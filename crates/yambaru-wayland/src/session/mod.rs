@@ -1,7 +1,7 @@
 use std::future::poll_fn;
 use std::io;
 use std::os::unix::net::UnixStream;
-use std::task::Poll;
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use smithay::backend::renderer::pixman::PixmanRenderer;
@@ -23,17 +23,20 @@ use smithay::wayland::viewporter::ViewporterState;
 
 use crate::Trackpad;
 use host::Nested;
+pub use native::{NativeOutput, NativeStatus};
 use render::{Head, VirtualOutput};
 use server::Server;
 
 mod configure;
 mod host;
 mod input;
+mod native;
 mod render;
 mod scene;
 mod server;
 mod shell;
 mod subsurface;
+mod transfer;
 
 #[cfg(test)]
 mod tests;
@@ -62,6 +65,7 @@ pub enum TestInput {
     Motion(f64, f64, u32),
     Relative(f64, f64, u64),
     Button(u32, bool, u32),
+    CancelButton(u32, u32),
     Key(u32, bool, u32),
 
     /// Raw counts of the 40 counts/mm virtual pad, before clipping or scaling.
@@ -90,6 +94,7 @@ pub struct Session {
     renderer: PixmanRenderer,
     outputs: Vec<VirtualOutput>,
     nested: Option<Box<Nested>>,
+    native: Option<Box<native::Native>>,
     next_frame: Instant,
     synchronous: bool,
     delayed_callbacks: bool,
@@ -115,6 +120,8 @@ struct State {
     binding: Box<dyn FnMut()>,
     binding_down: bool,
     trigger: Option<input::Trigger>,
+    transfer: transfer::Transfer,
+    native: bool,
     popup_grab: Option<PopupGrab<Self>>,
     space: Space<Window>,
     windows: Vec<(Window, Point<i32, Logical>)>,
@@ -122,6 +129,7 @@ struct State {
     popups: PopupManager,
     popup_order: u64,
     layers: Vec<scene::Layer>,
+    queued: scene::Queued,
     dirty: bool,
     started: Instant,
 }
@@ -138,12 +146,11 @@ impl Session {
         target: Target,
         binding: impl FnMut() + 'static,
     ) -> io::Result<Self> {
-        let server = Server::new(listener)?;
-        let mut state = State::new(server.display.handle(), binding)?;
-        let mut nested = None;
-        let outputs = match target {
+        let mut session = Self::create(listener, "seat0", binding)?;
+        let state = &mut session.state;
+        session.outputs = match target {
             Target::Nested => {
-                nested = Some(Box::new(Nested::connect(&mut state)?));
+                session.nested = Some(Box::new(Nested::connect(state)?));
                 Vec::new()
             }
             Target::Headless => vec![
@@ -158,14 +165,26 @@ impl Session {
                 vec![output]
             }
         };
+        session.synchronous = matches!(target, Target::Virtual { .. });
+        Ok(session)
+    }
+
+    fn create(
+        listener: ListeningSocket,
+        seat: &str,
+        binding: impl FnMut() + 'static,
+    ) -> io::Result<Self> {
+        let server = Server::new(listener)?;
+        let state = State::new(server.display.handle(), seat, binding)?;
         Ok(Self {
             server,
             state,
             renderer: PixmanRenderer::new().map_err(io::Error::other)?,
-            outputs,
-            nested,
+            outputs: Vec::new(),
+            nested: None,
+            native: None,
             next_frame: Instant::now(),
-            synchronous: matches!(target, Target::Virtual { .. }),
+            synchronous: false,
             delayed_callbacks: false,
         })
     }
@@ -173,11 +192,20 @@ impl Session {
     /// Wait for file descriptor readiness. Cancelling this wait leaves queued
     /// work intact. The driver races it with [`Self::deadline`] and shutdown.
     pub async fn ready(&self) -> io::Result<()> {
-        poll_fn(|cx| match self.server.poll_ready(cx) {
+        poll_fn(|cx| self.poll_ready(cx)).await
+    }
+
+    /// Poll without retaining a borrow of the session between driver turns.
+    pub fn poll_ready(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if let Some(native) = &self.native
+            && let Poll::Ready(result) = native.poll_ready(cx)
+        {
+            return Poll::Ready(result);
+        }
+        match self.server.poll_ready(cx) {
             Poll::Pending if let Some(nested) = &self.nested => nested.host.poll_ready(cx),
             result => result,
-        })
-        .await
+        }
     }
 
     /// Earliest pending frame. Idle outputs have no periodic wakeup.
@@ -190,6 +218,11 @@ impl Session {
     /// Returns false when the display host has requested shutdown.
     pub fn dispatch(&mut self) -> io::Result<bool> {
         self.server.dispatch(&mut self.state)?;
+        if let Some(native) = &mut self.native {
+            native.dispatch(&mut self.state, &mut self.renderer)?;
+            self.server.display.flush_clients()?;
+            return Ok(true);
+        }
         if let Some(nested) = &mut self.nested
             && !nested.dispatch(&mut self.state)?
         {
@@ -210,7 +243,8 @@ impl Session {
                     .draw(&mut self.renderer, &output.head, &mut output.image)?;
             }
             self.state.dirty = false;
-            self.delayed_callbacks = !due && self.state.has_callbacks();
+            self.delayed_callbacks =
+                !due && (self.state.has_callbacks() || self.state.icon_callbacks());
         }
         if due {
             for output in &self.outputs {
@@ -236,6 +270,7 @@ impl Session {
             TestInput::Motion(x, y, time) => state.motion((x, y).into(), time),
             TestInput::Relative(dx, dy, time_us) => state.relative((dx, dy), (dx, dy), time_us),
             TestInput::Button(code, down, time) => state.button(code, down, time),
+            TestInput::CancelButton(code, time) => state.cancel_button(code, time),
             TestInput::Key(code, down, time) => state.key(code, down, time),
             TestInput::Pad { time_us, dx, dy } => {
                 let delta = state.pad.motion(time_us, dx, dy);
@@ -260,9 +295,13 @@ impl Session {
 }
 
 impl State {
-    fn new(display: DisplayHandle, binding: impl FnMut() + 'static) -> io::Result<Self> {
+    fn new(
+        display: DisplayHandle,
+        name: &str,
+        binding: impl FnMut() + 'static,
+    ) -> io::Result<Self> {
         let mut seats = SeatState::new();
-        let mut seat = seats.new_wl_seat(&display, "seat0");
+        let mut seat = seats.new_wl_seat(&display, name);
         let keyboard = seat
             .add_keyboard(Default::default(), 400, 25)
             .map_err(io::Error::other)?;
@@ -293,6 +332,8 @@ impl State {
             binding: Box::new(binding),
             binding_down: false,
             trigger: None,
+            transfer: transfer::Transfer::default(),
+            native: false,
             popup_grab: None,
             space: Space::default(),
             windows: Vec::new(),
@@ -300,6 +341,7 @@ impl State {
             popups: PopupManager::default(),
             popup_order: 0,
             layers: Vec::new(),
+            queued: scene::Queued::default(),
             dirty: true,
             started: Instant::now(),
         })
