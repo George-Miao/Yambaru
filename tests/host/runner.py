@@ -1,0 +1,292 @@
+"""Opt-in local console operator for one fixed, unprivileged native trial at a time."""
+
+import os
+from pathlib import Path
+import select
+import signal
+import socket
+import stat
+import struct
+import subprocess
+import sys
+import threading
+import time
+from contextlib import contextmanager, suppress
+from dataclasses import dataclass
+
+
+SMOKE = Path(__file__).resolve().with_name("smoke.py")
+LIMIT = 45
+OUTPUT = 8192
+ERRORS = (OSError, RuntimeError, subprocess.SubprocessError)
+
+
+def require(condition, reason):
+    if not condition:
+        raise RuntimeError(reason)
+
+
+def login(*args, deadline=None):
+    timeout = 2 if deadline is None else min(2, max(0, deadline - time.monotonic()))
+    return subprocess.check_output(
+        ["loginctl", "--no-ask-password", "--no-pager", *args],
+        stdin=subprocess.DEVNULL, text=True, timeout=timeout,
+        env={"PATH": os.environ["PATH"], "LC_ALL": "C"},
+    )
+
+
+def session(name, deadline=None):
+    fields = "Id User Leader Seat Remote Class VTNr TTY Type State Active LockedHint"
+    args = [arg for key in fields.split() for arg in ("-p", key)]
+    text = login("show-session", name, "--all", *args, deadline=deadline)
+    return dict(line.split("=", 1) for line in text.splitlines())
+
+
+@dataclass(frozen=True)
+class Login:
+    id: str
+    leader: str
+    vt: str
+    kind: str
+
+    @classmethod
+    def read(cls, info, *, console=False):
+        vt = info.get("VTNr", "")
+        kind = info.get("Type")
+        local = (info.get("User") == str(os.getuid()) and info.get("Seat") == "seat0"
+                 and info.get("Remote") == "no" and info.get("State") in ("active", "online")
+                 and info.get("Class") in ("user", "user-early", "user-light", "user-early-light"))
+        valid = (info.get("Id", "").isalnum() and info.get("Leader", "").isdigit()
+                 and vt.isdecimal() and 0 < int(vt) <= 63
+                 and (info.get("TTY") == "tty" + vt or (not console and info.get("TTY") == ""))
+                 and (kind == "tty" if console else kind in ("wayland", "x11")))
+        require(local and valid, "expected a local user login on a real VT")
+        return cls(info["Id"], info["Leader"], vt, kind)
+
+
+@dataclass(frozen=True)
+class Seat:
+    test: Login
+    desktop: Login
+
+    @classmethod
+    def discover(cls):
+        require(os.isatty(0), "arm requires a spare console login")
+        test = Login.read(session("self"), console=True)
+        require(os.ttyname(0) == "/dev/tty" + test.vt, "stdin is not the login VT")
+        sessions = login("show-seat", "seat0", "-p", "Sessions", "--value").split()
+        return cls.pair(test, map(session, sessions))
+
+    @classmethod
+    def pair(cls, test, sessions):
+        desktops = [s for s in sessions if s.get("Type") in ("wayland", "x11")
+                    and s.get("User") == str(os.getuid())]
+        require(len(desktops) == 1, "expected one original graphical desktop")
+        desktop = Login.read(desktops[0])
+        require(desktop.vt != test.vt and desktop.id != test.id, "use a separate VT")
+        return cls(test, desktop)
+
+    def active(self, deadline=None, *, returning=False):
+        return self.validate(session("self", deadline), session(self.desktop.id, deadline), returning)
+
+    def validate(self, test, desktop, returning=False):
+        require(Login.read(test, console=True) == self.test and
+                Login.read(desktop) == self.desktop, "session changed")
+        if not returning:
+            require(desktop.get("LockedHint") == "no", "desktop locked or lock state unknown")
+        def state(info):
+            return info.get("Active"), info["State"]
+
+        if state(test) == ("yes", "active") and state(desktop) == ("no", "online"):
+            return self.test
+        if state(test) == ("no", "online") and state(desktop) == ("yes", "active"):
+            return self.desktop
+        raise RuntimeError("unexpected active seat")
+
+    def switch(self, target):
+        login("activate", target.id)
+        until = time.monotonic() + 3
+        # Active can change between two show-session calls during a handoff.
+        while login("show-seat", "seat0", "-p", "ActiveSession", "--value").strip() != target.id:
+            require(time.monotonic() < until, "VT activation timed out")
+            time.sleep(0.05)
+        require(self.active(returning=target == self.desktop) == target, "seat changed")
+
+    def restore(self):
+        # Never pull the seat back from a different session or unlock anything.
+        if self.active(returning=True) == self.test:
+            self.switch(self.desktop)
+
+
+def check_request(peer, stopping, deadline):
+    require(not stopping.is_set(), "trial cancelled")
+    require(not select.select([peer], [], [], 0)[0], "requester gone or sent extra data")
+    require(time.monotonic() < deadline, "trial timed out")
+
+
+def smoke(peer, stopping, deadline, seat, require_pad):
+    command = [sys.executable, "-I", "-B", SMOKE]
+    if require_pad:
+        command.append("--require-pad")
+    keys = ("PATH", "HOME", "XDG_RUNTIME_DIR", "XDG_DATA_DIRS", "FONTCONFIG_FILE", "XKB_CONFIG_ROOT")
+    child = subprocess.Popen(
+        command, cwd="/", process_group=0, env={k: os.environ[k] for k in keys if k in os.environ},
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+    )
+    return monitor(child, peer, stopping, deadline, seat)
+
+
+def monitor(child, peer, stopping, deadline, seat):
+    output = bytearray()
+    try:
+        check_at = time.monotonic() + 1
+        while True:
+            check_request(peer, stopping, deadline)
+            if time.monotonic() >= check_at:
+                require(seat.active(deadline) == seat.test, "test seat lost")
+                check_at = time.monotonic() + 1
+            wait = max(0, min(0.1, deadline - time.monotonic()))
+            if select.select([child.stdout, peer], [], [], wait)[0]:
+                check_request(peer, stopping, deadline)
+                chunk = os.read(child.stdout.fileno(), OUTPUT + 1)
+                if not chunk:
+                    break
+                output.extend(chunk)
+                require(len(output) <= OUTPUT, "excessive smoke output")
+        status = child.wait(timeout=min(1, max(0, deadline - time.monotonic())))
+        require(status == 0, f"trial exited {status}: {output.decode(errors='replace')}")
+        return bytes(output)
+    finally:
+        child.stdout.close()
+        if child.returncode is None:
+            with suppress(ProcessLookupError):
+                os.killpg(child.pid, signal.SIGTERM)
+            with suppress(subprocess.TimeoutExpired):
+                child.wait(timeout=4)
+        # A failed smoke must not leave display clients or the seat behind.
+        with suppress(ProcessLookupError):
+            os.killpg(child.pid, signal.SIGKILL)
+        child.wait(timeout=1)
+
+
+def trial(peer, stopping, seat, require_pad):
+    deadline = time.monotonic() + LIMIT
+    require(seat.active() == seat.desktop, "original desktop not active")
+    check_request(peer, stopping, deadline)
+    try:
+        seat.switch(seat.test)
+        check_request(peer, stopping, deadline)
+        return smoke(peer, stopping, deadline, seat, require_pad)
+    finally:
+        seat.restore()
+
+
+def reply(peer, message):
+    with peer, suppress(OSError):
+        peer.send(message)
+
+
+def serve_trial(peer, stopping, seat, require_pad):
+    try:
+        output = trial(peer, stopping, seat, require_pad)
+    except ERRORS as error:
+        print(error, file=sys.stderr, flush=True)
+        reply(peer, b"error: " + str(error).encode()[:OUTPUT])
+    else:
+        reply(peer, b"ok\n" + output)
+
+
+def same_user(peer):
+    creds = peer.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("iII"))
+    return struct.unpack("iII", creds)[1] == os.getuid()
+
+
+@contextmanager
+def endpoint(path):
+    with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as server:
+        server.bind(str(path))
+        owned = path.lstat()
+        try:
+            path.chmod(0o600)
+            server.listen(1)
+            server.settimeout(0.25)
+            yield server
+        finally:
+            with suppress(FileNotFoundError):
+                if os.path.samestat(owned, path.lstat()):
+                    path.unlink()
+
+
+def serve(server, seat, stopping, require_pad):
+    worker = None
+    stop = None
+    try:
+        while not stopping.is_set():
+            try:
+                peer, _ = server.accept()
+            except TimeoutError:
+                continue
+            busy = worker and worker.is_alive()
+            peer.settimeout(0.25)
+            try:
+                request = peer.recv(5) if same_user(peer) else b""
+            except OSError:
+                peer.close()
+                continue
+            if request == b"stop":
+                stop = peer
+                break
+            if request != b"run":
+                reply(peer, b"invalid request")
+            elif busy:
+                reply(peer, b"busy")
+            else:
+                worker = threading.Thread(target=serve_trial, args=(peer, stopping, seat, require_pad))
+                worker.start()
+    finally:
+        stopping.set()
+        if worker:
+            worker.join()
+        if stop:
+            reply(stop, b"ok\nstopped")
+
+
+def main(args):
+    require(args in (["arm"], ["arm", "--require-pad"], ["run"], ["stop"]),
+            "usage: yambaru-native-smoke arm [--require-pad] | run | stop")
+    require(0 not in os.getresuid() and len(set(os.getresuid())) == 1, "ordinary user required")
+    runtime = Path(os.environ.get("XDG_RUNTIME_DIR", ""))
+    require(runtime.is_absolute(), "missing XDG_RUNTIME_DIR")
+    info = runtime.lstat()
+    require(stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid() and
+            stat.S_IMODE(info.st_mode) == 0o700, "private runtime directory required")
+    path = runtime / "yambaru-native-smoke.sock"
+    if args[0] == "arm":
+        os.umask(0o077)
+        stopping = threading.Event()
+        for sig in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
+            signal.signal(sig, lambda *_: stopping.set())
+        seat = Seat.discover()
+        seat.restore()
+        with endpoint(path) as server:
+            print("Native smoke runner armed", flush=True)
+            serve(server, seat, stopping, "--require-pad" in args)
+        return 0
+
+    with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as peer:
+        peer.settimeout(1)
+        peer.connect(str(path))
+        require(same_user(peer), "wrong runner owner")
+        peer.send(args[0].encode())
+        peer.settimeout(LIMIT + 20)
+        result = peer.recv(OUTPUT + 32)
+        require(result.startswith(b"ok\n"), result.decode(errors="replace") or "runner disconnected")
+        print(result[3:].decode(errors="replace").rstrip())
+        return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except ERRORS as error:
+        sys.exit(f"yambaru-native-smoke: {error}")
