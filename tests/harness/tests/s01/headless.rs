@@ -1,13 +1,11 @@
 use std::path::Path;
-use std::time::Instant;
 
 use wayland_protocols::xdg::shell::client::xdg_surface;
-use yambaru::TestInput::{Button, Close, Key, Motion, Pad, RemoveOutput, Resize};
+use yambaru::TestInput::{Button, Key, Motion, Pad, RemoveOutput, Resize};
 use yambaru_harness::{ClientEvent as Event, Clock, Surface, XdgClient};
 
-use super::{DISPLAY, Input, TIMEOUT, ipc};
-
-const BTN_LEFT: u32 = 0x110;
+use super::support::{BTN_LEFT, Client};
+use super::{DISPLAY, Input, ipc};
 
 pub(super) fn run(runtime: &Path, input: &Input, subscription: &ipc::Subscription) {
     let mut a = Client::new(runtime, "A");
@@ -76,13 +74,8 @@ pub(super) fn run(runtime: &Path, input: &Input, subscription: &ipc::Subscriptio
     input.send(Button(BTN_LEFT, false, 14));
     a.expect(Event::KeyboardFocus(true));
     b.expect(Event::KeyboardFocus(false));
-    for (down, stamp) in [(true, 13), (false, 14)] {
-        let event = a.take("left button", |event| matches!(event, Event::Button { .. }));
-        assert!(
-            matches!(event, Event::Button { button: BTN_LEFT, pressed, time, .. } if (pressed, time) == (down, stamp)),
-            "{event:?}"
-        );
-    }
+    a.left_button(true, 13);
+    a.left_button(false, 14);
     input.send(Resize(400, 320));
     a.configure(400, 320);
     a.present(400, 320);
@@ -198,97 +191,5 @@ fn pad_motion(client: &mut Client, input: &Input, origin: (f64, f64)) {
         }
         assert_eq!(motions.next(), None, "unexpected absolute motion");
         assert!(!client.pending.contains(&Event::Locked(false)));
-    }
-}
-
-// Preserve unrelated events from the same dispatch batch. In particular a
-// buffer release can legally accompany a configure, callback or sync reply.
-struct Client {
-    name: &'static str,
-    client: XdgClient,
-    pending: Vec<Event>,
-    last: u64,
-}
-
-impl Client {
-    fn new(runtime: &Path, name: &'static str) -> Self {
-        let client = XdgClient::connect(&runtime.join(DISPLAY), name).unwrap();
-        let mut window = Self {
-            name,
-            client,
-            pending: Vec::new(),
-            last: 0,
-        };
-        window.configure(640, 480);
-        window
-    }
-
-    fn take(&mut self, label: &str, matches: impl Fn(&Event) -> bool) -> Event {
-        let deadline = Instant::now() + TIMEOUT;
-        loop {
-            if let Some(index) = self.pending.iter().position(&matches) {
-                // Keep releases for exact accounting when the client closes.
-                if let event @ Event::Released(_) = self.pending[index] {
-                    return event;
-                }
-                return self.pending.remove(index);
-            }
-            let batch = self
-                .client
-                .dispatch_until(deadline)
-                .unwrap_or_else(|error| {
-                    panic!(
-                        "{} waiting for {label}: {error}; pending {:?}",
-                        self.name, self.pending
-                    )
-                });
-            self.pending.extend_from_slice(batch);
-        }
-    }
-
-    fn expect(&mut self, event: Event) {
-        self.take(&format!("{event:?}"), |e| *e == event);
-    }
-
-    fn configure(&mut self, w: i32, h: i32) {
-        self.take(
-            &format!("configure {w}x{h}"),
-            |e| matches!(*e, Event::Configure { width, height, .. } if (width, height) == (w, h)),
-        );
-    }
-
-    fn output(&mut self) -> u32 {
-        let Event::EnteredOutput(id) = self.take("output enter", |event| {
-            matches!(event, Event::EnteredOutput(_))
-        }) else {
-            unreachable!()
-        };
-        id
-    }
-
-    fn sync(&mut self) {
-        self.pending
-            .extend_from_slice(self.client.roundtrip().unwrap());
-    }
-
-    fn present(&mut self, w: i32, h: i32) -> u64 {
-        self.last = self.client.commit(w, h).unwrap();
-        self.expect(Event::Frame(self.last));
-        self.last
-    }
-
-    fn close(mut self, input: &Input) {
-        input.send(Close);
-        self.expect(Event::Close);
-        self.pending.extend(self.client.close().unwrap());
-        for id in 1..=self.last {
-            let releases = self
-                .pending
-                .iter()
-                .filter(|event| **event == Event::Released(id))
-                .count();
-            assert_eq!(releases, 1, "{} buffer {id} release count", self.name);
-        }
-        assert!(!self.pending.iter().any(|e| matches!(e, Event::Frame(_))));
     }
 }
