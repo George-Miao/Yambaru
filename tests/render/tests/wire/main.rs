@@ -142,18 +142,11 @@ fn exercise(socket: &Path, host: &mut Host) {
     b.pending(11);
     a.client
         .expect(Event::Window(Window::GlobalRemoved(b.global)));
-    let events = b.client.close();
-    assert!(
-        !events.iter().any(|e| matches!(
-            e,
-            Event::Displayed { id: 11, .. } | Event::Frame(11, _) | Event::Output(11, _)
-        )),
-        "late feedback: {events:?}"
-    );
+    b.close();
     a.commit(12, RED);
     a.present(host, 12, RED);
     assert!(host.metrics(0).samples > left.samples);
-    a.client.close();
+    a.close();
     eprintln!("rejected, superseded and disconnected submissions retired");
 }
 
@@ -238,6 +231,23 @@ impl WindowTest {
         self.buffer.paint(color);
         self.client.commit(&self.buffer, id);
         self.busy = true;
+    }
+
+    fn close(self) {
+        // No later reattach consumes this release. Keep the proxy alive
+        // through the destroy roundtrip so a missing or second one is visible.
+        let events = self.client.close();
+        assert_eq!(
+            events.iter().filter(|&&e| e == Event::Release(1)).count(),
+            1,
+            "final SHM release: {events:?}"
+        );
+        assert!(
+            events
+                .iter()
+                .all(|e| matches!(e, Event::Window(_) | Event::Release(1))),
+            "late feedback: {events:?}"
+        );
     }
 
     fn hold(&mut self, host: &mut Host, color: Color) -> Target {
