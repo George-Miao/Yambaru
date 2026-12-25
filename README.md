@@ -238,8 +238,9 @@ A drop already received while the device was connected stays committed.
 
 ### Optional native smoke test (Linux)
 
-This switches the real display. Save your work, leave one display connected
-and note your desktop's virtual terminal (VT) for recovery. Use a private
+This switches the real display and requires Linux 5.3 or newer for pidfds.
+Save your work, leave one display connected and note your desktop's
+virtual terminal (VT) for recovery. Use a private
 machine with one local Wayland or X11 desktop for your user on `seat0`.
 The runner discovers that desktop, the spare login's VT, DRM driver and
 display. While armed, other processes under your account can request a switch
@@ -292,7 +293,7 @@ python3 -I -B tests/host/runner.py run
 # Or for the Nix build: ./result/bin/yambaru-native-smoke run
 ```
 
-Each trial allows 45 seconds plus cleanup, then returns to your desktop.
+Each trial has a 45-second limit, including cleanup and return to your desktop.
 It checks SDR page flips, a focused foot client and, when a touchpad is
 detected, effective tap settings across on/off/on `SIGHUP` reloads. A missing
 pad is reported as skipped unless required. This does not test gestures.
