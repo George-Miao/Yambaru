@@ -1,3 +1,5 @@
+use std::cell::RefCell;
+
 use input::Event as InputEvent;
 use input::event::gesture::{
     GestureEndEvent, GestureEvent, GestureEventCoordinates, GestureEventTrait, GestureHoldEvent,
@@ -10,14 +12,20 @@ use input::event::pointer::{
 use smithay::backend::input::{Axis, AxisRelativeDirection, AxisSource};
 use smithay::input::pointer::AxisFrame;
 
+use super::devices::Nodes;
 use super::seat::{Control, Motion as Source, Seat};
 use super::{Connection, Event, Gesture, Phase};
 
 impl Connection {
-    pub fn translate(&mut self, seat: &mut Seat, event: InputEvent) -> Option<Event> {
+    pub fn translate(
+        &mut self,
+        seat: &mut Seat,
+        event: InputEvent,
+        nodes: &RefCell<Nodes>,
+    ) -> Option<Event> {
         use PointerEvent::*;
 
-        let id = self.id;
+        let id = self.binding.id;
         match event {
             InputEvent::Pointer(Motion(e)) => Some(seat.motion(
                 id,
@@ -29,9 +37,10 @@ impl Connection {
                 },
                 || (e.dx(), e.dy()),
             )),
-            InputEvent::Pointer(Button(e)) => seat.control(
-                id,
-                Control::Button(e.button()),
+            InputEvent::Pointer(Button(e)) => self.binding.button(
+                nodes,
+                seat,
+                e.button(),
                 e.button_state() == ButtonState::Pressed,
                 e.time_usec(),
             ),
@@ -57,7 +66,10 @@ impl Connection {
             InputEvent::Gesture(e) => {
                 let time = e.time();
                 let fingers = e.finger_count() as u32;
-                let (kind, phase) = gesture(e)?;
+                let (kind, mut phase) = gesture(e)?;
+                if matches!(phase, Phase::End { .. }) && self.binding.closing(&nodes.borrow()) {
+                    phase = Phase::End { cancelled: true };
+                }
                 seat.gesture(id, kind, fingers, phase, time)
             }
             _ => None,

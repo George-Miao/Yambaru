@@ -4,7 +4,7 @@ use std::num::NonZeroU32;
 
 use input::{AsRaw, Device, ThreeFingerDragState, ffi};
 
-use super::devices::{Node, Resolution};
+use super::devices::Resolution;
 use crate::{Trackpad, TrackpadError};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -94,7 +94,12 @@ pub(super) struct Touchpad {
 }
 
 impl Touchpad {
-    pub fn add(device: &mut Device, node: &Node, config: &Config) -> Option<Self> {
+    pub fn add(
+        device: &mut Device,
+        id: u64,
+        hardware: Resolution,
+        config: &Config,
+    ) -> Option<Self> {
         // SAFETY: This is a device from our udev context. The binding takes
         // the udev reference from this same libinput device.
         let udev = unsafe { device.udev_device() }?;
@@ -107,14 +112,22 @@ impl Touchpad {
             .map(str::to_owned);
         let name = device.name().into_owned();
         let profile = config.profile(path.as_deref(), &name);
-        let status = configure(device, node.id, name, node.resolution, profile);
+        let status = configure(device, id, name, hardware, profile);
         let filter = status.resolution_x.map(|x| filter(x, status.speed));
         Some(Self {
             status,
             filter,
             path,
-            hardware: node.resolution,
+            hardware,
         })
+    }
+
+    pub fn resume(&mut self, device: &mut Device, hardware: Resolution, config: &Config) {
+        self.hardware = hardware;
+        if let Some(filter) = &mut self.filter {
+            filter.reset();
+        }
+        self.reload(device, config, false);
     }
 
     pub fn reload(&mut self, device: &mut Device, config: &Config, deferred: bool) {

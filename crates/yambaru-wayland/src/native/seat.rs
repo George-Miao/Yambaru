@@ -317,19 +317,33 @@ impl Seat {
             false
         });
         while let Some(index) = self.held.iter().position(|&(id, _)| id == device) {
-            let (_, control) = self.held.remove(index);
-            // A second device holding an already-pressed key does not own it.
-            // Abort a lost pointer grab even if another button with the same
-            // code is held; its eventual release must not commit the drop.
-            let others = match control {
-                Control::Key(_) => &self.held[..],
-                Control::Button(_) => &self.held[..index],
-            };
-            if others.iter().any(|&(_, c)| c == control) {
-                continue;
+            if let Some(event) = self.cancel_at(index, time_us) {
+                emit(event);
             }
-            self.held.retain(|&(_, c)| c != control);
-            emit(self.edge(device, control, false, time_us, true));
         }
+    }
+
+    pub fn cancel_control(&mut self, device: u64, control: Control, time_us: u64) -> Option<Event> {
+        let index = self
+            .held
+            .iter()
+            .position(|press| *press == (device, control))?;
+        self.cancel_at(index, time_us)
+    }
+
+    fn cancel_at(&mut self, index: usize, time_us: u64) -> Option<Event> {
+        let (device, control) = self.held.remove(index);
+        // A second device holding an already-pressed key does not own it.
+        // Abort a lost pointer grab even if another button with the same
+        // code is held; its eventual release must not commit the drop.
+        let others = match control {
+            Control::Key(_) => &self.held[..],
+            Control::Button(_) => &self.held[..index],
+        };
+        if others.iter().any(|&(_, c)| c == control) {
+            return None;
+        }
+        self.held.retain(|&(_, c)| c != control);
+        Some(self.edge(device, control, false, time_us, true))
     }
 }

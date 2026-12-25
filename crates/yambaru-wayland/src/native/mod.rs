@@ -19,7 +19,7 @@ use input::event::{DeviceEvent, EventTrait};
 use input::{Device, Event as InputEvent, Libinput};
 use rustix::time::{ClockId, clock_gettime};
 
-use devices::{Nodes, Restricted};
+use devices::{Binding, Change, Nodes, Restricted};
 use pad::Touchpad;
 pub use pad::{Acceleration, Config, Pad, Profile, ResolutionSource};
 use seat::Seat;
@@ -30,7 +30,7 @@ use crate::TrackpadError;
 const BATCH: usize = 16;
 
 struct Connection {
-    id: u64,
+    binding: Binding,
     device: Device,
     pad: Option<Touchpad>,
 }
@@ -94,7 +94,6 @@ impl Input {
         }
         if !self.queued {
             self.context.dispatch()?;
-            self.retire_closed(&mut emit);
         }
         for _ in 0..BATCH {
             let Some(event) = self.context.next() else {
@@ -105,6 +104,8 @@ impl Input {
                         .map_err(|()| io::Error::other("libinput resume failed"))?;
                     self.stale = false;
                     self.queued = true;
+                } else {
+                    self.reconcile(&mut emit);
                 }
                 return Ok(());
             };
@@ -119,21 +120,27 @@ impl Input {
         Ok(())
     }
 
-    fn retire_closed(&mut self, emit: &mut impl FnMut(Event)) {
-        // Libinput can queue a synthetic release *before* DeviceRemoved.
-        // close_restricted ran synchronously in the same dispatch. Revoke that
-        // connection before draining either event, even across a batch edge.
+    fn reconcile(&mut self, emit: &mut impl FnMut(Event)) {
+        // A restricted close can mean temporary suspension. Only reconcile
+        // once every event in this dispatch has reached its queue position.
         let mut nodes = self.nodes.borrow_mut();
-        if !std::mem::take(&mut nodes.closed) {
+        if !nodes.changed {
             return;
         }
-        self.devices.retain(|device| {
-            if nodes.contains(device.id) {
-                return true;
+        for connection in &mut self.devices {
+            let Some(change) = connection
+                .binding
+                .reconcile(&nodes, connection.device.sysname())
+            else {
+                continue;
+            };
+            self.seat.cancel(connection.binding.id, now_us(), emit);
+            if let (Change::Resumed(hardware), Some(pad)) = (change, &mut connection.pad) {
+                pad.resume(&mut connection.device, hardware, &self.seat.requested);
+                self.queued = true;
             }
-            self.seat.cancel(device.id, now_us(), emit);
-            false
-        });
+        }
+        nodes.finish();
         drop(nodes);
         self.apply_deferred();
     }
@@ -141,11 +148,11 @@ impl Input {
     fn process(&mut self, event: InputEvent, emit: &mut impl FnMut(Event)) {
         let mut device = event.device();
         if matches!(event, InputEvent::Device(DeviceEvent::Added(_))) {
-            let nodes = self.nodes.borrow();
-            if let Some(node) = nodes.get(device.sysname()) {
+            let bound = self.nodes.borrow_mut().bind(device.sysname());
+            if let Some((binding, hardware)) = bound {
                 self.devices.push(Connection {
-                    id: node.id,
-                    pad: Touchpad::add(&mut device, node, &self.seat.requested),
+                    pad: Touchpad::add(&mut device, binding.id, hardware, &self.seat.requested),
+                    binding,
                     device,
                 });
             }
@@ -156,8 +163,10 @@ impl Input {
         };
         if matches!(event, InputEvent::Device(DeviceEvent::Removed(_))) {
             self.seat
-                .cancel(self.devices.swap_remove(index).id, now_us(), emit);
-        } else if let Some(event) = self.devices[index].translate(&mut self.seat, event) {
+                .cancel(self.devices.swap_remove(index).binding.id, now_us(), emit);
+        } else if let Some(event) =
+            self.devices[index].translate(&mut self.seat, event, &self.nodes)
+        {
             emit(event);
         }
     }
@@ -209,7 +218,7 @@ impl Input {
     pub fn cancel(&mut self, mut emit: impl FnMut(Event)) {
         let time = now_us();
         for device in self.devices.drain(..) {
-            self.seat.cancel(device.id, time, &mut emit);
+            self.seat.cancel(device.binding.id, time, &mut emit);
         }
         self.seat.settle();
         self.context.suspend();
