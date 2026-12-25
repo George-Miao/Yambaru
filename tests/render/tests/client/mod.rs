@@ -104,8 +104,13 @@ impl Transient {
         self.surface.id().protocol_id()
     }
 
-    pub fn detach(&self) {
-        self.role.set_parent(None);
+    pub fn set_parent(&self, parent: Option<&Self>) {
+        self.role.set_parent(parent.map(|p| &p.role));
+    }
+
+    pub fn unmap(&self) {
+        self.surface.attach(None, 0, 0);
+        self.surface.commit();
     }
 }
 
@@ -210,11 +215,20 @@ impl Client {
         let xdg = shell.get_xdg_surface(&surface, &qh, ());
         let role = xdg.get_toplevel(&qh, ());
         role.set_parent(Some(parent));
-        role.set_app_id(app.to_owned());
-        surface.commit();
+        let dialog = Transient { surface, xdg, role };
+        self.configure_transient(&dialog, app);
+        dialog
+    }
+
+    pub fn configure_transient(&mut self, dialog: &Transient, app: &str) {
+        let event = Event::Configured(dialog.xdg.id().protocol_id());
+        // A mapped dialog may have received additional (already acknowledged)
+        // configures before unmapping. Wait for the new initial configure.
+        self.state.events.retain(|e| *e != event);
+        dialog.role.set_app_id(app.to_owned());
+        dialog.surface.commit();
         self.queue.flush().unwrap();
-        self.expect(Event::Configured(xdg.id().protocol_id()));
-        Transient { surface, xdg, role }
+        self.expect(event);
     }
 
     pub fn child(&self, x: i32, y: i32) -> Child {
