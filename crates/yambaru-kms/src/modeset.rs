@@ -3,12 +3,13 @@ use std::io;
 use drm::buffer::DrmFourcc;
 use drm::control::atomic::AtomicModeReq;
 use drm::control::{
-    AtomicCommitFlags as Flags, Device, PlaneType, ResourceHandle, ResourceHandles, crtc,
-    framebuffer, plane, property,
+    AtomicCommitFlags as Flags, Device, PlaneType, ResourceHandle, ResourceHandles, connector,
+    crtc, framebuffer, plane, property,
 };
-use rustix::ioctl::{Opcode, Updater, ioctl, opcode};
 
+use crate::atomic::{self, Request};
 use crate::card::{Card, Link};
+use crate::{SignalFailure, signal};
 
 struct Properties<H> {
     object: H,
@@ -39,12 +40,108 @@ impl<H: ResourceHandle> Properties<H> {
         Ok(info.handle())
     }
 
-    fn reset(&self, req: &mut AtomicModeReq, name: &str, value: u64) {
-        if let Some((info, old)) = self.get(name)
-            && info.mutable()
-            && *old != value
+    fn add(&self, req: &mut Request, name: &str, value: u64) -> io::Result<usize> {
+        let (info, _) = self.get(name).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::Unsupported, format!("missing DRM {name}"))
+        })?;
+        Ok(req.add(self.object.into(), info.handle(), value))
+    }
+
+    fn optional(&self, req: &mut Request, name: &str, value: u64) -> Option<usize> {
+        let (info, _) = self.get(name)?;
+        info.mutable()
+            .then(|| req.add(self.object.into(), info.handle(), value))
+    }
+}
+
+fn bt2020(info: &property::Info) -> Option<u64> {
+    let property::ValueType::Enum(values) = info.value_type() else {
+        return None;
+    };
+    values
+        .values()
+        .1
+        .iter()
+        .find(|entry| entry.name() == c"BT2020_RGB")
+        .map(|entry| entry.value())
+}
+
+struct Colors {
+    space: Option<usize>,
+    metadata: Option<usize>,
+    depth: Option<usize>,
+    sdr_depth: u64,
+    hdr: Result<u64, SignalFailure>,
+}
+
+impl Colors {
+    fn discover(
+        connector: &Properties<connector::Handle>,
+        on: &mut Request,
+        off: &mut AtomicModeReq,
+    ) -> io::Result<Self> {
+        let range = connector
+            .get("max bpc")
+            .and_then(|(info, _)| match info.value_type() {
+                property::ValueType::UnsignedRange(min, max) if min <= max => Some((*min, *max)),
+                _ => None,
+            });
+        let sdr_depth = range.map_or(8, |(min, max)| 8_u64.clamp(min, max));
+        let mut baseline = |name, value| -> io::Result<Option<usize>> {
+            let index = connector.optional(on, name, value);
+            if index.is_some() {
+                connector.set(off, name, value)?;
+            } else if name != "max bpc" && connector.get(name).is_some_and(|(_, old)| *old != value)
+            {
+                return Err(io::ErrorKind::Unsupported.into());
+            }
+            Ok(index)
+        };
+        let space = baseline("Colorspace", 0)?;
+        let metadata = baseline("HDR_OUTPUT_METADATA", 0)?;
+        let depth = baseline("max bpc", sdr_depth)?;
+        let hdr = if metadata.is_none()
+            || !connector
+                .get("HDR_OUTPUT_METADATA")
+                .is_some_and(|(info, _)| matches!(info.value_type(), property::ValueType::Blob))
         {
-            req.add_raw_property(self.object.into(), info.handle(), value);
+            Err(SignalFailure::HdrMetadata)
+        } else if connector.get("max bpc").is_some()
+            && (depth.is_none() || !range.is_some_and(|(min, max)| (min..=max).contains(&10)))
+        {
+            Err(SignalFailure::MaxBpc)
+        } else {
+            space
+                .and_then(|_| {
+                    connector
+                        .get("Colorspace")
+                        .and_then(|(info, _)| bt2020(info))
+                })
+                .ok_or(SignalFailure::Colorspace)
+        };
+        Ok(Self {
+            space,
+            metadata,
+            depth,
+            sdr_depth,
+            hdr,
+        })
+    }
+
+    fn apply(&self, request: &mut Request, blob: Option<u64>) {
+        let (space, depth) = if blob.is_some() {
+            (self.hdr.expect("negotiated HDR properties"), 10)
+        } else {
+            (0, self.sdr_depth)
+        };
+        for (slot, value) in [
+            (self.space, space),
+            (self.metadata, blob.unwrap_or(0)),
+            (self.depth, depth),
+        ] {
+            if let Some(index) = slot {
+                request.set(index, value);
+            }
         }
     }
 }
@@ -53,6 +150,7 @@ impl<H: ResourceHandle> Properties<H> {
 pub(super) struct Route {
     pub crtc: crtc::Handle,
     pub plane: plane::Handle,
+    xr30: bool,
 }
 
 impl Route {
@@ -99,6 +197,7 @@ impl Route {
                     routes.push(Self {
                         crtc,
                         plane: handle,
+                        xr30: plane.formats().contains(&(DrmFourcc::Xrgb2101010 as u32)),
                     });
                 }
             }
@@ -111,6 +210,10 @@ impl Route {
 pub(super) struct Modeset {
     pub route: Route,
     fb: property::Handle,
+    fb_index: usize,
+    connector: connector::Handle,
+    colors: Colors,
+    on: Request,
     off: AtomicModeReq,
 }
 
@@ -132,28 +235,20 @@ impl Modeset {
         plane.set(&mut off, "CRTC_ID", 0)?;
         let fb = plane.set(&mut off, "FB_ID", 0)?;
 
-        let mut on = AtomicModeReq::new();
+        let mut on = Request::default();
         let id = u64::from(u32::from(crtc));
-        connector.set(&mut on, "CRTC_ID", id)?;
-        connector.reset(&mut on, "Colorspace", 0);
-        connector.reset(&mut on, "HDR_OUTPUT_METADATA", 0);
-        connector.reset(&mut on, "max bpc", 8);
-        controller.set(&mut on, "ACTIVE", 1)?;
+        connector.add(&mut on, "CRTC_ID", id)?;
+        let colors = Colors::discover(&connector, &mut on, &mut off)?;
+        connector.optional(&mut on, "link-status", 0);
+        controller.add(&mut on, "ACTIVE", 1)?;
+        let mode_index = on.add(crtc.into(), mode, 0);
         for name in ["DEGAMMA_LUT", "CTM", "GAMMA_LUT", "VRR_ENABLED"] {
-            controller.reset(&mut on, name, 0);
-        }
-        // Don't inherit a hardware cursor or overlay from the previous master.
-        for handle in card.plane_handles()? {
-            if handle != plane.object && card.get_plane(handle)?.crtc() == Some(crtc) {
-                let other = Properties::read(card, handle)?;
-                other.set(&mut on, "CRTC_ID", 0)?;
-                other.set(&mut on, "FB_ID", 0)?;
-            }
+            controller.optional(&mut on, name, 0);
         }
         let (width, height) = link.mode.size();
+        let fb_index = on.add(route.plane.into(), fb, u64::from(u32::from(initial)));
         for (name, value) in [
             ("CRTC_ID", id),
-            ("FB_ID", u64::from(u32::from(initial))),
             ("SRC_X", 0),
             ("SRC_Y", 0),
             ("SRC_W", u64::from(width) << 16),
@@ -163,46 +258,119 @@ impl Modeset {
             ("CRTC_W", u64::from(width)),
             ("CRTC_H", u64::from(height)),
         ] {
-            plane.set(&mut on, name, value)?;
+            plane.add(&mut on, name, value)?;
+        }
+        // Do not inherit another master's cursor or overlay.
+        for handle in card.plane_handles()? {
+            if handle != plane.object && card.get_plane(handle)?.crtc() == Some(crtc) {
+                let other = Properties::read(card, handle)?;
+                other.add(&mut on, "CRTC_ID", 0)?;
+                other.add(&mut on, "FB_ID", 0)?;
+            }
         }
         let blob = card.create_property_blob(&link.mode)?;
-        on.add_property(crtc, mode, blob);
-        let result = card
-            .atomic_commit(Flags::TEST_ONLY | Flags::ALLOW_MODESET, on.clone())
-            .and_then(|()| card.atomic_commit(Flags::ALLOW_MODESET, on));
-        // The kernel holds its own reference after a successful modeset.
+        on.set(mode_index, blob.into());
+        let result = on.commit(card, None);
+        // The active CRTC holds its own reference until this mode is retired.
         let _ = card.destroy_property_blob(blob.into());
-        result?;
-        Ok(Self { route, fb, off })
+        result.map_err(|(_, error)| error)?;
+        on.keep_primary();
+        Ok(Self {
+            route,
+            fb,
+            fb_index,
+            connector: connector.object,
+            colors,
+            on,
+            off,
+        })
     }
 
-    pub fn flip(&self, card: &Card, fb: framebuffer::Handle, cookie: u64) -> io::Result<()> {
-        // drm-ffi's atomic_commit unconditionally zeros user_data. Keep the
-        // exact same UAPI and pass a non-reused submission cookie instead.
-        use drm_ffi::drm_mode_atomic as Atomic;
-        const ATOMIC: Opcode = opcode::read_write::<Atomic>(b'd', 0xbc);
-        let plane = u32::from(self.route.plane);
-        let count = 1_u32;
-        let property = u32::from(self.fb);
-        let value = u64::from(u32::from(fb));
-        let mut request = Atomic {
-            flags: (Flags::NONBLOCK | Flags::PAGE_FLIP_EVENT).bits(),
-            count_objs: 1,
-            objs_ptr: (&raw const plane) as u64,
-            count_props_ptr: (&raw const count) as u64,
-            props_ptr: (&raw const property) as u64,
-            prop_values_ptr: (&raw const value) as u64,
-            user_data: cookie,
-            ..Default::default()
-        };
-        // SAFETY: DRM_IOCTL_MODE_ATOMIC takes drm_mode_atomic by reference.
-        // The kernel copies all four one-element arrays before returning;
-        // only the integer cookie, not a pointer, survives the ioctl.
-        unsafe { ioctl(card, Updater::<ATOMIC, _>::new(&mut request))? };
+    pub fn hdr(&self) -> Result<(), SignalFailure> {
+        if !self.route.xr30 {
+            return Err(SignalFailure::Plane);
+        }
+        self.colors.hdr.map(|_| ())
+    }
+
+    pub fn transition(
+        &mut self,
+        card: &Card,
+        fb: framebuffer::Handle,
+        cookie: u64,
+        peak: Option<u16>,
+    ) -> Result<(), (SignalFailure, io::Error)> {
+        let blob = peak
+            .map(|nits| card.create_property_blob(&signal::metadata(nits)))
+            .transpose()
+            .map_err(|e| (SignalFailure::Allocation, e))?
+            .map(u64::from);
+        self.on.set(self.fb_index, u64::from(u32::from(fb)));
+        self.colors.apply(&mut self.on, blob);
+        let result = self.on.commit(card, Some(cookie));
+        if let Some(blob) = blob {
+            let _ = card.destroy_property_blob(blob);
+        }
+        result
+    }
+
+    pub fn verify(&self, card: &Card, peak: Option<u16>) -> io::Result<()> {
+        self.on.verify(card, self.connector)?;
+        self.on.verify(card, self.route.crtc)?;
+        self.on.verify(card, self.route.plane)?;
+        if let Some(peak) = peak {
+            let blob = self
+                .on
+                .value(self.colors.metadata.expect("negotiated HDR metadata"));
+            if card.get_property_blob(blob)? != signal::metadata(peak) {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+        }
+        Ok(())
+    }
+
+    pub fn flip(&mut self, card: &Card, fb: framebuffer::Handle, cookie: u64) -> io::Result<()> {
+        atomic::flip(card, self.route.plane.into(), self.fb, fb.into(), cookie)?;
+        self.on.set(self.fb_index, u64::from(u32::from(fb)));
         Ok(())
     }
 
     pub fn disable(&mut self, card: &Card) -> io::Result<()> {
         card.atomic_commit(Flags::ALLOW_MODESET, std::mem::take(&mut self.off))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rollback_clears_metadata_and_reinstates_the_sdr_constraint_even_without_a_depth_property() {
+        for depth in [None, Some(8), Some(10)] {
+            let prop = |n| drm::control::from_u32::<property::Handle>(n).unwrap();
+            let mut request = Request::default();
+            let route = request.add(11, prop(1), 12);
+            let colors = Colors {
+                space: Some(request.add(11, prop(2), 0)),
+                metadata: Some(request.add(11, prop(3), 0)),
+                depth: depth.map(|value| request.add(11, prop(4), value)),
+                sdr_depth: depth.unwrap_or(8),
+                hdr: Ok(9),
+            };
+            let fb = request.add(13, prop(5), 44);
+            colors.apply(&mut request, Some(106));
+            assert_eq!(request.value(1), 9);
+            assert_eq!(request.value(2), 106);
+            if let Some(slot) = colors.depth {
+                assert_eq!(request.value(slot), 10);
+            }
+            request.set(fb, 45);
+            colors.apply(&mut request, None);
+            assert_eq!(request.value(route), 12);
+            assert_eq!(request.value(1), 0);
+            assert_eq!(request.value(2), 0);
+            assert_eq!(colors.depth.map(|slot| request.value(slot)), depth);
+            assert_eq!(request.value(fb), 45);
+        }
     }
 }

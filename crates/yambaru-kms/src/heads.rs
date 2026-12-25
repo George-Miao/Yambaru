@@ -13,7 +13,7 @@ use crate::card::{self, Card, Nodes};
 use crate::display::Change;
 use crate::modeset::Route;
 use crate::scanout::{PresentError, Scanout};
-use crate::{Event, OutputId};
+use crate::{Encoding, Event, OutputId};
 
 /// One open file description, hence one kernel event queue, across all
 /// connectors. Drop scanouts before the watch and the seat's master fd.
@@ -149,6 +149,7 @@ impl Heads {
         &mut self,
         id: OutputId,
         frame: u64,
+        encoding: Encoding,
         draw: impl FnOnce(&mut [u8], i32, i32, usize) -> io::Result<()>,
     ) -> io::Result<bool> {
         let head = self
@@ -159,13 +160,15 @@ impl Heads {
         if head.lost {
             return Ok(false);
         }
-        match head.present(id, frame, &mut self.cookie, draw) {
+        match head.present(id, frame, encoding, &mut self.cookie, draw) {
             Ok(submitted) => Ok(submitted),
             Err(PresentError::Device(e)) if self.card.lost(&e) => {
                 head.lost = true;
                 Ok(false)
             }
-            Err(PresentError::Device(e) | PresentError::Draw(e)) => Err(e),
+            Err(PresentError::Device(e) | PresentError::Draw(e) | PresentError::Rejected(_, e)) => {
+                Err(e)
+            }
         }
     }
 

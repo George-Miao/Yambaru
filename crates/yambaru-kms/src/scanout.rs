@@ -1,14 +1,16 @@
 use std::io;
+use std::os::fd::AsFd;
 use std::rc::Rc;
 
 use drm::buffer::{Buffer, DrmFourcc};
 use drm::control::dumbbuffer::DumbBuffer;
-use drm::control::{Device, PageFlipEvent, crtc, framebuffer};
+use drm::control::{Device, PageFlipEvent, crtc, framebuffer, from_u32};
 
 use crate::card::{Card, Link, Nodes, refresh};
 use crate::modeset::{Modeset, Route};
+use crate::signal::Signal;
 use crate::stamp::Counter;
-use crate::{Event, Output, OutputId};
+use crate::{Encoding, Event, Output, OutputId, SignalFailure, SignalPolicy, SignalState};
 
 // A renderer can report the same errno as a disappearing DRM device. Only
 // failures at the device boundary should invalidate the output generation.
@@ -16,6 +18,7 @@ use crate::{Event, Output, OutputId};
 pub(super) enum PresentError {
     Device(io::Error),
     Draw(io::Error),
+    Rejected(SignalFailure, io::Error),
 }
 
 struct Surface {
@@ -25,10 +28,22 @@ struct Surface {
 }
 
 impl Surface {
-    fn new(card: Rc<Card>, size: (u32, u32)) -> io::Result<Self> {
-        let buffer = card.create_dumb_buffer(size, DrmFourcc::Xrgb8888, 32)?;
-        let fb = match card.add_framebuffer(&buffer, 24, 32) {
-            Ok(fb) => fb,
+    fn new(card: Rc<Card>, size: (u32, u32), format: DrmFourcc) -> io::Result<Self> {
+        let buffer = card.create_dumb_buffer(size, format, 32)?;
+        // Legacy ADDFB can choose a different channel order. Bind the exact
+        // one-plane fourcc used by the renderer and primary plane instead.
+        let fb = match drm_ffi::mode::add_fb2(
+            card.as_fd(),
+            size.0,
+            size.1,
+            format as u32,
+            &[buffer.handle().into(), 0, 0, 0],
+            &[buffer.pitch(), 0, 0, 0],
+            &[0; 4],
+            &[0; 4],
+            0,
+        ) {
+            Ok(fb) => from_u32(fb.fb_id).expect("DRM returned a zero framebuffer ID"),
             Err(e) => {
                 let _ = card.destroy_dumb_buffer(buffer);
                 return Err(e);
@@ -110,7 +125,9 @@ impl Flips {
 pub(super) struct Scanout {
     pub lost: bool,
     modeset: Modeset,
-    surfaces: [Surface; 2],
+    sdr: [Surface; 2],
+    hdr: Option<[Surface; 2]>,
+    signal: Signal,
     flips: Flips,
     card: Rc<Card>,
     pub link: Link,
@@ -120,8 +137,8 @@ impl Scanout {
     pub fn start(card: Rc<Card>, link: Link, routes: &[Route]) -> io::Result<Self> {
         let (width, height) = link.mode.size();
         let size = (u32::from(width), u32::from(height));
-        let mut front = Surface::new(card.clone(), size)?;
-        let back = Surface::new(card.clone(), size)?;
+        let mut front = Surface::new(card.clone(), size, DrmFourcc::Xrgb8888)?;
+        let back = Surface::new(card.clone(), size, DrmFourcc::Xrgb8888)?;
         card.map_dumb_buffer(&mut front.buffer)?.fill(0);
         let mut modeset = Err(io::Error::from(io::ErrorKind::Unsupported));
         for &route in routes {
@@ -141,7 +158,9 @@ impl Scanout {
         Ok(Self {
             lost: false,
             modeset,
-            surfaces: [front, back],
+            sdr: [front, back],
+            hdr: None,
+            signal: Signal::default(),
             flips,
             card,
             link,
@@ -171,29 +190,114 @@ impl Scanout {
         }
     }
 
+    pub fn configure_signal(
+        &mut self,
+        policy: SignalPolicy,
+        white: u16,
+        renderer_pq: bool,
+    ) -> io::Result<SignalState> {
+        if self.flips.pending.is_some() {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        self.signal.configure(
+            policy,
+            white,
+            renderer_pq,
+            self.link.edid.as_deref(),
+            self.modeset.hdr(),
+        )
+    }
+
+    pub fn signal(&self) -> SignalState {
+        self.signal.state
+    }
+
+    pub fn reject_hdr(&mut self) -> io::Result<SignalState> {
+        if self.flips.pending.is_some() {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        if self.signal.accepts(Encoding::Pq) {
+            self.signal.reject(SignalFailure::Renderer, None);
+        }
+        Ok(self.signal.state)
+    }
+
     pub fn present(
         &mut self,
         id: OutputId,
         frame: u64,
+        encoding: Encoding,
         next_cookie: &mut u64,
         draw: impl FnOnce(&mut [u8], i32, i32, usize) -> io::Result<()>,
     ) -> Result<bool, PresentError> {
-        self.flips.submit(id, frame, |back| {
-            let surface = &mut self.surfaces[back];
+        if !self.signal.accepts(encoding) {
+            return Ok(false);
+        }
+        let result = self.flips.submit(id, frame, |back| {
+            // Keep both SDR buffers available for rollback even under VRAM
+            // pressure. Do not write either live or pending scanout storage.
+            let surfaces = match encoding {
+                Encoding::Sdr => &mut self.sdr,
+                Encoding::Pq => {
+                    if self.hdr.is_none() {
+                        let new = || {
+                            Surface::new(
+                                self.card.clone(),
+                                self.sdr[0].buffer.size(),
+                                DrmFourcc::Xrgb2101010,
+                            )
+                            .map_err(PresentError::Device)
+                        };
+                        self.hdr = Some([new()?, new()?]);
+                    }
+                    self.hdr.as_mut().unwrap()
+                }
+            };
+            let surface = &mut surfaces[back];
             surface.draw(draw)?;
             let cookie = next_cookie
                 .checked_add(1)
                 .expect("DRM flip cookie exhausted");
-            self.modeset
-                .flip(&self.card, surface.fb, cookie)
-                .map_err(PresentError::Device)?;
+            if self.signal.transition() {
+                self.modeset
+                    .transition(&self.card, surface.fb, cookie, self.signal.peak())
+                    .map_err(|(failure, error)| PresentError::Rejected(failure, error))?;
+            } else {
+                self.modeset
+                    .flip(&self.card, surface.fb, cookie)
+                    .map_err(|e| PresentError::Rejected(SignalFailure::Commit, e))?;
+            }
             *next_cookie = cookie;
             Ok(cookie)
-        })
+        });
+        let (failure, error) = match result {
+            Err(PresentError::Rejected(failure, error)) => (failure, error),
+            Err(PresentError::Device(error)) => (SignalFailure::Allocation, error),
+            other => return other,
+        };
+        if self.card.lost(&error) || (encoding == Encoding::Sdr && !self.signal.transition()) {
+            return Err(PresentError::Device(error));
+        }
+        self.signal.reject(failure, error.raw_os_error());
+        Ok(false)
     }
 
     pub fn complete(&mut self, cookie: u64, flip: PageFlipEvent) -> Option<Event> {
-        self.flips.complete(cookie, flip)
+        let event = self.flips.complete(cookie, flip)?;
+        let peak = self.signal.peak();
+        if !self
+            .signal
+            .flipped(|| self.modeset.verify(&self.card, peak))
+        {
+            let Event::Flipped { id, frame, .. } = event else {
+                unreachable!()
+            };
+            return Some(Event::Discarded { id, frame });
+        }
+        if peak.is_none() {
+            self.hdr = None;
+        }
+        Some(event)
     }
 }
 
