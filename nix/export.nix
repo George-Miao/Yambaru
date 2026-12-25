@@ -21,9 +21,9 @@ let
     exec > results 2>&1
     echo "$XDG_SESSION_ID" > session.tmp
     mv session.tmp session
-    read -r start < /run/start-export
+    read -r connector < /run/start-export
     rc=0
-    ${python}/bin/python -u ${../tests/export/guest.py} ${client} || rc=$?
+    ${python}/bin/python -u ${../tests/export/guest.py} ${client} "$connector" || rc=$?
     echo "$rc" > exit.tmp
     mv exit.tmp exit
     # Keep this PAM session active until the test driver collects its log.
@@ -59,6 +59,10 @@ pkgs.testers.runNixOSTest {
     machine.wait_for_unit("multi-user.target")
     machine.wait_for_file(f"{root}/session", timeout=limit)
     machine.succeed(f'test "$(loginctl show-seat seat0 -p ActiveSession --value)" = "$(cat {root}/session)"')
+    def connectors() -> set[str]:
+        return set(machine.succeed("find /sys/class/drm -name 'card*-Virtual-*' -printf '%f\\n'").splitlines())
+
+    before = connectors()
     machine.succeed(f"""
       set -eu
       mkdir {card}
@@ -72,7 +76,9 @@ pkgs.testers.runNixOSTest {
       echo 1 > enabled
       udevadm settle
     """)
-    machine.succeed("echo start > /run/start-export", timeout=limit)
+    output, = connectors() - before
+    connector = output.split("-", 1)[1]
+    machine.succeed(f"grep -qx connected /sys/class/drm/{output}/status && echo {connector} > /run/start-export", timeout=limit)
     try:
         machine.wait_until_succeeds(f"test -f {root}/detach || test -f {root}/exit", timeout=limit)
         machine.succeed(f"test -f {root}/detach")

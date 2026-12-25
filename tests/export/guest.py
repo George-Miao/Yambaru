@@ -15,7 +15,7 @@ from PIL import Image
 
 RUNTIME = Path(os.environ["XDG_RUNTIME_DIR"])
 CONFIG = RUNTIME / "export.toml"
-CLIENT = sys.argv[1]
+CLIENT, CONNECTOR = sys.argv[1:]
 SAVED = "yambaru: SDR export saved: "
 FAILED = "yambaru: SDR export failed: "
 
@@ -31,7 +31,7 @@ def configure(name, level):
     """)
     CONFIG.write_text(f"""
         version = 1
-        [outputs."Virtual-1"]
+        [outputs."{CONNECTOR}"]
         mode = "hdr"
         white_nits = 203
         [scene]
@@ -58,7 +58,7 @@ def attached():
     if not state["outputs"]:
         return False
     head, = state["outputs"]
-    assert head["driver"] == "vkms" and head["connector"] == "Virtual-1", head
+    assert head["driver"] == "vkms" and head["connector"] == CONNECTOR, head
     assert (head["width"], head["height"], head["scale"]) == (1280, 720, 1), head
     return head
 
@@ -106,7 +106,7 @@ def check_image(path, scene):
 def exercise(armed):
     args = ["yambaru", "--native", "--drm-driver", "vkms", "--config", CONFIG]
     if armed:
-        args.extend(["--export-sdr", "Virtual-1"])
+        args.extend(["--export-sdr", CONNECTOR])
     log = RUNTIME / "daemon.log"
     client_log = RUNTIME / "client.log"
     files = {}
