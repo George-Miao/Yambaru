@@ -12,7 +12,7 @@ use ash::{ext, khr, vk};
 pub(crate) use client::Copies;
 pub use client::{CopyJob, Pixels};
 
-use crate::device::RGB;
+use crate::device::{RGB, RGB10};
 use crate::image::{Backing, Image, image_info};
 use crate::lease::Read;
 use crate::{Error, Format, Layout, Renderer, Texture};
@@ -41,11 +41,25 @@ pub(crate) fn probe(
     instance: &ash::Instance,
     physical: vk::PhysicalDevice,
 ) -> Result<Option<Support>, Error> {
+    let Some(rgb) = probe_format(instance, physical, RGB)? else {
+        return Ok(None);
+    };
+    Ok(Some(Support {
+        rgb,
+        rgb10: probe_format(instance, physical, RGB10)?,
+    }))
+}
+
+fn probe_format(
+    instance: &ash::Instance,
+    physical: vk::PhysicalDevice,
+    format: vk::Format,
+) -> Result<Option<Plane>, Error> {
     let query = |list: &mut vk::DrmFormatModifierPropertiesListEXT<'_>| {
         let mut formats = vk::FormatProperties2::default().push_next(list);
         // SAFETY: EXT_image_drm_format_modifier is present. The first query
         // gets the count, the second fills a slice of that exact size.
-        unsafe { instance.get_physical_device_format_properties2(physical, RGB, &mut formats) };
+        unsafe { instance.get_physical_device_format_properties2(physical, format, &mut formats) };
     };
     let mut list = vk::DrmFormatModifierPropertiesListEXT::default();
     query(&mut list);
@@ -64,7 +78,7 @@ pub(crate) fn probe(
     let mut modifier =
         vk::PhysicalDeviceImageDrmFormatModifierInfoEXT::default().drm_format_modifier(LINEAR);
     let info = vk::PhysicalDeviceImageFormatInfo2::default()
-        .format(RGB)
+        .format(format)
         .ty(vk::ImageType::TYPE_2D)
         .tiling(vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT)
         .usage(vk::ImageUsageFlags::SAMPLED)
@@ -84,25 +98,8 @@ pub(crate) fn probe(
     if !features.contains(vk::ExternalMemoryFeatureFlags::IMPORTABLE) {
         return Ok(None);
     }
-    // The detached client path uploads a LINEAR image, not an image using
-    // DRM_FORMAT_MODIFIER_EXT. Its limits can differ even for modifier zero.
-    // SAFETY: Query the same sampled RGB format and tiling as Renderer::upload.
-    let upload = match unsafe {
-        instance.get_physical_device_image_format_properties(
-            physical,
-            RGB,
-            vk::ImageType::TYPE_2D,
-            vk::ImageTiling::LINEAR,
-            vk::ImageUsageFlags::SAMPLED,
-            vk::ImageCreateFlags::empty(),
-        )
-    } {
-        Err(vk::Result::ERROR_FORMAT_NOT_SUPPORTED) => return Ok(None),
-        result => result?,
-    };
-    Ok(Some(Support {
+    Ok(Some(Plane {
         max,
-        upload: upload.max_extent,
 
         #[cfg(test)]
         exportable: features.contains(vk::ExternalMemoryFeatureFlags::EXPORTABLE),
@@ -110,8 +107,21 @@ pub(crate) fn probe(
 }
 
 pub(crate) struct Support {
+    rgb: Plane,
+    rgb10: Option<Plane>,
+}
+
+impl Support {
+    fn get(&self, format: Format) -> Option<&Plane> {
+        match format.vk() {
+            RGB => Some(&self.rgb),
+            _ => self.rgb10.as_ref(),
+        }
+    }
+}
+
+struct Plane {
     max: vk::Extent3D,
-    upload: vk::Extent3D,
 
     #[cfg(test)]
     exportable: bool,
@@ -168,9 +178,14 @@ impl Renderer {
     /// Exact intersection with the producer's advertised DRM pairs. A pair
     /// still requires a valid layout and a compatible allocation at import.
     pub fn accepts(&self, format: Format, modifier: u64) -> bool {
-        matches!(format, Format::Xrgb8888 | Format::Argb8888)
-            && modifier == LINEAR
-            && self.gpu.imports.is_some()
+        modifier == LINEAR
+            && self.supports_shm(format)
+            && self
+                .gpu
+                .imports
+                .as_ref()
+                .and_then(|i| i.support.get(format))
+                .is_some()
     }
 
     fn plane(
@@ -183,14 +198,19 @@ impl Renderer {
             .gpu
             .imports
             .as_ref()
-            .filter(|_| self.accepts(layout.format, modifier))
+            .filter(|_| modifier == LINEAR)
             .ok_or(Error::UnsupportedModifier)?;
+        let max = imports
+            .support
+            .get(layout.format)
+            .ok_or(Error::UnsupportedModifier)?
+            .max;
         let (allocation, bytes) = dmabuf_info(fd)?;
         layout.validate(bytes)?;
         if !layout.offset.is_multiple_of(4)
             || !layout.stride.is_multiple_of(4)
-            || layout.size[0] > imports.support.max.width
-            || layout.size[1] > imports.support.max.height
+            || layout.size[0] > max.width
+            || layout.size[1] > max.height
         {
             return Err(Error::InvalidLayout);
         }
@@ -238,38 +258,33 @@ impl Renderer {
             .drm_format_modifier(modifier)
             .plane_layouts(&planes);
         let mut external = vk::ExternalMemoryImageCreateInfo::default().handle_types(DMA);
-        let info = image_info(layout.size, RGB)
+        let info = image_info(layout.size, layout.format.vk())
             .tiling(vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT)
             .push_next(&mut explicit)
             .push_next(&mut external);
-        let image = Image::create(
-            gpu,
-            &info,
-            layout.format == Format::Xrgb8888,
-            |image, req| {
-                if req.size > bytes {
-                    return Err(Error::InvalidLayout);
-                }
-                let duplicate = fd.try_clone_to_owned()?;
-                let mut import = vk::ImportMemoryFdInfoKHR::default()
-                    .handle_type(DMA)
-                    .fd(duplicate.as_raw_fd());
-                let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().image(image);
-                let allocation = vk::MemoryAllocateInfo::default()
-                    .allocation_size(req.size)
-                    .push_next(&mut import)
-                    .push_next(&mut dedicated);
-                let memory = gpu.allocate(
-                    allocation,
-                    req.memory_type_bits & properties.memory_type_bits,
-                    vk::MemoryPropertyFlags::empty(),
-                )?;
-                // vkAllocateMemory consumes the duplicate exactly on success. On
-                // failure the owned duplicate is closed here, not the caller's FD.
-                let _ = duplicate.into_raw_fd();
-                Ok(memory)
-            },
-        )?;
+        let image = Image::create(gpu, &info, layout.format.opaque(), |image, req| {
+            if req.size > bytes {
+                return Err(Error::InvalidLayout);
+            }
+            let duplicate = fd.try_clone_to_owned()?;
+            let mut import = vk::ImportMemoryFdInfoKHR::default()
+                .handle_type(DMA)
+                .fd(duplicate.as_raw_fd());
+            let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().image(image);
+            let allocation = vk::MemoryAllocateInfo::default()
+                .allocation_size(req.size)
+                .push_next(&mut import)
+                .push_next(&mut dedicated);
+            let memory = gpu.allocate(
+                allocation,
+                req.memory_type_bits & properties.memory_type_bits,
+                vk::MemoryPropertyFlags::empty(),
+            )?;
+            // vkAllocateMemory consumes the duplicate exactly on success. On
+            // failure the owned duplicate is closed here, not the caller's FD.
+            let _ = duplicate.into_raw_fd();
+            Ok(memory)
+        })?;
         let texture = Texture::new(
             image,
             Backing::DmaBuf {

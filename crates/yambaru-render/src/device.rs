@@ -2,7 +2,7 @@ use std::{cell::Cell, ffi::CStr};
 
 use ash::{Entry, ext, khr, vk};
 
-use crate::{Error, dmabuf, pipeline::Pipeline};
+use crate::{Error, Format, dmabuf, pipeline::Pipeline};
 
 /// Major and minor of the requested DRM primary or render node.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -21,7 +21,7 @@ impl DrmNode {
 
 pub(crate) const RGB: vk::Format = vk::Format::B8G8R8A8_UNORM;
 pub(crate) const WORKING: vk::Format = vk::Format::R16G16B16A16_SFLOAT;
-pub(crate) const SDR: vk::Format = vk::Format::B8G8R8A8_SRGB;
+pub(crate) const RGB10: vk::Format = vk::Format::A2R10G10B10_UNORM_PACK32;
 pub(crate) const SYNC: vk::ExternalSemaphoreHandleTypeFlags =
     vk::ExternalSemaphoreHandleTypeFlags::SYNC_FD;
 
@@ -79,6 +79,62 @@ impl Drop for Instance {
     }
 }
 
+// Neither linear sampling nor external-memory support follows from support
+// for rendering into an optimally tiled image of the same format.
+#[derive(Clone, Copy)]
+pub(crate) struct Extents {
+    pub rgb: vk::Extent3D,
+    pub rgb10: Option<vk::Extent3D>,
+}
+
+impl Extents {
+    fn query(
+        instance: &ash::Instance,
+        physical: vk::PhysicalDevice,
+        tiling: vk::ImageTiling,
+        usage: vk::ImageUsageFlags,
+    ) -> Result<Option<Self>, Error> {
+        let max = |format| {
+            // SAFETY: Core format query on an enumerated physical device.
+            match unsafe {
+                instance.get_physical_device_image_format_properties(
+                    physical,
+                    format,
+                    vk::ImageType::TYPE_2D,
+                    tiling,
+                    usage,
+                    vk::ImageCreateFlags::empty(),
+                )
+            } {
+                Err(vk::Result::ERROR_FORMAT_NOT_SUPPORTED) => Ok(None),
+                result => result.map(|props| Some(props.max_extent)),
+            }
+        };
+        let Some(rgb) = max(RGB)? else {
+            return Ok(None);
+        };
+        Ok(Some(Self {
+            rgb,
+            rgb10: max(RGB10)?,
+        }))
+    }
+
+    pub fn get(self, format: Format) -> Option<vk::Extent3D> {
+        match format.vk() {
+            RGB => Some(self.rgb),
+            _ => self.rgb10,
+        }
+    }
+
+    pub fn check(self, format: Format, [w, h]: [u32; 2]) -> Result<(), Error> {
+        let max = self.get(format).ok_or(Error::UnsupportedFormat)?;
+        if w > max.width || h > max.height {
+            return Err(Error::InvalidLayout);
+        }
+        Ok(())
+    }
+}
+
 pub(crate) struct Gpu {
     _instance: Instance,
     identity: Option<Identity>,
@@ -86,6 +142,8 @@ pub(crate) struct Gpu {
     pub family: u32,
     pub queue: vk::Queue,
     pub pipeline: Pipeline,
+    pub upload: Extents,
+    pub output: Extents,
     pub imports: Option<dmabuf::Imports>,
     pub export: Option<khr::external_semaphore_fd::Device>,
     pub ownership: vk::Semaphore,
@@ -140,32 +198,42 @@ impl Gpu {
                 .push_next(&mut dynamic)
                 .push_next(&mut timeline);
             // SAFETY: The device supports core 1.3 feature and format queries.
-            let (source, target, sdr, memory) = unsafe {
+            let (target, memory) = unsafe {
                 vk.get_physical_device_features2(physical, &mut features);
                 (
-                    vk.get_physical_device_format_properties(physical, RGB)
-                        .linear_tiling_features,
                     vk.get_physical_device_format_properties(physical, WORKING)
-                        .optimal_tiling_features,
-                    vk.get_physical_device_format_properties(physical, SDR)
                         .optimal_tiling_features,
                     vk.get_physical_device_memory_properties(physical),
                 )
             };
             if dynamic.dynamic_rendering == 0
-                || !source.contains(vk::FormatFeatureFlags::SAMPLED_IMAGE)
                 || !target.contains(
                     vk::FormatFeatureFlags::COLOR_ATTACHMENT_BLEND
                         | vk::FormatFeatureFlags::COLOR_ATTACHMENT
                         | vk::FormatFeatureFlags::SAMPLED_IMAGE
                         | vk::FormatFeatureFlags::TRANSFER_SRC,
                 )
-                || !sdr.contains(
-                    vk::FormatFeatureFlags::COLOR_ATTACHMENT | vk::FormatFeatureFlags::TRANSFER_SRC,
-                )
             {
                 continue;
             }
+            let Some(upload) = Extents::query(
+                vk,
+                physical,
+                vk::ImageTiling::LINEAR,
+                vk::ImageUsageFlags::SAMPLED,
+            )?
+            else {
+                continue;
+            };
+            let Some(output) = Extents::query(
+                vk,
+                physical,
+                vk::ImageTiling::OPTIMAL,
+                vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC,
+            )?
+            else {
+                continue;
+            };
             let mut names = Vec::new();
             let import = if timeline.timeline_semaphore != 0
                 && dmabuf::EXTENSIONS.into_iter().all(supports)
@@ -217,6 +285,8 @@ impl Gpu {
                 family,
                 queue,
                 pipeline: Pipeline::default(),
+                upload,
+                output,
                 imports,
                 export,
                 ownership: vk::Semaphore::null(),
@@ -239,7 +309,7 @@ impl Gpu {
                 // SAFETY: DMA-BUF support requires the enabled timeline feature.
                 gpu.ownership = unsafe { gpu.raw.create_semaphore(&info, None)? };
             }
-            gpu.pipeline.init(&gpu.raw)?;
+            gpu.pipeline.init(&gpu.raw, output.rgb10.is_some())?;
             return Ok(gpu);
         }
         Err(Error::NoDevice)

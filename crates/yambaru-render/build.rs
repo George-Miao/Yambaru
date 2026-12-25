@@ -5,12 +5,12 @@ use naga::valid::{Capabilities, ValidationFlags, Validator};
 
 fn main() {
     println!("cargo:rerun-if-changed=src/compose.wgsl");
-    let source = include_str!("src/compose.wgsl");
-    let module = naga::front::wgsl::parse_str(source)
-        .unwrap_or_else(|err| panic!("{}", err.emit_to_string(source)));
+    let source = [yambaru_color::WGSL, include_str!("src/compose.wgsl")].join("\n");
+    let module = naga::front::wgsl::parse_str(&source)
+        .unwrap_or_else(|err| panic!("{}", err.emit_to_string(&source)));
     let info = Validator::new(ValidationFlags::all(), Capabilities::IMMEDIATES)
         .validate(&module)
-        .unwrap_or_else(|err| panic!("{}", err.emit_to_string(source)));
+        .unwrap_or_else(|err| panic!("{}", err.emit_to_string(&source)));
     let words = spv::write_vec(&module, &info, &spv::Options::default(), None)
         .expect("composition module must lower to SPIR-V");
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());

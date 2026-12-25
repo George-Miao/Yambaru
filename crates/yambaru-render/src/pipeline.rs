@@ -4,7 +4,7 @@ use ash::{Device, vk};
 
 use crate::{
     Error,
-    device::{SDR, WORKING},
+    device::{RGB, RGB10, WORKING},
 };
 
 // Two passes share a descriptor pool and layout. The enclosing Gpu also calls
@@ -15,11 +15,12 @@ pub(crate) struct Pipeline {
     pub pool: vk::DescriptorPool,
     pub layout: vk::PipelineLayout,
     pub compose: vk::Pipeline,
-    pub resolve: vk::Pipeline,
+    pub sdr: vk::Pipeline,
+    pub hdr: vk::Pipeline,
 }
 
 impl Pipeline {
-    pub fn init(&mut self, device: &Device) -> Result<(), Error> {
+    pub fn init(&mut self, device: &Device, hdr: bool) -> Result<(), Error> {
         let code = ash::util::read_spv(&mut Cursor::new(include_bytes!(concat!(
             env!("OUT_DIR"),
             "/compose.spv"
@@ -34,7 +35,7 @@ impl Pipeline {
             .descriptor_count(4096)];
         let draw = [vk::PushConstantRange::default()
             .stage_flags(vk::ShaderStageFlags::FRAGMENT)
-            .size(40)];
+            .size(64)];
         // SAFETY: One sampled image per texture; layout and push range match
         // the validated WGSL fragment entry point. All arrays live across FFI.
         let module = unsafe {
@@ -57,16 +58,17 @@ impl Pipeline {
             )?;
             device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None)?
         };
-        let result = self
-            .create(device, module, WORKING, c"fragment")
-            .and_then(|compose| {
-                self.compose = compose;
-                self.create(device, module, SDR, c"resolve")
-            });
-        // SAFETY: Both pipeline creations consume the module synchronously.
+        let result = (|| {
+            self.compose = self.create(device, module, WORKING, c"fragment")?;
+            self.sdr = self.create(device, module, RGB, c"resolve")?;
+            if hdr {
+                self.hdr = self.create(device, module, RGB10, c"resolve")?;
+            }
+            Ok(())
+        })();
+        // SAFETY: Pipeline creation consumes the module synchronously.
         unsafe { device.destroy_shader_module(module, None) };
-        self.resolve = result?;
-        Ok(())
+        result
     }
 
     fn create(
@@ -140,7 +142,8 @@ impl Pipeline {
         // SAFETY: Called once on the owning device after the final descriptor use.
         unsafe {
             device.destroy_pipeline(self.compose, None);
-            device.destroy_pipeline(self.resolve, None);
+            device.destroy_pipeline(self.sdr, None);
+            device.destroy_pipeline(self.hdr, None);
             device.destroy_pipeline_layout(self.layout, None);
             device.destroy_descriptor_pool(self.pool, None);
             device.destroy_descriptor_set_layout(self.descriptors, None);

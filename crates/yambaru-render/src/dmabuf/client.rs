@@ -128,12 +128,7 @@ impl Renderer {
     /// Bound untrusted RGB dimensions before allocating a detached copy.
     pub fn validate_size(&self, size: [u32; 2]) -> Result<(), Error> {
         self.gpu.check_size(size)?;
-        if let Some(imports) = &self.gpu.imports {
-            let max = imports.support.upload;
-            if size[0] > max.width || size[1] > max.height {
-                return Err(Error::InvalidLayout);
-            }
-        }
+        self.gpu.upload.check(crate::Format::Xrgb8888, size)?;
         if u64::from(size[0]) * u64::from(size[1]) > MAX_BUFFER / 4 {
             return Err(Error::InvalidLayout);
         }
@@ -148,6 +143,7 @@ impl Renderer {
     ) -> Result<(&Imports, Allocation, u64), Error> {
         self.gpu.alive()?;
         self.validate_size(layout.size)?;
+        self.gpu.upload.check(layout.format, layout.size)?;
         let (imports, allocation, bytes) = self.plane(layout, modifier, fd)?;
         if bytes > MAX_BUFFER {
             return Err(Error::InvalidLayout);

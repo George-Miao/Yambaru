@@ -2,7 +2,7 @@ use std::{cell::Cell, fmt, ptr, rc::Rc};
 
 use ash::vk;
 
-use crate::device::{Gpu, RGB};
+use crate::device::Gpu;
 use crate::dmabuf::Allocation;
 use crate::lease::Read;
 use crate::{Error, Format, Layout, Renderer};
@@ -209,6 +209,11 @@ impl Drop for Source {
 }
 
 impl Renderer {
+    /// Linear sampled-image support, independent of DRM import and output.
+    pub fn supports_shm(&self, format: Format) -> bool {
+        self.gpu.upload.get(format).is_some()
+    }
+
     /// Copy visible SHM bytes while the producer's read lease is held. `bytes`
     /// starts at the pool base; no shared memory is referenced after this call.
     pub fn upload(&self, layout: Layout, bytes: &[u8]) -> Result<Texture, Error> {
@@ -219,10 +224,11 @@ impl Renderer {
     fn upload_inner(&self, layout: Layout, bytes: &[u8]) -> Result<Texture, Error> {
         layout.validate(bytes.len() as u64)?;
         let gpu = &self.gpu;
-        let info = image_info(layout.size, RGB)
+        gpu.upload.check(layout.format, layout.size)?;
+        let info = image_info(layout.size, layout.format.vk())
             .tiling(vk::ImageTiling::LINEAR)
             .initial_layout(vk::ImageLayout::PREINITIALIZED);
-        let image = Image::create(gpu, &info, layout.format == Format::Xrgb8888, |_, req| {
+        let image = Image::create(gpu, &info, layout.format.opaque(), |_, req| {
             gpu.allocate(
                 vk::MemoryAllocateInfo::default().allocation_size(req.size),
                 req.memory_type_bits,

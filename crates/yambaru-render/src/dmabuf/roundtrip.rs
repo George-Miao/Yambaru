@@ -10,20 +10,24 @@ use crate::lease::{Commit, Flip, Lease, Output, Scanout};
 use crate::{Draw, Plan, Target};
 
 fn export(renderer: &Renderer) -> Result<(OwnedFd, Layout), Error> {
+    export_format(renderer, Format::Xrgb8888)
+}
+
+fn export_format(renderer: &Renderer, format: Format) -> Result<(OwnedFd, Layout), Error> {
     let gpu = &renderer.gpu;
     let imports = gpu
         .imports
         .as_ref()
         .expect("Lavapipe DMA-BUF import support");
     assert!(
-        imports.support.exportable,
+        imports.support.get(format).unwrap().exportable,
         "Lavapipe DMA-BUF export unavailable"
     );
     let size = [16, 16];
     let mut list =
         vk::ImageDrmFormatModifierListCreateInfoEXT::default().drm_format_modifiers(&[LINEAR]);
     let mut external = vk::ExternalMemoryImageCreateInfo::default().handle_types(DMA);
-    let info = image_info(size, RGB)
+    let info = image_info(size, format.vk())
         .tiling(vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT)
         .push_next(&mut list)
         .push_next(&mut external);
@@ -55,7 +59,17 @@ fn export(renderer: &Renderer) -> Result<(OwnedFd, Layout), Error> {
         for y in 0..size[1] {
             let offset = plane.offset + u64::from(y) * plane.row_pitch;
             let pixel = map.cast::<u8>().add(offset as usize);
-            pixel.write_bytes(if y == 15 { 255 } else { 0 }, size[0] as usize * 4);
+            if format == Format::Argb2101010 {
+                let word = 520_u32 | (594 << 10) | (769 << 20) | ((y % 4) << 30);
+                for x in 0..size[0] {
+                    pixel
+                        .cast::<u32>()
+                        .add(x as usize)
+                        .write_unaligned(word.to_le());
+                }
+            } else {
+                pixel.write_bytes(if y == 15 { 255 } else { 0 }, size[0] as usize * 4);
+            }
         }
         gpu.raw.unmap_memory(memory);
         (imports.fd.get_memory_fd(&get)?, plane)
@@ -66,7 +80,7 @@ fn export(renderer: &Renderer) -> Result<(OwnedFd, Layout), Error> {
         fd,
         Layout {
             size,
-            format: Format::Xrgb8888,
+            format,
             offset: plane.offset.try_into().unwrap(),
             stride: plane.row_pitch.try_into().unwrap(),
         },
@@ -321,6 +335,75 @@ fn exported_linear_rgb_plane_is_imported_not_copied_as_shm() {
         dmabuf_info(fd.as_fd()).map(|(_, bytes)| bytes).unwrap(),
         bytes
     );
+}
+
+#[test]
+#[ignore = "requires isolated Lavapipe with real DMA-BUF export"]
+fn ar30_linear_dma_import_and_client_snapshot_preserve_pq_and_two_bit_alpha() {
+    use yambaru_color::{Alpha, Color};
+
+    let mut renderer = renderer();
+    let (fd, layout) = export_format(&renderer, Format::Argb2101010).unwrap();
+    assert!(renderer.accepts(layout.format, LINEAR));
+    renderer
+        .validate_dmabuf(layout, LINEAR, fd.as_fd())
+        .unwrap();
+    let commit = Commit {
+        epoch: 1,
+        generation: 1,
+        surface: 7,
+        serial: 9,
+    };
+    let lease = Lease::implicit(commit, fd, |_, status| status.unwrap()).unwrap();
+    let read = lease.read(commit).unwrap();
+    let job = renderer.copy_dmabuf(layout, LINEAR, &read).unwrap();
+    let copy = thread::spawn(move || job.run()).join().unwrap().unwrap();
+    assert_eq!(renderer.retire_copies(), 0);
+    let snapshot = renderer.upload(copy.layout(), copy.bytes()).unwrap();
+    // SAFETY: We own this immutable DMA-BUF and its exact export layout.
+    let imported = unsafe { renderer.import(layout, LINEAR, read) }.unwrap();
+    let draws = [&snapshot, &imported]
+        .into_iter()
+        .enumerate()
+        .map(|(i, texture)| Draw {
+            color: Color::PQ.with_alpha(Alpha::Straight),
+            ..Draw::new(texture, [16 * i as i32, 0])
+        })
+        .collect::<Vec<_>>();
+    let frame = renderer
+        .submit(Plan {
+            target: Target {
+                epoch: 1,
+                output: 1,
+                generation: 1,
+                frame: 1,
+                revision: 1,
+            },
+            size: [32, 4],
+            deadline: Instant::now(),
+            draws: &draws,
+            cursor: None,
+            readback: true,
+        })
+        .unwrap();
+    let timeout = Instant::now() + Duration::from_secs(3);
+    while !frame.is_ready().unwrap() {
+        assert!(Instant::now() < timeout);
+        thread::sleep(Duration::from_micros(100));
+    }
+    let pixels = frame.pixels().unwrap().unwrap();
+    for y in 0..4 {
+        let pixel = pixels[y * 32];
+        assert_eq!(pixel, pixels[y * 32 + 16]);
+        let alpha = y as f32 / 3.0;
+        for (value, expected) in pixel
+            .map(half::f16::to_f32)
+            .into_iter()
+            .zip([10., 2.03, 1., 1.])
+        {
+            assert!((value - expected * alpha).abs() < 0.006 * expected);
+        }
+    }
 }
 
 #[test]
