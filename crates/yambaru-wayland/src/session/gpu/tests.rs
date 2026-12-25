@@ -12,6 +12,9 @@ use wayland_client::protocol::{
     wl_subcompositor, wl_subsurface, wl_surface,
 };
 use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, delegate_noop};
+use wayland_protocols::wp::color_management::v1::client::{
+    wp_color_management_surface_feedback_v1 as preferred, wp_color_manager_v1 as manager,
+};
 use wayland_protocols::wp::presentation_time::client::{wp_presentation, wp_presentation_feedback};
 use wayland_protocols::wp::viewporter::client::{wp_viewport, wp_viewporter};
 use wayland_server::ListeningSocket;
@@ -59,6 +62,8 @@ fn continuous_input_and_retirement_do_not_starve_later_fences() {
 
 #[derive(Default)]
 struct Client {
+    colors: Option<manager::WpColorManagerV1>,
+    color_changes: Vec<u32>,
     compositor: Option<wl_compositor::WlCompositor>,
     shm: Option<wl_shm::WlShm>,
     sub: Option<wl_subcompositor::WlSubcompositor>,
@@ -82,6 +87,7 @@ impl Dispatch<wl_registry::WlRegistry, ()> for Client {
         } = event
         {
             match interface.as_str() {
+                "wp_color_manager_v1" => state.colors = Some(reg.bind(name, 1, qh, ())),
                 "wl_compositor" => state.compositor = Some(reg.bind(name, 4, qh, ())),
                 "wl_shm" => state.shm = Some(reg.bind(name, 1, qh, ())),
                 "wl_subcompositor" => state.sub = Some(reg.bind(name, 1, qh, ())),
@@ -128,6 +134,22 @@ impl Dispatch<wp_presentation_feedback::WpPresentationFeedback, u32> for Client 
 
 delegate_noop!(Client: ignore wp_presentation::WpPresentation);
 delegate_noop!(Client: ignore wl_region::WlRegion);
+impl Dispatch<preferred::WpColorManagementSurfaceFeedbackV1, ()> for Client {
+    fn event(
+        client: &mut Self,
+        _: &preferred::WpColorManagementSurfaceFeedbackV1,
+        event: preferred::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let preferred::Event::PreferredChanged { identity } = event {
+            client.color_changes.push(identity);
+        }
+    }
+}
+
+delegate_noop!(Client: ignore manager::WpColorManagerV1);
 delegate_noop!(Client: ignore wl_compositor::WlCompositor);
 delegate_noop!(Client: ignore wl_surface::WlSurface);
 delegate_noop!(Client: ignore wl_subcompositor::WlSubcompositor);
@@ -171,6 +193,117 @@ async fn wait(session: &mut Session, id: usize) -> Target {
 
 fn pixel(session: &Session, id: usize, x: u32, y: u32) -> [u8; 4] {
     session.submission(id, x, y).unwrap().1
+}
+
+#[test]
+#[ignore = "requires isolated Lavapipe"]
+fn preferred_color_observes_only_final_flip_membership() {
+    let icd = std::env::var("VK_DRIVER_FILES").unwrap();
+    assert!(icd.contains("lvp_icd") && !icd.contains(':'));
+    Runtime::new().unwrap().block_on(async {
+        timeout(Duration::from_secs(4), color_membership())
+            .await
+            .unwrap();
+    });
+}
+
+async fn color_membership() {
+    let dir = tempfile::tempdir().unwrap();
+    let listener = ListeningSocket::bind_absolute(dir.path().join("color-wire")).unwrap();
+    let mut session = Session::create(listener, "seat0", || {}).unwrap();
+    let renderer = Renderer::new(None).unwrap();
+    assert!(renderer.device_name().contains("llvmpipe"));
+    session.enable_gpu(renderer, None).unwrap();
+    for id in 0..2 {
+        let output = session
+            .state
+            .output(id, (64 * id as i32, 0).into(), 1., (64, 64));
+        session.add_gpu_output(id, output).unwrap();
+    }
+    let mut file = tempfile::tempfile().unwrap();
+    file.write_all(&[0x80; 16384]).unwrap();
+    let (conn, _, _, surface) = attach(&mut session, &file);
+    let mut client = Client::default();
+    let mut queue = conn.new_event_queue();
+    let qh = queue.handle();
+    conn.display().get_registry(&qh, ());
+    sync(&mut session, &conn, &mut queue, &mut client);
+    let _feedback = client
+        .colors
+        .as_ref()
+        .unwrap()
+        .get_surface_feedback(&surface, &qh, ());
+    sync(&mut session, &conn, &mut queue, &mut client);
+    for id in 0..2 {
+        let frame = wait(&mut session, id).await;
+        assert!(session.flip(frame, Duration::ZERO, 1));
+    }
+    let place = |x| TestInput::Position {
+        client: 1,
+        surface: surface.id().protocol_id(),
+        x,
+        y: 0,
+    };
+    session.input(place(0));
+    let left = wait(&mut session, 0).await;
+    assert_eq!(pixel(&session, 0, 2, 2)[0], 128);
+    assert!(session.flip(left, Duration::from_millis(20), 2));
+    sync(&mut session, &conn, &mut queue, &mut client);
+    assert!(client.color_changes.is_empty());
+
+    // Move to B before A's HDR flip. No part of this window ever appears
+    // in A's HDR image, despite A's previous primary association.
+    let pq = yambaru_color::Target::hdr10(203, 1000).unwrap();
+    session.input(place(64));
+    session.fixture_target(0, pq).unwrap();
+    let left = wait(&mut session, 0).await;
+    let right = wait(&mut session, 1).await;
+    assert_eq!(pixel(&session, 1, 2, 2)[0], 128);
+    assert!(session.state.window_at((2., 2.).into()).is_some());
+    assert!(session.flip(right, Duration::from_millis(40), 2));
+    let stale = Target {
+        generation: left.generation + 1,
+        ..left
+    };
+    assert!(!session.flip(stale, Duration::from_millis(45), 3));
+    sync(&mut session, &conn, &mut queue, &mut client);
+    assert!(client.color_changes.is_empty());
+    assert!(session.flip(left, Duration::from_millis(50), 3));
+    sync(&mut session, &conn, &mut queue, &mut client);
+    assert!(session.state.window_at((2., 2.).into()).is_none());
+    assert!(session.state.window_at((66., 2.).into()).is_some());
+    assert!(client.color_changes.is_empty());
+
+    // Reveal across both heads while A switches back to SDR. Arrival must
+    // not observe A's obsolete HDR signal either.
+    session.input(place(32));
+    session
+        .fixture_target(0, yambaru_color::Target::SDR)
+        .unwrap();
+    let left = wait(&mut session, 0).await;
+    let right = wait(&mut session, 1).await;
+    assert!(session.flip(left, Duration::from_millis(70), 4));
+    assert!(session.flip(right, Duration::from_millis(70), 3));
+    sync(&mut session, &conn, &mut queue, &mut client);
+    assert!(client.color_changes.is_empty());
+
+    // A continuous primary association gets exactly one notification on
+    // the next confirmed switch. Unplug transfers it back to B once.
+    session.fixture_target(0, pq).unwrap();
+    let left = wait(&mut session, 0).await;
+    assert!(session.fail(left));
+    sync(&mut session, &conn, &mut queue, &mut client);
+    assert!(client.color_changes.is_empty());
+    let retry = wait(&mut session, 0).await;
+    assert!(session.flip(retry, Duration::from_millis(110), 5));
+    sync(&mut session, &conn, &mut queue, &mut client);
+    assert_eq!(client.color_changes.len(), 1);
+    session.input(TestInput::RemoveOutput(0));
+    sync(&mut session, &conn, &mut queue, &mut client);
+    assert_eq!(client.color_changes.len(), 2);
+    assert_ne!(client.color_changes[0], client.color_changes[1]);
+    assert!(session.state.window_at((66., 2.).into()).is_some());
+    session.drain().await.unwrap();
 }
 
 #[test]

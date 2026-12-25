@@ -45,11 +45,20 @@ pub(super) fn flipped(heads: &mut [Head], index: usize) {
     let members = &mut heads[index].members;
     mem::swap(&mut members.shown, &mut members.queued);
     let members = &heads[index].members;
+    // A flip changes both membership and signal. Detach departing surfaces
+    // first, then notify continuous members, then link incoming surfaces.
+    // Neither a departure's new signal nor an arrival's old one was visible.
     for (key, surface) in &members.queued {
         if !members.shown.contains_key(key) {
             update(heads, key, surface);
         }
     }
+    let head = &mut heads[index];
+    if head.presented != Some(head.destination) {
+        color::output(&head.output, Some(head.destination));
+        head.presented = Some(head.destination);
+    }
+    let members = &heads[index].members;
     for (key, surface) in &members.shown {
         if !members.queued.contains_key(key) {
             update(heads, key, surface);

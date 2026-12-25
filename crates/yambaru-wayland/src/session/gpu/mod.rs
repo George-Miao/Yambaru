@@ -323,10 +323,6 @@ impl Pipeline {
         if !head.queue.flipped(target, &head.output, stamp) {
             return false;
         }
-        if head.presented != Some(head.destination) {
-            color::output(&head.output, Some(head.destination));
-            head.presented = Some(head.destination);
-        }
         #[cfg(feature = "test-input")]
         head.trace.flipped(head.refresh, target, stamp);
         let published = state.flipped(
