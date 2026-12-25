@@ -7,6 +7,9 @@ use wayland_client::{
 
 use super::{Event, State};
 
+// Smithay can send sealed, NUL-terminated keymaps from wl_keyboard v7.
+const SEALED_KEYMAP_VERSION: u32 = 7;
+
 #[derive(Default)]
 pub(super) struct Seat {
     global: Option<(u32, wl_seat::WlSeat)>,
@@ -37,7 +40,8 @@ impl Seat {
         qh: &QueueHandle<State>,
     ) {
         if self.global.is_none() {
-            self.global = Some((name, registry.bind(name, version.min(5), qh, ())));
+            let version = version.min(SEALED_KEYMAP_VERSION);
+            self.global = Some((name, registry.bind(name, version, qh, ())));
         }
     }
 
@@ -156,7 +160,7 @@ impl Dispatch<wl_seat::WlSeat, ()> for State {
     }
 }
 
-fn keymap(file: File, size: u32) -> io::Result<String> {
+fn keymap(file: File, size: u32, version: u32) -> io::Result<String> {
     // Bound parent-controlled allocations. Positional I/O also rejects a
     // non-seekable descriptor instead of waiting for input on the session thread.
     if !(1..=16 * 1024 * 1024).contains(&size) {
@@ -167,7 +171,18 @@ fn keymap(file: File, size: u32) -> io::Result<String> {
     }
     let mut bytes = vec![0; size as usize];
     file.read_exact_at(&mut bytes, 0)?;
-    if bytes.pop() != Some(0) || bytes.contains(&0) {
+    // Older Smithay seats send exactly the XKB text, without the wire NUL.
+    // Preserve its last byte. The XKB binding adds its own terminator and
+    // requires the input string to contain no NULs.
+    if bytes.last() == Some(&0) {
+        bytes.pop();
+    } else if version >= SEALED_KEYMAP_VERSION {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "missing XKB keymap terminator",
+        ));
+    }
+    if bytes.is_empty() || bytes.contains(&0) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "invalid XKB keymap terminator",
@@ -193,7 +208,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for State {
                 format: WEnum::Value(wl_keyboard::KeymapFormat::XkbV1),
                 fd,
                 size,
-            } => match keymap(fd.into(), size) {
+            } => match keymap(fd.into(), size, keyboard.version()) {
                 Ok(text) => Event::Keymap(text),
                 Err(err) => {
                     state.error = Some(err);
@@ -305,6 +320,59 @@ impl Dispatch<wl_pointer::WlPointer, ()> for State {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn smithay_keymaps_round_trip_on_legacy_and_sealed_seats() {
+        use smithay::input::keyboard::{KeymapFile, xkb};
+
+        let context = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+        let format = xkb::KEYMAP_FORMAT_TEXT_V1;
+        let flags = xkb::KEYMAP_COMPILE_NO_FLAGS;
+        let original =
+            xkb::Keymap::new_from_names(&context, "evdev", "pc105", "us", "", None, flags).unwrap();
+        let source = KeymapFile::new(&original);
+        let expected = original.get_as_string(format);
+        for version in [5, 6, 7] {
+            source
+                .with_fd(version >= 7, |fd, size| {
+                    let file = File::from(fd.try_clone_to_owned().unwrap());
+                    let text = keymap(file, size as u32, version).unwrap();
+                    assert_eq!(text, expected);
+                    let parsed =
+                        xkb::Keymap::new_from_string(&context, text, format, flags).unwrap();
+                    assert_eq!(parsed.num_layouts(), original.num_layouts());
+                })
+                .unwrap();
+        }
+
+        // A short advertised range may still be valid UTF-8. Smithay runs
+        // this parser before installing the keymap, including on legacy seats.
+        let file = tempfile::tempfile().unwrap();
+        file.write_all_at(expected.as_bytes(), 0).unwrap();
+        let truncated = keymap(file, expected.len() as u32 / 2, 5).unwrap();
+        assert!(xkb::Keymap::new_from_string(&context, truncated, format, flags).is_none());
+    }
+
+    #[test]
+    fn rejects_corrupt_or_truncated_keymap_descriptors() {
+        fn decode(bytes: &[u8], size: u32, version: u32) -> io::ErrorKind {
+            let file = tempfile::tempfile().unwrap();
+            file.write_all_at(bytes, 0).unwrap();
+            keymap(file, size, version).unwrap_err().kind()
+        }
+
+        use io::ErrorKind::{InvalidData, UnexpectedEof};
+        for version in [5, 7] {
+            assert_eq!(decode(b"", 0, version), InvalidData);
+            assert_eq!(decode(b"", 16 * 1024 * 1024 + 1, version), InvalidData);
+            assert_eq!(decode(b"x", 2, version), UnexpectedEof);
+            assert_eq!(decode(b"\0", 1, version), InvalidData);
+            assert_eq!(decode(b"a\0b\0", 4, version), InvalidData);
+            assert_eq!(decode(b"x\0\0", 3, version), InvalidData);
+            assert_eq!(decode(b"\xff\0", 2, version), InvalidData);
+        }
+        assert_eq!(decode(b"x", 1, 7), InvalidData);
+    }
 
     #[test]
     fn mixed_scroll_and_stops_stay_in_their_parent_frame() {
