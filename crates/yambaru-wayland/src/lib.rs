@@ -7,5 +7,8 @@ mod trackpad;
 
 #[cfg(feature = "test-input")]
 pub use session::FrameMetrics;
-pub use session::{NativeOutput, NativeStatus, Session, Target, TestInput};
+pub use session::{
+    GraphicsConfig, NativeOutput, NativeStatus, OutputConfig, Session, Target, TestInput,
+};
 pub use trackpad::{Trackpad, TrackpadError};
+pub use yambaru_kms::{Encoding, SignalFailure, SignalPolicy, SignalState};

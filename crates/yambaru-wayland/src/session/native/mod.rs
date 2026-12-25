@@ -9,7 +9,8 @@ use smithay::backend::renderer::pixman::PixmanRenderer;
 use smithay::output::{Mode, Output, PhysicalProperties, Subpixel};
 use smithay::wayland::pointer_gestures::PointerGesturesState;
 use smithay::reexports::wayland_protocols::wp::presentation_time::server::wp_presentation_feedback::Kind;
-use yambaru_kms::{Display, Event, OutputId};
+use yambaru_color::Target as Destination;
+use yambaru_kms::{Display, Encoding, Event, OutputId, SignalFailure, SignalState};
 use yambaru_render::{DrmNode, Frame, Renderer};
 
 use super::{Session, State, gpu::Pipeline, presentation::Stamp, server};
@@ -33,6 +34,8 @@ pub struct NativeOutput<'a> {
     pub height: i32,
     pub refresh_mhz: u32,
     pub scale: f64,
+    pub signal: SignalState,
+    pub white_nits: u16,
 
     /// Last confirmed flip in this generation, never a submitted frame.
     pub presented_frame: Option<u64>,
@@ -67,6 +70,8 @@ impl NativeStatus<'_> {
             refresh_mhz: screen.mode.refresh_mhz,
             scale: SCALE,
             presented_frame: screen.presented,
+            signal: screen.signal,
+            white_nits: screen.white_nits,
         })
     }
 
@@ -82,6 +87,7 @@ pub(super) struct Native {
     seat: Activation,
     screens: Vec<Screen>,
     software: bool,
+    started: bool,
     #[cfg(feature = "test-input")]
     vkms_fixture: bool,
     next_frame: u64,
@@ -98,6 +104,8 @@ enum Activation {
 struct Screen {
     mode: yambaru_kms::Output,
     head: Output,
+    signal: SignalState,
+    white_nits: u16,
     presented: Option<u64>,
     dirty: bool,
 }
@@ -127,6 +135,7 @@ impl Session {
             seat: Activation::Disabled,
             screens: Vec::new(),
             software: false,
+            started: false,
             #[cfg(feature = "test-input")]
             vkms_fixture: false,
             next_frame: 1,
@@ -201,6 +210,10 @@ impl Drop for Session {
 }
 
 impl Native {
+    pub(super) fn started(&self) -> bool {
+        self.started
+    }
+
     pub(super) fn poll_ready(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         super::any_ready([
             self.display.poll_ready(cx),
@@ -215,6 +228,7 @@ impl Native {
         state: &mut State,
         gpu: &mut Option<Box<Pipeline>>,
     ) -> io::Result<()> {
+        self.started = true;
         let mut topology = false;
         for event in self.display.dispatch()? {
             match event {
@@ -230,6 +244,15 @@ impl Native {
                 Event::Removed(id) => {
                     self.remove(state, gpu.as_deref_mut(), id);
                     topology = true;
+                }
+                Event::Discarded { id, frame } => {
+                    if let Some(pipeline) = gpu.as_mut()
+                        && let Some(screen) = self.screens.iter_mut().find(|s| s.mode.id == id)
+                        && pipeline.discarded(state, id.get(), frame)
+                    {
+                        screen.signal = self.display.signal(id)?;
+                        pipeline.retarget(state, id.get() as usize, screen.destination()?);
+                    }
                 }
                 Event::Flipped { id, frame, stamp } => {
                     let Some(screen) = self.screens.iter_mut().find(|s| s.mode.id == id) else {
@@ -254,6 +277,10 @@ impl Native {
                     };
                     if confirmed {
                         screen.presented = Some(frame);
+                        screen.signal = self.display.signal(id)?;
+                        if let Some(pipeline) = gpu.as_mut() {
+                            pipeline.retarget(state, id.get() as usize, screen.destination()?);
+                        }
                     }
                 }
             }
@@ -313,23 +340,52 @@ impl Native {
         Ok(())
     }
 
-    pub(super) fn present(&mut self, frame: &Frame) -> io::Result<bool> {
+    pub(super) fn reject_hdr(&mut self, head: usize) -> io::Result<Option<Destination>> {
         let screen = self
             .screens
-            .iter()
+            .iter_mut()
+            .find(|s| s.mode.id.get() as usize == head)
+            .ok_or(io::ErrorKind::NotFound)?;
+        screen.signal = self.display.reject_hdr(screen.mode.id)?;
+        screen.destination()
+    }
+
+    pub(super) fn present(&mut self, frame: &Frame) -> io::Result<Submission> {
+        let screen = self
+            .screens
+            .iter_mut()
             .find(|s| s.mode.id.get() == frame.target.output)
             .ok_or(io::ErrorKind::NotFound)?;
-        self.display
-            .present(screen.mode.id, frame.target.frame, |dst, w, h, stride| {
+        let id = screen.mode.id;
+        let encoding = screen.signal.target;
+        let accepted = self.display.present_encoded(
+            id,
+            frame.target.frame,
+            encoding,
+            |dst, w, h, stride| {
                 if frame.size() != [w as u32, h as u32] {
                     return Err(io::Error::other("frame and scanout have different sizes"));
                 }
                 let stride = u32::try_from(stride).map_err(io::Error::other)?;
-                if !frame.copy_xrgb8888(dst, stride).map_err(io::Error::other)? {
+                let copied = match encoding {
+                    Encoding::Sdr => frame.copy_xrgb8888(dst, stride),
+                    Encoding::Pq => frame.copy_xrgb2101010(dst, stride),
+                };
+                if !copied.map_err(io::Error::other)? {
                     return Err(io::Error::other("incomplete frame at scanout"));
                 }
                 Ok(())
-            })
+            },
+        )?;
+        if accepted {
+            return Ok(Submission::Accepted);
+        }
+        screen.signal = self.display.signal(id)?;
+        if screen.signal.target != encoding || screen.signal.failure == Some(SignalFailure::Restore)
+        {
+            return Ok(Submission::Repaint(screen.destination()?));
+        }
+        Ok(Submission::Busy)
     }
 
     fn apply_config(&mut self, state: &State) -> io::Result<()> {
@@ -422,6 +478,16 @@ impl Native {
             }
             self.software = gpu.is_none();
         }
+        let config = state
+            .graphics
+            .outputs
+            .get(&mode.connector)
+            .copied()
+            .unwrap_or_default();
+        let renderer_pq = gpu.is_some() && state.buffers.renderer().supports_hdr();
+        let signal =
+            self.display
+                .configure_signal(mode.id, config.mode, config.white_nits, renderer_pq)?;
         let output = Output::new(
             mode.connector.clone(),
             PhysicalProperties {
@@ -447,15 +513,19 @@ impl Native {
         x.checked_add(mode.width)
             .ok_or(io::ErrorKind::InvalidInput)?;
         let head = state.map_output(id, output, (x, 0).into(), SCALE, timing);
-        if let Some(gpu) = gpu {
-            gpu.add(id, head.clone())?;
-        }
-        self.screens.push(Screen {
+        let screen = Screen {
             mode,
             head,
+            signal,
+            white_nits: config.white_nits,
             presented: None,
             dirty: true,
-        });
+        };
+        if let Some(gpu) = gpu {
+            gpu.add(id, screen.head.clone())?;
+            gpu.retarget(state, id, screen.destination()?);
+        }
+        self.screens.push(screen);
         state.dirty = true;
         Ok(())
     }
@@ -484,5 +554,31 @@ impl Native {
             input.cancel(|event| state.native_event(event));
         }
         state.retire_scanout(head);
+    }
+}
+
+pub(super) enum Submission {
+    Accepted,
+    Busy,
+    Repaint(Option<Destination>),
+}
+
+impl Screen {
+    fn destination(&self) -> io::Result<Option<Destination>> {
+        if self.signal.failure == Some(SignalFailure::Restore) {
+            // Failed rollback: stop sending pixels until the next generation.
+            return Ok(None);
+        }
+        match self.signal.target {
+            Encoding::Sdr => Destination::sdr(self.white_nits),
+            Encoding::Pq => Destination::hdr10(
+                self.white_nits,
+                self.signal
+                    .peak_nits
+                    .ok_or_else(|| io::Error::other("missing PQ peak"))?,
+            ),
+        }
+        .map(Some)
+        .map_err(io::Error::other)
     }
 }

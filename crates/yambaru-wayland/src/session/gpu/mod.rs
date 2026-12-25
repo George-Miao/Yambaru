@@ -46,10 +46,39 @@ struct Head {
     retry: Option<Instant>,
     image: Option<plan::Image>,
     destination: Destination,
+    stopped: bool,
     presented: Option<Destination>,
     members: membership::Members,
     #[cfg(feature = "test-input")]
     trace: trace::Trace,
+}
+
+impl Head {
+    // Only between submissions. A successful flip publishes the old encoding
+    // before the next one is scheduled; a rejection publishes nothing.
+    fn retarget(&mut self, state: &mut State, next: Option<Destination>) {
+        if next == Some(self.destination) {
+            return;
+        }
+        debug_assert!(self.queue.submitted().is_none());
+        self.retry = None;
+        self.image = None;
+        if let Some(next) = next {
+            self.destination = next;
+            state.dirty = true;
+        } else {
+            self.queue.disconnect();
+            self.stopped = true;
+        }
+    }
+
+    fn reject(&mut self, state: &mut State, target: Target) {
+        self.queue.failed(target);
+        state.head(self.id).queued.discard();
+        self.members.queued.clear();
+        self.image = None;
+        state.dirty = true;
+    }
 }
 
 impl Pipeline {
@@ -106,12 +135,34 @@ impl Pipeline {
             retry: None,
             image: None,
             destination: Destination::SDR,
+            stopped: false,
             presented: None,
             members: membership::Members::default(),
             #[cfg(feature = "test-input")]
             trace: trace::Trace::default(),
         });
         Ok(())
+    }
+
+    pub fn retarget(&mut self, state: &mut State, id: usize, next: Option<Destination>) {
+        if let Some(head) = self.heads.iter_mut().find(|head| head.id == id) {
+            head.retarget(state, next);
+        }
+    }
+
+    pub fn discarded(&mut self, state: &mut State, output: u64, frame: u64) -> bool {
+        let Some(head) = self.heads.iter_mut().find(|head| head.id as u64 == output) else {
+            return false;
+        };
+        let Some(target) = head
+            .queue
+            .submitted()
+            .filter(|target| target.frame == frame)
+        else {
+            return false;
+        };
+        head.reject(state, target);
+        true
     }
 
     pub fn remove(&mut self, id: usize) {
@@ -153,7 +204,7 @@ impl Pipeline {
             state.refresh();
             self.revision += 1;
             let now = Instant::now();
-            for head in &mut self.heads {
+            for head in self.heads.iter_mut().filter(|head| !head.stopped) {
                 head.queue.schedule(
                     Target {
                         epoch: self.epoch,
@@ -185,12 +236,31 @@ impl Pipeline {
                         head.retry = Some(now + head.refresh);
                         continue;
                     }
-                    Err(error) => return Err(io::Error::other(error)),
+                    Err(error) => {
+                        if !error.is_device_lost()
+                            && head.destination.kind() == yambaru_color::Kind::Hdr10
+                            && let Some(native) = native.as_deref_mut()
+                        {
+                            head.reject(state, target);
+                            head.retarget(state, native.reject_hdr(head.id)?);
+                            continue;
+                        }
+                        return Err(io::Error::other(error));
+                    }
                 }
             }
+            let mut repaint = None;
             let result = head.queue.dispatch(Instant::now(), |frame| {
+                use super::native::Submission;
                 match native.as_deref_mut() {
-                    Some(native) => native.present(frame),
+                    Some(native) => match native.present(frame)? {
+                        Submission::Accepted => Ok(true),
+                        Submission::Busy => Ok(false),
+                        Submission::Repaint(next) => {
+                            repaint = Some((frame.target, next));
+                            Ok(false)
+                        }
+                    },
                     #[cfg(feature = "test-input")]
                     None => Ok(true), // fixture holds the completed frame until flip or fail
                     #[cfg(not(feature = "test-input"))]
@@ -202,6 +272,10 @@ impl Pipeline {
                 .renderer()
                 .retire()
                 .map_err(io::Error::other)?;
+            if let Some((target, next)) = repaint {
+                head.reject(state, target);
+                head.retarget(state, next);
+            }
             if let Some(target) = result? {
                 let queued = &mut state.head(head.id).queued;
                 queued.rendering = None;
@@ -344,11 +418,7 @@ impl Session {
         {
             return Err(io::ErrorKind::Unsupported.into());
         }
-        if head.destination != target {
-            head.destination = target;
-            head.image = None;
-            self.state.dirty = true;
-        }
+        head.retarget(&mut self.state, Some(target));
         Ok(())
     }
 
@@ -382,12 +452,10 @@ impl Session {
         }) else {
             return false;
         };
-        if head.queue.submitted() != Some(target) || !head.queue.failed(target) {
+        if head.queue.submitted() != Some(target) {
             return false;
         }
-        self.state.head(head.id).queued.discard();
-        head.image = None;
-        self.state.dirty = true;
+        head.reject(&mut self.state, target);
         true
     }
 }

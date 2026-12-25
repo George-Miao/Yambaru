@@ -225,6 +225,62 @@ fn only_an_accepted_flip_changes_the_output_description() {
 
 #[test]
 #[ignore = "requires isolated Lavapipe"]
+fn failed_signal_restores_from_a_fresh_frame_or_stops_only_its_head() {
+    let icd = std::env::var("VK_DRIVER_FILES").unwrap();
+    assert!(icd.contains("lvp_icd") && !icd.contains(':'));
+    Runtime::new().unwrap().block_on(async {
+        timeout(Duration::from_secs(4), async {
+            let dir = tempfile::tempdir().unwrap();
+            let socket = ListeningSocket::bind_absolute(dir.path().join("restore")).unwrap();
+            let mut session = Session::create(socket, "seat0", || {}).unwrap();
+            let renderer = Renderer::new(None).unwrap();
+            assert!(renderer.device_name().contains("llvmpipe"));
+            session.enable_gpu(renderer, None).unwrap();
+            for id in 0..2 {
+                let head = session
+                    .state
+                    .output(id, (64 * id as i32, 0).into(), 1., (64, 64));
+                session.add_gpu_output(id, head).unwrap();
+            }
+            for id in 0..2 {
+                let initial = wait(&mut session, id).await;
+                assert!(session.flip(initial, Duration::ZERO, 1));
+            }
+            let pq = yambaru_color::Target::hdr10(203, 1000).unwrap();
+            session.fixture_target(0, pq).unwrap();
+            let rejected = wait(&mut session, 0).await;
+            let gpu = session.gpu.as_mut().unwrap();
+            assert!(!gpu.discarded(&mut session.state, 0, rejected.frame - 1));
+            assert!(gpu.discarded(&mut session.state, 0, rejected.frame));
+            gpu.retarget(&mut session.state, 0, Some(yambaru_color::Target::SDR));
+            assert!(session.deadline().is_some());
+            assert!(!session.flip(rejected, Duration::from_millis(20), 2));
+            session.input(TestInput::Motion(16., 16., 2));
+            let restored = wait(&mut session, 0).await;
+            assert!(pixel(&session, 0, 16, 16)[1] >= 253);
+            assert!(session.flip(restored, Duration::from_millis(40), 3));
+
+            session.fixture_target(0, pq).unwrap();
+            let broken = wait(&mut session, 0).await;
+            let gpu = session.gpu.as_mut().unwrap();
+            assert!(gpu.discarded(&mut session.state, 0, broken.frame));
+            gpu.retarget(&mut session.state, 0, None);
+            session.input(TestInput::Motion(80., 20., 3));
+            let right = wait(&mut session, 1).await;
+            assert!(pixel(&session, 1, 16, 20)[1] >= 253);
+            assert!(session.flip(right, Duration::from_millis(80), 4));
+            session.dispatch().unwrap();
+            assert!(session.gpu_frame(0).is_none());
+            assert!(session.deadline().is_none());
+            session.drain().await.unwrap();
+        })
+        .await
+        .unwrap();
+    });
+}
+
+#[test]
+#[ignore = "requires isolated Lavapipe"]
 fn measurement_requires_all_heads_to_finish_warmup() {
     let icd = std::env::var("VK_DRIVER_FILES").unwrap();
     assert!(icd.contains("lvp_icd") && !icd.contains(':'));
