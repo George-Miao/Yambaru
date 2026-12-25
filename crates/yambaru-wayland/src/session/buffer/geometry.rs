@@ -31,7 +31,7 @@ pub(super) fn build(
     commit: Commit,
     feedback: Option<Feedback>,
 ) -> Option<Sample> {
-    let (scale, transform, input) = {
+    let (scale, transform, input, opaque) = {
         let mut attrs = data.cached_state.get::<SurfaceAttributes>();
         let attrs = attrs.current();
         attrs.damage.clear();
@@ -39,6 +39,7 @@ pub(super) fn build(
             attrs.buffer_scale,
             Transform::from(attrs.buffer_transform),
             attrs.input_region.clone(),
+            attrs.opaque_region.clone(),
         )
     };
     let [w, h] = content.layout.size;
@@ -64,6 +65,7 @@ pub(super) fn build(
         scale,
         transform,
         input,
+        opaque,
         geometry: data
             .cached_state
             .get::<SurfaceCachedState>()

@@ -188,6 +188,7 @@ delegate_noop!(Client: ignore wl_compositor::WlCompositor);
 delegate_noop!(Client: ignore wl_subcompositor::WlSubcompositor);
 delegate_noop!(Client: ignore wl_subsurface::WlSubsurface);
 delegate_noop!(Client: ignore wl_surface::WlSurface);
+delegate_noop!(Client: ignore wayland_client::protocol::wl_region::WlRegion);
 delegate_noop!(Client: ignore wl_callback::WlCallback);
 delegate_noop!(Client: ignore wl_shm::WlShm);
 delegate_noop!(Client: ignore wl_shm_pool::WlShmPool);
@@ -312,6 +313,10 @@ impl Peer {
     }
 
     fn shm(&self, id: u32, width: i32) -> wl_buffer::WlBuffer {
+        self.shm_format(id, width, wl_shm::Format::Xrgb8888)
+    }
+
+    fn shm_format(&self, id: u32, width: i32, format: wl_shm::Format) -> wl_buffer::WlBuffer {
         let qh = self.events.handle();
         let file = tempfile::tempfile_in(self.dir.path()).unwrap();
         file.set_len(4096).unwrap();
@@ -321,7 +326,7 @@ impl Peer {
             .as_ref()
             .unwrap()
             .create_pool(file.as_fd(), 4096, &qh, ());
-        let buffer = pool.create_buffer(8, width, 2, 256, wl_shm::Format::Xrgb8888, &qh, id);
+        let buffer = pool.create_buffer(8, width, 2, 256, format, &qh, id);
         pool.destroy();
         buffer
     }
@@ -368,6 +373,73 @@ fn xdg_assignment_sees_committed_attach_and_detach_before_any_upload() {
             );
         }
     }
+}
+
+#[test]
+#[ignore = "requires isolated Lavapipe and /dev/udmabuf"]
+fn opaque_region_follows_drawable_transaction_without_reattaching() {
+    Runtime::new().unwrap().block_on(async {
+        let mut peer = Peer::new(true);
+        let parent = peer.surface();
+        let child = peer.surface();
+        let qh = peer.events.handle();
+        let sub = peer
+            .client
+            .sub
+            .as_ref()
+            .unwrap()
+            .get_subsurface(&child, &parent, &qh, ());
+        sub.set_position(5, 3);
+        attach(&child, &peer.shm_format(1, 12, wl_shm::Format::Argb8888));
+        attach(&parent, &peer.shm(2, 16));
+        peer.turn();
+        let original = peer.current(&child).unwrap();
+        assert!(original.opaque.is_none());
+        let region = peer
+            .client
+            .compositor
+            .as_ref()
+            .unwrap()
+            .create_region(&qh, ());
+        region.add(1, 0, 9, 2);
+        region.subtract(3, 0, 4, 2);
+        region.add(4, 1, 1, 1);
+        child.set_opaque_region(Some(&region));
+        region.add(0, 0, 12, 2);
+        region.destroy();
+        parent.commit();
+        peer.turn();
+        assert!(peer.current(&child).unwrap().opaque.is_none());
+        child.commit();
+        peer.turn();
+        assert!(peer.current(&child).unwrap().opaque.is_none());
+
+        let old = peer.current(&parent).unwrap().commit;
+        attach(&parent, &peer.dma(3));
+        peer.turn();
+        assert_eq!(peer.current(&parent).unwrap().commit, old);
+        let waiting = peer.current(&child).unwrap();
+        assert_eq!(waiting.commit, original.commit);
+        assert!(waiting.opaque.is_none());
+        peer.wait_for_change(&parent, old).await;
+        let published = peer.current(&child).unwrap();
+        assert!(Rc::ptr_eq(&published.content, &original.content));
+        assert_eq!(published.view.offset, (5, 3).into());
+        let opaque = published.opaque.as_ref().unwrap();
+        assert!(opaque.contains((1, 0)) && opaque.contains((9, 1)));
+        assert!(!opaque.contains((0, 0)) && !opaque.contains((10, 1)));
+        assert!(!opaque.contains((3, 1)) && !opaque.contains((4, 0)));
+        assert!(opaque.contains((4, 1)));
+
+        child.set_opaque_region(None);
+        child.commit();
+        parent.commit();
+        peer.turn();
+        let transparent = peer.current(&child).unwrap();
+        assert!(transparent.opaque.is_none());
+        assert!(Rc::ptr_eq(&transparent.content, &original.content));
+        assert!(published.opaque.unwrap().contains((4, 1)));
+    });
 }
 
 #[test]

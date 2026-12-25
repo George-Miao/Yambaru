@@ -68,6 +68,7 @@ pub(super) struct Sample {
     pub scale: i32,
     pub transform: Transform,
     pub input: Option<RegionAttributes>,
+    pub opaque: Option<RegionAttributes>,
     pub geometry: Option<Rectangle<i32, Logical>>,
 }
 
