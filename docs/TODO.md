@@ -26,9 +26,11 @@ Physical drag and fast-start tests belong to S02. The VM confirmed device recogn
 
 The 108 selected WLCS cases passed with test-only fixes to the pinned 1.8.1 fixtures for XDG commits, stacking assertions and release-build file sizing. This is not a pass against unmodified upstream WLCS.
 
+On the Framework Laptop 13 Pro, the packaged nested session on niri 26.04 displayed `foot`. `yam test-action` advanced the revision from 0 to 1 and `yam snapshot` confirmed it. The nested regression covers legacy keymaps without a trailing NUL and malformed maps.
+
 ## S02
 
-**Native display and trackpad** | VM passed. Physical checks pending. | Display, Session, Test infrastructure
+**Native display and trackpad** | VM and Framework native smoke test passed. Physical gestures pending. | Display, Session, Test infrastructure
 
 - [x] **S02.1** Acquire the seat and present SDR on VKMS and DRM. Handle suspend, unplug, zero outputs, resume and replug.
 - [x] **S02.2** Enable native three-finger drag per pad and route grabs, moves and serial-validated URI transfers through normal pointer input.
@@ -39,6 +41,10 @@ The 108 selected WLCS cases passed with test-only fixes to the pinned 1.8.1 fixt
 `cargo xtask verify S02` ran the compositor as an unprivileged tty user on Linux 6.18.68 with VKMS at 1280x720, 60 Hz and scale 1. The guest observed 72 gain applications for 72 pad motions, seven balanced presses and releases, two text selections and one URI transfer. Removing the pad during another drag canceled it without a drop. Reload deferred changes during a grab. Output replug and VT resume presented fresh frames.
 
 With motion pending, the patched library sent the press and movement in the same input frame that started a stock swipe. On fresh contact, libinput reset motion history and movement began on the next eligible sample. Tap-off and external-pad controls matched stock. The guest did not test a physical drop or four-finger navigation.
+
+The Framework Laptop 13 Pro ran the packaged compositor as an unprivileged user on a separate VT under Linux 7.3.9. On Intel `xe`, `eDP-1` presented SDR/XR24 at 2880x1920, 120 Hz and scale 1. Completed frame IDs advanced from 1 to 23 with a `foot` client. The run returned to the original niri session and its nested client stayed connected.
+
+The internal `PIXA3854:00 093A:1343 Touchpad` reported 24 units/mm from the device, Yambaru acceleration at speed `0.1` and native drag enabled. Two live reloads switched tapping off and back on. No physical pad motion or button presses occurred, so this checks the applied settings, not gesture behavior.
 
 ## S03
 
@@ -55,7 +61,7 @@ On Linux 7.3.9, five client presentation receipts matched real flips on two 1280
 
 ## S04
 
-**Gate A: HDR, effects and SDR capture** | Software checks passed. Physical checks pending. | Graphics, Display, Session, Test infrastructure
+**Gate A: HDR, effects and SDR capture** | Software checks passed. RX 6900 XT skipped for the Framework run. | Graphics, Display, Session, Test infrastructure
 
 - [x] **S04.1** Latch color, intent, alpha and damage with each buffer. Blend premultiplied linear BT.2020 with 203-nit SDR white.
 - [x] **S04.2** Exclude private content before blur, effects and caching. Validate WGSL and map each output and SDR capture separately.
