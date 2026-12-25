@@ -1,0 +1,13 @@
+[package]
+name = "yambaru-kms"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+compio = { version = "0.19.2", features = ["async-fd", "polling"] }
+drm = "0.15"
+drm-ffi = "0.9"
+libseat = { version = "=0.2.4", default-features = false }
+rustix = { version = "1", features = ["fs"] }
+udev = "0.9"
