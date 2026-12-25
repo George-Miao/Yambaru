@@ -7,14 +7,14 @@ import unittest
 
 from smoke import discover, observe
 
-DISPLAY = ("amdgpu", "HDMI-A-2")
+DISPLAY = "HDMI-A-2"
 
 
 def focused():
     return {
         "active": True,
         "outputs": [{
-            "driver": DISPLAY[0], "connector": DISPLAY[1], "generation": 3, "presented_frame": 42,
+            "driver": "vc4", "connector": DISPLAY, "generation": 3, "presented_frame": 42,
             "width": 1920, "height": 1080, "refresh_mhz": 60000,
             "signal": {"requested": "sdr", "target": "sdr", "presented": "sdr", "format": "XR24"},
         }],
@@ -31,14 +31,16 @@ class Trial(unittest.TestCase):
     def test_select_only_connected_card(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
-            for card, device, driver in (("card3", "DP-1", "i915"), ("card5", "HDMI-A-2", "amdgpu")):
+            for card, device, driver in (("card3", "DP-1", "i915"), ("card5", "HDMI-A-2", "vc4-drm")):
                 port = root / (card + "-" + device)
                 port.mkdir()
                 (port / "status").write_text("connected" if card == "card5" else "disconnected")
                 (root / driver).mkdir()
                 (root / card / "device").mkdir(parents=True)
                 (root / card / "device/driver").symlink_to(root / driver)
-            self.assertEqual(discover(root), DISPLAY)
+            initial = focused()
+            initial["seat"]["focus"] = None
+            self.assertIs(observe(initial, discover(root), True), initial)
             (root / "card3-DP-1/status").write_text("connected")
             with self.assertRaises(RuntimeError):
                 discover(root)

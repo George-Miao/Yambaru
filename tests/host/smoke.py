@@ -40,8 +40,9 @@ def discover(drm):
     require(re.fullmatch(r"card[0-9]+", card) and re.fullmatch(r"[A-Za-z0-9-]+", connector)
             and not connector.startswith(("Virtual-", "Writeback-", "Unknown-")),
             "unsupported connector")
-    driver = (drm / card / "device/driver").resolve(strict=True).name
-    return driver, connector
+    # The bus binding (e.g. vc4-drm) is not DRM_IOCTL_VERSION.name (vc4).
+    # Leave card probing to the seat owner and pin its reported driver.
+    return connector
 
 
 def active_tty():
@@ -82,14 +83,14 @@ mode = "sdr"
     stage.replace(run / "profile.toml")
 
 
-def observe(state, display, tap, previous=None, require_pad=False):
+def observe(state, connector, tap, previous=None, require_pad=False):
     """Wait only for enumeration, client focus, a confirmed flip or a deferred reload."""
     require(state["active"], "seat inactive")
     if previous is None and not state["outputs"]:
         return None
     require(len(state["outputs"]) == 1, "expected one output")
     head, = state["outputs"]
-    require((head["driver"], head["connector"]) == display, "unexpected output")
+    require(head["driver"] and head["connector"] == connector, "unexpected output")
     require(all(head[k] > 0 for k in ("width", "height", "refresh_mhz")), "invalid mode")
     pads = state["pads"]
     require(pads or not require_pad, "required touchpad not detected")
@@ -101,7 +102,8 @@ def observe(state, display, tap, previous=None, require_pad=False):
     focus = state["seat"]["focus"]
     if previous:
         old, = previous["outputs"]
-        require(head["generation"] == old["generation"], "display was replaced")
+        require(head["driver"] == old["driver"] and head["generation"] == old["generation"],
+                "display was replaced")
         require(sorted(p["id"] for p in pads) == sorted(p["id"] for p in previous["pads"]),
                 "touchpad set changed")
         if previous["seat"]["focus"] is not None:
@@ -138,15 +140,14 @@ def child(command, run, env, stdin=sp.DEVNULL):
                 process.wait(timeout=1)
 
 
-def trial(run, display, require_pad):
-    driver, connector = display
+def trial(run, connector, require_pad):
     env = dict(PATH=os.environ["PATH"], HOME=str(run), XDG_RUNTIME_DIR=str(run),
                LANG="C.UTF-8", LIBSEAT_BACKEND="logind")
     for key in ("XDG_DATA_DIRS", "XKB_CONFIG_ROOT", "FONTCONFIG_FILE"):
         if key in os.environ:
             env[key] = os.environ[key]
     configure(run, connector, True)
-    server = ["yambaru", "--native", "--drm-driver", driver, "--socket", DISPLAY,
+    server = ["yambaru", "--native", "--socket", DISPLAY,
               "--config", run / "profile.toml"]
     client = ["foot", "--config=/dev/null", "-f", "monospace:size=19", "-W", "96x30",
               "-T", "Yambaru native smoke", sys.executable, "-I", "-B", "-c", PANEL]
@@ -163,7 +164,7 @@ def trial(run, display, require_pad):
             if (run / DISPLAY).is_socket() and (run / "yambaru.sock").is_socket():
                 reply = sp.check_output(["yam", "snapshot"], cwd=run, env=env,
                                         stdin=sp.DEVNULL, stderr=sp.DEVNULL, timeout=2)
-                state = observe(json.loads(reply)["native"], display, tap, previous, require_pad)
+                state = observe(json.loads(reply)["native"], connector, tap, previous, require_pad)
                 require(not cancelled, "trial interrupted")
                 if state:
                     return state
@@ -186,7 +187,7 @@ def trial(run, display, require_pad):
                 frames.append(state["outputs"][0]["presented_frame"])
             require(panel.poll() is None and daemon.poll() is None, "lost client or compositor")
     require(not cancelled, "trial interrupted")
-    print(f"PASS {driver} {connector} {head['width']}x{head['height']}@{head['refresh_mhz']/1000:g}Hz "
+    print(f"PASS {head['driver']} {connector} {head['width']}x{head['height']}@{head['refresh_mhz']/1000:g}Hz "
           f"SDR XR24 frames={frames}; foot focused.")
     if not state["pads"]:
         print("SKIP touchpad profile: no touchpad detected.")
@@ -210,10 +211,10 @@ if __name__ == "__main__":
         signal.signal(sig, cancel)
     os.umask(0o077)
     try:
-        runtime, display, require_pad = preflight()
+        runtime, connector, require_pad = preflight()
         with TemporaryDirectory(dir=runtime, prefix="smoke-") as directory:
             require(not cancelled, "trial interrupted")
-            trial(Path(directory), display, require_pad)
+            trial(Path(directory), connector, require_pad)
     except (OSError, RuntimeError, ValueError, TypeError, KeyError, sp.SubprocessError) as exc:
         print(f"Native smoke failed: {str(exc)[:300]}", file=sys.stderr)
         sys.exit(1)
