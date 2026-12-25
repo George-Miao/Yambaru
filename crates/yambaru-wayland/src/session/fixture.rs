@@ -42,6 +42,7 @@ impl Session {
     /// Controlled readback only. No physical connector or metadata is simulated.
     pub fn bind_color(socket: &str, display: Display) -> io::Result<Self> {
         let mut session = Self::software(socket, || panic!("unexpected binding"))?;
+        session.fixture_time(375);
         session.mirror(0, display)?;
         Ok(session)
     }
@@ -56,6 +57,10 @@ impl Session {
     pub fn fallback(&mut self, target: Target) -> io::Result<()> {
         assert!(self.fail(target));
         self.fixture_target(target.output as usize, Display::SDR)
+    }
+
+    pub fn capture_display(&mut self, id: usize) -> io::Result<()> {
+        self.fixture_export(id)
     }
 
     pub fn resolved(&self, id: usize, encoding: Encoding) -> Option<(Target, &[u8])> {

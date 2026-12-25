@@ -26,7 +26,7 @@ const LILAC: Color = [205, 155, 200, 255];
 #[ignore = "requires the pinned Lavapipe and validation environment"]
 fn mixed_color() {
     host::isolated_color("mixed_color", color::exercise);
-    println!("mixed color: tagged and restored");
+    println!("mixed color: tagged, captured and restored");
 }
 
 #[test]

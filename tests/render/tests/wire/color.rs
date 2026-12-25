@@ -1,4 +1,4 @@
-//! Simulated destinations, real Wayland metadata and Vulkan resolves.
+//! Simulated destinations, real Wayland metadata, Vulkan resolves and capture.
 //! All codes below are independent neutral anchors, not the renderer's transform.
 
 use std::path::Path;
@@ -13,13 +13,23 @@ use super::client::{Client, Event, TIMEOUT};
 use super::host::Host;
 
 const VIDEO: &str = "org.example.Video";
-const EDITOR: usize = 80;
-const PATCHES: [usize; 3] = [176, 208, 240];
-const ROW: usize = 96;
+type Point = (usize, usize);
+const EDITOR: Point = (304, 48);
+const PATCHES: [Point; 3] = [(176, 96), (208, 96), (240, 96)];
+const CHILD: Point = (352, 96);
 const CODES: [u32; 4] = [520, 668, 769, 0];
 
 pub(super) fn exercise(socket: &Path, host: &mut Host) {
     let mut editor = Client::connect_app(socket, "Editor", "org.example.Editor");
+    editor.sync();
+    // White behind both the private root and its overhanging child makes a
+    // missing opaque placeholder distinguishable from simply omitting a draw.
+    host.input(Position {
+        client: 1,
+        surface: editor.surface_id(),
+        x: 232,
+        y: 0,
+    });
     let paper = editor.shm(1);
     paper.paint([255; 4]);
     // No color surface object: legacy clients rely on the sRGB default.
@@ -91,18 +101,73 @@ pub(super) fn exercise(socket: &Path, host: &mut Host) {
     let pq = Frame::read(host, 0, Kind::Hdr10);
     pq.pq(white);
     // Straight sRGB gray 188, alpha 128/255 over the fourth (black) patch.
-    pq.check(272, 453);
+    pq.check((272, 96), 453);
     host.mirror(1, Display::SDR);
     let sdr = Frame::read(host, 1, Kind::Sdr);
     sdr.sdr();
     host.flip(pq.target);
     host.flip(sdr.target);
     presented(&mut video, 5);
-    eprintln!("simulated PQ10 editor={white:?} patches=520,668,769; mirrored SDR");
+    let public = host.capture();
+    check_capture(&public, EDITOR, 245);
+    check_capture(&public, PATCHES[0], 179);
+    check_capture(&public, PATCHES[2], 255);
+
+    // Re-submit the same content after capture. Both displays must reproduce
+    // every byte, including the dither phase, not just retain the old frame.
+    video.expect(Event::Release(1));
+    video.commit(&image, 6);
+    let next = Frame::read(host, 0, Kind::Hdr10);
+    let peer = Frame::read(host, 1, Kind::Sdr);
+    assert_ne!(next.target, pq.target);
+    assert_ne!(peer.target, sdr.target);
+    same(&pq.pixels, &next.pixels);
+    same(&sdr.pixels, &peer.pixels);
+    host.flip(next.target);
+    host.flip(peer.target);
+    presented(&mut video, 6);
+    eprintln!(
+        "simulated PQ10 editor={white:?} patches=520,668,769; mirrored SDR and independent capture stable"
+    );
+
+    // Change every protected pixel, including the child's overhang. Both
+    // displays must update, but the fixed-time panel may sample only permitted
+    // pixels when rendered for capture.
+    host.protect(VIDEO);
+    let mut private = |id, code, byte: u8| {
+        let root = video.patches(id, [code; 4]);
+        let overhang = video.shm(id + 10);
+        overhang.paint([byte; 4]);
+        child.attach(&overhang);
+        video.commit(&root, id);
+        let left = find(host, 0, Kind::Hdr10, PATCHES[0], code);
+        let right = find(host, 1, Kind::Sdr, PATCHES[0], byte.into());
+        left.check(CHILD, if byte == 0 { 0 } else { 594 });
+        right.check(CHILD, byte.into());
+        left.check(EDITOR, 594);
+        right.check(EDITOR, 255);
+        host.flip(left.target);
+        host.flip(right.target);
+        presented(&mut video, id);
+        let hidden = host.capture();
+        check_capture(&hidden, EDITOR, 245);
+        check_capture(&hidden, PATCHES[2], 0);
+        check_capture(&hidden, CHILD, 0);
+        // Inside the panel, outside both private surfaces and the editor.
+        assert_ne!(pixel(&hidden, 408, 240), pixel(&public, 408, 240));
+        (hidden, pixel(&left.pixels, 208, 160))
+    };
+    let (dark, before) = private(7, 0, 0);
+    let (bright, after) = private(8, 769, 255);
+    assert_ne!(before, after, "display backdrop did not update");
+    same(&dark, &bright);
+    eprintln!(
+        "fixed panel at 375 ms: private parent and child changed on both displays, identical permitted capture"
+    );
 
     // This is an injected controller failure, not evidence of physical HDR.
     video.expect(Event::Release(1));
-    video.commit(&image, 6);
+    video.commit(&image, 9);
     let failed = Frame::read(host, 0, Kind::Hdr10);
     failed.pq(white);
     let survivor = Frame::read(host, 1, Kind::Sdr);
@@ -112,7 +177,7 @@ pub(super) fn exercise(socket: &Path, host: &mut Host) {
     let fallback = Frame::read(host, 0, Kind::Sdr);
     fallback.sdr();
     host.flip(fallback.target);
-    presented(&mut video, 6);
+    presented(&mut video, 9);
     host.input(RemoveOutput(0));
     editor.expect(Event::Window(Window::GlobalRemoved(primary)));
     host.mirror(0, Display::hdr10(203, 2000).unwrap());
@@ -125,11 +190,46 @@ pub(super) fn exercise(socket: &Path, host: &mut Host) {
     );
     host.stale(failed.target);
     host.flip(restored.target);
+    clipped_parent(host, &mut video);
     alpha.destroy();
     drop(child);
     drop(tags);
     video.close();
     editor.close();
+}
+
+fn clipped_parent(host: &mut Host, video: &mut Client) {
+    host.input(RemoveOutput(1));
+    let dialog = video.transient("org.example.Public");
+    // The parent stays mapped but has no visible draw in the capture plan.
+    for (surface, x) in [(video.surface_id(), -512), (dialog.surface_id(), 208)] {
+        host.input(Position {
+            client: 2,
+            surface,
+            x,
+            y: 64,
+        });
+    }
+    for id in [10, 11] {
+        if id == 11 {
+            dialog.detach();
+        }
+        let content = video.shm(id);
+        content.paint([255; 4]);
+        video.commit_transient(&dialog, &content, id);
+        let frame = find(host, 0, Kind::Hdr10, (224, 96), 594);
+        frame.check((304, 96), 594);
+        host.flip(frame.target);
+        presented(video, id);
+        let capture = host.capture();
+        check_capture(&capture, EDITOR, 245);
+        // An independent app id cannot bypass inherited privacy. Once
+        // explicitly detached, this same surface is public over the editor.
+        for point in [(224, 96), (304, 96)] {
+            check_capture(&capture, point, if id == 10 { 0 } else { 245 });
+        }
+    }
+    eprintln!("clipped parent: transient redacted until explicit detach");
 }
 
 fn presented(client: &mut Client, id: u32) {
@@ -163,8 +263,8 @@ impl Frame {
         same(&self.pixels, &other.pixels);
     }
 
-    fn channels(&self, x: usize) -> [u32; 3] {
-        let bytes = pixel(&self.pixels, x, ROW);
+    fn channels(&self, (x, y): Point) -> [u32; 3] {
+        let bytes = pixel(&self.pixels, x, y);
         if self.kind == Kind::Hdr10 {
             let packed = u32::from_le_bytes(bytes);
             assert_eq!(packed >> 30, 3);
@@ -174,11 +274,11 @@ impl Frame {
         }
     }
 
-    fn check(&self, x: usize, expected: u32) -> [u32; 3] {
-        let actual = self.channels(x);
+    fn check(&self, point: Point, expected: u32) -> [u32; 3] {
+        let actual = self.channels(point);
         assert!(
             near(actual, expected),
-            "{:?} x={x}: {actual:?} not {expected}",
+            "{:?} {point:?}: {actual:?} not {expected}",
             self.target
         );
         actual
@@ -206,22 +306,33 @@ impl Frame {
 }
 
 // Mapping and configuration may produce earlier frames before the commit.
-fn find(host: &mut Host, id: usize, kind: Kind, x: usize, code: u32) -> Frame {
+fn find(host: &mut Host, id: usize, kind: Kind, point: Point, code: u32) -> Frame {
     let deadline = Instant::now() + TIMEOUT;
     loop {
         let frame = Frame::read(host, id, kind);
-        let sample = frame.channels(x);
+        let sample = frame.channels(point);
         if near(sample, code) {
             return frame;
         }
         assert!(Instant::now() < deadline, "{sample:?} not {code}");
-        eprintln!("prior {:?} x={x}: {sample:?} awaiting {code}", frame.target);
+        eprintln!(
+            "prior {:?} {point:?}: {sample:?} awaiting {code}",
+            frame.target
+        );
         host.flip(frame.target);
     }
 }
 
 fn near(actual: [u32; 3], expected: u32) -> bool {
     actual.into_iter().all(|a| a.abs_diff(expected) <= 1)
+}
+
+fn check_capture(bytes: &[u8], (x, y): Point, expected: u32) {
+    let actual = rgb8(pixel(bytes, x, y));
+    assert!(
+        near(actual, expected),
+        "capture ({x}, {y}): {actual:?} not {expected}"
+    );
 }
 
 fn pixel(bytes: &[u8], x: usize, y: usize) -> [u8; 4] {

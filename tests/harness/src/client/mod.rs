@@ -197,6 +197,11 @@ impl XdgClient {
         self.toplevel.set_app_id(id.to_owned());
     }
 
+    /// Borrow the shell and parent role for another toplevel on this connection.
+    pub fn shell(&self) -> (&xdg_wm_base::XdgWmBase, &xdg_toplevel::XdgToplevel) {
+        (&self.wm, &self.toplevel)
+    }
+
     /// Dispatch only this window's queued events, without waiting for input.
     /// Use after reading the socket shared with an extension queue.
     pub fn dispatch_pending(&mut self) -> io::Result<&[ClientEvent]> {
