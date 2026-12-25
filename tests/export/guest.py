@@ -92,7 +92,8 @@ def check_image(path, scene):
         white, gray, black = (243, 246), (121, 124), (0, 1)
         expected = (white, black, gray) if scene == 1 else (gray, black, white)
         for x, (low, high) in zip((64, 192, 320), expected):
-            patch = image.crop((x - 32, 32, x + 32, 96))
+            # The default 13px cross is centered on (32, 32).
+            patch = image.crop((x - 32, 48, x + 32, 112))
             for channel in patch.getextrema()[:3]:
                 assert low <= channel[0] <= channel[1] <= high, (scene, x, channel)
         # Off-cursor, inside the panel. The rejected reload must retain full
