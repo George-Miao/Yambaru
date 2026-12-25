@@ -21,10 +21,56 @@ impl DrmNode {
 
 pub(crate) const RGB: vk::Format = vk::Format::B8G8R8A8_UNORM;
 pub(crate) const WORKING: vk::Format = vk::Format::R16G16B16A16_SFLOAT;
+pub(crate) const SDR: vk::Format = vk::Format::B8G8R8A8_SRGB;
 pub(crate) const SYNC: vk::ExternalSemaphoreHandleTypeFlags =
     vk::ExternalSemaphoreHandleTypeFlags::SYNC_FD;
 
 struct Instance(ash::Instance);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Identity {
+    device: [u8; vk::UUID_SIZE],
+    driver: [u8; vk::UUID_SIZE],
+}
+
+impl Instance {
+    fn new() -> Result<Self, Error> {
+        let entry = Entry::linked();
+        let app = vk::ApplicationInfo::default().api_version(vk::API_VERSION_1_3);
+        let info = vk::InstanceCreateInfo::default().application_info(&app);
+        // SAFETY: The statically linked loader outlives the instance. No WSI.
+        Ok(Self(unsafe { entry.create_instance(&info, None)? }))
+    }
+
+    fn identity(
+        &self,
+        physical: vk::PhysicalDevice,
+        extensions: &[vk::ExtensionProperties],
+        node: DrmNode,
+    ) -> Option<Identity> {
+        if !extensions
+            .iter()
+            .any(|e| e.extension_name_as_c_str() == Ok(ext::physical_device_drm::NAME))
+        {
+            return None;
+        }
+        let mut drm = vk::PhysicalDeviceDrmPropertiesEXT::default();
+        let mut id = vk::PhysicalDeviceIDProperties::default();
+        let mut props = vk::PhysicalDeviceProperties2::default()
+            .push_next(&mut drm)
+            .push_next(&mut id);
+        // SAFETY: Enumerated by this instance; EXT_physical_device_drm is
+        // advertised and the UUID query is core since Vulkan 1.1.
+        unsafe { self.0.get_physical_device_properties2(physical, &mut props) };
+        if props.properties.device_type == vk::PhysicalDeviceType::CPU || !node.matches(&drm) {
+            return None;
+        }
+        Some(Identity {
+            device: id.device_uuid,
+            driver: id.driver_uuid,
+        })
+    }
+}
 
 impl Drop for Instance {
     fn drop(&mut self) {
@@ -35,6 +81,7 @@ impl Drop for Instance {
 
 pub(crate) struct Gpu {
     _instance: Instance,
+    identity: Option<Identity>,
     pub raw: ash::Device,
     pub family: u32,
     pub queue: vk::Queue,
@@ -53,11 +100,7 @@ pub(crate) struct Gpu {
 
 impl Gpu {
     pub fn new(node: Option<DrmNode>) -> Result<Self, Error> {
-        let entry = Entry::linked();
-        let app = vk::ApplicationInfo::default().api_version(vk::API_VERSION_1_3);
-        let info = vk::InstanceCreateInfo::default().application_info(&app);
-        // SAFETY: The statically linked loader outlives the instance. No surface or WSI.
-        let instance = Instance(unsafe { entry.create_instance(&info, None)? });
+        let instance = Instance::new()?;
         let vk = &instance.0;
         // SAFETY: Physical device handles remain valid for this instance's lifetime.
         for physical in unsafe { vk.enumerate_physical_devices()? } {
@@ -77,18 +120,14 @@ impl Gpu {
             if props.api_version < vk::API_VERSION_1_3 {
                 continue;
             }
-            if let Some(node) = node {
-                if !supports(ext::physical_device_drm::NAME) {
+            let identity = if let Some(node) = node {
+                let Some(id) = instance.identity(physical, &extensions, node) else {
                     continue;
-                }
-                let mut drm = vk::PhysicalDeviceDrmPropertiesEXT::default();
-                let mut properties = vk::PhysicalDeviceProperties2::default().push_next(&mut drm);
-                // SAFETY: This device advertises EXT_physical_device_drm.
-                unsafe { vk.get_physical_device_properties2(physical, &mut properties) };
-                if !node.matches(&drm) {
-                    continue;
-                }
-            }
+                };
+                Some(id)
+            } else {
+                None
+            };
             let Some(index) = families
                 .iter()
                 .position(|q| q.queue_flags.contains(vk::QueueFlags::GRAPHICS))
@@ -100,13 +139,15 @@ impl Gpu {
             let mut features = vk::PhysicalDeviceFeatures2::default()
                 .push_next(&mut dynamic)
                 .push_next(&mut timeline);
-            // SAFETY: The device supports core 1.3 feature queries and both formats.
-            let (source, target, memory) = unsafe {
+            // SAFETY: The device supports core 1.3 feature and format queries.
+            let (source, target, sdr, memory) = unsafe {
                 vk.get_physical_device_features2(physical, &mut features);
                 (
                     vk.get_physical_device_format_properties(physical, RGB)
                         .linear_tiling_features,
                     vk.get_physical_device_format_properties(physical, WORKING)
+                        .optimal_tiling_features,
+                    vk.get_physical_device_format_properties(physical, SDR)
                         .optimal_tiling_features,
                     vk.get_physical_device_memory_properties(physical),
                 )
@@ -116,7 +157,11 @@ impl Gpu {
                 || !target.contains(
                     vk::FormatFeatureFlags::COLOR_ATTACHMENT_BLEND
                         | vk::FormatFeatureFlags::COLOR_ATTACHMENT
+                        | vk::FormatFeatureFlags::SAMPLED_IMAGE
                         | vk::FormatFeatureFlags::TRANSFER_SRC,
+                )
+                || !sdr.contains(
+                    vk::FormatFeatureFlags::COLOR_ATTACHMENT | vk::FormatFeatureFlags::TRANSFER_SRC,
                 )
             {
                 continue;
@@ -167,6 +212,7 @@ impl Gpu {
             let export = can_export.then(|| khr::external_semaphore_fd::Device::new(vk, &raw));
             let mut gpu = Self {
                 _instance: instance,
+                identity,
                 raw,
                 family,
                 queue,
@@ -197,6 +243,25 @@ impl Gpu {
             return Ok(gpu);
         }
         Err(Error::NoDevice)
+    }
+
+    pub fn matches_node(&self, node: DrmNode) -> Result<bool, Error> {
+        self.alive()?;
+        let Some(expected) = self.identity else {
+            return Ok(false);
+        };
+        // A Vulkan instance can cache the physical device list. Re-enumerate
+        // independently rather than trusting DRM numbers reused after unplug.
+        let instance = Instance::new()?;
+        // SAFETY: Handles are local to this fresh instance and never escape.
+        for physical in unsafe { instance.0.enumerate_physical_devices()? } {
+            // SAFETY: This physical device was enumerated by the same instance.
+            let extensions = unsafe { instance.0.enumerate_device_extension_properties(physical)? };
+            if instance.identity(physical, &extensions, node) == Some(expected) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     pub fn alive(&self) -> Result<(), Error> {

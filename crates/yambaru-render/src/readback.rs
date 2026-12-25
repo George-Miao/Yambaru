@@ -1,29 +1,29 @@
 use std::{ptr, rc::Rc, slice};
 
 use ash::vk;
-use half::f16;
 
 use crate::Error;
 use crate::device::Gpu;
 use crate::image::{HOST, Image};
 
-pub(crate) struct Readback {
+pub(crate) struct Readback<T> {
     gpu: Rc<Gpu>,
     buffer: vk::Buffer,
     memory: vk::DeviceMemory,
-    map: *const [f16; 4],
+    map: *const T,
     len: usize,
 }
 
-impl Readback {
+impl<T> Readback<T> {
     pub fn new(image: &Image) -> Result<Self, Error> {
         let gpu = &image.gpu;
         let [width, height] = image.size.map(|d| d as usize);
         let len = width * height;
         let info = vk::BufferCreateInfo::default()
-            .size((len * 8) as u64)
+            .size((len * size_of::<T>()) as u64)
             .usage(vk::BufferUsageFlags::TRANSFER_DST);
-        // SAFETY: The validated image size is nonzero and each pixel is eight bytes.
+        // SAFETY: The validated image size is nonzero. Slot chooses the pixel
+        // representation to match the attachment's bytes per texel.
         let buffer = unsafe { gpu.raw.create_buffer(&info, None)? };
         let mut result = Self {
             gpu: Rc::clone(gpu),
@@ -55,14 +55,23 @@ impl Readback {
         Ok(result)
     }
 
-    pub fn record(&self, cmd: vk::CommandBuffer, image: &Image) {
+    pub fn record(&self, cmd: vk::CommandBuffer, image: &Image, sampled: bool) {
         let raw = &self.gpu.raw;
         let src = vk::ImageLayout::TRANSFER_SRC_OPTIMAL;
+        let mut stage = vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT;
+        let mut access = vk::AccessFlags::COLOR_ATTACHMENT_WRITE;
+        let layout = if sampled {
+            stage |= vk::PipelineStageFlags::FRAGMENT_SHADER;
+            access |= vk::AccessFlags::SHADER_READ;
+            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+        } else {
+            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL
+        };
         let barrier = image
             .barrier()
-            .old_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+            .old_layout(layout)
             .new_layout(src)
-            .src_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
+            .src_access_mask(access)
             .dst_access_mask(vk::AccessFlags::TRANSFER_READ);
         let region = vk::BufferImageCopy::default()
             .image_subresource(
@@ -83,7 +92,7 @@ impl Readback {
         unsafe {
             raw.cmd_pipeline_barrier(
                 cmd,
-                vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                stage,
                 vk::PipelineStageFlags::TRANSFER,
                 vk::DependencyFlags::empty(),
                 &[],
@@ -105,14 +114,15 @@ impl Readback {
 
     /// # Safety
     /// The frame's fence must have signalled and the slot must remain pinned.
-    pub unsafe fn pixels(&self) -> &[[f16; 4]] {
+    /// T must match the transferred pixel format and accept all bit patterns.
+    pub unsafe fn pixels(&self) -> &[T] {
         // SAFETY: The entire buffer was written and made visible by record().
-        // Mapping lasts as long as this slot and all f16 bit patterns are valid.
+        // The aligned mapping lasts as long as this slot.
         unsafe { slice::from_raw_parts(self.map, self.len) }
     }
 }
 
-impl Drop for Readback {
+impl<T> Drop for Readback<T> {
     fn drop(&mut self) {
         // SAFETY: No pending copies or frame views remain. Freeing automatically unmaps.
         unsafe { self.gpu.raw.destroy_buffer(self.buffer, None) };
