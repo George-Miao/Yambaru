@@ -4,6 +4,7 @@
 //! a client buffer; the displayed texture and feedback have independent lives.
 
 mod dmabuf;
+mod fence;
 mod geometry;
 mod stack;
 mod syncobj;
@@ -48,6 +49,7 @@ struct Gpu {
     epoch: u64,
     generation: u64,
     global: Option<GlobalId>,
+    fences: Option<GlobalId>,
     timelines: syncobj::Timelines,
     releases: Rc<Releases>,
     surfaces: BTreeMap<u64, Weak<WlSurface>>,
@@ -66,6 +68,7 @@ pub(super) struct Sample {
     pub scale: i32,
     pub transform: Transform,
     pub input: Option<RegionAttributes>,
+    pub opaque: Option<RegionAttributes>,
     pub geometry: Option<Rectangle<i32, Logical>>,
 }
 
@@ -252,12 +255,14 @@ impl Buffers {
         device: Option<Rc<OwnedFd>>,
     ) -> Self {
         let global = dmabuf::register(display, &renderer);
+        let fences = global.as_ref().map(|_| fence::register(display));
         let mut buffers = Self(Some(Box::new(Gpu {
             display: display.clone(),
             renderer,
             epoch,
             generation: 0,
             global,
+            fences,
             timelines: syncobj::Timelines::default(),
             releases: Rc::default(),
             surfaces: BTreeMap::new(),
@@ -314,12 +319,16 @@ impl Buffers {
             let Ok(points) = syncobj::take(data, assignment.as_ref()) else {
                 return false;
             };
+            let Ok(fences) = fence::take(data, assignment.as_ref()) else {
+                return false;
+            };
             if let Some(assignment) = &assignment {
                 slot.attached = matches!(assignment, BufferAssignment::NewBuffer(_));
             }
             let content = match assignment {
                 Some(BufferAssignment::NewBuffer(buffer)) => {
-                    gpu.releases.attach(&gpu.renderer, commit, buffer, points)
+                    gpu.releases
+                        .attach(&gpu.renderer, commit, buffer, points, fences)
                 }
                 Some(BufferAssignment::Removed) => None,
                 None => slot.content(),
@@ -517,6 +526,9 @@ impl Buffers {
             return Ok(());
         };
         if let Some(global) = gpu.global.take() {
+            gpu.display.disable_global::<State>(global);
+        }
+        if let Some(global) = gpu.fences.take() {
             gpu.display.disable_global::<State>(global);
         }
         gpu.timelines.set_device(&gpu.display, None);

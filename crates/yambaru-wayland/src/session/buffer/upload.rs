@@ -9,6 +9,7 @@ use std::time::Instant;
 use compio::runtime::{JoinHandle, spawn_blocking};
 use smithay::wayland::shm::with_buffer_contents;
 use wayland_protocols::wp::linux_drm_syncobj::v1::server::wp_linux_drm_syncobj_surface_v1;
+use wayland_protocols::wp::linux_explicit_synchronization::zv1::server::zwp_linux_buffer_release_v1::ZwpLinuxBufferReleaseV1;
 use wayland_server::Resource;
 use wayland_server::backend::ObjectId;
 use wayland_server::protocol::{wl_buffer::WlBuffer, wl_shm};
@@ -16,6 +17,7 @@ use yambaru_render::lease::{Commit, Lease};
 use yambaru_render::{Error, Format, Layout, Pixels, Renderer, Texture};
 
 use super::dmabuf::{Dma, LINEAR};
+use super::fence::Fences;
 use super::syncobj::Points;
 use super::{REFRESH, Wake};
 
@@ -36,10 +38,18 @@ struct Busy {
 struct Use {
     releases: Rc<Releases>,
     buffer: WlBuffer,
+    listener: Option<ZwpLinuxBufferReleaseV1>,
 }
 
 impl Drop for Use {
     fn drop(&mut self) {
+        // Final lease retirement is already a completion guarantee. A
+        // commit listener survives both extension and wl_buffer destruction.
+        if let Some(release) = &self.listener
+            && release.is_alive()
+        {
+            release.immediate_release();
+        }
         let id = self.buffer.id();
         let mut busy = self.releases.busy.borrow_mut();
         let entry = busy.get_mut(&id).unwrap();
@@ -61,6 +71,7 @@ impl Releases {
         id: Commit,
         buffer: WlBuffer,
         points: Option<Points>,
+        fences: Fences,
     ) -> Option<Rc<Content>> {
         let mut busy = self.busy.borrow_mut();
         let entry = busy.entry(buffer.id()).or_default();
@@ -70,6 +81,7 @@ impl Releases {
         let usage = Use {
             releases: self.clone(),
             buffer: buffer.clone(),
+            listener: fences.release,
         };
         let report = move |_: Commit, result: io::Result<()>| {
             if let Err(error) = result {
@@ -94,6 +106,8 @@ impl Releases {
                         return None;
                     }
                 }
+            } else if let Some(acquire) = fences.acquire {
+                Lease::explicit(id, fd, acquire, report)
             } else {
                 // A failed fence export is not permission to read, nor a
                 // protocol violation by a previously admitted DMA-BUF.

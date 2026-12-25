@@ -117,6 +117,12 @@ struct Pending {
 
 type Extension = RefCell<Option<Pending>>;
 
+pub(super) fn active(data: &SurfaceData) -> bool {
+    data.data_map
+        .get::<Extension>()
+        .is_some_and(|slot| slot.borrow().is_some())
+}
+
 impl GlobalDispatch<Manager, ()> for State {
     fn bind(
         _: &mut Self,
@@ -145,7 +151,7 @@ impl Dispatch<Manager, ()> for State {
                 let extension = init.init(id, surface.downgrade());
                 with_states(&surface, |data| {
                     let sync = data.data_map.get_or_insert(Extension::default);
-                    if sync.borrow().is_some() {
+                    if sync.borrow().is_some() || super::fence::active(data) {
                         manager.post_error(
                             manager::Error::SurfaceExists,
                             "surface already synchronized",
