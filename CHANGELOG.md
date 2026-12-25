@@ -2,6 +2,13 @@
 
 Changes are grouped by [delivery stage](docs/TODO.md) and use the same item IDs as the checklist. Open items and pending exit checks stay in the checklist.
 
+## [S01](docs/TODO.md#s01) - Wayland and IPC on Compio
+
+### Unreleased
+
+- **S01.2** Added `yam version`, `yam snapshot`, `yam subscribe` and `yam test-action`. The compositor authenticates local peers on a private Unix socket and rejects frames over 1 MiB.
+- **S01.3** Subscriptions start with a snapshot and stream ordered changes. `yam` resynchronizes after a gap without accepting older state from the same session. Accepted actions get one revision and one matching event.
+
 ## [S00](docs/TODO.md#s00) - Build and contracts
 
 ### 2026-12-25

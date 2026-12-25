@@ -19,14 +19,14 @@ Physical drag and fast-start tests belong to S02. The VM confirmed device recogn
 **Wayland and IPC on Compio** | In progress after S00 | Session, Services, Test infrastructure
 
 - [ ] **S01.1** Run headless and nested XDG/SHM sessions with seats, popups, subsurfaces, callbacks and relative motion, including pointer lock.
-- [ ] **S01.2** Add `yam version`, `snapshot`, `subscribe` and a test action over authenticated, bounded Unix socket IPC.
-- [ ] **S01.3** Order snapshots and deltas by revision, resync gaps and settle all admitted requests on failure or shutdown.
+- [x] **S01.2** Add `yam version`, `snapshot`, `subscribe` and `test-action` over authenticated, bounded Unix socket IPC.
+- [x] **S01.3** Order snapshots and deltas by revision, resync gaps and settle all admitted requests on failure or shutdown.
 - [ ] **S01.4** Exercise direct readiness on both backends. Isolate a calloop adapter only if the tests prove a gap.
 - [ ] **Exit** Map, resize and close two headless clients and repeat with nested `foot`. Check one event per action, progress under load and clean shutdown.
 
 ## S02
 
-**Native display and trackpad** | Needs S01 seat and client | Display, Session, Test infrastructure
+**Native display and trackpad** | In progress using the S01 seat and test clients | Display, Session, Test infrastructure
 
 - [ ] **S02.1** Acquire the seat and present SDR on VKMS and DRM. Handle suspend, unplug, zero outputs, resume and replug.
 - [ ] **S02.2** Enable native three-finger drag per pad and route grabs, moves and serial-validated URI transfers through normal pointer input.
@@ -36,7 +36,7 @@ Physical drag and fast-start tests belong to S02. The VM confirmed device recogn
 
 ## S03
 
-**Rendering and buffer lifetime** | S03.1 in progress offscreen. Integration needs S01 clients and S02 flips. | Graphics, Display
+**Rendering and buffer lifetime** | S03.1 and S03.2 in progress offscreen. Integration needs S01 clients and S02 flips. | Graphics, Display
 
 - [ ] **S03.1** Match devices, validate SHM and DMA-BUF imports, compose linear RGBA16F with a cursor and submit on the session thread.
 - [ ] **S03.2** Honor acquire points and retire each lease only after all readers and scanout uses finish, including failure paths.
