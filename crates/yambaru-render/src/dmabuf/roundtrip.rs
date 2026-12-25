@@ -82,6 +82,70 @@ fn renderer() -> Renderer {
 }
 
 #[test]
+#[ignore = "requires isolated Lavapipe"]
+fn terminal_shutdown_loss_invalidates_retained_frame_readback() {
+    unsafe extern "system" fn lost(_: vk::Device) -> vk::Result {
+        vk::Result::ERROR_DEVICE_LOST
+    }
+    unsafe extern "system" fn oom(_: vk::Device) -> vk::Result {
+        vk::Result::ERROR_OUT_OF_HOST_MEMORY
+    }
+    unsafe extern "system" fn lost_wait(
+        _: vk::Device,
+        _: u32,
+        _: *const vk::Fence,
+        _: vk::Bool32,
+        _: u64,
+    ) -> vk::Result {
+        vk::Result::ERROR_DEVICE_LOST
+    }
+    for fallback in [false, true] {
+        let mut renderer = renderer();
+        let gpu = Rc::get_mut(&mut renderer.gpu).unwrap();
+        let raw = gpu.raw.clone();
+        let mut dispatch = raw.fp_v1_0().clone();
+        dispatch.device_wait_idle = if fallback { oom } else { lost };
+        dispatch.wait_for_fences = lost_wait;
+        gpu.raw = ash::Device::from_parts_1_3(
+            raw.handle(),
+            dispatch,
+            raw.fp_v1_1().clone(),
+            raw.fp_v1_2().clone(),
+            raw.fp_v1_3().clone(),
+        );
+        let frame = renderer
+            .submit(Plan {
+                target: Target {
+                    epoch: 1,
+                    output: 1,
+                    generation: 1,
+                    frame: 1,
+                    revision: 1,
+                },
+                size: [1, 1],
+                deadline: Instant::now(),
+                draws: &[],
+                cursor: None,
+                readback: true,
+            })
+            .unwrap();
+        // SAFETY: Complete the real submission before injecting shutdown loss.
+        // The next driver fence query would return success, not device loss.
+        unsafe { raw.device_wait_idle() }.unwrap();
+        assert!(frame.is_ready().unwrap());
+        drop(renderer);
+        assert!(matches!(
+            frame.pixels(),
+            Err(Error::Vulkan(vk::Result::ERROR_DEVICE_LOST))
+        ));
+        assert!(matches!(
+            frame.gpu_time(),
+            Err(Error::Vulkan(vk::Result::ERROR_DEVICE_LOST))
+        ));
+    }
+}
+
+#[test]
 #[ignore = "requires isolated Lavapipe with real DMA-BUF export"]
 fn submission_failure_releases_only_unsubmitted_reads() {
     // Fault the real device's dispatch on this test thread only. Report OOM
