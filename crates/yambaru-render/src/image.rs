@@ -1,0 +1,221 @@
+use std::{cell::Cell, fmt, ptr, rc::Rc};
+
+use ash::vk;
+
+use crate::device::{Gpu, RGB, WORKING};
+use crate::{Error, Format, Layout, Renderer};
+
+pub(crate) const HOST: vk::MemoryPropertyFlags = vk::MemoryPropertyFlags::from_raw(
+    vk::MemoryPropertyFlags::HOST_VISIBLE.as_raw()
+        | vk::MemoryPropertyFlags::HOST_COHERENT.as_raw(),
+);
+
+pub(crate) fn color() -> vk::ImageSubresourceRange {
+    vk::ImageSubresourceRange::default()
+        .aspect_mask(vk::ImageAspectFlags::COLOR)
+        .level_count(1)
+        .layer_count(1)
+}
+
+pub(crate) fn image_info(size: [u32; 2], format: vk::Format) -> vk::ImageCreateInfo<'static> {
+    vk::ImageCreateInfo::default()
+        .image_type(vk::ImageType::TYPE_2D)
+        .extent(vk::Extent3D {
+            width: size[0],
+            height: size[1],
+            depth: 1,
+        })
+        .format(format)
+        .mip_levels(1)
+        .array_layers(1)
+        .samples(vk::SampleCountFlags::TYPE_1)
+        .usage(vk::ImageUsageFlags::SAMPLED)
+}
+
+pub(crate) struct Image {
+    pub gpu: Rc<Gpu>,
+    pub handle: vk::Image,
+    pub view: vk::ImageView,
+    pub size: [u32; 2],
+    memory: vk::DeviceMemory,
+}
+
+impl Image {
+    pub fn create(
+        gpu: &Rc<Gpu>,
+        info: &vk::ImageCreateInfo<'_>,
+        opaque: bool,
+        allocate: impl FnOnce(vk::Image, vk::MemoryRequirements) -> Result<vk::DeviceMemory, Error>,
+    ) -> Result<Self, Error> {
+        let raw = &gpu.raw;
+        let size = [info.extent.width, info.extent.height];
+        gpu.check_size(size)?;
+        // SAFETY: Callers use a supported format, single mip/layer and checked extent.
+        let handle = unsafe { raw.create_image(info, None)? };
+        let mut image = Self {
+            gpu: Rc::clone(gpu),
+            handle,
+            view: vk::ImageView::null(),
+            size,
+            memory: vk::DeviceMemory::null(),
+        };
+        // SAFETY: A live image on this device, not yet bound.
+        let requirements = unsafe { raw.get_image_memory_requirements(handle) };
+        image.memory = allocate(handle, requirements)?;
+        let mut view = vk::ImageViewCreateInfo::default()
+            .image(handle)
+            .format(info.format)
+            .view_type(vk::ImageViewType::TYPE_2D)
+            .subresource_range(color());
+        if opaque {
+            view = view.components(vk::ComponentMapping::default().a(vk::ComponentSwizzle::ONE));
+        }
+        // SAFETY: The allocator uses this image's requirements. Only the sampled
+        // XRGB view needs a non-identity component mapping.
+        unsafe {
+            raw.bind_image_memory(handle, image.memory, 0)?;
+            image.view = raw.create_image_view(&view, None)?;
+        }
+        Ok(image)
+    }
+
+    pub fn target(gpu: &Rc<Gpu>, size: [u32; 2]) -> Result<Self, Error> {
+        let info = image_info(size, WORKING)
+            .usage(vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC);
+        Self::create(gpu, &info, false, |_, req| {
+            gpu.allocate(
+                vk::MemoryAllocateInfo::default().allocation_size(req.size),
+                req.memory_type_bits,
+                vk::MemoryPropertyFlags::DEVICE_LOCAL,
+            )
+        })
+    }
+
+    pub fn barrier(&self) -> vk::ImageMemoryBarrier<'static> {
+        vk::ImageMemoryBarrier::default()
+            .image(self.handle)
+            .subresource_range(color())
+            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+    }
+}
+
+impl Drop for Image {
+    fn drop(&mut self) {
+        // SAFETY: The last reference is dropped after any submission completes.
+        unsafe {
+            self.gpu.raw.destroy_image_view(self.view, None);
+            self.gpu.raw.destroy_image(self.handle, None);
+        }
+        self.gpu.free(self.memory);
+    }
+}
+
+/// Immutable sampled image. Clones share the GPU storage, not the input slice.
+#[derive(Clone)]
+pub struct Texture(pub(crate) Rc<Source>);
+
+impl fmt::Debug for Texture {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Texture")
+            .field("size", &self.size())
+            .finish_non_exhaustive()
+    }
+}
+
+pub(crate) struct Source {
+    pub image: Image,
+    pub descriptor: vk::DescriptorSet,
+    pub external: bool,
+    pub uploaded: Cell<bool>,
+}
+
+impl Texture {
+    pub fn size(&self) -> [u32; 2] {
+        self.0.image.size
+    }
+
+    pub(crate) fn new(image: Image, external: bool) -> Result<Self, Error> {
+        let gpu = &image.gpu;
+        let layouts = [gpu.pipeline.descriptors];
+        let allocation = vk::DescriptorSetAllocateInfo::default()
+            .descriptor_pool(gpu.pipeline.pool)
+            .set_layouts(&layouts);
+        // SAFETY: Session-local access serializes pool operations. No command
+        // references this new set; its single binding matches the pipeline.
+        let descriptor = unsafe {
+            let set = gpu.raw.allocate_descriptor_sets(&allocation)?[0];
+            let binding = [vk::DescriptorImageInfo::default()
+                .image_view(image.view)
+                .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+            let write = vk::WriteDescriptorSet::default()
+                .dst_set(set)
+                .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                .image_info(&binding);
+            gpu.raw.update_descriptor_sets(&[write], &[]);
+            set
+        };
+        Ok(Self(Rc::new(Source {
+            image,
+            descriptor,
+            external,
+            uploaded: Cell::new(false),
+        })))
+    }
+}
+
+impl Drop for Source {
+    fn drop(&mut self) {
+        let gpu = &self.image.gpu;
+        // SAFETY: FREE_DESCRIPTOR_SET was enabled; in-flight submissions own
+        // references to every sampled source, including discarded frames.
+        unsafe {
+            let _ = gpu
+                .raw
+                .free_descriptor_sets(gpu.pipeline.pool, &[self.descriptor]);
+        }
+    }
+}
+
+impl Renderer {
+    /// Copy visible SHM bytes while the producer's read lease is held. `bytes`
+    /// starts at the pool base; no shared memory is referenced after this call.
+    pub fn upload(&self, layout: Layout, bytes: &[u8]) -> Result<Texture, Error> {
+        layout.validate(bytes.len() as u64)?;
+        let gpu = &self.gpu;
+        let info = image_info(layout.size, RGB)
+            .tiling(vk::ImageTiling::LINEAR)
+            .initial_layout(vk::ImageLayout::PREINITIALIZED);
+        let image = Image::create(gpu, &info, layout.format == Format::Xrgb8888, |_, req| {
+            gpu.allocate(
+                vk::MemoryAllocateInfo::default().allocation_size(req.size),
+                req.memory_type_bits,
+                HOST,
+            )
+        })?;
+        let subresource = vk::ImageSubresource::default().aspect_mask(vk::ImageAspectFlags::COLOR);
+        let [width, height] = layout.size.map(|v| v as usize);
+        // SAFETY: The fresh linear image is not yet visible to the queue. Vulkan
+        // gives the destination offset and pitch in this coherent mapping. The
+        // checked source contains every visible row, even if the last is unpadded.
+        unsafe {
+            let plane = gpu
+                .raw
+                .get_image_subresource_layout(image.handle, subresource);
+            let map =
+                gpu.raw
+                    .map_memory(image.memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty())?;
+            let dst = map.cast::<u8>().add(plane.offset as usize);
+            let src = bytes.as_ptr().add(layout.offset as usize);
+            for y in 0..height {
+                ptr::copy_nonoverlapping(
+                    src.add(y * layout.stride as usize),
+                    dst.add(y * plane.row_pitch as usize),
+                    width * 4,
+                );
+            }
+            gpu.raw.unmap_memory(image.memory);
+        }
+        Texture::new(image, false)
+    }
+}

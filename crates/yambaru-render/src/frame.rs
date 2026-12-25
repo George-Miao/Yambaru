@@ -1,0 +1,330 @@
+use std::os::fd::{AsFd, BorrowedFd, FromRawFd, OwnedFd};
+use std::rc::Rc;
+use std::thread::{self, ThreadId};
+use std::time::{Duration, Instant};
+
+use ash::vk;
+use half::f16;
+
+use crate::device::{Gpu, SYNC};
+use crate::image::Image;
+use crate::readback::Readback;
+use crate::{DrmNode, Error, Plan, Target, Texture};
+
+const MAX_FRAMES: usize = 32;
+
+/// A session-local Vulkan queue. Neither the queue nor its handles can be
+/// transferred to another thread. Only final shutdown can block for the GPU.
+pub struct Renderer {
+    pub(crate) gpu: Rc<Gpu>,
+    flights: Vec<Flight>,
+}
+
+/// A retained offscreen image and completion fence. Dropping this handle early
+/// never releases in-flight input textures; [`Renderer::retire`] owns that job.
+#[must_use]
+pub struct Frame {
+    pub target: Target,
+    pub deadline: Instant,
+    pub timings: Timings,
+    slot: Rc<Slot>,
+    sync_file: Option<OwnedFd>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Timings {
+    pub thread: ThreadId,
+    pub prepare: Duration,
+    pub record: Duration,
+    pub submit: Duration,
+    pub submitted: Instant,
+}
+
+// Keep GPU inputs separate from the returned image. A capture may retain its
+// output for much longer than the final GPU read of any client buffer.
+struct Flight {
+    slot: Rc<Slot>,
+    sources: Vec<Texture>,
+    pending: bool,
+    reusable: bool,
+}
+
+pub(crate) struct Slot {
+    pub target: Image,
+    pub readback: Option<Readback>,
+    pub pool: vk::CommandPool,
+    pub cmd: vk::CommandBuffer,
+    pub queries: vk::QueryPool,
+    fence: vk::Fence,
+    signal: vk::Semaphore,
+}
+
+impl Renderer {
+    /// Select a Vulkan 1.3 graphics device, requiring an exact node match when
+    /// requested. `None` uses the first compatible device exposed by the loader.
+    pub fn new(node: Option<DrmNode>) -> Result<Self, Error> {
+        Ok(Self {
+            gpu: Rc::new(Gpu::new(node)?),
+            flights: Vec::new(),
+        })
+    }
+
+    pub fn device_name(&self) -> &str {
+        &self.gpu.name
+    }
+
+    /// Reclaim signalled submissions even when their frame was discarded.
+    /// Call on fence readiness, or from a timer if sync files are unavailable.
+    pub fn retire(&mut self) -> Result<usize, Error> {
+        let mut completed = 0;
+        for flight in &mut self.flights {
+            if flight.pending && flight.slot.ready()? {
+                flight.pending = false;
+                flight.sources.clear();
+                completed += 1;
+            }
+        }
+        Ok(completed)
+    }
+
+    /// Record and submit without waiting. When all 32 slots are pending or
+    /// pinned by live frame handles, returns [`Error::Busy`] before recording.
+    pub fn submit(&mut self, plan: Plan<'_>) -> Result<Frame, Error> {
+        let start = Instant::now();
+        self.gpu.check_size(plan.size)?;
+        self.retire()?;
+        let index = self
+            .flights
+            .iter()
+            .position(|f| !f.pending && Rc::strong_count(&f.slot) == 1);
+        let flight = if let Some(index) = index {
+            let f = &mut self.flights[index];
+            if !f.reusable
+                || f.slot.target.size != plan.size
+                || f.slot.readback.is_some() != plan.readback
+            {
+                f.slot = Rc::new(Slot::new(&self.gpu, plan)?);
+                f.reusable = true;
+            }
+            f
+        } else {
+            if self.flights.len() == MAX_FRAMES {
+                return Err(Error::Busy);
+            }
+            self.flights.push(Flight {
+                slot: Rc::new(Slot::new(&self.gpu, plan)?),
+                sources: Vec::new(),
+                pending: false,
+                reusable: true,
+            });
+            self.flights.last_mut().expect("just inserted a frame slot")
+        };
+        let result = flight.submit(plan, start);
+        if result.is_err() {
+            // No command reached the queue on error. Do not pin rejected inputs.
+            flight.sources.clear();
+        }
+        result
+    }
+}
+
+impl Flight {
+    fn submit(&mut self, plan: Plan<'_>, start: Instant) -> Result<Frame, Error> {
+        let slot = &self.slot;
+        let gpu = &slot.target.gpu;
+        for draw in plan.draws.iter().copied().chain(plan.cursor) {
+            let texture = draw.texture;
+            if !Rc::ptr_eq(gpu, &texture.0.image.gpu) {
+                return Err(Error::ForeignTexture);
+            }
+            if draw.clip(plan.size).is_some()
+                && !self.sources.iter().any(|t| Rc::ptr_eq(&t.0, &texture.0))
+            {
+                self.sources.push(texture.clone());
+            }
+        }
+        let recording = Instant::now();
+        slot.record(plan, &self.sources)?;
+        let commands = [slot.cmd];
+        let signals = [slot.signal];
+        let mut info = vk::SubmitInfo::default().command_buffers(&commands);
+        if gpu.export.is_some() {
+            info = info.signal_semaphores(&signals);
+        }
+        let submitting = Instant::now();
+        let thread = thread::current().id();
+        // SAFETY: Exclusive access to this queue and an idle slot, no wait
+        // operations. The renderer retains every referenced object until ready.
+        unsafe {
+            gpu.raw.reset_fences(&[slot.fence])?;
+            gpu.raw.queue_submit(gpu.queue, &[info], slot.fence)?;
+        }
+        self.pending = true;
+        let submitted = Instant::now();
+        for texture in &self.sources {
+            texture.0.uploaded.set(true);
+        }
+        // Export a separate binary signal: exporting the actual completion
+        // fence as SYNC_FD would reset it. Keep the fence even on export failure.
+        let sync_file = gpu.export.as_ref().and_then(|export| {
+            let info = vk::SemaphoreGetFdInfoKHR::default()
+                .handle_type(SYNC)
+                .semaphore(slot.signal);
+            // SAFETY: A signal operation on this exportable semaphore is pending
+            // or complete. A successful nonnegative fd transfers ownership to us.
+            match unsafe { export.get_semaphore_fd(&info) } {
+                // SAFETY: Vulkan transferred the new descriptor on success.
+                Ok(fd) if fd >= 0 => Some(unsafe { OwnedFd::from_raw_fd(fd) }),
+                Ok(_) => None,
+                Err(_) => {
+                    // An unexported signal must never be signalled a second time.
+                    self.reusable = false;
+                    None
+                }
+            }
+        });
+        Ok(Frame {
+            target: plan.target,
+            deadline: plan.deadline,
+            timings: Timings {
+                thread,
+                prepare: recording - start,
+                record: submitting - recording,
+                submit: submitted - submitting,
+                submitted,
+            },
+            slot: Rc::clone(slot),
+            sync_file,
+        })
+    }
+}
+
+impl Drop for Renderer {
+    fn drop(&mut self) {
+        if self.flights.iter().any(|flight| flight.pending) {
+            // SAFETY: Last queue owner; shutdown must complete before flights
+            // are dropped. A lost device has terminated outstanding work.
+            unsafe {
+                let _ = self.gpu.raw.device_wait_idle();
+            }
+        }
+    }
+}
+
+impl Slot {
+    fn new(gpu: &Rc<Gpu>, plan: Plan<'_>) -> Result<Self, Error> {
+        let target = Image::target(gpu, plan.size)?;
+        let readback = plan.readback.then(|| Readback::new(&target)).transpose()?;
+        let mut slot = Self {
+            target,
+            readback,
+            pool: vk::CommandPool::null(),
+            cmd: vk::CommandBuffer::null(),
+            queries: vk::QueryPool::null(),
+            fence: vk::Fence::null(),
+            signal: vk::Semaphore::null(),
+        };
+        let raw = &gpu.raw;
+        let pool = vk::CommandPoolCreateInfo::default().queue_family_index(gpu.family);
+        // SAFETY: Device owns the graphics queue family. Partial initialization
+        // is covered by Slot::drop, including command buffers owned by its pool.
+        unsafe {
+            slot.pool = raw.create_command_pool(&pool, None)?;
+            let allocation = vk::CommandBufferAllocateInfo::default()
+                .command_pool(slot.pool)
+                .command_buffer_count(1);
+            slot.cmd = raw.allocate_command_buffers(&allocation)?[0];
+            slot.fence = raw.create_fence(&vk::FenceCreateInfo::default(), None)?;
+            if gpu.export.is_some() {
+                let mut export = vk::ExportSemaphoreCreateInfo::default().handle_types(SYNC);
+                slot.signal = raw.create_semaphore(
+                    &vk::SemaphoreCreateInfo::default().push_next(&mut export),
+                    None,
+                )?;
+            }
+            if gpu.timestamp_bits != 0 {
+                let queries = vk::QueryPoolCreateInfo::default()
+                    .query_type(vk::QueryType::TIMESTAMP)
+                    .query_count(2);
+                slot.queries = raw.create_query_pool(&queries, None)?;
+            }
+        }
+        Ok(slot)
+    }
+
+    fn ready(&self) -> Result<bool, Error> {
+        // SAFETY: The slot pins this submitted fence; it cannot be reset while borrowed.
+        Ok(unsafe { self.target.gpu.raw.get_fence_status(self.fence)? })
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        let raw = &self.target.gpu.raw;
+        // SAFETY: Only idle, failed or drained slots reach their last reference.
+        unsafe {
+            raw.destroy_command_pool(self.pool, None);
+            raw.destroy_fence(self.fence, None);
+            raw.destroy_semaphore(self.signal, None);
+            raw.destroy_query_pool(self.queries, None);
+        }
+    }
+}
+
+impl Frame {
+    /// For readiness registration only. Always check the authoritative fence
+    /// after wakeup; a binary semaphore can signal slightly earlier.
+    pub fn sync_file(&self) -> Option<BorrowedFd<'_>> {
+        self.sync_file.as_ref().map(AsFd::as_fd)
+    }
+
+    pub fn is_ready(&self) -> Result<bool, Error> {
+        self.slot.ready()
+    }
+
+    pub fn size(&self) -> [u32; 2] {
+        self.slot.target.size
+    }
+
+    /// The pinned offscreen RGBA16F image, not a scanout framebuffer.
+    pub fn image(&self) -> vk::Image {
+        self.slot.target.handle
+    }
+
+    /// Row-major pixels once the GPU is done, if requested by the plan.
+    pub fn pixels(&self) -> Result<Option<&[[f16; 4]]>, Error> {
+        let Some(readback) = &self.slot.readback else {
+            return Ok(None);
+        };
+        if !self.is_ready()? {
+            return Ok(None);
+        }
+        // SAFETY: This frame's Rc pins the slot past the returned borrow; the
+        // submitted copy and host memory dependency have completed.
+        Ok(Some(unsafe { readback.pixels() }))
+    }
+
+    /// Nonblocking timestamp pair for the complete command buffer, if supported.
+    pub fn gpu_time(&self) -> Result<Option<Duration>, Error> {
+        let gpu = &self.slot.target.gpu;
+        if gpu.timestamp_bits == 0 || !self.is_ready()? {
+            return Ok(None);
+        }
+        let mut ticks = [0_u64; 2];
+        // SAFETY: Both queries finished before this slot's fence and no reset
+        // can occur while this frame exists. No WAIT flag is used.
+        unsafe {
+            gpu.raw.get_query_pool_results(
+                self.slot.queries,
+                0,
+                &mut ticks,
+                vk::QueryResultFlags::TYPE_64,
+            )?
+        };
+        let mask = u64::MAX >> (64 - gpu.timestamp_bits);
+        let delta = ticks[1].wrapping_sub(ticks[0]) & mask;
+        Ok(Some(Duration::from_nanos(
+            (delta as f64 * f64::from(gpu.limits.timestamp_period)).round() as u64,
+        )))
+    }
+}
