@@ -7,6 +7,8 @@ use yambaru_render::{Draw, Format, Frame, Layout, Plan, Renderer, Texture};
 
 use crate::oracle::{Alpha, Destination, Light, Source, WHITE};
 
+mod privacy;
+
 const SEED: u32 = 0x2d;
 const TARGETS: [Destination; 3] = [Destination::Hdr, Destination::Display, Destination::Capture];
 
