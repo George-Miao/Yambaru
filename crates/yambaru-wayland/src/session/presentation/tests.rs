@@ -11,7 +11,7 @@ use wayland_protocols::wp::presentation_time::server::wp_presentation_feedback::
 use yambaru_render::lease::{Commit, Lease, Output};
 use yambaru_render::{Draw, Format, Layout, Plan, Renderer, Target};
 
-use super::{Batch, Feedback, Queue, Stamp, Wake};
+use super::{Feedback, Queue, Stamp, Wake};
 use crate::session::TestInput;
 use protocol::{Event, Peer};
 
@@ -89,27 +89,30 @@ fn coalescing_preserves_first_deadline_and_rejects_obsolete_ids() {
 }
 
 #[test]
-fn real_feedback_is_distinct_from_pacing_and_survives_a_secondary_failure() {
+fn real_feedback_is_distinct_from_pacing_and_one_shot_across_outputs() {
     let mut peer = Peer::new();
     let head = peer.session.outputs[0].head.clone();
     let token = peer.request(1);
-    let active = Batch::new(vec![token.clone()]);
-    drop(Batch::new(vec![token]));
+    let active = token.clone();
+    let secondary = token.clone();
+    drop(token);
     assert!(peer.events().is_empty());
     peer.pace();
     assert_eq!(peer.events(), [Event::Paced(1)]);
     active.presented(&head, stamp(), PERIOD);
+    secondary.presented(&head, stamp(), PERIOD);
     assert_eq!(
         peer.events(),
         [Event::Presented(1, 1 << 33, 123, 16_000_000, (1 << 35) + 7)]
     );
     drop(peer.request(2));
-    let failed = peer.request(3);
-    drop(Batch::new(vec![failed.clone()]));
-    assert_eq!(peer.events(), [Event::Discarded(2), Event::Discarded(3)]);
-    Batch::new(vec![failed]).presented(&head, stamp(), PERIOD);
-    assert!(peer.events().is_empty());
-    let pending = Batch::new(vec![peer.request(4)]);
+    let current = peer.request(3);
+    let submitted = current.clone();
+    drop(current);
+    assert_eq!(peer.events(), [Event::Discarded(2)]);
+    drop(submitted);
+    assert_eq!(peer.events(), [Event::Discarded(3)]);
+    let pending = peer.request(4);
     peer.destroy();
     assert!(peer.events().is_empty());
     pending.presented(&head, stamp(), PERIOD);
@@ -125,7 +128,16 @@ fn submit(
 ) {
     let now = Instant::now();
     queue.schedule(target, now).unwrap();
-    let (target, deadline) = queue.due(now).unwrap();
+    materialize(queue, renderer, draws, feedback);
+}
+
+fn materialize(
+    queue: &mut Queue,
+    renderer: &mut Renderer,
+    draws: &[Draw<'_>],
+    feedback: Vec<Feedback>,
+) {
+    let (target, deadline) = queue.due(Instant::now()).unwrap();
     let frame = renderer
         .submit_sdr(Plan {
             target,
@@ -281,10 +293,34 @@ fn stalled_output_does_not_block_acquire_input_timers_or_other_flips() {
         assert!(!held.failed(id));
         assert_eq!(peer.events(), [Event::Discarded(1)]);
         assert_eq!(held.due(Instant::now()).unwrap().0, target(LEFT, 3));
+        // The right head is still eligible but has not snapshotted the sample
+        // when the first output rejects it.
+        let current = peer.request(5);
+        materialize(&mut held, &mut renderer, &[], vec![current.clone()]);
+        drive(&mut held, &mut renderer, || Ok(true)).await.unwrap();
+        let later = target(RIGHT, 1001);
+        live.schedule(later, Instant::now()).unwrap();
+        assert!(held.failed(target(LEFT, 3)));
+        assert!(peer.events().is_empty());
+        materialize(&mut live, &mut renderer, &draws, vec![current]);
+        drive(&mut live, &mut renderer, || Ok(true)).await.unwrap();
+        assert!(!live.flipped(
+            Target {
+                generation: later.generation + 1,
+                ..later
+            },
+            &right,
+            stamp()
+        ));
+        assert!(live.flipped(later, &right, stamp()));
+        assert_eq!(
+            peer.events(),
+            [Event::Presented(5, 1 << 33, 123, 1_000_000, (1 << 35) + 7)]
+        );
         submit(
             &mut live,
             &mut renderer,
-            target(RIGHT, 1001),
+            target(RIGHT, 1002),
             &draws,
             vec![peer.request(3)],
         );
@@ -299,7 +335,7 @@ fn stalled_output_does_not_block_acquire_input_timers_or_other_flips() {
         submit(
             &mut live,
             &mut renderer,
-            target(RIGHT, 1002),
+            target(RIGHT, 1003),
             &draws,
             vec![peer.request(4)],
         );

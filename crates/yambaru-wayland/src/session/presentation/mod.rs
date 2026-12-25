@@ -14,7 +14,6 @@ use yambaru_render::lease;
 use yambaru_render::{Frame, Target};
 
 mod feedback;
-use feedback::Batch;
 pub(super) use feedback::{Feedback, Stamp, install};
 
 #[cfg(test)]
@@ -55,7 +54,7 @@ pub(super) struct Queue {
 
 struct Submission {
     frame: Frame,
-    feedback: Option<Batch>,
+    feedback: Option<Vec<Feedback>>,
     state: State,
 }
 
@@ -136,7 +135,7 @@ impl Queue {
         self.current = Some(Submission {
             state: State::First(frame.timings.submitted),
             frame,
-            feedback: Some(Batch::new(feedback)),
+            feedback: Some(feedback),
         });
         Ok(())
     }
@@ -209,7 +208,9 @@ impl Queue {
             return false;
         }
         let slot = self.current.take().unwrap();
-        slot.feedback.unwrap().presented(head, stamp, self.refresh);
+        for feedback in slot.feedback.unwrap() {
+            feedback.presented(head, stamp, self.refresh);
+        }
         true
     }
 

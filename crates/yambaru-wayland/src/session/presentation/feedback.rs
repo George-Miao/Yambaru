@@ -1,4 +1,4 @@
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -26,16 +26,11 @@ pub(in super::super) struct Stamp {
     pub flags: Kind,
 }
 
-/// One token per applied surface commit, shared by its sample and all outputs.
-/// The cached state's destructor discards unclaimed requests on supersession.
+/// The current sample remains eligible for later output deadlines even if
+/// every submission so far has failed. On supersession its submitted clones
+/// remain eligible. Only the last drop discards still-unclaimed requests.
 #[derive(Clone, Debug)]
-pub(in super::super) struct Feedback(Rc<Requests>);
-
-#[derive(Debug)]
-struct Requests {
-    state: RefCell<PresentationFeedbackCachedState>,
-    submissions: Cell<usize>,
-}
+pub(in super::super) struct Feedback(Rc<RefCell<PresentationFeedbackCachedState>>);
 
 impl Feedback {
     /// Take at this surface's pre-commit, before synchronized child states
@@ -47,48 +42,18 @@ impl Feedback {
         if state.callbacks.is_empty() {
             return None;
         }
-        Some(Self(Rc::new(Requests {
-            state: RefCell::new(std::mem::take(state)),
-            submissions: Cell::new(0),
-        })))
-    }
-}
-
-/// A failed submission is terminal only if no other output could still present
-/// this same update. The sample cache itself is not an in-flight submission.
-pub(super) struct Batch(Vec<Feedback>);
-
-impl Batch {
-    pub fn new(feedback: Vec<Feedback>) -> Self {
-        for Feedback(requests) in &feedback {
-            requests.submissions.set(requests.submissions.get() + 1);
-        }
-        Self(feedback)
+        Some(Self(Rc::new(RefCell::new(std::mem::take(state)))))
     }
 
-    pub fn presented(self, head: &Output, stamp: Stamp, refresh: Duration) {
-        for Feedback(requests) in &self.0 {
-            for callback in requests.state.take().callbacks.drain(..) {
-                callback.presented(
-                    head,
-                    stamp.time,
-                    Refresh::fixed(refresh),
-                    stamp.sequence,
-                    stamp.flags,
-                );
-            }
-        }
-    }
-}
-
-impl Drop for Batch {
-    fn drop(&mut self) {
-        for Feedback(requests) in &self.0 {
-            let remaining = requests.submissions.get() - 1;
-            requests.submissions.set(remaining);
-            if remaining == 0 {
-                drop(requests.state.take());
-            }
+    pub(super) fn presented(self, head: &Output, stamp: Stamp, refresh: Duration) {
+        for callback in self.0.take().callbacks.drain(..) {
+            callback.presented(
+                head,
+                stamp.time,
+                Refresh::fixed(refresh),
+                stamp.sequence,
+                stamp.flags,
+            );
         }
     }
 }
