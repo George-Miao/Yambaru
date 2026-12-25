@@ -28,10 +28,16 @@ struct Restack {
     above: bool,
 }
 
-type Restacks = RefCell<Vec<Restack>>;
+#[derive(Default)]
+struct Restacks {
+    pending: Vec<Restack>,
+    latched: Vec<Restack>,
+}
 
 #[derive(Default)]
 struct Child {
+    introduced: Cell<bool>,
+    visible: Cell<bool>,
     location: Cell<Point<i32, Logical>>,
     queued: Cell<bool>,
     content: RefCell<SurfaceAttributes>,
@@ -40,20 +46,24 @@ struct Child {
 
 pub(super) fn new_child(surface: &WlSurface) {
     with_states(surface, |data| {
-        data.data_map.insert_if_missing(Child::default);
+        let child = data.data_map.get_or_insert(Child::default);
+        child.introduced.set(false);
+        child.visible.set(false);
+        child.location.set(Point::default());
     });
 }
 
-fn latch(
-    state: &mut State,
-    client: &Client,
-    parent: &WlSurface,
-    display: &DisplayHandle,
-    init: &mut DataInit<'_, State>,
-) {
+pub(super) fn visible(data: &SurfaceData) -> bool {
+    data.data_map
+        .get::<Child>()
+        .is_none_or(|child| child.visible.get())
+}
+
+fn latch(parent: &WlSurface) {
     for child in get_children(parent) {
         with_states(&child, |data| {
             if let Some(child) = data.data_map.get::<Child>() {
+                child.introduced.set(true);
                 child.location.set(
                     data.cached_state
                         .get::<SubsurfaceCachedState>()
@@ -63,8 +73,25 @@ fn latch(
             }
         });
     }
+    with_states(parent, |data| {
+        if let Some(requests) = data.data_map.get::<RefCell<Restacks>>() {
+            let Restacks { pending, latched } = &mut *requests.borrow_mut();
+            latched.append(pending);
+        }
+    });
+}
+
+fn apply_stack(
+    state: &mut State,
+    client: &Client,
+    parent: &WlSurface,
+    display: &DisplayHandle,
+    init: &mut DataInit<'_, State>,
+) {
     let requests = with_states(parent, |data| {
-        data.data_map.get::<Restacks>().map(RefCell::take)
+        data.data_map
+            .get::<RefCell<Restacks>>()
+            .map(|requests| mem::take(&mut requests.borrow_mut().latched))
     });
     let Some(requests) = requests else {
         return;
@@ -100,6 +127,7 @@ pub(super) fn apply_offsets(surface: &WlSurface) {
         |_, _, _| TraversalAction::DoChildren(()),
         |_, data, _| {
             if let Some(child) = data.data_map.get::<Child>() {
+                child.visible.set(child.introduced.get());
                 data.cached_state
                     .get::<SubsurfaceCachedState>()
                     .current()
@@ -146,15 +174,19 @@ pub(super) fn commit(
     explicit: bool,
 ) {
     if explicit {
-        latch(state, client, surface, display, init);
+        latch(surface);
     }
     let sync = is_sync_subsurface(surface);
     let mut children = if sync {
         Vec::new()
     } else {
+        apply_stack(state, client, surface, display, init);
         get_children(surface)
     };
     children.retain(is_sync_subsurface);
+    for child in &children {
+        apply_nested(state, client, child, display, init);
+    }
     for child in &children {
         exchange_tree(child);
     }
@@ -192,6 +224,19 @@ pub(super) fn commit(
                     .set(*data.cached_state.get::<ViewportCachedState>().pending());
             }
         });
+    }
+}
+
+fn apply_nested(
+    state: &mut State,
+    client: &Client,
+    surface: &WlSurface,
+    display: &DisplayHandle,
+    init: &mut DataInit<'_, State>,
+) {
+    apply_stack(state, client, surface, display, init);
+    for child in get_children(surface) {
+        apply_nested(state, client, &child, display, init);
     }
 }
 
@@ -242,8 +287,9 @@ impl Dispatch<WlSubsurface, SubsurfaceUserData> for State {
                 }
                 with_states(&parent, |data| {
                     data.data_map
-                        .get_or_insert(Restacks::default)
+                        .get_or_insert(RefCell::<Restacks>::default)
                         .borrow_mut()
+                        .pending
                         .push(Restack {
                             role: role.downgrade(),
                             sibling: sibling.downgrade(),
@@ -271,6 +317,8 @@ impl Dispatch<WlSubsurface, SubsurfaceUserData> for State {
         let parent = get_parent(data.surface());
         CompositorState::destroyed(state, client, role, data);
         if let Some(parent) = parent {
+            state.retire_tree(data.surface());
+            state.refocus();
             state.surface_changed(&parent);
         }
     }

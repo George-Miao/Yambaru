@@ -203,7 +203,7 @@ impl CompositorHandler for State {
     }
 
     fn destroyed(&mut self, surface: &WlSurface) {
-        self.retire_surface(surface);
+        self.retire_tree(surface);
         if matches!(&self.cursor, CursorImageStatus::Surface(cursor) if surface == cursor) {
             self.cursor = CursorImageStatus::default_named();
         }
@@ -334,7 +334,7 @@ impl XdgShellHandler for State {
     }
 
     fn popup_destroyed(&mut self, popup: PopupSurface) {
-        self.retire_surface(popup.wl_surface());
+        self.retire_tree(popup.wl_surface());
         self.popups.cleanup();
         if self
             .popup_grab

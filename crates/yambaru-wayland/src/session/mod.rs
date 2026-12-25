@@ -49,7 +49,9 @@ pub enum Target {
     /// One SDR window paced by the parent compositor.
     Nested,
 
-    /// Single unscaled output for a fixture with its own screen geometry.
+    /// Unscaled fixture output without vsync. Each dirty dispatch presents
+    /// synchronously, so subsequent fixture input observes that exact frame.
+    /// Client callbacks are still paced at the advertised refresh rate.
     Virtual { width: i32, height: i32 },
 }
 
@@ -89,6 +91,8 @@ pub struct Session {
     outputs: Vec<VirtualOutput>,
     nested: Option<Box<Nested>>,
     next_frame: Instant,
+    synchronous: bool,
+    delayed_callbacks: bool,
 }
 
 struct State {
@@ -161,6 +165,8 @@ impl Session {
             outputs,
             nested,
             next_frame: Instant::now(),
+            synchronous: matches!(target, Target::Virtual { .. }),
+            delayed_callbacks: false,
         })
     }
 
@@ -176,7 +182,8 @@ impl Session {
 
     /// Earliest pending frame. Idle outputs have no periodic wakeup.
     pub fn deadline(&self) -> Option<Instant> {
-        (self.state.dirty && !self.outputs.is_empty()).then_some(self.next_frame)
+        ((self.state.dirty || self.delayed_callbacks) && !self.outputs.is_empty())
+            .then_some(self.next_frame)
     }
 
     /// Process protocol requests and present due frames without blocking.
@@ -195,17 +202,24 @@ impl Session {
             }
         }
         let now = Instant::now();
-        if self.deadline().is_some_and(|time| time <= now) {
+        let due = self.deadline().is_some_and(|time| time <= now);
+        if self.state.dirty && (due || self.synchronous) {
             self.state.publish();
             for output in &mut self.outputs {
                 self.state
                     .draw(&mut self.renderer, &output.head, &mut output.image)?;
-                self.state.frame(&output.head);
             }
             self.state.dirty = false;
+            self.delayed_callbacks = !due && self.state.has_callbacks();
+        }
+        if due {
+            for output in &self.outputs {
+                self.state.frame(&output.head);
+            }
+            self.delayed_callbacks = false;
             self.next_frame = now + REFRESH;
         }
-        self.server.flush();
+        self.server.display.flush_clients()?;
         Ok(true)
     }
 

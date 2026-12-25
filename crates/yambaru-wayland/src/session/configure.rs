@@ -105,12 +105,13 @@ impl Dispatch<XdgWmBase, XdgWmBaseUserData> for State {
             // this request the backend has registered exactly one new object.
             // Scan only this client's IDs, once per xdg_surface creation, never
             // on the commit/attach hot path. IDs include client and generation.
-            let known = &mut state.objects.surfaces;
             let mut child = None;
             let _ = display
                 .backend_handle()
                 .with_all_objects_for(client.id(), |id| {
-                    if id.interface().name == XdgSurface::interface().name && !known.contains(&id) {
+                    if id.interface().name == XdgSurface::interface().name
+                        && !state.objects.surfaces.contains(&id)
+                    {
                         child = Some(id);
                     }
                 });
@@ -125,7 +126,7 @@ impl Dispatch<XdgWmBase, XdgWmBaseUserData> for State {
                 );
                 return;
             };
-            known.insert(id);
+            state.objects.surfaces.insert(id);
             with_states(surface, |data| {
                 let initial = || Initial {
                     surface: xdg.downgrade(),

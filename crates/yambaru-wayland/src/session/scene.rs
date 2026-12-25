@@ -3,6 +3,7 @@
 
 use smithay::backend::renderer::utils::RendererSurfaceStateUserData;
 use smithay::desktop::{PopupManager, Window};
+use smithay::input::pointer::CursorImageStatus;
 use smithay::reexports::wayland_server::Resource;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::utils::{Logical, Point, Rectangle};
@@ -23,6 +24,9 @@ pub(super) struct Layer {
 }
 
 fn bounds(data: &SurfaceData, origin: &Location) -> Option<Rectangle<i32, Logical>> {
+    if !super::subsurface::visible(data) {
+        return None;
+    }
     let view = data
         .data_map
         .get::<RendererSurfaceStateUserData>()?
@@ -62,6 +66,21 @@ fn tree(layers: &mut Vec<Layer>, window: &Window, root: &WlSurface, origin: Loca
 struct PopupOrder(u64);
 
 impl State {
+    pub(super) fn has_callbacks(&self) -> bool {
+        let pending = |surface: &WlSurface| {
+            with_states(surface, |data| {
+                !data
+                    .cached_state
+                    .get::<SurfaceAttributes>()
+                    .current()
+                    .frame_callbacks
+                    .is_empty()
+            })
+        };
+        self.layers.iter().any(|layer| pending(&layer.surface))
+            || matches!(self.visible_cursor(), CursorImageStatus::Surface(surface) if pending(surface))
+    }
+
     pub(super) fn track_order(&mut self, surface: &WlSurface) {
         self.popup_order += 1;
         with_states(surface, |data| {
@@ -120,7 +139,15 @@ impl State {
         self.layers.retain(|layer| layer.window != *window);
     }
 
-    pub(super) fn retire_surface(&mut self, surface: &WlSurface) {
-        self.layers.retain(|layer| layer.surface != *surface);
+    pub(super) fn retire_tree(&mut self, root: &WlSurface) {
+        // Protocol destruction unmaps the whole tree immediately, even while
+        // the last image is still awaiting replacement on the next vblank.
+        with_surface_tree_downward(
+            root,
+            (),
+            |_, _, _| TraversalAction::DoChildren(()),
+            |surface, _, _| self.layers.retain(|layer| layer.surface != *surface),
+            |_, _, _| true,
+        );
     }
 }

@@ -1,5 +1,4 @@
 use smithay::backend::input::{ButtonState, KeyState};
-use smithay::backend::renderer::utils::with_renderer_surface_state;
 use smithay::desktop::Window;
 use smithay::input::keyboard::{KeyboardTarget, ModifiersState};
 use smithay::input::pointer::{
@@ -218,14 +217,12 @@ impl State {
             match locked {
                 Some(true) => return,
                 Some(false) => {
-                    let Some(origin) = self.pointer_origin else {
-                        return;
-                    };
-                    let Some(size) =
-                        with_renderer_surface_state(&surface, |s| s.surface_size()).flatten()
+                    let Some(layer) = self.layers.iter().find(|layer| layer.surface == surface)
                     else {
                         return;
                     };
+                    let origin = layer.bounds.loc.to_f64();
+                    let size = layer.bounds.size;
                     let local = location - origin;
                     if local.x < 0.0
                         || local.y < 0.0

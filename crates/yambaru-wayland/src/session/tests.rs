@@ -219,6 +219,36 @@ fn committed_pixels_survive_until_detach_and_release_once() {
 }
 
 #[test]
+fn pointer_tracks_presented_bounds_not_a_queued_shrink() {
+    let dir = tempfile::tempdir().unwrap();
+    let listener = ListeningSocket::bind_absolute(dir.path().join("yambaru")).unwrap();
+    let mut session = Session::new(listener, Target::Headless, || {}).unwrap();
+    let file = tempfile::tempfile().unwrap();
+    file.set_len(16384).unwrap();
+    let (conn, queue, client, surface) = attach(&mut session, &file);
+    session.input(TestInput::Motion(40.0, 4.0, 1));
+    let qh = queue.handle();
+    let smaller = tempfile::tempfile().unwrap();
+    smaller.set_len(4096).unwrap();
+    let pool = client
+        .shm
+        .as_ref()
+        .unwrap()
+        .create_pool(smaller.as_fd(), 4096, &qh, ());
+    let buffer = pool.create_buffer(0, 16, 64, 64, wl_shm::Format::Xrgb8888, &qh, ());
+    surface.attach(Some(&buffer), 0, 0);
+    surface.commit();
+    conn.flush().unwrap();
+    session.next_frame = Instant::now() + Duration::from_secs(1);
+    session.dispatch().unwrap();
+    session.input(TestInput::Motion(41.0, 4.0, 2));
+    assert!(session.state.pointer.current_focus().is_some());
+    session.next_frame = Instant::now();
+    session.dispatch().unwrap();
+    assert!(session.state.pointer.current_focus().is_none());
+}
+
+#[test]
 fn early_attach_targets_the_recreated_xdg_object_not_an_unassigned_sibling() {
     let dir = tempfile::tempdir().unwrap();
     let listener = ListeningSocket::bind_absolute(dir.path().join("yambaru")).unwrap();

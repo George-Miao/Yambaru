@@ -9,9 +9,9 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use compio::runtime::fd::PollFd;
-use smithay::reexports::wayland_server::backend::{ClientData, ClientId, DisconnectReason};
-use smithay::reexports::wayland_server::{Display, ListeningSocket};
 use smithay::wayland::compositor::CompositorClientState;
+use wayland_server::backend::ClientData;
+use wayland_server::{Display, ListeningSocket};
 
 use super::State;
 
@@ -68,18 +68,11 @@ pub(super) struct Client {
 
 impl ClientData for Client {}
 
-struct Peer {
-    id: ClientId,
-    socket: PollFd<UnixStream>,
-    blocked: bool,
-}
-
 pub(super) struct Server {
     // PollFd can hold a submitted PollOnce beyond cancellation of ready(). Keep
     // ownership of the lock file and display lifetime independent of those waits.
     listening: PollFd<OwnedFd>,
     requests: PollFd<OwnedFd>,
-    peers: Vec<Peer>,
     listener: ListeningSocket,
     pub display: Display<State>,
 }
@@ -90,7 +83,6 @@ impl Server {
         Ok(Self {
             listening: PollFd::new(listener.as_fd().try_clone_to_owned()?)?,
             requests: PollFd::new(display.as_fd().try_clone_to_owned()?)?,
-            peers: Vec::new(),
             listener,
             display,
         })
@@ -100,33 +92,17 @@ impl Server {
         if let Poll::Ready(result) = self.listening.poll_accept_ready(cx) {
             return Poll::Ready(result);
         }
-        if let Poll::Ready(result) = self.requests.poll_read_ready(cx) {
-            return Poll::Ready(result);
-        }
-        for peer in &self.peers {
-            if peer.blocked
-                && let Poll::Ready(result) = peer.socket.poll_write_ready(cx)
-            {
-                return Poll::Ready(result);
-            }
-        }
-        Poll::Pending
+        self.requests.poll_read_ready(cx)
     }
 
     pub fn connect(&mut self, key: Option<u64>, stream: UnixStream) -> io::Result<()> {
-        let socket = PollFd::new(stream.try_clone()?)?;
-        let client = self.display.handle().insert_client(
+        self.display.handle().insert_client(
             stream,
             Arc::new(Client {
                 key,
                 ..Client::default()
             }),
         )?;
-        self.peers.push(Peer {
-            id: client.id(),
-            socket,
-            blocked: false,
-        });
         Ok(())
     }
 
@@ -137,27 +113,10 @@ impl Server {
             };
             self.connect(None, stream)?;
         }
+        // The system backend takes one nonblocking event-loop turn. Bytes
+        // still in a client's socket keep the display fd readable, and
+        // libwayland adds write interest when flushing would block.
         self.display.dispatch_clients(state)?;
         Ok(())
-    }
-
-    pub fn flush(&mut self) {
-        // The Rust backend's bulk flush discards WouldBlock. A quiet client
-        // that just resumed reading would otherwise wait forever for a reply.
-        let mut backend = self.display.handle().backend_handle();
-        self.peers.retain_mut(|peer| {
-            if backend.get_client_data(peer.id.clone()).is_err() {
-                return false;
-            }
-            peer.blocked = match backend.flush(Some(peer.id.clone())) {
-                Ok(()) => false,
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => true,
-                Err(_) => {
-                    backend.kill_client(peer.id.clone(), DisconnectReason::ConnectionClosed);
-                    return false;
-                }
-            };
-            true
-        });
     }
 }
