@@ -1,4 +1,5 @@
 mod kms;
+mod native;
 mod pad;
 mod vulkan;
 mod wayland;
@@ -6,6 +7,7 @@ mod wayland;
 use std::fmt::Display;
 use std::io;
 use std::os::fd::AsFd;
+use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{ArgGroup, Parser};
@@ -15,14 +17,14 @@ use nix::sys::signalfd::{SfdFlags, SignalFd};
 use yambaru::{Backend, Driver};
 
 #[derive(Parser)]
-#[command(group(ArgGroup::new("mode").required(true).args(["probe", "headless", "nested"])))]
+#[command(group(ArgGroup::new("mode").required(true).args(["probe", "headless", "nested", "native"])))]
 struct Args {
     /// Report native capabilities without starting a session.
     #[arg(long)]
     probe: bool,
 
     /// Query a dedicated open KMS descriptor on stdin.
-    #[arg(long, conflicts_with_all = ["headless", "nested"])]
+    #[arg(long, conflicts_with_all = ["headless", "nested", "native"])]
     kms_stdin: bool,
 
     /// Serve clients on virtual outputs.
@@ -32,6 +34,22 @@ struct Args {
     /// Present in a window on the parent Wayland display.
     #[arg(long)]
     nested: bool,
+
+    /// Acquire the active seat, input devices and DRM display.
+    #[arg(long)]
+    native: bool,
+
+    /// Restrict native DRM selection to this kernel driver.
+    #[arg(
+        long,
+        conflicts_with_all = ["probe", "headless", "nested"],
+        value_parser = clap::builder::NonEmptyStringValueParser::new()
+    )]
+    drm_driver: Option<String>,
+
+    /// Native touchpad profiles in TOML. Reload with SIGHUP.
+    #[arg(long, conflicts_with_all = ["probe", "headless", "nested"], value_name = "PATH")]
+    config: Option<PathBuf>,
 
     /// Wayland socket name in XDG_RUNTIME_DIR.
     #[arg(long, default_value = "yambaru-0", conflicts_with = "probe")]
@@ -55,29 +73,36 @@ fn main() -> ExitCode {
 
 fn start(args: Args) -> io::Result<()> {
     // Block before starting the runtime so all workers inherit the mask.
-    // Keep both signals blocked through settlement, until process exit.
+    // Keep signals blocked through settlement, until process exit.
     let mut mask = SigSet::empty();
     mask.add(SIGINT);
     mask.add(SIGTERM);
     mask.thread_block()?;
     let fd = SignalFd::with_flags(&mask, SfdFlags::SFD_NONBLOCK | SfdFlags::SFD_CLOEXEC)?;
-    let backend = if args.nested {
-        Backend::Nested
-    } else {
-        Backend::Headless
-    };
+    let config = args.config.map(native::Source::new).transpose()?;
     let runtime = args.driver.runtime()?;
     let driver = if runtime.driver_type().is_iouring() {
         "io-uring"
     } else {
         "polling"
     };
-    runtime.block_on(yambaru::run(
-        backend,
-        &args.socket,
-        || println!("WAYLAND_DISPLAY={} driver={driver}", args.socket),
-        async { PollFd::new(fd)?.read_ready().await },
-    ))
+    let ready = || println!("WAYLAND_DISPLAY={} driver={driver}", args.socket);
+    let shutdown = async { PollFd::new(fd)?.read_ready().await };
+    if args.native {
+        return runtime.block_on(native::run(
+            &args.socket,
+            args.drm_driver.as_deref(),
+            config,
+            ready,
+            shutdown,
+        ));
+    }
+    let backend = if args.nested {
+        Backend::Nested
+    } else {
+        Backend::Headless
+    };
+    runtime.block_on(yambaru::run(backend, &args.socket, ready, shutdown))
 }
 
 const PAD: &str = "touchpad.native_drag+resolution";
@@ -145,11 +170,21 @@ mod tests {
 
     #[test]
     fn probe_descriptor_is_not_a_session_option() {
-        for mode in ["--headless", "--nested"] {
+        for mode in ["--headless", "--nested", "--native"] {
             let result = Args::try_parse_from(["yambaru", mode, "--kms-stdin"]);
             assert!(
                 matches!(result, Err(e) if e.kind() == clap::error::ErrorKind::ArgumentConflict)
             );
+        }
+    }
+
+    #[test]
+    fn native_options_require_explicit_ownership() {
+        for option in ["--drm-driver", "--config"] {
+            assert!(Args::try_parse_from(["yambaru", option, "x"]).is_err());
+            for mode in ["--probe", "--headless", "--nested"] {
+                assert!(Args::try_parse_from(["yambaru", mode, option, "x"]).is_err());
+            }
         }
     }
 

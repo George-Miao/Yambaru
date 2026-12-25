@@ -11,7 +11,7 @@ test-input = ["dep:async-channel"]
 ash = { version = "0.38", default-features = false, features = ["linked", "std"] }
 async-channel = { version = "2", optional = true }
 clap = { version = "4", default-features = false, features = ["derive", "std", "help", "usage", "error-context"] }
-compio = { version = "0.19.2", features = ["async-fd", "polling", "time"] }
+compio = { version = "0.19.2", features = ["async-fd", "fs", "polling", "time"] }
 drm = "0.15"
 evdev = "0.13"
 futures-lite = "2"
@@ -19,6 +19,8 @@ input = { version = "0.10", default-features = false, features = ["libinput_1_28
 libc = "0.2"
 nix = { version = "0.29", features = ["signal"] }
 rustix = { version = "1", features = ["event", "net"] }
+serde = { version = "1", features = ["derive"] }
+toml = { version = "1", default-features = false, features = ["parse", "serde", "std"] }
 udev = "0.9"
 wayland-client = "0.31"
 yambaru-ipc = { path = "../yambaru-ipc" }
