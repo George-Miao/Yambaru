@@ -123,7 +123,7 @@ impl Slot {
         // integer texel fetches inside each image. No vertex buffer is read.
         unsafe {
             raw.cmd_begin_rendering(cmd, &rendering);
-            raw.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, pipeline.handle);
+            raw.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, pipeline.compose);
             raw.cmd_set_viewport(cmd, 0, &[viewport]);
             for draw in plan.draws.iter().copied().chain(plan.cursor) {
                 let Some(rect) = draw.clip(plan.size) else {
@@ -135,16 +135,31 @@ impl Slot {
                     vk::PipelineBindPoint::GRAPHICS,
                     pipeline.layout,
                     0,
-                    &[draw.texture.0.descriptor],
+                    &[draw.texture.0.image.descriptor],
                     &[],
                 );
-                let origin = draw.origin.map(i32::to_ne_bytes);
+                let [x, y] = draw.origin;
+                let [w, h] = draw.size;
+                let [sx, sy, sw, sh] = draw.source;
+                let constants = [
+                    (x as f32).to_bits(),
+                    (y as f32).to_bits(),
+                    (w as f32).to_bits(),
+                    (h as f32).to_bits(),
+                    sx.to_bits(),
+                    sy.to_bits(),
+                    sw.to_bits(),
+                    sh.to_bits(),
+                    draw.transform as u32,
+                    draw.opacity.to_bits(),
+                ]
+                .map(u32::to_ne_bytes);
                 raw.cmd_push_constants(
                     cmd,
                     pipeline.layout,
                     vk::ShaderStageFlags::FRAGMENT,
                     0,
-                    origin.as_flattened(),
+                    constants.as_flattened(),
                 );
                 raw.cmd_draw(cmd, 3, 1, 0, 0);
             }
@@ -153,8 +168,56 @@ impl Slot {
         for texture in sources {
             texture.0.release(cmd);
         }
+        if let Some(sdr) = &self.sdr {
+            let barriers = [
+                self.target
+                    .barrier()
+                    .old_layout(Layout::COLOR_ATTACHMENT_OPTIMAL)
+                    .new_layout(Layout::SHADER_READ_ONLY_OPTIMAL)
+                    .src_access_mask(Access::COLOR_ATTACHMENT_WRITE)
+                    .dst_access_mask(Access::SHADER_READ),
+                sdr.image
+                    .barrier()
+                    .new_layout(Layout::COLOR_ATTACHMENT_OPTIMAL)
+                    .dst_access_mask(Access::COLOR_ATTACHMENT_WRITE),
+            ];
+            let output = [vk::RenderingAttachmentInfo::default()
+                .image_view(sdr.image.view)
+                .image_layout(Layout::COLOR_ATTACHMENT_OPTIMAL)
+                .load_op(vk::AttachmentLoadOp::DONT_CARE)
+                .store_op(vk::AttachmentStoreOp::STORE)];
+            let rendering = rendering.color_attachments(&output);
+            // SAFETY: The barrier publishes the first pass to the fragment
+            // stage. The full-screen draw replaces the entire same-sized SDR
+            // attachment. Both pipelines share the viewport and set layout.
+            unsafe {
+                raw.cmd_pipeline_barrier(
+                    cmd,
+                    Stage::COLOR_ATTACHMENT_OUTPUT,
+                    Stage::FRAGMENT_SHADER | Stage::COLOR_ATTACHMENT_OUTPUT,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &[],
+                    &barriers,
+                );
+                raw.cmd_begin_rendering(cmd, &rendering);
+                raw.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, pipeline.resolve);
+                raw.cmd_set_scissor(cmd, 0, &[rendering.render_area]);
+                raw.cmd_bind_descriptor_sets(
+                    cmd,
+                    vk::PipelineBindPoint::GRAPHICS,
+                    pipeline.layout,
+                    0,
+                    &[self.target.descriptor],
+                    &[],
+                );
+                raw.cmd_draw(cmd, 3, 1, 0, 0);
+                raw.cmd_end_rendering(cmd);
+            }
+            sdr.readback.record(cmd, &sdr.image, false);
+        }
         if let Some(readback) = &self.readback {
-            readback.record(cmd, &self.target);
+            readback.record(cmd, &self.target, self.sdr.is_some());
         }
         // SAFETY: Both queries were reset, and rendering and copies have ended.
         unsafe {

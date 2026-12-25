@@ -9,6 +9,7 @@ ash = { version = "0.38", default-features = false, features = ["linked", "std",
 drm-ffi = "0.9.1"
 half = "2.7"
 libc = "0.2"
+memmap2 = "0.9"
 
 [build-dependencies]
 naga = { version = "31", features = ["wgsl-in", "spv-out"] }

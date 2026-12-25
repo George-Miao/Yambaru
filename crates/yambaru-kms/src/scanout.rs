@@ -6,10 +6,11 @@ use std::task::{Context, Poll};
 use compio::runtime::fd::PollFd;
 use drm::buffer::{Buffer, DrmFourcc};
 use drm::control::dumbbuffer::DumbBuffer;
-use drm::control::{Device, Event as DrmEvent, ResourceHandles, crtc, framebuffer};
+use drm::control::{Device, Event as DrmEvent, PageFlipEvent, ResourceHandles, crtc, framebuffer};
 
-use crate::card::{Card, Link, refresh};
+use crate::card::{Card, Link, Nodes, refresh};
 use crate::modeset::Modeset;
+use crate::stamp::Counter;
 use crate::{Event, Output, OutputId};
 
 // A renderer can report the same errno as a disappearing DRM device. Only
@@ -70,6 +71,7 @@ struct Flips {
     crtc: crtc::Handle,
     front: usize,
     pending: Option<u64>,
+    counter: Counter,
 }
 
 impl Flips {
@@ -90,13 +92,17 @@ impl Flips {
         Ok(true)
     }
 
-    fn complete(&mut self, crtc: crtc::Handle) -> Option<Event> {
-        if crtc != self.crtc {
+    fn complete(&mut self, flip: PageFlipEvent) -> Option<Event> {
+        if flip.crtc != self.crtc {
             return None;
         }
         let frame = self.pending.take()?;
         self.front = 1 - self.front;
-        Some(Event::Flipped { id: self.id, frame })
+        Some(Event::Flipped {
+            id: self.id,
+            frame,
+            stamp: self.counter.stamp(flip.frame, flip.duration),
+        })
     }
 }
 
@@ -105,6 +111,7 @@ pub(super) struct Scanout {
     modeset: Modeset,
     surfaces: [Surface; 2],
     flips: Flips,
+    nodes: Nodes,
     pub card: Rc<Card>,
     pub link: Link,
 }
@@ -112,6 +119,7 @@ pub(super) struct Scanout {
 impl Scanout {
     pub fn start(card: Rc<Card>, resources: &ResourceHandles, link: Link) -> io::Result<Self> {
         let watch = PollFd::new(card.as_fd().try_clone_to_owned()?)?;
+        let nodes = Nodes::query(&card)?;
         let (width, height) = link.mode.size();
         let size = (u32::from(width), u32::from(height));
         let mut front = Surface::new(card.clone(), size)?;
@@ -121,6 +129,7 @@ impl Scanout {
         let flips = Flips {
             id: OutputId::next(),
             crtc: modeset.crtc,
+            counter: Counter::new(&link.driver, link.connector.interface()),
             front: 0,
             pending: None,
         };
@@ -129,6 +138,7 @@ impl Scanout {
             modeset,
             surfaces: [front, back],
             flips,
+            nodes,
             card,
             link,
         })
@@ -138,11 +148,17 @@ impl Scanout {
         self.flips.id
     }
 
+    pub fn open_render(&self) -> io::Result<Option<OwnedFd>> {
+        self.nodes.open_render(&self.card)
+    }
+
     pub fn output(&self) -> Output {
         let (width, height) = self.link.mode.size();
         Output {
             id: self.id(),
             driver: self.link.driver.clone(),
+            primary: self.nodes.primary(),
+            syncobj_timeline: self.nodes.timeline,
             connector: self.link.connector.to_string(),
             edid: self.link.edid.clone(),
             width: width.into(),
@@ -184,7 +200,7 @@ impl Scanout {
         };
         for event in batch {
             if let DrmEvent::PageFlip(flip) = event
-                && let Some(event) = self.flips.complete(flip.crtc)
+                && let Some(event) = self.flips.complete(flip)
             {
                 events.push(event);
             }
@@ -204,7 +220,9 @@ impl Drop for Scanout {
 
 #[cfg(test)]
 mod tests {
-    use drm::control::from_u32;
+    use std::time::Duration;
+
+    use drm::control::{connector::Interface, from_u32};
 
     use super::*;
 
@@ -212,9 +230,15 @@ mod tests {
     fn failed_or_busy_submissions_never_overwrite_scanout_or_report_presentation() {
         let id = OutputId::next();
         let crtc = from_u32(4).unwrap();
+        let flip = |crtc, frame| PageFlipEvent {
+            crtc,
+            frame,
+            duration: Duration::from_micros(345_678),
+        };
         let mut flips = Flips {
             id,
             crtc,
+            counter: Counter::new("vkms", Interface::Virtual),
             front: 0,
             pending: None,
         };
@@ -224,7 +248,7 @@ mod tests {
         assert!(
             matches!(error, Err(PresentError::Device(e)) if e.kind() == io::ErrorKind::OutOfMemory)
         );
-        assert_eq!(flips.complete(crtc), None);
+        assert_eq!(flips.complete(flip(crtc, u32::MAX)), None);
         let mut writes = Vec::new();
         let mut draw = |slot| {
             writes.push(slot);
@@ -232,9 +256,19 @@ mod tests {
         };
         assert!(flips.submit(id, 12, &mut draw).unwrap());
         assert!(!flips.submit(id, 13, &mut draw).unwrap());
-        assert_eq!(flips.complete(from_u32(7).unwrap()), None);
-        assert_eq!(flips.complete(crtc), Some(Event::Flipped { id, frame: 12 }));
-        assert_eq!(flips.complete(crtc), None);
+        assert_eq!(flips.complete(flip(from_u32(7).unwrap(), u32::MAX)), None);
+        let Some(Event::Flipped {
+            id: output,
+            frame,
+            stamp,
+        }) = flips.complete(flip(crtc, 19))
+        else {
+            panic!("missing page-flip completion");
+        };
+        assert_eq!((output, frame), (id, 12));
+        assert_eq!(stamp.sequence, 19);
+        assert_eq!(stamp.time, Duration::from_micros(345_678));
+        assert_eq!(flips.complete(flip(crtc, u32::MAX)), None);
         let stale = flips.submit(OutputId::next(), 14, &mut draw);
         assert!(
             matches!(stale, Err(PresentError::Device(e)) if e.kind() == io::ErrorKind::NotFound)

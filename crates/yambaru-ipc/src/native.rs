@@ -4,11 +4,17 @@
 
 use serde::{Deserialize, Serialize};
 
+/// A larger snapshot is rejected with `exhausted`, never truncated. Providers
+/// can stop collecting after the first excess head (`take(MAX_OUTPUTS + 1)`).
+pub const MAX_OUTPUTS: usize = 64;
+
 /// A single observation of seat activation, current scanout and input state.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct Report {
     pub active: bool,
-    pub output: Option<Output>,
+    /// Connected heads in connection order, empty when none are active.
+    /// Identify heads by generation within the epoch, not by list position.
+    pub outputs: Vec<Output>,
     pub pads: Vec<Pad>,
     pub seat: Seat,
 }
@@ -19,7 +25,8 @@ impl Report {
     pub(crate) fn fits(&self) -> bool {
         const MAX_NAME: usize = 255;
         const MAX_PADS: usize = 64;
-        self.pads.len() <= MAX_PADS
+        self.outputs.len() <= MAX_OUTPUTS
+            && self.pads.len() <= MAX_PADS
             && self.pads.iter().all(|pad| {
                 pad.name.len() <= MAX_NAME
                     && pad.speed.is_finite()
@@ -28,7 +35,7 @@ impl Report {
                         .as_ref()
                         .is_none_or(|reason| reason.len() <= MAX_NAME)
             })
-            && self.output.as_ref().is_none_or(|output| {
+            && self.outputs.iter().all(|output| {
                 output.driver.len() <= MAX_NAME
                     && output.connector.len() <= MAX_NAME
                     && output.scale.is_finite()

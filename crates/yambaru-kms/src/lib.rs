@@ -9,6 +9,8 @@ mod display;
 mod modeset;
 mod scanout;
 mod seat;
+mod stamp;
 
 pub use display::{Display, Event, Output, OutputId};
 pub use seat::Devices;
+pub use stamp::FlipStamp;

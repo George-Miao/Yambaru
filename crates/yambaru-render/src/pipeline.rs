@@ -1,17 +1,21 @@
-use std::io::Cursor;
+use std::{ffi::CStr, io::Cursor};
 
 use ash::{Device, vk};
 
-use crate::{Error, device::WORKING};
+use crate::{
+    Error,
+    device::{SDR, WORKING},
+};
 
-// One pipeline and descriptor pool per device. The enclosing Gpu also calls
+// Two passes share a descriptor pool and layout. The enclosing Gpu also calls
 // destroy on partial initialization; Vulkan permits null handles on teardown.
 #[derive(Default)]
 pub(crate) struct Pipeline {
     pub descriptors: vk::DescriptorSetLayout,
     pub pool: vk::DescriptorPool,
     pub layout: vk::PipelineLayout,
-    pub handle: vk::Pipeline,
+    pub compose: vk::Pipeline,
+    pub resolve: vk::Pipeline,
 }
 
 impl Pipeline {
@@ -28,9 +32,9 @@ impl Pipeline {
         let sizes = [vk::DescriptorPoolSize::default()
             .ty(vk::DescriptorType::SAMPLED_IMAGE)
             .descriptor_count(4096)];
-        let origin = [vk::PushConstantRange::default()
+        let draw = [vk::PushConstantRange::default()
             .stage_flags(vk::ShaderStageFlags::FRAGMENT)
-            .size(8)];
+            .size(40)];
         // SAFETY: One sampled image per texture; layout and push range match
         // the validated WGSL fragment entry point. All arrays live across FFI.
         let module = unsafe {
@@ -48,11 +52,30 @@ impl Pipeline {
             self.layout = device.create_pipeline_layout(
                 &vk::PipelineLayoutCreateInfo::default()
                     .set_layouts(&[self.descriptors])
-                    .push_constant_ranges(&origin),
+                    .push_constant_ranges(&draw),
                 None,
             )?;
             device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None)?
         };
+        let result = self
+            .create(device, module, WORKING, c"fragment")
+            .and_then(|compose| {
+                self.compose = compose;
+                self.create(device, module, SDR, c"resolve")
+            });
+        // SAFETY: Both pipeline creations consume the module synchronously.
+        unsafe { device.destroy_shader_module(module, None) };
+        self.resolve = result?;
+        Ok(())
+    }
+
+    fn create(
+        &self,
+        device: &Device,
+        module: vk::ShaderModule,
+        format: vk::Format,
+        fragment: &CStr,
+    ) -> Result<vk::Pipeline, Error> {
         let stages = [
             vk::PipelineShaderStageCreateInfo::default()
                 .module(module)
@@ -61,7 +84,7 @@ impl Pipeline {
             vk::PipelineShaderStageCreateInfo::default()
                 .module(module)
                 .stage(vk::ShaderStageFlags::FRAGMENT)
-                .name(c"fragment"),
+                .name(fragment),
         ];
         let vertex = vk::PipelineVertexInputStateCreateInfo::default();
         let assembly = vk::PipelineInputAssemblyStateCreateInfo::default()
@@ -73,7 +96,7 @@ impl Pipeline {
         let samples = vk::PipelineMultisampleStateCreateInfo::default()
             .rasterization_samples(vk::SampleCountFlags::TYPE_1);
         let attachments = [vk::PipelineColorBlendAttachmentState::default()
-            .blend_enable(true)
+            .blend_enable(format == WORKING)
             .src_color_blend_factor(vk::BlendFactor::ONE)
             .dst_color_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
             .src_alpha_blend_factor(vk::BlendFactor::ONE)
@@ -82,8 +105,9 @@ impl Pipeline {
         let blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(&attachments);
         let dynamic = vk::PipelineDynamicStateCreateInfo::default()
             .dynamic_states(&[vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR]);
+        let formats = [format];
         let mut rendering =
-            vk::PipelineRenderingCreateInfo::default().color_attachment_formats(&[WORKING]);
+            vk::PipelineRenderingCreateInfo::default().color_attachment_formats(&formats);
         let pipeline = vk::GraphicsPipelineCreateInfo::default()
             .stages(&stages)
             .vertex_input_state(&vertex)
@@ -98,28 +122,25 @@ impl Pipeline {
         // SAFETY: Dynamic rendering was enabled; the module has both requested
         // entry points. Pipeline creation consumes the module synchronously.
         let handles = unsafe {
-            let result =
-                device.create_graphics_pipelines(vk::PipelineCache::null(), &[pipeline], None);
-            device.destroy_shader_module(module, None);
-            result
+            device.create_graphics_pipelines(vk::PipelineCache::null(), &[pipeline], None)
         };
         match handles {
-            Ok(handles) => self.handle = handles[0],
+            Ok(handles) => Ok(handles[0]),
             Err((partial, err)) => {
                 for handle in partial {
                     // SAFETY: None of these partial results were submitted.
                     unsafe { device.destroy_pipeline(handle, None) };
                 }
-                return Err(err.into());
+                Err(err.into())
             }
         }
-        Ok(())
     }
 
     pub fn destroy(&self, device: &Device) {
         // SAFETY: Called once on the owning device after the final descriptor use.
         unsafe {
-            device.destroy_pipeline(self.handle, None);
+            device.destroy_pipeline(self.compose, None);
+            device.destroy_pipeline(self.resolve, None);
             device.destroy_pipeline_layout(self.layout, None);
             device.destroy_descriptor_pool(self.pool, None);
             device.destroy_descriptor_set_layout(self.descriptors, None);
