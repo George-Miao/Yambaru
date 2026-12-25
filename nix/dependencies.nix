@@ -13,7 +13,19 @@ in
     pkgs.foot
     pkgs.weston
   ];
-  testFonts = pkgs.makeFontsConf { fontDirectories = [ pkgs.dejavu_fonts ]; };
+  # No includes: neither /etc/fonts nor user font directories are test inputs.
+  testFonts = pkgs.writeText "yambaru-test-fonts.conf" ''
+    <?xml version="1.0"?>
+    <!DOCTYPE fontconfig SYSTEM "urn:fontconfig:fonts.dtd">
+    <fontconfig>
+      <dir>${pkgs.dejavu_fonts}/share/fonts</dir>
+      <cachedir prefix="xdg">yambaru-test-fonts</cachedir>
+      <alias>
+        <family>monospace</family>
+        <prefer><family>DejaVu Sans Mono</family></prefer>
+      </alias>
+    </fontconfig>
+  '';
   buildTools = [
     pkgs.pkg-config
     pkgs.wayland-scanner.bin

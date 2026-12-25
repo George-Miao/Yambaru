@@ -9,22 +9,25 @@ let
 in
 pkgs.devshell.mkShell {
   name = "yambaru";
-  packages = deps.buildTools ++ deps.testTools ++ [
-    pkgs.rustc
-    pkgs.cargo
-    pkgs.rustfmt
-    pkgs.clippy
-    pkgs.stdenv.cc
-    pkgs.wayland-utils
-    deps.libinput.bin
-    pkgs.seatd.bin
-    pkgs.libdrm.bin
-    pkgs.vulkan-tools
-    pkgs.vulkan-validation-layers
-    pkgs.xwayland
-    pkgs.pipewire
-    pkgs.qemu
-  ];
+  packages =
+    deps.buildTools
+    ++ deps.testTools
+    ++ [
+      pkgs.rustc
+      pkgs.cargo
+      pkgs.rustfmt
+      pkgs.clippy
+      pkgs.stdenv.cc
+      pkgs.wayland-utils
+      deps.libinput.bin
+      pkgs.seatd.bin
+      pkgs.libdrm.bin
+      pkgs.vulkan-tools
+      pkgs.vulkan-validation-layers
+      pkgs.xwayland
+      pkgs.pipewire
+      pkgs.qemu
+    ];
 
   env = [
     {
