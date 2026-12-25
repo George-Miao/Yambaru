@@ -344,13 +344,29 @@ mode = "hdr"
 white_nits = 203
 ```
 
-On the active tty:
+On the active tty, start a new foreground session. `exec` preserves the PID
+printed by this launch:
 
 ```sh
 nix build
-./result/bin/yambaru --native --drm-driver amdgpu --config "$PWD/session.toml" \
-  --export-sdr DP-1
+sh -c 'echo "HDR session PID: $$"; exec ./result/bin/yambaru --native \
+  --socket yambaru-0 --drm-driver amdgpu --config "$PWD/session.toml" \
+  --export-sdr DP-1'
 ```
+
+Wait for `WAYLAND_DISPLAY=yambaru-0` from this process. In a separate
+control terminal with the same `XDG_RUNTIME_DIR`, enter the PID just printed,
+not a value from an earlier run:
+
+```sh
+printf 'HDR session PID: '
+read -r pid
+./result/bin/yam snapshot
+```
+
+Continue only while that foreground process is running and the snapshot
+shows the intended active seat and connector. Repeat the PID handoff after
+every restart.
 
 The driver filter is not a device selector. Record the card, monitor model,
 EDID, connector, mode, refresh and analyzer settings. From another terminal
@@ -371,9 +387,14 @@ the top left, at scale 1.
    and read the eight neutral patches at `y = 48`, from `x = 136` through
    `248` in steps of 16. Their input codes are 0, 520, 594, 616, 636, 668,
    712 and 769 (about 0, 100, 203, 250, 300, 400, 600 and 1000 nits).
-   Check distinct highlights below the reported peak. Send SIGUSR1 as
-   [described above](#one-shot-sdr-export) to compare the independent SDR
-   rendering. A PNG is not a measurement of the link.
+   Check distinct highlights below the reported peak. In the control terminal
+   request a [one-shot SDR export](#one-shot-sdr-export) from the same daemon:
+
+   ```sh
+   test "/proc/$pid/exe" -ef ./result/bin/yambaru && kill -USR1 "$pid"
+   ```
+
+   Compare the independent SDR rendering. A PNG is not a link measurement.
 3. Type `hide`. At `READY editor`, remeasure the white patch. With the same
    output transform throughout, require stability within one output code
    across the three readings. Type `quit` and wait for `CLOSED`.
