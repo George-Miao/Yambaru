@@ -1,7 +1,9 @@
-use std::cell::RefCell;
-use std::io::{self, ErrorKind, Read as _, Write};
-use std::os::unix::net::UnixStream;
-use std::rc::Rc;
+use std::{
+    cell::RefCell,
+    io::{self, ErrorKind, Read as _, Write},
+    os::unix::net::UnixStream,
+    rc::Rc,
+};
 
 use yambaru_render::lease::{Commit, Flip, Lease, Output, Scanout, SyncFile, Timeline};
 

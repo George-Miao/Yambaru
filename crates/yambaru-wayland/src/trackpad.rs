@@ -1,6 +1,7 @@
 use std::{error::Error, fmt};
 
-// libinput 1.32's MOTION_TIMEOUT includes the last sample at exactly one second.
+// libinput 1.32's MOTION_TIMEOUT includes the last sample at exactly one
+// second.
 const MOTION_TIMEOUT_US: u64 = 1_000_000;
 
 /// Acceleration history for one connected pad. Drop it on removal, even if the
@@ -12,7 +13,8 @@ pub struct Trackpad {
     previous_us: Option<u64>,
 }
 
-/// A rejected trackpad setting. The existing settings and history are unchanged.
+/// A rejected trackpad setting. The existing settings and history are
+/// unchanged.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum TrackpadError {
     Resolution(f64),
@@ -32,7 +34,8 @@ impl Error for TrackpadError {}
 
 impl Trackpad {
     /// Start at speed 0.1. Both axes use the pad's X resolution in counts/mm.
-    /// Rejects resolutions that cannot give a finite positive DPI and pixel scale.
+    /// Rejects resolutions that cannot give a finite positive DPI and pixel
+    /// scale.
     pub fn new(resolution: f64) -> Result<Self, TrackpadError> {
         Ok(Self {
             dpi: dpi(resolution)?,
@@ -59,7 +62,8 @@ impl Trackpad {
         Ok(())
     }
 
-    /// Forget motion across a suspend/resume without changing calibration or speed.
+    /// Forget motion across a suspend/resume without changing calibration or
+    /// speed.
     pub fn reset(&mut self) {
         self.previous_us = None;
     }

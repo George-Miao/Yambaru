@@ -1,13 +1,13 @@
 //! Guest only: the client may inspect the controller, never complete a flip.
 
-use std::collections::{BTreeMap, VecDeque};
-use std::env;
-use std::fs;
-use std::io;
-use std::path::Path;
-use std::sync::mpsc;
-use std::thread;
-use std::time::Duration;
+use std::{
+    collections::{BTreeMap, VecDeque},
+    env, fs, io,
+    path::Path,
+    sync::mpsc,
+    thread,
+    time::Duration,
+};
 
 use yambaru::{Driver, next};
 use yambaru_render::{Renderer, Target};
@@ -196,7 +196,8 @@ impl Observations {
                         },
                     ));
                     eprintln!(
-                        "vkms presented generation={id} connector={} frame={} revision={} time_ns={} msc={msc} sent_bgra_88_100={:08x} signal={signal:?}",
+                        "vkms presented generation={id} connector={} frame={} revision={} \
+                         time_ns={} msc={msc} sent_bgra_88_100={:08x} signal={signal:?}",
                         out.connector,
                         target.frame,
                         target.revision,

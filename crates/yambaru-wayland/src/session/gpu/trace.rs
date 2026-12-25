@@ -1,14 +1,15 @@
 //! Fixture-only sampling. Retain a fixed rolling window, never client data.
 
-use std::collections::VecDeque;
-use std::io;
-use std::time::{Duration, Instant};
+use std::{
+    collections::VecDeque,
+    io,
+    time::{Duration, Instant},
+};
 
 use rustix::time::{ClockId, clock_gettime};
 use yambaru_render::{Frame, Target};
 
-use super::super::TestInput;
-use super::{Pipeline, Session, Stamp};
+use super::{super::TestInput, Pipeline, Session, Stamp};
 
 const WINDOW: usize = 1024;
 
@@ -119,7 +120,8 @@ impl Pipeline {
 }
 
 impl Session {
-    /// A completed submission ready for a controller decision, without readback.
+    /// A completed submission ready for a controller decision, without
+    /// readback.
     pub fn pending_target(&self, id: usize) -> Option<Target> {
         self.gpu_frame(id).map(|frame| frame.target)
     }

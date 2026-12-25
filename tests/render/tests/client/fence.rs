@@ -1,7 +1,9 @@
-use std::env;
-use std::fs::File;
-use std::io;
-use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
+use std::{
+    env,
+    fs::File,
+    io,
+    os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd},
+};
 
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 
@@ -63,7 +65,8 @@ impl Fence {
             flags: 0,
             fd: dma.as_raw_fd(),
         };
-        // SAFETY: PRIME borrows the live DMA-BUF and fills this writable C request.
+        // SAFETY: PRIME borrows the live DMA-BUF and fills this writable C
+        // request.
         let rc = unsafe { libc::ioctl(fd, PRIME_FD_TO_HANDLE, &mut prime) };
         assert_eq!(rc, 0, "VGEM import: {}", io::Error::last_os_error());
         let mut attach = Attach {
@@ -72,17 +75,20 @@ impl Fence {
             fence: 0,
             pad: 0,
         };
-        // SAFETY: the GEM handle belongs to fd. The kernel writes the fence ID synchronously.
+        // SAFETY: the GEM handle belongs to fd. The kernel writes the fence ID
+        // synchronously.
         let rc = unsafe { libc::ioctl(fd, VGEM_FENCE_ATTACH, &mut attach) };
         assert_eq!(rc, 0, "attach VGEM writer: {}", io::Error::last_os_error());
         let mut export = Export {
             flags: DMA_BUF_SYNC_READ,
             fd: -1,
         };
-        // SAFETY: the borrowed DMA-BUF stays live, and export matches dma_buf_export_sync_file.
+        // SAFETY: the borrowed DMA-BUF stays live, and export matches
+        // dma_buf_export_sync_file.
         let rc = unsafe { libc::ioctl(dma.as_raw_fd(), DMA_BUF_EXPORT_SYNC_FILE, &mut export) };
         assert_eq!(rc, 0, "export acquire: {}", io::Error::last_os_error());
-        // SAFETY: a successful export installs one newly owned sync_file descriptor.
+        // SAFETY: a successful export installs one newly owned sync_file
+        // descriptor.
         let acquire = unsafe { OwnedFd::from_raw_fd(export.fd) };
         let fence = Self {
             device,
@@ -106,9 +112,11 @@ impl Fence {
             fence: self.id,
             flags: 0,
         };
-        // SAFETY: the live VGEM file owns the fence and only reads this C request.
+        // SAFETY: the live VGEM file owns the fence and only reads this C
+        // request.
         let rc = unsafe { libc::ioctl(self.device.as_raw_fd(), VGEM_FENCE_SIGNAL, &signal) };
-        // VGEM expires abandoned writers after ten seconds. Expiration is not a successful signal.
+        // VGEM expires abandoned writers after ten seconds. Expiration is not a
+        // successful signal.
         assert_eq!(rc, 0, "signal VGEM writer: {}", io::Error::last_os_error());
         assert_eq!(self.events(), PollFlags::IN, "acquire did not signal");
     }

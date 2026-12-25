@@ -1,17 +1,22 @@
-use std::ffi::OsStr;
-use std::io;
-use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
-use std::path::{Path, PathBuf};
-use std::rc::Rc;
+use std::{
+    ffi::OsStr,
+    io,
+    os::fd::{AsFd, BorrowedFd, OwnedFd},
+    path::{Path, PathBuf},
+    rc::Rc,
+};
 
-use drm::control::{Device as ControlDevice, Mode, ModeFlags, ModeTypeFlags, connector};
-use drm::node::{self, NodeType};
-use drm::{ClientCapability, Device, DriverCapability};
-use rustix::fs::{Dev, FileType, Mode as FileMode, OFlags, fstat, major, minor, open};
-use rustix::io::Errno;
+use drm::{
+    ClientCapability, Device, DriverCapability,
+    control::{Device as ControlDevice, Mode, ModeFlags, ModeTypeFlags, connector},
+    node::{self, NodeType},
+};
+use rustix::{
+    fs::{Dev, FileType, Mode as FileMode, OFlags, fstat, major, minor, open},
+    io::Errno,
+};
 
-use crate::heads::Heads;
-use crate::{Devices, Event};
+use crate::{Devices, Event, heads::Heads};
 
 pub(super) struct Card {
     fd: OwnedFd,
@@ -54,7 +59,8 @@ fn candidates(seat: &str, filter: Option<&str>) -> io::Result<Vec<udev::Device>>
             continue;
         }
         // VKMS uses a faux device on recent kernels, not necessarily a bound
-        // driver symlink. Never take the VM's unrelated console GPU to probe it.
+        // driver symlink. Never take the VM's unrelated console GPU to probe
+        // it.
         if filter == Some("vkms")
             && !device.parent().is_some_and(|parent| {
                 parent.driver() == Some(OsStr::new("vkms"))

@@ -1,7 +1,9 @@
-use std::fmt::Display;
-use std::path::Path;
-use std::str::{FromStr, SplitAsciiWhitespace};
-use std::{fs, io};
+use std::{
+    fmt::Display,
+    fs, io,
+    path::Path,
+    str::{FromStr, SplitAsciiWhitespace},
+};
 
 use yambaru_wayland::Trackpad;
 
@@ -32,9 +34,10 @@ pub struct Motion {
 }
 
 /// Replay `seed N` followed by `time_us action [args]` lines in file order.
-/// `pad` and `recalibrate` take X counts/mm; `resume` and `remove` take no arguments.
-/// `motion dx dy` supplies unaccelerated counts. Only `sample amplitude` draws from the
-/// seeded generator, one value per axis in `[-amplitude, amplitude)` counts.
+/// `pad` and `recalibrate` take X counts/mm; `resume` and `remove` take no
+/// arguments. `motion dx dy` supplies unaccelerated counts. Only `sample
+/// amplitude` draws from the seeded generator, one value per axis in
+/// `[-amplitude, amplitude)` counts.
 ///
 /// Returns a read error or `InvalidData` for malformed or out-of-order input.
 pub fn replay(path: &Path) -> io::Result<Replay> {

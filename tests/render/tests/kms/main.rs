@@ -2,17 +2,18 @@
 pub mod client;
 mod host;
 
-use std::env;
-use std::fs::File;
-use std::path::{Path, PathBuf};
-use std::time::Duration;
-
-use yambaru_harness::ClientEvent as Window;
-use yambaru_render::Target;
-use yambaru_wayland::SignalPolicy;
+use std::{
+    env,
+    fs::File,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 use client::{Buffer, Client, Event};
 use host::{Host, Output};
+use yambaru_harness::ClientEvent as Window;
+use yambaru_render::Target;
+use yambaru_wayland::SignalPolicy;
 
 type Color = [u8; 4];
 const RED: Color = [0, 0, 255, 255];
@@ -173,7 +174,8 @@ impl View {
             "commit {id}: sent {sent:?}, expected {color:?}"
         );
         println!(
-            "VKMS {} {}x{}@{}mHz wl_output={} commit={id} {target:?} time_ns={} msc={sequence} refresh_ns={refresh} flags={flags} sent_bgra_88_100={sent:?}",
+            "VKMS {} {}x{}@{}mHz wl_output={} commit={id} {target:?} time_ns={} msc={sequence} \
+             refresh_ns={refresh} flags={flags} sent_bgra_88_100={sent:?}",
             output.connector,
             output.width,
             output.height,

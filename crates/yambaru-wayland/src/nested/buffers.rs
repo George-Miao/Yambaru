@@ -128,7 +128,8 @@ impl Buffers {
         let Some(index) = self.busy.iter().position(|busy| !busy) else {
             return Ok(None);
         };
-        // Failed allocation or rendering cannot generate a release or frame callback.
+        // Failed allocation or rendering cannot generate a release or frame
+        // callback.
         let frame = prepare(index, &mut self.slots[index])?;
         self.phase = Phase::AwaitFrame;
         self.busy[index] = true;

@@ -1,30 +1,37 @@
-use std::collections::BTreeMap;
-use std::fs::File;
-use std::io;
-use std::os::fd::AsFd;
-use std::os::unix::net::UnixStream;
-use std::path::Path;
-use std::time::{Duration, Instant};
+use std::{
+    collections::BTreeMap,
+    fs::File,
+    io,
+    os::{fd::AsFd, unix::net::UnixStream},
+    path::Path,
+    time::{Duration, Instant},
+};
 
-use rustix::event::{PollFd, PollFlags, Timespec, poll};
-use rustix::fs::{MemfdFlags, memfd_create};
-use wayland_client::backend::WaylandError;
-use wayland_client::protocol::{
-    wl_buffer, wl_callback, wl_compositor, wl_display, wl_output, wl_registry, wl_shm, wl_shm_pool,
-    wl_subcompositor, wl_surface,
+use rustix::{
+    event::{PollFd, PollFlags, Timespec, poll},
+    fs::{MemfdFlags, memfd_create},
 };
-use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, delegate_noop};
-use wayland_protocols::wp::fractional_scale::v1::client::{
-    wp_fractional_scale_manager_v1, wp_fractional_scale_v1,
+use wayland_client::{
+    Connection, Dispatch, EventQueue, Proxy, QueueHandle,
+    backend::WaylandError,
+    delegate_noop,
+    protocol::{
+        wl_buffer, wl_callback, wl_compositor, wl_display, wl_output, wl_registry, wl_shm,
+        wl_shm_pool, wl_subcompositor, wl_surface,
+    },
 };
-use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
+use wayland_protocols::{
+    wp::fractional_scale::v1::client::{wp_fractional_scale_manager_v1, wp_fractional_scale_v1},
+    xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base},
+};
 
 mod children;
 mod seat;
 
 const SYNC_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// One toplevel on its own connection. Drive this blocking fixture outside the session thread.
+/// One toplevel on its own connection. Drive this blocking fixture outside the
+/// session thread.
 #[derive(Debug)]
 pub struct XdgClient {
     connection: Connection,
@@ -55,7 +62,8 @@ struct Window {
     events: Vec<ClientEvent>,
 }
 
-/// Raw wl_output reports. These do not establish a surface's position or visibility.
+/// Raw wl_output reports. These do not establish a surface's position or
+/// visibility.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct OutputInfo {
     pub mode: Option<(i32, i32)>,
@@ -124,7 +132,8 @@ pub enum ClientEvent {
 }
 
 impl XdgClient {
-    /// Discover globals on an explicit test socket and request the initial configure.
+    /// Discover globals on an explicit test socket and request the initial
+    /// configure.
     pub fn connect(socket: &Path, title: &str) -> io::Result<Self> {
         let client = Self::create(socket, title)?;
         client.surface.commit();
@@ -132,8 +141,9 @@ impl XdgClient {
         Ok(client)
     }
 
-    /// Deliberately violate the initial XDG handshake on a disposable connection.
-    /// Return the server's offending interface and error code, not an I/O failure.
+    /// Deliberately violate the initial XDG handshake on a disposable
+    /// connection. Return the server's offending interface and error code, not
+    /// an I/O failure.
     pub fn initial_buffer_error(socket: &Path) -> io::Result<(String, u32)> {
         let mut client = Self::create(socket, "unconfigured")?;
         let buffer = client.buffer(16, 16)?;
@@ -149,7 +159,8 @@ impl XdgClient {
     }
 
     fn create(socket: &Path, title: &str) -> io::Result<Self> {
-        // Fit set_title in a 4096-byte message including header, string length and NUL.
+        // Fit set_title in a 4096-byte message including header, string length
+        // and NUL.
         if title.len() > 4096 - 8 - 4 - 1 || title.contains('\0') {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -208,7 +219,8 @@ impl XdgClient {
         true
     }
 
-    /// Bind additional protocols on this client's connection using their own event queue.
+    /// Bind additional protocols on this client's connection using their own
+    /// event queue.
     pub fn connection(&self) -> &Connection {
         &self.connection
     }
@@ -222,7 +234,8 @@ impl XdgClient {
         self.toplevel.set_app_id(id.to_owned());
     }
 
-    /// Borrow the shell and parent role for another toplevel on this connection.
+    /// Borrow the shell and parent role for another toplevel on this
+    /// connection.
     pub fn shell(&self) -> (&xdg_wm_base::XdgWmBase, &xdg_toplevel::XdgToplevel) {
         (&self.wm, &self.toplevel)
     }
@@ -245,7 +258,8 @@ impl XdgClient {
         Ok(&self.window.events)
     }
 
-    /// Collect server events without acknowledging any configure. Blocks through a display sync.
+    /// Collect server events without acknowledging any configure. Blocks
+    /// through a display sync.
     pub fn roundtrip(&mut self) -> io::Result<&[ClientEvent]> {
         self.window
             .sync(&self.connection.display(), &mut self.queue)?;
@@ -253,7 +267,8 @@ impl XdgClient {
     }
 
     /// Acknowledge the newest configure and commit a fresh black XRGB buffer.
-    /// Returns its release ID. Reject pre-configure commits and invalid SHM dimensions.
+    /// Returns its release ID. Reject pre-configure commits and invalid SHM
+    /// dimensions.
     pub fn commit(&mut self, width: i32, height: i32) -> io::Result<u64> {
         if !self.window.configured && self.window.pending.is_none() {
             return Err(io::Error::new(
@@ -298,7 +313,8 @@ impl XdgClient {
         })
     }
 
-    /// Destroy the role before the surface, collecting final releases through a display sync.
+    /// Destroy the role before the surface, collecting final releases through a
+    /// display sync.
     pub fn close(mut self) -> io::Result<Vec<ClientEvent>> {
         self.window.children.destroy();
         self.toplevel.destroy();

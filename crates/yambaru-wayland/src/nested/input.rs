@@ -162,7 +162,8 @@ impl Dispatch<wl_seat::WlSeat, ()> for State {
 
 fn keymap(file: File, size: u32, version: u32) -> io::Result<String> {
     // Bound parent-controlled allocations. Positional I/O also rejects a
-    // non-seekable descriptor instead of waiting for input on the session thread.
+    // non-seekable descriptor instead of waiting for input on the session
+    // thread.
     if !(1..=16 * 1024 * 1024).contains(&size) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,

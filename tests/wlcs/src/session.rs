@@ -1,8 +1,10 @@
-use std::io;
-use std::os::unix::net::UnixStream;
-use std::sync::mpsc;
-use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::{
+    io,
+    os::unix::net::UnixStream,
+    sync::mpsc,
+    thread::{self, JoinHandle},
+    time::{Duration, Instant},
+};
 
 use async_channel::{Receiver, Sender};
 use yambaru::{Driver, next};

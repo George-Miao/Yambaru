@@ -1,12 +1,15 @@
 mod offscreen;
 
-use std::env;
-use std::error::Error;
-use std::io::{self, Write};
-use std::path::Path;
-use std::process::{Command, ExitCode, Output};
+use std::{
+    env,
+    error::Error,
+    io::{self, Write},
+    path::Path,
+    process::{Command, ExitCode, Output},
+};
 
-const USAGE: &str = "Usage: cargo xtask verify S00|S01|S02|S03|S04 | cargo xtask headless | cargo xtask offscreen | cargo xtask replay <trace>";
+const USAGE: &str = "Usage: cargo xtask verify S00|S01|S02|S03|S04 | cargo xtask headless | cargo \
+                     xtask offscreen | cargo xtask replay <trace>";
 
 type Result<T, E = Box<dyn Error>> = std::result::Result<T, E>;
 

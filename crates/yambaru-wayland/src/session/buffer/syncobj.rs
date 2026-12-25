@@ -1,11 +1,13 @@
 //! Sync points are pending only until an actual wl_surface.commit. Neither
 //! object destruction nor a later parent commit may change an admitted pair.
 
-use std::cell::RefCell;
-use std::collections::HashMap;
-use std::io;
-use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
-use std::rc::Rc;
+use std::{
+    cell::RefCell,
+    collections::HashMap,
+    io,
+    os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd},
+    rc::Rc,
+};
 
 use smithay::wayland::compositor::{BufferAssignment, SurfaceData, with_states};
 use wayland_protocols::wp::linux_drm_syncobj::v1::server::{
@@ -15,10 +17,10 @@ use wayland_protocols::wp::linux_drm_syncobj::v1::server::{
         self as timeline, WpLinuxDrmSyncobjTimelineV1 as ResourceTimeline,
     },
 };
-use wayland_server::backend::{ClientId, GlobalId, ObjectId};
-use wayland_server::protocol::wl_surface::WlSurface;
 use wayland_server::{
     Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, Resource, Weak,
+    backend::{ClientId, GlobalId, ObjectId},
+    protocol::wl_surface::WlSurface,
 };
 use yambaru_render::lease::{Point, Timeline};
 
@@ -199,7 +201,8 @@ impl Dispatch<ResourceTimeline, ()> for State {
         _: &DisplayHandle,
         _: &mut DataInit<'_, Self>,
     ) {
-        // Only request is destroy, handled for both request and disconnect below.
+        // Only request is destroy, handled for both request and disconnect
+        // below.
     }
 
     fn destroyed(state: &mut Self, _: ClientId, timeline: &ResourceTimeline, _: &()) {
@@ -284,7 +287,7 @@ pub(super) fn take(
         return Ok(None);
     };
     let error = match (assignment, pending.acquire.take(), pending.release.take()) {
-        (Some(BufferAssignment::NewBuffer(buffer)), _, _)
+        (Some(BufferAssignment::NewBuffer(buffer)), ..)
             if buffer.data::<Option<Dma>>().is_none() =>
         {
             Error::UnsupportedBuffer

@@ -1,5 +1,4 @@
-use std::io;
-use std::time::Instant;
+use std::{io, time::Instant};
 
 use wayland_client::protocol::wl_data_source::Event as Notification;
 
@@ -57,8 +56,7 @@ impl<T: Eq + Clone> Source<T> {
 
 #[cfg(test)]
 mod tests {
-    use std::fs::File;
-    use std::io::Read;
+    use std::{fs::File, io::Read};
 
     use rustix::pipe::pipe;
 

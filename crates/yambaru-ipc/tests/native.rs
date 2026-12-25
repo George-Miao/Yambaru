@@ -1,18 +1,21 @@
-use std::cell::{Cell, RefCell};
-use std::fs::Permissions;
-use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
-use std::time::Duration;
+use std::{
+    cell::{Cell, RefCell},
+    fs::Permissions,
+    os::unix::fs::PermissionsExt,
+    path::Path,
+    time::Duration,
+};
 
-use compio::runtime::Runtime;
-use compio::time::timeout;
+use compio::{runtime::Runtime, time::timeout};
 use futures_channel::oneshot;
 use futures_util::future::join;
-use yambaru_ipc::native::{
-    Acceleration, Encoding, Format, MAX_OUTPUTS, Output, Pad, Report, ResolutionSource, Seat,
-    Signal, SignalFailure, SignalPolicy,
+use yambaru_ipc::{
+    Client, Command, Failure, Outcome, Reply, Request, Server,
+    native::{
+        Acceleration, Encoding, Format, MAX_OUTPUTS, Output, Pad, Report, ResolutionSource, Seat,
+        Signal, SignalFailure, SignalPolicy,
+    },
 };
-use yambaru_ipc::{Client, Command, Failure, Outcome, Reply, Request, Server};
 
 async fn query(path: &Path, command: Command, revision: u64) -> Reply {
     let mut request = Request::new(1, command);

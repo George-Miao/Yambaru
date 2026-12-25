@@ -1,7 +1,8 @@
 use yambaru_wayland::Trackpad;
 
-// Reference displacements in pixels, evaluated with 80-digit decimal arithmetic.
-// A relative tolerance keeps even sub-count deltas distinguishable from zero.
+// Reference displacements in pixels, evaluated with 80-digit decimal
+// arithmetic. A relative tolerance keeps even sub-count deltas distinguishable
+// from zero.
 fn close(actual: f64, expected: f64) {
     assert!(
         (actual - expected).abs() <= expected.abs() * 1e-12,
@@ -20,7 +21,8 @@ fn tiny_motion_survives_rest_and_slow_tracking() {
 #[test]
 fn both_tangent_joins_and_square_root_tail() {
     // 6.7 ms at 1016 counts/inch. Sample each join at x - 0.01, x and x + 0.01,
-    // then x = 100. The golden tail uses sqrt(a*x + b) fitted at the second join.
+    // then x = 100. The golden tail uses sqrt(a*x + b) fitted at the second
+    // join.
     let mut pad = Trackpad::new(40.0).unwrap();
     pad.motion(0, 0.0, 0.0);
     let mut time = 0;

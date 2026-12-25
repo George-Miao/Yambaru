@@ -1,6 +1,8 @@
-use std::fs::File;
-use std::io;
-use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd};
+use std::{
+    fs::File,
+    io,
+    os::fd::{AsRawFd, BorrowedFd, FromRawFd},
+};
 
 use memmap2::{Mmap, MmapOptions, MmapRaw};
 

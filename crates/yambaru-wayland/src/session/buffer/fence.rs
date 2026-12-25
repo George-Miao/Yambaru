@@ -13,9 +13,9 @@ use wayland_protocols::wp::linux_explicit_synchronization::zv1::server::{
         Error, Request, ZwpLinuxSurfaceSynchronizationV1 as Sync,
     },
 };
-use wayland_server::protocol::wl_surface::WlSurface;
 use wayland_server::{
     Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, Resource, Weak,
+    protocol::wl_surface::WlSurface,
 };
 use yambaru_render::lease::SyncFile;
 

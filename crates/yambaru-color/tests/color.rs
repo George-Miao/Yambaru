@@ -1,5 +1,7 @@
-use naga::back::spv;
-use naga::valid::{Capabilities, ValidationFlags, Validator};
+use naga::{
+    back::spv,
+    valid::{Capabilities, ValidationFlags, Validator},
+};
 use yambaru_color::{InvalidTarget, Target, WGSL};
 
 #[test]

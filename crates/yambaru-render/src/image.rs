@@ -2,10 +2,7 @@ use std::{cell::Cell, fmt, ptr, rc::Rc};
 
 use ash::vk;
 
-use crate::device::Gpu;
-use crate::dmabuf::Allocation;
-use crate::lease::Read;
-use crate::{Error, Format, Layout, Renderer};
+use crate::{Error, Format, Layout, Renderer, device::Gpu, dmabuf::Allocation, lease::Read};
 
 pub(crate) const HOST: vk::MemoryPropertyFlags = vk::MemoryPropertyFlags::from_raw(
     vk::MemoryPropertyFlags::HOST_VISIBLE.as_raw()
@@ -53,7 +50,8 @@ impl Image {
         let raw = &gpu.raw;
         let size = [info.extent.width, info.extent.height];
         gpu.check_size(size)?;
-        // SAFETY: Callers use a supported format, single mip/layer and checked extent.
+        // SAFETY: Callers use a supported format, single mip/layer and checked
+        // extent.
         let handle = unsafe { raw.create_image(info, None)? };
         let mut image = Self {
             gpu: Rc::clone(gpu),
@@ -74,8 +72,8 @@ impl Image {
         if opaque {
             view = view.components(vk::ComponentMapping::default().a(vk::ComponentSwizzle::ONE));
         }
-        // SAFETY: The allocator uses this image's requirements. Only the sampled
-        // XRGB view needs a non-identity component mapping.
+        // SAFETY: The allocator uses this image's requirements. Only the
+        // sampled XRGB view needs a non-identity component mapping.
         unsafe {
             raw.bind_image_memory(handle, image.memory, 0)?;
             image.view = raw.create_image_view(&view, None)?;
@@ -199,7 +197,8 @@ impl Drop for Source {
         let gpu = &self.image.gpu;
         if let Backing::DmaBuf { allocation, .. } = self.backing {
             // No live texture or submission remains. Remove before dropping
-            // the read, whose release callback may immediately reuse the buffer.
+            // the read, whose release callback may immediately reuse the
+            // buffer.
             gpu.imports
                 .as_ref()
                 .expect("imported image")
@@ -237,9 +236,10 @@ impl Renderer {
         })?;
         let subresource = vk::ImageSubresource::default().aspect_mask(vk::ImageAspectFlags::COLOR);
         let [width, height] = layout.size.map(|v| v as usize);
-        // SAFETY: The fresh linear image is not yet visible to the queue. Vulkan
-        // gives the destination offset and pitch in this coherent mapping. The
-        // checked source contains every visible row, even if the last is unpadded.
+        // SAFETY: The fresh linear image is not yet visible to the queue.
+        // Vulkan gives the destination offset and pitch in this coherent
+        // mapping. The checked source contains every visible row, even if the
+        // last is unpadded.
         unsafe {
             let plane = gpu
                 .raw

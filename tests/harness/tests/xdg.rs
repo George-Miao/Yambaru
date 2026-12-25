@@ -1,7 +1,8 @@
-use std::env;
-use std::io;
-use std::path::Path;
-use std::time::{Duration, Instant};
+use std::{
+    env, io,
+    path::Path,
+    time::{Duration, Instant},
+};
 
 use yambaru_harness::{ClientEvent, XdgClient};
 

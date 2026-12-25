@@ -1,10 +1,12 @@
-use std::thread;
-use std::time::{Duration, Instant};
+use std::{
+    thread,
+    time::{Duration, Instant},
+};
 
 use yambaru_color::{Alpha, Color, Target as Output};
-use yambaru_render::effects::{Panel, Privacy, Program};
 use yambaru_render::{
     Draw, DrmNode, Error, Format, Frame, Layout, Plan, Renderer, Target, Texture, Transform,
+    effects::{Panel, Privacy, Program},
 };
 
 fn renderer() -> Renderer {

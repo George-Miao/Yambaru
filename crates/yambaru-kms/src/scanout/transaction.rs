@@ -1,5 +1,4 @@
-use std::cell::Cell;
-use std::time::Duration;
+use std::{cell::Cell, time::Duration};
 
 use drm::control::{AtomicCommitFlags as Flags, connector::Interface};
 use rustix::io::Errno;
@@ -112,7 +111,8 @@ fn pq10_and_both_enospc_paths_submit_whole_verified_frames() {
         ));
 
         // The same transaction builder drives activation and, when necessary,
-        // restoration. Only the DRM I/O boundary is under deterministic control.
+        // restoration. Only the DRM I/O boundary is under deterministic
+        // control.
         let mut next_fb = 60;
         for hdr in [true, false] {
             let encoding = if hdr { Encoding::Pq } else { Encoding::Sdr };

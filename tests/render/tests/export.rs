@@ -1,8 +1,6 @@
 pub mod client;
 
-use std::env;
-use std::io;
-use std::path::PathBuf;
+use std::{env, io, path::PathBuf};
 
 use client::{Client, Event};
 

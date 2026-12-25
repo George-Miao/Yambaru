@@ -1,4 +1,5 @@
-//! Single-threaded libseat, DRM hotplug and atomic SDR/HDR presentation on Compio.
+//! Single-threaded libseat, DRM hotplug and atomic SDR/HDR presentation on
+//! Compio.
 //!
 //! Dispatch once at startup, then after each readiness wake. One [`Display`]
 //! owns all dispatch; pass only [`Devices`] to libinput. Drop libinput before

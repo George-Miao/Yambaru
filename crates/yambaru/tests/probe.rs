@@ -1,8 +1,12 @@
-use std::io::Read;
-use std::os::fd::OwnedFd;
-use std::os::unix::net::{UnixListener, UnixStream};
-use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::{
+    io::Read,
+    os::{
+        fd::OwnedFd,
+        unix::net::{UnixListener, UnixStream},
+    },
+    process::{Command, Stdio},
+    time::Duration,
+};
 
 fn probe() -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_yambaru"));

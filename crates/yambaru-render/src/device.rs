@@ -74,7 +74,8 @@ impl Instance {
 
 impl Drop for Instance {
     fn drop(&mut self) {
-        // SAFETY: Gpu destroys its only device first, including on initialization failure.
+        // SAFETY: Gpu destroys its only device first, including on
+        // initialization failure.
         unsafe { self.0.destroy_instance(None) };
     }
 }
@@ -160,9 +161,11 @@ impl Gpu {
     pub fn new(node: Option<DrmNode>) -> Result<Self, Error> {
         let instance = Instance::new()?;
         let vk = &instance.0;
-        // SAFETY: Physical device handles remain valid for this instance's lifetime.
+        // SAFETY: Physical device handles remain valid for this instance's
+        // lifetime.
         for physical in unsafe { vk.enumerate_physical_devices()? } {
-            // SAFETY: Queries use the enumerated device and local output storage.
+            // SAFETY: Queries use the enumerated device and local output
+            // storage.
             let (props, families, extensions) = unsafe {
                 (
                     vk.get_physical_device_properties(physical),
@@ -252,7 +255,8 @@ impl Gpu {
                 vk.get_physical_device_external_semaphore_properties(physical, &query, &mut export)
             };
             // Lavapipe exports SYNC_FD by draining its device. Keep software
-            // drivers on nonblocking fence polling even if export is advertised.
+            // drivers on nonblocking fence polling even if export is
+            // advertised.
             let can_export = props.device_type != vk::PhysicalDeviceType::CPU
                 && supports(khr::external_semaphore_fd::NAME)
                 && export
@@ -272,7 +276,8 @@ impl Gpu {
                 .enabled_extension_names(&names)
                 .push_next(&mut dynamic)
                 .push_next(&mut timeline);
-            // SAFETY: Only supported features, extensions and one advertised queue requested.
+            // SAFETY: Only supported features, extensions and one advertised
+            // queue requested.
             let raw = unsafe { vk.create_device(physical, &info, None)? };
             // SAFETY: The requested queue is at index zero in this family.
             let queue = unsafe { raw.get_device_queue(family, 0) };
@@ -306,7 +311,8 @@ impl Gpu {
                 let mut kind = vk::SemaphoreTypeCreateInfo::default()
                     .semaphore_type(vk::SemaphoreType::TIMELINE);
                 let info = vk::SemaphoreCreateInfo::default().push_next(&mut kind);
-                // SAFETY: DMA-BUF support requires the enabled timeline feature.
+                // SAFETY: DMA-BUF support requires the enabled timeline
+                // feature.
                 gpu.ownership = unsafe { gpu.raw.create_semaphore(&info, None)? };
             }
             gpu.pipeline.init(&gpu.raw, output.rgb10.is_some())?;
@@ -383,8 +389,9 @@ impl Gpu {
                         .contains(flags)
             })
             .ok_or(Error::NoMemoryType)?;
-        // SAFETY: Size and type mask are from this resource's requirements; import
-        // callers also intersect the FD memory mask and own the FD until success.
+        // SAFETY: Size and type mask are from this resource's requirements;
+        // import callers also intersect the FD memory mask and own the FD until
+        // success.
         let memory = unsafe {
             self.raw
                 .allocate_memory(&info.memory_type_index(index), None)?
@@ -395,7 +402,8 @@ impl Gpu {
 
     pub fn free(&self, memory: vk::DeviceMemory) {
         if memory != vk::DeviceMemory::null() {
-            // SAFETY: Only called by the owner after its image/buffer was destroyed.
+            // SAFETY: Only called by the owner after its image/buffer was
+            // destroyed.
             unsafe { self.raw.free_memory(memory, None) };
             self.allocated.set(self.allocated.get() - 1);
         }
@@ -405,7 +413,8 @@ impl Gpu {
 impl Drop for Gpu {
     fn drop(&mut self) {
         self.pipeline.destroy(&self.raw);
-        // SAFETY: All GPU resources own this device through Rc and the queue was drained.
+        // SAFETY: All GPU resources own this device through Rc and the queue
+        // was drained.
         unsafe {
             self.raw.destroy_semaphore(self.ownership, None);
             self.raw.destroy_device(None);

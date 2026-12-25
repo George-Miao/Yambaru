@@ -1,14 +1,19 @@
 //! The seat and scanout share one owner. Dispatch every source each turn:
-//! libinput can have queued work even after its descriptor stops being readable.
+//! libinput can have queued work even after its descriptor stops being
+//! readable.
 
-use std::io;
-use std::rc::Rc;
-use std::task::{Context, Poll};
+use std::{
+    io,
+    rc::Rc,
+    task::{Context, Poll},
+};
 
-use smithay::backend::renderer::pixman::PixmanRenderer;
-use smithay::output::{Mode, Output, PhysicalProperties, Subpixel};
-use smithay::wayland::pointer_gestures::PointerGesturesState;
-use smithay::reexports::wayland_protocols::wp::presentation_time::server::wp_presentation_feedback::Kind;
+use smithay::{
+    backend::renderer::pixman::PixmanRenderer,
+    output::{Mode, Output, PhysicalProperties, Subpixel},
+    reexports::wayland_protocols::wp::presentation_time::server::wp_presentation_feedback::Kind,
+    wayland::pointer_gestures::PointerGesturesState,
+};
 use yambaru_color::Target as Destination;
 use yambaru_kms::{Display, Encoding, Event, OutputId, SignalFailure, SignalState};
 use yambaru_render::{DrmNode, Frame, Renderer};

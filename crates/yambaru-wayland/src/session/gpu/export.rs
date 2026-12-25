@@ -1,8 +1,7 @@
 //! A separate, request-only destination. The display's accepted frame, input
 //! snapshot, callback watermarks and presentation requests are never consumed.
 
-use std::io;
-use std::time::Instant;
+use std::{io, time::Instant};
 
 use yambaru_render::{Error, Frame, Target, Texture, lease};
 

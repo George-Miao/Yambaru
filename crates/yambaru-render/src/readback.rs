@@ -2,9 +2,11 @@ use std::{ptr, rc::Rc, slice};
 
 use ash::vk;
 
-use crate::Error;
-use crate::device::Gpu;
-use crate::image::{HOST, Image};
+use crate::{
+    Error,
+    device::Gpu,
+    image::{HOST, Image},
+};
 
 pub(crate) struct Readback<T> {
     gpu: Rc<Gpu>,
@@ -39,7 +41,8 @@ impl<T> Readback<T> {
             req.memory_type_bits,
             HOST,
         )?;
-        // SAFETY: Matching host-visible, coherent storage at aligned offset zero.
+        // SAFETY: Matching host-visible, coherent storage at aligned offset
+        // zero.
         unsafe {
             gpu.raw.bind_buffer_memory(buffer, result.memory, 0)?;
             result.map = gpu
@@ -88,7 +91,8 @@ impl<T> Readback<T> {
             .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
             .dst_access_mask(vk::AccessFlags::HOST_READ);
         // SAFETY: Rendering ended; the image and matching tightly packed buffer
-        // are exclusively owned by this frame through completion of the transfer.
+        // are exclusively owned by this frame through completion of the
+        // transfer.
         unsafe {
             raw.cmd_pipeline_barrier(
                 cmd,
@@ -124,7 +128,8 @@ impl<T> Readback<T> {
 
 impl<T> Drop for Readback<T> {
     fn drop(&mut self) {
-        // SAFETY: No pending copies or frame views remain. Freeing automatically unmaps.
+        // SAFETY: No pending copies or frame views remain. Freeing
+        // automatically unmaps.
         unsafe { self.gpu.raw.destroy_buffer(self.buffer, None) };
         self.gpu.free(self.memory);
     }

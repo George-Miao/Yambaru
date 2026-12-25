@@ -1,9 +1,11 @@
 use ash::vk::{self, AccessFlags as Access, ImageLayout as Layout, PipelineStageFlags as Stage};
 
-use crate::frame::Slot;
-use crate::image::{Backing, Image, Source};
-use crate::passes::{Layer, Scene};
-use crate::{Error, Format, Texture};
+use crate::{
+    Error, Format, Texture,
+    frame::Slot,
+    image::{Backing, Image, Source},
+    passes::{Layer, Scene},
+};
 
 impl Source {
     fn acquire(&self, cmd: vk::CommandBuffer) {
@@ -25,7 +27,8 @@ impl Source {
         };
         // SAFETY: Once per distinct source per command buffer. A successful SHM
         // submission permanently transitions the image; external images arrive
-        // acquired from the producer in GENERAL and are returned after this pass.
+        // acquired from the producer in GENERAL and are returned after this
+        // pass.
         unsafe {
             gpu.raw.cmd_pipeline_barrier(
                 cmd,
@@ -180,7 +183,8 @@ impl Slot {
         let rect = vk::Rect2D::default().extent(vk::Extent2D { width, height });
         // Only the panel resumes earlier contents. Other passes overwrite
         // every pixel. Include fragment reads even when discarding the old
-        // layout: the vertical blur reuses the reduction image horizontally read.
+        // layout: the vertical blur reuses the reduction image horizontally
+        // read.
         let old = if load == vk::AttachmentLoadOp::LOAD {
             Layout::SHADER_READ_ONLY_OPTIMAL
         } else {

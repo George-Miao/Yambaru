@@ -1,8 +1,9 @@
-use std::fs::Permissions;
-use std::future::pending;
-use std::io::Write;
-use std::os::unix::fs::PermissionsExt;
-use std::os::unix::net;
+use std::{
+    fs::Permissions,
+    future::pending,
+    io::Write,
+    os::unix::{fs::PermissionsExt, net},
+};
 
 use compio::runtime::{Runtime, spawn};
 use futures_channel::oneshot;

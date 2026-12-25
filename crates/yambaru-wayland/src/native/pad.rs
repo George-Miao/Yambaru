@@ -1,11 +1,8 @@
-use std::collections::BTreeMap;
-use std::ffi::OsStr;
-use std::num::NonZeroU32;
+use std::{collections::BTreeMap, ffi::OsStr, num::NonZeroU32};
 
 use input::{AsRaw, Device, ThreeFingerDragState, ffi};
 
-use super::devices::Resolution;
-use super::seat::Seat;
+use super::{devices::Resolution, seat::Seat};
 use crate::{Trackpad, TrackpadError};
 
 #[derive(Clone, Copy, Debug, PartialEq)]

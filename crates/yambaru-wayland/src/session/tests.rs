@@ -1,18 +1,18 @@
-use std::cell::Cell;
-use std::fs::File;
-use std::io::Write;
-use std::os::fd::AsFd;
-use std::os::unix::net::UnixStream;
-use std::rc::Rc;
-use std::time::{Duration, Instant};
-
-use compio::runtime::Runtime;
-use compio::time::timeout;
-use smithay::reexports::wayland_server::ListeningSocket;
-use wayland_client::protocol::{
-    wl_buffer, wl_compositor, wl_registry, wl_shm, wl_shm_pool, wl_surface,
+use std::{
+    cell::Cell,
+    fs::File,
+    io::Write,
+    os::{fd::AsFd, unix::net::UnixStream},
+    rc::Rc,
+    time::{Duration, Instant},
 };
-use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, delegate_noop};
+
+use compio::{runtime::Runtime, time::timeout};
+use smithay::reexports::wayland_server::ListeningSocket;
+use wayland_client::{
+    Connection, Dispatch, EventQueue, Proxy, QueueHandle, delegate_noop,
+    protocol::{wl_buffer, wl_compositor, wl_registry, wl_shm, wl_shm_pool, wl_surface},
+};
 use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
 
 use super::{Session, Target, TestInput};
@@ -293,7 +293,7 @@ fn truncated_shm_disconnects_only_the_offending_client() {
     let mut session = Session::new(listener, Target::Headless, || {}).unwrap();
     let file = tempfile::tempfile().unwrap();
     file.set_len(12).unwrap();
-    let (conn, queue, _, _) = attach(&mut session, &file);
+    let (conn, queue, ..) = attach(&mut session, &file);
     let _ = queue.prepare_read().unwrap().read();
     assert_eq!(
         conn.protocol_error().unwrap().code,

@@ -1,13 +1,17 @@
-use std::cell::RefCell;
-use std::rc::Rc;
-use std::time::Duration;
+use std::{cell::RefCell, rc::Rc, time::Duration};
 
-use smithay::output::Output;
-use smithay::reexports::wayland_protocols::wp::presentation_time::server::wp_presentation_feedback::Kind;
-use smithay::reexports::wayland_server::DisplayHandle;
-use smithay::utils::{ClockSource, Monotonic};
-use smithay::wayland::compositor::SurfaceData;
-use smithay::wayland::presentation::{PresentationFeedbackCachedState, PresentationState, Refresh};
+use smithay::{
+    output::Output,
+    reexports::{
+        wayland_protocols::wp::presentation_time::server::wp_presentation_feedback::Kind,
+        wayland_server::DisplayHandle,
+    },
+    utils::{ClockSource, Monotonic},
+    wayland::{
+        compositor::SurfaceData,
+        presentation::{PresentationFeedbackCachedState, PresentationState, Refresh},
+    },
+};
 
 use super::super::State;
 
