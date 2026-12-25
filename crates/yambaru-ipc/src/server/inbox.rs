@@ -3,7 +3,8 @@ use std::collections::VecDeque;
 
 use futures_channel::oneshot;
 
-use crate::{Failure, Handle, Reply, Request, Source};
+use crate::native::Report;
+use crate::{Command, Failure, Handle, Outcome, Reply, Request, Source};
 
 pub(super) struct Inbox<'a> {
     handle: &'a Handle,
@@ -39,12 +40,12 @@ impl<'a> Inbox<'a> {
     }
 
     // Return true only if another turn is needed, without waiting for I/O.
-    pub fn dispatch(&self, limit: usize) -> bool {
+    pub fn dispatch(&self, limit: usize, sample: Option<&dyn Fn() -> Report>) -> bool {
         for _ in 0..limit {
             let Some(pending) = self.queue.borrow_mut().pop_front() else {
                 return false;
             };
-            pending.resolve();
+            pending.resolve(sample);
         }
         !self.queue.borrow().is_empty()
     }
@@ -62,7 +63,7 @@ struct Pending<'a> {
 }
 
 impl Pending<'_> {
-    fn resolve(mut self) {
+    fn resolve(mut self, sample: Option<&dyn Fn() -> Report>) {
         if self
             .reply
             .as_ref()
@@ -70,7 +71,18 @@ impl Pending<'_> {
         {
             return;
         }
-        let reply = self.handle.reduce(self.request, self.source);
+        let mut reply = self.handle.reduce(self.request, self.source);
+        if self.request.command == Command::Snapshot
+            && matches!(reply.result, Outcome::Snapshot(_))
+            && let Some(sample) = sample
+        {
+            let report = sample();
+            if report.fits() {
+                reply.native = Some(Box::new(report));
+            } else {
+                reply = Reply::error(self.request.id, Failure::Exhausted);
+            }
+        }
         let _ = self.reply.take().expect("one reserved reply").send(reply);
     }
 }
@@ -96,7 +108,7 @@ mod tests {
     use futures_util::poll;
 
     use super::*;
-    use crate::{Command, Outcome, Stats};
+    use crate::Stats;
 
     #[test]
     fn one_slot_preserves_its_reply_and_settles_abandoned_and_shutdown_requests() {
@@ -117,11 +129,11 @@ mod tests {
                 assert!(poll!(lost.as_mut()).is_pending());
                 assert_eq!(request(2).await, Reply::error(2, Failure::Busy));
             }
-            inbox.dispatch(1);
+            inbox.dispatch(1, None);
             assert_eq!(handle.snapshot().revision, 0);
             let mut live = pin!(request(3));
             assert!(poll!(live.as_mut()).is_pending());
-            inbox.dispatch(1);
+            inbox.dispatch(1, None);
             let reply = live.await;
             assert_eq!(reply.id, 3);
             assert!(matches!(reply.result, Outcome::Applied(change) if change.state.revision == 1));

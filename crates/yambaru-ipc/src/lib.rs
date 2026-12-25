@@ -5,6 +5,7 @@
 
 mod client;
 mod endpoint;
+pub mod native;
 mod protocol;
 mod server;
 mod session;

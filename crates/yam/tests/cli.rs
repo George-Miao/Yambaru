@@ -1,6 +1,7 @@
 use std::fs::Permissions;
 use std::io::{BufRead, BufReader};
 use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::Duration;
@@ -9,7 +10,37 @@ use compio::runtime::Runtime;
 use compio::time::timeout;
 use futures_channel::oneshot;
 use serde_json::Value;
-use yambaru_ipc::Server;
+use yambaru_ipc::native::{Acceleration, Output, Pad, Report, ResolutionSource, Seat};
+use yambaru_ipc::{Server, Stats};
+
+fn start(
+    socket: &Path,
+    native: Option<Report>,
+) -> (oneshot::Sender<()>, std::thread::JoinHandle<Stats>) {
+    let (ready, bound) = mpsc::channel();
+    let (stop, shutdown) = oneshot::channel();
+    let path = socket.to_owned();
+    let server = std::thread::spawn(move || {
+        Runtime::new().unwrap().block_on(async move {
+            let server = Server::bind_at(path).unwrap();
+            let handle = server.handle();
+            ready.send(()).unwrap();
+            let run = async {
+                let stop = async {
+                    let _ = shutdown.await;
+                };
+                match native {
+                    Some(report) => server.run_native(stop, || report.clone()).await,
+                    None => server.run(stop).await,
+                }
+            };
+            timeout(Duration::from_secs(5), run).await.unwrap().unwrap();
+            handle.stats()
+        })
+    });
+    bound.recv().unwrap();
+    (stop, server)
+}
 
 #[test]
 fn cli_reports_remote_results_and_flushes_live_subscription_lines() {
@@ -18,22 +49,7 @@ fn cli_reports_remote_results_and_flushes_live_subscription_lines() {
         .tempdir()
         .unwrap();
     let socket = dir.path().join("yambaru.sock");
-    let (ready, bound) = mpsc::channel();
-    let (stop, shutdown) = oneshot::channel();
-    let path = socket.clone();
-    let server = std::thread::spawn(move || {
-        Runtime::new().unwrap().block_on(async move {
-            let server = Server::bind_at(path).unwrap();
-            let handle = server.handle();
-            ready.send(()).unwrap();
-            let run = server.run(async {
-                let _ = shutdown.await;
-            });
-            timeout(Duration::from_secs(5), run).await.unwrap().unwrap();
-            handle.stats()
-        })
-    });
-    bound.recv().unwrap();
+    let (stop, server) = start(&socket, None);
 
     let yam = |args: &[&str], success| -> Value {
         let output = Command::new(env!("CARGO_BIN_EXE_yam"))
@@ -71,10 +87,76 @@ fn cli_reports_remote_results_and_flushes_live_subscription_lines() {
     assert_eq!(stale["error"], "stale-revision");
     let snapshot = yam(&["snapshot"], true);
     assert_eq!(snapshot["epoch"], initial["epoch"]);
+    assert!(snapshot.get("native").is_none());
     assert_eq!(snapshot["revision"], 1);
     stop.send(()).unwrap();
     let stats = server.join().unwrap();
     assert!(subscriber.wait().unwrap().success());
     assert!(lines.next().is_none());
     assert_eq!((stats.admitted, stats.settled, stats.active), (5, 5, 0));
+}
+
+#[test]
+fn snapshot_exposes_the_current_native_sample_at_the_top_level() {
+    let dir = tempfile::Builder::new()
+        .permissions(Permissions::from_mode(0o700))
+        .tempdir()
+        .unwrap();
+    let socket = dir.path().join("yambaru.sock");
+    let report = Report {
+        active: true,
+        output: Some(Output {
+            generation: 2,
+            driver: "vkms".into(),
+            connector: "Virtual-1".into(),
+            width: 1280,
+            height: 720,
+            refresh_mhz: 60_000,
+            scale: 1.0,
+            presented_frame: Some(9),
+        }),
+        pads: vec![Pad {
+            id: 3,
+            name: "Internal touchpad".into(),
+            native_drag: true,
+            drag_requested: true,
+            tap: true,
+            tap_requested: true,
+            tap_drag: false,
+            drag_lock: false,
+            acceleration: Acceleration::Yambaru,
+            speed: 0.1,
+            resolution_x: Some(32),
+            resolution_source: ResolutionSource::Override,
+            fallback_reason: None,
+        }],
+        seat: Seat {
+            focus: Some(77),
+            presses: 1,
+            releases: 1,
+            last_press_us: Some(13_557),
+            first_motion_after_press_us: Some(13_557),
+            ..Seat::default()
+        },
+    };
+    let (stop, server) = start(&socket, Some(report));
+    let output = Command::new(env!("CARGO_BIN_EXE_yam"))
+        .arg("snapshot")
+        .env("YAMBARU_SOCKET", &socket)
+        .output()
+        .unwrap();
+    stop.send(()).unwrap();
+    server.join().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let snapshot: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(snapshot["type"], "snapshot");
+    let native = &snapshot["native"];
+    assert_eq!(native["output"]["presented_frame"], 9);
+    let pad = &native["pads"][0];
+    assert_eq!(pad["native_drag"], true);
+    assert_eq!(pad["acceleration"], "yambaru");
+    assert_eq!(pad["resolution_x"], 32);
+    assert_eq!(pad["resolution_source"], "override");
+    assert_eq!(native["seat"]["focus"], 77);
+    assert_eq!(native["seat"]["first_motion_after_press_us"], 13_557);
 }

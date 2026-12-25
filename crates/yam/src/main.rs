@@ -11,10 +11,10 @@ enum Yam {
     /// Report the server and protocol versions.
     Version,
 
-    /// Show the current state and revision.
+    /// Show policy state, revision and, on native sessions, a live device sample.
     Snapshot,
 
-    /// Stream a snapshot and ordered changes until disconnected.
+    /// Stream policy snapshots and ordered changes, excluding device samples.
     Subscribe,
 
     /// Increment the session test counter once.
