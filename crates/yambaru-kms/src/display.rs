@@ -8,9 +8,9 @@ use compio::runtime::fd::PollFd;
 use libseat::SeatEvent;
 use udev::{EventType, MonitorBuilder, MonitorSocket};
 
-use crate::card;
 use crate::scanout::{PresentError, Scanout};
 use crate::seat::{Devices, Seat};
+use crate::{FlipStamp, card};
 
 /// One live modeset. Pair the generation with the session epoch outside the process.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -35,6 +35,11 @@ impl OutputId {
 pub struct Output {
     pub id: OutputId,
     pub driver: String,
+    /// DRM primary major and minor, sampled from this generation's seat fd.
+    pub primary: (u32, u32),
+    /// The scanout device supports DRM syncobj timelines. Use `open_render`
+    /// to check for a usable matching render node before advertising support.
+    pub syncobj_timeline: bool,
     pub connector: String,
     pub edid: Option<Vec<u8>>,
     pub width: i32,
@@ -59,6 +64,7 @@ pub enum Event {
     Flipped {
         id: OutputId,
         frame: u64,
+        stamp: FlipStamp,
     },
 }
 
@@ -175,6 +181,18 @@ impl Display {
 
     pub fn devices(&self) -> Devices {
         self.seat.devices.clone()
+    }
+
+    /// Open a new unprivileged render file for explicit synchronization, never
+    /// a duplicate DRM master. `None` means no matching timeline-capable node.
+    /// Stop submissions on `Removed` and drop the fd after its consumers drain.
+    pub fn open_render(&self, id: OutputId) -> io::Result<Option<OwnedFd>> {
+        let scanout = self
+            .scanout
+            .as_ref()
+            .filter(|scanout| !self.lost && scanout.id() == id)
+            .ok_or(io::ErrorKind::NotFound)?;
+        scanout.open_render()
     }
 
     /// Poll only; release the borrow before dispatching any source.
