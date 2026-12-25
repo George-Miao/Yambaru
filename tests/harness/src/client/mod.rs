@@ -9,8 +9,8 @@ use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::fs::{MemfdFlags, memfd_create};
 use wayland_client::backend::WaylandError;
 use wayland_client::protocol::{
-    wl_buffer, wl_callback, wl_compositor, wl_display, wl_output, wl_registry, wl_seat, wl_shm,
-    wl_shm_pool, wl_subcompositor, wl_surface,
+    wl_buffer, wl_callback, wl_compositor, wl_display, wl_output, wl_registry, wl_shm, wl_shm_pool,
+    wl_subcompositor, wl_surface,
 };
 use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, delegate_noop};
 use wayland_protocols::wp::fractional_scale::v1::client::{
@@ -83,6 +83,23 @@ pub enum ClientEvent {
     PreferredScale(u32),
     KeyboardFocus(bool),
     PointerFocus(Option<Surface>),
+    /// Surface-local coordinates immediately following a pointer focus gain.
+    PointerEnter {
+        x: f64,
+        y: f64,
+    },
+    Button {
+        serial: u32,
+        time: u32,
+        button: u32,
+        pressed: bool,
+    },
+    Key {
+        serial: u32,
+        time: u32,
+        key: u32,
+        pressed: bool,
+    },
     Locked(bool),
     Motion {
         x: f64,
@@ -164,6 +181,23 @@ impl XdgClient {
             toplevel,
             buffer_id: 0,
         })
+    }
+
+    /// Bind additional protocols on this client's connection using their own event queue.
+    pub fn connection(&self) -> &Connection {
+        &self.connection
+    }
+
+    pub fn surface(&self) -> &wl_surface::WlSurface {
+        &self.surface
+    }
+
+    /// Dispatch only this window's queued events, without waiting for input.
+    /// Use after reading the socket shared with an extension queue.
+    pub fn dispatch_pending(&mut self) -> io::Result<&[ClientEvent]> {
+        self.window.events.clear();
+        self.window.dispatch_pending(&mut self.queue)?;
+        Ok(&self.window.events)
     }
 
     /// Wait for one batch of client events without acknowledging any configure.
@@ -271,6 +305,11 @@ impl Window {
         self.dispatch(queue, Instant::now() + SYNC_TIMEOUT, |window| window.synced)
     }
 
+    fn dispatch_pending(&mut self, queue: &mut EventQueue<Self>) -> io::Result<()> {
+        queue.dispatch_pending(self).map_err(io::Error::other)?;
+        queue.flush().map_err(io::Error::other)
+    }
+
     fn dispatch(
         &mut self,
         queue: &mut EventQueue<Self>,
@@ -281,8 +320,7 @@ impl Window {
             let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
                 return Err(io::ErrorKind::TimedOut.into());
             };
-            queue.dispatch_pending(self).map_err(io::Error::other)?;
-            queue.flush().map_err(io::Error::other)?;
+            self.dispatch_pending(queue)?;
             if ready(self) {
                 return Ok(());
             }
@@ -342,8 +380,8 @@ impl Dispatch<wl_registry::WlRegistry, ()> for Window {
                 "wl_output" => {
                     registry.bind::<wl_output::WlOutput, _, _>(name, version.min(4), qh, name);
                 }
-                "wl_seat" => {
-                    registry.bind::<wl_seat::WlSeat, _, _>(name, version.min(7), qh, ());
+                "wl_seat" if window.seat.proxy.is_none() => {
+                    window.seat.proxy = Some(registry.bind(name, version.min(7), qh, ()));
                 }
                 "zwp_relative_pointer_manager_v1" => {
                     window.seat.relative = Some(registry.bind(name, 1, qh, ()));
