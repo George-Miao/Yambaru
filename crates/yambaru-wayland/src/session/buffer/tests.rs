@@ -22,6 +22,15 @@ use wayland_protocols::wp::linux_drm_syncobj::v1::client::{
     wp_linux_drm_syncobj_surface_v1::WpLinuxDrmSyncobjSurfaceV1 as SyncSurface,
     wp_linux_drm_syncobj_timeline_v1::WpLinuxDrmSyncobjTimelineV1 as ClientTimeline,
 };
+use wayland_protocols::wp::linux_explicit_synchronization::zv1::client::{
+    zwp_linux_buffer_release_v1::{self as release, ZwpLinuxBufferReleaseV1 as Listener},
+    zwp_linux_explicit_synchronization_v1::{
+        self as fences, ZwpLinuxExplicitSynchronizationV1 as Fences,
+    },
+    zwp_linux_surface_synchronization_v1::{
+        Error as FenceError, ZwpLinuxSurfaceSynchronizationV1 as FenceSurface,
+    },
+};
 use wayland_protocols::wp::presentation_time::client::{wp_presentation, wp_presentation_feedback};
 use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_wm_base};
 use wayland_server::ListeningSocket;
@@ -42,6 +51,8 @@ struct Client {
     discarded: Vec<u32>,
     explicit: Option<Manager>,
     sync_global: Option<u32>,
+    fences: Option<Fences>,
+    immediate: Vec<u32>,
     formats: Vec<(u32, u32, u32)>,
     released: Vec<u32>,
     failed: usize,
@@ -72,6 +83,9 @@ impl Dispatch<wl_registry::WlRegistry, ()> for Client {
                 "wl_subcompositor" => state.sub = Some(registry.bind(name, 1, qh, ())),
                 "wl_shm" => state.shm = Some(registry.bind(name, 1, qh, ())),
                 "zwp_linux_dmabuf_v1" => state.dma = Some(registry.bind(name, 3, qh, ())),
+                "zwp_linux_explicit_synchronization_v1" => {
+                    state.fences = Some(registry.bind(name, 1, qh, ()));
+                }
                 "wp_linux_drm_syncobj_manager_v1" => {
                     state.sync_global = Some(name);
                     state.explicit = Some(registry.bind(name, 1, qh, ()))
@@ -85,6 +99,23 @@ impl Dispatch<wl_registry::WlRegistry, ()> for Client {
 
 delegate_noop!(Client: ignore xdg_wm_base::XdgWmBase);
 delegate_noop!(Client: ignore xdg_surface::XdgSurface);
+delegate_noop!(Client: ignore Fences);
+delegate_noop!(Client: ignore FenceSurface);
+
+impl Dispatch<Listener, u32> for Client {
+    fn event(
+        state: &mut Self,
+        _: &Listener,
+        event: release::Event,
+        id: &u32,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        assert!(matches!(event, release::Event::ImmediateRelease));
+        state.immediate.push(*id);
+    }
+}
+
 delegate_noop!(Client: ignore Manager);
 delegate_noop!(Client: ignore SyncSurface);
 delegate_noop!(Client: ignore ClientTimeline);
@@ -402,6 +433,7 @@ fn pixman_has_no_dma_or_explicit_sync_global() {
     let peer = Peer::new(false);
     assert!(peer.client.shm.is_some());
     assert!(peer.client.dma.is_none() && peer.client.explicit.is_none());
+    assert!(peer.client.fences.is_none());
 }
 
 #[test]
@@ -662,6 +694,143 @@ fn client_disconnect_during_copy_drains_without_retaining_a_surface() {
         assert_eq!(buffers.renderer().retire_copies(), 0);
         assert_eq!(buffers.deadline(), None);
     });
+}
+
+fn signaled_file() -> OwnedFd {
+    let device = open_timeline_device();
+    let handle = drm_ffi::syncobj::create(device.as_fd(), true)
+        .unwrap()
+        .handle;
+    let result = drm_ffi::syncobj::handle_to_fd(device.as_fd(), handle, true).unwrap();
+    // SAFETY: successful HANDLE_TO_FD transferred a new sync_file descriptor.
+    unsafe { OwnedFd::from_raw_fd(result.fd) }
+}
+
+#[test]
+#[ignore = "requires the isolated KVM timeline device and /dev/udmabuf"]
+fn file_releases_follow_commits_not_the_busy_period_or_extension() {
+    Runtime::new().unwrap().block_on(async {
+        let mut peer = Peer::new(true);
+        let acquire = signaled_file();
+        let child = peer.surface();
+        let parent = peer.surface();
+        let qh = peer.events.handle();
+        let _role = peer
+            .client
+            .sub
+            .as_ref()
+            .unwrap()
+            .get_subsurface(&child, &parent, &qh, ());
+        let manager = peer.client.fences.clone().unwrap();
+        let sync = manager.get_synchronization(&child, &qh, ());
+        let buffer = peer.dma(1);
+        sync.set_acquire_fence(acquire.as_fd());
+        sync.get_release(&qh, 1);
+        attach(&child, &buffer);
+        peer.turn();
+        assert!(peer.client.immediate.is_empty() && peer.client.released.is_empty());
+        sync.get_release(&qh, 2);
+        sync.destroy();
+        attach(&child, &buffer);
+        peer.turn();
+        assert_eq!(peer.client.immediate, [1]);
+        assert!(peer.client.released.is_empty());
+        parent.commit();
+        peer.turn();
+        timeout(Duration::from_secs(2), async {
+            while peer.current(&child).is_none() {
+                poll_fn(|cx| peer.session.state.buffers.poll_ready(cx))
+                    .await
+                    .unwrap();
+                peer.turn();
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(peer.client.immediate, [1, 2]);
+        assert_eq!(peer.client.released, [1]);
+
+        let sync = manager.get_synchronization(&child, &qh, ());
+        manager.destroy();
+        sync.set_acquire_fence(acquire.as_fd());
+        sync.get_release(&qh, 3);
+        attach(&child, &buffer);
+        sync.destroy();
+        buffer.destroy();
+        parent.commit();
+        let old = peer.current(&child).unwrap().commit;
+        peer.turn();
+        peer.wait_for_change(&child, old).await;
+        assert_eq!(peer.client.immediate, [1, 2, 3]);
+        assert_eq!(peer.client.released, [1]);
+    });
+}
+
+#[test]
+#[ignore = "requires isolated Lavapipe and KVM timeline device"]
+fn file_requests_validate_fences_surface_and_attachment_before_reading() {
+    let acquire = signaled_file();
+    for error in [
+        FenceError::InvalidFence,
+        FenceError::DuplicateFence,
+        FenceError::DuplicateRelease,
+        FenceError::NoSurface,
+        FenceError::NoBuffer,
+        FenceError::UnsupportedBuffer,
+    ] {
+        let mut peer = Peer::new(true);
+        let surface = peer.surface();
+        let qh = peer.events.handle();
+        let sync = peer
+            .client
+            .fences
+            .as_ref()
+            .unwrap()
+            .get_synchronization(&surface, &qh, ());
+        match error {
+            FenceError::InvalidFence => {
+                sync.set_acquire_fence(tempfile::tempfile().unwrap().as_fd())
+            }
+            FenceError::DuplicateFence => {
+                sync.set_acquire_fence(acquire.as_fd());
+                sync.set_acquire_fence(acquire.as_fd());
+            }
+            FenceError::DuplicateRelease => {
+                sync.get_release(&qh, 1);
+                sync.get_release(&qh, 2);
+            }
+            FenceError::NoSurface => {
+                surface.destroy();
+                sync.get_release(&qh, 3);
+            }
+            FenceError::NoBuffer => {
+                sync.get_release(&qh, 4);
+                surface.commit();
+            }
+            FenceError::UnsupportedBuffer => {
+                sync.set_acquire_fence(acquire.as_fd());
+                attach(&surface, &peer.shm(1, 4));
+            }
+            _ => unreachable!(),
+        }
+        let protocol = peer.protocol_error().unwrap();
+        assert_eq!(
+            (protocol.object_id, protocol.code),
+            (sync.id().protocol_id(), error as u32)
+        );
+    }
+    let mut peer = Peer::new(true);
+    let surface = peer.surface();
+    let manager = peer.client.fences.as_ref().unwrap();
+    for _ in 0..2 {
+        manager.get_synchronization(&surface, &peer.events.handle(), ());
+    }
+    let expected = (
+        manager.id().protocol_id(),
+        fences::Error::SynchronizationExists as u32,
+    );
+    let protocol = peer.protocol_error().unwrap();
+    assert_eq!((protocol.object_id, protocol.code), expected);
 }
 
 fn open_timeline_device() -> File {
