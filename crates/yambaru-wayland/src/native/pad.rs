@@ -1,0 +1,207 @@
+use std::collections::BTreeMap;
+use std::ffi::OsStr;
+use std::num::NonZeroU32;
+
+use input::{AsRaw, Device, ThreeFingerDragState, ffi};
+
+use super::devices::{Node, Resolution};
+use crate::{Trackpad, TrackpadError};
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Profile {
+    pub drag: bool,
+    pub tap: bool,
+    pub speed: f64,
+
+    /// Override the hardware X resolution in counts/mm, on both axes.
+    pub resolution_x: Option<NonZeroU32>,
+}
+
+impl Default for Profile {
+    fn default() -> Self {
+        Self {
+            drag: true,
+            tap: true,
+            speed: 0.1,
+            resolution_x: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Config {
+    pub default: Profile,
+
+    /// Match the udev ID_PATH first, then the device name.
+    pub pads: BTreeMap<String, Profile>,
+}
+
+impl Config {
+    pub fn validate(&self) -> Result<(), TrackpadError> {
+        for profile in std::iter::once(&self.default).chain(self.pads.values()) {
+            if !(-1.0..=1.0).contains(&profile.speed) {
+                return Err(TrackpadError::Speed(profile.speed));
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn profile(&self, path: Option<&str>, name: &str) -> Profile {
+        path.and_then(|key| self.pads.get(key))
+            .or_else(|| self.pads.get(name))
+            .copied()
+            .unwrap_or(self.default)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Acceleration {
+    Yambaru,
+    Libinput,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResolutionSource {
+    Device,
+    Override,
+    Unavailable,
+}
+
+/// Requested modes and device readback for this connection, not the next
+/// device that happens to reuse its event node.
+#[derive(Debug)]
+pub struct Pad {
+    pub id: u64,
+    pub name: String,
+    pub drag_requested: bool,
+    pub native_drag: bool,
+    pub tap_requested: bool,
+    pub tap: bool,
+    pub tap_drag: bool,
+    pub drag_lock: bool,
+    pub acceleration: Acceleration,
+    pub speed: f64,
+    pub resolution_x: Option<u32>,
+    pub resolution_source: ResolutionSource,
+    pub fallback_reason: Option<&'static str>,
+}
+
+pub(super) struct Touchpad {
+    pub status: Pad,
+    pub filter: Option<Trackpad>,
+    path: Option<String>,
+    hardware: Resolution,
+}
+
+impl Touchpad {
+    pub fn add(device: &mut Device, node: &Node, config: &Config) -> Option<Self> {
+        // SAFETY: This is a device from our udev context. The binding takes
+        // the udev reference from this same libinput device.
+        let udev = unsafe { device.udev_device() }?;
+        if udev.property_value("ID_INPUT_TOUCHPAD") != Some(OsStr::new("1")) {
+            return None;
+        }
+        let path = udev
+            .property_value("ID_PATH")
+            .and_then(OsStr::to_str)
+            .map(str::to_owned);
+        let name = device.name().into_owned();
+        let profile = config.profile(path.as_deref(), &name);
+        let status = configure(device, node.id, name, node.resolution, profile);
+        let filter = status.resolution_x.map(|x| filter(x, status.speed));
+        Some(Self {
+            status,
+            filter,
+            path,
+            hardware: node.resolution,
+        })
+    }
+
+    pub fn reload(&mut self, device: &mut Device, config: &Config, deferred: bool) {
+        let profile = config.profile(self.path.as_deref(), &self.status.name);
+        if deferred {
+            self.status.drag_requested = profile.drag;
+            self.status.tap_requested = profile.tap;
+            return;
+        }
+        let name = std::mem::take(&mut self.status.name);
+        let next = configure(device, self.status.id, name, self.hardware, profile);
+        if self.status.resolution_x != next.resolution_x {
+            self.filter = next.resolution_x.map(|x| filter(x, next.speed));
+        } else if let Some(filter) = &mut self.filter {
+            filter
+                .set_speed(next.speed)
+                .expect("validated profile speed");
+        }
+        self.status = next;
+    }
+}
+
+fn configure(
+    device: &mut Device,
+    id: u64,
+    name: String,
+    hardware: Resolution,
+    profile: Profile,
+) -> Pad {
+    use ThreeFingerDragState::{Disabled, EnabledThreeFinger};
+
+    // Tap-and-drag, drag lock and the tap button map are independent. Never
+    // rewrite them, even when tapping or three-finger drag is turned off.
+    if device.config_tap_finger_count() > 0 {
+        let _ = device.config_tap_set_enabled(profile.tap);
+    }
+    if device.config_3fg_drag_get_finger_count() >= 3 {
+        let mode = if profile.drag {
+            EnabledThreeFinger
+        } else {
+            Disabled
+        };
+        let _ = device.config_3fg_drag_set_enabled(mode);
+    }
+    // input 0.10's bool getter panics on the sticky state added in 1.27.
+    // SAFETY: The borrowed device outlives the getter and owns this handle.
+    let lock =
+        unsafe { ffi::libinput_device_config_tap_get_drag_lock_enabled(device.as_raw_mut()) };
+    let (resolution_source, resolution) = calibration(hardware, profile);
+    let (acceleration, speed) = if resolution.is_ok() {
+        (Acceleration::Yambaru, profile.speed)
+    } else {
+        if device.config_accel_is_available() {
+            let _ = device.config_accel_set_speed(profile.speed);
+        }
+        (Acceleration::Libinput, device.config_accel_speed())
+    };
+    Pad {
+        id,
+        name,
+        drag_requested: profile.drag,
+        native_drag: device.config_3fg_drag_get_enabled() == EnabledThreeFinger,
+        tap_requested: profile.tap,
+        tap: device.config_tap_enabled(),
+        tap_drag: device.config_tap_drag_enabled(),
+        drag_lock: lock != ffi::libinput_config_drag_lock_state_LIBINPUT_CONFIG_DRAG_LOCK_DISABLED,
+        acceleration,
+        speed,
+        resolution_x: resolution.ok(),
+        resolution_source,
+        fallback_reason: resolution.err(),
+    }
+}
+
+pub(super) fn calibration(
+    hardware: Resolution,
+    profile: Profile,
+) -> (ResolutionSource, Resolution) {
+    match (profile.resolution_x, hardware) {
+        (Some(x), _) => (ResolutionSource::Override, Ok(x.get())),
+        (_, Ok(x)) => (ResolutionSource::Device, Ok(x)),
+        (_, Err(reason)) => (ResolutionSource::Unavailable, Err(reason)),
+    }
+}
+
+pub(super) fn filter(x: u32, speed: f64) -> Trackpad {
+    let mut filter = Trackpad::new(f64::from(x)).expect("a positive u32 yields finite DPI");
+    filter.set_speed(speed).expect("validated profile speed");
+    filter
+}
