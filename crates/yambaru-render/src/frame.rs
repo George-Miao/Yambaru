@@ -18,6 +18,7 @@ const MAX_FRAMES: usize = 32;
 /// transferred to another thread. Only final shutdown can block for the GPU.
 pub struct Renderer {
     pub(crate) gpu: Rc<Gpu>,
+    pub(crate) copies: crate::dmabuf::Copies,
     flights: Vec<Flight>,
 }
 
@@ -67,6 +68,7 @@ impl Renderer {
     pub fn new(node: Option<DrmNode>) -> Result<Self, Error> {
         Ok(Self {
             gpu: Rc::new(Gpu::new(node)?),
+            copies: Default::default(),
             flights: Vec::new(),
         })
     }

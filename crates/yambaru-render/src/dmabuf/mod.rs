@@ -1,3 +1,6 @@
+mod client;
+mod snapshot;
+
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::ffi::CStr;
@@ -5,6 +8,9 @@ use std::mem::MaybeUninit;
 use std::os::fd::{AsRawFd, BorrowedFd, IntoRawFd};
 
 use ash::{ext, khr, vk};
+
+pub(crate) use client::Copies;
+pub use client::{CopyJob, Pixels};
 
 use crate::device::RGB;
 use crate::image::{Backing, Image, image_info};
@@ -75,18 +81,37 @@ pub(crate) fn probe(
     }
     let max = props.image_format_properties.max_extent;
     let features = imports.external_memory_properties.external_memory_features;
-    Ok(features
-        .contains(vk::ExternalMemoryFeatureFlags::IMPORTABLE)
-        .then_some(Support {
-            max,
+    if !features.contains(vk::ExternalMemoryFeatureFlags::IMPORTABLE) {
+        return Ok(None);
+    }
+    // The detached client path uploads a LINEAR image, not an image using
+    // DRM_FORMAT_MODIFIER_EXT. Its limits can differ even for modifier zero.
+    // SAFETY: Query the same sampled RGB format and tiling as Renderer::upload.
+    let upload = match unsafe {
+        instance.get_physical_device_image_format_properties(
+            physical,
+            RGB,
+            vk::ImageType::TYPE_2D,
+            vk::ImageTiling::LINEAR,
+            vk::ImageUsageFlags::SAMPLED,
+            vk::ImageCreateFlags::empty(),
+        )
+    } {
+        Err(vk::Result::ERROR_FORMAT_NOT_SUPPORTED) => return Ok(None),
+        result => result?,
+    };
+    Ok(Some(Support {
+        max,
+        upload: upload.max_extent,
 
-            #[cfg(test)]
-            exportable: features.contains(vk::ExternalMemoryFeatureFlags::EXPORTABLE),
-        }))
+        #[cfg(test)]
+        exportable: features.contains(vk::ExternalMemoryFeatureFlags::EXPORTABLE),
+    }))
 }
 
 pub(crate) struct Support {
     max: vk::Extent3D,
+    upload: vk::Extent3D,
 
     #[cfg(test)]
     exportable: bool,
@@ -148,6 +173,30 @@ impl Renderer {
             && self.gpu.imports.is_some()
     }
 
+    fn plane(
+        &self,
+        layout: Layout,
+        modifier: u64,
+        fd: BorrowedFd<'_>,
+    ) -> Result<(&Imports, Allocation, u64), Error> {
+        let imports = self
+            .gpu
+            .imports
+            .as_ref()
+            .filter(|_| self.accepts(layout.format, modifier))
+            .ok_or(Error::UnsupportedModifier)?;
+        let (allocation, bytes) = dmabuf_info(fd)?;
+        layout.validate(bytes)?;
+        if !layout.offset.is_multiple_of(4)
+            || !layout.stride.is_multiple_of(4)
+            || layout.size[0] > imports.support.max.width
+            || layout.size[1] > imports.support.max.height
+        {
+            return Err(Error::InvalidLayout);
+        }
+        Ok((imports, allocation, bytes))
+    }
+
     /// Import one explicit linear RGB plane from an acquired commit. The
     /// descriptor comes from that same read and remains owned by its lease.
     /// Drop the texture on supersession; the queue retains it through GPU use.
@@ -156,6 +205,8 @@ impl Renderer {
     ///
     /// # Safety
     /// The DMA-BUF must originate on this device with the indicated layout.
+    /// Protocol assertions alone cannot prove this. Use [`Self::copy_dmabuf`]
+    /// for untrusted clients.
     pub unsafe fn import(
         &self,
         layout: Layout,
@@ -169,22 +220,9 @@ impl Renderer {
     fn import_inner(&self, layout: Layout, modifier: u64, read: Read) -> Result<Texture, Error> {
         let fd = read.dmabuf().ok_or(Error::InvalidDmaBuf)?;
         let gpu = &self.gpu;
-        let imports = gpu
-            .imports
-            .as_ref()
-            .filter(|_| self.accepts(layout.format, modifier))
-            .ok_or(Error::UnsupportedModifier)?;
-        let (allocation, bytes) = dmabuf_info(fd)?;
-        if imports.live.borrow().contains(&allocation) {
+        let (imports, allocation, bytes) = self.plane(layout, modifier, fd)?;
+        if imports.live.borrow().contains(&allocation) || self.copies.contains(allocation) {
             return Err(Error::Busy);
-        }
-        layout.validate(bytes)?;
-        if !layout.offset.is_multiple_of(4)
-            || !layout.stride.is_multiple_of(4)
-            || layout.size[0] > imports.support.max.width
-            || layout.size[1] > imports.support.max.height
-        {
-            return Err(Error::InvalidLayout);
         }
         let mut properties = vk::MemoryFdPropertiesKHR::default();
         // SAFETY: Verified DMA-BUF, compatible device per the import contract.

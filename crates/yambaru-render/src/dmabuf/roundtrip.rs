@@ -350,6 +350,10 @@ fn duplicate_allocations_cannot_bypass_a_pending_release() {
         Lease::implicit(other, fd.try_clone().unwrap(), |_, status| status.unwrap()).unwrap();
     let alias = independent.read(other).unwrap();
     drop(lease);
+    assert!(matches!(
+        renderer.copy_dmabuf(layout, LINEAR, &alias),
+        Err(Error::Busy)
+    ));
 
     // Hold the real GPU queue behind an unsignalled timeline value. Capture
     // outcomes before asserting so a regression cannot strand the queue.
@@ -405,6 +409,12 @@ fn duplicate_allocations_cannot_bypass_a_pending_release() {
     assert!(!early);
     assert_eq!(renderer.retire().unwrap(), 1);
     assert!(released.get());
+    let job = renderer.copy_dmabuf(layout, LINEAR, &alias).unwrap();
+    assert!(matches!(import(&renderer, alias.clone()), Err(Error::Busy)));
+    let copied = job.run().unwrap();
+    assert_eq!(copied.commit(), other);
+    assert_eq!(&copied.bytes()[15 * 16 * 4..], &[255; 64]);
+    assert_eq!(renderer.retire_copies(), 0);
     let replacement = import(&renderer, alias).unwrap();
     assert_eq!(replacement.size(), layout.size);
 }
