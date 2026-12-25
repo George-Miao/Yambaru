@@ -1,9 +1,9 @@
 use std::io;
 
-use smithay::backend::renderer::element::Kind;
 use smithay::backend::renderer::element::surface::{
     WaylandSurfaceRenderElement, render_elements_from_surface_tree,
 };
+use smithay::backend::renderer::element::{Element, Id, Kind};
 use smithay::backend::renderer::pixman::{PixmanError, PixmanRenderer};
 use smithay::backend::renderer::utils::draw_render_elements;
 use smithay::backend::renderer::{Bind, Color32F, Frame, Renderer};
@@ -12,11 +12,27 @@ use smithay::input::pointer::{CursorImageStatus, CursorImageSurfaceData};
 use smithay::output::{Mode, Output, PhysicalProperties, Scale, Subpixel};
 use smithay::reexports::pixman::{FormatCode, Image};
 use smithay::reexports::wayland_server::backend::GlobalId;
-use smithay::utils::{Logical, Point, Rectangle, Transform};
+use smithay::utils::{Logical, Physical, Point, Rectangle, Transform};
 use smithay::wayland::compositor::{send_surface_state, with_states};
 use smithay::wayland::fractional_scale::with_fractional_scale;
 
 use super::State;
+use super::scene::Layer;
+
+pub(super) struct DrawnOverlays {
+    elements: [Vec<WaylandSurfaceRenderElement<PixmanRenderer>>; 2],
+    clip: Rectangle<i32, Physical>,
+    scale: f64,
+}
+
+impl DrawnOverlays {
+    pub fn contains(&self, surface: &wayland_server::protocol::wl_surface::WlSurface) -> bool {
+        let id = Id::from_wayland_resource(surface);
+        self.elements.iter().flatten().any(|element| {
+            element.id() == &id && element.geometry(self.scale.into()).overlaps(self.clip)
+        })
+    }
+}
 
 pub(super) struct Head {
     id: usize,
@@ -71,6 +87,17 @@ impl State {
             size: size.into(),
             refresh: 60_000,
         };
+        self.map_output(id, output, origin, scale, mode)
+    }
+
+    pub(super) fn map_output(
+        &mut self,
+        id: usize,
+        output: Output,
+        origin: Point<i32, Logical>,
+        scale: f64,
+        mode: Mode,
+    ) -> Output {
         output.change_current_state(
             Some(mode),
             None,
@@ -79,6 +106,9 @@ impl State {
         );
         output.set_preferred(mode);
         self.space.map_output(&output, origin);
+        if self.native {
+            self.rehome_windows(self.space.output_geometry(&output).expect("mapped scanout"));
+        }
         self.heads.push(Head {
             id,
             output: output.clone(),
@@ -141,16 +171,23 @@ impl State {
         output: &Output,
         image: &mut Image<'static, 'static>,
     ) -> io::Result<()> {
+        self.draw_layers(renderer, output, image, &self.layers)
+            .map(drop)
+    }
+
+    pub(super) fn draw_layers(
+        &self,
+        renderer: &mut PixmanRenderer,
+        output: &Output,
+        image: &mut Image<'static, 'static>,
+        layers: &[Layer],
+    ) -> io::Result<DrawnOverlays> {
         let size = (image.width() as i32, image.height() as i32).into();
         let damage = [Rectangle::from_size(size)];
         let scale = output.current_scale().fractional_scale();
         let bounds = self.space.output_geometry(output).expect("mapped output");
         let mut elements = Vec::new();
-        for layer in self
-            .layers
-            .iter()
-            .filter(|layer| layer.bounds.overlaps(bounds))
-        {
+        for layer in layers.iter().filter(|layer| layer.bounds.overlaps(bounds)) {
             let location = (layer.bounds.loc - bounds.loc).to_f64().to_physical(scale);
             match with_states(&layer.surface, |data| {
                 WaylandSurfaceRenderElement::from_surface(
@@ -169,6 +206,21 @@ impl State {
             }
         }
         let position = self.pointer.current_location() - output.current_location().to_f64();
+        let icon_elements: Vec<WaylandSurfaceRenderElement<PixmanRenderer>> = self
+            .drag_icon()
+            .map(|surface| {
+                render_elements_from_surface_tree(
+                    renderer,
+                    surface,
+                    (position + self.drag_icon_offset().to_f64())
+                        .to_physical(scale)
+                        .to_i32_round(),
+                    scale,
+                    1.0,
+                    Kind::Unspecified,
+                )
+            })
+            .unwrap_or_default();
         let cursor = self.visible_cursor();
         let cursor_elements: Vec<WaylandSurfaceRenderElement<PixmanRenderer>> = match cursor {
             CursorImageStatus::Surface(surface) => {
@@ -201,16 +253,12 @@ impl State {
             .map_err(io::Error::other)?;
         // A faulty SHM mapping is a client protocol error. Smithay reports it
         // to that client; never terminate the display along with the offender.
-        for result in [
-            draw_render_elements::<PixmanRenderer, _, _>(&mut frame, scale, &elements, &damage),
-            draw_render_elements::<PixmanRenderer, _, _>(
-                &mut frame,
-                scale,
-                &cursor_elements,
-                &damage,
-            ),
-        ] {
-            match result {
+        for elements in [&elements, &icon_elements, &cursor_elements] {
+            if elements.is_empty() {
+                continue;
+            }
+            match draw_render_elements::<PixmanRenderer, _, _>(&mut frame, scale, elements, &damage)
+            {
                 Ok(_) | Err(PixmanError::BufferAccessError(_) | PixmanError::BufferDestroyed) => {}
                 Err(error) => return Err(io::Error::other(error)),
             }
@@ -229,7 +277,11 @@ impl State {
         // Pixman writes synchronously. The host owns this image again only
         // after finish; Smithay retains current source buffers across frames.
         let _ = frame.finish().map_err(io::Error::other)?;
-        Ok(())
+        Ok(DrawnOverlays {
+            elements: [icon_elements, cursor_elements],
+            clip: damage[0],
+            scale,
+        })
     }
 
     pub(super) fn frame(&self, output: &Output) {
@@ -237,13 +289,17 @@ impl State {
         for window in self.space.elements_for_output(output) {
             window.send_frame(output, time, None, |_, _| Some(output.clone()));
         }
-        if let CursorImageStatus::Surface(surface) = self.visible_cursor()
-            && self
-                .space
-                .output_under(self.pointer.current_location())
-                .any(|o| o == output)
+        if self
+            .space
+            .output_under(self.pointer.current_location())
+            .any(|o| o == output)
         {
-            send_frames_surface_tree(surface, output, time, None, |_, _| Some(output.clone()));
+            if let CursorImageStatus::Surface(surface) = self.visible_cursor() {
+                send_frames_surface_tree(surface, output, time, None, |_, _| Some(output.clone()));
+            }
+            if let Some(icon) = self.drag_icon() {
+                send_frames_surface_tree(icon, output, time, None, |_, _| Some(output.clone()));
+            }
         }
     }
 }
