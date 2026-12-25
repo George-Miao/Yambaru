@@ -28,6 +28,30 @@
       packages.${system} = {
         inherit yambaru;
         default = yambaru;
+        native-smoke =
+          let
+            scripts = pkgs.lib.fileset.toSource {
+              root = ./tests/host;
+              fileset = pkgs.lib.fileset.unions [
+                ./tests/host/runner.py
+                ./tests/host/smoke.py
+              ];
+            };
+          in
+          pkgs.writeShellApplication {
+            name = "yambaru-native-smoke";
+            runtimeInputs = [
+              pkgs.systemd
+              pkgs.coreutils
+              pkgs.foot
+              yambaru
+            ];
+            text = ''
+              export FONTCONFIG_FILE=${deps.testFonts}
+              export XKB_CONFIG_ROOT=${pkgs.xkeyboard_config}/share/X11/xkb
+              exec ${pkgs.python3}/bin/python3 -I -B ${scripts}/runner.py "$@"
+            '';
+          };
       };
       checks.${system} = renderChecks // {
         inherit yambaru;

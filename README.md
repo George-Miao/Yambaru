@@ -2,7 +2,8 @@
 
 Yambaru is a Wayland compositor for Linux. Run it headless, in a nested SDR
 window on an existing Wayland desktop, or on an active seat with DRM and
-libinput. Native testing uses VKMS, not a physical display.
+libinput. Automated checks use VKMS. The optional native smoke test uses a
+physical display.
 See [milestones](docs/TODO.md) and the [changelog](CHANGELOG.md).
 
 ## Build and check
@@ -234,6 +235,71 @@ rejection, then use another snapshot to check effective settings.
 If a device disconnects before the compositor receives the release, the drag
 is canceled without dropping. This includes releases queued with a disconnect.
 A drop already received while the device was connected stays committed.
+
+### Optional native smoke test (Linux)
+
+This switches the real display and requires Linux 5.3 or newer for pidfds.
+Save your work, leave one display connected and note your desktop's
+virtual terminal (VT) for recovery. Use a private
+machine with one local Wayland or X11 desktop for your user on `seat0`.
+The runner discovers that desktop, the spare login's VT, DRM driver and
+display. While armed, other processes under your account can request a switch
+through `$XDG_RUNTIME_DIR/yambaru-native-smoke.sock`. A locked, missing or
+changed desktop blocks a trial. The runner never unlocks it or changes idle
+policy. It stays armed until you stop it or reboot.
+
+**Without sudo**, log in on a spare VT as the same user. From the checkout
+root choose one of these commands. `exec` replaces the spare login shell.
+The runner returns you to your desktop. Add `--require-pad` after `arm` on
+the Framework or whenever a missing touchpad should fail the test.
+
+```sh
+# From source: Python 3.11+, yambaru, yam, foot, coreutils and systemd's
+# loginctl on PATH, with systemd-logind and a working XDG_RUNTIME_DIR.
+exec python3 -I -B tests/host/runner.py arm
+```
+
+```sh
+# Alternatively, with Nix on x86_64 Linux:
+nix build .#native-smoke && exec ./result/bin/yambaru-native-smoke arm
+```
+
+**From the desktop instead**, you can authorize one transient login with
+the immutable Nix build. Use only the trusted, system-owned `systemd-run`
+at its absolute path. Replace `tty8` with an unused VT. This starts the test
+as your user, not root. The timeout only bounds login startup. This example
+requires a touchpad; omit `--require-pad` for machines without one.
+
+```sh
+if [ -x /usr/bin/systemd-run ]; then
+  launcher=/usr/bin/systemd-run
+else
+  launcher=/run/current-system/sw/bin/systemd-run
+fi
+[ -x "$launcher" ] && uid=$(id -u) && [ "$uid" -ne 0 ] &&
+  out=$(nix build --print-out-paths .#native-smoke) &&
+  sudo -k -- "$launcher" \
+    --unit=yambaru-native-smoke --collect --service-type=exec --uid="$uid" \
+    -p PAMName=login --setenv=XDG_SESSION_TYPE=tty -p NoNewPrivileges=yes \
+    -p TTYPath=/dev/tty8 -p TTYReset=yes -p StandardInput=tty \
+    -p StandardOutput=journal -p StandardError=journal -p TimeoutStartSec=10s \
+    "$out/bin/yambaru-native-smoke" arm --require-pad
+```
+
+Request one trial from your desktop as the same user, without sudo:
+
+```sh
+python3 -I -B tests/host/runner.py run
+# Or for the Nix build: ./result/bin/yambaru-native-smoke run
+```
+
+Each trial has a 45-second limit, including cleanup and return to your desktop.
+It checks SDR page flips, a focused foot client and, when a touchpad is
+detected, effective tap settings across on/off/on `SIGHUP` reloads. A missing
+pad is reported as skipped unless required. This does not test gestures.
+Use `stop` instead of `run` to disarm. If needed, switch back with Ctrl+Alt
+and the function key for the original VT (for example, Ctrl+Alt+F2 for tty2).
+For the transient login see `journalctl -u yambaru-native-smoke`.
 
 ### Physical qualification (pending)
 
