@@ -136,7 +136,7 @@ impl Input {
             };
             self.seat.cancel(connection.binding.id, now_us(), emit);
             if let (Change::Resumed(hardware), Some(pad)) = (change, &mut connection.pad) {
-                pad.resume(&mut connection.device, hardware, &self.seat.requested);
+                pad.resume(&mut connection.device, hardware, &self.seat);
                 self.queued = true;
             }
         }
@@ -151,7 +151,7 @@ impl Input {
             let bound = self.nodes.borrow_mut().bind(device.sysname());
             if let Some((binding, hardware)) = bound {
                 self.devices.push(Connection {
-                    pad: Touchpad::add(&mut device, binding.id, hardware, &self.seat.requested),
+                    pad: Touchpad::add(&mut device, binding.id, hardware, &self.seat),
                     binding,
                     device,
                 });
@@ -200,7 +200,7 @@ impl Input {
     fn configure(&mut self) {
         for device in &mut self.devices {
             if let Some(pad) = &mut device.pad {
-                pad.reload(&mut device.device, &self.seat.requested, self.seat.deferred);
+                pad.reload(&mut device.device, &self.seat);
             }
         }
         self.queued = true;

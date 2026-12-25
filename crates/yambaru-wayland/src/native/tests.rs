@@ -38,7 +38,7 @@ fn deferred_profile_survives_cancel_and_replug_without_carrying_a_grab() {
     let mut invalid = Config::default();
     invalid.default.speed = f64::NAN;
     assert!(seat.reload(invalid).is_err());
-    assert!(seat.deferred && !seat.settle());
+    assert!(seat.pending.is_some() && !seat.settle());
     let event = seat.motion(1, 6_100, raw, Motion::Pad(&mut first), || (74.0, 10.0));
     let mut reference = Trackpad::new(40.0).unwrap();
     reference.motion(5_000, raw.0, raw.1);
@@ -59,10 +59,10 @@ fn deferred_profile_survives_cancel_and_replug_without_carrying_a_grab() {
         }]
     ));
     assert!(seat.settle());
-    assert!(!seat.deferred && !seat.busy());
-    let selected = seat.requested.profile(Some("i2c-pad"), "Pad");
+    assert!(seat.pending.is_none() && !seat.busy());
+    let selected = seat.applied.profile(Some("i2c-pad"), "Pad");
     assert_eq!(selected, profile);
-    assert!(!seat.requested.profile(None, "Pad").drag);
+    assert!(!seat.applied.profile(None, "Pad").drag);
     let (source, x) = calibration(Ok(35), selected);
     assert_eq!((source, x), (ResolutionSource::Override, Ok(80)));
     let mut second = filter(x.unwrap(), selected.speed);
@@ -87,6 +87,40 @@ fn deferred_profile_survives_cancel_and_replug_without_carrying_a_grab() {
         })
     ));
     assert_eq!((seat.stats.presses, seat.stats.releases), (2, 2));
+}
+
+#[test]
+fn a_resuming_pad_uses_the_applied_profile_until_the_other_device_releases() {
+    let mut seat = Seat::default();
+    seat.control(2, LEFT, true, 2_000);
+    for speed in [0.5, 0.8] {
+        let mut next = Config::default();
+        next.default.speed = speed;
+        next.default.drag = false;
+        next.default.resolution_x = NonZeroU32::new(64);
+        seat.reload(next).unwrap();
+    }
+    let mut events = Vec::new();
+    seat.cancel(1, 3_000, &mut |event| events.push(event));
+    assert!(events.is_empty());
+    assert!(!seat.settle());
+    let resumed = seat.applied.profile(None, "Pad");
+    assert_eq!(resumed.speed, 0.1);
+    assert!(resumed.drag);
+    assert_eq!(
+        calibration(Ok(32), resumed),
+        (ResolutionSource::Device, Ok(32))
+    );
+
+    seat.control(2, LEFT, false, 4_000);
+    assert!(seat.settle());
+    let changed = seat.applied.profile(None, "Pad");
+    assert_eq!(changed.speed, 0.8);
+    assert!(!changed.drag);
+    assert_eq!(
+        calibration(Ok(32), changed),
+        (ResolutionSource::Override, Ok(64))
+    );
 }
 
 #[test]

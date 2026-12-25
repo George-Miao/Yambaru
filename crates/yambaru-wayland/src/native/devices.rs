@@ -83,8 +83,11 @@ impl Binding {
         down: bool,
         time_us: u64,
     ) -> Option<Event> {
-        // Libinput can queue a synthetic up before DeviceRemoved. Cancel at
-        // that edge, not ahead of unrelated events in earlier queue turns.
+        // Delivery, not the physical release time, is the commit boundary.
+        // libinput_dispatch can queue both a genuine up and a restricted
+        // close before returning. Its API gives that up the same fields as
+        // one synthesized by suspension. Fail closed for any undelivered up
+        // of that generation, at its queue position. Never undo a prior up.
         let control = Control::Button(code);
         if !down && self.closing(&nodes.borrow()) {
             seat.cancel_control(self.id, control, time_us)
@@ -292,6 +295,43 @@ mod tests {
             }]
         ));
         assert_eq!(seat.stats.presses, seat.stats.releases);
+    }
+
+    #[test]
+    fn only_a_release_delivered_before_device_loss_can_commit() {
+        for delivered_before_close in [true, false] {
+            let mut nodes = RefCell::new(Nodes::default());
+            let mut seat = Seat::default();
+            nodes.get_mut().opened("event8".into(), 3, Ok(35));
+            let (pad, _) = nodes.get_mut().bind("event8").unwrap();
+            nodes.get_mut().opened("event9".into(), 4, Ok(38));
+            let (other, _) = nodes.get_mut().bind("event9").unwrap();
+            pad.button(&nodes, &mut seat, 0x110, true, 1_000);
+            other.button(&nodes, &mut seat, 0x111, true, 1_100);
+            if !delivered_before_close {
+                nodes.get_mut().closed(3);
+            }
+            let release = pad.button(&nodes, &mut seat, 0x110, false, 2_000);
+            if delivered_before_close {
+                nodes.get_mut().closed(3);
+            }
+            assert!(
+                matches!(release, Some(Event::Button { down: false, cancelled, .. })
+                if cancelled != delivered_before_close)
+            );
+            assert!(matches!(
+                other.button(&nodes, &mut seat, 0x111, false, 2_100),
+                Some(Event::Button {
+                    down: false,
+                    cancelled: false,
+                    ..
+                })
+            ));
+            let mut later = Vec::new();
+            seat.cancel(pad.id, 3_000, &mut |event| later.push(event));
+            assert!(later.is_empty());
+            assert_eq!((seat.stats.presses, seat.stats.releases), (1, 1));
+        }
     }
 
     #[test]

@@ -5,6 +5,7 @@ use std::num::NonZeroU32;
 use input::{AsRaw, Device, ThreeFingerDragState, ffi};
 
 use super::devices::Resolution;
+use super::seat::Seat;
 use crate::{Trackpad, TrackpadError};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -94,12 +95,7 @@ pub(super) struct Touchpad {
 }
 
 impl Touchpad {
-    pub fn add(
-        device: &mut Device,
-        id: u64,
-        hardware: Resolution,
-        config: &Config,
-    ) -> Option<Self> {
+    pub fn add(device: &mut Device, id: u64, hardware: Resolution, seat: &Seat) -> Option<Self> {
         // SAFETY: This is a device from our udev context. The binding takes
         // the udev reference from this same libinput device.
         let udev = unsafe { device.udev_device() }?;
@@ -111,32 +107,47 @@ impl Touchpad {
             .and_then(OsStr::to_str)
             .map(str::to_owned);
         let name = device.name().into_owned();
-        let profile = config.profile(path.as_deref(), &name);
+        let profile = seat.applied.profile(path.as_deref(), &name);
         let status = configure(device, id, name, hardware, profile);
         let filter = status.resolution_x.map(|x| filter(x, status.speed));
-        Some(Self {
+        let mut pad = Self {
             status,
             filter,
             path,
             hardware,
-        })
+        };
+        pad.report_pending(seat);
+        Some(pad)
     }
 
-    pub fn resume(&mut self, device: &mut Device, hardware: Resolution, config: &Config) {
+    pub fn resume(&mut self, device: &mut Device, hardware: Resolution, seat: &Seat) {
         self.hardware = hardware;
         if let Some(filter) = &mut self.filter {
             filter.reset();
         }
-        self.reload(device, config, false);
+        // Reopening this pad does not end a different device's grab.
+        self.apply(device, &seat.applied);
+        self.report_pending(seat);
     }
 
-    pub fn reload(&mut self, device: &mut Device, config: &Config, deferred: bool) {
-        let profile = config.profile(self.path.as_deref(), &self.status.name);
-        if deferred {
+    pub fn reload(&mut self, device: &mut Device, seat: &Seat) {
+        if seat.pending.is_some() {
+            self.report_pending(seat);
+        } else {
+            self.apply(device, &seat.applied);
+        }
+    }
+
+    fn report_pending(&mut self, seat: &Seat) {
+        if let Some(config) = &seat.pending {
+            let profile = config.profile(self.path.as_deref(), &self.status.name);
             self.status.drag_requested = profile.drag;
             self.status.tap_requested = profile.tap;
-            return;
         }
+    }
+
+    fn apply(&mut self, device: &mut Device, config: &Config) {
+        let profile = config.profile(self.path.as_deref(), &self.status.name);
         let name = std::mem::take(&mut self.status.name);
         let next = configure(device, self.status.id, name, self.hardware, profile);
         if self.status.resolution_x != next.resolution_x {

@@ -113,8 +113,8 @@ pub(super) enum Motion<'a> {
 
 #[derive(Default)]
 pub(super) struct Seat {
-    pub requested: Config,
-    pub deferred: bool,
+    pub applied: Config,
+    pub pending: Option<Config>,
     pub stats: Stats,
     held: Vec<(u64, Control)>,
     sequences: Vec<Sequence>,
@@ -122,23 +122,27 @@ pub(super) struct Seat {
 }
 
 impl Seat {
-    pub fn new(requested: Config) -> Self {
+    pub fn new(applied: Config) -> Self {
         Self {
-            requested,
+            applied,
             ..Self::default()
         }
     }
 
     pub fn reload(&mut self, config: Config) -> Result<(), TrackpadError> {
         config.validate()?;
-        self.requested = config;
-        self.deferred = self.busy();
+        if self.busy() {
+            self.pending = Some(config);
+        } else {
+            self.pending = None;
+            self.applied = config;
+        }
         Ok(())
     }
 
     pub fn settle(&mut self) -> bool {
-        if self.deferred && !self.busy() {
-            self.deferred = false;
+        if self.pending.is_some() && !self.busy() {
+            self.applied = self.pending.take().expect("pending reload");
             return true;
         }
         false
