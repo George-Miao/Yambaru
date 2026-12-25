@@ -7,9 +7,13 @@ use std::time::{Duration, Instant};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::fs::{MemfdFlags, memfd_create};
 use wayland_client::protocol::{wl_buffer, wl_callback, wl_registry, wl_shm, wl_shm_pool};
-use wayland_client::{Connection, Dispatch, EventQueue, QueueHandle, delegate_noop};
+use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, delegate_noop};
+use wayland_protocols::wp::linux_dmabuf::zv1::client::zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1;
 use wayland_protocols::wp::presentation_time::client::{wp_presentation, wp_presentation_feedback};
 use yambaru_harness::{ClientEvent, XdgClient};
+
+mod dmabuf;
+mod fence;
 
 pub const TIMEOUT: Duration = Duration::from_secs(8);
 const SIDE: i32 = 128;
@@ -30,6 +34,7 @@ pub enum Event {
         flags: u32,
     },
     Discarded(u32),
+    ImportFailed,
 }
 
 #[derive(Default)]
@@ -38,6 +43,10 @@ struct State {
     shm: Option<wl_shm::WlShm>,
     presentation: Option<wp_presentation::WpPresentation>,
     clock: Option<u32>,
+    dma: Option<ZwpLinuxDmabufV1>,
+    linear_rgb: bool,
+    linear_argb: bool,
+    syncobj: bool,
 }
 
 pub struct Client {
@@ -93,6 +102,26 @@ impl Client {
         client
     }
 
+    pub fn check_software_globals(&self) {
+        assert_eq!(self.state.clock, Some(libc::CLOCK_MONOTONIC as u32));
+        assert!(
+            !self.state.syncobj,
+            "software output advertised DRM syncobj"
+        );
+        assert!(
+            self.state.linear_rgb,
+            "missing LINEAR XRGB8888 DMA-BUF modifier"
+        );
+        assert!(
+            self.state.linear_argb,
+            "missing LINEAR ARGB8888 DMA-BUF modifier"
+        );
+    }
+
+    pub fn surface_id(&self) -> u32 {
+        self.window.surface().id().protocol_id()
+    }
+
     pub fn shm(&self, id: u32) -> Buffer {
         let file = storage();
         let qh = self.queue.handle();
@@ -120,6 +149,13 @@ impl Client {
             .feedback(surface, &qh, id);
         surface.commit();
         self.queue.flush().unwrap();
+    }
+
+    pub fn unmap(&mut self) {
+        let surface = self.window.surface();
+        surface.attach(None, 0, 0);
+        surface.commit();
+        self.sync();
     }
 
     pub fn sync(&mut self) {
@@ -185,7 +221,13 @@ impl Client {
 }
 
 fn storage() -> File {
-    let file = File::from(memfd_create("wire-buffer", MemfdFlags::CLOEXEC).unwrap());
+    let file = File::from(
+        memfd_create(
+            "wire-buffer",
+            MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING,
+        )
+        .unwrap(),
+    );
     file.set_len(SIZE as u64).unwrap();
     file
 }
@@ -200,12 +242,20 @@ impl Dispatch<wl_registry::WlRegistry, ()> for State {
         qh: &QueueHandle<Self>,
     ) {
         if let wl_registry::Event::Global {
-            name, interface, ..
+            name,
+            interface,
+            version,
         } = event
         {
             match interface.as_str() {
                 "wl_shm" => state.shm = Some(registry.bind(name, 1, qh, ())),
-                "wp_presentation" => state.presentation = Some(registry.bind(name, 1, qh, ())),
+                "wp_presentation" => {
+                    state.presentation = Some(registry.bind(name, version.min(2), qh, ()))
+                }
+                "zwp_linux_dmabuf_v1" if version >= 3 => {
+                    state.dma = Some(registry.bind(name, 3, qh, ()))
+                }
+                "wp_linux_drm_syncobj_manager_v1" => state.syncobj = true,
                 _ => (),
             }
         }
@@ -236,7 +286,6 @@ impl Dispatch<wp_presentation_feedback::WpPresentationFeedback, u32> for State {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        use wayland_client::Proxy;
         use wp_presentation_feedback::Event as Feedback;
         state.events.push(match event {
             Feedback::SyncOutput { output } => Event::Output(id, *output.data::<u32>().unwrap()),

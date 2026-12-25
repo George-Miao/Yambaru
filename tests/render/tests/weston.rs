@@ -1,4 +1,4 @@
-mod client;
+pub mod client;
 use client::{Client, Event};
 use yambaru_harness::ClientEvent;
 #[test]

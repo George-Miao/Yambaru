@@ -5,7 +5,13 @@ edition = "2024"
 publish = false
 
 [dev-dependencies]
-rustix = { version = "1", features = ["event", "fs"] }
+async-channel = "2"
+libc = "0.2"
+rustix = { version = "1", features = ["event", "fs", "process", "time"] }
+tempfile = "3"
 wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client"] }
+yambaru = { path = "../../crates/yambaru" }
 yambaru-harness = { path = "../harness" }
+yambaru-render = { path = "../../crates/yambaru-render" }
+yambaru-wayland = { path = "../../crates/yambaru-wayland", features = ["test-input"] }
