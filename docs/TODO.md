@@ -16,13 +16,15 @@ Physical drag and fast-start tests belong to S02. The VM confirmed device recogn
 
 ## S01
 
-**Wayland and IPC on Compio** | In progress after S00 | Session, Services, Test infrastructure
+**Wayland and IPC on Compio** | Passed | Session, Services, Test infrastructure
 
-- [ ] **S01.1** Run headless and nested XDG/SHM sessions with seats, popups, subsurfaces, callbacks and relative motion, including pointer lock.
+- [x] **S01.1** Run headless and nested XDG/SHM sessions with seats, popups, subsurfaces, callbacks and relative motion, including pointer lock.
 - [x] **S01.2** Add `yam version`, `snapshot`, `subscribe` and `test-action` over authenticated, bounded Unix socket IPC.
 - [x] **S01.3** Order snapshots and deltas by revision, resync gaps and settle all admitted requests on failure or shutdown.
-- [ ] **S01.4** Exercise direct readiness on both backends. Isolate a calloop adapter only if the tests prove a gap.
-- [ ] **Exit** Map, resize and close two headless clients and repeat with nested `foot`. Check one event per action, progress under load and clean shutdown.
+- [x] **S01.4** Direct Compio readiness passed on io_uring and polling, including quiet timers, heavy traffic, shutdown and descriptor cleanup. No calloop adapter was needed.
+- [x] **Exit** `cargo xtask verify S01` mapped, resized and closed two headless clients and two nested `foot` clients. With 24 IPC clients, input and timers progressed, each accepted action yielded one matching event and all admitted requests settled at shutdown.
+
+The 108 selected WLCS cases passed with test-only fixes to the pinned 1.8.1 fixtures for XDG commits, stacking assertions and release-build file sizing. This is not a pass against unmodified upstream WLCS.
 
 ## S02
 
