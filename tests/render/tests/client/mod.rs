@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::fs::{MemfdFlags, memfd_create};
+use wayland_client::backend::WaylandError;
 use wayland_client::protocol::{
     wl_buffer, wl_callback, wl_compositor, wl_registry, wl_shm, wl_shm_pool, wl_subcompositor,
     wl_subsurface, wl_surface,
@@ -273,14 +274,20 @@ impl Client {
     }
 
     pub fn commit(&mut self, buffer: &Buffer, id: u32) {
-        self.commit_surface(self.window.surface(), buffer, id);
+        self.commit_surface(self.window.surface(), buffer, id)
+            .unwrap();
     }
 
     pub fn commit_transient(&self, transient: &Transient, buffer: &Buffer, id: u32) {
-        self.commit_surface(&transient.surface, buffer, id);
+        self.commit_surface(&transient.surface, buffer, id).unwrap();
     }
 
-    fn commit_surface(&self, surface: &wl_surface::WlSurface, buffer: &Buffer, id: u32) {
+    fn commit_surface(
+        &self,
+        surface: &wl_surface::WlSurface,
+        buffer: &Buffer,
+        id: u32,
+    ) -> io::Result<()> {
         let qh = self.queue.handle();
         surface.attach(Some(&buffer.proxy), 0, 0);
         surface.damage(0, 0, SIDE, SIDE);
@@ -291,7 +298,7 @@ impl Client {
             .unwrap()
             .feedback(surface, &qh, id);
         surface.commit();
-        self.queue.flush().unwrap();
+        self.queue.flush().map_err(io::Error::other)
     }
 
     pub fn unmap(&mut self) {
@@ -349,7 +356,13 @@ impl Client {
 
     fn receive(&mut self) -> io::Result<()> {
         if let Some(guard) = self.queue.prepare_read() {
-            guard.read().map_err(io::Error::other)?;
+            // Backend-only messages (such as delete_id) can leave the
+            // nonblocking read with no application event despite POLLIN.
+            match guard.read() {
+                Ok(_) => {}
+                Err(WaylandError::Io(error)) if error.kind() == io::ErrorKind::WouldBlock => {}
+                Err(error) => return Err(io::Error::other(error)),
+            }
         }
         self.queue
             .dispatch_pending(&mut self.state)

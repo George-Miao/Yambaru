@@ -2,9 +2,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Write};
-use std::os::fd::AsFd;
+use std::os::fd::{AsFd, BorrowedFd};
 use std::path::Path;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use wayland_client::protocol::wl_output::Transform;
@@ -18,11 +18,19 @@ type Heads = BTreeMap<u32, OutputInfo>;
 // ST 2084 at 0, 100, 203, 250, 300, 400, 600 and 1000 cd/m², full range.
 const PQ: [u32; 8] = [0, 520, 594, 616, 636, 668, 712, 769];
 
+#[derive(Default)]
+struct Receipt {
+    output: Option<u32>,
+    displayed: Option<(Duration, u64)>,
+    drawn: bool,
+}
+
 struct Window {
     client: Client,
     tag: Option<WpColorManagementSurfaceV1>,
     output: Option<u32>,
     frame: u32,
+    receipt: Receipt,
 }
 
 impl Window {
@@ -50,10 +58,12 @@ impl Window {
             tag,
             output: None,
             frame: 0,
+            receipt: Receipt::default(),
         })
     }
 
-    fn present(&mut self, heads: &Heads) -> io::Result<u32> {
+    fn submit(&mut self) -> io::Result<()> {
+        self.receipt = Receipt::default();
         self.frame += 1;
         let id = self.frame;
         let image = if self.tag.is_some() {
@@ -63,62 +73,8 @@ impl Window {
             white.paint([255; 4]);
             white
         };
-        self.client.commit(&image, id);
-        let deadline = Instant::now() + TIMEOUT;
-        let mut feedback = None;
-        let mut drawn = false;
-        let mut synced = None;
-        loop {
-            self.check(heads)?;
-            for event in self.client.state.events.drain(..) {
-                match event {
-                    Event::Frame(n, _) if n == id => drawn = true,
-                    Event::Output(n, global) if n == id => {
-                        if synced.replace(global).is_some() {
-                            return Err(io::Error::other("ambiguous sync_output"));
-                        }
-                    }
-                    Event::Displayed {
-                        id: n,
-                        time,
-                        sequence,
-                        ..
-                    } if n == id => {
-                        feedback = Some((time, sequence));
-                    }
-                    Event::Discarded(n) if n == id => {
-                        return Err(io::Error::other("presentation discarded"));
-                    }
-                    _ => {}
-                }
-            }
-            if drawn && let Some((time, sequence)) = feedback {
-                let output = self
-                    .output
-                    .ok_or_else(|| io::Error::other("no wl_surface.enter"))?;
-                if synced != Some(output) || !heads.contains_key(&output) {
-                    return Err(io::Error::other(
-                        "presentation does not match surface output",
-                    ));
-                }
-                let kind = if self.tag.is_some() { "PQ10" } else { "editor" };
-                eprintln!(
-                    "{kind} presentation output_global={output} sequence={sequence} time_ns={}",
-                    time.as_nanos()
-                );
-                return Ok(output);
-            }
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            let mut fds = [PollFd::new(self.client.window.connection(), PollFlags::IN)];
-            if remaining.is_zero()
-                || poll(&mut fds, Some(&Timespec::try_from(remaining).unwrap()))? == 0
-            {
-                return Err(io::Error::other(
-                    "missing frame callback or presentation feedback",
-                ));
-            }
-            self.client.receive()?;
-        }
+        self.client
+            .commit_surface(self.client.window.surface(), &image, id)
     }
 
     fn check(&mut self, heads: &Heads) -> io::Result<()> {
@@ -127,8 +83,22 @@ impl Window {
                 "output topology changed; restart the workload",
             ));
         }
-        for event in &self.client.state.events {
-            match *event {
+        for event in self.client.state.events.drain(..) {
+            match event {
+                Event::Frame(n, _) if n == self.frame => self.receipt.drawn = true,
+                Event::Output(n, global) if n == self.frame => {
+                    if self.receipt.output.replace(global).is_some() {
+                        return Err(io::Error::other("ambiguous sync_output"));
+                    }
+                }
+                Event::Displayed {
+                    id, time, sequence, ..
+                } if id == self.frame => {
+                    self.receipt.displayed = Some((time, sequence));
+                }
+                Event::Discarded(id) if id == self.frame => {
+                    return Err(io::Error::other("presentation discarded"));
+                }
                 Event::Window(ClientEvent::Close) => {
                     return Err(io::Error::other("window closed by compositor"));
                 }
@@ -176,7 +146,7 @@ fn marker(message: &str) -> io::Result<()> {
 }
 
 pub fn run(socket: &Path, input: &impl AsFd) -> io::Result<()> {
-    let first = Window::open(socket, false)?;
+    let mut first = Window::open(socket, false)?;
     let heads = first.client.window.outputs().clone();
     if heads.is_empty()
         || heads.values().any(|head| {
@@ -189,6 +159,7 @@ pub fn run(socket: &Path, input: &impl AsFd) -> io::Result<()> {
             "need active unrotated scale-1 outputs of at least 256x192",
         ));
     }
+    first.check(&heads)?;
     // Native Yambaru distributes successive new toplevels round-robin. Map
     // all editors first, then another full rotation for the adjacent PQ peers.
     let mut windows = vec![first];
@@ -206,29 +177,13 @@ fn commands(
     windows: &mut Vec<Window>,
 ) -> io::Result<()> {
     let count = heads.len();
-    for _ in 1..count {
-        windows.push(Window::open(socket, false)?);
-    }
-    present(windows, heads)?;
-    marker("READY editor")?;
+    ready(socket, windows, heads, false)?;
     let mut line = Vec::new();
     let mut bytes = [0; 256];
     loop {
         // Wayland stays responsive even when stdin is idle or a command is
         // split across reads. Never use read_line after seeing a single byte.
-        let ready = {
-            let mut fds: Vec<_> = windows
-                .iter()
-                .map(|window| PollFd::new(window.client.window.connection(), PollFlags::IN))
-                .collect();
-            fds.push(PollFd::new(input, PollFlags::IN));
-            poll(&mut fds, None)?;
-            fds.iter().position(|fd| !fd.revents().is_empty()).unwrap()
-        };
-        if let Some(window) = windows.get_mut(ready) {
-            window.client.receive()?;
-            window.check(heads)?;
-            window.client.state.events.clear();
+        if !service(windows, heads, Some(input.as_fd()), None)? {
             continue;
         }
         let n = rustix::io::read(input, &mut bytes)?;
@@ -248,16 +203,11 @@ fn commands(
             }
             match line.strip_suffix(b"\r").unwrap_or(&line) {
                 b"show" if windows.len() == count => {
-                    for _ in 0..count {
-                        windows.push(Window::open(socket, true)?);
-                    }
-                    present(&mut windows[count..], heads)?;
-                    marker("READY mixed")?;
+                    ready(socket, windows, heads, true)?;
                 }
                 b"hide" if windows.len() > count => {
                     close(windows, count)?;
-                    present(windows, heads)?;
-                    marker("READY editor")?;
+                    ready(socket, windows, heads, false)?;
                 }
                 b"quit" => return Ok(()),
                 _ => return Err(io::Error::other("expected show, hide or quit in sequence")),
@@ -267,14 +217,102 @@ fn commands(
     }
 }
 
-fn present(windows: &mut [Window], heads: &Heads) -> io::Result<()> {
-    let mut outputs = BTreeSet::new();
-    for window in windows {
-        if !outputs.insert(window.present(heads)?) {
-            return Err(io::Error::other("windows did not cover distinct outputs"));
+// Give every readable connection a turn, including editors while showing PQ.
+// A partial stdin command never prevents a close or a topology change winning.
+fn service(
+    windows: &mut [Window],
+    heads: &Heads,
+    input: Option<BorrowedFd<'_>>,
+    timeout: Option<Duration>,
+) -> io::Result<bool> {
+    let mut fds: Vec<_> = windows
+        .iter()
+        .map(|window| PollFd::new(window.client.window.connection(), PollFlags::IN))
+        .chain(input.map(|fd| PollFd::from_borrowed_fd(fd, PollFlags::IN)))
+        .collect();
+    let timeout = timeout
+        .map(Timespec::try_from)
+        .transpose()
+        .map_err(io::Error::other)?;
+    if poll(&mut fds, timeout.as_ref())? == 0 {
+        return Ok(false);
+    }
+    let readable: Vec<_> = fds
+        .into_iter()
+        .enumerate()
+        .filter_map(|(i, fd)| (!fd.revents().is_empty()).then_some(i))
+        .collect();
+    for i in readable {
+        let Some(window) = windows.get_mut(i) else {
+            return Ok(true);
+        };
+        window.client.receive()?;
+        window.check(heads)?;
+    }
+    Ok(false)
+}
+
+fn ready(socket: &Path, windows: &mut Vec<Window>, heads: &Heads, video: bool) -> io::Result<()> {
+    let start = if video { heads.len() } else { 0 };
+    while windows.len() < start + heads.len() {
+        let mut window = Window::open(socket, video)?;
+        window.check(heads)?;
+        windows.push(window);
+        service(windows, heads, None, Some(Duration::ZERO))?;
+    }
+
+    // Keep first-map order deterministic for native placement. Waiting for
+    // one callback must not suspend the other connections.
+    for index in start..windows.len() {
+        windows[index].submit()?;
+        let deadline = Instant::now() + TIMEOUT;
+        loop {
+            let receipt = &windows[index].receipt;
+            if receipt.drawn && receipt.displayed.is_some() {
+                break;
+            }
+            let remaining = deadline
+                .checked_duration_since(Instant::now())
+                .ok_or_else(|| {
+                    io::Error::other("missing frame callback or presentation feedback")
+                })?;
+            service(windows, heads, None, Some(remaining))?;
         }
     }
-    Ok(())
+
+    // A presentation is only a barrier for its own connection. Fence each
+    // window, then recheck coverage of both groups before acknowledging.
+    for window in &mut *windows {
+        window.client.roundtrip()?;
+        window.check(heads)?;
+    }
+    service(windows, heads, None, Some(Duration::ZERO))?;
+    for group in windows.chunks(heads.len()) {
+        let mut outputs = BTreeSet::new();
+        for window in group {
+            let output = window
+                .output
+                .ok_or_else(|| io::Error::other("no wl_surface.enter"))?;
+            if window.receipt.output != Some(output)
+                || !heads.contains_key(&output)
+                || !outputs.insert(output)
+            {
+                return Err(io::Error::other(
+                    "presentations do not cover distinct surface outputs",
+                ));
+            }
+        }
+    }
+    for window in &windows[start..] {
+        let (time, sequence) = window.receipt.displayed.unwrap();
+        let output = window.receipt.output.unwrap();
+        let kind = if video { "PQ10" } else { "editor" };
+        eprintln!(
+            "{kind} presentation output_global={output} sequence={sequence} time_ns={}",
+            time.as_nanos()
+        );
+    }
+    marker(if video { "READY mixed" } else { "READY editor" })
 }
 
 fn close(windows: &mut Vec<Window>, keep: usize) -> io::Result<()> {
