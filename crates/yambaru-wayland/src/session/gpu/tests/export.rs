@@ -1,0 +1,135 @@
+use std::io::ErrorKind;
+use std::time::Duration;
+
+use compio::runtime::Runtime;
+use compio::time::{timeout, timeout_at};
+use wayland_server::ListeningSocket;
+use yambaru_color::Target;
+use yambaru_render::{Renderer, effects::Program};
+
+use super::{Session, TestInput, wait};
+use crate::{Export, GraphicsConfig};
+
+async fn ready(session: &mut Session) {
+    loop {
+        session.dispatch().unwrap();
+        if session.gpu.as_ref().unwrap().export_ready() {
+            return;
+        }
+        if let Some(deadline) = session.deadline() {
+            if let Ok(value) = timeout_at(deadline, session.ready()).await {
+                value.unwrap();
+            }
+        } else {
+            session.ready().await.unwrap();
+        }
+    }
+}
+
+fn sample(image: &Export, x: usize, y: usize) -> [u8; 4] {
+    let index = (image.width as usize * y + x) * 4;
+    image.bgra[index..index + 4].try_into().unwrap()
+}
+
+fn revoked(session: &mut Session) {
+    assert!(
+        matches!(session.take_export(), Some(Err(error)) if error.kind() == ErrorKind::Interrupted)
+    );
+    assert!(session.take_export().is_none());
+}
+
+#[test]
+#[ignore = "requires isolated Lavapipe"]
+fn export_uses_a_fresh_permitted_scene_and_does_not_publish_a_flip() {
+    let icd = std::env::var("VK_DRIVER_FILES").unwrap();
+    assert!(icd.contains("lvp_icd") && !icd.contains(':'));
+    Runtime::new().unwrap().block_on(async {
+        timeout(Duration::from_secs(5), exercise()).await.unwrap();
+    });
+}
+
+async fn exercise() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = ListeningSocket::bind_absolute(dir.path().join("private")).unwrap();
+    let mut session = Session::create(socket, "seat0", || {}).unwrap();
+    assert_eq!(
+        session.request_export("test").unwrap_err().kind(),
+        ErrorKind::Unsupported
+    );
+    let renderer = Renderer::new(None).unwrap();
+    assert!(renderer.device_name().contains("llvmpipe"));
+    session
+        .configure_graphics(GraphicsConfig {
+            effect: Some(Program::bundled().unwrap()),
+            ..GraphicsConfig::default()
+        })
+        .unwrap();
+    session.enable_gpu(renderer, None).unwrap();
+    session.fixture_time(0);
+    let head = session.state.output(0, (0, 0).into(), 1., (96, 80));
+    session.add_gpu_output(0, head).unwrap();
+    session
+        .fixture_target(0, Target::hdr10(203, 1000).unwrap())
+        .unwrap();
+    let first = wait(&mut session, 0).await;
+    assert_eq!(
+        session.fixture_export(0).unwrap_err().kind(),
+        ErrorKind::WouldBlock
+    );
+    assert!(session.flip(first, Duration::ZERO, 1));
+    assert!(session.take_export().is_none());
+
+    // Keep a PQ flip pending while a newer pointer placement is exported.
+    session.input(TestInput::Motion(12., 12., 1));
+    let queued = wait(&mut session, 0).await;
+    session.fixture_export(0).unwrap();
+    assert_eq!(
+        session.fixture_export(0).unwrap_err().kind(),
+        ErrorKind::WouldBlock
+    );
+    session.input(TestInput::Motion(80., 12., 2));
+    ready(&mut session).await;
+    let image = session.take_export().unwrap().unwrap();
+    assert_eq!(
+        (image.width, image.height, image.bgra.len()),
+        (96, 80, 96 * 80 * 4)
+    );
+    assert_eq!(sample(&image, 12, 12), [0, 0, 0, 255]);
+    assert!((243..=246).contains(&sample(&image, 80, 12)[0]));
+    assert_eq!(session.pending_target(0), Some(queued));
+    assert_eq!(session.last_flip(0).unwrap().0, first);
+    assert!(session.take_export().is_none());
+
+    session.fixture_time(750);
+    session.fixture_export(0).unwrap();
+    ready(&mut session).await;
+    let later = session.take_export().unwrap().unwrap();
+    assert!(sample(&later, 40, 40)[0] > sample(&image, 40, 40)[0]);
+    assert_eq!(sample(&later, 80, 12), sample(&image, 80, 12));
+
+    // A completed but uncollected result is still revocable. Replacing a
+    // policy or removing a source never leaves old pixels for a future turn.
+    session.fixture_export(0).unwrap();
+    ready(&mut session).await;
+    session
+        .configure_graphics(GraphicsConfig::default())
+        .unwrap();
+    revoked(&mut session);
+    session.fixture_export(0).unwrap();
+    session.dispatch().unwrap();
+    session.input(TestInput::RemoveOutput(0));
+    let replacement = session.state.output(0, (0, 0).into(), 1., (32, 32));
+    session.add_gpu_output(0, replacement).unwrap();
+    revoked(&mut session);
+    assert!(!session.flip(queued, Duration::from_millis(20), 2));
+    let fresh = wait(&mut session, 0).await;
+    assert_ne!(fresh.generation, queued.generation);
+    assert!(session.flip(fresh, Duration::from_millis(30), 3));
+    session.fixture_export(0).unwrap();
+    ready(&mut session).await;
+    let new = session.take_export().unwrap().unwrap();
+    assert_eq!((new.width, new.height), (32, 32));
+    session.fixture_export(0).unwrap();
+    session.drain().await.unwrap();
+    revoked(&mut session);
+}

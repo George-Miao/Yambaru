@@ -210,6 +210,18 @@ impl Drop for Session {
 }
 
 impl Native {
+    pub(super) fn export_source(&self, connector: &str) -> io::Result<usize> {
+        let screen = self
+            .screens
+            .iter()
+            .find(|s| s.mode.connector == connector)
+            .ok_or(io::ErrorKind::NotFound)?;
+        if self.seat != Activation::Ready || screen.presented.is_none() {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        Ok(screen.mode.id.get() as usize)
+    }
+
     pub(super) fn started(&self) -> bool {
         self.started
     }

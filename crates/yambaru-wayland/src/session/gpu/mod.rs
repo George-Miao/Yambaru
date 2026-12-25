@@ -18,8 +18,13 @@ use super::native::Native;
 use super::presentation::{self, Queue, Stamp};
 use super::{Session, State, buffer, color};
 
+mod export;
 mod membership;
 mod plan;
+mod privacy;
+
+use export::Capture;
+pub use export::Export;
 #[cfg(all(test, feature = "test-input"))]
 mod tests;
 #[cfg(feature = "test-input")]
@@ -34,6 +39,7 @@ pub(super) struct Pipeline {
     cursor: Texture,
     heads: Vec<Head>,
     retiring: Vec<Queue>,
+    capture: Capture,
 }
 
 struct Head {
@@ -84,9 +90,12 @@ impl Head {
 impl Pipeline {
     pub fn new(
         state: &mut State,
-        renderer: Renderer,
+        mut renderer: Renderer,
         device: Option<Rc<OwnedFd>>,
     ) -> io::Result<Box<Self>> {
+        if let Some(program) = &state.graphics.effect {
+            renderer.install(program).map_err(io::Error::other)?;
+        }
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let epoch = NEXT.fetch_add(1, Ordering::Relaxed);
         let cursor = renderer
@@ -110,6 +119,7 @@ impl Pipeline {
             cursor,
             heads: Vec::new(),
             retiring: Vec::new(),
+            capture: Capture::Idle,
         }))
     }
 
@@ -165,16 +175,27 @@ impl Pipeline {
         true
     }
 
+    pub fn invalidate(&mut self, state: &mut State) {
+        for head in &mut self.heads {
+            head.image = None;
+        }
+        state.dirty = true;
+    }
+
+    fn disconnect(&mut self, mut queue: Queue) {
+        queue.disconnect();
+        if !queue.is_idle() {
+            self.retiring.push(queue);
+        }
+    }
+
     pub fn remove(&mut self, id: usize) {
         if let Some(index) = self.heads.iter().position(|head| head.id == id) {
             let head = self.heads.remove(index);
             head.members.leave(&self.heads);
             color::output(&head.output, None);
-            let mut queue = head.queue;
-            queue.disconnect();
-            if !queue.is_idle() {
-                self.retiring.push(queue);
-            }
+            self.revoke(Some(id));
+            self.disconnect(head.queue);
         }
     }
 
@@ -183,6 +204,7 @@ impl Pipeline {
             .iter()
             .filter_map(|head| head.retry.or_else(|| head.queue.deadline()))
             .chain(self.retiring.iter().filter_map(Queue::deadline))
+            .chain(self.capture.deadline())
             .min()
     }
 
@@ -190,7 +212,8 @@ impl Pipeline {
         let queues = self
             .retiring
             .iter()
-            .chain(self.heads.iter().map(|head| &head.queue));
+            .chain(self.heads.iter().map(|head| &head.queue))
+            .chain(self.capture.queue());
         super::any_ready(queues.map(|queue| queue.poll_ready(cx)))
     }
 
@@ -200,6 +223,7 @@ impl Pipeline {
         mut native: Option<&mut Native>,
     ) -> io::Result<()> {
         self.retire(state.buffers.renderer())?;
+        let clock = state.effect_clock();
         if std::mem::take(&mut state.dirty) {
             state.refresh();
             self.revision += 1;
@@ -228,7 +252,7 @@ impl Pipeline {
             }
             if let Some((target, at)) = head.queue.due(now) {
                 head.retry = None;
-                match head.compose(state, target, at, &self.cursor) {
+                match head.compose(state, target, at, &self.cursor, clock) {
                     Ok(()) => (),
                     Err(Error::Busy) => {
                         // No slot was admitted. Keep the unsent plan eligible
@@ -285,7 +309,7 @@ impl Pipeline {
                     .submitted(head.queue.submitted_frame().unwrap())?;
             }
         }
-        Ok(())
+        self.capture(state, clock)
     }
 
     fn retire(&mut self, renderer: &mut Renderer) -> io::Result<()> {
@@ -332,6 +356,12 @@ impl Pipeline {
         );
         if published {
             membership::flipped(&mut self.heads, index);
+            if state.animating() {
+                // Rearm this head at its own refresh cadence. A sibling's
+                // flip cannot drive an unchanged frame on this head.
+                self.heads[index].image = None;
+                state.dirty = true;
+            }
         }
         published
     }
@@ -397,7 +427,10 @@ impl Session {
     }
 
     pub(super) fn fixture_target(&mut self, id: usize, target: Destination) -> io::Result<()> {
-        if self.native.is_some() || target.kind() == yambaru_color::Kind::Capture {
+        if self.native.is_some()
+            || target.kind() == yambaru_color::Kind::Capture
+            || Destination::capture(target.white()).is_err()
+        {
             return Err(io::ErrorKind::InvalidInput.into());
         }
         let head = self

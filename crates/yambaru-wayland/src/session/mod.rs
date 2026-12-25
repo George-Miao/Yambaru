@@ -22,6 +22,7 @@ use smithay::wayland::shm::ShmState;
 use smithay::wayland::viewporter::ViewporterState;
 
 use crate::Trackpad;
+pub use gpu::Export;
 #[cfg(feature = "test-input")]
 pub use gpu::FrameMetrics;
 pub use graphics::{GraphicsConfig, OutputConfig};
@@ -155,6 +156,8 @@ struct State {
     layers: Vec<scene::Layer>,
     buffers: buffer::Buffers,
     graphics: GraphicsConfig,
+    #[cfg(feature = "test-input")]
+    effect_time: Option<u32>,
     committed: bool,
     dirty: bool,
     started: Instant,
@@ -244,7 +247,7 @@ impl Session {
         if let Some(gpu) = &self.gpu {
             // KMS rejection can require an SDR repaint after this turn's
             // schedules were built, without leaving an outstanding flip.
-            if self.state.dirty && !self.state.heads.is_empty() {
+            if gpu.export_ready() || (self.state.dirty && !self.state.heads.is_empty()) {
                 return Some(Instant::now());
             }
             return gpu
@@ -408,6 +411,8 @@ impl State {
             layers: Vec::new(),
             buffers: buffer::Buffers::default(),
             graphics: GraphicsConfig::default(),
+            #[cfg(feature = "test-input")]
+            effect_time: None,
             committed: false,
             dirty: true,
             started: Instant::now(),
