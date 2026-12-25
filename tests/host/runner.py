@@ -17,6 +17,9 @@ from dataclasses import dataclass
 
 SMOKE = Path(__file__).resolve().with_name("smoke.py")
 LIMIT = 45
+GRACE = 4
+REAP = 1
+RETURN = 6
 OUTPUT = 8192
 ERRORS = (OSError, RuntimeError, subprocess.SubprocessError)
 
@@ -103,19 +106,19 @@ class Seat:
             return self.desktop
         raise RuntimeError("unexpected active seat")
 
-    def switch(self, target):
-        login("activate", target.id)
-        until = time.monotonic() + 3
+    def switch(self, target, deadline):
+        login("activate", target.id, deadline=deadline)
+        until = min(deadline, time.monotonic() + 3)
         # Active can change between two show-session calls during a handoff.
-        while login("show-seat", "seat0", "-p", "ActiveSession", "--value").strip() != target.id:
+        while login("show-seat", "seat0", "-p", "ActiveSession", "--value", deadline=until).strip() != target.id:
             require(time.monotonic() < until, "VT activation timed out")
             time.sleep(0.05)
-        require(self.active(returning=target == self.desktop) == target, "seat changed")
+        require(self.active(deadline, returning=target == self.desktop) == target, "seat changed")
 
-    def restore(self):
+    def restore(self, deadline):
         # Never pull the seat back from a different session or unlock anything.
-        if self.active(returning=True) == self.test:
-            self.switch(self.desktop)
+        if self.active(deadline, returning=True) == self.test:
+            self.switch(self.desktop, deadline)
 
 
 def check_request(peer, stopping, deadline):
@@ -125,6 +128,7 @@ def check_request(peer, stopping, deadline):
 
 
 def smoke(peer, stopping, deadline, seat, require_pad):
+    check_request(peer, stopping, deadline - GRACE - REAP)
     command = [sys.executable, "-I", "-B", SMOKE]
     if require_pad:
         command.append("--require-pad")
@@ -137,48 +141,59 @@ def smoke(peer, stopping, deadline, seat, require_pad):
 
 
 def monitor(child, peer, stopping, deadline, seat):
+    # Wait for exit without reaping. The zombie reserves the PGID until the
+    # final signal has removed any descendants left by the smoke.
+    cutoff = deadline - GRACE - REAP
     output = bytearray()
+    exited = None
     try:
+        exited = os.pidfd_open(child.pid)
+        watched = [child.stdout, peer, exited]
         check_at = time.monotonic() + 1
         while True:
-            check_request(peer, stopping, deadline)
+            check_request(peer, stopping, cutoff)
             if time.monotonic() >= check_at:
-                require(seat.active(deadline) == seat.test, "test seat lost")
+                require(seat.active(cutoff) == seat.test, "test seat lost")
                 check_at = time.monotonic() + 1
-            wait = max(0, min(0.1, deadline - time.monotonic()))
-            if select.select([child.stdout, peer], [], [], wait)[0]:
-                check_request(peer, stopping, deadline)
+            wait = max(0, min(0.1, cutoff - time.monotonic()))
+            ready = select.select(watched, [], [], wait)[0]
+            check_request(peer, stopping, cutoff)
+            if child.stdout in ready:
                 chunk = os.read(child.stdout.fileno(), OUTPUT + 1)
-                if not chunk:
-                    break
                 output.extend(chunk)
                 require(len(output) <= OUTPUT, "excessive smoke output")
-        status = child.wait(timeout=min(1, max(0, deadline - time.monotonic())))
-        require(status == 0, f"trial exited {status}: {output.decode(errors='replace')}")
-        return bytes(output)
+                if not chunk:
+                    watched.remove(child.stdout)
+            elif exited in ready:
+                break
     finally:
         child.stdout.close()
-        if child.returncode is None:
+        try:
+            if exited is not None and not select.select([exited], [], [], 0)[0]:
+                with suppress(ProcessLookupError):
+                    os.killpg(child.pid, signal.SIGTERM)
+                grace = min(GRACE, max(0, deadline - REAP - time.monotonic()))
+                select.select([exited], [], [], grace)
+        finally:
+            if exited is not None:
+                os.close(exited)
             with suppress(ProcessLookupError):
-                os.killpg(child.pid, signal.SIGTERM)
-            with suppress(subprocess.TimeoutExpired):
-                child.wait(timeout=4)
-        # A failed smoke must not leave display clients or the seat behind.
-        with suppress(ProcessLookupError):
-            os.killpg(child.pid, signal.SIGKILL)
-        child.wait(timeout=1)
+                os.killpg(child.pid, signal.SIGKILL)
+            status = child.wait(timeout=min(REAP, max(0, deadline - time.monotonic())))
+    require(status == 0, f"trial exited {status}: {output.decode(errors='replace')}")
+    return bytes(output)
 
 
 def trial(peer, stopping, seat, require_pad):
     deadline = time.monotonic() + LIMIT
-    require(seat.active() == seat.desktop, "original desktop not active")
-    check_request(peer, stopping, deadline)
+    cutoff = deadline - RETURN - GRACE - REAP
+    require(seat.active(cutoff) == seat.desktop, "original desktop not active")
+    check_request(peer, stopping, cutoff)
     try:
-        seat.switch(seat.test)
-        check_request(peer, stopping, deadline)
-        return smoke(peer, stopping, deadline, seat, require_pad)
+        seat.switch(seat.test, cutoff)
+        return smoke(peer, stopping, deadline - RETURN, seat, require_pad)
     finally:
-        seat.restore()
+        seat.restore(deadline)
 
 
 def reply(peer, message):
@@ -202,12 +217,13 @@ def same_user(peer):
 
 
 @contextmanager
-def endpoint(path):
+def endpoint(path, prepare):
     with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as server:
         server.bind(str(path))
         owned = path.lstat()
         try:
             path.chmod(0o600)
+            prepare()
             server.listen(1)
             server.settimeout(0.25)
             yield server
@@ -267,8 +283,7 @@ def main(args):
         for sig in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
             signal.signal(sig, lambda *_: stopping.set())
         seat = Seat.discover()
-        seat.restore()
-        with endpoint(path) as server:
+        with endpoint(path, lambda: seat.restore(time.monotonic() + RETURN)) as server:
             print("Native smoke runner armed", flush=True)
             serve(server, seat, stopping, "--require-pad" in args)
         return 0
