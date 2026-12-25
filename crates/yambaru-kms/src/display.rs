@@ -62,8 +62,9 @@ pub enum Event {
     },
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 enum Change {
+    #[default]
     Unrelated,
     Probe,
     Retire,
@@ -116,12 +117,37 @@ fn classify<'a>(
     Change::Unrelated
 }
 
+#[derive(Default)]
+struct Hotplug {
+    pending: Change,
+    more: bool,
+}
+
+impl Hotplug {
+    const BUDGET: usize = 16;
+
+    // Preserve the strongest evidence across turns. Exactly BUDGET events
+    // also schedules one more turn: there might not be another fd wake.
+    fn drain(&mut self, mut changes: impl Iterator<Item = Change>) -> Option<Change> {
+        for _ in 0..Self::BUDGET {
+            let Some(change) = changes.next() else {
+                self.more = false;
+                return Some(std::mem::take(&mut self.pending));
+            };
+            self.pending = self.pending.max(change);
+        }
+        self.more = true;
+        None
+    }
+}
+
 /// The sole dispatcher for libseat, DRM hotplug and the active primary plane.
 /// The seat remains usable when no connector is present.
 pub struct Display {
     // Drop scanout and its seat device before closing the seat.
     scanout: Option<Scanout>,
     monitor: PollFd<MonitorSocket>,
+    hotplug: Hotplug,
     seat: Seat,
     driver: Option<String>,
     probed_through: u64,
@@ -139,6 +165,7 @@ impl Display {
         Ok(Self {
             scanout: None,
             monitor: PollFd::new(monitor)?,
+            hotplug: Hotplug::default(),
             seat,
             driver: driver.map(str::to_owned),
             probed_through: 0,
@@ -152,7 +179,7 @@ impl Display {
 
     /// Poll only; release the borrow before dispatching any source.
     pub fn poll_ready(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        if self.lost {
+        if self.lost || self.hotplug.more {
             return Poll::Ready(Ok(()));
         }
         if let Poll::Ready(result) = self.seat.poll_ready(cx) {
@@ -171,7 +198,6 @@ impl Display {
     /// old presentation work before processing any queued DRM completion.
     pub fn dispatch(&mut self) -> io::Result<Vec<Event>> {
         let mut events = Vec::new();
-        let mut changed = false;
         match self.seat.dispatch()? {
             Some(SeatEvent::Disable) => {
                 self.remove(&mut events);
@@ -180,38 +206,41 @@ impl Display {
             }
             Some(SeatEvent::Enable) => {
                 events.push(Event::Enabled);
-                changed = true;
+                self.hotplug.pending = Change::Probe;
             }
             None => {}
         }
-        for event in self.monitor.iter().take(16) {
-            if let Some(scanout) = &self.scanout {
-                if event.sequence_number() <= self.probed_through {
-                    continue;
-                }
-                match classify(
-                    &scanout.card.path,
-                    scanout.link.connector.handle().into(),
-                    || scanout.link.connector.to_string(),
-                    event.syspath(),
-                    event.event_type(),
-                    |key| event.property_value(key),
-                ) {
-                    Change::Unrelated => continue,
-                    Change::Probe => {}
-                    Change::Retire => self.lost = true,
-                }
+        let changes = self.monitor.iter().map(|event| {
+            let Some(scanout) = &self.scanout else {
+                return Change::Probe;
+            };
+            if event.sequence_number() <= self.probed_through {
+                return Change::Unrelated;
             }
-            changed = true;
-        }
+            classify(
+                &scanout.card.path,
+                scanout.link.connector.handle().into(),
+                || scanout.link.connector.to_string(),
+                event.syspath(),
+                event.event_type(),
+                |key| event.property_value(key),
+            )
+        });
+        let Some(change) = self.hotplug.drain(changes) else {
+            // Yield to input, IPC and seat processing without delivering a
+            // flip or allowing a draw against a possibly retired generation.
+            return Ok(events);
+        };
         if !self.seat.active() {
             return Ok(events);
         }
+        let mut changed = change != Change::Unrelated;
+        self.lost |= change == Change::Retire;
         if let Some(scanout) = &mut self.scanout {
             if changed && !self.lost {
                 self.lost = match scanout.link.current(&scanout.card) {
                     Ok(current) => !current,
-                    Err(e) if card::gone(&e) => true,
+                    Err(e) if card::gone(&e) || e.kind() == io::ErrorKind::Unsupported => true,
                     Err(e) => return Err(e),
                 };
             }
@@ -266,7 +295,7 @@ impl Display {
         draw: impl FnOnce(&mut [u8], i32, i32, usize) -> io::Result<()>,
     ) -> io::Result<bool> {
         let scanout = self.scanout.as_mut().ok_or(io::ErrorKind::NotFound)?;
-        if self.lost {
+        if self.lost || self.hotplug.more {
             return Ok(false);
         }
         match scanout.present(id, frame, draw) {
@@ -283,6 +312,29 @@ impl Display {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exact_budget_finishes_without_another_descriptor_event() {
+        let mut hotplug = Hotplug::default();
+        let mut batch = std::iter::repeat_n(Change::Probe, Hotplug::BUDGET);
+        assert_eq!(hotplug.drain(&mut batch), None);
+        assert!(hotplug.more);
+        assert_eq!(hotplug.drain(&mut batch), Some(Change::Probe));
+        assert!(!hotplug.more);
+        assert_eq!(hotplug.drain(&mut batch), Some(Change::Unrelated));
+    }
+
+    #[test]
+    fn hotplug_behind_unrelated_traffic_retires_before_flips_resume() {
+        let mut hotplug = Hotplug::default();
+        let mut burst = std::iter::repeat_n(Change::Unrelated, Hotplug::BUDGET + 4)
+            .chain([Change::Retire])
+            .chain(std::iter::repeat_n(Change::Probe, Hotplug::BUDGET));
+        assert_eq!(hotplug.drain(&mut burst), None);
+        assert_eq!(hotplug.drain(&mut burst), None);
+        assert_eq!(hotplug.drain(&mut burst), Some(Change::Retire));
+        assert!(!hotplug.more);
+    }
 
     #[test]
     fn queued_hotplug_survives_matching_final_edid_but_ignores_other_connectors() {

@@ -80,10 +80,20 @@ pub(super) fn gone(error: &io::Error) -> bool {
 }
 
 pub(super) fn connect(devices: &Devices, filter: Option<&str>) -> io::Result<Option<Scanout>> {
+    select(
+        candidates(devices.name(), filter)?
+            .iter()
+            .map(|device| Card::probe(devices, filter, device)),
+    )
+}
+
+// A failing connector (or card) must not hide a later usable output. Keep
+// the first actionable failure in case every candidate is unusable.
+fn select<T>(candidates: impl Iterator<Item = io::Result<Option<T>>>) -> io::Result<Option<T>> {
     let mut failure = None;
-    for device in candidates(devices.name(), filter)? {
-        match Card::probe(devices, filter, &device) {
-            Ok(Some(scanout)) => return Ok(Some(scanout)),
+    for candidate in candidates {
+        match candidate {
+            Ok(Some(output)) => return Ok(Some(output)),
             Ok(None) => {}
             Err(e) if gone(&e) => {}
             Err(e) => {
@@ -131,22 +141,11 @@ impl Card {
             }
         }
         let resources = card.resource_handles()?;
-        let mut failure = None;
-        for &handle in resources.connectors() {
-            let Some(link) = card.link(&driver, handle)? else {
-                continue;
-            };
-            match Scanout::start(card.clone(), &resources, link) {
-                Ok(scanout) => return Ok(Some(scanout)),
-                Err(e) => {
-                    failure.get_or_insert(e);
-                }
-            }
-        }
-        match failure {
-            Some(e) => Err(e),
-            None => Ok(None),
-        }
+        select(resources.connectors().iter().map(|&handle| {
+            card.link(&driver, handle)?
+                .map(|link| Scanout::start(card.clone(), &resources, link))
+                .transpose()
+        }))
     }
 
     pub fn link(&self, driver: &str, handle: connector::Handle) -> io::Result<Option<Link>> {
@@ -256,6 +255,15 @@ mod tests {
         assert_eq!(choose_mode("amdgpu", &modes), Some(preferred));
         assert_eq!(refresh(preferred), 59_940);
         assert_eq!(choose_mode("vkms", &[preferred, interlaced]), None);
+    }
+
+    #[test]
+    fn unsupported_timing_cannot_hide_a_later_usable_connector() {
+        let probe = |other| {
+            select([Err(io::ErrorKind::Unsupported.into()), Ok(None), Ok(other)].into_iter())
+        };
+        assert_eq!(probe(Some("DP-2")).unwrap(), Some("DP-2"));
+        assert_eq!(probe(None).unwrap_err().kind(), io::ErrorKind::Unsupported);
     }
 
     #[test]
