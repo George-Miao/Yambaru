@@ -31,13 +31,14 @@ impl Heads {
     pub fn probe(
         card: Rc<Card>,
         driver: String,
+        nodes: Nodes,
         events: &mut Vec<Event>,
     ) -> io::Result<Option<Self>> {
         let mut heads = Self {
             active: Vec::new(),
             unsupported: Vec::new(),
             watch: PollFd::new(card.as_fd().try_clone_to_owned()?)?,
-            nodes: Nodes::query(&card)?,
+            nodes,
             card,
             driver,
             cookie: 0,
@@ -46,11 +47,11 @@ impl Heads {
         Ok((!heads.active.is_empty()).then_some(heads))
     }
 
-    pub fn open_render(&self, id: OutputId) -> io::Result<Option<OwnedFd>> {
+    pub fn nodes(&self, id: OutputId) -> io::Result<&Nodes> {
         if !self.active.iter().any(|head| !head.lost && head.id() == id) {
             return Err(io::ErrorKind::NotFound.into());
         }
-        self.nodes.open_render(&self.card)
+        Ok(&self.nodes)
     }
 
     /// One anonymous hotplug can be attributed to a visible topology

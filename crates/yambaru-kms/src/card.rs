@@ -83,14 +83,29 @@ pub(super) fn gone(error: &io::Error) -> bool {
     )
 }
 
+pub(super) struct Primary {
+    path: PathBuf,
+    dev: Dev,
+}
+
+impl Primary {
+    fn matches(&self, path: &Path, dev: Option<Dev>) -> bool {
+        self.path == path && Some(self.dev) == dev
+    }
+}
+
 pub(super) fn connect(
     devices: &Devices,
     filter: Option<&str>,
+    primary: Option<&Primary>,
     events: &mut Vec<Event>,
 ) -> io::Result<Option<Heads>> {
     select(
         candidates(devices.name(), filter)?
             .iter()
+            .filter(|device| {
+                primary.is_none_or(|pin| pin.matches(device.syspath(), device.devnum()))
+            })
             .map(|device| Card::probe(devices, filter, device, events)),
     )
 }
@@ -150,7 +165,13 @@ impl Card {
                 ));
             }
         }
-        Heads::probe(card, driver, events)
+        let nodes = Nodes::query(&card)?;
+        // A devnode can be replaced between enumeration and libseat open.
+        // Never issue a modeset using a different device than the candidate.
+        if Some(nodes.primary) != device.devnum() {
+            return Ok(None);
+        }
+        Heads::probe(card, driver, nodes, events)
     }
 
     // During unregister GETRESOURCES can still report live-looking links on
@@ -206,6 +227,13 @@ impl Nodes {
             primary: fstat(card)?.st_rdev,
             timeline: timeline(card)?,
         })
+    }
+
+    pub fn pin(&self, card: &Card) -> Primary {
+        Primary {
+            path: card.path.clone(),
+            dev: self.primary,
+        }
     }
 
     pub fn primary(&self) -> (u32, u32) {
@@ -315,6 +343,22 @@ mod tests {
     use drm_ffi::drm_mode_modeinfo;
 
     use super::*;
+
+    #[test]
+    fn primary_affinity_does_not_follow_a_reused_minor_or_a_renumbered_device() {
+        use rustix::fs::makedev;
+
+        let path = Path::new("/sys/devices/gpu/drm/card1");
+        let dev = makedev(226, 1);
+        let pin = Primary {
+            path: path.to_owned(),
+            dev,
+        };
+        assert!(pin.matches(path, Some(dev)));
+        assert!(!pin.matches(Path::new("/sys/devices/other/drm/card1"), Some(dev)));
+        assert!(!pin.matches(path, Some(makedev(226, 2))));
+        assert!(!pin.matches(path, None));
+    }
 
     #[test]
     fn render_identity_requires_the_opened_sibling_even_for_dynamic_minors() {

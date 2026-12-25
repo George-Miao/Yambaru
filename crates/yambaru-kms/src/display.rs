@@ -170,6 +170,7 @@ pub struct Display {
     hotplug: Hotplug,
     seat: Seat,
     driver: Option<String>,
+    primary: Option<card::Primary>,
     probed_through: u64,
 }
 
@@ -187,6 +188,7 @@ impl Display {
             hotplug: Hotplug::default(),
             seat,
             driver: driver.map(str::to_owned),
+            primary: None,
             probed_through: 0,
         })
     }
@@ -195,14 +197,22 @@ impl Display {
         self.seat.devices.clone()
     }
 
+    /// Restrict subsequent probes to this active output's primary node.
+    /// Call after binding a hardware renderer. The pin survives VT changes
+    /// and zero outputs; revalidate renderer identity on each fresh `Added`.
+    pub fn pin_primary(&mut self, id: OutputId) -> io::Result<()> {
+        let heads = self.heads.as_ref().ok_or(io::ErrorKind::NotFound)?;
+        let nodes = heads.nodes(id)?;
+        self.primary.get_or_insert_with(|| nodes.pin(&heads.card));
+        Ok(())
+    }
+
     /// Open a new unprivileged render file for explicit synchronization, never
     /// a duplicate DRM master. `None` means no matching timeline-capable node.
     /// Stop submissions on `Removed` and drop the fd after its consumers drain.
     pub fn open_render(&self, id: OutputId) -> io::Result<Option<OwnedFd>> {
-        self.heads
-            .as_ref()
-            .ok_or(io::ErrorKind::NotFound)?
-            .open_render(id)
+        let heads = self.heads.as_ref().ok_or(io::ErrorKind::NotFound)?;
+        heads.nodes(id)?.open_render(&heads.card)
     }
 
     /// Poll only; release the borrow before dispatching any source.
@@ -323,7 +333,12 @@ impl Display {
     }
 
     fn connect(&mut self, events: &mut Vec<Event>) -> io::Result<()> {
-        self.heads = card::connect(&self.seat.devices, self.driver.as_deref(), events)?;
+        self.heads = card::connect(
+            &self.seat.devices,
+            self.driver.as_deref(),
+            self.primary.as_ref(),
+            events,
+        )?;
         Ok(())
     }
 
