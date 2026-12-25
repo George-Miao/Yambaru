@@ -14,6 +14,8 @@ from devices import check_pad, touchpad, vkms_node
 from session import DISPLAY, RUNTIME, pilot
 
 
+ACTIVE_TTY = Path("/sys/class/tty/tty0/active")
+BUSY = (1, "", "yambaru-native-smoke: busy\n")
 CONTROL = RUNTIME / "yambaru-native-smoke.sock"
 WAYLAND = RUNTIME / DISPLAY
 
@@ -39,7 +41,7 @@ def login(tty, kind):
 
 def desktop():
     identity = login(7, "wayland")
-    assert Path("/sys/class/tty/tty0/active").read_text().strip() == "tty7"
+    assert ACTIVE_TTY.read_text().strip() == "tty7"
     assert "wl_compositor" in check_output(["wayland-info"], text=True, timeout=3, **pilot())
     return identity, WAYLAND.stat().st_ino
 
@@ -96,7 +98,7 @@ def padless_trial(*, after_disconnect=False):
                     return
                 # The old worker restores the seat just before it retires.
                 output, error = caller.communicate()
-                if not (after_disconnect and caller.returncode == 1 and error == "yambaru-native-smoke: busy\n"):
+                if not after_disconnect or (caller.returncode, output, error) != BUSY:
                     raise AssertionError(f"run exited before the first padless flip: {output}{error}")
             finally:
                 if caller.poll() is None:
@@ -122,6 +124,11 @@ def check_report(report, *, display_only=False):
 def require_pad_trials(original, recovered):
     # Let the real enumeration deadline expire with a known-working display.
     with padless_trial() as missing:
+        assert ACTIVE_TTY.read_text().strip() == "tty4"
+        other = run(["yambaru-native-smoke", "run"], capture_output=True, text=True, timeout=2, **pilot())
+        assert (other.returncode, other.stdout, other.stderr) == BUSY, other
+        assert missing.poll() is None and ACTIVE_TTY.read_text().strip() == "tty4"
+        print("Concurrent run refused as busy; original trial retained tty4.")
         output, error = missing.communicate(timeout=20)
         assert missing.returncode == 1 and not output and "PASS" not in error, (output, error)
         assert error.rstrip().endswith("Native smoke failed: initial: required touchpad not detected"), error
