@@ -83,17 +83,29 @@ mode = "sdr"
     stage.replace(run / "profile.toml")
 
 
+def initial_wait(state, require_pad):
+    """IPC can come up before seat activation, the first flip and input enumeration."""
+    if not state["active"]:
+        return "seat inactive"
+    if not state["outputs"]:
+        return "no output detected"
+    if not state["outputs"][0]["presented_frame"]:
+        return "no confirmed flip"
+    if require_pad and not state["pads"]:
+        return "required touchpad not detected"
+    return None
+
+
 def observe(state, connector, tap, previous=None, require_pad=False):
     """Wait only for enumeration, client focus, a confirmed flip or a deferred reload."""
-    require(state["active"], "seat inactive")
-    if previous is None and not state["outputs"]:
+    if previous is None and initial_wait(state, require_pad):
         return None
+    require(state["active"], "seat inactive")
     require(len(state["outputs"]) == 1, "expected one output")
     head, = state["outputs"]
     require(head["driver"] and head["connector"] == connector, "unexpected output")
     require(all(head[k] > 0 for k in ("width", "height", "refresh_mhz")), "invalid mode")
     pads = state["pads"]
-    require(pads or not require_pad, "required touchpad not detected")
     for pad in pads:
         require(pad["native_drag"] and pad["drag_requested"] and pad["resolution_source"] == "device"
                 and (pad["resolution_x"] or 0) > 0 and pad["acceleration"] == "yambaru"
@@ -104,8 +116,10 @@ def observe(state, connector, tap, previous=None, require_pad=False):
         old, = previous["outputs"]
         require(head["driver"] == old["driver"] and head["generation"] == old["generation"],
                 "display was replaced")
-        require(sorted(p["id"] for p in pads) == sorted(p["id"] for p in previous["pads"]),
-                "touchpad set changed")
+        # An optional pad may first appear between the initial flip and client focus.
+        if previous["pads"] or previous["seat"]["focus"] is not None:
+            require(sorted(p["id"] for p in pads) == sorted(p["id"] for p in previous["pads"]),
+                    "touchpad set changed")
         if previous["seat"]["focus"] is not None:
             require(focus == previous["seat"]["focus"], "lost client focus")
     else:
@@ -156,6 +170,7 @@ def trial(run, connector, require_pad):
 
     def sample(label, tap, previous=None):
         end = min(deadline, monotonic() + (6 if previous else 10))
+        snapshot = None
         while monotonic() < end:
             require(not cancelled, "trial interrupted")
             active_tty()
@@ -164,11 +179,16 @@ def trial(run, connector, require_pad):
             if (run / DISPLAY).is_socket() and (run / "yambaru.sock").is_socket():
                 reply = sp.check_output(["yam", "snapshot"], cwd=run, env=env,
                                         stdin=sp.DEVNULL, stderr=sp.DEVNULL, timeout=2)
-                state = observe(json.loads(reply)["native"], connector, tap, previous, require_pad)
+                snapshot = json.loads(reply)["native"]
+                state = observe(snapshot, connector, tap, previous, require_pad)
                 require(not cancelled, "trial interrupted")
                 if state:
                     return state
             sleep(0.06)
+        if snapshot is None:
+            raise RuntimeError(f"{label}: no native snapshot")
+        if previous is None:
+            raise RuntimeError(f"initial: {initial_wait(snapshot, require_pad) or 'tap profile not applied'}")
         raise RuntimeError(f"{label}: no fresh flip with the expected focus and tap profile")
 
     with child(server, run, env, stdin=None) as daemon:
@@ -176,15 +196,16 @@ def trial(run, connector, require_pad):
         head = state["outputs"][0]
         frames = [head["presented_frame"]]
         with child(client, run, dict(env, WAYLAND_DISPLAY=DISPLAY)) as panel:
-            steps = [("focused", True)]
+            state = sample("focused", True, state)
+            frames.append(state["outputs"][0]["presented_frame"])
             if state["pads"]:
-                steps.extend((("tap off", False), ("tap restored", True)))
-            for label, tap in [*steps, ("final", True)]:
-                if state["pads"] and state["pads"][0]["tap"] != tap:
+                for label, tap in (("tap off", False), ("tap restored", True)):
                     configure(run, connector, tap)
                     daemon.send_signal(signal.SIGHUP)
-                state = sample(label, tap, state)
-                frames.append(state["outputs"][0]["presented_frame"])
+                    state = sample(label, tap, state)
+                    frames.append(state["outputs"][0]["presented_frame"])
+            state = sample("final", True, state)
+            frames.append(state["outputs"][0]["presented_frame"])
             require(panel.poll() is None and daemon.poll() is None, "lost client or compositor")
     require(not cancelled, "trial interrupted")
     print(f"PASS {head['driver']} {connector} {head['width']}x{head['height']}@{head['refresh_mhz']/1000:g}Hz "

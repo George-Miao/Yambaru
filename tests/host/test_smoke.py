@@ -5,7 +5,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
-from smoke import discover, observe
+from smoke import discover, initial_wait, observe
 
 DISPLAY = "HDMI-A-2"
 
@@ -45,12 +45,43 @@ class Trial(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 discover(root)
 
+    def test_pre_activation_is_pending_only_before_baseline(self):
+        for change in (dict(active=False, outputs=[]), dict(active=False), dict(outputs=[])):
+            pending = dict(focused(), **change)
+            pending["seat"]["focus"] = None
+            with self.subTest(change=change):
+                self.assertIsNone(observe(pending, DISPLAY, True))
+                with self.assertRaises(RuntimeError):
+                    observe(pending, DISPLAY, True, focused())
+
+    def test_required_pad_can_enumerate_after_output_and_flip(self):
+        initial = focused()
+        initial["seat"]["focus"] = None
+        pending = deepcopy(initial)
+        pending["pads"] = []
+        pending["outputs"][0]["presented_frame"] = None
+        self.assertIsNone(observe(pending, DISPLAY, True, require_pad=True))
+        pending["outputs"][0]["presented_frame"] = 42
+        self.assertIsNone(observe(pending, DISPLAY, True, require_pad=True))
+        self.assertIs(observe(initial, DISPLAY, True, require_pad=True), initial)
+        with self.assertRaisesRegex(RuntimeError, "touchpad set changed"):
+            observe(pending, DISPLAY, True, initial, require_pad=True)
+
+    def test_optional_pad_can_enumerate_before_focus(self):
+        old = focused()
+        old["seat"]["focus"] = None
+        old["pads"] = []
+        new = focused()
+        new["outputs"][0]["presented_frame"] += 1
+        self.assertIs(observe(new, DISPLAY, True, old), new)
+        with self.assertRaisesRegex(RuntimeError, "touchpad set changed"):
+            observe(new, DISPLAY, True, dict(new, pads=[]))
+
     def test_display_only_is_explicitly_optional(self):
         old = focused()
         old["pads"] = []
         old["seat"]["focus"] = None
-        with self.assertRaises(RuntimeError):
-            observe(old, DISPLAY, True, require_pad=True)
+        self.assertEqual(initial_wait(old, True), "required touchpad not detected")
         self.assertIs(observe(old, DISPLAY, True), old)
         new = focused()
         new["pads"] = []
