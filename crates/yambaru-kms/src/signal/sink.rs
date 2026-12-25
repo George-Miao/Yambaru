@@ -90,14 +90,14 @@ pub(crate) fn metadata(peak: u16) -> [u8; 32] {
 }
 
 #[cfg(test)]
-pub(super) mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn checksum(block: &mut [u8]) {
         block[127] = block[..127].iter().copied().fold(0_u8, u8::wrapping_sub);
     }
 
-    pub(in crate::signal) fn display() -> [u8; 256] {
+    pub(crate) fn display() -> [u8; 256] {
         let mut edid = [0; 256];
         edid[1..7].fill(255);
         edid[18..21].copy_from_slice(&[1, 4, 0xb5]);

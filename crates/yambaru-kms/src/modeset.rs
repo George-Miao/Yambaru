@@ -270,7 +270,7 @@ impl Modeset {
         }
         let blob = card.create_property_blob(&link.mode)?;
         on.set(mode_index, blob.into());
-        let result = on.commit(card, None);
+        let result = on.commit(None, |request, flags, key| request.submit(card, flags, key));
         // The active CRTC holds its own reference until this mode is retired.
         let _ = card.destroy_property_blob(blob.into());
         result.map_err(|(_, error)| error)?;
@@ -300,29 +300,66 @@ impl Modeset {
         cookie: u64,
         peak: Option<u16>,
     ) -> Result<(), (SignalFailure, io::Error)> {
+        self.transaction(
+            fb,
+            cookie,
+            peak,
+            |data| card.create_property_blob(data).map(u64::from),
+            |request, flags, key| request.submit(card, flags, key),
+            |blob| {
+                let _ = card.destroy_property_blob(blob);
+            },
+        )
+    }
+
+    // Only these three I/O operations depend on the DRM fd. Keep one blob
+    // and the exact same property arrays live through both submissions.
+    pub fn transaction(
+        &mut self,
+        fb: framebuffer::Handle,
+        cookie: u64,
+        peak: Option<u16>,
+        create: impl FnOnce(&[u8; 32]) -> io::Result<u64>,
+        submit: impl FnMut(&atomic::Arrays<'_>, Flags, u64) -> io::Result<()>,
+        release: impl FnOnce(u64),
+    ) -> Result<(), (SignalFailure, io::Error)> {
         let blob = peak
-            .map(|nits| card.create_property_blob(&signal::metadata(nits)))
+            .map(|nits| create(&signal::metadata(nits)))
             .transpose()
-            .map_err(|e| (SignalFailure::Allocation, e))?
-            .map(u64::from);
+            .map_err(|e| (SignalFailure::Allocation, e))?;
         self.on.set(self.fb_index, u64::from(u32::from(fb)));
         self.colors.apply(&mut self.on, blob);
-        let result = self.on.commit(card, Some(cookie));
+        let result = self.on.commit(Some(cookie), submit);
         if let Some(blob) = blob {
-            let _ = card.destroy_property_blob(blob);
+            release(blob);
         }
         result
     }
 
     pub fn verify(&self, card: &Card, peak: Option<u16>) -> io::Result<()> {
-        self.on.verify(card, self.connector)?;
-        self.on.verify(card, self.route.crtc)?;
-        self.on.verify(card, self.route.plane)?;
+        self.readback(
+            peak,
+            |on| {
+                on.verify(card, self.connector)?;
+                on.verify(card, self.route.crtc)?;
+                on.verify(card, self.route.plane)
+            },
+            |blob| card.get_property_blob(blob),
+        )
+    }
+
+    pub fn readback(
+        &self,
+        peak: Option<u16>,
+        properties: impl FnOnce(&Request) -> io::Result<()>,
+        metadata: impl FnOnce(u64) -> io::Result<Vec<u8>>,
+    ) -> io::Result<()> {
+        properties(&self.on)?;
         if let Some(peak) = peak {
             let blob = self
                 .on
                 .value(self.colors.metadata.expect("negotiated HDR metadata"));
-            if card.get_property_blob(blob)? != signal::metadata(peak) {
+            if metadata(blob)? != signal::metadata(peak) {
                 return Err(io::ErrorKind::InvalidData.into());
             }
         }
@@ -337,6 +374,50 @@ impl Modeset {
 
     pub fn disable(&mut self, card: &Card) -> io::Result<()> {
         card.atomic_commit(Flags::ALLOW_MODESET, std::mem::take(&mut self.off))
+    }
+
+    // Snapshot immediately after a 1920x1080 SDR modeset. As in production
+    // the retained mode blob and geometry are not regenerated on transition.
+    #[cfg(test)]
+    pub fn panel() -> Self {
+        use drm::control::from_u32;
+
+        let prop = |n| from_u32::<property::Handle>(n).unwrap();
+        let mut on = Request::default();
+        on.add(11, prop(1), 12);
+        let colors = Colors {
+            space: Some(on.add(11, prop(2), 0)),
+            metadata: Some(on.add(11, prop(3), 0)),
+            depth: Some(on.add(11, prop(4), 8)),
+            sdr_depth: 8,
+            hdr: Ok(9),
+        };
+        on.add(11, prop(5), 0);
+        on.add(12, prop(6), 1);
+        on.add(12, prop(7), 88);
+        for n in 8..=11 {
+            on.add(12, prop(n), 0);
+        }
+        let fb_index = on.add(13, prop(12), 40);
+        for (n, value) in [12, 0, 0, 1920 << 16, 1080 << 16, 0, 0, 1920, 1080]
+            .into_iter()
+            .enumerate()
+        {
+            on.add(13, prop(13 + n as u32), value);
+        }
+        Self {
+            route: Route {
+                crtc: from_u32(12).unwrap(),
+                plane: from_u32(13).unwrap(),
+                xr30: true,
+            },
+            fb: prop(12),
+            fb_index,
+            connector: from_u32(11).unwrap(),
+            colors,
+            on,
+            off: AtomicModeReq::new(),
+        }
     }
 }
 

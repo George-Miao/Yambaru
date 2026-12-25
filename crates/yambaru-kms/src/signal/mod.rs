@@ -3,6 +3,8 @@ use std::{fmt, io};
 mod sink;
 
 pub(crate) use sink::metadata;
+#[cfg(test)]
+pub(crate) use sink::tests::display;
 
 /// Connection-time policy. Even an explicit HDR request requires a verified
 /// sink and pipeline and a working composed SDR frame first.

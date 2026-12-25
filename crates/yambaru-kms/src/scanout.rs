@@ -12,6 +12,9 @@ use crate::signal::Signal;
 use crate::stamp::Counter;
 use crate::{Encoding, Event, Output, OutputId, SignalFailure, SignalPolicy, SignalState};
 
+#[cfg(test)]
+mod transaction;
+
 // A renderer can report the same errno as a disappearing DRM device. Only
 // failures at the device boundary should invalidate the output generation.
 #[derive(Debug)]
@@ -76,6 +79,33 @@ impl Drop for Surface {
     }
 }
 
+// Keep both SDR buffers available for rollback even under VRAM pressure.
+// Both pairs share a front/back index; a failed submit never advances it.
+struct Buffers<T> {
+    sdr: [T; 2],
+    hdr: Option<[T; 2]>,
+}
+
+impl<T> Buffers<T> {
+    fn back(
+        &mut self,
+        index: usize,
+        encoding: Encoding,
+        mut allocate: impl FnMut(DrmFourcc) -> Result<T, PresentError>,
+    ) -> Result<&mut T, PresentError> {
+        match encoding {
+            Encoding::Sdr => Ok(&mut self.sdr[index]),
+            Encoding::Pq => {
+                if self.hdr.is_none() {
+                    let mut new = || allocate(DrmFourcc::Xrgb2101010);
+                    self.hdr = Some([new()?, new()?]);
+                }
+                Ok(&mut self.hdr.as_mut().unwrap()[index])
+            }
+        }
+    }
+}
+
 // Frame numbers belong to the caller and can repeat, even on the same
 // CRTC. Only the card-wide submission cookie identifies a kernel request.
 struct Pending {
@@ -108,6 +138,24 @@ impl Flips {
         Ok(true)
     }
 
+    fn verified(
+        &mut self,
+        signal: &mut Signal,
+        cookie: u64,
+        flip: PageFlipEvent,
+        readback: impl FnOnce(Option<u16>) -> io::Result<()>,
+    ) -> Option<Event> {
+        let event = self.complete(cookie, flip)?;
+        let peak = signal.peak();
+        if signal.flipped(|| readback(peak)) {
+            return Some(event);
+        }
+        let Event::Flipped { id, frame, .. } = event else {
+            unreachable!()
+        };
+        Some(Event::Discarded { id, frame })
+    }
+
     fn complete(&mut self, cookie: u64, flip: PageFlipEvent) -> Option<Event> {
         if flip.crtc != self.crtc || self.pending.as_ref()?.cookie != cookie {
             return None;
@@ -125,8 +173,7 @@ impl Flips {
 pub(super) struct Scanout {
     pub lost: bool,
     modeset: Modeset,
-    sdr: [Surface; 2],
-    hdr: Option<[Surface; 2]>,
+    buffers: Buffers<Surface>,
     signal: Signal,
     flips: Flips,
     card: Rc<Card>,
@@ -158,8 +205,10 @@ impl Scanout {
         Ok(Self {
             lost: false,
             modeset,
-            sdr: [front, back],
-            hdr: None,
+            buffers: Buffers {
+                sdr: [front, back],
+                hdr: None,
+            },
             signal: Signal::default(),
             flips,
             card,
@@ -234,26 +283,11 @@ impl Scanout {
             return Ok(false);
         }
         let result = self.flips.submit(id, frame, |back| {
-            // Keep both SDR buffers available for rollback even under VRAM
-            // pressure. Do not write either live or pending scanout storage.
-            let surfaces = match encoding {
-                Encoding::Sdr => &mut self.sdr,
-                Encoding::Pq => {
-                    if self.hdr.is_none() {
-                        let new = || {
-                            Surface::new(
-                                self.card.clone(),
-                                self.sdr[0].buffer.size(),
-                                DrmFourcc::Xrgb2101010,
-                            )
-                            .map_err(PresentError::Device)
-                        };
-                        self.hdr = Some([new()?, new()?]);
-                    }
-                    self.hdr.as_mut().unwrap()
-                }
-            };
-            let surface = &mut surfaces[back];
+            let surface = self.buffers.back(back, encoding, |format| {
+                let (width, height) = self.link.mode.size();
+                Surface::new(self.card.clone(), (width.into(), height.into()), format)
+                    .map_err(PresentError::Device)
+            })?;
             surface.draw(draw)?;
             let cookie = next_cookie
                 .checked_add(1)
@@ -270,35 +304,37 @@ impl Scanout {
             *next_cookie = cookie;
             Ok(cookie)
         });
-        let (failure, error) = match result {
-            Err(PresentError::Rejected(failure, error)) => (failure, error),
-            Err(PresentError::Device(error)) => (SignalFailure::Allocation, error),
-            other => return other,
-        };
-        if self.card.lost(&error) || (encoding == Encoding::Sdr && !self.signal.transition()) {
-            return Err(PresentError::Device(error));
-        }
-        self.signal.reject(failure, error.raw_os_error());
-        Ok(false)
+        submitted(&mut self.signal, result, |error| self.card.lost(error))
     }
 
     pub fn complete(&mut self, cookie: u64, flip: PageFlipEvent) -> Option<Event> {
-        let event = self.flips.complete(cookie, flip)?;
-        let peak = self.signal.peak();
-        if !self
-            .signal
-            .flipped(|| self.modeset.verify(&self.card, peak))
-        {
-            let Event::Flipped { id, frame, .. } = event else {
-                unreachable!()
-            };
-            return Some(Event::Discarded { id, frame });
-        }
-        if peak.is_none() {
-            self.hdr = None;
+        let event = self
+            .flips
+            .verified(&mut self.signal, cookie, flip, |peak| {
+                self.modeset.verify(&self.card, peak)
+            })?;
+        if self.signal.state.presented == Some(Encoding::Sdr) {
+            self.buffers.hdr = None;
         }
         Some(event)
     }
+}
+
+fn submitted(
+    signal: &mut Signal,
+    result: Result<bool, PresentError>,
+    lost: impl FnOnce(&io::Error) -> bool,
+) -> Result<bool, PresentError> {
+    let (failure, error) = match result {
+        Err(PresentError::Rejected(failure, error)) => (failure, error),
+        Err(PresentError::Device(error)) => (SignalFailure::Allocation, error),
+        other => return other,
+    };
+    if lost(&error) || (signal.state.target == Encoding::Sdr && !signal.transition()) {
+        return Err(PresentError::Device(error));
+    }
+    signal.reject(failure, error.raw_os_error());
+    Ok(false)
 }
 
 impl Drop for Scanout {
