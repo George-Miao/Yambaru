@@ -6,7 +6,7 @@ The local `docs/HANDOFF.md` defines the requirements and test fixtures. The [cha
 
 **Build and contracts** | Passed | Integration, Session, Test infrastructure
 
-- [x] **S00.1** Pin the default devshell and both lockfiles. Use nightly rustfmt for the Rust 2024 style profile with a stable compiler. Inherit shared dependencies from the workspace and retain per-crate features. Scope the three-finger drag patch to Yambaru and verify the packaged binary loads it.
+- [x] **S00.1** Pin the default devshell and both lockfiles. Use nightly rustfmt for Rust 2024 with imports grouped by module and keep the compiler stable. Inherit shared dependencies from the workspace and retain per-crate features. Scope the three-finger drag patch to Yambaru and verify the packaged binary loads it.
 - [x] **S00.2** Provide build, runtime and guest dependencies. Probe input, color protocols, DMA-BUF import, fences and KMS properties, reporting required shims.
 - [x] **S00.3** Wire the Rust workspace, CI and `cargo xtask` to seeded replay, a manual clock, XDG clients, simulated outputs, delayed GPU completion and a bootable VM.
 - [x] **S00.4** Apply analytic gain once per pad to timestamped raw motion. Test fractional motion, both joins, the tail, calibration and history resets.
@@ -47,6 +47,8 @@ The [optional native smoke test](../README.md#optional-native-smoke-test-linux) 
 The Framework Laptop 13 Pro ran the packaged compositor as an unprivileged user on a separate VT under Linux 7.3.9. On Intel `xe`, `eDP-1` presented SDR/XR24 at 2880x1920, 120 Hz and scale 1. Completed frame IDs advanced from 1 to 23 with a `foot` client. The run returned to the original niri session and its nested client stayed connected.
 
 The internal `PIXA3854:00 093A:1343 Touchpad` reported 24 units/mm from the device, Yambaru acceleration at speed `0.1` and native drag enabled. Two live reloads switched tapping off and back on. No physical pad motion or button presses occurred, so this checks the applied settings, not gesture behavior.
+
+A follow-up run exposed a startup race: the output was listed before its first flip and before the input devices were ready. The smoke test now waits for a confirmed presentation and any required pad. Replaying the startup snapshot and the five captured Framework samples passed. Repeating the corrected test on the physical seat remains open.
 
 ## S03
 
