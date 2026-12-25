@@ -1,4 +1,6 @@
+use std::ffi::OsStr;
 use std::io;
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::{Context, Poll};
 
@@ -60,6 +62,60 @@ pub enum Event {
     },
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum Change {
+    Unrelated,
+    Probe,
+    Retire,
+}
+
+// The final link snapshot cannot distinguish an uninterrupted connection from
+// an unplug + replug with the same EDID. Keep evidence from each queued event.
+fn classify<'a>(
+    card: &Path,
+    connector: u32,
+    name: impl FnOnce() -> String,
+    path: &Path,
+    action: EventType,
+    property: impl Fn(&str) -> Option<&'a OsStr>,
+) -> Change {
+    if path == card {
+        if matches!(action, EventType::Remove | EventType::Unbind) {
+            return Change::Retire;
+        }
+        let target = property("CONNECTOR");
+        if let Some(id) = target
+            .and_then(OsStr::to_str)
+            .and_then(|s| s.parse::<u32>().ok())
+            && id != connector
+        {
+            return Change::Unrelated;
+        }
+        // A PROPERTY event also carries HOTPLUG=1, but doesn't imply the
+        // display went away. Recheck the current mode and EDID in that case.
+        if property("PROPERTY").is_none()
+            && (target.is_some() || property("HOTPLUG") == Some(OsStr::new("1")))
+        {
+            return Change::Retire;
+        }
+        return Change::Probe;
+    }
+    if path.parent() == Some(card)
+        && let Some((prefix, suffix)) = path
+            .file_name()
+            .and_then(OsStr::to_str)
+            .and_then(|s| s.split_once('-'))
+        && card.file_name() == Some(OsStr::new(prefix))
+        && name() == suffix
+    {
+        return match action {
+            EventType::Change | EventType::Remove | EventType::Unbind => Change::Retire,
+            _ => Change::Probe,
+        };
+    }
+    Change::Unrelated
+}
+
 /// The sole dispatcher for libseat, DRM hotplug and the active primary plane.
 /// The seat remains usable when no connector is present.
 pub struct Display {
@@ -68,6 +124,7 @@ pub struct Display {
     monitor: PollFd<MonitorSocket>,
     seat: Seat,
     driver: Option<String>,
+    probed_through: u64,
     lost: bool,
 }
 
@@ -84,6 +141,7 @@ impl Display {
             monitor: PollFd::new(monitor)?,
             seat,
             driver: driver.map(str::to_owned),
+            probed_through: 0,
             lost: false,
         })
     }
@@ -128,11 +186,21 @@ impl Display {
         }
         for event in self.monitor.iter().take(16) {
             if let Some(scanout) = &self.scanout {
-                if !event.syspath().starts_with(&scanout.card.path) {
+                if event.sequence_number() <= self.probed_through {
                     continue;
                 }
-                self.lost |=
-                    event.event_type() == EventType::Remove && event.syspath() == scanout.card.path;
+                match classify(
+                    &scanout.card.path,
+                    scanout.link.connector.handle().into(),
+                    || scanout.link.connector.to_string(),
+                    event.syspath(),
+                    event.event_type(),
+                    |key| event.property_value(key),
+                ) {
+                    Change::Unrelated => continue,
+                    Change::Probe => {}
+                    Change::Retire => self.lost = true,
+                }
             }
             changed = true;
         }
@@ -161,6 +229,13 @@ impl Display {
             changed = true;
         }
         if changed && self.scanout.is_none() {
+            // Udev may deliver one kernel burst across multiple wakeups. A
+            // notification generated before this probe belongs to the previous
+            // generation; never tear down the fresh modeset on its account.
+            self.probed_through = std::fs::read_to_string("/sys/kernel/uevent_seqnum")?
+                .trim()
+                .parse()
+                .map_err(|_| io::ErrorKind::InvalidData)?;
             self.scanout = card::connect(&self.seat.devices, self.driver.as_deref())?;
             if let Some(scanout) = &self.scanout {
                 events.push(Event::Added(scanout.output()));
@@ -202,5 +277,42 @@ impl Display {
             }
             Err(PresentError::Device(e) | PresentError::Draw(e)) => Err(e),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn queued_hotplug_survives_matching_final_edid_but_ignores_other_connectors() {
+        let card = Path::new("/sys/devices/gpu/drm/card1");
+        let change = |path: &Path, properties: &[(&str, &str)]| {
+            classify(
+                card,
+                42,
+                || "HDMI-A-1".to_owned(),
+                path,
+                EventType::Change,
+                |key| {
+                    properties
+                        .iter()
+                        .find(|(k, _)| *k == key)
+                        .map(|(_, v)| OsStr::new(v))
+                },
+            )
+        };
+        assert_eq!(change(card, &[("HOTPLUG", "1")]), Change::Retire);
+        assert_eq!(change(card, &[("CONNECTOR", "42")]), Change::Retire);
+        assert_eq!(change(&card.join("card1-HDMI-A-1"), &[]), Change::Retire);
+        assert_eq!(change(&card.join("card1-HDMI-A-2"), &[]), Change::Unrelated);
+        assert_eq!(
+            change(card, &[("HOTPLUG", "1"), ("CONNECTOR", "43")]),
+            Change::Unrelated
+        );
+        assert_eq!(
+            change(card, &[("HOTPLUG", "1"), ("PROPERTY", "7")]),
+            Change::Probe
+        );
     }
 }
