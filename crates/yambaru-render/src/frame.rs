@@ -152,7 +152,7 @@ impl Flight {
             if draw.clip(plan.size).is_some()
                 && !self.sources.iter().any(|t| Rc::ptr_eq(&t.0, &texture.0))
             {
-                if let Backing::DmaBuf { read, released } = &texture.0.backing {
+                if let Backing::DmaBuf { read, released, .. } = &texture.0.backing {
                     wait = wait.max(released.get());
                     let commit = read.commit();
                     if commit.epoch != plan.target.epoch {

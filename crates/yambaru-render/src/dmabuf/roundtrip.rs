@@ -189,7 +189,9 @@ fn submission_failure_releases_only_unsubmitted_reads() {
 fn exported_linear_rgb_plane_is_imported_not_copied_as_shm() {
     let mut renderer = renderer();
     let (fd, layout) = export(&renderer).unwrap();
-    let bytes = dmabuf_size(fd.as_fd()).expect("a memfd is not a DMA-BUF");
+    let bytes = dmabuf_info(fd.as_fd())
+        .map(|(_, bytes)| bytes)
+        .expect("a memfd is not a DMA-BUF");
     eprintln!("Lavapipe kernel DMA-BUF: {bytes} bytes, {layout:?}");
     let commit = Commit {
         epoch: 1,
@@ -247,7 +249,100 @@ fn exported_linear_rgb_plane_is_imported_not_copied_as_shm() {
     }
     renderer.retire().unwrap();
     assert!(released.get());
-    assert_eq!(dmabuf_size(fd.as_fd()).unwrap(), bytes);
+    assert_eq!(
+        dmabuf_info(fd.as_fd()).map(|(_, bytes)| bytes).unwrap(),
+        bytes
+    );
+}
+
+#[test]
+#[ignore = "requires isolated Lavapipe with real DMA-BUF export"]
+fn duplicate_allocations_cannot_bypass_a_pending_release() {
+    let mut renderer = renderer();
+    let (fd, layout) = export(&renderer).unwrap();
+    let commit = Commit {
+        epoch: 1,
+        surface: 2,
+        generation: 1,
+        serial: 1,
+    };
+    let released = Rc::new(Cell::new(false));
+    let count = released.clone();
+    let lease = Lease::implicit(commit, fd.try_clone().unwrap(), move |_, status| {
+        status.unwrap();
+        assert!(!count.replace(true));
+    })
+    .unwrap();
+    let read = lease.read(commit).unwrap();
+    // SAFETY: All imports in this test use the same immutable plane exported
+    // on this device. Each acquired read pins its own duplicate.
+    let import = |renderer: &Renderer, read| unsafe { renderer.import(layout, LINEAR, read) };
+    let texture = import(&renderer, read.clone()).unwrap();
+    let other = Commit {
+        serial: 2,
+        ..commit
+    };
+    let independent =
+        Lease::implicit(other, fd.try_clone().unwrap(), |_, status| status.unwrap()).unwrap();
+    let alias = independent.read(other).unwrap();
+    drop(lease);
+
+    // Hold the real GPU queue behind an unsignalled timeline value. Capture
+    // outcomes before asserting so a regression cannot strand the queue.
+    let gpu = renderer.gpu.clone();
+    let mut kind =
+        vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE);
+    let info = vk::SemaphoreCreateInfo::default().push_next(&mut kind);
+    // SAFETY: Timeline support is enabled for DMA-BUF imports.
+    let gate = unsafe { gpu.raw.create_semaphore(&info, None) }.unwrap();
+    let waits = [gate];
+    let mut timeline = vk::TimelineSemaphoreSubmitInfo::default().wait_semaphore_values(&[1]);
+    let hold = vk::SubmitInfo::default()
+        .wait_semaphores(&waits)
+        .wait_dst_stage_mask(&[vk::PipelineStageFlags::ALL_COMMANDS])
+        .push_next(&mut timeline);
+    // SAFETY: This queue is exclusively owned by the test. Signal below.
+    unsafe { gpu.raw.queue_submit(gpu.queue, &[hold], vk::Fence::null()) }.unwrap();
+    let draws = [Draw {
+        texture: &texture,
+        origin: [0, 0],
+    }];
+    let frame = renderer.submit(Plan {
+        target: Target {
+            epoch: 1,
+            output: 1,
+            generation: 1,
+            frame: 1,
+            revision: 1,
+        },
+        size: layout.size,
+        deadline: Instant::now() + Duration::from_millis(16),
+        draws: &draws,
+        cursor: None,
+        readback: false,
+    });
+    drop(texture);
+    let pending = frame
+        .as_ref()
+        .is_ok_and(|frame| matches!(frame.is_ready(), Ok(false)));
+    let repeated = import(&renderer, read);
+    let duplicated = import(&renderer, alias.clone());
+    let early = released.get();
+    let signal = vk::SemaphoreSignalInfo::default().semaphore(gate).value(1);
+    // SAFETY: The host satisfies the gate's only wait; drain before teardown.
+    unsafe {
+        gpu.raw.signal_semaphore(&signal).unwrap();
+        gpu.raw.queue_wait_idle(gpu.queue).unwrap();
+        gpu.raw.destroy_semaphore(gate, None);
+    }
+    assert!(pending);
+    assert!(matches!(repeated, Err(Error::Busy)));
+    assert!(matches!(duplicated, Err(Error::Busy)));
+    assert!(!early);
+    assert_eq!(renderer.retire().unwrap(), 1);
+    assert!(released.get());
+    let replacement = import(&renderer, alias).unwrap();
+    assert_eq!(replacement.size(), layout.size);
 }
 
 #[test]
