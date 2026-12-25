@@ -14,9 +14,30 @@ from PIL import Image
 
 
 RUNTIME = Path(os.environ["XDG_RUNTIME_DIR"])
-CONFIG, CLIENT = sys.argv[1:]
+CONFIG = RUNTIME / "export.toml"
+CLIENT = sys.argv[1]
 SAVED = "yambaru: SDR export saved: "
 FAILED = "yambaru: SDR export failed: "
+
+
+def configure(name, level):
+    # Neutral values in linear working light: full white or sRGB code 128.
+    # Ignore animation time so a different frame cannot change the comparison.
+    shader = RUNTIME / f"{name}.wgsl"
+    shader.write_text(f"""
+        fn effect(backdrop: vec4<f32>, seconds: f32, progress: f32, white: f32) -> vec4<f32> {{
+            return vec4<f32>(vec3<f32>(white * {level}), 1.0);
+        }}
+    """)
+    CONFIG.write_text(f"""
+        version = 1
+        [outputs."Virtual-1"]
+        mode = "hdr"
+        white_nits = 203
+        [scene]
+        private_apps = ["secret"]
+        effect = "{shader}"
+    """)
 
 
 def until(process, ready):
@@ -74,7 +95,12 @@ def check_image(path, scene):
             patch = image.crop((x - 32, 32, x + 32, 96))
             for channel in patch.getextrema()[:3]:
                 assert low <= channel[0] <= channel[1] <= high, (scene, x, channel)
-        print(f"scene {scene}: private black; both public SDR patches verified in {path.name}")
+        # Off-cursor, inside the panel. The rejected reload must retain full
+        # white; the accepted replacement must draw mid-gray.
+        low, high = white if scene == 1 else gray
+        for channel in image.crop((720, 360, 784, 424)).getextrema()[:3]:
+            assert low <= channel[0] <= channel[1] <= high, (scene, channel)
+        print(f"scene {scene}: private black, public patches and panel verified in {path.name}")
 
 
 def exercise(armed):
@@ -113,6 +139,14 @@ def exercise(armed):
             check_image(path, scene)
         unchanged()
 
+    def reload(name, level, expected):
+        configure(name, level)
+        before = log.stat().st_size
+        daemon.send_signal(signal.SIGHUP)
+        until(daemon, lambda: expected in log.read_bytes()[before:])
+        print(expected.decode())
+
+    configure("initial", "1.0")
     with launch(log, args) as daemon:
         until(daemon, lambda: "WAYLAND_DISPLAY=yambaru-0 driver=" in log.read_text())
         until(daemon, lambda: (head := attached()) and head["presented_frame"] is not None)
@@ -121,6 +155,7 @@ def exercise(armed):
             until(client, lambda: "scene 1 presented" in client_log.read_text())
             unchanged()
             if armed:
+                reload("invalid", "undefined", b"yambaru: config reload rejected:")
                 request(1)
             else:
                 daemon.send_signal(signal.SIGUSR1)
@@ -129,6 +164,7 @@ def exercise(armed):
             until(client, lambda: "scene 2 presented" in client_log.read_text())
             unchanged()
             if armed:
+                reload("replacement", "0.21404114", b"yambaru: config reload accepted")
                 # Exercise a real write failure, not a second successful
                 # export followed by deletion or reuse of the old image.
                 RUNTIME.chmod(0o500)

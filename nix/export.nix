@@ -7,15 +7,6 @@
 let
   runtime = "/run/export";
   python = pkgs.python3.withPackages (p: [ p.pillow ]);
-  config = pkgs.writeText "export.toml" ''
-    version = 1
-    [outputs."Virtual-1"]
-    mode = "hdr"
-    white_nits = 203
-    [scene]
-    private_apps = ["secret"]
-    effect = "${../crates/yambaru-render/src/effects/panel.wgsl}"
-  '';
   run = pkgs.writeShellScript "export-session" ''
     set -eu
     export LIBSEAT_BACKEND=logind
@@ -32,7 +23,7 @@ let
     mv session.tmp session
     read -r start < /run/start-export
     rc=0
-    ${python}/bin/python -u ${../tests/export/guest.py} ${config} ${client} || rc=$?
+    ${python}/bin/python -u ${../tests/export/guest.py} ${client} || rc=$?
     echo "$rc" > exit.tmp
     mv exit.tmp exit
     # Keep this PAM session active until the test driver collects its log.
