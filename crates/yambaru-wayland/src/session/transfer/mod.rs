@@ -193,7 +193,28 @@ impl State {
         );
     }
 
+    // A null buffer can remove the origin or destination without destroying
+    // its role. Inspect the latched path, including synchronized ancestors.
+    pub(super) fn check_press_mapping(&mut self) {
+        self.revoke_press_if(|surface| {
+            let mut current = surface.clone();
+            loop {
+                if !current.is_alive() || !shell::mapped(&current) {
+                    return true;
+                }
+                let Some(parent) = get_parent(&current) else {
+                    return false;
+                };
+                current = parent;
+            }
+        });
+    }
+
     pub(super) fn retire_press(&mut self, surface: &WlSurface) {
+        self.revoke_press_if(|origin| belongs_to(origin, surface));
+    }
+
+    fn revoke_press_if(&mut self, revoked: impl Fn(&WlSurface) -> bool) {
         if self.transfer.presses.is_empty() {
             return;
         }
@@ -201,30 +222,24 @@ impl State {
             .transfer
             .drag
             .as_ref()
-            .is_some_and(|drag| belongs_to(&drag.origin, surface))
+            .is_some_and(|drag| revoked(&drag.origin))
             || self.pointer.with_grab(|_, grab| {
                 grab.start_data()
                     .focus
                     .as_ref()
-                    .is_some_and(|(origin, _)| belongs_to(origin, surface))
+                    .is_some_and(|(origin, _)| revoked(origin))
                     || grab
                         .downcast_ref::<Capture>()
                         .and_then(|capture| capture.operation.as_ref())
                         .is_some_and(|op| {
                             op.window
                                 .toplevel()
-                                .is_some_and(|top| top.wl_surface() == surface)
+                                .is_some_and(|top| revoked(top.wl_surface()))
                         })
             }) == Some(true);
         if affected {
             self.disarm(self.time());
-        } else if self.dragging()
-            && self
-                .transfer
-                .hover
-                .as_ref()
-                .is_some_and(|target| belongs_to(target, surface))
-        {
+        } else if self.dragging() && self.transfer.hover.as_ref().is_some_and(revoked) {
             self.leave_drag_target(self.time());
         }
     }
@@ -279,6 +294,12 @@ impl PointerGrab<State> for Capture {
     ) {
         if handle.current_pressed().is_empty() {
             handle.unset_grab(self, state, event.serial, event.time, false);
+        } else if !handle.current_pressed().contains(&self.start.button)
+            && let Some(operation) = self.operation.take()
+        {
+            // Retain capture for the other buttons, not the window operation.
+            self.start.focus = None;
+            operation.finish(state);
         }
     }
 

@@ -246,6 +246,7 @@ impl CompositorHandler for State {
         subsurface::apply_offsets(surface);
         self.commit_icon(surface);
         on_commit_buffer_handler::<Self>(surface);
+        self.check_press_mapping();
         self.dirty = true;
         self.popups.commit(surface);
         if let Some(PopupKind::Xdg(popup)) = self.popups.find_popup(surface) {

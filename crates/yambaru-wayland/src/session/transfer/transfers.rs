@@ -3,7 +3,7 @@ use std::os::unix::net::UnixStream;
 
 use wayland_client::protocol::{
     wl_buffer, wl_callback, wl_compositor, wl_data_device, wl_data_device_manager, wl_pointer,
-    wl_registry, wl_seat, wl_shm, wl_shm_pool, wl_surface,
+    wl_registry, wl_seat, wl_shm, wl_shm_pool, wl_subcompositor, wl_subsurface, wl_surface,
 };
 use wayland_client::{Connection, Dispatch, EventQueue, QueueHandle, WEnum, delegate_noop};
 use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
@@ -16,6 +16,7 @@ const LEFT: u32 = 0x110;
 #[derive(Default)]
 struct Events {
     compositor: Option<wl_compositor::WlCompositor>,
+    subcompositor: Option<wl_subcompositor::WlSubcompositor>,
     manager: Option<wl_data_device_manager::WlDataDeviceManager>,
     seat: Option<wl_seat::WlSeat>,
     shell: Option<xdg_wm_base::XdgWmBase>,
@@ -46,6 +47,7 @@ impl Dispatch<wl_registry::WlRegistry, ()> for Events {
                     state.seat = Some(seat);
                 }
                 "wl_compositor" => state.compositor = Some(registry.bind(name, 1, qh, ())),
+                "wl_subcompositor" => state.subcompositor = Some(registry.bind(name, 1, qh, ())),
                 "wl_data_device_manager" => state.manager = Some(registry.bind(name, 3, qh, ())),
                 "wl_shm" => state.shm = Some(registry.bind(name, 1, qh, ())),
                 "xdg_wm_base" => state.shell = Some(registry.bind(name, 1, qh, ())),
@@ -125,6 +127,8 @@ delegate_noop!(Events: ignore wl_data_device::WlDataDevice);
 delegate_noop!(Events: ignore wl_seat::WlSeat);
 delegate_noop!(Events: ignore wl_callback::WlCallback);
 delegate_noop!(Events: ignore wl_compositor::WlCompositor);
+delegate_noop!(Events: ignore wl_subcompositor::WlSubcompositor);
+delegate_noop!(Events: ignore wl_subsurface::WlSubsurface);
 delegate_noop!(Events: ignore wl_surface::WlSurface);
 delegate_noop!(Events: ignore wl_buffer::WlBuffer);
 delegate_noop!(Events: ignore wl_shm::WlShm);
@@ -277,6 +281,93 @@ fn destroying_the_origin_during_a_drag_does_not_release_into_the_destination() {
         assert_eq!(client.events.enters.last(), Some(&(26., 12.)));
         assert!(!session.state.grabbed());
     });
+}
+
+#[test]
+fn child_drag_ends_when_the_null_buffer_becomes_current() {
+    for synchronized in [false, true] {
+        fixture(|session, client| {
+            let (root, _) = client.window(session);
+            let _destination = client.window(session);
+            let qh = client.queue.handle();
+            let child = client
+                .events
+                .compositor
+                .as_ref()
+                .unwrap()
+                .create_surface(&qh, ());
+            let role = client
+                .events
+                .subcompositor
+                .as_ref()
+                .unwrap()
+                .get_subsurface(&child, &root, &qh, ());
+            if !synchronized {
+                role.set_desync();
+            }
+            client.attach(session, &child, 64);
+            root.commit();
+            client.sync(session);
+            let seat = client.events.seat.as_ref().unwrap();
+            let device = client
+                .events
+                .manager
+                .as_ref()
+                .unwrap()
+                .get_data_device(seat, &qh, ());
+            session.input(Motion(10., 12., 1));
+            session.input(Button(LEFT, true, 2));
+            client.sync(session);
+            device.start_drag(None, &child, None, client.events.presses[0]);
+            client.sync(session);
+            assert!(session.state.dragging());
+            session.input(Motion(90., 12., 3));
+            child.attach(None, 0, 0);
+            child.commit();
+            client.sync(session);
+            if synchronized {
+                assert!(session.state.dragging());
+                root.commit();
+                client.sync(session);
+            }
+            assert!(!session.state.dragging());
+            session.input(Button(LEFT, false, 4));
+            client.sync(session);
+            assert_eq!(client.events.releases, 0);
+            assert_eq!(client.events.enters.last(), Some(&(26., 12.)));
+        });
+    }
+}
+
+#[test]
+fn mod_move_ends_on_the_initiating_release_and_drains_the_chord() {
+    for release in [Button(LEFT, false, 6), CancelButton(LEFT, 6)] {
+        fixture(|session, client| {
+            let _window = client.window(session);
+            session.input(Motion(10., 12., 1));
+            session.input(Key(125, true, 2));
+            session.input(Button(LEFT, true, 3));
+            session.input(Motion(35., 12., 4));
+            session.input(Button(0x111, true, 5));
+            client.sync(session);
+            session.input(release);
+            session.input(Motion(80., 12., 7));
+            client.sync(session);
+            assert!(session.state.grabbed());
+            session.input(Button(0x111, false, 8));
+            session.input(Key(125, false, 9));
+            client.sync(session);
+            assert_eq!(client.events.enters.last(), Some(&(55., 12.)));
+            assert!(client.events.presses.is_empty());
+            assert_eq!(client.events.releases, 0);
+            assert!(!session.state.grabbed());
+            session.input(Button(LEFT, true, 10));
+            session.input(Button(LEFT, false, 11));
+            client.sync(session);
+            assert_eq!(client.events.presses.len(), 1);
+            assert_eq!(client.events.releases, 1);
+        });
+    }
 }
 
 #[test]
