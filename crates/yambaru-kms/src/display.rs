@@ -70,12 +70,24 @@ pub enum Event {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
-enum Change {
+pub(super) enum Change {
     #[default]
     Unrelated,
     Probe,
     Hotplug,
+    Ambiguous,
     Retire,
+}
+
+impl Change {
+    fn merge(self, next: Self) -> Self {
+        // Only card-wide HOTPLUG events lack a target. A second such event
+        // can hide a disconnect/reconnect on a seemingly unchanged peer.
+        match (self, next) {
+            (Self::Hotplug, Self::Hotplug) => Self::Ambiguous,
+            _ => self.max(next),
+        }
+    }
 }
 
 // The final link snapshot cannot distinguish an uninterrupted connection from
@@ -142,7 +154,7 @@ impl Hotplug {
                 self.more = false;
                 return Some(std::mem::take(&mut self.pending));
             };
-            self.pending = self.pending.max(change);
+            self.pending = self.pending.merge(change);
         }
         self.more = true;
         None
@@ -279,7 +291,7 @@ impl Display {
                 self.remove(&mut events);
             }
             if let Some(heads) = &mut self.heads {
-                match heads.refresh(change == Change::Hotplug, &mut events) {
+                match heads.refresh(change, &mut events) {
                     Ok(()) if heads.active.is_empty() => self.heads = None,
                     Ok(()) => {}
                     Err(e) if card::gone(&e) => self.remove(&mut events),
@@ -364,6 +376,23 @@ mod tests {
         assert_eq!(hotplug.drain(&mut burst), None);
         assert_eq!(hotplug.drain(&mut burst), Some(Change::Retire));
         assert!(!hotplug.more);
+    }
+
+    #[test]
+    fn unscoped_replug_survives_budget_boundary_and_peer_disconnect() {
+        let mut hotplug = Hotplug::default();
+        let mut burst = std::iter::repeat_n(Change::Unrelated, Hotplug::BUDGET - 1).chain([
+            Change::Hotplug,
+            Change::Hotplug,
+            Change::Hotplug,
+        ]);
+        assert_eq!(hotplug.drain(&mut burst), None);
+        assert_eq!(hotplug.drain(&mut burst), Some(Change::Ambiguous));
+
+        let mut noisy = std::iter::once(Change::Hotplug)
+            .chain(std::iter::repeat_n(Change::Unrelated, Hotplug::BUDGET - 1));
+        assert_eq!(hotplug.drain(&mut noisy), None);
+        assert_eq!(hotplug.drain(&mut noisy), Some(Change::Hotplug));
     }
 
     #[test]

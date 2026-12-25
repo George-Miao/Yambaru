@@ -10,6 +10,7 @@ use drm_ffi::{DRM_EVENT_FLIP_COMPLETE, drm_event, drm_event_vblank};
 use rustix::io::{Errno, read};
 
 use crate::card::{self, Card, Nodes};
+use crate::display::Change;
 use crate::modeset::Route;
 use crate::scanout::{PresentError, Scanout};
 use crate::{Event, OutputId};
@@ -41,7 +42,7 @@ impl Heads {
             driver,
             cookie: 0,
         };
-        heads.refresh(false, events)?;
+        heads.refresh(Change::Probe, events)?;
         Ok((!heads.active.is_empty()).then_some(heads))
     }
 
@@ -52,12 +53,10 @@ impl Heads {
         self.nodes.open_render(&self.card)
     }
 
-    /// Reconcile a complete probe before draining any pending completions.
-    /// A card-wide HOTPLUG has no connector ID. If all links still match, a
-    /// queued unplug/replug cannot be attributed: retire those IDs rather than
-    /// drawing against a possibly different monitor. Otherwise leave unchanged
-    /// heads, including pending flips, alone.
-    pub fn refresh(&mut self, hotplug: bool, events: &mut Vec<Event>) -> io::Result<()> {
+    /// One anonymous hotplug can be attributed to a visible topology
+    /// change. Multiple anonymous notifications have no reliable mapping
+    /// to the final snapshot, even when a different head disappeared.
+    pub fn refresh(&mut self, change: Change, events: &mut Vec<Event>) -> io::Result<()> {
         let resources = self.card.resource_handles()?;
         let mut links = Vec::new();
         let mut unsupported = Vec::new();
@@ -76,12 +75,12 @@ impl Heads {
         // A change to an unsupported connector also explains a card-wide
         // hotplug. Do not tear down its usable peers just because the newly
         // connected screen has no SDR timing.
-        let hotplug = hotplug && self.unsupported == unsupported;
+        let hotplug = change == Change::Hotplug && self.unsupported == unsupported;
         self.unsupported = unsupported;
         let unchanged =
             |head: &Scanout| !head.lost && links.iter().any(|link| head.link.matches(link));
-        let ambiguous =
-            hotplug && self.active.len() == links.len() && self.active.iter().all(unchanged);
+        let ambiguous = change == Change::Ambiguous
+            || (hotplug && self.active.len() == links.len() && self.active.iter().all(unchanged));
         self.active.retain(|head| {
             if !ambiguous && unchanged(head) {
                 return true;
