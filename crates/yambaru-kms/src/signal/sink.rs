@@ -5,9 +5,19 @@ use super::SignalFailure::{self, Colorimetry, Edid, Luminance, Metadata, Pq};
 pub(super) fn peak(edid: &[u8], white: u16) -> Result<u16, SignalFailure> {
     let (blocks, trailing) = edid.as_chunks::<128>();
     let (base, extensions) = blocks.split_first().ok_or(Edid)?;
+    // HDMI 2.1 §10.3.6: the sole HF-EEODB occupies bytes 4..=6 of
+    // extension 1, inside its CTA data block collection. Linux publishes
+    // the larger allocation but iterates only the overridden block count.
+    let declared = usize::from(base[126]);
+    let (count, mut start) = match extensions.first() {
+        Some([2, 3..=255, 7..=127, _, 0xe2, 0x78, count @ 1..=255, ..]) if declared != 0 => {
+            (usize::from(*count), 7)
+        }
+        _ => (declared, 4),
+    };
     if !trailing.is_empty()
         || !base.starts_with(&[0, 255, 255, 255, 255, 255, 255, 0])
-        || extensions.len() != usize::from(base[126])
+        || extensions.len() != declared.max(count)
         || base[20] & 0x80 == 0
         || blocks
             .iter()
@@ -17,11 +27,12 @@ pub(super) fn peak(edid: &[u8], white: u16) -> Result<u16, SignalFailure> {
     }
     let mut hdr = None;
     let mut bt2020 = false;
-    for ext in extensions {
+    for ext in &extensions[..count] {
         if ext[0] != 2 || ext[1] < 3 || ext[2] == 0 {
             continue;
         }
-        let mut blocks = ext[..127].get(4..usize::from(ext[2])).ok_or(Edid)?;
+        let mut blocks = ext[..127].get(start..usize::from(ext[2])).ok_or(Edid)?;
+        start = 4;
         while let Some((&header, rest)) = blocks.split_first() {
             let (block, tail) = rest
                 .split_at_checked(usize::from(header & 31))
@@ -35,7 +46,8 @@ pub(super) fn peak(edid: &[u8], white: u16) -> Result<u16, SignalFailure> {
                 // a BT2020_RGB connector. Check both advertised colorimetries.
                 [5, flags, _] => bt2020 |= flags & 0xc0 == 0xc0,
                 [6, _, _, ..] if block.len() <= 6 && hdr.is_none() => hdr = Some(block),
-                [] | [5 | 6, ..] => return Err(Edid),
+                // Any further HF-EEODB is misplaced, malformed or repeated.
+                [] | [5 | 6 | 0x78, ..] => return Err(Edid),
                 _ => {}
             }
         }
@@ -94,6 +106,54 @@ pub(super) mod tests {
         edid[128..141].copy_from_slice(&[2, 3, 13, 0, 0xe3, 5, 0xc0, 0, 0xe4, 6, 5, 1, 128]);
         checksum(&mut edid[128..]);
         edid
+    }
+
+    fn overridden() -> [u8; 384] {
+        let mut edid = [0; 384];
+        let ordinary = display();
+        edid[..128].copy_from_slice(&ordinary[..128]);
+        edid[128..135].copy_from_slice(&[2, 3, 7, 0, 0xe2, 0x78, 2]);
+        checksum(&mut edid[128..256]);
+        edid[256..].copy_from_slice(&ordinary[128..]);
+        edid
+    }
+
+    #[test]
+    fn hdmi_forum_override_controls_which_blocks_can_enable_hdr() {
+        let mut edid = overridden();
+        assert_eq!(peak(&edid, 203), Ok(800));
+        assert_eq!(peak(&edid[..256], 203), Err(Edid));
+        assert_eq!(peak(&edid[..383], 203), Err(Edid));
+        edid[383] ^= 1;
+        assert_eq!(peak(&edid, 203), Err(Edid));
+        edid[383] ^= 1;
+        edid[126] = 2;
+        checksum(&mut edid[..128]);
+        edid[134] = 1;
+        checksum(&mut edid[128..256]);
+        assert_eq!(peak(&edid, 203), Err(Pq));
+    }
+
+    #[test]
+    fn reject_malformed_duplicate_or_misplaced_overrides_even_when_base_count_fits() {
+        for (index, value) in [(2, 6), (4, 0xe1), (6, 0), (6, 3)] {
+            let mut edid = overridden();
+            edid[126] = 2;
+            checksum(&mut edid[..128]);
+            edid[128 + index] = value;
+            checksum(&mut edid[128..256]);
+            assert_eq!(peak(&edid, 203), Err(Edid));
+        }
+        let mut edid = overridden();
+        edid[130] = 10;
+        edid.copy_within(132..135, 135);
+        checksum(&mut edid[128..256]);
+        assert_eq!(peak(&edid, 203), Err(Edid));
+        edid[126] = 2;
+        checksum(&mut edid[..128]);
+        edid[132..135].copy_from_slice(&[0x42, 16, 31]);
+        checksum(&mut edid[128..256]);
+        assert_eq!(peak(&edid, 203), Err(Edid));
     }
 
     #[test]
