@@ -63,7 +63,7 @@ for Yambaru and set the child display only for clients:
 From another terminal in the same environment:
 
 ```sh
-WAYLAND_DISPLAY=yambaru-0 foot
+nix develop -c env WAYLAND_DISPLAY=yambaru-0 foot &
 ./result/bin/yam version
 ./result/bin/yam snapshot
 ./result/bin/yam test-action
@@ -129,7 +129,7 @@ The display can stay blank until a client connects.
 ```sh
 pid=$(cat "$XDG_RUNTIME_DIR/yambaru.pid")
 ./result/bin/yam snapshot
-WAYLAND_DISPLAY=yambaru-0 foot &
+nix develop -c env WAYLAND_DISPLAY=yambaru-0 foot &
 ```
 
 When finished, send `kill -TERM "$pid"` from that terminal and wait for the
