@@ -6,10 +6,11 @@ use std::time::{Duration, Instant};
 use ash::vk;
 use half::f16;
 
-use crate::device::{Gpu, SDR, SYNC, WORKING};
+use crate::device::{Gpu, SYNC, WORKING};
 use crate::image::{Backing, Image};
 use crate::lease::Commit;
 use crate::readback::Readback;
+use crate::scene::Destination;
 use crate::{DrmNode, Error, Format, Layout, Plan, Target, Texture};
 
 const MAX_FRAMES: usize = 32;
@@ -51,7 +52,8 @@ struct Flight {
     reusable: bool,
 }
 
-pub(crate) struct Sdr {
+pub(crate) struct Packed {
+    pub format: Format,
     pub image: Image,
     pub readback: Readback<[u8; 4]>,
 }
@@ -59,7 +61,7 @@ pub(crate) struct Sdr {
 pub(crate) struct Slot {
     pub target: Image,
     pub readback: Option<Readback<[f16; 4]>>,
-    pub sdr: Option<Sdr>,
+    pub packed: Option<Packed>,
     pub pool: vk::CommandPool,
     pub cmd: vk::CommandBuffer,
     pub queries: vk::QueryPool,
@@ -109,32 +111,53 @@ impl Renderer {
     /// Record and submit without waiting. When all 32 slots are pending or
     /// pinned by live frame handles, returns [`Error::Busy`] before recording.
     pub fn submit(&mut self, plan: Plan<'_>) -> Result<Frame, Error> {
-        self.submit_inner(plan, false)
+        self.submit_inner(plan, None)
     }
 
     /// Compose the same linear image as [`Self::submit`], then resolve to
     /// full-range SDR over black. The same fence covers both passes and the
     /// transfer to host memory. No wait or CPU color conversion is performed.
     pub fn submit_sdr(&mut self, plan: Plan<'_>) -> Result<Frame, Error> {
-        self.submit_inner(plan, true)
+        self.resolve(plan, yambaru_color::Target::SDR, 0)
     }
 
-    fn submit_inner(&mut self, plan: Plan<'_>, sdr: bool) -> Result<Frame, Error> {
+    /// Whether a 10-bit HDR10 resolve is available on this Vulkan device.
+    /// This makes no claim about the sink, scanout format or link depth.
+    pub fn supports_hdr(&self) -> bool {
+        self.gpu.output.rgb10.is_some()
+    }
+
+    /// Compose and resolve one destination. The seed fixes the spatial
+    /// dithering phase; it is not advanced by submissions to other outputs.
+    pub fn resolve(
+        &mut self,
+        plan: Plan<'_>,
+        target: yambaru_color::Target,
+        seed: u32,
+    ) -> Result<Frame, Error> {
+        self.submit_inner(plan, Some(Destination { target, seed }))
+    }
+
+    fn submit_inner(&mut self, plan: Plan<'_>, dest: Option<Destination>) -> Result<Frame, Error> {
         self.gpu.alive()?;
-        let result = self.enqueue(plan, sdr);
+        let result = self.enqueue(plan, dest);
         self.gpu.track(result)
     }
 
-    fn enqueue(&mut self, plan: Plan<'_>, sdr: bool) -> Result<Frame, Error> {
+    fn enqueue(&mut self, plan: Plan<'_>, dest: Option<Destination>) -> Result<Frame, Error> {
         let start = Instant::now();
         self.gpu.check_size(plan.size)?;
+        let format = dest.map(Destination::format);
+        if let Some(format) = format {
+            self.gpu.output.check(format, plan.size)?;
+        }
         self.retire()?;
         // Prefer a compatible slot when outputs use different sizes or paths.
         let matches = |f: &Flight| {
             f.reusable
                 && f.slot.target.size == plan.size
                 && f.slot.readback.is_some() == plan.readback
-                && f.slot.sdr.is_some() == sdr
+                && f.slot.packed.as_ref().map(|p| p.format) == format
         };
         let mut idle = None;
         for (index, flight) in self.flights.iter().enumerate() {
@@ -148,7 +171,7 @@ impl Renderer {
         let flight = if let Some(index) = idle {
             let f = &mut self.flights[index];
             if !matches(f) {
-                f.slot = Rc::new(Slot::new(&self.gpu, plan, sdr)?);
+                f.slot = Rc::new(Slot::new(&self.gpu, plan, format)?);
                 f.reusable = true;
             }
             f
@@ -157,14 +180,14 @@ impl Renderer {
                 return Err(Error::Busy);
             }
             self.flights.push(Flight {
-                slot: Rc::new(Slot::new(&self.gpu, plan, sdr)?),
+                slot: Rc::new(Slot::new(&self.gpu, plan, format)?),
                 sources: Vec::new(),
                 pending: false,
                 reusable: true,
             });
             self.flights.last_mut().expect("just inserted a frame slot")
         };
-        let result = flight.submit(plan, start);
+        let result = flight.submit(plan, dest, start);
         if !flight.pending {
             // Ordinary errors leave the queue unchanged. Device loss during
             // submission is different: the driver may already own the work.
@@ -175,7 +198,12 @@ impl Renderer {
 }
 
 impl Flight {
-    fn submit(&mut self, plan: Plan<'_>, start: Instant) -> Result<Frame, Error> {
+    fn submit(
+        &mut self,
+        plan: Plan<'_>,
+        dest: Option<Destination>,
+        start: Instant,
+    ) -> Result<Frame, Error> {
         let slot = Rc::get_mut(&mut self.slot).expect("admission selected an idle, unpinned slot");
         slot.commits.clear();
         let mut wait = 0;
@@ -201,7 +229,7 @@ impl Flight {
             }
         }
         let recording = Instant::now();
-        slot.record(plan, &self.sources)?;
+        slot.record(plan, dest, &self.sources)?;
         let commands = [slot.cmd];
         // A FOREIGN_EXT release and the next acquire must be ordered even
         // on the same queue. Wait on the latest release among this frame's
@@ -334,20 +362,24 @@ impl Drop for Renderer {
 }
 
 impl Slot {
-    fn new(gpu: &Rc<Gpu>, plan: Plan<'_>, sdr: bool) -> Result<Self, Error> {
-        let target = Image::target(gpu, plan.size, WORKING, sdr)?;
+    fn new(gpu: &Rc<Gpu>, plan: Plan<'_>, format: Option<Format>) -> Result<Self, Error> {
+        let target = Image::target(gpu, plan.size, WORKING, format.is_some())?;
         let readback = plan.readback.then(|| Readback::new(&target)).transpose()?;
-        let sdr = if sdr {
-            let image = Image::target(gpu, plan.size, SDR, false)?;
+        let packed = if let Some(format) = format {
+            let image = Image::target(gpu, plan.size, format.vk(), false)?;
             let readback = Readback::new(&image)?;
-            Some(Sdr { image, readback })
+            Some(Packed {
+                image,
+                readback,
+                format,
+            })
         } else {
             None
         };
         let mut slot = Self {
             target,
             readback,
-            sdr,
+            packed,
             pool: vk::CommandPool::null(),
             cmd: vk::CommandBuffer::null(),
             queries: vk::QueryPool::null(),
@@ -446,31 +478,50 @@ impl Frame {
     /// Tightly packed, top-to-bottom full-range sRGB (B, G, R, 255). Returns
     /// `None` before completion or for frames submitted without an SDR target.
     pub fn xrgb8888(&self) -> Result<Option<&[u8]>, Error> {
-        let Some(sdr) = &self.slot.sdr else {
+        self.bytes(Format::Xrgb8888)
+    }
+
+    /// Top-to-bottom full-range BT.2020 PQ, little-endian XR30 with X=3.
+    /// `None` until completion or if no HDR10 destination was requested.
+    pub fn xrgb2101010(&self) -> Result<Option<&[u8]>, Error> {
+        self.bytes(Format::Xrgb2101010)
+    }
+
+    fn bytes(&self, format: Format) -> Result<Option<&[u8]>, Error> {
+        let Some(packed) = self.slot.packed.as_ref().filter(|p| p.format == format) else {
             return Ok(None);
         };
         if !self.is_ready()? {
             return Ok(None);
         }
-        // SAFETY: This frame pins the completed four-byte SDR transfer and
+        // SAFETY: This frame pins the completed four-byte transfer and
         // host dependency. Every [u8; 4] bit pattern is valid.
-        Ok(Some(unsafe { sdr.readback.pixels() }.as_flattened()))
+        Ok(Some(unsafe { packed.readback.pixels() }.as_flattened()))
     }
 
     /// Copy a completed SDR frame into a mapped XRGB8888 dumb buffer. Stride
     /// is in bytes; row padding is untouched. `false` means still pending.
     pub fn copy_xrgb8888(&self, dst: &mut [u8], stride: u32) -> Result<bool, Error> {
-        if self.slot.sdr.is_none() {
+        self.copy(Format::Xrgb8888, dst, stride)
+    }
+
+    /// As [`Self::copy_xrgb8888`], for a 10-bit HDR10 destination.
+    pub fn copy_xrgb2101010(&self, dst: &mut [u8], stride: u32) -> Result<bool, Error> {
+        self.copy(Format::Xrgb2101010, dst, stride)
+    }
+
+    fn copy(&self, format: Format, dst: &mut [u8], stride: u32) -> Result<bool, Error> {
+        if self.slot.packed.as_ref().map(|p| p.format) != Some(format) {
             return Err(Error::InvalidLayout);
         }
         let layout = Layout {
             size: self.size(),
-            format: Format::Xrgb8888,
+            format,
             offset: 0,
             stride,
         };
         layout.validate(dst.len() as u64)?;
-        let Some(src) = self.xrgb8888()? else {
+        let Some(src) = self.bytes(format)? else {
             return Ok(false);
         };
         let row = layout.size[0] as usize * 4;

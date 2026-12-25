@@ -1,6 +1,7 @@
 use std::thread;
 use std::time::{Duration, Instant};
 
+use yambaru_color::{Alpha, Color, Target as Output};
 use yambaru_render::{
     Draw, DrmNode, Error, Format, Frame, Layout, Plan, Renderer, Target, Texture, Transform,
 };
@@ -390,6 +391,98 @@ fn rejects_invalid_crops_and_opacity_before_recording() {
     }
     let frame = renderer.submit_sdr(plan([1, 1], &[draw])).unwrap();
     check_sdr(&frame, &[[255; 3]]);
+}
+
+#[test]
+#[ignore = "requires isolated Lavapipe"]
+fn absolute_pq_and_relative_white_resolve_independently_without_repacking() {
+    let mut renderer = renderer();
+    assert!(renderer.supports_hdr());
+    assert!(renderer.supports_shm(Format::Xrgb2101010));
+    // B low, R high. The producer leaves the X bits clear.
+    let word = 520_u32 | (594 << 10) | (769 << 20);
+    let pq = renderer
+        .upload(
+            Layout {
+                size: [1, 1],
+                format: Format::Xrgb2101010,
+                stride: 4,
+                offset: 0,
+            },
+            &word.to_le_bytes(),
+        )
+        .unwrap();
+    let white = solid(&renderer, [255; 4]);
+    let draws = [
+        Draw {
+            color: Color::PQ,
+            ..Draw::new(&pq, [0, 0])
+        },
+        Draw::new(&white, [1, 0]),
+        Draw {
+            opacity: 0.5,
+            ..Draw::new(&white, [0, 1])
+        },
+    ];
+    let scene = plan([2, 2], &draws);
+    let hdr = Output::hdr10(203, 2000).unwrap();
+    let frame = renderer.resolve(scene, hdr, 45).unwrap();
+    let capture = renderer.resolve(scene, Output::CAPTURE, 45).unwrap();
+    let dimmed = renderer
+        .resolve(scene, Output::hdr10(100, 2000).unwrap(), 45)
+        .unwrap();
+    wait(&dimmed);
+    let pixels = frame.pixels().unwrap().unwrap();
+    let lower = dimmed.pixels().unwrap().unwrap();
+    assert!((pixels[0][0].to_f32() - 10.0).abs() < 0.06);
+    assert!((pixels[0][1].to_f32() - 2.03).abs() < 0.02);
+    assert!((pixels[0][2].to_f32() - 1.0).abs() < 0.01);
+    assert_eq!(pixels[0], lower[0]);
+    close(lower[1], [1.0; 4]);
+    close(pixels[1], [2.03, 2.03, 2.03, 1.0]);
+    close(pixels[2], [1.015, 1.015, 1.015, 0.5]);
+    assert_eq!(pixels, capture.pixels().unwrap().unwrap());
+    let packed = frame.xrgb2101010().unwrap().unwrap();
+    let actual = u32::from_le_bytes(packed[..4].try_into().unwrap());
+    assert_eq!(actual >> 30, 3);
+    for shift in [0, 10, 20] {
+        assert!(((actual >> shift) & 1023).abs_diff((word >> shift) & 1023) <= 1);
+    }
+    assert!(frame.xrgb8888().unwrap().is_none());
+    assert!(capture.xrgb2101010().unwrap().is_none());
+    assert!((243..=246).contains(&capture.xrgb8888().unwrap().unwrap()[4]));
+    let mut dst = [42; 20];
+    assert!(frame.copy_xrgb8888(&mut dst, 12).is_err());
+    assert!(frame.copy_xrgb2101010(&mut dst, 12).unwrap());
+    assert_eq!(&dst[..8], &packed[..8]);
+    assert_eq!(&dst[8..12], &[42; 4]);
+    assert_eq!(&dst[12..], &packed[8..]);
+    let repeat = renderer.resolve(scene, hdr, 45).unwrap();
+    wait(&repeat);
+    assert_eq!(packed, repeat.xrgb2101010().unwrap().unwrap());
+}
+
+#[test]
+#[ignore = "requires isolated Lavapipe"]
+fn alpha_representation_is_per_draw_not_per_texture() {
+    let mut renderer = renderer();
+    let gray = solid(&renderer, [128; 4]);
+    let zero = solid(&renderer, [255, 255, 255, 0]);
+    let modes = [Alpha::Encoded, Alpha::Linear, Alpha::Straight];
+    let draws: [_; 6] = std::array::from_fn(|i| Draw {
+        color: Color::SRGB.with_alpha(modes[i % 3]),
+        ..Draw::new(if i < 3 { &gray } else { &zero }, [i as i32, 0])
+    });
+    let frame = renderer.submit(plan([6, 1], &draws)).unwrap();
+    wait(&frame);
+    let pixels = frame.pixels().unwrap().unwrap();
+    let alpha = 128.0 / 255.0;
+    for (pixel, light) in pixels.iter().zip([2.03 * alpha, 0.4382, 0.4382 * alpha]) {
+        close(*pixel, [light, light, light, alpha]);
+    }
+    for pixel in &pixels[3..] {
+        close(*pixel, [0.0; 4]);
+    }
 }
 
 fn report(label: &str, mut samples: Vec<Duration>) {

@@ -1,6 +1,7 @@
 use std::{fmt, io, time::Instant};
 
 use ash::vk;
+use yambaru_color::{Color, Kind, Target as Output};
 
 use crate::Texture;
 
@@ -10,12 +11,19 @@ pub enum Error {
     ForeignTexture,
     StaleCommit,
     InvalidLayout,
+    UnsupportedFormat,
     UnsupportedModifier,
     InvalidDmaBuf,
     NoMemoryType,
     Busy,
     Io(io::Error),
     Vulkan(vk::Result),
+}
+
+impl Error {
+    pub fn is_device_lost(&self) -> bool {
+        matches!(self, Self::Vulkan(vk::Result::ERROR_DEVICE_LOST))
+    }
 }
 
 impl fmt::Display for Error {
@@ -25,6 +33,7 @@ impl fmt::Display for Error {
             Self::ForeignTexture => "texture belongs to another renderer",
             Self::StaleCommit => "imported commit belongs to another session",
             Self::InvalidLayout => "invalid image size, stride, offset or plane extent",
+            Self::UnsupportedFormat => "unsupported image format",
             Self::UnsupportedModifier => "unsupported DMA-BUF format and modifier",
             Self::InvalidDmaBuf => "not a DMA-BUF",
             Self::NoMemoryType => "no compatible Vulkan memory type",
@@ -57,11 +66,42 @@ impl From<io::Error> for Error {
     }
 }
 
-/// Single-plane, little-endian DRM RGB formats. The X byte is ignored.
+/// Single-plane, little-endian DRM RGB formats. Blue occupies the low bits;
+/// the high X bits are ignored, including the two in XR30.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Format {
     Argb8888,
     Xrgb8888,
+    Argb2101010,
+    Xrgb2101010,
+}
+
+impl Format {
+    pub(crate) fn opaque(self) -> bool {
+        matches!(self, Self::Xrgb8888 | Self::Xrgb2101010)
+    }
+
+    pub(crate) fn vk(self) -> vk::Format {
+        match self {
+            Self::Argb8888 | Self::Xrgb8888 => crate::device::RGB,
+            Self::Argb2101010 | Self::Xrgb2101010 => crate::device::RGB10,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Destination {
+    pub target: Output,
+    pub seed: u32,
+}
+
+impl Destination {
+    pub fn format(self) -> Format {
+        match self.target.kind() {
+            Kind::Sdr | Kind::Capture => Format::Xrgb8888,
+            Kind::Hdr10 => Format::Xrgb2101010,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -107,6 +147,8 @@ pub enum Transform {
 #[derive(Clone, Copy, Debug)]
 pub struct Draw<'a> {
     pub texture: &'a Texture,
+    /// Latched per commit, independent of buffer storage or texture reuse.
+    pub color: Color,
     /// Destination in physical output pixels, before clipping to the output.
     pub origin: [i32; 2],
     pub size: [u32; 2],
@@ -123,6 +165,7 @@ impl<'a> Draw<'a> {
         let size = texture.size();
         Self {
             texture,
+            color: Color::SRGB,
             origin,
             size,
             source: [0.0, 0.0, size[0] as f32, size[1] as f32],
@@ -182,7 +225,7 @@ pub struct Target {
 
 /// A permitted scene in physical pixels, ordered back to front. Cursor origin
 /// already accounts for its hotspot. `readback` requests linear RGBA16F pixels
-/// independently of any SDR output produced by [`crate::Renderer::submit_sdr`].
+/// independently of any packed output produced by [`crate::Renderer::resolve`].
 #[derive(Clone, Copy, Debug)]
 pub struct Plan<'a> {
     pub target: Target,

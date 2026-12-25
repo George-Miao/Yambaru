@@ -1,5 +1,5 @@
-//! Session-local Vulkan rendering of untagged, premultiplied sRGB content to
-//! linear BT.2020 RGBA16F. A [`Frame`] records GPU completion, not presentation.
+//! Session-local Vulkan composition in linear BT.2020 RGBA16F with independent
+//! SDR and HDR10 resolves. A [`Frame`] records GPU completion, not presentation.
 
 mod device;
 mod dmabuf;
