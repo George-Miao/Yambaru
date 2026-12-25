@@ -1,7 +1,7 @@
 use std::env;
 use std::fs::File;
 use std::io;
-use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 
@@ -95,6 +95,10 @@ impl Fence {
             "acquire already signaled"
         );
         fence
+    }
+
+    pub(super) fn sync_file(&self) -> BorrowedFd<'_> {
+        self.acquire.as_fd()
     }
 
     pub(super) fn signal(self) {

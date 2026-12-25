@@ -9,6 +9,7 @@ use rustix::fs::{MemfdFlags, memfd_create};
 use wayland_client::protocol::{wl_buffer, wl_callback, wl_registry, wl_shm, wl_shm_pool};
 use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, delegate_noop};
 use wayland_protocols::wp::linux_dmabuf::zv1::client::zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1;
+use wayland_protocols::wp::linux_explicit_synchronization::zv1::client::zwp_linux_explicit_synchronization_v1::ZwpLinuxExplicitSynchronizationV1;
 use wayland_protocols::wp::presentation_time::client::{wp_presentation, wp_presentation_feedback};
 use yambaru_harness::{ClientEvent, XdgClient};
 
@@ -24,6 +25,7 @@ const SIZE: i32 = SIDE * STRIDE;
 pub enum Event {
     Window(ClientEvent),
     Release(u32),
+    Immediate(u32),
     Frame(u32, u32),
     Output(u32, u32),
     Displayed {
@@ -44,6 +46,7 @@ struct State {
     presentation: Option<wp_presentation::WpPresentation>,
     clock: Option<u32>,
     dma: Option<ZwpLinuxDmabufV1>,
+    explicit: Option<ZwpLinuxExplicitSynchronizationV1>,
     linear_rgb: bool,
     linear_argb: bool,
     syncobj: bool,
@@ -104,6 +107,10 @@ impl Client {
 
     pub fn check_software_globals(&self) {
         assert_eq!(self.state.clock, Some(libc::CLOCK_MONOTONIC as u32));
+        assert!(
+            self.state.explicit.is_some(),
+            "missing Linux explicit synchronization"
+        );
         assert!(
             !self.state.syncobj,
             "software output advertised DRM syncobj"
@@ -254,6 +261,9 @@ impl Dispatch<wl_registry::WlRegistry, ()> for State {
                 }
                 "zwp_linux_dmabuf_v1" if version >= 3 => {
                     state.dma = Some(registry.bind(name, 3, qh, ()))
+                }
+                "zwp_linux_explicit_synchronization_v1" => {
+                    state.explicit = Some(registry.bind(name, 1, qh, ()))
                 }
                 "wp_linux_drm_syncobj_manager_v1" => state.syncobj = true,
                 _ => (),

@@ -2,10 +2,17 @@ use std::env;
 use std::fs::{File, OpenOptions};
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::fs::{SealFlags, fcntl_add_seals};
-use wayland_client::{Connection, Dispatch, QueueHandle};
+use wayland_client::{Connection, Dispatch, QueueHandle, delegate_noop};
 use wayland_protocols::wp::linux_dmabuf::zv1::client::{
     zwp_linux_buffer_params_v1 as params, zwp_linux_dmabuf_v1 as dma,
+};
+
+use wayland_protocols::wp::linux_explicit_synchronization::zv1::client::{
+    zwp_linux_buffer_release_v1 as release,
+    zwp_linux_explicit_synchronization_v1::ZwpLinuxExplicitSynchronizationV1,
+    zwp_linux_surface_synchronization_v1::ZwpLinuxSurfaceSynchronizationV1,
 };
 
 use super::{Buffer, Client, Event, SIDE, SIZE, STRIDE, State, fence::Fence, storage};
@@ -51,31 +58,95 @@ impl Dispatch<params::ZwpLinuxBufferParamsV1, ()> for State {
     }
 }
 
+delegate_noop!(State: ignore ZwpLinuxExplicitSynchronizationV1);
+delegate_noop!(State: ignore ZwpLinuxSurfaceSynchronizationV1);
+
+impl Dispatch<release::ZwpLinuxBufferReleaseV1, u32> for State {
+    fn event(
+        state: &mut Self,
+        _: &release::ZwpLinuxBufferReleaseV1,
+        event: release::Event,
+        &id: &u32,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        assert!(
+            matches!(event, release::Event::ImmediateRelease),
+            "software copy did not release commit {id} immediately: {event:?}"
+        );
+        state.events.push(Event::Immediate(id));
+    }
+}
+
+pub struct DmaBuffer {
+    pub image: Buffer,
+    allocation: OwnedFd,
+}
+
+impl DmaBuffer {
+    /// Queue a commit with only an explicit dependency. A fence installed on
+    /// the submitted DMA-BUF itself would also block implicit-sync readers.
+    pub fn commit_explicit(&self, client: &mut Client, id: u32) -> impl FnOnce() + use<> {
+        let (_, scratch) = allocate();
+        let producer = Fence::attach(scratch.as_fd());
+        self.assert_readable();
+        let sync = client.state.explicit.as_ref().unwrap().get_synchronization(
+            client.window.surface(),
+            &client.queue.handle(),
+            (),
+        );
+        sync.set_acquire_fence(producer.sync_file());
+        sync.get_release(&client.queue.handle(), id);
+        client.commit(&self.image, id);
+        // Neither the committed fence nor its release object belongs to this
+        // extension's lifetime once wl_surface.commit has been issued.
+        sync.destroy();
+        client.sync();
+        self.assert_readable();
+        move || producer.signal()
+    }
+
+    fn assert_readable(&self) {
+        let mut fds = [PollFd::new(&self.allocation, PollFlags::IN)];
+        poll(&mut fds, Some(&Timespec::default())).unwrap();
+        assert_eq!(
+            fds[0].revents(),
+            PollFlags::IN,
+            "consumer implicitly blocked"
+        );
+    }
+}
+
 impl Client {
-    /// The caller finishes painting before signalling the write fence.
-    pub fn dmabuf(&mut self, id: u32) -> (Buffer, impl FnOnce() + use<>) {
+    pub fn dmabuf(&self, id: u32) -> DmaBuffer {
         self.check_software_globals();
-        let file = storage();
-        fcntl_add_seals(&file, SealFlags::SHRINK).unwrap();
-        let dma = export(&file);
+        let (file, allocation) = allocate();
         let qh = self.queue.handle();
-        let factory = self.state.dma.clone().unwrap();
+        let params = self.state.dma.as_ref().unwrap().create_params(&qh, ());
+        params.add(allocation.as_fd(), 0, 0, STRIDE as u32, 0, 0);
+        let proxy = params.create_immed(SIDE, SIDE, XRGB8888, params::Flags::empty(), &qh, id);
+        params.destroy();
+        DmaBuffer {
+            image: Buffer { proxy, file },
+            allocation,
+        }
+    }
+
+    pub fn implicit_dma(&mut self, id: u32) -> (Buffer, impl FnOnce() + use<>) {
+        let DmaBuffer { image, allocation } = self.dmabuf(id);
+        let qh = self.queue.handle();
 
         // The software import path only supports upright images. A declined
         // asynchronous request must leave the factory and the connection live.
-        let inverted = factory.create_params(&qh, ());
-        inverted.add(dma.as_fd(), 0, 0, STRIDE as u32, 0, 0);
+        let inverted = self.state.dma.as_ref().unwrap().create_params(&qh, ());
+        inverted.add(allocation.as_fd(), 0, 0, STRIDE as u32, 0, 0);
         inverted.create(SIDE, SIDE, XRGB8888, params::Flags::YInvert);
         self.queue.flush().unwrap();
         self.expect(Event::ImportFailed);
         inverted.destroy();
 
-        let params = factory.create_params(&qh, ());
-        params.add(dma.as_fd(), 0, 0, STRIDE as u32, 0, 0);
-        let proxy = params.create_immed(SIDE, SIDE, XRGB8888, params::Flags::empty(), &qh, id);
-        params.destroy();
-        let acquire = Fence::attach(dma.as_fd());
-        (Buffer { proxy, file }, move || acquire.signal())
+        let acquire = Fence::attach(allocation.as_fd());
+        (image, move || acquire.signal())
     }
 }
 
@@ -88,8 +159,10 @@ struct Create {
     size: u64,
 }
 
-fn export(file: &File) -> OwnedFd {
+fn allocate() -> (File, OwnedFd) {
     assert_eq!(env::var("YAMBARU_RENDER_KVM").as_deref(), Ok("1"));
+    let file = storage();
+    fcntl_add_seals(&file, SealFlags::SHRINK).unwrap();
     let device = OpenOptions::new()
         .read(true)
         .write(true)
@@ -115,5 +188,5 @@ fn export(file: &File) -> OwnedFd {
         std::io::Error::last_os_error()
     );
     // SAFETY: successful UDMABUF_CREATE returns a newly owned descriptor.
-    unsafe { OwnedFd::from_raw_fd(raw) }
+    (file, unsafe { OwnedFd::from_raw_fd(raw) })
 }
