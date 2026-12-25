@@ -1,0 +1,179 @@
+//! One session-local lease per latched surface commit. Drop the lease on
+//! supersession or disconnect. Submitted GPU work and active scanout retain
+//! their own reads, independently of the client and presentation feedback.
+
+mod fence;
+mod scanout;
+
+use std::cell::Cell;
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+use std::rc::Rc;
+use std::{fmt, io};
+
+use fence::Acquire;
+pub use fence::{Point, Timeline};
+pub use scanout::{Flip, Output, Scanout};
+
+/// The surface generation changes on ID reuse; serial identifies a commit
+/// within that generation, not a wrapping Wayland input serial.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct Commit {
+    pub epoch: u64,
+    pub surface: u64,
+    pub generation: u64,
+    pub serial: u64,
+}
+
+/// Sole authority to start reads. Failed construction never takes over the
+/// release obligation. Once admitted, even an unread commit reports once.
+#[derive(Debug)]
+pub struct Lease {
+    acquire: Acquire,
+    ready: Cell<bool>,
+    shared: Rc<Shared>,
+}
+
+/// Retain through copy, GPU completion or scanout replacement. Cloning a read
+/// keeps the same buffer alive until the last clone is dropped.
+#[derive(Clone, Debug)]
+pub struct Read(Rc<Shared>);
+
+struct Shared {
+    commit: Commit,
+    dmabuf: Option<OwnedFd>,
+    release: Option<Box<dyn FnOnce(Commit)>>,
+}
+
+impl fmt::Debug for Shared {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Shared")
+            .field("commit", &self.commit)
+            .field("dmabuf", &self.dmabuf)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for Shared {
+    fn drop(&mut self) {
+        if let Some(release) = self.release.take() {
+            release(self.commit);
+        }
+    }
+}
+
+impl Lease {
+    /// SHM or compositor-owned pixels without a pending writer. Release the
+    /// read after copying, not after presenting the detached texture.
+    pub fn ready(commit: Commit, report: impl FnOnce(Commit, io::Result<()>) + 'static) -> Self {
+        Self::new(commit, None, Acquire::Ready, move |id| report(id, Ok(())))
+    }
+
+    /// Defer a CPU copy until a trusted producer's descriptor is readable.
+    /// This never grants DMA-BUF access; use a validated fence for client FDs.
+    pub fn after(
+        commit: Commit,
+        readable: OwnedFd,
+        report: impl FnOnce(Commit, io::Result<()>) + 'static,
+    ) -> Self {
+        Self::new(commit, None, Acquire::Readable(readable), move |id| {
+            report(id, Ok(()))
+        })
+    }
+
+    /// Snapshot the DMA-BUF reservation's writer fences at commit. The client
+    /// may reuse the buffer only after the final read, not on GPU submission.
+    pub fn implicit(
+        commit: Commit,
+        dmabuf: OwnedFd,
+        report: impl FnOnce(Commit, io::Result<()>) + 'static,
+    ) -> io::Result<Self> {
+        let acquire = Acquire::implicit(dmabuf.as_fd())?;
+        Ok(Self::new(commit, Some(dmabuf), acquire, move |id| {
+            report(id, Ok(()))
+        }))
+    }
+
+    /// Latch both points of a linux-drm-syncobj commit. Use the same imported
+    /// timeline for points on one protocol object. Even an unused superseded
+    /// commit signals its release point, without waiting for the producer.
+    /// The callback receives the result of signaling, not presentation status.
+    pub fn timeline(
+        commit: Commit,
+        dmabuf: OwnedFd,
+        acquire: Point,
+        release: Point,
+        report: impl FnOnce(Commit, io::Result<()>) + 'static,
+    ) -> io::Result<Self> {
+        let acquire = Acquire::timeline(acquire, &release)?;
+        Ok(Self::new(commit, Some(dmabuf), acquire, move |id| {
+            report(id, release.signal())
+        }))
+    }
+
+    /// Latch an explicit sync_file and return a signaled release sync_file on
+    /// the compositor DRM device only after the last consumer finishes. The
+    /// callback owns the file or receives the export failure.
+    pub fn sync_file(
+        commit: Commit,
+        dmabuf: OwnedFd,
+        acquire: OwnedFd,
+        device: Rc<OwnedFd>,
+        report: impl FnOnce(Commit, io::Result<OwnedFd>) + 'static,
+    ) -> io::Result<Self> {
+        let acquire = Acquire::sync_file(acquire)?;
+        Ok(Self::new(commit, Some(dmabuf), acquire, move |id| {
+            report(id, fence::release_file(device))
+        }))
+    }
+
+    fn new(
+        commit: Commit,
+        dmabuf: Option<OwnedFd>,
+        acquire: Acquire,
+        release: impl FnOnce(Commit) + 'static,
+    ) -> Self {
+        Self {
+            ready: Cell::new(matches!(acquire, Acquire::Ready)),
+            acquire,
+            shared: Rc::new(Shared {
+                commit,
+                dmabuf,
+                release: Some(Box::new(release)),
+            }),
+        }
+    }
+
+    /// Pass the currently latched identity, including after any asynchronous
+    /// wake. `WouldBlock` means no read was issued; monitor [`Self::acquire_fd`].
+    pub fn read(&self, current: Commit) -> io::Result<Read> {
+        if current != self.shared.commit {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "stale commit"));
+        }
+        if !self.ready.get() {
+            self.acquire.check()?;
+            self.ready.set(true);
+        }
+        Ok(Read(self.shared.clone()))
+    }
+
+    /// Watch for readability, without consuming the descriptor. After
+    /// `WouldBlock`, `None` means the client has not even submitted the point:
+    /// retry on a frame deadline, not in a loop. Cancel the watch on unlatch.
+    pub fn acquire_fd(&self) -> Option<BorrowedFd<'_>> {
+        if self.ready.get() {
+            return None;
+        }
+        self.acquire.fd()
+    }
+}
+
+impl Read {
+    pub fn commit(&self) -> Commit {
+        self.0.commit
+    }
+
+    /// The exact buffer latched with this acquire, never a caller-selected FD.
+    pub fn dmabuf(&self) -> Option<BorrowedFd<'_>> {
+        self.0.dmabuf.as_ref().map(AsFd::as_fd)
+    }
+}
