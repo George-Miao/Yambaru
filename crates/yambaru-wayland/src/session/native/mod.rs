@@ -210,16 +210,19 @@ impl Drop for Session {
 }
 
 impl Native {
-    pub(super) fn export_source(&self, connector: &str) -> io::Result<usize> {
+    pub(super) fn export_source(&self, connector: &str) -> io::Result<u64> {
         let screen = self
             .screens
             .iter()
-            .find(|s| s.mode.connector == connector)
+            .find(|s| s.mode.connector == connector && !s.parked())
             .ok_or(io::ErrorKind::NotFound)?;
-        if self.seat != Activation::Ready || screen.presented.is_none() {
+        if self.seat != Activation::Ready
+            || screen.presented.is_none()
+            || screen.signal.presented.is_none()
+        {
             return Err(io::ErrorKind::WouldBlock.into());
         }
-        Ok(screen.mode.id.get() as usize)
+        Ok(screen.mode.id.get())
     }
 
     pub(super) fn started(&self) -> bool {

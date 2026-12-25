@@ -205,17 +205,23 @@ impl Pipeline {
 }
 
 impl Session {
-    /// Admit at most one explicit capture of the named, live generation.
-    pub fn request_export(&mut self, connector: &str) -> io::Result<()> {
-        let gpu = self.gpu.as_mut().ok_or_else(|| {
-            io::Error::new(
+    /// Current exportable generation, independent of queue availability.
+    /// Check again before publishing a result encoded off the session thread.
+    pub fn export_generation(&self, connector: &str) -> io::Result<u64> {
+        if self.gpu.is_none() {
+            return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 "SDR export requires a GPU session",
-            )
-        })?;
-        let status = self.native.as_deref().ok_or(io::ErrorKind::Unsupported)?;
-        let id = status.export_source(connector)?;
-        gpu.request(id)
+            ));
+        }
+        let native = self.native.as_deref().ok_or(io::ErrorKind::Unsupported)?;
+        native.export_source(connector)
+    }
+
+    /// Admit at most one explicit capture of the named, live generation.
+    pub fn request_export(&mut self, connector: &str) -> io::Result<()> {
+        let generation = self.export_generation(connector)?;
+        self.gpu.as_mut().unwrap().request(generation as usize)
     }
 
     /// Consume the one-shot result, including revocation or rendering errors.

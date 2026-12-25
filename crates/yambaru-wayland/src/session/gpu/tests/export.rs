@@ -48,6 +48,70 @@ fn export_uses_a_fresh_permitted_scene_and_does_not_publish_a_flip() {
     });
 }
 
+#[test]
+#[ignore = "requires isolated Lavapipe"]
+fn parking_revokes_pending_and_completed_exports_only_from_the_affected_head() {
+    let icd = std::env::var("VK_DRIVER_FILES").unwrap();
+    assert!(icd.contains("lvp_icd") && !icd.contains(':'));
+    Runtime::new().unwrap().block_on(async {
+        timeout(Duration::from_secs(5), async {
+            let dir = tempfile::tempdir().unwrap();
+            let socket = ListeningSocket::bind_absolute(dir.path().join("park")).unwrap();
+            let mut session = Session::create(socket, "seat0", || {}).unwrap();
+            let renderer = Renderer::new(None).unwrap();
+            assert!(renderer.device_name().contains("llvmpipe"));
+            session.enable_gpu(renderer, None).unwrap();
+            for id in 0..3 {
+                let output = session
+                    .state
+                    .output(id, (id as i32 * 32, 0).into(), 1., (32, 32));
+                session.add_gpu_output(id, output).unwrap();
+            }
+            for id in 0..3 {
+                let frame = wait(&mut session, id).await;
+                assert!(session.flip(frame, Duration::ZERO, 1));
+            }
+
+            session.fixture_export(0).unwrap();
+            ready(&mut session).await;
+            session
+                .gpu
+                .as_mut()
+                .unwrap()
+                .retarget(&mut session.state, 0, None);
+            session.dispatch().unwrap();
+            revoked(&mut session);
+            assert_eq!(
+                session.fixture_export(0).unwrap_err().kind(),
+                ErrorKind::NotFound
+            );
+
+            session.fixture_export(2).unwrap();
+            ready(&mut session).await;
+            session
+                .gpu
+                .as_mut()
+                .unwrap()
+                .retarget(&mut session.state, 1, None);
+            let image = session.take_export().unwrap().unwrap();
+            assert_eq!((image.width, image.height), (32, 32));
+            assert!(session.take_export().is_none());
+
+            session.fixture_export(2).unwrap();
+            session
+                .gpu
+                .as_mut()
+                .unwrap()
+                .retarget(&mut session.state, 2, None);
+            revoked(&mut session);
+            session.drain().await.unwrap();
+            assert!(session.take_export().is_none());
+        })
+        .await
+        .unwrap();
+    });
+}
+
 async fn exercise() {
     let dir = tempfile::tempdir().unwrap();
     let socket = ListeningSocket::bind_absolute(dir.path().join("private")).unwrap();
