@@ -1,0 +1,131 @@
+use std::io::{self, Write};
+
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
+use serde::Serialize;
+
+use crate::Mode;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+pub enum Client {
+    A,
+    B,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum Event<'a> {
+    Frame {
+        id: u64,
+    },
+    Ready,
+    Mode {
+        mode: Mode,
+    },
+    Synced,
+    KeyboardEnter,
+    KeyboardLeave,
+    Key {
+        key: u32,
+        pressed: bool,
+        serial: u32,
+        time: u32,
+    },
+    PointerEnter {
+        x: f64,
+        y: f64,
+    },
+    PointerLeave,
+    Button {
+        button: u32,
+        pressed: bool,
+        serial: u32,
+        time: u32,
+    },
+    Motion {
+        x: f64,
+        y: f64,
+    },
+    Relative {
+        time_us: u64,
+        dx: f64,
+        dy: f64,
+        raw_dx: f64,
+        raw_dy: f64,
+    },
+    Selection {
+        start: usize,
+        end: usize,
+        text: &'a str,
+    },
+    Move {
+        serial: u32,
+    },
+    Drag {
+        serial: u32,
+    },
+    DragEnter {
+        x: f64,
+        y: f64,
+    },
+    DragMotion {
+        x: f64,
+        y: f64,
+        time: u32,
+    },
+    DragLeave,
+    Accepted,
+    Drop,
+    DropPerformed,
+    Sent,
+    Payload {
+        uri: &'a str,
+    },
+    Finished,
+    Cancelled,
+}
+
+#[derive(Serialize)]
+struct Record<'a> {
+    seq: u32,
+    client: Option<Client>,
+
+    #[serde(flatten)]
+    event: Event<'a>,
+}
+
+// One observation order across both connections, not a claim about input timestamps.
+#[derive(Default)]
+pub struct Trace {
+    seq: u32,
+}
+
+impl Trace {
+    pub fn emit(&mut self, client: impl Into<Option<Client>>, event: Event<'_>) -> io::Result<()> {
+        if self.seq == 65_536 {
+            return Err(io::Error::other("native client trace capacity exceeded"));
+        }
+        self.seq += 1;
+        let record = Record {
+            seq: self.seq,
+            client: client.into(),
+            event,
+        };
+        let mut out = io::stdout().lock();
+        // This process is the sole writer to the driver's pipe. Each record
+        // is shorter than PIPE_BUF, so wait once, then write the entire line.
+        let mut fd = [PollFd::new(&out, PollFlags::OUT)];
+        let timeout = Timespec {
+            tv_sec: 5,
+            tv_nsec: 0,
+        };
+        if poll(&mut fd, Some(&timeout))? == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "blocked trace consumer",
+            ));
+        }
+        serde_json::to_writer(&mut out, &record)?;
+        out.write_all(b"\n")?;
+        out.flush()
+    }
+}
