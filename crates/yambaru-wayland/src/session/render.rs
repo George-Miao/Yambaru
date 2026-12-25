@@ -1,9 +1,9 @@
 use std::io;
 
-use smithay::backend::renderer::element::Kind;
 use smithay::backend::renderer::element::surface::{
     WaylandSurfaceRenderElement, render_elements_from_surface_tree,
 };
+use smithay::backend::renderer::element::{Element, Id, Kind};
 use smithay::backend::renderer::pixman::{PixmanError, PixmanRenderer};
 use smithay::backend::renderer::utils::draw_render_elements;
 use smithay::backend::renderer::{Bind, Color32F, Frame, Renderer};
@@ -12,12 +12,27 @@ use smithay::input::pointer::{CursorImageStatus, CursorImageSurfaceData};
 use smithay::output::{Mode, Output, PhysicalProperties, Scale, Subpixel};
 use smithay::reexports::pixman::{FormatCode, Image};
 use smithay::reexports::wayland_server::backend::GlobalId;
-use smithay::utils::{Logical, Point, Rectangle, Transform};
+use smithay::utils::{Logical, Physical, Point, Rectangle, Transform};
 use smithay::wayland::compositor::{send_surface_state, with_states};
 use smithay::wayland::fractional_scale::with_fractional_scale;
 
 use super::State;
 use super::scene::Layer;
+
+pub(super) struct DrawnOverlays {
+    elements: [Vec<WaylandSurfaceRenderElement<PixmanRenderer>>; 2],
+    clip: Rectangle<i32, Physical>,
+    scale: f64,
+}
+
+impl DrawnOverlays {
+    pub fn contains(&self, surface: &wayland_server::protocol::wl_surface::WlSurface) -> bool {
+        let id = Id::from_wayland_resource(surface);
+        self.elements.iter().flatten().any(|element| {
+            element.id() == &id && element.geometry(self.scale.into()).overlaps(self.clip)
+        })
+    }
+}
 
 pub(super) struct Head {
     id: usize,
@@ -91,6 +106,9 @@ impl State {
         );
         output.set_preferred(mode);
         self.space.map_output(&output, origin);
+        if self.native {
+            self.rehome_windows(self.space.output_geometry(&output).expect("mapped scanout"));
+        }
         self.heads.push(Head {
             id,
             output: output.clone(),
@@ -154,6 +172,7 @@ impl State {
         image: &mut Image<'static, 'static>,
     ) -> io::Result<()> {
         self.draw_layers(renderer, output, image, &self.layers)
+            .map(drop)
     }
 
     pub(super) fn draw_layers(
@@ -162,7 +181,7 @@ impl State {
         output: &Output,
         image: &mut Image<'static, 'static>,
         layers: &[Layer],
-    ) -> io::Result<()> {
+    ) -> io::Result<DrawnOverlays> {
         let size = (image.width() as i32, image.height() as i32).into();
         let damage = [Rectangle::from_size(size)];
         let scale = output.current_scale().fractional_scale();
@@ -258,7 +277,11 @@ impl State {
         // Pixman writes synchronously. The host owns this image again only
         // after finish; Smithay retains current source buffers across frames.
         let _ = frame.finish().map_err(io::Error::other)?;
-        Ok(())
+        Ok(DrawnOverlays {
+            elements: [icon_elements, cursor_elements],
+            clip: damage[0],
+            scale,
+        })
     }
 
     pub(super) fn frame(&self, output: &Output) {

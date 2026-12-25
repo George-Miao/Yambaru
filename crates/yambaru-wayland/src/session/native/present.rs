@@ -3,6 +3,7 @@ use std::io;
 use smithay::backend::renderer::pixman::PixmanRenderer;
 use smithay::output::Output;
 use smithay::reexports::pixman::{FormatCode, Image};
+use smithay::utils::{Logical, Rectangle};
 
 use super::{HEAD, State};
 
@@ -47,7 +48,9 @@ impl State {
         .map_err(io::Error::other)?;
         self.refresh();
         self.stage(self.space.output_geometry(output).expect("mapped scanout"));
-        self.draw_layers(renderer, output, &mut image, &self.queued.layers)
+        let drawn = self.draw_layers(renderer, output, &mut image, &self.queued.layers)?;
+        self.stage_overlays(&drawn);
+        Ok(())
     }
 
     pub(super) fn submitted(
@@ -67,10 +70,42 @@ impl State {
         result
     }
 
+    pub(in super::super) fn rehome_windows(&mut self, bounds: Rectangle<i32, Logical>) {
+        // map_element raises a window. Replay the affected suffix in stacking
+        // order, but leave every reachable window at its user-chosen position.
+        let mut restack = Vec::new();
+        for window in self.space.elements() {
+            let geometry = self.space.element_geometry(window).expect("mapped window");
+            let mut location = geometry.loc;
+            if !geometry.overlaps(bounds) {
+                let end = bounds.loc + bounds.size.to_point();
+                location.x = location
+                    .x
+                    .clamp(bounds.loc.x, (end.x - geometry.size.w).max(bounds.loc.x));
+                location.y = location
+                    .y
+                    .clamp(bounds.loc.y, (end.y - geometry.size.h).max(bounds.loc.y));
+                self.clear_resize(window);
+                let (_, origin) = self
+                    .windows
+                    .iter_mut()
+                    .find(|(w, _)| w == window)
+                    .expect("managed window");
+                *origin += location - geometry.loc;
+            }
+            if !restack.is_empty() || location != geometry.loc {
+                restack.push((window.clone(), location));
+            }
+        }
+        for (window, location) in restack {
+            self.space.map_element(window, location, false);
+        }
+    }
+
     pub(super) fn enter_scanout(&mut self) {
         self.pointer_inside = true;
         self.keyboard_active = true;
-        let window = self.space.elements().next_back().cloned();
+        let window = self.layers.first().map(|layer| layer.window.clone());
         self.focus(window.as_ref());
         self.refocus();
     }

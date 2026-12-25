@@ -43,9 +43,11 @@ impl Queued {
         self.key = None;
     }
 
-    fn overlay(&mut self, root: &WlSurface) {
+    fn overlay(&mut self, root: &WlSurface, drawn: &super::render::DrawnOverlays) {
         overlay_callbacks(root, |surface, count| {
-            self.overlays.push((surface.clone(), count));
+            if drawn.contains(surface) {
+                self.overlays.push((surface.clone(), count));
+            }
         });
     }
 }
@@ -190,12 +192,15 @@ impl State {
         self.queued
             .layers
             .retain(|layer| layer.bounds.overlaps(bounds));
+    }
+
+    pub(super) fn stage_overlays(&mut self, drawn: &super::render::DrawnOverlays) {
         if let CursorImageStatus::Surface(cursor) = self.visible_cursor() {
             let cursor = cursor.clone();
-            self.queued.overlay(&cursor);
+            self.queued.overlay(&cursor, drawn);
         }
         if let Some(icon) = self.drag_icon().cloned() {
-            self.queued.overlay(&icon);
+            self.queued.overlay(&icon, drawn);
         }
     }
 

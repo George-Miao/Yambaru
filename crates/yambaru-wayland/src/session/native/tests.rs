@@ -59,6 +59,7 @@ impl Fixture {
         let dir = tempfile::tempdir().unwrap();
         let listener = ListeningSocket::bind_absolute(dir.path().join("native")).unwrap();
         let mut session = create(listener);
+        session.state.native = true;
         let file = tempfile::tempfile().unwrap();
         file.set_len(16384).unwrap();
         let (conn, _, _, surface) = attach(&mut session, &file);
@@ -101,13 +102,14 @@ impl Fixture {
         let slot = &mut self.slot;
         let state = &mut self.session.state;
         let output = state.space.outputs().next().unwrap().clone();
+        let size = output.current_mode().unwrap().size;
         state
             .draw_scanout(
                 &mut self.session.renderer,
                 &output,
                 &mut slot.0,
-                96,
-                64,
+                size.w,
+                size.h,
                 400,
             )
             .unwrap();
@@ -219,7 +221,6 @@ fn unplug_cancels_grabs_and_replug_retires_callbacks_on_the_new_flip() {
 fn outputless_start_and_loss_before_first_flip_keep_client_input_inactive() {
     let mut f = Fixture::with_session(|listener| {
         let mut session = Session::create(listener, "seat0", || {}).unwrap();
-        session.state.native = true;
         session.state.pointer_inside = false;
         session.state.keyboard_active = false;
         session
@@ -249,6 +250,46 @@ fn outputless_start_and_loss_before_first_flip_keep_client_input_inactive() {
     assert!(f.session.state.focus_id().is_some());
     assert!(f.session.state.pointer.current_focus().is_some());
     assert_eq!(f.done(), [1]);
+}
+
+#[test]
+fn replug_recovers_only_unreachable_windows_and_keeps_their_new_origins() {
+    let mut f = Fixture::new();
+    let focus = f.session.state.focus_id().unwrap();
+    f.commit(1, 64);
+    f.submit(1, 1);
+    assert!(f.session.state.flipped(1, 1));
+    assert!(f.session.state.layer_at((72.0, 8.0).into()).is_some());
+    assert_eq!(f.done(), [1]);
+
+    for (generation, width, expected) in [(2, 48, 0), (3, 96, 0), (4, 48, 40)] {
+        if generation == 4 {
+            f.session.input(TestInput::Position {
+                client: 1,
+                surface: f.surface.id().protocol_id(),
+                x: 40,
+                y: 0,
+            });
+        }
+        f.session.input(TestInput::Motion(92.0, 12.0, 4));
+        f.session.state.retire_scanout();
+        f.surface.frame(&f.frames.handle(), generation);
+        f.surface.commit();
+        f.dispatch();
+        f.session
+            .state
+            .output(HEAD, (0, 0).into(), 1.0, (width, 64));
+        let id = u64::from(generation);
+        f.submit(id, id);
+        assert_eq!(f.session.state.focus_id(), None);
+        assert!(f.session.state.pointer.current_focus().is_none());
+        assert!(f.session.state.flipped(id, id));
+        f.session.state.enter_scanout();
+        assert_eq!(f.session.state.focus_id(), Some(focus));
+        assert!(f.session.state.pointer.current_location().x < f64::from(width));
+        assert_eq!(f.session.state.layers[0].bounds.loc.x, expected);
+        assert_eq!(f.done(), [generation]);
+    }
 }
 
 #[test]
