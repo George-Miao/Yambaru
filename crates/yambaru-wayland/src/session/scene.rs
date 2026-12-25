@@ -67,18 +67,42 @@ struct PopupOrder(u64);
 
 impl State {
     pub(super) fn has_callbacks(&self) -> bool {
-        let pending = |surface: &WlSurface| {
-            with_states(surface, |data| {
-                !data
-                    .cached_state
-                    .get::<SurfaceAttributes>()
-                    .current()
-                    .frame_callbacks
-                    .is_empty()
-            })
+        let pending = |data: &SurfaceData| {
+            !data
+                .cached_state
+                .get::<SurfaceAttributes>()
+                .current()
+                .frame_callbacks
+                .is_empty()
         };
-        self.layers.iter().any(|layer| pending(&layer.surface))
-            || matches!(self.visible_cursor(), CursorImageStatus::Surface(surface) if pending(surface))
+        if self
+            .layers
+            .iter()
+            .any(|layer| with_states(&layer.surface, pending))
+        {
+            return true;
+        }
+        let CursorImageStatus::Surface(cursor) = self.visible_cursor() else {
+            return false;
+        };
+        // Cursor surfaces are drawn separately from the window layers. The
+        // frame grant covers their entire tree, not just the cursor root.
+        let mut found = false;
+        with_surface_tree_downward(
+            cursor,
+            (),
+            |_, data, _| {
+                if pending(data) {
+                    found = true;
+                    TraversalAction::Break
+                } else {
+                    TraversalAction::DoChildren(())
+                }
+            },
+            |_, _, _| {},
+            |_, _, _| true,
+        );
+        found
     }
 
     pub(super) fn track_order(&mut self, surface: &WlSurface) {
