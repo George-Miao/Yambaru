@@ -1,0 +1,14 @@
+//! Single-threaded libseat, DRM hotplug and SDR presentation on Compio.
+//!
+//! Dispatch once at startup, then after each readiness wake. One [`Display`]
+//! owns all dispatch; pass only [`Devices`] to libinput. Drop libinput before
+//! the display so the last restricted closes run while the seat is still open.
+
+mod card;
+mod display;
+mod modeset;
+mod scanout;
+mod seat;
+
+pub use display::{Display, Event, Output, OutputId};
+pub use seat::Devices;

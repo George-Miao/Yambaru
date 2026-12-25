@@ -1,0 +1,370 @@
+use std::ffi::OsStr;
+use std::io;
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::task::{Context, Poll};
+
+use compio::runtime::fd::PollFd;
+use libseat::SeatEvent;
+use udev::{EventType, MonitorBuilder, MonitorSocket};
+
+use crate::card;
+use crate::scanout::{PresentError, Scanout};
+use crate::seat::{Devices, Seat};
+
+/// One live modeset. Pair the generation with the session epoch outside the process.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct OutputId(u64);
+
+impl OutputId {
+    pub(super) fn next() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let generation = NEXT
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+            .expect("output generation exhausted");
+        Self(generation)
+    }
+
+    pub fn get(self) -> u64 {
+        self.0
+    }
+}
+
+/// An active XRGB8888 scanout. EDID is absent on some virtual connectors.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Output {
+    pub id: OutputId,
+    pub driver: String,
+    pub connector: String,
+    pub edid: Option<Vec<u8>>,
+    pub width: i32,
+    pub height: i32,
+    pub refresh_mhz: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Event {
+    /// The seat permits opening devices. There may not be an output yet.
+    Enabled,
+
+    /// Suspend libinput and call [`Display::acknowledge_disable`] this turn.
+    Disabled,
+
+    Added(Output),
+
+    /// Discard any pending frame. A new mode gets a new generation.
+    Removed(OutputId),
+
+    /// The kernel has latched this frame, not merely accepted its submission.
+    Flipped {
+        id: OutputId,
+        frame: u64,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+enum Change {
+    #[default]
+    Unrelated,
+    Probe,
+    Retire,
+}
+
+// The final link snapshot cannot distinguish an uninterrupted connection from
+// an unplug + replug with the same EDID. Keep evidence from each queued event.
+fn classify<'a>(
+    card: &Path,
+    connector: u32,
+    name: impl FnOnce() -> String,
+    path: &Path,
+    action: EventType,
+    property: impl Fn(&str) -> Option<&'a OsStr>,
+) -> Change {
+    if path == card {
+        if matches!(action, EventType::Remove | EventType::Unbind) {
+            return Change::Retire;
+        }
+        let target = property("CONNECTOR");
+        if let Some(id) = target
+            .and_then(OsStr::to_str)
+            .and_then(|s| s.parse::<u32>().ok())
+            && id != connector
+        {
+            return Change::Unrelated;
+        }
+        // A PROPERTY event also carries HOTPLUG=1, but doesn't imply the
+        // display went away. Recheck the current mode and EDID in that case.
+        if property("PROPERTY").is_none()
+            && (target.is_some() || property("HOTPLUG") == Some(OsStr::new("1")))
+        {
+            return Change::Retire;
+        }
+        return Change::Probe;
+    }
+    if path.parent() == Some(card)
+        && let Some((prefix, suffix)) = path
+            .file_name()
+            .and_then(OsStr::to_str)
+            .and_then(|s| s.split_once('-'))
+        && card.file_name() == Some(OsStr::new(prefix))
+        && name() == suffix
+    {
+        return match action {
+            EventType::Change | EventType::Remove | EventType::Unbind => Change::Retire,
+            _ => Change::Probe,
+        };
+    }
+    Change::Unrelated
+}
+
+#[derive(Default)]
+struct Hotplug {
+    pending: Change,
+    more: bool,
+}
+
+impl Hotplug {
+    const BUDGET: usize = 16;
+
+    // Preserve the strongest evidence across turns. Exactly BUDGET events
+    // also schedules one more turn: there might not be another fd wake.
+    fn drain(&mut self, mut changes: impl Iterator<Item = Change>) -> Option<Change> {
+        for _ in 0..Self::BUDGET {
+            let Some(change) = changes.next() else {
+                self.more = false;
+                return Some(std::mem::take(&mut self.pending));
+            };
+            self.pending = self.pending.max(change);
+        }
+        self.more = true;
+        None
+    }
+}
+
+/// The sole dispatcher for libseat, DRM hotplug and the active primary plane.
+/// The seat remains usable when no connector is present.
+pub struct Display {
+    // Drop scanout and its seat device before closing the seat.
+    scanout: Option<Scanout>,
+    monitor: PollFd<MonitorSocket>,
+    hotplug: Hotplug,
+    seat: Seat,
+    driver: Option<String>,
+    probed_through: u64,
+    lost: bool,
+}
+
+impl Display {
+    /// Select by exact DRM driver name, or prefer the boot GPU when unspecified.
+    /// VKMS uses the fixed 1280x720 60 Hz fixture timing.
+    pub fn open(driver: Option<&str>) -> io::Result<Self> {
+        let seat = Seat::open()?;
+        // Start the monitor before the first enumeration, including when the
+        // seat is initially inactive, to avoid an enumerate/listen race.
+        let monitor = MonitorBuilder::new()?.match_subsystem("drm")?.listen()?;
+        Ok(Self {
+            scanout: None,
+            monitor: PollFd::new(monitor)?,
+            hotplug: Hotplug::default(),
+            seat,
+            driver: driver.map(str::to_owned),
+            probed_through: 0,
+            lost: false,
+        })
+    }
+
+    pub fn devices(&self) -> Devices {
+        self.seat.devices.clone()
+    }
+
+    /// Poll only; release the borrow before dispatching any source.
+    pub fn poll_ready(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if self.lost || self.hotplug.more {
+            return Poll::Ready(Ok(()));
+        }
+        if let Poll::Ready(result) = self.seat.poll_ready(cx) {
+            return Poll::Ready(result);
+        }
+        if let Poll::Ready(result) = self.monitor.poll_read_ready(cx) {
+            return Poll::Ready(result);
+        }
+        match &self.scanout {
+            Some(scanout) => scanout.poll_ready(cx),
+            None => Poll::Pending,
+        }
+    }
+
+    /// Dispatch initially and on readiness. Seat loss and hotplug invalidate
+    /// old presentation work before processing any queued DRM completion.
+    pub fn dispatch(&mut self) -> io::Result<Vec<Event>> {
+        let mut events = Vec::new();
+        match self.seat.dispatch()? {
+            Some(SeatEvent::Disable) => {
+                self.remove(&mut events);
+                events.push(Event::Disabled);
+                return Ok(events);
+            }
+            Some(SeatEvent::Enable) => {
+                events.push(Event::Enabled);
+                self.hotplug.pending = Change::Probe;
+            }
+            None => {}
+        }
+        let changes = self.monitor.iter().map(|event| {
+            let Some(scanout) = &self.scanout else {
+                return Change::Probe;
+            };
+            if event.sequence_number() <= self.probed_through {
+                return Change::Unrelated;
+            }
+            classify(
+                &scanout.card.path,
+                scanout.link.connector.handle().into(),
+                || scanout.link.connector.to_string(),
+                event.syspath(),
+                event.event_type(),
+                |key| event.property_value(key),
+            )
+        });
+        let Some(change) = self.hotplug.drain(changes) else {
+            // Yield to input, IPC and seat processing without delivering a
+            // flip or allowing a draw against a possibly retired generation.
+            return Ok(events);
+        };
+        if !self.seat.active() {
+            return Ok(events);
+        }
+        let mut changed = change != Change::Unrelated;
+        self.lost |= change == Change::Retire;
+        if let Some(scanout) = &mut self.scanout {
+            if changed && !self.lost {
+                self.lost = match scanout.link.current(&scanout.card) {
+                    Ok(current) => !current,
+                    Err(e) if card::gone(&e) || e.kind() == io::ErrorKind::Unsupported => true,
+                    Err(e) => return Err(e),
+                };
+            }
+            if !self.lost
+                && let Err(e) = scanout.dispatch(&mut events)
+            {
+                if !card::gone(&e) {
+                    return Err(e);
+                }
+                self.lost = true;
+            }
+        }
+        if self.lost {
+            self.remove(&mut events);
+            changed = true;
+        }
+        if changed && self.scanout.is_none() {
+            // Udev may deliver one kernel burst across multiple wakeups. A
+            // notification generated before this probe belongs to the previous
+            // generation; never tear down the fresh modeset on its account.
+            self.probed_through = std::fs::read_to_string("/sys/kernel/uevent_seqnum")?
+                .trim()
+                .parse()
+                .map_err(|_| io::ErrorKind::InvalidData)?;
+            self.scanout = card::connect(&self.seat.devices, self.driver.as_deref())?;
+            if let Some(scanout) = &self.scanout {
+                events.push(Event::Added(scanout.output()));
+            }
+        }
+        Ok(events)
+    }
+
+    fn remove(&mut self, events: &mut Vec<Event>) {
+        self.lost = false;
+        if let Some(scanout) = self.scanout.take() {
+            events.push(Event::Removed(scanout.id()));
+        }
+    }
+
+    /// Acknowledge once per `Disabled`, after libinput has suspended.
+    pub fn acknowledge_disable(&mut self) -> io::Result<()> {
+        self.seat.acknowledge_disable()
+    }
+
+    /// Render a complete frame into the idle buffer (pixels, width, height,
+    /// byte stride). Return `false` if busy or retiring; keep damage until the
+    /// next wake. A stale generation returns `NotFound` without invoking draw.
+    pub fn present(
+        &mut self,
+        id: OutputId,
+        frame: u64,
+        draw: impl FnOnce(&mut [u8], i32, i32, usize) -> io::Result<()>,
+    ) -> io::Result<bool> {
+        let scanout = self.scanout.as_mut().ok_or(io::ErrorKind::NotFound)?;
+        if self.lost || self.hotplug.more {
+            return Ok(false);
+        }
+        match scanout.present(id, frame, draw) {
+            Ok(submitted) => Ok(submitted),
+            Err(PresentError::Device(e)) if card::gone(&e) => {
+                self.lost = true;
+                Ok(false)
+            }
+            Err(PresentError::Device(e) | PresentError::Draw(e)) => Err(e),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exact_budget_finishes_without_another_descriptor_event() {
+        let mut hotplug = Hotplug::default();
+        let mut batch = std::iter::repeat_n(Change::Probe, Hotplug::BUDGET);
+        assert_eq!(hotplug.drain(&mut batch), None);
+        assert!(hotplug.more);
+        assert_eq!(hotplug.drain(&mut batch), Some(Change::Probe));
+        assert!(!hotplug.more);
+        assert_eq!(hotplug.drain(&mut batch), Some(Change::Unrelated));
+    }
+
+    #[test]
+    fn hotplug_behind_unrelated_traffic_retires_before_flips_resume() {
+        let mut hotplug = Hotplug::default();
+        let mut burst = std::iter::repeat_n(Change::Unrelated, Hotplug::BUDGET + 4)
+            .chain([Change::Retire])
+            .chain(std::iter::repeat_n(Change::Probe, Hotplug::BUDGET));
+        assert_eq!(hotplug.drain(&mut burst), None);
+        assert_eq!(hotplug.drain(&mut burst), None);
+        assert_eq!(hotplug.drain(&mut burst), Some(Change::Retire));
+        assert!(!hotplug.more);
+    }
+
+    #[test]
+    fn queued_hotplug_survives_matching_final_edid_but_ignores_other_connectors() {
+        let card = Path::new("/sys/devices/gpu/drm/card1");
+        let change = |path: &Path, properties: &[(&str, &str)]| {
+            classify(
+                card,
+                42,
+                || "HDMI-A-1".to_owned(),
+                path,
+                EventType::Change,
+                |key| {
+                    properties
+                        .iter()
+                        .find(|(k, _)| *k == key)
+                        .map(|(_, v)| OsStr::new(v))
+                },
+            )
+        };
+        assert_eq!(change(card, &[("HOTPLUG", "1")]), Change::Retire);
+        assert_eq!(change(card, &[("CONNECTOR", "42")]), Change::Retire);
+        assert_eq!(change(&card.join("card1-HDMI-A-1"), &[]), Change::Retire);
+        assert_eq!(change(&card.join("card1-HDMI-A-2"), &[]), Change::Unrelated);
+        assert_eq!(
+            change(card, &[("HOTPLUG", "1"), ("CONNECTOR", "43")]),
+            Change::Unrelated
+        );
+        assert_eq!(
+            change(card, &[("HOTPLUG", "1"), ("PROPERTY", "7")]),
+            Change::Probe
+        );
+    }
+}
