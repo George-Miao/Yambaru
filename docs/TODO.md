@@ -48,7 +48,9 @@ The Framework Laptop 13 Pro ran the packaged compositor as an unprivileged user 
 
 The internal `PIXA3854:00 093A:1343 Touchpad` reported 24 units/mm from the device, Yambaru acceleration at speed `0.1` and native drag enabled. Two live reloads switched tapping off and back on. No physical pad motion or button presses occurred, so this checks the applied settings, not gesture behavior.
 
-A follow-up run exposed a startup race: the output was listed before its first flip and before the input devices were ready. The smoke test now waits for a confirmed presentation and any required pad. Replaying the startup snapshot and the five captured Framework samples passed. Repeating the corrected test on the physical seat remains open.
+Two follow-up trials on the Framework returned to niri but reported a missing pad. The captured failure showed `eDP-1` before its first flip, with no pads listed yet. The runner now waits for a confirmed presentation and any required pad. The corrected check passed with the captured startup state and five samples from the successful run. A live rerun of the corrected build is still pending.
+
+The `yambaru-native-smoke` NixOS guest ran the corrected build twice from one console login. Each trial confirmed five increasing VKMS frame IDs, focused `foot`, switched tapping on/off/on on a 31 counts/mm virtual pad and returned to the same Wayland login. After `stop`, another run was refused. This checks automation, not physical gestures or link depth.
 
 ## S03
 
