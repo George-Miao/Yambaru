@@ -9,7 +9,7 @@ use crate::card::Card;
 
 /// drm-rs zeros user_data on atomic commits. Preserve a caller-owned cookie
 /// for both complete signal transactions and ordinary one-plane flips.
-struct Arrays<'a> {
+pub(super) struct Arrays<'a> {
     objects: &'a [u32],
     counts: &'a [u32],
     properties: &'a [u32],
@@ -17,7 +17,21 @@ struct Arrays<'a> {
 }
 
 impl Arrays<'_> {
-    fn submit(&self, card: &Card, flags: Flags, cookie: u64) -> io::Result<()> {
+    #[cfg(test)]
+    pub fn assert_layout(
+        &self,
+        objects: &[u32],
+        counts: &[u32],
+        properties: &[u32],
+        values: &[u64],
+    ) {
+        assert_eq!(self.objects, objects);
+        assert_eq!(self.counts, counts);
+        assert_eq!(self.properties, properties);
+        assert_eq!(self.values, values);
+    }
+
+    pub fn submit(&self, card: &Card, flags: Flags, cookie: u64) -> io::Result<()> {
         const ATOMIC: Opcode = opcode::read_write::<Atomic>(b'd', 0xbc);
         let mut request = Atomic {
             flags: flags.bits(),
@@ -99,8 +113,8 @@ impl Request {
 
     pub fn commit(
         &self,
-        card: &Card,
         cookie: Option<u64>,
+        mut submit: impl FnMut(&Arrays<'_>, Flags, u64) -> io::Result<()>,
     ) -> Result<(), (SignalFailure, io::Error)> {
         let arrays = Arrays {
             objects: &self.objects,
@@ -108,7 +122,7 @@ impl Request {
             properties: &self.properties,
             values: &self.values,
         };
-        checked(cookie, |flags, cookie| arrays.submit(card, flags, cookie))
+        checked(cookie, |flags, cookie| submit(&arrays, flags, cookie))
     }
 
     pub fn verify<H: ResourceHandle>(&self, card: &Card, object: H) -> io::Result<()> {
@@ -117,7 +131,12 @@ impl Request {
         self.compare(object.into(), properties, values)
     }
 
-    fn compare(&self, id: u32, properties: &[property::Handle], values: &[u64]) -> io::Result<()> {
+    pub fn compare(
+        &self,
+        id: u32,
+        properties: &[property::Handle],
+        values: &[u64],
+    ) -> io::Result<()> {
         let index = self.objects.iter().position(|&item| item == id).unwrap();
         let start = self.counts[..index].iter().sum::<u32>() as usize;
         for i in start..start + self.counts[index] as usize {
