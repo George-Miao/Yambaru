@@ -3,9 +3,11 @@
 mod client;
 mod clock;
 mod display;
+#[cfg(feature = "replay")]
 mod replay;
 
-pub use client::{ClientEvent, Surface, XdgClient};
+pub use client::{ClientEvent, OutputInfo, Surface, XdgClient};
 pub use clock::Clock;
 pub use display::{Completion, FakeDisplay, Frame, Output};
+#[cfg(feature = "replay")]
 pub use replay::{Motion, Replay, State, replay};

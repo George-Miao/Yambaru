@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::io;
 use std::os::fd::AsFd;
@@ -49,7 +50,16 @@ struct Window {
     synced: bool,
     size: (i32, i32),
     pending: Option<u32>,
+    outputs: BTreeMap<u32, OutputInfo>,
     events: Vec<ClientEvent>,
+}
+
+/// Raw wl_output reports. These do not establish a surface's position or visibility.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct OutputInfo {
+    pub mode: Option<(i32, i32)>,
+    pub scale: Option<i32>,
+    pub transform: Option<wl_output::Transform>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -183,6 +193,19 @@ impl XdgClient {
         })
     }
 
+    pub fn outputs(&self) -> &BTreeMap<u32, OutputInfo> {
+        &self.window.outputs
+    }
+
+    /// Acknowledge the newest configure before attaching a caller-owned buffer.
+    pub fn ack_configure(&mut self) -> bool {
+        let Some(serial) = self.window.pending.take() else {
+            return false;
+        };
+        self.xdg.ack_configure(serial);
+        true
+    }
+
     /// Bind additional protocols on this client's connection using their own event queue.
     pub fn connection(&self) -> &Connection {
         &self.connection
@@ -237,9 +260,7 @@ impl XdgClient {
             ));
         }
         let buffer = self.buffer(width, height)?;
-        if let Some(serial) = self.window.pending.take() {
-            self.xdg.ack_configure(serial);
-        }
+        self.ack_configure();
         buffer.commit(&self.surface, &self.queue.handle());
         self.queue.flush().map_err(io::Error::other)?;
         Ok(buffer.id)
@@ -388,6 +409,7 @@ impl Dispatch<wl_registry::WlRegistry, ()> for Window {
                     window.scale = Some(registry.bind(name, 1, qh, ()));
                 }
                 "wl_output" => {
+                    window.outputs.insert(name, OutputInfo::default());
                     registry.bind::<wl_output::WlOutput, _, _>(name, version.min(4), qh, name);
                 }
                 "wl_seat" if window.seat.proxy.is_none() => {
@@ -402,6 +424,7 @@ impl Dispatch<wl_registry::WlRegistry, ()> for Window {
                 _ => {}
             },
             wl_registry::Event::GlobalRemove { name } => {
+                window.outputs.remove(&name);
                 window.events.push(ClientEvent::GlobalRemoved(name));
             }
             _ => {}
@@ -434,8 +457,24 @@ impl Dispatch<wl_output::WlOutput, u32> for Window {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        if let wl_output::Event::Scale { factor } = event {
-            window.events.push(ClientEvent::OutputScale(*name, factor));
+        let Some(output) = window.outputs.get_mut(name) else {
+            return;
+        };
+        match event {
+            wl_output::Event::Scale { factor } => {
+                output.scale = Some(factor);
+                window.events.push(ClientEvent::OutputScale(*name, factor));
+            }
+            wl_output::Event::Mode {
+                flags: wayland_client::WEnum::Value(flags),
+                width,
+                height,
+                ..
+            } if flags.contains(wl_output::Mode::Current) => output.mode = Some((width, height)),
+            wl_output::Event::Geometry { transform, .. } => {
+                output.transform = transform.into_result().ok()
+            }
+            _ => {}
         }
     }
 }
