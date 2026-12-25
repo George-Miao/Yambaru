@@ -409,6 +409,9 @@ impl Native {
             if !state.committed && mode.driver != "vkms" {
                 match Renderer::new(Some(node)) {
                     Ok(renderer) => {
+                        // Released client buffers will live on this renderer.
+                        // A connector outage must not select a different card.
+                        self.display.pin_primary(mode.id)?;
                         let device = self.display.open_render(mode.id)?.map(Rc::new);
                         *gpu = Some(Pipeline::new(state, renderer, device)?);
                     }

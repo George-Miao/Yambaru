@@ -175,6 +175,61 @@ fn pixel(session: &Session, id: usize, x: u32, y: u32) -> [u8; 4] {
 
 #[test]
 #[ignore = "requires isolated Lavapipe"]
+fn measurement_requires_all_heads_to_finish_warmup() {
+    let icd = std::env::var("VK_DRIVER_FILES").unwrap();
+    assert!(icd.contains("lvp_icd") && !icd.contains(':'));
+    Runtime::new().unwrap().block_on(async {
+        timeout(Duration::from_secs(4), async {
+            let dir = tempfile::tempdir().unwrap();
+            let socket = ListeningSocket::bind_absolute(dir.path().join("timing")).unwrap();
+            let mut session = Session::create(socket, "seat0", || {}).unwrap();
+            let renderer = Renderer::new(None).unwrap();
+            assert!(renderer.device_name().contains("llvmpipe"));
+            session.enable_gpu(renderer, None).unwrap();
+            for id in 0..2 {
+                let head = session
+                    .state
+                    .output(id, (64 * id as i32, 0).into(), 1., (64, 64));
+                session.add_gpu_output(id, head).unwrap();
+            }
+            let a = wait(&mut session, 0).await;
+            let b = wait(&mut session, 1).await;
+            assert!(session.flip(a, Duration::from_millis(10), 1));
+            assert!(!session.reset_metrics());
+            assert_eq!(session.metrics(0).unwrap().gpu_samples, 1);
+            assert_eq!(session.pending_target(1), Some(b));
+            assert!(session.flip(b, Duration::from_millis(11), 2));
+            assert!(session.reset_metrics());
+            assert_eq!(session.last_flip(1).unwrap().0, b);
+            for id in 0..2 {
+                let metrics = session.metrics(id).unwrap();
+                assert_eq!(
+                    (metrics.samples, metrics.gpu_samples, metrics.gpu_us),
+                    (0, 0, None)
+                );
+                assert!(session.pending_target(id).is_none());
+            }
+            let now = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
+            let ms = (now.tv_sec * 1000 + now.tv_nsec / 1_000_000) as u32;
+            session.input(TestInput::Motion(42., 12., ms));
+            let target = wait(&mut session, 0).await;
+            assert!(session.flip(target, Duration::from_millis(28), 3));
+            let metrics = session.metrics(0).unwrap();
+            assert_eq!(
+                (metrics.samples, metrics.gpu_samples, metrics.input_samples),
+                (1, 1, 1)
+            );
+            assert!(metrics.gpu_us.is_some());
+            assert_eq!(session.metrics(1).unwrap().input_samples, 0);
+            session.drain().await.unwrap();
+        })
+        .await
+        .unwrap();
+    });
+}
+
+#[test]
+#[ignore = "requires isolated Lavapipe"]
 fn hidden_feedback_waits_for_reveal_or_supersession_without_stalling_callbacks() {
     let icd = std::env::var("VK_DRIVER_FILES").unwrap();
     assert!(icd.contains("lvp_icd") && !icd.contains(':'));
