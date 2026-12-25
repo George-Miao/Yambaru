@@ -2,12 +2,19 @@
 
 Changes are grouped by [delivery stage](docs/TODO.md) and use the same item IDs as the checklist. Open items and pending exit checks stay in the checklist.
 
-## [S03](docs/TODO.md#s03) - Rendering and buffer lifetime
+## [S10](docs/TODO.md#s10) - Performance and gaming
 
 ### Unreleased
 
-- **S03.1** Added offscreen Vulkan composition of SHM and linear DMA-BUF images with a software cursor. The renderer matches DRM devices, checks layouts and keeps linear RGBA16F frames available for readback.
-- **S03.2** Added acquire and release tracking for shared buffers. Each GPU read and scanout holds a reference to the commit. Failed submissions and stale flips cannot release a buffer still in use. Run `cargo xtask offscreen` to exercise the renderer on Lavapipe.
+- **S10.1** Added a single-thread baseline to `cargo xtask verify S03`. It reports input, CPU preparation, Vulkan recording and submission, GPU time and missed deadlines per output, separately from the stalled-output test.
+
+## [S03](docs/TODO.md#s03) - Rendering and buffer lifetime
+
+### 2026-12-25
+
+- **S03.1** Added Vulkan composition for Wayland SHM and linear DMA-BUF clients with a software cursor and linear RGBA16F working images. Native sessions match the renderer to the DRM card and retain the SDR software path when no matching renderer is available at startup.
+- **S03.2** Added implicit and explicit fence waits and per-commit releases. Shared buffers stay in use through their last read and scanout. The compositor withholds the DRM timeline protocol on kernels that cannot distinguish exports reliably.
+- **S03.3** Outputs now present independently. `yam snapshot` reports `native.outputs` instead of `native.output`, with an empty list when no output is active. Presentation feedback follows confirmed flips, not frame callbacks. Fully covered commits wait for visibility or are discarded on supersession. Without an exportable fence, the compositor now checks for completion within the current refresh.
 
 ## [S02](docs/TODO.md#s02) - Native display and trackpad
 
