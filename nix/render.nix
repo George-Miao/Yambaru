@@ -19,12 +19,15 @@ let
         cargo test --release --locked -p yambaru-render -p yambaru-wayland \
           -p yambaru-render-tests -p yambaru-color-tests \
           --tests --no-run --message-format=json-render-diagnostics > suites.json
+        # Use exactly the operator's client, without the test server's features.
+        cargo build --release --locked -p yambaru-render-tests --bin yambaru-patches
         runHook postBuild
       '';
       doCheck = false;
       installPhase = ''
         install -Dm755 target/release/xtask "$out/bin/xtask"
-        jq -r 'select(.profile.test and .executable != null) | [.target.name, .executable] | @tsv' suites.json |
+        install -Dm755 target/release/yambaru-patches "$out/libexec/yambaru-patches"
+        jq -r 'select(.profile.test and .executable != null and .target.kind != ["bin"]) | [.target.name, .executable] | @tsv' suites.json |
           while read -r name executable; do
             install -Dm755 "$executable" "$out/libexec/$name"
           done
@@ -96,6 +99,7 @@ in
   yambaru-export = import ./export.nix {
     inherit pkgs deps daemon;
     client = "${tests}/export";
+    patches = "${tests}/yambaru-patches";
   };
   yambaru-offscreen = import ./offscreen.nix { inherit pkgs deps fixtures; };
   yambaru-wire = import ./wire.nix {
