@@ -61,13 +61,13 @@ def check_released(card, pad=None):
         assert target not in devices, (fd, target)
 
 
-def wait_for_flip(caller):
-    # Observe the native session as pilot, not the original headless server.
-    deadline = monotonic() + 10
+def wait_for_flip(caller, deadline):
+    # Wayland binds after the command socket starts accepting connections.
     while monotonic() < deadline:
-        assert caller.poll() is None, "run exited before the first padless flip"
-        for socket in RUNTIME.glob("smoke-*/yambaru.sock"):
-            if not socket.is_socket():
+        if caller.poll() is not None:
+            return False
+        for socket in RUNTIME.glob("smoke-*/native-smoke"):
+            if not socket.is_socket() or not socket.with_name("yambaru.sock").is_socket():
                 continue
             user = pilot()
             user["env"].update(XDG_RUNTIME_DIR=str(socket.parent), WAYLAND_DISPLAY="native-smoke")
@@ -79,20 +79,29 @@ def wait_for_flip(caller):
                 assert output["driver"] == "vkms", output
                 if (output["presented_frame"] or 0) > 0:
                     print("VKMS flip before pad enumeration:", output["presented_frame"])
-                    return
+                    return True
         sleep(0.02)
     raise TimeoutError("no confirmed native frame before pad attachment")
 
 
 @contextmanager
-def padless_trial():
-    with Popen(["yambaru-native-smoke", "run"], stdout=PIPE, text=True, **pilot()) as caller:
-        try:
-            wait_for_flip(caller)
-            yield caller
-        finally:
-            if caller.poll() is None:
-                caller.terminate()
+def padless_trial(*, after_disconnect=False):
+    deadline = monotonic() + 10
+    while monotonic() < deadline:
+        with Popen(["yambaru-native-smoke", "run"], stdout=PIPE, stderr=PIPE, text=True, **pilot()) as caller:
+            try:
+                if wait_for_flip(caller, deadline):
+                    yield caller
+                    return
+                # The old worker restores the seat just before it retires.
+                output, error = caller.communicate()
+                if not (after_disconnect and caller.returncode == 1 and error == "yambaru-native-smoke: busy\n"):
+                    raise AssertionError(f"run exited before the first padless flip: {output}{error}")
+            finally:
+                if caller.poll() is None:
+                    caller.terminate()
+        sleep(0.05)
+    raise TimeoutError("abandoned trial did not retire")
 
 
 def check_report(report):
@@ -129,12 +138,12 @@ def main():
     print("Original desktop restored after caller disconnect.")
 
     # First enumerate the pad after scanout, then repeat with it already present.
-    with padless_trial() as first, touchpad() as pad:
+    with padless_trial(after_disconnect=True) as first, touchpad() as pad:
         node = Path(pad.device.path)
         run(["udevadm", "wait", "--initialized=yes", "--timeout=10", node], check=True)
         check_pad(pad, "internal")
-        report, _ = first.communicate(timeout=50)
-        assert first.returncode == 0, report
+        report, error = first.communicate(timeout=50)
+        assert first.returncode == 0, (report, error)
         check_report(report)
         recovered(pad)
         check_report(check_output(["yambaru-native-smoke", "run"], text=True, timeout=50, **pilot()))
