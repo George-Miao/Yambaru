@@ -11,12 +11,14 @@ use std::time::{Duration, Instant};
 
 use compio::time::timeout_at;
 use smithay::output::Output;
+use yambaru_color::Target as Destination;
 use yambaru_render::{Error, Format, Layout, Renderer, Target, Texture, lease};
 
 use super::native::Native;
 use super::presentation::{self, Queue, Stamp};
-use super::{Session, State, buffer::Buffers};
+use super::{Session, State, buffer, color};
 
+mod membership;
 mod plan;
 #[cfg(all(test, feature = "test-input"))]
 mod tests;
@@ -43,6 +45,9 @@ struct Head {
     next: Instant,
     retry: Option<Instant>,
     image: Option<plan::Image>,
+    destination: Destination,
+    presented: Option<Destination>,
+    members: membership::Members,
     #[cfg(feature = "test-input")]
     trace: trace::Trace,
 }
@@ -67,7 +72,8 @@ impl Pipeline {
             )
             .map_err(io::Error::other)?;
         presentation::install(&state.display);
-        state.buffers = Buffers::new(&state.display, epoch, renderer, device);
+        state.shm.update_formats(buffer::shm_formats(&renderer));
+        state.buffers = buffer::Buffers::new(&state.display, epoch, renderer, device);
         Ok(Box::new(Self {
             epoch,
             generation: 0,
@@ -99,6 +105,9 @@ impl Pipeline {
             next: Instant::now(),
             retry: None,
             image: None,
+            destination: Destination::SDR,
+            presented: None,
+            members: membership::Members::default(),
             #[cfg(feature = "test-input")]
             trace: trace::Trace::default(),
         });
@@ -107,7 +116,10 @@ impl Pipeline {
 
     pub fn remove(&mut self, id: usize) {
         if let Some(index) = self.heads.iter().position(|head| head.id == id) {
-            let mut queue = self.heads.remove(index).queue;
+            let head = self.heads.remove(index);
+            head.members.leave(&self.heads);
+            color::output(&head.output, None);
+            let mut queue = head.queue;
             queue.disconnect();
             if !queue.is_idle() {
                 self.retiring.push(queue);
@@ -226,23 +238,32 @@ impl Pipeline {
     }
 
     fn confirm(&mut self, state: &mut State, target: Target, stamp: Stamp) -> bool {
-        let Some(head) = self
+        let Some(index) = self
             .heads
-            .iter_mut()
-            .find(|head| head.id as u64 == target.output)
+            .iter()
+            .position(|head| head.id as u64 == target.output)
         else {
             return false;
         };
+        let head = &mut self.heads[index];
         if !head.queue.flipped(target, &head.output, stamp) {
             return false;
         }
+        if head.presented != Some(head.destination) {
+            color::output(&head.output, Some(head.destination));
+            head.presented = Some(head.destination);
+        }
         #[cfg(feature = "test-input")]
         head.trace.flipped(head.refresh, target, stamp);
-        state.flipped(
+        let published = state.flipped(
             target.generation,
             target.frame,
             stamp.time.as_millis() as u32,
-        )
+        );
+        if published {
+            membership::flipped(&mut self.heads, index);
+        }
+        published
     }
 
     async fn drain(&mut self, state: &mut State) -> io::Result<()> {
@@ -303,6 +324,32 @@ impl Session {
     pub(super) fn add_gpu_output(&mut self, id: usize, output: Output) -> io::Result<()> {
         self.state.dirty = true;
         self.gpu.as_mut().unwrap().add(id, output)
+    }
+
+    pub(super) fn fixture_target(&mut self, id: usize, target: Destination) -> io::Result<()> {
+        if self.native.is_some() || target.kind() == yambaru_color::Kind::Capture {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let head = self
+            .gpu
+            .as_mut()
+            .and_then(|gpu| gpu.heads.iter_mut().find(|head| head.id == id))
+            .ok_or(io::ErrorKind::NotFound)?;
+        let queued = &self.state.head(id).queued;
+        if queued.key.is_some() || queued.rendering.is_some() {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        if target.kind() == yambaru_color::Kind::Hdr10
+            && !self.state.buffers.renderer().supports_hdr()
+        {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
+        if head.destination != target {
+            head.destination = target;
+            head.image = None;
+            self.state.dirty = true;
+        }
+        Ok(())
     }
 
     pub(super) fn gpu_frame(&self, id: usize) -> Option<&yambaru_render::Frame> {

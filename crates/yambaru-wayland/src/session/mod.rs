@@ -30,6 +30,7 @@ use render::{Head, VirtualOutput};
 use server::Server;
 
 mod buffer;
+mod color;
 mod configure;
 #[cfg(feature = "test-input")]
 mod fixture;

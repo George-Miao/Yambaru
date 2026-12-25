@@ -175,6 +175,56 @@ fn pixel(session: &Session, id: usize, x: u32, y: u32) -> [u8; 4] {
 
 #[test]
 #[ignore = "requires isolated Lavapipe"]
+fn only_an_accepted_flip_changes_the_output_description() {
+    let icd = std::env::var("VK_DRIVER_FILES").unwrap();
+    assert!(icd.contains("lvp_icd") && !icd.contains(':'));
+    Runtime::new().unwrap().block_on(async {
+        timeout(Duration::from_secs(4), async {
+            let dir = tempfile::tempdir().unwrap();
+            let socket = ListeningSocket::bind_absolute(dir.path().join("switch")).unwrap();
+            let mut session = Session::create(socket, "seat0", || {}).unwrap();
+            let renderer = Renderer::new(None).unwrap();
+            assert!(renderer.device_name().contains("llvmpipe"));
+            session.enable_gpu(renderer, None).unwrap();
+            let output = session.state.output(0, (0, 0).into(), 1., (64, 64));
+            session.add_gpu_output(0, output).unwrap();
+            session.input(TestInput::Motion(32., 32., 1));
+            let initial = wait(&mut session, 0).await;
+            assert!(session.flip(initial, Duration::ZERO, 1));
+            let sdr = yambaru_color::Target::SDR;
+            let pq = yambaru_color::Target::hdr10(203, 1000).unwrap();
+            session.fixture_target(0, pq).unwrap();
+            let candidate = wait(&mut session, 0).await;
+            let frame = session.gpu_frame(0).unwrap();
+            let index = (32 * 64 + 32) * 4;
+            let codes = &frame.xrgb2101010().unwrap().unwrap()[index..index + 4];
+            let white = u32::from_le_bytes(codes.try_into().unwrap());
+            for shift in [0, 10, 20] {
+                assert!((593..=595).contains(&((white >> shift) & 1023)));
+            }
+            assert_eq!(
+                session.fixture_target(0, sdr).unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock
+            );
+            assert!(session.fail(candidate));
+            assert_eq!(session.gpu.as_ref().unwrap().heads[0].presented, Some(sdr));
+            let retry = wait(&mut session, 0).await;
+            assert!(session.flip(retry, Duration::from_millis(40), 2));
+            assert_eq!(session.gpu.as_ref().unwrap().heads[0].presented, Some(pq));
+            session.fixture_target(0, sdr).unwrap();
+            let fallback = wait(&mut session, 0).await;
+            assert!(pixel(&session, 0, 32, 32)[0] >= 253);
+            assert!(session.flip(fallback, Duration::from_millis(60), 3));
+            assert_eq!(session.gpu.as_ref().unwrap().heads[0].presented, Some(sdr));
+            session.drain().await.unwrap();
+        })
+        .await
+        .unwrap();
+    });
+}
+
+#[test]
+#[ignore = "requires isolated Lavapipe"]
 fn measurement_requires_all_heads_to_finish_warmup() {
     let icd = std::env::var("VK_DRIVER_FILES").unwrap();
     assert!(icd.contains("lvp_icd") && !icd.contains(':'));
@@ -456,7 +506,8 @@ async fn exercise() {
     let right = wait(&mut session, 1).await;
     assert_eq!(pixel(&session, 0, 60, 6), red);
     assert_eq!(pixel(&session, 1, 6, 24), green);
-    assert_eq!(pixel(&session, 0, 32, 32), [255; 4]);
+    // SDR's soft knee and the first Bayer threshold map diffuse white to 254 here.
+    assert_eq!(pixel(&session, 0, 32, 32), [254, 254, 254, 255]);
     assert!(session.state.layer_at((60.0, 6.0).into()).is_none());
     assert!(session.flip(left, Duration::from_millis(100), 1));
     assert!(session.state.layer_at((60.0, 6.0).into()).is_some());
