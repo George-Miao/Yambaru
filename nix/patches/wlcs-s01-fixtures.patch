@@ -4,6 +4,10 @@ WLCS v1.8.1 (https://github.com/canonical/wlcs/tree/v1.8.1/tests):
  - Truncate the SHM file even with NDEBUG. A failed truncate fails the test.
  - Follow xdg_surface's empty initial commit and configure/ack sequence for
    the stable popup parent. Request its frame on the actual buffer commit.
+ - xdg_surface requires the initial bufferless commit. xdg_toplevel's
+   wm_capabilities must precede the first configure, not the initial commit.
+ - xdg_popup.repositioned and xdg_surface.ack_configure: apply the acknowledged
+   geometry with a surface commit and wait for its frame before hit testing.
 
 diff --git a/tests/subsurfaces.cpp b/tests/subsurfaces.cpp
 --- a/tests/subsurfaces.cpp
@@ -51,3 +55,17 @@ diff --git a/tests/xdg_popup.cpp b/tests/xdg_popup.cpp
      std::optional<wlcs::XdgToplevelStable> toplevel;
 +    bool parent_configured{false};
      wlcs::XdgSurfaceStable* const parent;
+@@ -1373,2 +1381,6 @@ TEST_F(XdgPopupTest, popup_can_be_repositioned)
+     EXPECT_CALL(manager.popup.value(), repositioned(1));
+     manager.client->roundtrip();
++    bool presented = false;
++    manager.popup_surface.value().add_frame_callback([&presented](auto) { presented = true; });
++    wl_surface_commit(manager.popup_surface.value());
++    manager.client->dispatch_until([&presented]() { return presented; });
+diff --git a/tests/xdg_toplevel_stable.cpp b/tests/xdg_toplevel_stable.cpp
+--- a/tests/xdg_toplevel_stable.cpp
++++ b/tests/xdg_toplevel_stable.cpp
+@@ -125,2 +125,3 @@ TEST_F(XdgToplevelStableTest, wm_capabilities_are_sent)
+     EXPECT_CALL(toplevel, wm_capabilities).Times(1);
++    wl_surface_commit(surface);
+     client.roundtrip();

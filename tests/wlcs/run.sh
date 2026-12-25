@@ -2,6 +2,10 @@
 set -euo pipefail
 
 module=${1:?expected a path to libyambaru_wlcs.so}
+if (( $# != 1 )); then
+    printf 'Usage: %s <libyambaru_wlcs.so>\n' "$0" >&2
+    exit 2
+fi
 umask 077
 runtime=$(mktemp -d --tmpdir yambaru-wlcs.XXXXXXXX)
 trap 'rm -rf -- "$runtime"' EXIT
@@ -19,16 +23,15 @@ cases=(
     'FrameSubmission.*'
     'BadBufferTest.*'
     'ClientSurfaceEventsTest.*'
-    'XdgSurfaceStableTest.supports_xdg_shell_stable_protocol'
-    'XdgSurfaceStableTest.gets_configure_event'
+    'XdgSurfaceStableTest.*'
+    'XdgToplevelStableTest.wm_capabilities_are_sent'
     'XdgToplevelStableTest.pointer_respects_window_geom_offset'
     'XdgToplevelStableTest.*parent_can_be_set'
     'XdgToplevelStableTest.when_parent_is_set_to_*_error_is_raised'
     'XdgToplevelStableConfigurationTest.activated_state_follows_pointer'
-    'XdgPopupStable/XdgPopupTest.popup_configure_is_valid/*'
-    'XdgPopupStable/XdgPopupTest.pointer_focus_goes_to_popup/*'
-    'XdgPopupStable/XdgPopupTest.popup_gives_up_pointer_focus_when_gone/*'
-    'XdgPopupStable/XdgPopupTest.non_grabbed_popup_does_not_get_keyboard_focus/*'
+    'XdgPopupTest.zero_size_anchor_rect_stable'
+    'XdgPopupTest.popup_can_be_repositioned'
+    'XdgPopupStable/XdgPopupTest.*'
     'Default/XdgPopupPositionerTest.xdg_shell_stable_popup_placed_correctly/*'
     'Anchor/XdgPopupPositionerTest.xdg_shell_stable_popup_placed_correctly/*'
     'Gravity/XdgPopupPositionerTest.xdg_shell_stable_popup_placed_correctly/*'
@@ -39,32 +42,6 @@ cases=(
     'RelativePointer.*'
     'PointerConstraints.*'
 )
-
-case ${2:-} in
-    '') ;;
-    --diagnostics)
-        # Run these probes separately and propagate any failures.
-        cases=(
-            # Smithay 0.7.1: role and buffer checks missing before the initial
-            # commit; xdg_positioner.set_anchor_rect rejects zero, not just negatives.
-            'XdgSurfaceStableTest.creating_xdg_surface_from_wl_surface_with_existing_role_is_an_error'
-            'XdgSurfaceStableTest.creating_xdg_surface_from_wl_surface_with_attached_buffer_is_an_error'
-            'XdgSurfaceStableTest.creating_xdg_surface_from_wl_surface_with_committed_buffer_is_an_error'
-            'XdgSurfaceStableTest.attaching_buffer_to_unconfigured_xdg_surface_is_an_error'
-            'XdgPopupTest.zero_size_anchor_rect_stable'
-
-            # WLCS 1.8.1 expects capabilities before initial commit, a new
-            # position before committing the reposition ACK, and grabs with
-            # the release serial rather than the initiating press serial.
-            'XdgToplevelStableTest.wm_capabilities_are_sent'
-            'XdgPopupTest.popup_can_be_repositioned'
-            'XdgPopupStable/XdgPopupTest.grabbed_popup_gets_keyboard_focus/*'
-            'XdgPopupStable/XdgPopupTest.grabbed_popup_gets_done_event_when_new_toplevel_created/*'
-            'XdgPopupStable/XdgPopupTest.grabbed_popups_get_done_events_in_correct_order/*'
-        )
-        ;;
-    *) printf 'Unknown WLCS mode: %s\n' "$2" >&2; exit 2 ;;
-esac
 
 filter=$(IFS=:; echo "${cases[*]}")
 if ! timeout --kill-after=2s 45s wlcs "$module" \
