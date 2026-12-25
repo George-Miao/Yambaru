@@ -31,11 +31,15 @@ let
     export VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation
     export VK_LAYER_VALIDATE_SYNC=1 VK_LOADER_DEBUG=layer
     exec > "$XDG_RUNTIME_DIR/results" 2>&1
-    echo "$XDG_SESSION_ID" > "$XDG_RUNTIME_DIR/session"
+    publish() {
+      echo "$2" > "$XDG_RUNTIME_DIR/$1.tmp"
+      mv "$XDG_RUNTIME_DIR/$1.tmp" "$XDG_RUNTIME_DIR/$1"
+    }
+    publish session "$XDG_SESSION_ID"
     read -r start < /run/start-render
     rc=0
     ${suite} --ignored --exact dual_vkms --nocapture --test-threads=1 || rc=$?
-    echo "$rc" > "$XDG_RUNTIME_DIR/exit"
+    publish exit "$rc"
     # Keep the real seat active until the VM has collected the result.
     read -r stop < /run/start-render
   '';
