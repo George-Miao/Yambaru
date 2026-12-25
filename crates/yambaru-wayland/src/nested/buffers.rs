@@ -42,9 +42,9 @@ impl Size {
     }
 }
 
-pub(super) struct Buffer {
-    pub proxy: wl_buffer::WlBuffer,
-    pub pixels: MmapMut,
+struct Buffer {
+    proxy: wl_buffer::WlBuffer,
+    pixels: MmapMut,
     size: Size,
 }
 
@@ -118,30 +118,39 @@ impl Buffers {
         self.phase = Phase::Ready;
     }
 
-    fn reserve(&mut self) -> Option<usize> {
+    fn try_reserve<'a, T>(
+        &'a mut self,
+        prepare: impl FnOnce(usize, &'a mut Option<Buffer>) -> io::Result<T>,
+    ) -> io::Result<Option<T>> {
         if self.phase != Phase::Ready {
-            return None;
+            return Ok(None);
         }
-        let index = self.busy.iter().position(|busy| !busy)?;
+        let Some(index) = self.busy.iter().position(|busy| !busy) else {
+            return Ok(None);
+        };
+        // Failed allocation or rendering cannot generate a release or frame callback.
+        let frame = prepare(index, &mut self.slots[index])?;
         self.phase = Phase::AwaitFrame;
         self.busy[index] = true;
-        Some(index)
+        Ok(Some(frame))
     }
 
-    pub fn acquire(
+    pub fn draw(
         &mut self,
         shm: &wl_shm::WlShm,
         qh: &QueueHandle<State>,
         size: Size,
-    ) -> io::Result<Option<&mut Buffer>> {
-        let Some(index) = self.reserve() else {
-            return Ok(None);
-        };
-        let slot = &mut self.slots[index];
-        if slot.as_ref().is_none_or(|buffer| buffer.size != size) {
-            *slot = Some(Buffer::new(shm, qh, size, index)?);
-        }
-        Ok(slot.as_mut())
+        draw: impl FnOnce(&mut [u8], i32, i32) -> io::Result<()>,
+    ) -> io::Result<Option<&wl_buffer::WlBuffer>> {
+        self.try_reserve(|index, slot| {
+            let buffer = if slot.as_ref().is_none_or(|buffer| buffer.size != size) {
+                slot.insert(Buffer::new(shm, qh, size, index)?)
+            } else {
+                slot.as_mut().expect("matching buffer")
+            };
+            draw(&mut buffer.pixels, size.width, size.height)?;
+            Ok(&buffer.proxy)
+        })
     }
 }
 
@@ -166,25 +175,43 @@ delegate_noop!(State: ignore wl_shm_pool::WlShmPool);
 mod tests {
     use super::*;
 
+    fn reserve(buffers: &mut Buffers) -> Option<usize> {
+        buffers.try_reserve(|index, _| Ok(index)).unwrap()
+    }
+
     #[test]
     fn resizing_cannot_unpace_or_reclaim_an_unreleased_slot() {
         let mut buffers = Buffers::default();
-        assert_eq!(buffers.reserve(), None);
+        assert_eq!(reserve(&mut buffers), None);
         buffers.configure();
-        let first = buffers.reserve().unwrap();
+        let first = reserve(&mut buffers).unwrap();
         buffers.configure();
-        assert_eq!(buffers.reserve(), None);
+        assert_eq!(reserve(&mut buffers), None);
         buffers.frame_done();
-        let second = buffers.reserve().unwrap();
+        let second = reserve(&mut buffers).unwrap();
         assert_ne!(first, second);
         buffers.frame_done();
-        assert_eq!(buffers.reserve(), None);
+        assert_eq!(reserve(&mut buffers), None);
         buffers.busy[second] = false;
-        assert_eq!(buffers.reserve(), Some(second));
+        assert_eq!(reserve(&mut buffers), Some(second));
         buffers.busy[first] = false;
-        assert_eq!(buffers.reserve(), None);
+        assert_eq!(reserve(&mut buffers), None);
         buffers.frame_done();
-        assert_eq!(buffers.reserve(), Some(first));
+        assert_eq!(reserve(&mut buffers), Some(first));
+    }
+
+    #[test]
+    fn failed_frame_keeps_the_last_free_slot_ready_without_a_callback() {
+        let mut buffers = Buffers::default();
+        buffers.configure();
+        let held = reserve(&mut buffers).unwrap();
+        buffers.frame_done();
+        let err = buffers
+            .try_reserve(|_, _| Size::new(i32::MAX, 480))
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        let free = reserve(&mut buffers).unwrap();
+        assert_ne!(held, free);
     }
 
     #[test]

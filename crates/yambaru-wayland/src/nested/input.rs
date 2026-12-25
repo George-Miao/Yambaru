@@ -16,7 +16,16 @@ pub(super) struct Seat {
     pointer_focused: bool,
     buttons: Vec<u32>,
     time: u32,
-    scroll: Option<(f64, f64, u32)>,
+    scroll: Option<Scroll>,
+}
+
+#[derive(Default)]
+struct Scroll {
+    dx: f64,
+    dy: f64,
+    time: u32,
+    stop_x: bool,
+    stop_y: bool,
 }
 
 impl Seat {
@@ -77,9 +86,40 @@ impl Seat {
         }
     }
 
+    // A stop on one axis can occur between two deltas on the other.
+    // Preserve the parent's frame boundary even for stop-only frames.
+    fn axis(&mut self, axis: wl_pointer::Axis, time: u32, delta: Option<f64>) {
+        use wl_pointer::Axis::{HorizontalScroll, VerticalScroll};
+        self.time = time;
+        let scroll = self.scroll.get_or_insert_with(|| Scroll {
+            time,
+            ..Scroll::default()
+        });
+        match (axis, delta) {
+            (HorizontalScroll, Some(dx)) => scroll.dx += dx,
+            (VerticalScroll, Some(dy)) => scroll.dy += dy,
+            (HorizontalScroll, None) => scroll.stop_x = true,
+            (VerticalScroll, None) => scroll.stop_y = true,
+            _ => {}
+        }
+    }
+
     fn finish_scroll(&mut self, events: &mut Vec<Event>) {
-        if let Some((x, y, time)) = self.scroll.take() {
-            events.push(Event::Axis(x, y, time));
+        if let Some(Scroll {
+            dx,
+            dy,
+            time,
+            stop_x,
+            stop_y,
+        }) = self.scroll.take()
+        {
+            events.push(Event::Axis {
+                dx,
+                dy,
+                time,
+                stop_x,
+                stop_y,
+            });
         }
     }
 }
@@ -202,7 +242,6 @@ impl Dispatch<wl_pointer::WlPointer, ()> for State {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        use wl_pointer::Axis::{HorizontalScroll, VerticalScroll};
         let input = &mut state.seat;
         if input.pointer.as_ref() != Some(pointer) {
             return;
@@ -248,13 +287,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for State {
                 axis: WEnum::Value(axis),
                 value,
             } => {
-                input.time = time;
-                let scroll = input.scroll.get_or_insert((0., 0., time));
-                match axis {
-                    HorizontalScroll => scroll.0 += value,
-                    VerticalScroll => scroll.1 += value,
-                    _ => return,
-                }
+                input.axis(axis, time, Some(value));
                 if pointer.version() < 5 {
                     input.finish_scroll(events);
                 }
@@ -262,11 +295,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for State {
             wl_pointer::Event::AxisStop {
                 time,
                 axis: WEnum::Value(axis),
-            } => {
-                input.time = time;
-                input.finish_scroll(events);
-                events.push(Event::AxisStop(axis == HorizontalScroll, time));
-            }
+            } => input.axis(axis, time, None),
             wl_pointer::Event::Frame => input.finish_scroll(events),
             _ => {}
         }
@@ -278,12 +307,49 @@ mod tests {
     use super::*;
 
     #[test]
+    fn mixed_scroll_and_stops_stay_in_their_parent_frame() {
+        use wl_pointer::Axis::{HorizontalScroll, VerticalScroll};
+        let mut seat = Seat::default();
+        let mut events = Vec::new();
+        seat.axis(HorizontalScroll, 55, Some(7.));
+        seat.axis(VerticalScroll, 55, None);
+        seat.axis(HorizontalScroll, 55, Some(11.));
+        seat.finish_scroll(&mut events);
+        seat.axis(HorizontalScroll, 55, None);
+        seat.finish_scroll(&mut events);
+        assert_eq!(
+            events,
+            [
+                Event::Axis {
+                    dx: 18.,
+                    dy: 0.,
+                    time: 55,
+                    stop_x: false,
+                    stop_y: true
+                },
+                Event::Axis {
+                    dx: 0.,
+                    dy: 0.,
+                    time: 55,
+                    stop_x: true,
+                    stop_y: false
+                },
+            ]
+        );
+    }
+
+    #[test]
     fn losing_a_grab_finishes_scroll_and_balances_buttons_before_leave() {
         let mut seat = Seat {
             pointer_focused: true,
             buttons: vec![0x110, 0x112],
             time: 125,
-            scroll: Some((1.5, -3.25, 124)),
+            scroll: Some(Scroll {
+                dx: 1.5,
+                dy: -3.25,
+                time: 124,
+                ..Scroll::default()
+            }),
             ..Seat::default()
         };
         let mut events = Vec::new();
@@ -292,7 +358,13 @@ mod tests {
         assert_eq!(
             events,
             [
-                Event::Axis(1.5, -3.25, 124),
+                Event::Axis {
+                    dx: 1.5,
+                    dy: -3.25,
+                    time: 124,
+                    stop_x: false,
+                    stop_y: false
+                },
                 Event::Button(0x110, false, 125),
                 Event::Button(0x112, false, 125),
                 Event::Leave

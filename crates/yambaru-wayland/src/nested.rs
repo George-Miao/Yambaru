@@ -37,8 +37,13 @@ pub(crate) enum Event {
     Motion(f64, f64, u32),
     Leave,
     Button(u32, bool, u32),
-    Axis(f64, f64, u32),
-    AxisStop(bool, u32),
+    Axis {
+        dx: f64,
+        dy: f64,
+        time: u32,
+        stop_x: bool,
+        stop_y: bool,
+    },
     Keymap(String),
     Key(u32, bool, u32),
     Modifiers(u32, u32, u32, u32),
@@ -121,18 +126,20 @@ impl Host {
     }
 
     /// Draw directly into a free native XRGB8888 slot. Retain damage on `false`.
-    pub(crate) fn present(&mut self, draw: impl FnOnce(&mut [u8], i32, i32)) -> io::Result<bool> {
+    pub(crate) fn present(
+        &mut self,
+        draw: impl FnOnce(&mut [u8], i32, i32) -> io::Result<()>,
+    ) -> io::Result<bool> {
         let state = &mut self.state;
         let (Some(surface), Some(shm)) = (&state.surface, &state.shm) else {
             return Ok(false);
         };
         let qh = self.queue.handle();
         let size = state.size;
-        let Some(buffer) = state.buffers.acquire(shm, &qh, size)? else {
+        let Some(buffer) = state.buffers.draw(shm, &qh, size, draw)? else {
             return Ok(false);
         };
-        draw(&mut buffer.pixels, size.width, size.height);
-        surface.attach(Some(&buffer.proxy), 0, 0);
+        surface.attach(Some(buffer), 0, 0);
         surface.damage(0, 0, size.width, size.height);
         surface.frame(&qh, Callback::Frame);
         surface.commit();
