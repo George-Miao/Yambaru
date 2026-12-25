@@ -48,7 +48,8 @@ fn absent_release_reports_the_client_and_missing_event() -> io::Result<()> {
     .unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::TimedOut);
     assert!(error.to_string().contains("client C buffer release"));
-    client.close()
+    client.close()?;
+    Ok(())
 }
 
 #[test]
@@ -79,5 +80,6 @@ fn delayed_configure_does_not_block_the_other_client() -> io::Result<()> {
     assert!(a.commit(i32::MAX, 8).is_err());
     a.commit(80, 40)?;
     a.roundtrip()?;
-    a.close()
+    a.close()?;
+    Ok(())
 }
