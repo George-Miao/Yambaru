@@ -149,7 +149,7 @@ impl Scanout {
     }
 
     pub fn open_render(&self) -> io::Result<Option<OwnedFd>> {
-        self.nodes.open_render()
+        self.nodes.open_render(&self.card)
     }
 
     pub fn output(&self) -> Output {

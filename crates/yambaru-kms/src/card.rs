@@ -1,13 +1,13 @@
 use std::ffi::OsStr;
 use std::io;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use drm::control::{Device as ControlDevice, Mode, ModeFlags, ModeTypeFlags, connector};
 use drm::node::{self, NodeType};
 use drm::{ClientCapability, Device, DriverCapability};
-use rustix::fs::{Dev, Mode as FileMode, OFlags, fstat, major, minor, open};
+use rustix::fs::{Dev, FileType, Mode as FileMode, OFlags, fstat, major, minor, open};
 use rustix::io::Errno;
 
 use crate::Devices;
@@ -198,7 +198,7 @@ impl Nodes {
         (major(self.primary), minor(self.primary))
     }
 
-    pub fn open_render(&self) -> io::Result<Option<OwnedFd>> {
+    pub fn open_render(&self, card: &Card) -> io::Result<Option<OwnedFd>> {
         if !self.timeline {
             return Ok(None);
         }
@@ -208,20 +208,39 @@ impl Nodes {
             Err(e) => return Err(e),
         };
         let fd = open(
-            path,
+            &path,
             OFlags::RDWR | OFlags::CLOEXEC | OFlags::NOFOLLOW,
             FileMode::empty(),
         )?;
-        // Device removal can race path lookup. Check the actual opened node
-        // and its reverse sibling lookup before returning the capability.
-        let render = node::DrmNode::from_file(&fd).map_err(io::Error::other)?;
-        if render.ty() != NodeType::Render
-            || !matches!(render.node_with_type(NodeType::Primary), Some(Ok(node)) if node.dev_id() == self.primary)
-        {
+        // Check the kernel's reverse mapping *after* open: a hotplug can
+        // change the path's device while the renderer is being bound.
+        let stat = fstat(&fd)?;
+        if FileType::from_raw_mode(stat.st_mode) != FileType::CharacterDevice {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let actual = stat.st_rdev;
+        let sysfs =
+            std::fs::canonicalize(format!("/sys/dev/char/{}:{}", major(actual), minor(actual)))?;
+        if !render_sibling(&card.path, self.primary, &path, &sysfs, actual) {
             return Err(io::ErrorKind::NotFound.into());
         }
         Ok(timeline(&fd)?.then_some(fd))
     }
+}
+
+// DRM dynamically allocates both primary and render minors above 191.
+// The sysfs name, not a bit range of the minor, identifies the node type.
+fn render_sibling(card: &Path, primary: Dev, path: &Path, sysfs: &Path, actual: Dev) -> bool {
+    major(actual) == major(primary)
+        && actual != primary
+        && sysfs.parent() == card.parent()
+        && sysfs.file_name() == path.file_name()
+        && sysfs
+            .file_name()
+            .and_then(OsStr::to_str)
+            .and_then(|name| name.strip_prefix("renderD"))
+            .and_then(|number| number.parse::<u32>().ok())
+            == Some(minor(actual))
 }
 
 fn timeline(fd: &impl AsFd) -> io::Result<bool> {
@@ -284,6 +303,39 @@ mod tests {
     use drm_ffi::drm_mode_modeinfo;
 
     use super::*;
+
+    #[test]
+    fn render_identity_requires_the_opened_sibling_even_for_dynamic_minors() {
+        use rustix::fs::makedev;
+
+        let card = Path::new("/sys/devices/gpu/drm/card192");
+        let primary = makedev(226, 192);
+        let check = |path: &str, sysfs: &str, minor| {
+            render_sibling(
+                card,
+                primary,
+                Path::new(path),
+                Path::new(sysfs),
+                makedev(226, minor),
+            )
+        };
+        let path = "/dev/dri/renderD197";
+        let sibling = "/sys/devices/gpu/drm/renderD197";
+        assert!(check(path, sibling, 197));
+        assert!(!check(path, sibling, 198));
+        assert!(!check(path, "/sys/devices/other/drm/renderD197", 197));
+        assert!(!check(path, "/sys/devices/gpu/drm/renderD198", 198));
+        assert!(!check(
+            "/dev/dri/card197",
+            "/sys/devices/gpu/drm/card197",
+            197
+        ));
+        assert!(check(
+            "/dev/dri/renderD128",
+            "/sys/devices/gpu/drm/renderD128",
+            128
+        ));
+    }
 
     #[test]
     fn fixed_vkms_timing_overrides_native_preference_not_driver_identity() {
