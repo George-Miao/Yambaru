@@ -53,9 +53,82 @@ pub struct Output {
     pub height: i32,
     pub refresh_mhz: u32,
     pub scale: f64,
+    pub signal: Signal,
+
     /// Last completed page flip, not the most recent submission. Cleared on
     /// output replacement, even if the connector name was reused.
     pub presented_frame: Option<u64>,
+}
+
+/// Signal state for this output generation. A requested policy and even a
+/// successful atomic test are not evidence of what the display is showing.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct Signal {
+    pub requested: SignalPolicy,
+
+    /// Encoding selected for rendering, including an in-progress fallback.
+    pub target: Encoding,
+
+    /// Last flip with verified connector properties. Unknown before the
+    /// first presentation or when property readback fails.
+    pub presented: Option<Encoding>,
+
+    /// FourCC of that presentation, not a measurement of the display link.
+    pub format: Option<Format>,
+
+    pub sdr_white_nits: u16,
+    pub peak_nits: Option<u16>,
+
+    /// Only independently verified physical depth. Neither the framebuffer
+    /// format nor the connector's max bpc constraint establishes this.
+    pub link_bpc: Option<u8>,
+
+    pub fallback_reason: Option<SignalFailure>,
+    pub errno: Option<i32>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SignalPolicy {
+    Sdr,
+    Auto,
+    Hdr,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Encoding {
+    Sdr,
+    Pq,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "UPPERCASE")]
+pub enum Format {
+    Xr24,
+    Xr30,
+}
+
+/// The specific failed requirement or transaction stage. Never include a
+/// device path, client description or arbitrary driver diagnostic.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SignalFailure {
+    Edid,
+    Pq,
+    Metadata,
+    Colorimetry,
+    Luminance,
+    Renderer,
+    Plane,
+    Colorspace,
+    HdrMetadata,
+    MaxBpc,
+    Allocation,
+    Test,
+    Commit,
+    Verification,
+    Restore,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
