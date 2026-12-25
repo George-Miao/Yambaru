@@ -1,5 +1,6 @@
 """Exercise the packaged operator inside the disposable NixOS guest only."""
 
+import argparse
 from contextlib import contextmanager
 import json
 import os
@@ -104,25 +105,28 @@ def padless_trial(*, after_disconnect=False):
     raise TimeoutError("abandoned trial did not retire")
 
 
-def check_report(report):
+def check_report(report, *, display_only=False):
     print(report)
     match = re.search(r"PASS vkms Virtual-\d+ .* SDR XR24 frames=\[([\d, ]+)\]; foot focused\.", report)
     assert match and "Virtual display only; no physical scanout tested." in report
     frames = [int(n) for n in match[1].split(", ")]
-    assert len(frames) == 5 and frames[0] > 0 and frames == sorted(set(frames))
-    assert re.search(r"PASS pad .* 31 counts/mm yambaru speed=0\.1; native drag enabled; tap on/off/on\.", report)
+    assert frames[0] > 0 and frames == sorted(set(frames))
+    if display_only:
+        assert len(frames) == 3 and "PASS pad" not in report
+        assert "SKIP touchpad profile: no touchpad detected." in report.splitlines()
+    else:
+        assert len(frames) == 5 and "SKIP touchpad profile" not in report
+        assert re.search(r"PASS pad .* 31 counts/mm yambaru speed=0\.1; native drag enabled; tap on/off/on\.", report)
 
 
-def main():
-    card = vkms_node()
-    original = desktop()
-    operator = login(4, "tty")
-    assert CONTROL.is_socket() and CONTROL.stat().st_mode & 0o777 == 0o600
-
-    def recovered(pad=None):
-        assert desktop() == original
-        assert login(4, "tty") == operator
-        check_released(card, pad)
+def require_pad_trials(original, recovered):
+    # Let the real enumeration deadline expire with a known-working display.
+    with padless_trial() as missing:
+        output, error = missing.communicate(timeout=20)
+        assert missing.returncode == 1 and not output and "PASS" not in error, (output, error)
+        assert error.rstrip().endswith("Native smoke failed: initial: required touchpad not detected"), error
+        print(error.strip())
+    recovered()
 
     # Disconnect only the caller while --require-pad is still waiting.
     with padless_trial() as abandoned:
@@ -148,6 +152,28 @@ def main():
         recovered(pad)
         check_report(check_output(["yambaru-native-smoke", "run"], text=True, timeout=50, **pilot()))
         recovered(pad)
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--display-only", action="store_true")
+    args = parser.parse_args()
+    card = vkms_node()
+    original = desktop()
+    operator = login(4, "tty")
+    assert CONTROL.is_socket() and CONTROL.stat().st_mode & 0o777 == 0o600
+
+    def recovered(pad=None):
+        assert desktop() == original
+        assert login(4, "tty") == operator
+        check_released(card, pad)
+
+    if args.display_only:
+        report = check_output(["yambaru-native-smoke", "run"], text=True, timeout=50, **pilot())
+        check_report(report, display_only=True)
+        recovered()
+    else:
+        require_pad_trials(original, recovered)
 
     stopped = check_output(["yambaru-native-smoke", "stop"], text=True, timeout=5, **pilot())
     assert stopped.strip() == "stopped", stopped
