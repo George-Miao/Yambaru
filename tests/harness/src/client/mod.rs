@@ -192,6 +192,11 @@ impl XdgClient {
         &self.surface
     }
 
+    /// Queue an application identity for the next toplevel commit.
+    pub fn set_app_id(&self, id: &str) {
+        self.toplevel.set_app_id(id.to_owned());
+    }
+
     /// Dispatch only this window's queued events, without waiting for input.
     /// Use after reading the socket shared with an extension queue.
     pub fn dispatch_pending(&mut self) -> io::Result<&[ClientEvent]> {

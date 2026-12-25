@@ -1,5 +1,5 @@
 #[path = "../client/mod.rs"]
-mod client;
+pub mod client;
 mod host;
 
 use std::env;
