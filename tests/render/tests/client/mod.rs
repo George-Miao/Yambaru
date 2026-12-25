@@ -1,0 +1,302 @@
+use std::fs::File;
+use std::os::fd::AsFd;
+use std::os::unix::fs::FileExt;
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
+use rustix::fs::{MemfdFlags, memfd_create};
+use wayland_client::protocol::{wl_buffer, wl_callback, wl_registry, wl_shm, wl_shm_pool};
+use wayland_client::{Connection, Dispatch, EventQueue, QueueHandle, delegate_noop};
+use wayland_protocols::wp::presentation_time::client::{wp_presentation, wp_presentation_feedback};
+use yambaru_harness::{ClientEvent, XdgClient};
+
+pub const TIMEOUT: Duration = Duration::from_secs(8);
+const SIDE: i32 = 128;
+const STRIDE: i32 = SIDE * 4;
+const SIZE: i32 = SIDE * STRIDE;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Event {
+    Window(ClientEvent),
+    Release(u32),
+    Frame(u32, u32),
+    Output(u32, u32),
+    Displayed {
+        id: u32,
+        time: Duration,
+        sequence: u64,
+        refresh: u32,
+        flags: u32,
+    },
+    Discarded(u32),
+}
+
+#[derive(Default)]
+struct State {
+    events: Vec<Event>,
+    shm: Option<wl_shm::WlShm>,
+    presentation: Option<wp_presentation::WpPresentation>,
+    clock: Option<u32>,
+}
+
+pub struct Client {
+    window: XdgClient,
+    queue: EventQueue<State>,
+    state: State,
+}
+
+pub struct Buffer {
+    proxy: wl_buffer::WlBuffer,
+    file: File,
+}
+
+impl Buffer {
+    pub fn paint(&self, bgra: [u8; 4]) {
+        let row = [bgra; SIDE as usize];
+        for y in 0..SIDE {
+            self.file
+                .write_all_at(row.as_flattened(), (y * STRIDE) as u64)
+                .unwrap();
+        }
+    }
+}
+
+impl Drop for Buffer {
+    fn drop(&mut self) {
+        self.proxy.destroy();
+    }
+}
+
+impl Client {
+    pub fn connect(socket: &Path, name: &str) -> Self {
+        let window = XdgClient::connect(socket, name).unwrap();
+        let queue = window.connection().new_event_queue();
+        window
+            .connection()
+            .display()
+            .get_registry(&queue.handle(), ());
+        let mut client = Self {
+            window,
+            queue,
+            state: State::default(),
+        };
+        client.sync();
+        client.take(|e| matches!(e, Event::Window(ClientEvent::Configure { .. })));
+        client.sync();
+        assert!(
+            client.state.presentation.is_some(),
+            "wp_presentation not advertised"
+        );
+        assert!(client.state.clock.is_some(), "missing presentation clock");
+        client.window.commit(SIDE, SIDE).unwrap();
+        client
+    }
+
+    pub fn shm(&self, id: u32) -> Buffer {
+        let file = storage();
+        let qh = self.queue.handle();
+        let pool = self
+            .state
+            .shm
+            .as_ref()
+            .unwrap()
+            .create_pool(file.as_fd(), SIZE, &qh, ());
+        let proxy = pool.create_buffer(0, SIDE, SIDE, STRIDE, wl_shm::Format::Xrgb8888, &qh, id);
+        pool.destroy();
+        Buffer { proxy, file }
+    }
+
+    pub fn commit(&mut self, buffer: &Buffer, id: u32) {
+        let surface = self.window.surface();
+        let qh = self.queue.handle();
+        surface.attach(Some(&buffer.proxy), 0, 0);
+        surface.damage(0, 0, SIDE, SIDE);
+        surface.frame(&qh, id);
+        self.state
+            .presentation
+            .as_ref()
+            .unwrap()
+            .feedback(surface, &qh, id);
+        surface.commit();
+        self.queue.flush().unwrap();
+    }
+
+    pub fn sync(&mut self) {
+        self.state.events.extend(
+            self.window
+                .roundtrip()
+                .unwrap()
+                .iter()
+                .copied()
+                .map(Event::Window),
+        );
+        self.queue.dispatch_pending(&mut self.state).unwrap();
+        self.queue.flush().unwrap();
+    }
+
+    pub fn events(&self) -> &[Event] {
+        &self.state.events
+    }
+
+    pub fn expect(&mut self, expected: Event) {
+        self.take(|event| event == expected);
+    }
+
+    pub fn take(&mut self, matches: impl Fn(Event) -> bool) -> Event {
+        let deadline = Instant::now() + TIMEOUT;
+        loop {
+            if let Some(index) = self.state.events.iter().copied().position(&matches) {
+                return self.state.events.remove(index);
+            }
+            let guard = self.queue.prepare_read().unwrap();
+            let socket = guard.connection_fd();
+            let mut fds = [PollFd::new(&socket, PollFlags::IN)];
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            assert!(
+                !remaining.is_zero()
+                    && poll(&mut fds, Some(&Timespec::try_from(remaining).unwrap())).unwrap() != 0,
+                "wire event timeout: {:?}",
+                self.events()
+            );
+            guard.read().unwrap();
+            self.queue.dispatch_pending(&mut self.state).unwrap();
+            self.state.events.extend(
+                self.window
+                    .dispatch_pending()
+                    .unwrap()
+                    .iter()
+                    .copied()
+                    .map(Event::Window),
+            );
+        }
+    }
+
+    pub fn close(self) -> Vec<Event> {
+        let Self {
+            window,
+            mut queue,
+            mut state,
+        } = self;
+        window.close().unwrap();
+        queue.dispatch_pending(&mut state).unwrap();
+        state.events
+    }
+}
+
+fn storage() -> File {
+    let file = File::from(memfd_create("wire-buffer", MemfdFlags::CLOEXEC).unwrap());
+    file.set_len(SIZE as u64).unwrap();
+    file
+}
+
+impl Dispatch<wl_registry::WlRegistry, ()> for State {
+    fn event(
+        state: &mut Self,
+        registry: &wl_registry::WlRegistry,
+        event: wl_registry::Event,
+        _: &(),
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        if let wl_registry::Event::Global {
+            name, interface, ..
+        } = event
+        {
+            match interface.as_str() {
+                "wl_shm" => state.shm = Some(registry.bind(name, 1, qh, ())),
+                "wp_presentation" => state.presentation = Some(registry.bind(name, 1, qh, ())),
+                _ => (),
+            }
+        }
+    }
+}
+
+impl Dispatch<wp_presentation::WpPresentation, ()> for State {
+    fn event(
+        state: &mut Self,
+        _: &wp_presentation::WpPresentation,
+        event: wp_presentation::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wp_presentation::Event::ClockId { clk_id } = event {
+            state.clock = Some(clk_id);
+        }
+    }
+}
+
+impl Dispatch<wp_presentation_feedback::WpPresentationFeedback, u32> for State {
+    fn event(
+        state: &mut Self,
+        _: &wp_presentation_feedback::WpPresentationFeedback,
+        event: wp_presentation_feedback::Event,
+        &id: &u32,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        use wayland_client::Proxy;
+        use wp_presentation_feedback::Event as Feedback;
+        state.events.push(match event {
+            Feedback::SyncOutput { output } => Event::Output(id, *output.data::<u32>().unwrap()),
+            Feedback::Presented {
+                tv_sec_hi,
+                tv_sec_lo,
+                tv_nsec,
+                refresh,
+                seq_hi,
+                seq_lo,
+                flags,
+            } => {
+                assert!(tv_nsec < 1_000_000_000);
+                Event::Displayed {
+                    id,
+                    time: Duration::new(join(tv_sec_hi, tv_sec_lo), tv_nsec),
+                    sequence: join(seq_hi, seq_lo),
+                    refresh,
+                    flags: flags.into(),
+                }
+            }
+            Feedback::Discarded => Event::Discarded(id),
+            _ => return,
+        });
+    }
+}
+
+fn join(hi: u32, lo: u32) -> u64 {
+    (u64::from(hi) << 32) | u64::from(lo)
+}
+
+impl Dispatch<wl_callback::WlCallback, u32> for State {
+    fn event(
+        state: &mut Self,
+        _: &wl_callback::WlCallback,
+        event: wl_callback::Event,
+        &id: &u32,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wl_callback::Event::Done { callback_data } = event {
+            state.events.push(Event::Frame(id, callback_data));
+        }
+    }
+}
+
+impl Dispatch<wl_buffer::WlBuffer, u32> for State {
+    fn event(
+        state: &mut Self,
+        _: &wl_buffer::WlBuffer,
+        event: wl_buffer::Event,
+        &id: &u32,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wl_buffer::Event::Release = event {
+            state.events.push(Event::Release(id));
+        }
+    }
+}
+
+delegate_noop!(State: ignore wl_shm::WlShm);
+delegate_noop!(State: ignore wl_shm_pool::WlShmPool);
