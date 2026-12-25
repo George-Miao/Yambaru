@@ -67,7 +67,10 @@ in
     inherit pkgs deps common;
     # Only the export guest can bind software Vulkan to VKMS.
     daemon = pkgs.rustPlatform.buildRustPackage (
-      package "yambaru-export-fixture" [ "yambaru" "yam" ]
+      package "yambaru-export-fixture" [
+        "yambaru"
+        "yam"
+      ]
       // {
         buildFeatures = [ "yambaru/test-input" ];
       }

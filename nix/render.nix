@@ -74,22 +74,25 @@ let
   '';
 in
 {
-  yambaru-color = pkgs.runCommand "yambaru-color" {
-    YAMBARU_LAVAPIPE = deps.lavapipe;
-    YAMBARU_VALIDATION = deps.validation;
-    VK_DRIVER_FILES = deps.lavapipe;
-    VK_LAYER_PATH = deps.validation;
-    VK_INSTANCE_LAYERS = "VK_LAYER_KHRONOS_validation";
-    VK_LAYER_VALIDATE_SYNC = "1";
-    VK_LOADER_DEBUG = "layer";
-  } ''
-    ${validation}
-    export XDG_RUNTIME_DIR=$(mktemp -d)
-    validated ${tests}/optical --include-ignored
-    validated ${tests}/wire --ignored --exact mixed_color
-    grep -Fq 'mixed color: tagged, captured and restored' results
-    touch "$out"
-  '';
+  yambaru-color =
+    pkgs.runCommand "yambaru-color"
+      {
+        YAMBARU_LAVAPIPE = deps.lavapipe;
+        YAMBARU_VALIDATION = deps.validation;
+        VK_DRIVER_FILES = deps.lavapipe;
+        VK_LAYER_PATH = deps.validation;
+        VK_INSTANCE_LAYERS = "VK_LAYER_KHRONOS_validation";
+        VK_LAYER_VALIDATE_SYNC = "1";
+        VK_LOADER_DEBUG = "layer";
+      }
+      ''
+        ${validation}
+        export XDG_RUNTIME_DIR=$(mktemp -d)
+        validated ${tests}/optical --include-ignored
+        validated ${tests}/wire --ignored --exact mixed_color
+        grep -Fq 'mixed color: tagged, captured and restored' results
+        touch "$out"
+      '';
   yambaru-export = import ./export.nix {
     inherit pkgs deps daemon;
     client = "${tests}/export";
