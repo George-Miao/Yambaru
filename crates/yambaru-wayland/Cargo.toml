@@ -18,6 +18,7 @@ smithay = { version = "0.7.1", default-features = false, features = ["desktop", 
 wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client", "server", "staging", "unstable"] }
 wayland-server = { version = "0.31.14", features = ["system"] }
+yambaru-color = { path = "../yambaru-color" }
 yambaru-kms = { path = "../yambaru-kms" }
 yambaru-render = { path = "../yambaru-render" }
 

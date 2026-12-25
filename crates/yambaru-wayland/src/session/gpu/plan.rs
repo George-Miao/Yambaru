@@ -8,6 +8,7 @@ use smithay::wayland::compositor::{
     RectangleKind, RegionAttributes, SurfaceData, TraversalAction, with_states,
 };
 use wayland_server::protocol::wl_surface::WlSurface;
+use yambaru_color::Color;
 use yambaru_render::{
     Draw, Error, Format, Plan, Target, Texture, Transform as Rotation, lease::Commit,
 };
@@ -27,6 +28,7 @@ pub(super) struct Image {
 
 struct Sample {
     texture: Rc<Texture>,
+    color: Color,
     source: [f32; 4],
     transform: Rotation,
     opaque: Opacity,
@@ -44,6 +46,7 @@ struct Scene {
     clip: Pixels,
     image: Image,
     samples: Vec<Sample>,
+    members: super::membership::Surfaces,
 }
 
 impl Head {
@@ -62,12 +65,15 @@ impl Head {
             clip: Rectangle::from_size(size),
             image: Image::default(),
             samples: Vec::new(),
+            members: self.members.stage(),
         };
         let mut queued = std::mem::take(&mut state.head(self.id).queued);
         state.stage(self.id, bounds, &mut queued);
         for layer in queued.layers.iter().rev() {
             let location = (layer.bounds.loc - bounds.loc).to_f64();
-            with_states(&layer.surface, |data| scene.sample(data, location));
+            with_states(&layer.surface, |data| {
+                scene.sample(&layer.surface, data, location)
+            });
         }
         let pointer = state.pointer.current_location() - bounds.loc.to_f64();
         if let Some(icon) = state.drag_icon() {
@@ -95,6 +101,7 @@ impl Head {
             }
             CursorImageStatus::Hidden => (),
         }
+        self.members.queued = std::mem::take(&mut scene.members);
         if self.image.as_ref() == Some(&scene.image) {
             self.queue.failed(target);
             queued.discard();
@@ -105,12 +112,11 @@ impl Head {
         let mut draws = Vec::with_capacity(scene.samples.len() + 2);
         for (sample, (_, destination)) in scene.samples.iter().zip(&scene.image.surfaces) {
             draws.push(Draw {
-                texture: &sample.texture,
-                origin: [destination.loc.x, destination.loc.y],
                 size: [destination.size.w as u32, destination.size.h as u32],
                 source: sample.source,
                 transform: sample.transform,
-                opacity: 1.0,
+                color: sample.color,
+                ..Draw::new(&sample.texture, [destination.loc.x, destination.loc.y])
             });
         }
         if let Some(hot) = scene.image.cross {
@@ -121,14 +127,18 @@ impl Head {
                 });
             }
         }
-        let frame = state.buffers.renderer().submit_sdr(Plan {
+        let plan = Plan {
             target,
             size: [size.w as u32, size.h as u32],
             deadline,
             draws: &draws,
             cursor: None,
             readback: false,
-        })?;
+        };
+        let frame = state
+            .buffers
+            .renderer()
+            .resolve(plan, self.destination, 0)?;
         #[cfg(feature = "test-input")]
         self.trace.started(start);
         self.next = start + self.refresh;
@@ -203,7 +213,7 @@ impl Scene {
             |surface, data, origin| {
                 if let Some(view) = buffer::view(data)
                     && subsurface::visible(data)
-                    && self.sample(data, *origin + view.offset.to_f64())
+                    && self.sample(surface, data, *origin + view.offset.to_f64())
                 {
                     queued.pace(surface, data);
                 }
@@ -215,7 +225,12 @@ impl Scene {
         self.image.surfaces[first..].reverse();
     }
 
-    fn sample(&mut self, data: &SurfaceData, location: Point<f64, Logical>) -> bool {
+    fn sample(
+        &mut self,
+        surface: &WlSurface,
+        data: &SurfaceData,
+        location: Point<f64, Logical>,
+    ) -> bool {
         let Some(sample) = buffer::sample(data) else {
             return false;
         };
@@ -251,6 +266,7 @@ impl Scene {
         let src = sample.view.src.to_buffer(scale, crop, &area);
         self.samples.push(Sample {
             texture,
+            color: sample.color,
             source: [
                 src.loc.x as f32,
                 src.loc.y as f32,
@@ -259,12 +275,16 @@ impl Scene {
             ],
             transform,
             opaque: match (sample.content.layout.format, sample.opaque) {
-                (Format::Xrgb8888, _) => Opacity::Full,
+                (Format::Xrgb8888 | Format::Xrgb2101010, _) => Opacity::Full,
                 (_, Some(region)) => Opacity::Region(region, sample.view.dst),
                 _ => Opacity::Unknown,
             },
             feedback: sample.feedback,
         });
+        self.members
+            .insert(sample.commit.generation, surface.clone());
+        // Damage belongs to the latched commit. No partial reuse: even a
+        // metadata-only commit invalidates the entire linear working image.
         self.image.surfaces.push((sample.commit, destination));
         true
     }

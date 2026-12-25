@@ -24,16 +24,19 @@ use smithay::wayland::viewporter::ViewporterState;
 use crate::Trackpad;
 #[cfg(feature = "test-input")]
 pub use gpu::FrameMetrics;
+pub use graphics::{GraphicsConfig, OutputConfig};
 use host::Nested;
 pub use native::{NativeOutput, NativeStatus};
 use render::{Head, VirtualOutput};
 use server::Server;
 
 mod buffer;
+mod color;
 mod configure;
 #[cfg(feature = "test-input")]
 mod fixture;
 mod gpu;
+mod graphics;
 mod host;
 mod input;
 mod native;
@@ -151,6 +154,7 @@ struct State {
     popup_order: u64,
     layers: Vec<scene::Layer>,
     buffers: buffer::Buffers,
+    graphics: GraphicsConfig,
     committed: bool,
     dirty: bool,
     started: Instant,
@@ -238,6 +242,11 @@ impl Session {
     /// Earliest pending frame. Idle outputs have no periodic wakeup.
     pub fn deadline(&self) -> Option<Instant> {
         if let Some(gpu) = &self.gpu {
+            // KMS rejection can require an SDR repaint after this turn's
+            // schedules were built, without leaving an outstanding flip.
+            if self.state.dirty && !self.state.heads.is_empty() {
+                return Some(Instant::now());
+            }
             return gpu
                 .deadline()
                 .into_iter()
@@ -398,6 +407,7 @@ impl State {
             popup_order: 0,
             layers: Vec::new(),
             buffers: buffer::Buffers::default(),
+            graphics: GraphicsConfig::default(),
             committed: false,
             dirty: true,
             started: Instant::now(),
