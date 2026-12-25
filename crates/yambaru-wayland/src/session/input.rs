@@ -14,12 +14,9 @@ use smithay::wayland::pointer_constraints::{
 };
 use smithay::wayland::selection::SelectionHandler;
 use smithay::wayland::selection::data_device::{
-    ClientDndGrabHandler, DataDeviceHandler, DataDeviceState, ServerDndGrabHandler,
-    set_data_device_focus,
+    DataDeviceHandler, DataDeviceState, ServerDndGrabHandler, set_data_device_focus,
 };
-use smithay::{
-    delegate_data_device, delegate_pointer_constraints, delegate_relative_pointer, delegate_seat,
-};
+use smithay::{delegate_pointer_constraints, delegate_relative_pointer, delegate_seat};
 
 use super::State;
 
@@ -103,13 +100,71 @@ impl State {
         );
     }
 
+    pub(super) fn cancel_input(&mut self) {
+        self.pointer_inside = false;
+        let time = self.time();
+        while let Some(&(button, _)) = self.transfer.presses.last() {
+            self.cancel_button(button, time);
+        }
+        self.dismiss_popup();
+        self.leave_pointer();
+        for key in self.keyboard.pressed_keys() {
+            self.key(key.raw() - 8, false, time);
+        }
+        self.binding_down = false;
+        self.trigger = None;
+        self.focus(None);
+    }
+
+    pub(super) fn cancel_button(&mut self, code: u32, time: u32) {
+        if self.transfer.presses.iter().any(|&(held, _)| held == code) {
+            self.cancel_transfer(time);
+            self.trigger = None;
+            self.button(code, false, time);
+        }
+    }
+
     pub(super) fn button(&mut self, code: u32, down: bool, time: u32) {
         let pointer = self.pointer.clone();
+        let serial = SERIAL_COUNTER.next_serial();
+        let held = self
+            .transfer
+            .presses
+            .iter()
+            .position(|&(key, _)| key == code);
+        match (down, held) {
+            (true, None) => {
+                // An implicit grab can also start over empty space or over a
+                // client without a wl_pointer. Neither received this serial.
+                let focus = pointer.current_focus();
+                if self.transfer.presses.is_empty() {
+                    self.transfer.hover.clone_from(&focus);
+                }
+                let delivered = focus
+                    .and_then(|surface| surface.client())
+                    .is_some_and(|client| pointer.client_pointers(&client).next().is_some());
+                self.transfer
+                    .presses
+                    .push((code, delivered.then_some(serial)));
+            }
+            (false, Some(index)) => {
+                self.transfer.presses.swap_remove(index);
+                if self.transfer.presses.is_empty() {
+                    self.transfer.hover = None;
+                }
+            }
+            _ => return,
+        }
         if down && !pointer.is_grabbed() && !self.keyboard.is_grabbed() {
             let window = self.window_at(pointer.current_location());
             self.focus(window.as_ref());
+            if code == 0x110
+                && self.keyboard.modifier_state().logo
+                && let Some(window) = window
+            {
+                self.mod_move(window, code, serial);
+            }
         }
-        let serial = SERIAL_COUNTER.next_serial();
         let target = pointer.current_focus();
         if down {
             self.trigger = target.map(|surface| Trigger {
@@ -139,6 +194,9 @@ impl State {
             },
         );
         pointer.frame(self);
+        if !down && !pointer.is_grabbed() {
+            self.refocus();
+        }
     }
 
     fn hit(&self, location: Position) -> Option<Hit> {
@@ -172,9 +230,14 @@ impl State {
         let old = self.pointer.current_location();
         let location = self.clamp(old);
         let hit = self.hit(location);
+        let previous = if self.transfer.presses.is_empty() {
+            self.pointer.current_focus()
+        } else {
+            self.transfer.hover.clone()
+        };
         if old != location
             || self.pointer_origin != hit.as_ref().map(|(_, origin)| *origin)
-            || self.pointer.current_focus().as_ref() != hit.as_ref().map(|(surface, _)| surface)
+            || previous.as_ref() != hit.as_ref().map(|(surface, _)| surface)
         {
             self.move_pointer(location, hit, self.time());
         } else {
@@ -189,6 +252,9 @@ impl State {
 
     fn move_pointer(&mut self, location: Position, hit: Option<Hit>, time: u32) {
         self.pointer_origin = hit.as_ref().map(|(_, origin)| *origin);
+        if !self.transfer.presses.is_empty() {
+            self.transfer.hover = hit.as_ref().map(|(surface, _)| surface.clone());
+        }
         let pointer = self.pointer.clone();
         pointer.motion(
             self,
@@ -353,10 +419,8 @@ impl DataDeviceHandler for State {
     }
 }
 
-impl ClientDndGrabHandler for State {}
 impl ServerDndGrabHandler for State {}
 
 delegate_seat!(State);
 delegate_relative_pointer!(State);
 delegate_pointer_constraints!(State);
-delegate_data_device!(State);
