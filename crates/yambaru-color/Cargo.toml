@@ -1,0 +1,8 @@
+[package]
+name = "yambaru-color"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dev-dependencies]
+naga = { version = "31", features = ["wgsl-in", "spv-out"] }
