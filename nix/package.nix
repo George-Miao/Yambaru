@@ -11,6 +11,7 @@ let
         ../Cargo.lock
         ../crates
         ../tests/harness
+        ../tests/native
         ../tests/traces
         ../tests/wlcs
         ../xtask
@@ -20,22 +21,31 @@ let
     nativeBuildInputs = deps.buildTools;
     buildInputs = deps.libraries;
   };
-  flags = [
-    "--locked"
-    "--package"
-    "yambaru"
-    "--package"
-    "yam"
-  ];
+  package =
+    pname: names:
+    let
+      flags = [
+        "--locked"
+      ]
+      ++ lib.concatMap (name: [
+        "--package"
+        name
+      ]) names;
+    in
+    common
+    // {
+      inherit pname;
+      cargoBuildFlags = flags;
+      cargoTestFlags = flags;
+    };
 in
 {
   yambaru = pkgs.rustPlatform.buildRustPackage (
-    common
+    package "yambaru" [
+      "yambaru"
+      "yam"
+    ]
     // {
-      pname = "yambaru";
-      cargoBuildFlags = flags;
-      cargoTestFlags = flags;
-
       # Exercise the installed ELF's own search path, not the devshell's.
       doInstallCheck = true;
       installCheckPhase = ''
@@ -52,6 +62,10 @@ in
   );
 
   offscreen = import ./offscreen.nix { inherit pkgs deps common; };
+
+  nativeClients = pkgs.rustPlatform.buildRustPackage (
+    package "yambaru-native-clients" [ "yambaru-native-clients" ]
+  );
 
   headless = pkgs.rustPlatform.buildRustPackage (
     common

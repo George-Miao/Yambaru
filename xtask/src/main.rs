@@ -6,7 +6,7 @@ use std::io::{self, Write};
 use std::path::Path;
 use std::process::{Command, ExitCode, Output};
 
-const USAGE: &str = "Usage: cargo xtask verify S00|S01 | cargo xtask headless | cargo xtask offscreen | cargo xtask replay <trace>";
+const USAGE: &str = "Usage: cargo xtask verify S00|S01|S02 | cargo xtask headless | cargo xtask offscreen | cargo xtask replay <trace>";
 
 type Result<T, E = Box<dyn Error>> = std::result::Result<T, E>;
 
@@ -14,9 +14,8 @@ fn main() -> ExitCode {
     let mut args = env::args_os().skip(1);
     let result = match (args.next(), args.next(), args.next()) {
         (Some(cmd), Some(stage), None) if cmd == "verify" && stage == "S00" => verify(),
-        (Some(cmd), Some(stage), None) if cmd == "verify" && stage == "S01" => {
-            verify().and_then(|()| headless())
-        }
+        (Some(cmd), Some(stage), None) if cmd == "verify" && stage == "S01" => verify_s01(),
+        (Some(cmd), Some(stage), None) if cmd == "verify" && stage == "S02" => verify_s02(),
         (Some(cmd), None, None) if cmd == "headless" => headless(),
         (Some(cmd), dir, None) if cmd == "offscreen" => {
             offscreen::check(dir.as_deref().map(Path::new))
@@ -64,6 +63,23 @@ fn verify() -> Result<()> {
     replay(Path::new("tests/traces/pad.trace"))
 }
 
+fn verify_s01() -> Result<()> {
+    verify()?;
+    headless()
+}
+
+fn verify_s02() -> Result<()> {
+    verify_s01()?;
+    sessions(cargo_command()?, "s02")?;
+    run(Command::new("nix").args([
+        "build",
+        "--no-update-lock-file",
+        "--no-link",
+        "-L",
+        ".#checks.x86_64-linux.yambaru-vm",
+    ]))
+}
+
 fn headless() -> Result<()> {
     workspace()?;
     // The cargo alias builds xtask with the same target and profile, even
@@ -71,26 +87,28 @@ fn headless() -> Result<()> {
     let exe = env::current_exe()?;
     let artifacts = exe.parent().ok_or("xtask has no parent directory")?;
     cargo(&["build", "--locked", "-p", "yam", "-p", "yambaru-wlcs"])?;
-    suite(
-        cargo_command()?
-            .env_remove("YAMBARU_S01_RUNTIME")
-            .env("YAM_BIN", artifacts.join("yam"))
-            .args([
-                "test",
-                "--locked",
-                "-p",
-                "yambaru-harness",
-                "--test",
-                "s01",
-                "--",
-                "--ignored",
-                "--nocapture",
-                "--test-threads=1",
-            ]),
-    )?;
+    let mut command = cargo_command()?;
+    command.env("YAM_BIN", artifacts.join("yam"));
+    sessions(command, "s01")?;
     run(Command::new("bash")
         .arg("tests/wlcs/run.sh")
         .arg(artifacts.join("libyambaru_wlcs.so")))
+}
+
+fn sessions(mut command: Command, name: &str) -> Result<()> {
+    suite(command.env_remove("YAMBARU_S01_RUNTIME").args([
+        "test",
+        "--locked",
+        "-p",
+        "yambaru-harness",
+        "--test",
+        name,
+        "--",
+        "--ignored",
+        "--nocapture",
+        "--test-threads=1",
+    ]))?;
+    Ok(())
 }
 
 fn cargo_command() -> Result<Command> {

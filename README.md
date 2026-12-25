@@ -1,8 +1,8 @@
 # Yambaru
 
-Yambaru is a Wayland compositor for Linux. Run a headless session or a nested
-SDR window on an existing Wayland desktop. Native display control is not yet
-available.
+Yambaru is a Wayland compositor for Linux. Run it headless, in a nested SDR
+window on an existing Wayland desktop, or on an active seat with DRM and
+libinput. Native testing uses VKMS, not a physical display.
 See [milestones](docs/TODO.md) and the [changelog](CHANGELOG.md).
 
 ## Build and check
@@ -12,11 +12,15 @@ features enabled. Run these commands from the checkout root. No global Rust or
 libinput installation is needed.
 
 ```sh
-nix develop -c cargo xtask verify S01
+nix develop -c cargo xtask verify S02
 nix build
 ./result/bin/yambaru --probe
 nix flake check -L
 ```
+
+`verify S02` runs S01, tests interactive moves between private Wayland clients
+and boots the native input guest. It needs a Linux KVM builder. Without one,
+run `nix develop -c cargo xtask verify S01` for the non-VM checks.
 
 `verify S01` includes `verify S00` (formatting, Clippy, locked workspace tests,
 a host probe and two identical runs of `tests/traces/pad.trace`). It also runs
@@ -37,7 +41,10 @@ nix build -L .#checks.x86_64-linux.yambaru-vm
 ```
 
 The guest checks VKMS and creates a keyboard, mouse and Type B touchpad using
-uinput. It checks how udev and libinput classify those devices. A host probe
+uinput. It compares stock and patched libinput, then runs Yambaru as an
+unprivileged tty user. It checks page flips, text selection, file URI transfer
+between two clients, cancellation on device removal and seat reactivation.
+The guest needs no host input devices or GPU. A host probe
 that reports `pending` for a missing display or inaccessible input node is not
 evidence of support or failure. Run the probe in the target session for native
 results. The shell makes Mesa Lavapipe available alongside native Vulkan drivers;
@@ -79,6 +86,90 @@ IPC uses `$XDG_RUNTIME_DIR/yambaru.sock`. To run a second instance, choose a
 different Wayland name and export `YAMBARU_SOCKET` as a separate absolute path
 in a private directory for both Yambaru and its `yam` clients. Existing endpoints
 are not replaced.
+
+## Native input and display
+
+S02 is a test session, not an installable desktop. Only `--native` takes
+control of a seat. Use a spare active tty as an unprivileged user with
+libseat access (the guest uses logind), a connected DRM display and a private
+`XDG_RUNTIME_DIR`. Do not take over a seat running an existing desktop.
+Native output uses SDR software composition.
+
+Before starting, open a second terminal as the same user, for example over
+SSH. Use the same checkout and `XDG_RUNTIME_DIR` in both terminals. Switching
+away from the active tty suspends the seat. Run `nix build`, then save this
+example as `$XDG_RUNTIME_DIR/pads.toml`:
+
+```toml
+version = 1
+
+[touchpad]
+tap = true
+drag = true
+speed = 0.1
+
+[pads."Yambaru Touchpad"]
+speed = 0.3
+resolution_x = 42
+```
+
+From the active tty, start the compositor in the foreground:
+
+```sh
+sh -c 'echo $$ > "$XDG_RUNTIME_DIR/yambaru.pid"; exec ./result/bin/yambaru --native --socket yambaru-0 --config "$XDG_RUNTIME_DIR/pads.toml"'
+```
+
+Omit `--config` to use the default profile. The VKMS guest adds
+`--drm-driver vkms` instead of automatic DRM selection. The `--driver`
+options select the async runtime, not a DRM driver.
+
+From the second terminal, check the live state and launch a Wayland client.
+The display can stay blank until a client connects.
+
+```sh
+pid=$(cat "$XDG_RUNTIME_DIR/yambaru.pid")
+./result/bin/yam snapshot
+WAYLAND_DISPLAY=yambaru-0 foot &
+```
+
+When finished, send `kill -TERM "$pid"` from that terminal and wait for the
+first terminal to return to its prompt.
+
+### Touchpad settings
+
+`drag` requests native three-finger drag independently of tapping. Neither
+setting changes tap-drag or drag lock. Speed ranges from -1 to 1. The optional
+`resolution_x` is positive counts per millimeter and applies to both axes.
+Without an override the device supplies the resolution. A device matches
+its exact udev `ID_PATH` first, then its exact name. Missing fields inherit
+`[touchpad]`. `yam snapshot` reports the active output, requested and effective
+pad settings, calibration source, fallback reason and seat counters.
+
+Replace the file atomically and send `kill -HUP "$pid"` from the second terminal.
+A rejected update leaves the previous profile in place. The file must be a
+regular file of at most 64 KiB. An active grab keeps its previous settings
+until release or cancellation. Check the compositor log for acceptance or
+rejection, then use another snapshot to check effective settings.
+
+If a device disconnects before the compositor receives the release, the drag
+is canceled without dropping. This includes releases queued with a disconnect.
+A drop already received while the device was connected stays committed.
+
+### Physical qualification (pending)
+
+On a Framework internal pad, keep `drag = true` and repeat with `tap = true`
+and `tap = false`. Check the effective profile with `yam snapshot` after
+each reload.
+
+- Check fine pointing and drag from rest. With tapping enabled, check that
+  a fast three-finger start moves on the first frame.
+- Select text, move a tab and a title bar, and move a window with Super-drag.
+- Drag a test file between two applications, continue with two fingers and
+  lift. Require one drop, continuous motion, balanced presses and releases,
+  and no workspace switch.
+
+Record kernel, driver, device model, display mode, scale and signal depth.
+The VKMS guest cannot qualify physical touchpad feel.
 
 ## Conformance scope
 
@@ -136,5 +227,8 @@ The first record sets the seed. Each following record starts with an absolute
 microsecond timestamp. `motion` takes raw unaccelerated X and Y counts; `sample`
 draws a pair from the seeded generator. `pad` and `recalibrate` use the X-axis
 resolution in counts per millimeter. Replay compares state and effects and prints
-the resulting motions. For CI failures, download the `s01-failure` artifact and
-pass the saved trace path to the same command at the recorded commit.
+the resulting motions. For CI failures, download the `s02-failure` artifact and
+pass the saved trace path to the same command at the recorded commit. For raw
+device failures, use the VM check instead. Its log in `target/ci/verify.log`
+includes the client events and session snapshots with revisions and frames.
+The artifact also includes the guest device definitions and lockfile hashes.

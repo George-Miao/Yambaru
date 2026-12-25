@@ -16,7 +16,12 @@
         overlays = [ devshell.overlays.default ];
       };
       deps = import ./nix/dependencies.nix { inherit pkgs; };
-      inherit (import ./nix/package.nix { inherit pkgs deps; }) yambaru headless offscreen;
+      inherit (import ./nix/package.nix { inherit pkgs deps; })
+        yambaru
+        headless
+        nativeClients
+        offscreen
+        ;
     in
     {
       devShells.${system}.default = import ./nix/shell.nix { inherit pkgs deps; };
@@ -31,6 +36,8 @@
         yambaru-vm = import ./tests/vm {
           inherit pkgs yambaru;
           inherit (deps) libinput;
+          native = true;
+          clients = nativeClients;
         };
       };
     };
