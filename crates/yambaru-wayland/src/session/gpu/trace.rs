@@ -13,11 +13,13 @@ use super::{Pipeline, Session, Stamp};
 const WINDOW: usize = 1024;
 
 /// Durations are [p50, p99] in microseconds over the most recent 1,024
-/// observations. Counts cover the entire output generation.
+/// observations. Frame and miss counts cover the cohort since reset;
+/// input and GPU counts report the observations retained for percentiles.
 #[derive(Debug, Clone, Copy)]
 pub struct FrameMetrics {
     pub samples: u64,
     pub input_samples: usize,
+    pub gpu_samples: usize,
     pub missed: u64,
     pub input_delay_us: [u64; 2],
     pub prepare_us: [u64; 2],
@@ -117,6 +119,38 @@ impl Pipeline {
 }
 
 impl Session {
+    /// A completed submission ready for a controller decision, without readback.
+    pub fn pending_target(&self, id: usize) -> Option<Target> {
+        self.gpu_frame(id).map(|frame| frame.target)
+    }
+
+    /// Start a measurement cohort only between frames on every head. This
+    /// neither acknowledges a pending submission nor forgets the last flip.
+    pub fn reset_metrics(&mut self) -> bool {
+        let Some(gpu) = self.gpu.as_mut() else {
+            return false;
+        };
+        if gpu.heads.is_empty()
+            || self.state.dirty
+            || !gpu.retiring.is_empty()
+            || gpu.heads.iter().any(|head| !head.queue.is_idle())
+        {
+            return false;
+        }
+        for head in &mut gpu.heads {
+            // Keep the warm storage and all scheduling/flip state.
+            let trace = &mut head.trace;
+            trace.samples = 0;
+            trace.missed = 0;
+            trace.input.0.clear();
+            trace.prepare.0.clear();
+            trace.record.0.clear();
+            trace.submit.0.clear();
+            trace.gpu.0.clear();
+        }
+        true
+    }
+
     /// Last matching scanout event, including the measured clock and MSC.
     pub fn last_flip(&self, id: usize) -> Option<(Target, Duration, u64, u32)> {
         let (target, stamp) = self
@@ -141,6 +175,7 @@ impl Session {
         Some(FrameMetrics {
             samples: trace.samples,
             input_samples: trace.input.0.len(),
+            gpu_samples: trace.gpu.0.len(),
             missed: trace.missed,
             input_delay_us: trace.input.percentiles(),
             prepare_us: trace.prepare.percentiles(),
