@@ -22,8 +22,7 @@ pub(super) fn exercise(socket: &Path, host: &mut Host) {
     let mut editor = Client::connect_app(socket, "Editor", "org.example.Editor");
     let paper = editor.shm(1);
     paper.paint([255; 4]);
-    let text = editor.tags();
-    text.srgb();
+    // No color surface object: legacy clients rely on the sRGB default.
     editor.commit(&paper, 1);
     let first = find(host, 0, Kind::Hdr10, EDITOR, 594);
     let white = first.check(EDITOR, 594);
@@ -130,7 +129,6 @@ pub(super) fn exercise(socket: &Path, host: &mut Host) {
     drop(child);
     drop(tags);
     video.close();
-    drop(text);
     editor.close();
 }
 
