@@ -22,7 +22,7 @@ Physical drag and fast-start tests belong to S02. The VM confirmed device recogn
 - [x] **S01.2** Add `yam version`, `snapshot`, `subscribe` and `test-action` over authenticated, bounded Unix socket IPC.
 - [x] **S01.3** Order snapshots and deltas by revision, resync gaps and settle all admitted requests on failure or shutdown.
 - [x] **S01.4** Direct Compio readiness passed on io_uring and polling, including quiet timers, heavy traffic, shutdown and descriptor cleanup. No calloop adapter was needed.
-- [x] **Exit** `cargo xtask verify S01` mapped, resized and closed two headless clients and two nested `foot` clients. With 24 IPC clients, input and timers progressed, each accepted action yielded one matching event and all admitted requests settled at shutdown.
+- [x] **Exit** `cargo xtask verify S01` mapped, resized and closed two headless clients and two nested `foot` clients. With 24 IPC clients, input and timers progressed and each accepted action yielded one matching event. Separate shutdown tests confirmed that all admitted requests settled.
 
 The 108 selected WLCS cases passed with test-only fixes to the pinned 1.8.1 fixtures for XDG commits, stacking assertions and release-build file sizing. This is not a pass against unmodified upstream WLCS.
 
