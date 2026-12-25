@@ -7,7 +7,9 @@ from evdev import UInput, ecodes as e
 
 from devices import KEYBOARD, MOUSE, check_udev
 from pad import open_pad
-from session import clients, lifecycle, profile, reload_profile, seat, snapshot, start
+from session import (
+    clients, lifecycle, presented, profile, reload_profile, seat, snapshot, start,
+)
 
 
 URI = "file:///tmp/yambaru.txt"
@@ -267,7 +269,7 @@ def main():
         snapshot(lambda n: not n["pads"])
         with clients() as pair:
             assert {ev["client"] for ev in pair.all("frame")} == {"A", "B"}
-            snapshot(lambda n: n["output"]["presented_frame"] > frame)
+            snapshot(lambda n: presented(n, after=frame))
             focus = controls(pair, mouse)
             with open_pad() as pad:
                 original = snapshot(lambda n: n["pads"])

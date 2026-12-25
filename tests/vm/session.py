@@ -77,6 +77,7 @@ def snapshot(ready=lambda n: True):
         reply = json.loads(check_output(["yam", "snapshot"], timeout=3, **pilot()))
         assert reply["type"] == "snapshot", reply
         native = reply["native"]
+        assert "output" not in native and isinstance(native["outputs"], list), native
         if ready(native):
             print("revision", reply["revision"], native)
             return native
@@ -98,46 +99,54 @@ def start():
             raise TimeoutError("native sockets")
         sleep(0.02)
     check_login()
-    state = snapshot(lambda n: n["active"] and n["pads"] and n["output"] and
-                     n["output"]["presented_frame"] is not None)
-    output = state["output"]
-    check_output_mode(output)
-    profile(state)
-    return output["presented_frame"]
+    return wait_for_head()["presented_frame"]
 
 
-def check_output_mode(output):
+def single_head(native):
+    output, = native["outputs"]
     assert output["driver"] == "vkms" and output["scale"] == 1, output
     assert output["connector"].startswith("Virtual-"), output
     assert (output["width"], output["height"], output["refresh_mhz"]) == (
         1280, 720, 60000), output
+    return output
 
 
-def replaced(old):
-    state = snapshot(lambda n: n["active"] and n["pads"] and n["output"] and
-                     n["output"]["generation"] > old["generation"] and
-                     n["output"]["presented_frame"] is not None)
-    assert state["output"]["presented_frame"] > old["presented_frame"]
+def presented(native, after=None):
+    if not native["active"] or native["outputs"] == []:
+        return False
+    frame = single_head(native)["presented_frame"]
+    return frame is not None and (after is None or frame > after)
+
+
+def check_head(state, old=None):
+    output = single_head(state)
+    if old is not None:
+        assert output["generation"] > old["generation"], output
+        assert output["presented_frame"] > old["presented_frame"], output
     profile(state)
-    check_output_mode(state["output"])
-    return state["output"]
+    return output
+
+
+def wait_for_head(old=None):
+    state = snapshot(lambda n: n["pads"] and presented(n))
+    return check_head(state, old)
 
 
 def lifecycle():
     # Force only the test guest's VKMS connector, never QEMU's boot GPU.
     port, = Path("/sys/bus/faux/devices/vkms/drm").glob("card*/card*-Virtual-*/status")
-    current = snapshot()["output"]
+    current = wait_for_head()
     for status in ("off", "detect"):
         port.write_text(status + "\n")
         run(["udevadm", "trigger", "--action=change", "--subsystem-match=drm"],
             check=True)
         if status == "off":
-            snapshot(lambda n: n["active"] and n["output"] is None)
-    current = replaced(current)
+            snapshot(lambda n: n["active"] and n["outputs"] == [])
+    current = wait_for_head(current)
     run(["chvt", "2"], check=True)
-    snapshot(lambda n: not n["active"] and n["output"] is None and not n["pads"])
+    snapshot(lambda n: not n["active"] and n["outputs"] == [] and not n["pads"])
     run(["chvt", "1"], check=True)
-    replaced(current)
+    wait_for_head(current)
     check_login()
 
 
