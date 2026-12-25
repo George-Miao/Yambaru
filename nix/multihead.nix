@@ -105,6 +105,7 @@ pkgs.testers.runNixOSTest {
     for diagnostic in ("VUID-", "Validation Error", "SYNC-HAZARD", "ERROR: [Loader"):
         assert diagnostic not in output, diagnostic
     assert "dual VKMS: two heads, survivor and replacement presented" in output
+    assert "dual VKMS: HDR and auto fell back to SDR (Edid) through replug" in output
     assert "test result: ok. 1 passed; 0 failed; 0 ignored" in output
   '';
 }

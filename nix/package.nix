@@ -10,6 +10,7 @@ let
         ../Cargo.toml
         ../Cargo.lock
         ../crates
+        ../tests/color
         ../tests/harness
         ../tests/native
         ../tests/render
@@ -62,7 +63,16 @@ in
     }
   );
 
-  renderChecks = import ./render.nix { inherit pkgs deps common; };
+  renderChecks = import ./render.nix {
+    inherit pkgs deps common;
+    # Only the export guest can bind software Vulkan to VKMS.
+    daemon = pkgs.rustPlatform.buildRustPackage (
+      package "yambaru-export-fixture" [ "yambaru" "yam" ]
+      // {
+        buildFeatures = [ "yambaru/test-input" ];
+      }
+    );
+  };
 
   nativeClients = pkgs.rustPlatform.buildRustPackage (
     package "yambaru-native-clients" [ "yambaru-native-clients" ]
