@@ -1,6 +1,5 @@
 use std::cell::Cell;
 
-use smithay::backend::renderer::utils::{on_commit_buffer_handler, with_renderer_surface_state};
 use smithay::desktop::{
     PopupKeyboardGrab, PopupKind, PopupPointerGrab, PopupUngrabStrategy, Window,
     find_popup_root_surface, get_popup_toplevel_coords,
@@ -21,13 +20,13 @@ use smithay::wayland::compositor::{
 use smithay::wayland::fractional_scale::{FractionalScaleHandler, with_fractional_scale};
 use smithay::wayland::output::OutputHandler;
 use smithay::wayland::shell::xdg::{
-    Configure, PopupSurface, PositionerState, SurfaceCachedState, ToplevelSurface, XdgShellHandler,
-    XdgShellState,
+    Configure, PopupSurface, PositionerState, ToplevelSurface, XdgShellHandler, XdgShellState,
 };
 use smithay::wayland::shm::{ShmHandler, ShmState};
 use smithay::{delegate_fractional_scale, delegate_output, delegate_shm, delegate_viewporter};
 
-use super::{State, configure, server, subsurface};
+pub(super) use super::buffer::mapped;
+use super::{State, buffer, configure, server, subsurface};
 
 struct Identity {
     id: u64,
@@ -42,11 +41,11 @@ fn top(window: &Window) -> &ToplevelSurface {
     window.toplevel().expect("only Wayland windows are mapped")
 }
 
-pub(super) fn mapped(surface: &WlSurface) -> bool {
-    with_renderer_surface_state(surface, |state| state.buffer().is_some()).unwrap_or(false)
-}
-
 impl State {
+    pub(super) fn window_bounds(&self, window: &Window) -> Option<Rectangle<i32, Logical>> {
+        let origin = self.space.element_location(window)?;
+        Some(Rectangle::new(origin, buffer::geometry(window).size))
+    }
     fn focused(&self) -> Option<&Window> {
         let mut surface = self.keyboard.current_focus()?;
         if let Some(popup) = self.popups.find_popup(&surface) {
@@ -100,6 +99,7 @@ impl State {
         self.clear_resize(window);
         self.space.unmap_elem(window);
         self.retire_window(window);
+        buffer::discard_tree(top(window).wl_surface());
         // Send leave while the wl_surface still exists, before a following
         // destroy in the same client batch makes its object ID unusable.
         self.refocus();
@@ -120,7 +120,7 @@ impl State {
         else {
             return origin;
         };
-        let mut candidate = Rectangle::new(bounds.loc, window.geometry().size);
+        let mut candidate = Rectangle::new(bounds.loc, buffer::geometry(window).size);
         if candidate.is_empty() {
             return origin;
         }
@@ -131,7 +131,7 @@ impl State {
                 let Some(blocker) = self
                     .space
                     .elements()
-                    .filter_map(|other| self.space.element_geometry(other))
+                    .filter_map(|other| self.window_bounds(other))
                     .find(|rect| candidate.overlaps(*rect))
                 else {
                     return candidate.loc;
@@ -245,17 +245,10 @@ impl CompositorHandler for State {
         // SHM leases only once the new state becomes current.
         subsurface::apply_offsets(surface);
         self.commit_icon(surface);
-        on_commit_buffer_handler::<Self>(surface);
-        self.check_press_mapping();
-        self.dirty = true;
-        self.popups.commit(surface);
-        if let Some(PopupKind::Xdg(popup)) = self.popups.find_popup(surface) {
-            if !mapped(surface) && !popup.is_initial_configure_sent() {
-                let _ = popup.send_configure();
-            }
-            return;
+        self.committed = true;
+        if self.buffers.apply(surface) {
+            self.applied(surface);
         }
-        self.surface_changed(surface);
     }
 
     fn destroyed(&mut self, surface: &WlSurface) {
@@ -268,6 +261,20 @@ impl CompositorHandler for State {
 }
 
 impl State {
+    // A commit waiting on an acquire fence must not change shell state.
+    pub(super) fn applied(&mut self, surface: &WlSurface) {
+        self.check_press_mapping();
+        self.dirty = true;
+        self.popups.commit(surface);
+        if let Some(PopupKind::Xdg(popup)) = self.popups.find_popup(surface) {
+            if !mapped(surface) && !popup.is_initial_configure_sent() {
+                let _ = popup.send_configure();
+            }
+            return;
+        }
+        self.surface_changed(surface);
+    }
+
     pub(super) fn surface_changed(&mut self, surface: &WlSurface) {
         self.dirty = true;
         let mut root = surface.clone();
@@ -285,14 +292,8 @@ impl State {
         window.on_commit();
         // With no explicit window geometry the bbox includes children. Keep
         // the parent surface fixed even when a child extends to the left.
-        let mut location = if with_states(&root, |data| {
-            data.cached_state
-                .get::<SurfaceCachedState>()
-                .current()
-                .geometry
-                .is_none()
-        }) {
-            origin + window.bbox().loc
+        let mut location = if !buffer::has_explicit_geometry(&window) {
+            origin + buffer::bbox(&window).loc
         } else {
             origin
         };
@@ -422,6 +423,7 @@ impl XdgShellHandler for State {
 
     fn popup_destroyed(&mut self, popup: PopupSurface) {
         self.retire_tree(popup.wl_surface());
+        buffer::discard_tree(popup.wl_surface());
         self.popups.cleanup();
         if self
             .popup_grab
@@ -443,7 +445,7 @@ impl XdgShellHandler for State {
 }
 
 impl BufferHandler for State {
-    // No additional texture cache outside Smithay owns client buffers.
+    // Both renderers retire uses independently of the wl_buffer resource.
     fn buffer_destroyed(&mut self, _: &WlBuffer) {}
 }
 

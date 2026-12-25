@@ -122,7 +122,7 @@ fn drag_icon_is_painted_at_its_offset_but_never_receives_pointer_focus() {
     icon.frame(&f.frames.handle(), 2);
     icon.commit();
     f.dispatch();
-    assert!(f.session.state.flipped(1, 1));
+    assert!(f.session.state.flipped(1, 1, 1));
     assert_eq!(f.done(), []);
     let target = f
         .session
@@ -136,7 +136,7 @@ fn drag_icon_is_painted_at_its_offset_but_never_receives_pointer_focus() {
     assert_eq!(f.slot.0[pixel..pixel + 3], [0x42; 3]);
     assert_eq!(f.slot.0[pixel - 4..pixel - 1], [0; 3]);
     assert_eq!(f.done(), []);
-    assert!(f.session.state.flipped(1, 2));
+    assert!(f.session.state.flipped(1, 2, 2));
     assert_eq!(
         f.session
             .state
@@ -167,7 +167,7 @@ fn drag_icon_is_painted_at_its_offset_but_never_receives_pointer_focus() {
     f.submit(1, 3);
     assert_eq!(f.slot.0[edge..edge + 3], [0x42; 3]);
     assert_eq!(f.slot.0[pixel..pixel + 3], [0; 3]);
-    assert!(f.session.state.flipped(1, 3));
+    assert!(f.session.state.flipped(1, 3, 3));
     assert_eq!(f.done(), [3]);
 
     f.session.input(TestInput::CancelButton(0x110, 3));

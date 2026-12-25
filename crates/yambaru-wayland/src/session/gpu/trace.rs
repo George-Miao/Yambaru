@@ -1,0 +1,152 @@
+//! Fixture-only sampling. Retain a fixed rolling window, never client data.
+
+use std::collections::VecDeque;
+use std::io;
+use std::time::{Duration, Instant};
+
+use rustix::time::{ClockId, clock_gettime};
+use yambaru_render::{Frame, Target};
+
+use super::super::TestInput;
+use super::{Pipeline, Session, Stamp};
+
+const WINDOW: usize = 1024;
+
+/// Durations are [p50, p99] in microseconds over the most recent 1,024
+/// observations. Counts cover the entire output generation.
+#[derive(Debug, Clone, Copy)]
+pub struct FrameMetrics {
+    pub samples: u64,
+    pub input_samples: usize,
+    pub missed: u64,
+    pub input_delay_us: [u64; 2],
+    pub prepare_us: [u64; 2],
+    pub record_us: [u64; 2],
+    pub submit_us: [u64; 2],
+    pub gpu_us: Option<[u64; 2]>,
+}
+
+#[derive(Default)]
+struct Series(VecDeque<u64>);
+
+impl Series {
+    fn add(&mut self, duration: Duration) {
+        if self.0.len() == WINDOW {
+            self.0.pop_front();
+        }
+        self.0.push_back(duration.as_micros() as u64);
+    }
+
+    fn percentiles(&self) -> [u64; 2] {
+        if self.0.is_empty() {
+            return [0; 2];
+        }
+        let mut samples: Vec<_> = self.0.iter().copied().collect();
+        samples.sort_unstable();
+        [50, 99].map(|p| samples[(samples.len() * p).div_ceil(100) - 1])
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Trace {
+    start: Option<Instant>,
+    deadline: Option<Instant>,
+    last: Option<(Target, Stamp)>,
+    samples: u64,
+    missed: u64,
+    input: Series,
+    prepare: Series,
+    record: Series,
+    submit: Series,
+    gpu: Series,
+}
+
+impl Trace {
+    pub fn started(&mut self, start: Instant) {
+        self.start = Some(start);
+    }
+
+    pub fn submitted(&mut self, frame: &Frame) -> io::Result<()> {
+        let times = frame.timings;
+        assert_eq!(times.thread, std::thread::current().id());
+        self.prepare
+            .add(times.submitted - self.start.take().unwrap() - times.record - times.submit);
+        self.record.add(times.record);
+        self.submit.add(times.submit);
+        if let Some(duration) = frame.gpu_time().map_err(io::Error::other)? {
+            self.gpu.add(duration);
+        }
+        self.deadline = Some(frame.deadline);
+        self.samples += 1;
+        Ok(())
+    }
+
+    pub fn flipped(&mut self, refresh: Duration, target: Target, stamp: Stamp) {
+        self.last = Some((target, stamp));
+        // A missed presentation is a confirmed flip later than one full
+        // refresh after the scheduled repaint, including a stalled controller.
+        self.missed += u64::from(self.deadline.take().unwrap().elapsed() > refresh);
+    }
+}
+
+impl Pipeline {
+    pub(in crate::session) fn input(&mut self, input: TestInput) {
+        let TestInput::Motion(x, y, time) = input else {
+            return;
+        };
+        let now = clock_gettime(ClockId::Monotonic);
+        let ms = (now.tv_sec * 1_000 + now.tv_nsec / 1_000_000) as u32;
+        for head in &mut self.heads {
+            let origin = head.output.current_location().to_f64();
+            let size = head
+                .output
+                .current_mode()
+                .unwrap()
+                .size
+                .to_f64()
+                .to_logical(head.output.current_scale().fractional_scale());
+            if smithay::utils::Rectangle::new(origin, size).contains((x, y)) {
+                // The source timestamp is a wrapping millisecond count. The
+                // result includes up to one millisecond of source quantization.
+                let elapsed = Duration::from_millis(ms.wrapping_sub(time).into())
+                    + Duration::from_nanos((now.tv_nsec % 1_000_000) as u64);
+                head.trace.input.add(elapsed);
+            }
+        }
+    }
+}
+
+impl Session {
+    /// Last matching scanout event, including the measured clock and MSC.
+    pub fn last_flip(&self, id: usize) -> Option<(Target, Duration, u64, u32)> {
+        let (target, stamp) = self
+            .gpu
+            .as_ref()?
+            .heads
+            .iter()
+            .find(|head| head.id == id)?
+            .trace
+            .last?;
+        Some((target, stamp.time, stamp.sequence, stamp.flags.bits()))
+    }
+
+    pub fn metrics(&self, id: usize) -> Option<FrameMetrics> {
+        let trace = &self
+            .gpu
+            .as_ref()?
+            .heads
+            .iter()
+            .find(|head| head.id == id)?
+            .trace;
+        Some(FrameMetrics {
+            samples: trace.samples,
+            input_samples: trace.input.0.len(),
+            missed: trace.missed,
+            input_delay_us: trace.input.percentiles(),
+            prepare_us: trace.prepare.percentiles(),
+            record_us: trace.record.percentiles(),
+            submit_us: trace.submit.percentiles(),
+            gpu_us: (!trace.gpu.0.is_empty()).then(|| trace.gpu.percentiles()),
+        })
+    }
+}

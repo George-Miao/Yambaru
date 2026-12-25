@@ -3,9 +3,8 @@ use std::io;
 use smithay::backend::renderer::pixman::PixmanRenderer;
 use smithay::output::Output;
 use smithay::reexports::pixman::{FormatCode, Image};
-use smithay::utils::{Logical, Rectangle};
 
-use super::{HEAD, State};
+use super::State;
 
 impl State {
     pub(super) fn draw_scanout(
@@ -46,38 +45,62 @@ impl State {
             )
         }
         .map_err(io::Error::other)?;
-        self.refresh();
-        self.stage(self.space.output_geometry(output).expect("mapped scanout"));
-        let drawn = self.draw_layers(renderer, output, &mut image, &self.queued.layers)?;
-        self.stage_overlays(&drawn);
+        let head = self
+            .heads
+            .iter_mut()
+            .find(|head| head.output == *output)
+            .unwrap();
+        let id = head.id;
+        let mut queued = std::mem::take(&mut head.queued);
+        self.stage(
+            id,
+            self.space.output_geometry(output).expect("mapped scanout"),
+            &mut queued,
+        );
+        let drawn = self.draw_layers(renderer, output, &mut image, &queued.layers)?;
+        queued.overlays(self, &drawn);
+        self.head(id).queued = queued;
         Ok(())
     }
 
     pub(super) fn submitted(
         &mut self,
+        id: usize,
         generation: u64,
         frame: u64,
         result: io::Result<bool>,
     ) -> io::Result<bool> {
         if matches!(result, Ok(true)) {
-            self.queued.key = Some((generation, frame));
-            self.dirty = false;
+            self.head(id).queued.key = Some((generation, frame));
         } else {
             // The display may decline even after drawing into the back buffer.
             // Keep the last presented geometry and all outstanding callbacks.
-            self.queued.discard();
+            self.head(id).queued.discard();
         }
         result
     }
 
-    pub(in super::super) fn rehome_windows(&mut self, bounds: Rectangle<i32, Logical>) {
+    pub(in super::super) fn rehome_scanouts(&mut self) {
+        let Some(bounds) = self
+            .space
+            .outputs()
+            .next()
+            .and_then(|head| self.space.output_geometry(head))
+        else {
+            return;
+        };
         // map_element raises a window. Replay the affected suffix in stacking
         // order, but leave every reachable window at its user-chosen position.
         let mut restack = Vec::new();
         for window in self.space.elements() {
-            let geometry = self.space.element_geometry(window).expect("mapped window");
+            let geometry = self.window_bounds(window).expect("mapped window");
             let mut location = geometry.loc;
-            if !geometry.overlaps(bounds) {
+            if !self
+                .space
+                .outputs()
+                .filter_map(|head| self.space.output_geometry(head))
+                .any(|rect| geometry.overlaps(rect))
+            {
                 let end = bounds.loc + bounds.size.to_point();
                 location.x = location
                     .x
@@ -110,11 +133,10 @@ impl State {
         self.refocus();
     }
 
-    pub(super) fn retire_scanout(&mut self) {
+    pub(super) fn retire_scanout(&mut self, id: usize) {
         self.cancel_input();
         self.keyboard_active = false;
-        self.queued.discard();
         self.layers.clear();
-        self.remove_output(HEAD);
+        self.remove_output(id);
     }
 }

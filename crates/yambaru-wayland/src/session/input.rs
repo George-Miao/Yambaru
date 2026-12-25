@@ -205,22 +205,25 @@ impl State {
     }
 
     fn clamp(&self, location: Position) -> Position {
-        // The virtual heads are adjacent and share a logical height. Preserve
-        // subpixel motion inside the bounds and exclude the far edge.
-        let mut bounds = self
-            .space
-            .outputs()
-            .filter_map(|head| self.space.output_geometry(head));
-        let Some(first) = bounds.next() else {
-            return location;
-        };
-        let bounds = bounds.fold(first, |rect, next| rect.merge(next)).to_f64();
-        let end = bounds.loc + bounds.size.to_point();
-        (
-            location.x.clamp(bounds.loc.x, end.x.next_down()),
-            location.y.clamp(bounds.loc.y, end.y.next_down()),
-        )
-            .into()
+        // Unequal modes and unplugged heads leave gaps in the desktop.
+        // Project onto the closest actual output, not their bounding box.
+        let mut nearest = location;
+        let mut distance = f64::INFINITY;
+        for head in self.space.outputs() {
+            let bounds = self.space.output_geometry(head).unwrap().to_f64();
+            if bounds.contains(location) {
+                return location;
+            }
+            let end = bounds.loc + bounds.size.to_point();
+            let x = location.x.clamp(bounds.loc.x, end.x.next_down());
+            let y = location.y.clamp(bounds.loc.y, end.y.next_down());
+            let d = (x - location.x).powi(2) + (y - location.y).powi(2);
+            if d < distance {
+                distance = d;
+                nearest = (x, y).into();
+            }
+        }
+        nearest
     }
 
     pub(super) fn refocus(&mut self) {
@@ -283,7 +286,9 @@ impl State {
             match locked {
                 Some(true) => return,
                 Some(false) => {
-                    let Some(layer) = self.layers.iter().find(|layer| layer.surface == surface)
+                    let Some(layer) = self
+                        .layer_at(self.pointer.current_location())
+                        .filter(|layer| layer.surface == surface)
                     else {
                         return;
                     };

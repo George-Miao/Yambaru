@@ -22,15 +22,22 @@ use smithay::wayland::shm::ShmState;
 use smithay::wayland::viewporter::ViewporterState;
 
 use crate::Trackpad;
+#[cfg(feature = "test-input")]
+pub use gpu::FrameMetrics;
 use host::Nested;
 pub use native::{NativeOutput, NativeStatus};
 use render::{Head, VirtualOutput};
 use server::Server;
 
+mod buffer;
 mod configure;
+#[cfg(feature = "test-input")]
+mod fixture;
+mod gpu;
 mod host;
 mod input;
 mod native;
+mod presentation;
 mod render;
 mod scene;
 mod server;
@@ -95,6 +102,7 @@ pub struct Session {
     outputs: Vec<VirtualOutput>,
     nested: Option<Box<Nested>>,
     native: Option<Box<native::Native>>,
+    gpu: Option<Box<gpu::Pipeline>>,
     next_frame: Instant,
     synchronous: bool,
     delayed_callbacks: bool,
@@ -129,7 +137,8 @@ struct State {
     popups: PopupManager,
     popup_order: u64,
     layers: Vec<scene::Layer>,
-    queued: scene::Queued,
+    buffers: buffer::Buffers,
+    committed: bool,
     dirty: bool,
     started: Instant,
 }
@@ -183,6 +192,7 @@ impl Session {
             outputs: Vec::new(),
             nested: None,
             native: None,
+            gpu: None,
             next_frame: Instant::now(),
             synchronous: false,
             delayed_callbacks: false,
@@ -202,6 +212,14 @@ impl Session {
         {
             return Poll::Ready(result);
         }
+        if let Some(gpu) = &self.gpu {
+            if let Poll::Ready(result) = self.state.buffers.poll_ready(cx) {
+                return Poll::Ready(result);
+            }
+            if let Poll::Ready(result) = gpu.poll_ready(cx) {
+                return Poll::Ready(result);
+            }
+        }
         match self.server.poll_ready(cx) {
             Poll::Pending if let Some(nested) = &self.nested => nested.host.poll_ready(cx),
             result => result,
@@ -210,6 +228,13 @@ impl Session {
 
     /// Earliest pending frame. Idle outputs have no periodic wakeup.
     pub fn deadline(&self) -> Option<Instant> {
+        if let Some(gpu) = &self.gpu {
+            return gpu
+                .deadline()
+                .into_iter()
+                .chain(self.state.buffers.deadline())
+                .min();
+        }
         ((self.state.dirty || self.delayed_callbacks) && !self.outputs.is_empty())
             .then_some(self.next_frame)
     }
@@ -217,9 +242,19 @@ impl Session {
     /// Process protocol requests and present due frames without blocking.
     /// Returns false when the display host has requested shutdown.
     pub fn dispatch(&mut self) -> io::Result<bool> {
-        self.server.dispatch(&mut self.state)?;
         if let Some(native) = &mut self.native {
-            native.dispatch(&mut self.state, &mut self.renderer)?;
+            native.dispatch(&mut self.state, &mut self.gpu)?;
+        }
+        self.server.dispatch(&mut self.state)?;
+        if let Some(gpu) = &mut self.gpu {
+            for surface in self.state.buffers.dispatch()? {
+                self.state.applied(&surface);
+            }
+            gpu.dispatch(&mut self.state, self.native.as_deref_mut())?;
+        } else if let Some(native) = &mut self.native {
+            native.paint(&mut self.state, &mut self.renderer)?;
+        }
+        if self.gpu.is_some() || self.native.is_some() {
             self.server.display.flush_clients()?;
             return Ok(true);
         }
@@ -265,6 +300,10 @@ impl Session {
 
     /// Apply one in-process fixture event. Dispatch before waiting again.
     pub fn input(&mut self, input: TestInput) {
+        #[cfg(feature = "test-input")]
+        if let Some(gpu) = &mut self.gpu {
+            gpu.input(input);
+        }
         let state = &mut self.state;
         match input {
             TestInput::Motion(x, y, time) => state.motion((x, y).into(), time),
@@ -279,6 +318,14 @@ impl Session {
             TestInput::Resize(w, h) => state.resize(w, h),
             TestInput::Close => state.close(),
             TestInput::RemoveOutput(id) => {
+                #[cfg(feature = "test-input")]
+                if self.native.is_none()
+                    && let Some(gpu) = &mut self.gpu
+                {
+                    gpu.remove(id);
+                    state.remove_output(id);
+                    return;
+                }
                 if let Some(index) = self.outputs.iter().position(|output| output.id == id) {
                     self.outputs.remove(index);
                     state.remove_output(id);
@@ -341,7 +388,8 @@ impl State {
             popups: PopupManager::default(),
             popup_order: 0,
             layers: Vec::new(),
-            queued: scene::Queued::default(),
+            buffers: buffer::Buffers::default(),
+            committed: false,
             dirty: true,
             started: Instant::now(),
         })

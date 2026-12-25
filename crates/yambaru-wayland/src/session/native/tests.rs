@@ -5,10 +5,12 @@ use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle};
 use wayland_server::ListeningSocket;
 
 use super::super::{Target, TestInput, tests::attach};
-use super::{HEAD, Session};
+use super::Session;
 use crate::native::Event;
 
 mod icon;
+
+const HEAD: usize = 0;
 
 #[derive(Default)]
 struct Frames(Vec<u32>);
@@ -127,7 +129,7 @@ impl Fixture {
         assert!(
             self.session
                 .state
-                .submitted(generation, frame, Ok(true))
+                .submitted(HEAD, generation, frame, Ok(true))
                 .unwrap()
         );
     }
@@ -149,12 +151,12 @@ fn failed_submission_and_late_commit_preserve_the_presented_scene() {
     let mut f = Fixture::new();
     f.commit(1, 48);
     f.draw();
-    assert!(!f.session.state.submitted(1, 1, Ok(false)).unwrap());
+    assert!(!f.session.state.submitted(HEAD, 1, 1, Ok(false)).unwrap());
     f.draw();
     let error = f
         .session
         .state
-        .submitted(1, 1, Err(io::ErrorKind::BrokenPipe.into()))
+        .submitted(HEAD, 1, 1, Err(io::ErrorKind::BrokenPipe.into()))
         .unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
     assert!(f.session.state.dirty);
@@ -163,16 +165,16 @@ fn failed_submission_and_late_commit_preserve_the_presented_scene() {
 
     f.submit(1, 1);
     f.commit(2, 0);
-    assert!(!f.session.state.flipped(2, 1));
-    assert!(!f.session.state.flipped(1, 2));
+    assert!(!f.session.state.flipped(2, 1, 1));
+    assert!(!f.session.state.flipped(1, 2, 2));
     assert!(f.session.state.pointer.current_focus().is_some());
     assert_eq!(f.done(), []);
-    assert!(f.session.state.flipped(1, 1));
+    assert!(f.session.state.flipped(1, 1, 1));
     assert!(f.session.state.pointer.current_focus().is_none());
     assert!(f.session.state.dirty);
     assert_eq!(f.done(), [1]);
     f.submit(1, 2);
-    assert!(f.session.state.flipped(1, 2));
+    assert!(f.session.state.flipped(1, 2, 2));
     assert!(f.session.state.pointer.current_focus().is_some());
     assert_eq!(f.done(), [2]);
 }
@@ -185,11 +187,11 @@ fn unplug_cancels_grabs_and_replug_retires_callbacks_on_the_new_flip() {
     assert!(f.session.state.grabbed());
     f.commit(1, 0);
     f.submit(3, 41);
-    f.session.state.retire_scanout();
+    f.session.state.retire_scanout(HEAD);
     assert!(!f.session.state.grabbed());
     assert_eq!(f.session.state.focus_id(), None);
     assert!(f.session.state.pointer.current_focus().is_none());
-    assert!(!f.session.state.flipped(3, 41));
+    assert!(!f.session.state.flipped(3, 41, 41));
     assert_eq!(f.done(), []);
 
     let original = f.session.state.pointer.current_location();
@@ -208,9 +210,9 @@ fn unplug_cancels_grabs_and_replug_retires_callbacks_on_the_new_flip() {
     assert!(!f.session.state.grabbed());
     f.session.state.output(HEAD, (0, 0).into(), 1.0, (96, 64));
     f.submit(4, 42);
-    assert!(!f.session.state.flipped(3, 41));
+    assert!(!f.session.state.flipped(3, 41, 41));
     assert_eq!(f.done(), []);
-    assert!(f.session.state.flipped(4, 42));
+    assert!(f.session.state.flipped(4, 42, 42));
     f.session.state.enter_scanout();
     assert_eq!(f.session.state.focus_id(), Some(focus));
     assert!(f.session.state.pointer.current_focus().is_some());
@@ -232,20 +234,20 @@ fn outputless_start_and_loss_before_first_flip_keep_client_input_inactive() {
 
     f.session.state.output(HEAD, (0, 0).into(), 1.0, (96, 64));
     f.submit(1, 1);
-    f.session.state.retire_scanout();
+    f.session.state.retire_scanout(HEAD);
     f.session.state.native_event(Event::Key {
         code: 30,
         down: true,
         time: 20,
     });
     assert!(f.session.state.keyboard.pressed_keys().is_empty());
-    assert!(!f.session.state.flipped(1, 1));
+    assert!(!f.session.state.flipped(1, 1, 1));
     assert_eq!(f.done(), []);
 
     f.session.state.output(HEAD, (0, 0).into(), 1.0, (96, 64));
     f.submit(2, 2);
     assert_eq!(f.session.state.focus_id(), None);
-    assert!(f.session.state.flipped(2, 2));
+    assert!(f.session.state.flipped(2, 2, 2));
     f.session.state.enter_scanout();
     assert!(f.session.state.focus_id().is_some());
     assert!(f.session.state.pointer.current_focus().is_some());
@@ -258,7 +260,7 @@ fn replug_recovers_only_unreachable_windows_and_keeps_their_new_origins() {
     let focus = f.session.state.focus_id().unwrap();
     f.commit(1, 64);
     f.submit(1, 1);
-    assert!(f.session.state.flipped(1, 1));
+    assert!(f.session.state.flipped(1, 1, 1));
     assert!(f.session.state.layer_at((72.0, 8.0).into()).is_some());
     assert_eq!(f.done(), [1]);
 
@@ -272,7 +274,7 @@ fn replug_recovers_only_unreachable_windows_and_keeps_their_new_origins() {
             });
         }
         f.session.input(TestInput::Motion(92.0, 12.0, 4));
-        f.session.state.retire_scanout();
+        f.session.state.retire_scanout(HEAD);
         f.surface.frame(&f.frames.handle(), generation);
         f.surface.commit();
         f.dispatch();
@@ -283,7 +285,7 @@ fn replug_recovers_only_unreachable_windows_and_keeps_their_new_origins() {
         f.submit(id, id);
         assert_eq!(f.session.state.focus_id(), None);
         assert!(f.session.state.pointer.current_focus().is_none());
-        assert!(f.session.state.flipped(id, id));
+        assert!(f.session.state.flipped(id, id, id as u32));
         f.session.state.enter_scanout();
         assert_eq!(f.session.state.focus_id(), Some(focus));
         assert!(f.session.state.pointer.current_location().x < f64::from(width));
@@ -300,7 +302,7 @@ fn unmapping_while_a_flip_is_pending_does_not_restore_the_target() {
     f.surface.attach(None, 0, 0);
     f.surface.commit();
     f.dispatch();
-    assert!(f.session.state.flipped(1, 1));
+    assert!(f.session.state.flipped(1, 1, 1));
     assert_eq!(f.session.state.focus_id(), None);
     assert!(f.session.state.layer_at((20.0, 20.0).into()).is_none());
     assert_eq!(f.done(), []);

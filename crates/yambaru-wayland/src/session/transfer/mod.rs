@@ -123,7 +123,7 @@ impl State {
         serial: Serial,
         edge: Option<ResizeEdge>,
     ) {
-        let Some(bounds) = self.space.element_geometry(&window) else {
+        let Some(bounds) = self.window_bounds(&window) else {
             return;
         };
         self.trigger = None;
