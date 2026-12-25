@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use yambaru_harness::ClientEvent as Window;
 use yambaru_render::Target;
+use yambaru_wayland::SignalPolicy;
 
 use client::{Buffer, Client, Event};
 use host::{Host, Output};
@@ -24,6 +25,7 @@ const YELLOW: Color = [0, 255, 255, 255];
 fn dual_vkms() {
     host::run(exercise);
     println!("dual VKMS: two heads, survivor and replacement presented");
+    println!("dual VKMS: HDR and auto fell back to SDR (Edid) through replug");
 }
 
 fn outputs<const N: usize>(host: &Host) -> [Output; N] {
@@ -39,6 +41,8 @@ fn exercise(socket: &Path, host: &Host) {
     let [first, second] = outputs(host);
     assert_ne!(first.id, second.id);
     assert_ne!(first.connector, second.connector);
+    assert_eq!(first.policy, SignalPolicy::Auto);
+    assert_eq!(second.policy, SignalPolicy::Hdr);
     let mut left = View::open(socket, "left");
     let red = left.present(host, &first, 1, RED);
     let mut right = View::open(socket, "right");
@@ -59,6 +63,7 @@ fn exercise(socket: &Path, host: &Host) {
     right.close();
     let [survivor] = outputs(host);
     assert_eq!(survivor.connector, first.connector);
+    assert_eq!(survivor.policy, first.policy);
     assert_eq!(survivor.id, first.id);
     let blue = left.present(host, &survivor, 3, BLUE);
     blue.follows(&red);
@@ -71,6 +76,8 @@ fn exercise(socket: &Path, host: &Host) {
     let [still_live, replacement] = outputs(host);
     assert_eq!(still_live.id, first.id);
     assert_eq!(replacement.connector, second.connector);
+    assert_eq!(still_live.policy, first.policy);
+    assert_eq!(replacement.policy, second.policy);
     assert_ne!(replacement.id, second.id);
     assert_ne!(replacement.id, first.id);
     let mut fresh = View::open(socket, "replacement");
