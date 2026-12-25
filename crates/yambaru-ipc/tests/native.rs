@@ -8,7 +8,7 @@ use compio::runtime::Runtime;
 use compio::time::timeout;
 use futures_channel::oneshot;
 use futures_util::future::join;
-use yambaru_ipc::native::{Acceleration, Output, Pad, Report, ResolutionSource, Seat};
+use yambaru_ipc::native::{Acceleration, MAX_OUTPUTS, Output, Pad, Report, ResolutionSource, Seat};
 use yambaru_ipc::{Client, Command, Failure, Outcome, Reply, Request, Server};
 
 async fn query(path: &Path, command: Command, revision: u64) -> Reply {
@@ -61,7 +61,7 @@ fn explicit_queries_sample_local_state_without_publishing_motion_revisions() {
         let handle = server.handle();
         let state = RefCell::new(Report {
             active: true,
-            output: Some(output(1)),
+            outputs: vec![output(1)],
             pads: vec![pad(5)],
             seat: Seat::default(),
         });
@@ -82,7 +82,7 @@ fn explicit_queries_sample_local_state_without_publishing_motion_revisions() {
             assert_eq!(before.native.as_deref(), Some(&*state.borrow()));
             {
                 let mut current = state.borrow_mut();
-                current.output.as_mut().unwrap().presented_frame = Some(8);
+                current.outputs[0].presented_frame = Some(8);
                 current.seat = Seat {
                     pointer: [145.5, 260.25],
                     focus: Some(27),
@@ -100,12 +100,12 @@ fn explicit_queries_sample_local_state_without_publishing_motion_revisions() {
             }
             let during = query(&path, Command::Snapshot, 0).await;
             assert_eq!(during.native.as_deref(), Some(&*state.borrow()));
-            assert_eq!(before.native.unwrap().output.unwrap().presented_frame, None);
+            assert_eq!(before.native.unwrap().outputs[0].presented_frame, None);
             assert_eq!(before.result, during.result);
             {
                 let mut current = state.borrow_mut();
                 current.active = false;
-                current.output = None;
+                current.outputs.clear();
                 current.pads.clear();
                 current.seat.buttons_down = 0;
                 current.seat.grabbed = false;
@@ -114,10 +114,11 @@ fn explicit_queries_sample_local_state_without_publishing_motion_revisions() {
             }
             let suspended = query(&path, Command::Snapshot, 0).await;
             assert_eq!(suspended.native.as_deref(), Some(&*state.borrow()));
+            assert!(suspended.native.unwrap().outputs.is_empty());
             {
                 let mut current = state.borrow_mut();
                 current.active = true;
-                current.output = Some(output(2));
+                current.outputs.push(output(2));
                 current.pads.push(Pad {
                     acceleration: Acceleration::Libinput,
                     resolution_x: None,
@@ -128,6 +129,7 @@ fn explicit_queries_sample_local_state_without_publishing_motion_revisions() {
             }
             let resumed = query(&path, Command::Snapshot, 0).await;
             assert_eq!(resumed.native.as_deref(), Some(&*state.borrow()));
+            assert_eq!(resumed.native.unwrap().outputs, [output(2)]);
             let applied = query(&path, Command::TestAction, 0).await;
             assert!(applied.native.is_none());
             let Outcome::Applied(change) = applied.result else {
@@ -160,6 +162,86 @@ fn explicit_queries_sample_local_state_without_publishing_motion_revisions() {
             state.borrow_mut().pads.clear();
             let after = query(&path, Command::Snapshot, 1).await;
             assert_eq!(after.native.as_deref(), Some(&*state.borrow()));
+            stop.send(()).unwrap();
+        };
+        let (result, ()) = timeout(Duration::from_secs(3), join(run, check))
+            .await
+            .unwrap();
+        result.unwrap();
+        assert_eq!(handle.stats().admitted, handle.stats().settled);
+    });
+}
+
+#[test]
+fn snapshots_keep_independent_flip_histories_and_reject_partial_head_lists() {
+    Runtime::new().unwrap().block_on(async {
+        let dir = tempfile::Builder::new()
+            .permissions(Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap();
+        let path = dir.path().join("session");
+        let server = Server::bind_at(&path).unwrap();
+        let handle = server.handle();
+        let heads = RefCell::new(vec![
+            Output {
+                connector: "Virtual-2".into(),
+                presented_frame: Some(13),
+                ..output(1)
+            },
+            Output {
+                presented_frame: Some(7),
+                ..output(2)
+            },
+        ]);
+        let (stop, shutdown) = oneshot::channel();
+        let run = server.run_native(async { shutdown.await.unwrap() }, || Report {
+            active: true,
+            outputs: heads.borrow().clone(),
+            pads: Vec::new(),
+            seat: Seat::default(),
+        });
+        let check = async {
+            let mut events = Client::send(&path, Request::new(2, Command::Subscribe))
+                .await
+                .unwrap();
+            let initial = events.next().await.unwrap().unwrap();
+            assert!(initial.native.is_none());
+            let both = query(&path, Command::Snapshot, 0).await.native.unwrap();
+            assert_eq!(both.outputs, *heads.borrow());
+
+            // Replace only Virtual-1. Virtual-2 keeps its completed frame;
+            // the new generation must not inherit the old generation's flip.
+            heads.borrow_mut()[1] = output(3);
+            let changed = query(&path, Command::Snapshot, 0).await.native.unwrap();
+            assert_eq!(changed.outputs[0], both.outputs[0]);
+            assert_eq!(changed.outputs[1], output(3));
+            heads.borrow_mut().remove(0);
+            let single = query(&path, Command::Snapshot, 0).await.native.unwrap();
+            assert_eq!(single.outputs, [output(3)]);
+
+            *heads.borrow_mut() = (0..=MAX_OUTPUTS)
+                .map(|i| Output {
+                    connector: format!("Virtual-{}", i + 1),
+                    ..output(i as u64 + 4)
+                })
+                .collect();
+            let overflow = query(&path, Command::Snapshot, 0).await;
+            assert_eq!(
+                overflow.result,
+                Outcome::Error {
+                    error: Failure::Exhausted
+                }
+            );
+            assert!(overflow.native.is_none());
+            heads.borrow_mut().pop();
+            let full = query(&path, Command::Snapshot, 0).await.native.unwrap();
+            assert_eq!(full.outputs, *heads.borrow());
+
+            let applied = query(&path, Command::TestAction, 0).await;
+            assert!(matches!(applied.result, Outcome::Applied(_)));
+            let event = events.next().await.unwrap().unwrap();
+            assert!(matches!(event.result, Outcome::Delta(change) if change.state.revision == 1));
+            assert!(event.native.is_none());
             stop.send(()).unwrap();
         };
         let (result, ()) = timeout(Duration::from_secs(3), join(run, check))

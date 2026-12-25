@@ -69,9 +69,9 @@ impl Server {
 
     /// Drive a native session. Sample current state synchronously on this
     /// thread during each accepted, revision-matched snapshot query. The
-    /// callback must be nonblocking and return at most 64 pads with device,
-    /// connector, driver and fallback strings of at most 255 bytes. Sampling never
-    /// increments a revision or contributes events to subscription history.
+    /// callback must be nonblocking. Reports exceeding [`crate::native::MAX_OUTPUTS`]
+    /// heads, 64 pads or 255 bytes per string fail with `exhausted`. Sampling
+    /// never increments a revision or contributes to subscription history.
     pub async fn run_native(
         self,
         shutdown: impl Future<Output = ()>,
