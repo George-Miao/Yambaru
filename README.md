@@ -254,6 +254,8 @@ switches the active virtual terminal (VT). It requires Linux 5.3 or newer
 for pidfds. Save your work, leave one display connected and note your
 desktop's VT for recovery. Use a private machine with one local Wayland
 or X11 desktop for your user on `seat0`.
+Logind must allow the inactive local login to switch VTs. On minimal NixOS
+systems, enable polkit (`security.polkit.enable = true;`) for this check.
 The runner discovers that desktop, the spare login's VT, DRM driver and
 display. While armed, other processes under your account can request a switch
 through `$XDG_RUNTIME_DIR/yambaru-native-smoke.sock`. A locked, missing or
