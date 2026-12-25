@@ -14,6 +14,7 @@ use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, deleg
 use wayland_protocols::wp::linux_dmabuf::zv1::client::zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1;
 use wayland_protocols::wp::linux_explicit_synchronization::zv1::client::zwp_linux_explicit_synchronization_v1::ZwpLinuxExplicitSynchronizationV1;
 use wayland_protocols::wp::presentation_time::client::{wp_presentation, wp_presentation_feedback};
+use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel};
 use yambaru_harness::{ClientEvent, XdgClient};
 
 pub mod color;
@@ -42,6 +43,7 @@ pub enum Event {
     Discarded(u32),
     ImportFailed,
     Description(u32, Option<u32>),
+    Configured(u32),
 }
 
 #[derive(Default)]
@@ -88,6 +90,30 @@ impl Buffer {
 impl Drop for Buffer {
     fn drop(&mut self) {
         self.proxy.destroy();
+    }
+}
+
+pub struct Transient {
+    surface: wl_surface::WlSurface,
+    xdg: xdg_surface::XdgSurface,
+    role: xdg_toplevel::XdgToplevel,
+}
+
+impl Transient {
+    pub fn surface_id(&self) -> u32 {
+        self.surface.id().protocol_id()
+    }
+
+    pub fn detach(&self) {
+        self.role.set_parent(None);
+    }
+}
+
+impl Drop for Transient {
+    fn drop(&mut self) {
+        self.role.destroy();
+        self.xdg.destroy();
+        self.surface.destroy();
     }
 }
 
@@ -172,6 +198,25 @@ impl Client {
         self.window.surface().id().protocol_id()
     }
 
+    pub fn transient(&mut self, app: &str) -> Transient {
+        let qh = self.queue.handle();
+        let (shell, parent) = self.window.shell();
+        let surface = self
+            .state
+            .compositor
+            .as_ref()
+            .unwrap()
+            .create_surface(&qh, ());
+        let xdg = shell.get_xdg_surface(&surface, &qh, ());
+        let role = xdg.get_toplevel(&qh, ());
+        role.set_parent(Some(parent));
+        role.set_app_id(app.to_owned());
+        surface.commit();
+        self.queue.flush().unwrap();
+        self.expect(Event::Configured(xdg.id().protocol_id()));
+        Transient { surface, xdg, role }
+    }
+
     pub fn child(&self, x: i32, y: i32) -> Child {
         let qh = self.queue.handle();
         let surface = self
@@ -209,7 +254,14 @@ impl Client {
     }
 
     pub fn commit(&mut self, buffer: &Buffer, id: u32) {
-        let surface = self.window.surface();
+        self.commit_surface(self.window.surface(), buffer, id);
+    }
+
+    pub fn commit_transient(&self, transient: &Transient, buffer: &Buffer, id: u32) {
+        self.commit_surface(&transient.surface, buffer, id);
+    }
+
+    fn commit_surface(&self, surface: &wl_surface::WlSurface, buffer: &Buffer, id: u32) {
         let qh = self.queue.handle();
         surface.attach(Some(&buffer.proxy), 0, 0);
         surface.damage(0, 0, SIDE, SIDE);
@@ -430,6 +482,23 @@ impl Dispatch<wl_buffer::WlBuffer, u32> for State {
     }
 }
 
+impl Dispatch<xdg_surface::XdgSurface, ()> for State {
+    fn event(
+        state: &mut Self,
+        xdg: &xdg_surface::XdgSurface,
+        event: xdg_surface::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let xdg_surface::Event::Configure { serial } = event {
+            xdg.ack_configure(serial);
+            state.events.push(Event::Configured(xdg.id().protocol_id()));
+        }
+    }
+}
+
+delegate_noop!(State: ignore xdg_toplevel::XdgToplevel);
 delegate_noop!(State: wl_compositor::WlCompositor);
 delegate_noop!(State: wl_subcompositor::WlSubcompositor);
 delegate_noop!(State: wl_subsurface::WlSubsurface);

@@ -12,8 +12,8 @@ use rustix::process::{Pid, PidfdFlags, pidfd_open};
 use rustix::time::{ClockId, clock_gettime};
 use yambaru::{Driver, next};
 use yambaru_color::{Kind, Target as Display};
-use yambaru_render::Target;
-use yambaru_wayland::{FrameMetrics, Session, TestInput};
+use yambaru_render::{Target, effects::Program};
+use yambaru_wayland::{FrameMetrics, GraphicsConfig, Session, TestInput};
 
 use super::client::TIMEOUT;
 
@@ -133,6 +133,8 @@ enum Request {
     Fallback(Target),
     Mirror(usize, Display),
     Resolve(usize, Kind),
+    Protect(&'static str),
+    Capture,
     Metrics(usize),
     Automatic,
     Reset,
@@ -144,6 +146,7 @@ enum Reply {
     Ready,
     Frame(Target, [u8; 4]),
     Resolved(Target, Vec<u8>),
+    Captured(Vec<u8>),
     Applied(bool),
     Metrics(FrameMetrics),
 }
@@ -209,6 +212,17 @@ impl Host {
         ));
     }
 
+    pub fn protect(&self, app: &'static str) {
+        assert!(matches!(self.request(Request::Protect(app)), Reply::Ready));
+    }
+
+    pub fn capture(&self) -> Vec<u8> {
+        let Reply::Captured(pixels) = self.request(Request::Capture) else {
+            unreachable!()
+        };
+        pixels
+    }
+
     pub fn fallback(&self, target: Target) {
         assert!(matches!(
             self.request(Request::Fallback(target)),
@@ -263,6 +277,7 @@ async fn serve(
 ) {
     let mut session = setup();
     let mut resolve = None;
+    let mut capture = false;
     let mut sample = None;
     let mut timer = None;
     let mut automatic = None;
@@ -293,6 +308,13 @@ async fn serve(
             resolve = None;
             reply = Some(Reply::Resolved(target, pixels.to_vec()));
         }
+        if capture && let Some(result) = session.take_export() {
+            let export = result.unwrap();
+            assert_eq!((export.width, export.height), (640, 480));
+            assert_eq!(export.bgra.len(), 640 * 480 * 4);
+            capture = false;
+            reply = Some(Reply::Captured(export.bgra));
+        }
         if timer.is_some_and(|at| Instant::now() >= at) {
             timer = None;
             reply = Some(Reply::Ready);
@@ -318,6 +340,21 @@ async fn serve(
             Request::Resolve(id, kind) => {
                 resolve = Some((id, kind));
                 None
+            }
+            Request::Capture => {
+                session.capture_display(0).unwrap();
+                capture = true;
+                None
+            }
+            Request::Protect(app) => {
+                session
+                    .configure_graphics(GraphicsConfig {
+                        private_apps: vec![app.to_owned()],
+                        effect: Some(Program::bundled().unwrap()),
+                        ..Default::default()
+                    })
+                    .unwrap();
+                Some(Reply::Ready)
             }
             Request::Mirror(id, display) => {
                 session.mirror(id, display).unwrap();
