@@ -1,7 +1,9 @@
 [workspace]
 resolver = "3"
 members = [
+    "crates/yam",
     "crates/yambaru",
+    "crates/yambaru-ipc",
     "crates/yambaru-wayland",
     "tests/harness",
     "xtask",
