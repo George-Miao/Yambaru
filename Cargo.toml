@@ -4,6 +4,7 @@ members = [
     "crates/yam",
     "crates/yambaru",
     "crates/yambaru-ipc",
+    "crates/yambaru-render",
     "crates/yambaru-wayland",
     "tests/harness",
     "tests/wlcs",
