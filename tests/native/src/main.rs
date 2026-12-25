@@ -1,0 +1,202 @@
+//! Two independent Wayland clients, driven by a guest's line-oriented commands.
+//! The socket is explicit: never fall back to the caller's desktop.
+
+use std::env;
+use std::io;
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
+use wayland_client::backend::WaylandError;
+use yambaru_harness::XdgClient;
+
+use self::drag::Drag;
+use self::input::{Batch, Input, Mode, Request};
+use self::trace::{Client, Event, Trace};
+
+mod drag;
+mod input;
+mod trace;
+
+struct Peer {
+    xdg: XdgClient,
+    input: Input,
+    drag: Drag,
+}
+
+impl Peer {
+    fn map(socket: &Path, client: Client, trace: &mut Trace) -> io::Result<Self> {
+        let title = match client {
+            Client::A => "A",
+            Client::B => "B",
+        };
+        let mut xdg = XdgClient::connect(socket, title)?;
+        let mut input = Input::new(client);
+        let (drag, initial) = Drag::bind(client, &mut xdg, &mut input, trace)?;
+        let mut peer = Self { xdg, input, drag };
+        peer.apply(initial, trace)?;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        // Map in order. An XDG configure alone proves neither presentation
+        // nor that this connection can receive input from the guest seat.
+        while !peer.input.framed || !peer.input.focused {
+            let events = peer.xdg.dispatch_until(deadline)?;
+            let batch = peer.input.handle(events, trace)?;
+            peer.apply(batch, trace)?;
+        }
+        Ok(peer)
+    }
+
+    fn dispatch(&mut self, sync: bool, trace: &mut Trace) -> io::Result<()> {
+        let events = if sync {
+            self.xdg.roundtrip()?
+        } else {
+            self.xdg.dispatch_pending()?
+        };
+        let batch = self.input.handle(events, trace)?;
+        self.apply(batch, trace)
+    }
+
+    fn apply(&mut self, batch: Batch, trace: &mut Trace) -> io::Result<()> {
+        if let Some((width, height)) = batch.size {
+            self.xdg.commit(width, height)?;
+        }
+        if let Some(request) = batch.request {
+            let event = match request {
+                Request::Move(serial) => {
+                    self.xdg.request_move(serial)?;
+                    Event::Move { serial }
+                }
+                Request::Drag(serial) => {
+                    self.drag
+                        .start(&self.xdg, serial, self.input.mode == Mode::StaleDrag)?;
+                    Event::Drag { serial }
+                }
+            };
+            trace.emit(Client::A, event)?;
+        }
+        self.drag.dispatch(&self.xdg, trace)
+    }
+}
+
+struct Pair {
+    a: Peer,
+    b: Peer,
+    trace: Trace,
+}
+
+impl Pair {
+    fn command(&mut self, line: &[u8]) -> io::Result<bool> {
+        // A's request can cause an offer at B and B's response can cause a
+        // source event at A. Drain both queues at each bounded display sync.
+        self.a.dispatch(true, &mut self.trace)?;
+        self.b.dispatch(true, &mut self.trace)?;
+        self.a.dispatch(true, &mut self.trace)?;
+        if line == b"sync" {
+            self.trace.emit(None, Event::Synced)?;
+            return Ok(true);
+        }
+        self.a.drag.idle()?;
+        self.b.drag.idle()?;
+        let mode = match line {
+            b"observe" => Mode::Observe,
+            b"select" => Mode::Select,
+            b"move" => Mode::Move,
+            b"stale_move" => Mode::StaleMove,
+            b"drag" => Mode::Drag,
+            b"stale_drag" => Mode::StaleDrag,
+            b"quit" => return Ok(false),
+            _ => return Err(io::Error::other("unknown native client command")),
+        };
+        self.a.input.mode = mode;
+        self.trace.emit(None, Event::Mode { mode })?;
+        Ok(true)
+    }
+
+    fn run(&mut self) -> io::Result<()> {
+        let stdin = io::stdin();
+        let mut line = Vec::with_capacity(32);
+        loop {
+            self.a.dispatch(false, &mut self.trace)?;
+            self.b.dispatch(false, &mut self.trace)?;
+            let deadline = self
+                .a
+                .drag
+                .deadline()
+                .unwrap_or_else(|| Instant::now() + Duration::from_secs(120));
+            let remaining = deadline
+                .checked_duration_since(Instant::now())
+                .ok_or(io::ErrorKind::TimedOut)?;
+            let timeout = Timespec::try_from(remaining).map_err(io::Error::other)?;
+            let Some(a) = self.a.xdg.connection().prepare_read() else {
+                continue;
+            };
+            let Some(b) = self.b.xdg.connection().prepare_read() else {
+                continue;
+            };
+            let mut fds = [
+                PollFd::from_borrowed_fd(a.connection_fd(), PollFlags::IN),
+                PollFd::from_borrowed_fd(b.connection_fd(), PollFlags::IN),
+                PollFd::new(&stdin, PollFlags::IN),
+                PollFd::new(&stdin, PollFlags::empty()),
+            ];
+            let count = if let Some(pipe) = self.b.drag.reader() {
+                fds[3] = PollFd::new(pipe, PollFlags::IN);
+                4
+            } else {
+                3
+            };
+            match poll(&mut fds[..count], Some(&timeout)) {
+                Ok(0) => return Err(io::ErrorKind::TimedOut.into()),
+                Err(rustix::io::Errno::INTR) => continue,
+                Err(e) => return Err(e.into()),
+                Ok(_) => {}
+            }
+            let commands = !fds[2].revents().is_empty();
+            let readable = [!fds[0].revents().is_empty(), !fds[1].revents().is_empty()];
+            for (guard, ready) in [a, b].into_iter().zip(readable) {
+                if ready {
+                    match guard.read() {
+                        Ok(_) => {}
+                        Err(WaylandError::Io(e)) if e.kind() == io::ErrorKind::WouldBlock => {}
+                        Err(e) => return Err(io::Error::other(e)),
+                    }
+                }
+            }
+            if commands {
+                let mut chunk = [0; 64];
+                let n = rustix::io::read(&stdin, &mut chunk)?;
+                if n == 0 {
+                    return Err(io::Error::other("driver closed stdin before quit"));
+                }
+                for &byte in &chunk[..n] {
+                    if byte == b'\n' {
+                        if !self.command(&line)? {
+                            return Ok(());
+                        }
+                        line.clear();
+                    } else if line.len() < 32 {
+                        line.push(byte);
+                    } else {
+                        return Err(io::Error::other("oversized native client command"));
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn main() -> io::Result<()> {
+    let mut args = env::args_os().skip(1);
+    let usage = || io::Error::other("usage: yambaru-native-clients /absolute/socket");
+    let socket = args.next().ok_or_else(usage)?;
+    let socket = Path::new(&socket);
+    if !socket.is_absolute() || args.next().is_some() {
+        return Err(usage());
+    }
+    let mut trace = Trace::default();
+    let mut a = Peer::map(socket, Client::A, &mut trace)?;
+    let b = Peer::map(socket, Client::B, &mut trace)?;
+    a.dispatch(true, &mut trace)?;
+    trace.emit(None, Event::Ready)?;
+    Pair { a, b, trace }.run()
+}
