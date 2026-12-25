@@ -50,6 +50,19 @@ mod tests;
 
 const REFRESH: Duration = Duration::from_nanos(1_000_000_000 / 60);
 
+// Some sources latch readiness in poll rather than dispatch. A ready seat
+// batch or output must not prevent a later fence from observing its signal.
+fn any_ready(sources: impl IntoIterator<Item = Poll<io::Result<()>>>) -> Poll<io::Result<()>> {
+    let mut ready = Poll::Pending;
+    for source in sources {
+        if let Poll::Ready(result) = source {
+            result?;
+            ready = Poll::Ready(Ok(()));
+        }
+    }
+    ready
+}
+
 /// Destination for the same protocol, scene and input dispatcher.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Target {
@@ -207,23 +220,19 @@ impl Session {
 
     /// Poll without retaining a borrow of the session between driver turns.
     pub fn poll_ready(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        if let Some(native) = &self.native
-            && let Poll::Ready(result) = native.poll_ready(cx)
-        {
-            return Poll::Ready(result);
-        }
-        if let Some(gpu) = &self.gpu {
-            if let Poll::Ready(result) = self.state.buffers.poll_ready(cx) {
-                return Poll::Ready(result);
-            }
-            if let Poll::Ready(result) = gpu.poll_ready(cx) {
-                return Poll::Ready(result);
-            }
-        }
-        match self.server.poll_ready(cx) {
-            Poll::Pending if let Some(nested) = &self.nested => nested.host.poll_ready(cx),
-            result => result,
-        }
+        any_ready(
+            [
+                self.native.as_ref().map(|native| native.poll_ready(cx)),
+                self.gpu.as_ref().map(|gpu| gpu.poll_ready(cx)),
+                self.gpu.as_ref().map(|_| self.state.buffers.poll_ready(cx)),
+                Some(self.server.poll_ready(cx)),
+                self.nested
+                    .as_ref()
+                    .map(|nested| nested.host.poll_ready(cx)),
+            ]
+            .into_iter()
+            .flatten(),
+        )
     }
 
     /// Earliest pending frame. Idle outputs have no periodic wakeup.

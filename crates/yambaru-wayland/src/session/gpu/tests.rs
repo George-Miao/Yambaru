@@ -1,5 +1,8 @@
+use std::future::poll_fn;
 use std::io::Write;
 use std::os::fd::AsFd;
+use std::os::unix::net::UnixStream;
+use std::task::Poll;
 use std::time::Duration;
 
 use compio::runtime::Runtime;
@@ -13,7 +16,45 @@ use wayland_protocols::wp::viewporter::client::{wp_viewport, wp_viewporter};
 use wayland_server::ListeningSocket;
 use yambaru_render::{Renderer, Target};
 
-use super::super::{Session, TestInput, tests::attach};
+use super::super::{Session, TestInput, any_ready, presentation::Wake, tests::attach};
+
+#[test]
+fn continuous_input_and_retirement_do_not_starve_later_fences() {
+    Runtime::new().unwrap().block_on(async {
+        let (a, mut retiring) = UnixStream::pair().unwrap();
+        let (b, mut active) = UnixStream::pair().unwrap();
+        let watches = [Wake::new(a.as_fd()).unwrap(), Wake::new(b.as_fd()).unwrap()];
+        retiring.write_all(&[1]).unwrap();
+        let mut armed = false;
+        let mut ready = [false; 2];
+        let progress = poll_fn(|cx| {
+            let seat = std::iter::once(Poll::Ready(Ok(())));
+            let outputs = std::iter::once_with(|| {
+                any_ready(watches.iter().enumerate().map(|(id, wake)| {
+                    let poll = wake.poll_ready(cx);
+                    ready[id] = matches!(poll, Poll::Ready(Ok(())));
+                    poll
+                }))
+            });
+            assert!(matches!(
+                any_ready(seat.chain(outputs)),
+                Poll::Ready(Ok(()))
+            ));
+            if ready[0] && !armed {
+                assert!(!ready[1]);
+                active.write_all(&[2]).unwrap();
+                armed = true;
+            }
+            if ready[1] {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
+        });
+        timeout(Duration::from_secs(2), progress).await.unwrap();
+        assert_eq!(ready, [true, true]);
+    });
+}
 
 #[derive(Default)]
 struct Client {

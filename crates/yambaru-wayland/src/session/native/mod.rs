@@ -202,13 +202,12 @@ impl Drop for Session {
 
 impl Native {
     pub(super) fn poll_ready(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        if let Poll::Ready(result) = self.display.poll_ready(cx) {
-            return Poll::Ready(result);
-        }
-        if let Some(input) = &self.input {
-            return input.poll_ready(cx);
-        }
-        Poll::Pending
+        super::any_ready([
+            self.display.poll_ready(cx),
+            self.input
+                .as_ref()
+                .map_or(Poll::Pending, |input| input.poll_ready(cx)),
+        ])
     }
 
     pub(super) fn dispatch(

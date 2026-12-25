@@ -124,16 +124,11 @@ impl Pipeline {
     }
 
     pub fn poll_ready(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        for queue in self
+        let queues = self
             .retiring
             .iter()
-            .chain(self.heads.iter().map(|head| &head.queue))
-        {
-            if let Poll::Ready(result) = queue.poll_ready(cx) {
-                return Poll::Ready(result);
-            }
-        }
-        Poll::Pending
+            .chain(self.heads.iter().map(|head| &head.queue));
+        super::any_ready(queues.map(|queue| queue.poll_ready(cx)))
     }
 
     pub fn dispatch(
