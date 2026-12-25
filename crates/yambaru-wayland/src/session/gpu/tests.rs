@@ -22,6 +22,8 @@ use yambaru_render::{Renderer, Target};
 
 use super::super::{Session, TestInput, any_ready, presentation::Wake, tests::attach};
 
+mod export;
+
 #[test]
 fn continuous_input_and_retirement_do_not_starve_later_fences() {
     Runtime::new().unwrap().block_on(async {

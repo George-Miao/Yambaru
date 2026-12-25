@@ -180,6 +180,40 @@ fn failed_submission_and_late_commit_preserve_the_presented_scene() {
 }
 
 #[test]
+fn rejected_software_flip_keeps_visible_input_and_releases_callbacks_only_on_replug() {
+    let mut f = Fixture::new();
+    f.commit(1, 0);
+    f.submit(1, 10);
+    assert!(f.session.state.flipped(1, 10, 10));
+    assert_eq!(f.done(), [1]);
+    f.commit(2, 48);
+    f.submit(1, 11);
+    let state = &mut f.session.state;
+    state.output(1, (96, 0).into(), 1.0, (96, 64));
+    state.submitted(1, 2, 12, Ok(true)).unwrap();
+    assert!(!state.discard_scanout(1, 10));
+    assert!(!state.discard_scanout(2, 11));
+    assert!(state.discard_scanout(1, 11));
+    assert!(!state.discard_scanout(1, 11));
+    assert!(state.head(HEAD).queued.key.is_none());
+    assert!(state.head(HEAD).queued.layers.is_empty());
+    assert!(!state.flipped(1, 11, 11));
+    assert!(state.flipped(2, 12, 12));
+    assert!(state.pointer.current_focus().is_some());
+    assert_eq!(f.done(), []);
+
+    f.session.state.remove_output(1);
+    f.session.state.retire_scanout(HEAD);
+    f.session.state.output(HEAD, (0, 0).into(), 1.0, (96, 64));
+    f.submit(3, 13);
+    assert!(!f.session.state.discard_scanout(1, 11));
+    assert!(f.session.state.flipped(3, 13, 13));
+    f.session.state.enter_scanout();
+    assert!(f.session.state.pointer.current_focus().is_none());
+    assert_eq!(f.done(), [2]);
+}
+
+#[test]
 fn unplug_cancels_grabs_and_replug_retires_callbacks_on_the_new_flip() {
     let mut f = Fixture::new();
     let focus = f.session.state.focus_id().unwrap();

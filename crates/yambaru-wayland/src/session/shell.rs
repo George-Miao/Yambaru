@@ -21,6 +21,7 @@ use smithay::wayland::fractional_scale::{FractionalScaleHandler, with_fractional
 use smithay::wayland::output::OutputHandler;
 use smithay::wayland::shell::xdg::{
     Configure, PopupSurface, PositionerState, ToplevelSurface, XdgShellHandler, XdgShellState,
+    XdgToplevelSurfaceData,
 };
 use smithay::wayland::shm::{ShmHandler, ShmState};
 use smithay::{delegate_fractional_scale, delegate_output, delegate_shm, delegate_viewporter};
@@ -39,6 +40,20 @@ fn identity(window: &Window) -> &Identity {
 
 fn top(window: &Window) -> &ToplevelSurface {
     window.toplevel().expect("only Wayland windows are mapped")
+}
+
+// Smithay records set_parent directly on the role. Keep that authoritative
+// link up to date for both future protocol requests and capture ancestry.
+fn edit_parent<T>(surface: &WlSurface, edit: impl FnOnce(&mut Option<WlSurface>) -> T) -> T {
+    with_states(surface, |data| {
+        let mut role = data
+            .data_map
+            .get::<XdgToplevelSurfaceData>()
+            .unwrap()
+            .lock()
+            .unwrap();
+        edit(&mut role.parent)
+    })
 }
 
 impl State {
@@ -94,6 +109,17 @@ impl State {
     }
 
     fn unmap(&mut self, window: &Window) {
+        // xdg_toplevel.set_parent promotes direct children on unmap and
+        // role destruction. Remapping must not recreate the old hierarchy.
+        let root = top(window).wl_surface();
+        let parent = edit_parent(root, Option::take);
+        for (child, _) in &self.windows {
+            edit_parent(top(child).wl_surface(), |link| {
+                if link.as_ref() == Some(root) {
+                    link.clone_from(&parent);
+                }
+            });
+        }
         let focused = self.focused() == Some(window);
         self.retire_press(top(window).wl_surface());
         self.clear_resize(window);
@@ -343,6 +369,14 @@ impl XdgShellHandler for State {
             placed: Cell::new(false),
         });
         self.windows.push((window, origin));
+    }
+
+    fn parent_changed(&mut self, surface: ToplevelSurface) {
+        // A clipped or off-output ancestor is still mapped. A role awaiting
+        // its first buffer is not, so assigning it is equivalent to null.
+        if surface.parent().is_some_and(|parent| !mapped(&parent)) {
+            edit_parent(surface.wl_surface(), |parent| *parent = None);
+        }
     }
 
     fn move_request(&mut self, surface: ToplevelSurface, seat: WlSeat, serial: Serial) {

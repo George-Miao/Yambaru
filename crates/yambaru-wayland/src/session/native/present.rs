@@ -80,6 +80,18 @@ impl State {
         result
     }
 
+    pub(super) fn discard_scanout(&mut self, generation: u64, frame: u64) -> bool {
+        let Some(head) = self
+            .heads
+            .iter_mut()
+            .find(|head| head.queued.key == Some((generation, frame)))
+        else {
+            return false;
+        };
+        head.queued.discard();
+        true
+    }
+
     pub(in super::super) fn rehome_scanouts(&mut self) {
         let Some(bounds) = self
             .space

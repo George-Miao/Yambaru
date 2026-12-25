@@ -1,0 +1,251 @@
+//! A separate, request-only destination. The display's accepted frame, input
+//! snapshot, callback watermarks and presentation requests are never consumed.
+
+use std::io;
+use std::time::Instant;
+
+use yambaru_render::{Error, Frame, Target, Texture, lease};
+
+use super::{Head, Pipeline, Queue, Session, State};
+
+/// Top-down opaque SDR pixels. The caller owns file encoding and delivery.
+pub struct Export {
+    pub width: u32,
+    pub height: u32,
+    pub bgra: Vec<u8>,
+}
+
+impl Export {
+    fn read(frame: &Frame) -> io::Result<Self> {
+        let [width, height] = frame.size();
+        let bytes = frame
+            .xrgb8888()
+            .map_err(io::Error::other)?
+            .ok_or_else(|| io::Error::other("missing completed SDR resolve"))?;
+        Ok(Self {
+            width,
+            height,
+            bgra: bytes.to_vec(),
+        })
+    }
+}
+
+pub(super) enum Capture {
+    Idle,
+    Pending(Box<Job>),
+    Ready(usize, io::Result<Export>),
+}
+
+pub(super) struct Job {
+    source: usize,
+    queue: Queue,
+    retry: Option<Instant>,
+}
+
+impl Job {
+    fn dispatch(
+        &mut self,
+        state: &mut State,
+        head: &mut Head,
+        cursor: &Texture,
+        clock: Option<f32>,
+    ) -> io::Result<Option<Export>> {
+        let now = Instant::now();
+        if self.retry.is_some_and(|at| now < at) {
+            return Ok(None);
+        }
+        if let Some((target, deadline)) = self.queue.due(now) {
+            self.retry = None;
+            let frame = match head.capture(state, target, deadline, cursor, clock) {
+                Ok(frame) => frame,
+                Err(Error::Busy) => {
+                    self.retry = Some(now + head.refresh);
+                    return Ok(None);
+                }
+                Err(error) => return Err(io::Error::other(error)),
+            };
+            self.queue.submit(frame, Vec::new())?;
+        }
+        let mut export = None;
+        self.queue.dispatch(Instant::now(), |frame| {
+            export = Some(Export::read(frame)?);
+            Ok(true)
+        })?;
+        Ok(export)
+    }
+}
+
+impl Capture {
+    pub fn queue(&self) -> Option<&Queue> {
+        match self {
+            Self::Pending(job) => Some(&job.queue),
+            _ => None,
+        }
+    }
+
+    pub fn deadline(&self) -> Option<Instant> {
+        match self {
+            Self::Pending(job) => job.retry.or_else(|| job.queue.deadline()),
+            _ => None,
+        }
+    }
+
+    fn source(&self) -> Option<usize> {
+        match self {
+            Self::Pending(job) => Some(job.source),
+            Self::Ready(id, _) => Some(*id),
+            Self::Idle => None,
+        }
+    }
+}
+
+impl Pipeline {
+    fn request(&mut self, id: usize) -> io::Result<()> {
+        if !matches!(self.capture, Capture::Idle) {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        let head = self
+            .heads
+            .iter()
+            .find(|head| head.id == id && !head.stopped)
+            .ok_or(io::ErrorKind::NotFound)?;
+        if head.presented.is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "output has not presented yet",
+            ));
+        }
+        self.revision += 1;
+        let mut queue = Queue::new(
+            lease::Output {
+                epoch: self.epoch,
+                connector: id as u64,
+                generation: head.generation,
+            },
+            head.refresh,
+        );
+        queue.schedule(
+            Target {
+                epoch: self.epoch,
+                output: id as u64,
+                generation: head.generation,
+                frame: self.revision,
+                revision: self.revision,
+            },
+            Instant::now(),
+        )?;
+        self.capture = Capture::Pending(Box::new(Job {
+            source: id,
+            queue,
+            retry: None,
+        }));
+        Ok(())
+    }
+
+    fn complete(&mut self, id: usize, result: io::Result<Export>) {
+        let old = std::mem::replace(&mut self.capture, Capture::Ready(id, result));
+        if let Capture::Pending(job) = old {
+            self.disconnect(job.queue);
+        }
+    }
+
+    pub(in super::super) fn revoke(&mut self, source: Option<usize>) {
+        if let Some(id) = self.capture.source()
+            && source.is_none_or(|source| source == id)
+        {
+            self.complete(
+                id,
+                Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "SDR export revoked",
+                )),
+            );
+        }
+    }
+
+    pub(super) fn capture(&mut self, state: &mut State, clock: Option<f32>) -> io::Result<()> {
+        let Capture::Pending(job) = &mut self.capture else {
+            return Ok(());
+        };
+        let id = job.source;
+        let Some(head) = self
+            .heads
+            .iter_mut()
+            .find(|head| head.id == id && !head.stopped)
+        else {
+            self.revoke(Some(id));
+            return Ok(());
+        };
+        let result = job.dispatch(state, head, &self.cursor, clock);
+        match result {
+            Ok(None) => return Ok(()),
+            Ok(Some(export)) => self.complete(id, Ok(export)),
+            Err(error) => {
+                let lost = error
+                    .get_ref()
+                    .and_then(|e| e.downcast_ref::<Error>())
+                    .is_some_and(Error::is_device_lost);
+                self.complete(id, Err(error));
+                if lost {
+                    return Err(io::Error::other("device lost during SDR export"));
+                }
+            }
+        }
+        state
+            .buffers
+            .renderer()
+            .retire()
+            .map_err(io::Error::other)?;
+        Ok(())
+    }
+
+    pub(in super::super) fn export_ready(&self) -> bool {
+        matches!(self.capture, Capture::Ready(..))
+    }
+}
+
+impl Session {
+    /// Current exportable generation, independent of queue availability.
+    /// Check again before publishing a result encoded off the session thread.
+    pub fn export_generation(&self, connector: &str) -> io::Result<u64> {
+        if self.gpu.is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "SDR export requires a GPU session",
+            ));
+        }
+        let native = self.native.as_deref().ok_or(io::ErrorKind::Unsupported)?;
+        native.export_source(connector)
+    }
+
+    /// Admit at most one explicit capture of the named, live generation.
+    pub fn request_export(&mut self, connector: &str) -> io::Result<()> {
+        let generation = self.export_generation(connector)?;
+        self.gpu.as_mut().unwrap().request(generation as usize)
+    }
+
+    /// Consume the one-shot result, including revocation or rendering errors.
+    pub fn take_export(&mut self) -> Option<io::Result<Export>> {
+        let gpu = self.gpu.as_mut()?;
+        if !gpu.export_ready() {
+            return None;
+        }
+        let Capture::Ready(_, result) = std::mem::replace(&mut gpu.capture, Capture::Idle) else {
+            unreachable!()
+        };
+        Some(result)
+    }
+}
+
+#[cfg(feature = "test-input")]
+impl Session {
+    pub(in super::super) fn fixture_export(&mut self, id: usize) -> io::Result<()> {
+        if self.native.is_some() {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        self.gpu
+            .as_mut()
+            .ok_or(io::ErrorKind::Unsupported)?
+            .request(id)
+    }
+}

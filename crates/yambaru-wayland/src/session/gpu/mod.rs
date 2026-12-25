@@ -18,8 +18,13 @@ use super::native::Native;
 use super::presentation::{self, Queue, Stamp};
 use super::{Session, State, buffer, color};
 
+mod export;
 mod membership;
 mod plan;
+mod privacy;
+
+use export::Capture;
+pub use export::Export;
 #[cfg(all(test, feature = "test-input"))]
 mod tests;
 #[cfg(feature = "test-input")]
@@ -34,6 +39,7 @@ pub(super) struct Pipeline {
     cursor: Texture,
     heads: Vec<Head>,
     retiring: Vec<Queue>,
+    capture: Capture,
 }
 
 struct Head {
@@ -54,24 +60,6 @@ struct Head {
 }
 
 impl Head {
-    // Only between submissions. A successful flip publishes the old encoding
-    // before the next one is scheduled; a rejection publishes nothing.
-    fn retarget(&mut self, state: &mut State, next: Option<Destination>) {
-        if next == Some(self.destination) {
-            return;
-        }
-        debug_assert!(self.queue.submitted().is_none());
-        self.retry = None;
-        self.image = None;
-        if let Some(next) = next {
-            self.destination = next;
-            state.dirty = true;
-        } else {
-            self.queue.disconnect();
-            self.stopped = true;
-        }
-    }
-
     fn reject(&mut self, state: &mut State, target: Target) {
         self.queue.failed(target);
         state.head(self.id).queued.discard();
@@ -84,9 +72,12 @@ impl Head {
 impl Pipeline {
     pub fn new(
         state: &mut State,
-        renderer: Renderer,
+        mut renderer: Renderer,
         device: Option<Rc<OwnedFd>>,
     ) -> io::Result<Box<Self>> {
+        if let Some(program) = &state.graphics.effect {
+            renderer.install(program).map_err(io::Error::other)?;
+        }
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let epoch = NEXT.fetch_add(1, Ordering::Relaxed);
         let cursor = renderer
@@ -110,6 +101,7 @@ impl Pipeline {
             cursor,
             heads: Vec::new(),
             retiring: Vec::new(),
+            capture: Capture::Idle,
         }))
     }
 
@@ -145,8 +137,29 @@ impl Pipeline {
     }
 
     pub fn retarget(&mut self, state: &mut State, id: usize, next: Option<Destination>) {
-        if let Some(head) = self.heads.iter_mut().find(|head| head.id == id) {
-            head.retarget(state, next);
+        if let Some(index) = self.heads.iter().position(|head| head.id == id) {
+            self.retarget_at(state, index, next);
+        }
+    }
+
+    // All KMS transition paths converge here between submissions. A parked
+    // head still owns its last hit scene, but no longer authorizes any export.
+    fn retarget_at(&mut self, state: &mut State, index: usize, next: Option<Destination>) {
+        let head = &mut self.heads[index];
+        if next == Some(head.destination) {
+            return;
+        }
+        debug_assert!(head.queue.submitted().is_none());
+        head.retry = None;
+        head.image = None;
+        if let Some(next) = next {
+            head.destination = next;
+            state.dirty = true;
+        } else {
+            head.queue.disconnect();
+            head.stopped = true;
+            let id = head.id;
+            self.revoke(Some(id));
         }
     }
 
@@ -162,7 +175,24 @@ impl Pipeline {
             return false;
         };
         head.reject(state, target);
+        // A failed readback invalidates the current signal, even when a
+        // successful SDR restore may later make the same connector usable.
+        self.revoke(Some(output as usize));
         true
+    }
+
+    pub fn invalidate(&mut self, state: &mut State) {
+        for head in &mut self.heads {
+            head.image = None;
+        }
+        state.dirty = true;
+    }
+
+    fn disconnect(&mut self, mut queue: Queue) {
+        queue.disconnect();
+        if !queue.is_idle() {
+            self.retiring.push(queue);
+        }
     }
 
     pub fn remove(&mut self, id: usize) {
@@ -170,11 +200,8 @@ impl Pipeline {
             let head = self.heads.remove(index);
             head.members.leave(&self.heads);
             color::output(&head.output, None);
-            let mut queue = head.queue;
-            queue.disconnect();
-            if !queue.is_idle() {
-                self.retiring.push(queue);
-            }
+            self.revoke(Some(id));
+            self.disconnect(head.queue);
         }
     }
 
@@ -183,6 +210,7 @@ impl Pipeline {
             .iter()
             .filter_map(|head| head.retry.or_else(|| head.queue.deadline()))
             .chain(self.retiring.iter().filter_map(Queue::deadline))
+            .chain(self.capture.deadline())
             .min()
     }
 
@@ -190,7 +218,8 @@ impl Pipeline {
         let queues = self
             .retiring
             .iter()
-            .chain(self.heads.iter().map(|head| &head.queue));
+            .chain(self.heads.iter().map(|head| &head.queue))
+            .chain(self.capture.queue());
         super::any_ready(queues.map(|queue| queue.poll_ready(cx)))
     }
 
@@ -200,6 +229,7 @@ impl Pipeline {
         mut native: Option<&mut Native>,
     ) -> io::Result<()> {
         self.retire(state.buffers.renderer())?;
+        let clock = state.effect_clock();
         if std::mem::take(&mut state.dirty) {
             state.refresh();
             self.revision += 1;
@@ -217,7 +247,8 @@ impl Pipeline {
                 )?;
             }
         }
-        for head in &mut self.heads {
+        for index in 0..self.heads.len() {
+            let head = &mut self.heads[index];
             let now = Instant::now();
             if let Some(target) = state.head(head.id).queued.revoked() {
                 head.queue.failed(target);
@@ -228,7 +259,7 @@ impl Pipeline {
             }
             if let Some((target, at)) = head.queue.due(now) {
                 head.retry = None;
-                match head.compose(state, target, at, &self.cursor) {
+                match head.compose(state, target, at, &self.cursor, clock) {
                     Ok(()) => (),
                     Err(Error::Busy) => {
                         // No slot was admitted. Keep the unsent plan eligible
@@ -242,7 +273,8 @@ impl Pipeline {
                             && let Some(native) = native.as_deref_mut()
                         {
                             head.reject(state, target);
-                            head.retarget(state, native.reject_hdr(head.id)?);
+                            let next = native.reject_hdr(head.id)?;
+                            self.retarget_at(state, index, next);
                             continue;
                         }
                         return Err(io::Error::other(error));
@@ -274,7 +306,8 @@ impl Pipeline {
                 .map_err(io::Error::other)?;
             if let Some((target, next)) = repaint {
                 head.reject(state, target);
-                head.retarget(state, next);
+                self.retarget_at(state, index, next);
+                continue;
             }
             if let Some(target) = result? {
                 let queued = &mut state.head(head.id).queued;
@@ -285,7 +318,7 @@ impl Pipeline {
                     .submitted(head.queue.submitted_frame().unwrap())?;
             }
         }
-        Ok(())
+        self.capture(state, clock)
     }
 
     fn retire(&mut self, renderer: &mut Renderer) -> io::Result<()> {
@@ -332,6 +365,12 @@ impl Pipeline {
         );
         if published {
             membership::flipped(&mut self.heads, index);
+            if state.animating() {
+                // Rearm this head at its own refresh cadence. A sibling's
+                // flip cannot drive an unchanged frame on this head.
+                self.heads[index].image = None;
+                state.dirty = true;
+            }
         }
         published
     }
@@ -397,13 +436,17 @@ impl Session {
     }
 
     pub(super) fn fixture_target(&mut self, id: usize, target: Destination) -> io::Result<()> {
-        if self.native.is_some() || target.kind() == yambaru_color::Kind::Capture {
+        if self.native.is_some()
+            || target.kind() == yambaru_color::Kind::Capture
+            || Destination::capture(target.white()).is_err()
+        {
             return Err(io::ErrorKind::InvalidInput.into());
         }
-        let head = self
-            .gpu
-            .as_mut()
-            .and_then(|gpu| gpu.heads.iter_mut().find(|head| head.id == id))
+        let gpu = self.gpu.as_mut().ok_or(io::ErrorKind::NotFound)?;
+        let index = gpu
+            .heads
+            .iter()
+            .position(|head| head.id == id)
             .ok_or(io::ErrorKind::NotFound)?;
         let queued = &self.state.head(id).queued;
         if queued.key.is_some() || queued.rendering.is_some() {
@@ -414,7 +457,7 @@ impl Session {
         {
             return Err(io::ErrorKind::Unsupported.into());
         }
-        head.retarget(&mut self.state, Some(target));
+        gpu.retarget_at(&mut self.state, index, Some(target));
         Ok(())
     }
 
