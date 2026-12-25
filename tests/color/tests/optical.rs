@@ -1,3 +1,4 @@
+mod gpu;
 mod oracle;
 
 use oracle::{Alpha, Destination, Light, Source, WHITE, pq_code, pq_nits};
