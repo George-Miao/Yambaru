@@ -9,7 +9,7 @@ let
 in
 pkgs.devshell.mkShell {
   name = "yambaru";
-  packages = deps.buildTools ++ [
+  packages = deps.buildTools ++ deps.testTools ++ [
     pkgs.rustc
     pkgs.cargo
     pkgs.rustfmt
@@ -23,11 +23,18 @@ pkgs.devshell.mkShell {
     pkgs.vulkan-validation-layers
     pkgs.xwayland
     pkgs.pipewire
-    pkgs.foot
     pkgs.qemu
   ];
 
   env = [
+    {
+      name = "YAMBARU_TEST_FONTS";
+      value = "${deps.testFonts}";
+    }
+    {
+      name = "YAMBARU_LAVAPIPE";
+      value = deps.lavapipe;
+    }
     {
       name = "PATH";
       prefix = "${pkgs.wlcs}/libexec/wlcs";
