@@ -3,3 +3,14 @@ name = "yambaru-wayland"
 version = "0.1.0"
 edition = "2024"
 publish = false
+
+[dependencies]
+compio = { version = "0.19.2", features = ["async-fd", "polling"] }
+rustix = { version = "1", features = ["process"] }
+smithay = { version = "0.7.1", default-features = false, features = ["desktop", "renderer_pixman", "wayland_frontend"] }
+
+[dev-dependencies]
+compio = { version = "0.19.2", features = ["time"] }
+tempfile = "3"
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client"] }
