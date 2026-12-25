@@ -3,7 +3,7 @@ use std::io::{self, ErrorKind, Read as _, Write};
 use std::os::unix::net::UnixStream;
 use std::rc::Rc;
 
-use yambaru_render::lease::{Commit, Flip, Lease, Output, Scanout, Timeline};
+use yambaru_render::lease::{Commit, Flip, Lease, Output, Scanout, SyncFile, Timeline};
 
 const COMMIT: Commit = Commit {
     epoch: 7,
@@ -245,6 +245,19 @@ fn rejected_submission_drops_only_its_reservation() -> io::Result<()> {
     releases.expect(&[]);
     drop(gpu);
     releases.expect(&[stale]);
+    Ok(())
+}
+
+#[test]
+fn explicit_import_rejects_non_fences_before_a_buffer_is_attached() -> io::Result<()> {
+    let (receiver, producer) = UnixStream::pair()?;
+    assert!(SyncFile::import(receiver.try_clone()?.into()).is_err());
+    producer.shutdown(std::net::Shutdown::Write)?;
+    assert!(SyncFile::import(receiver.into()).is_err());
+
+    let (receiver, mut producer) = UnixStream::pair()?;
+    producer.write_all(&[1])?;
+    assert!(SyncFile::import(receiver.into()).is_err());
     Ok(())
 }
 

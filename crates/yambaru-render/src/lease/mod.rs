@@ -24,6 +24,19 @@ pub struct Commit {
     pub serial: u64,
 }
 
+/// A validated acquire fence for the next DMA-BUF attachment. Dropping the
+/// pending value cancels it without taking on any buffer release obligation.
+#[derive(Debug)]
+pub struct SyncFile(Acquire);
+
+impl SyncFile {
+    /// Validate the client descriptor at request time, before a commit exists.
+    /// An unsignaled fence is valid; only [`Lease::read`] grants access.
+    pub fn import(fd: OwnedFd) -> io::Result<Self> {
+        Acquire::sync_file(fd).map(Self)
+    }
+}
+
 /// Sole authority to start reads. Failed construction never takes over the
 /// release obligation. Once admitted, even an unread commit reports once.
 #[derive(Debug)]
@@ -91,6 +104,20 @@ impl Lease {
         Ok(Self::new(commit, Some(dmabuf), acquire, move |id| {
             report(id, Ok(()))
         }))
+    }
+
+    /// Latch a validated acquire fence without requiring a DRM device. Report
+    /// immediate release only once no consumer can still access the DMA-BUF,
+    /// including when supersession cancels a pending acquire before any read.
+    pub fn explicit(
+        commit: Commit,
+        dmabuf: OwnedFd,
+        acquire: SyncFile,
+        report: impl FnOnce(Commit, io::Result<()>) + 'static,
+    ) -> Self {
+        Self::new(commit, Some(dmabuf), acquire.0, move |id| {
+            report(id, Ok(()))
+        })
     }
 
     /// Latch both points of a linux-drm-syncobj commit. Use the same imported

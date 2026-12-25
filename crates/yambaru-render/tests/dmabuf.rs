@@ -6,7 +6,7 @@ use std::rc::Rc;
 use std::thread;
 use std::time::Instant;
 
-use yambaru_render::lease::{Commit, Lease, Read};
+use yambaru_render::lease::{Commit, Lease, Read, SyncFile};
 use yambaru_render::{Error, Format, Layout, Renderer};
 
 const LINEAR: u64 = 0;
@@ -76,6 +76,44 @@ fn acquire(fd: &OwnedFd, serial: u64, releases: &Rc<Cell<u64>>) -> Read {
     })
     .unwrap();
     lease.read(id).unwrap()
+}
+
+#[test]
+#[ignore = "requires /dev/udmabuf"]
+fn explicit_acquire_releases_after_last_read_without_a_drm_device() {
+    let (_, fd) = buffer(8192);
+    let producer = Commit {
+        epoch: 1,
+        surface: 7,
+        generation: 1,
+        serial: 1,
+    };
+    // Obtain a real signaled sync_file by exporting the idle reservation.
+    let source = Lease::implicit(producer, fd.try_clone().unwrap(), |_, r| r.unwrap()).unwrap();
+    let fence = source.acquire_fd().unwrap().try_clone_to_owned().unwrap();
+    drop(source);
+    let pending = SyncFile::import(fence).unwrap();
+    let id = Commit {
+        serial: 2,
+        ..producer
+    };
+    let count = Rc::new(Cell::new(0));
+    let releases = count.clone();
+    let raw = fd.as_raw_fd();
+    let lease = Lease::explicit(id, fd, pending, move |commit, result| {
+        result.unwrap();
+        assert_eq!(commit, id);
+        releases.set(releases.get() + 1);
+    });
+    assert!(lease.read(producer).is_err());
+    let gpu = lease.read(id).unwrap();
+    let capture = lease.read(id).unwrap();
+    let scanout = gpu.clone();
+    drop((lease, gpu, capture));
+    assert_eq!(count.get(), 0);
+    assert_eq!(scanout.dmabuf().unwrap().as_raw_fd(), raw);
+    drop(scanout);
+    assert_eq!(count.get(), 1);
 }
 
 #[test]
