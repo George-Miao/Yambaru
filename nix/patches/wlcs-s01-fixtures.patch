@@ -1,0 +1,53 @@
+WLCS v1.8.1 (https://github.com/canonical/wlcs/tree/v1.8.1/tests):
+ - Position the pointer over two overlapping siblings. The sibling on top
+   must receive input, not neither sibling.
+ - Truncate the SHM file even with NDEBUG. A failed truncate fails the test.
+ - Follow xdg_surface's empty initial commit and configure/ack sequence for
+   the stable popup parent. Request its frame on the actual buffer commit.
+
+diff --git a/tests/subsurfaces.cpp b/tests/subsurfaces.cpp
+--- a/tests/subsurfaces.cpp
++++ b/tests/subsurfaces.cpp
+@@ -398,3 +398,3 @@ TEST_P(SubsurfaceTest, place_below_simple)
+-    ASSERT_THAT(input_device->focused_window(), Ne((wl_surface*)subsurface))
++    ASSERT_THAT(input_device->focused_window(), Eq((wl_surface*)subsurface))
+         << "wrong surface/subsurface on top";
+ }
+@@ -416,3 +416,3 @@ TEST_P(SubsurfaceTest, place_above_simple)
+-    ASSERT_THAT(input_device->focused_window(), Ne((wl_surface*)subsurface))
++    ASSERT_THAT(input_device->focused_window(), Eq((wl_surface*)subsurface))
+         << "wrong surface/subsurface on top";
+ }
+diff --git a/tests/test_bad_buffer.cpp b/tests/test_bad_buffer.cpp
+--- a/tests/test_bad_buffer.cpp
++++ b/tests/test_bad_buffer.cpp
+@@ -62 +62 @@ create_bad_shm_buffer(wlcs::Client& client, int width, int height)
+-	assert(ftruncate(fd, 12) == 0);
++	EXPECT_EQ(ftruncate(fd, 12), 0);
+diff --git a/tests/xdg_popup.cpp b/tests/xdg_popup.cpp
+--- a/tests/xdg_popup.cpp
++++ b/tests/xdg_popup.cpp
+@@ -188,3 +188,2 @@ class XdgPopupManagerBase
+     {
+-        surface.add_frame_callback([this](auto) { surface_rendered = true; });
+     }
+@@ -195,2 +194,3 @@ void wait_for_frame_to_render()
+     {
++        surface.add_frame_callback([this](auto) { surface_rendered = true; });
+         surface.attach_buffer(window_width, window_height);
+@@ -267,4 +267,11 @@ class XdgPopupStableManager : public XdgPopupManagerBase
+           parent{&*xdg_shell_surface}
+     {
++        ON_CALL(*parent, configure).WillByDefault([this](uint32_t serial)
++            {
++                xdg_surface_ack_configure(*parent, serial);
++                parent_configured = true;
++            });
++        wl_surface_commit(surface);
++        client->dispatch_until([this]() { return parent_configured; });
+         wait_for_frame_to_render();
+     }
+@@ -381,2 +388,3 @@ class XdgPopupStableManager : public XdgPopupManagerBase
+     std::optional<wlcs::XdgToplevelStable> toplevel;
++    bool parent_configured{false};
+     wlcs::XdgSurfaceStable* const parent;
