@@ -73,7 +73,7 @@ fn readback(mode: &Modeset, peak: Option<u16>, expected: &[u64; 21]) -> io::Resu
 #[test]
 fn pq10_and_both_enospc_paths_submit_whole_verified_frames() {
     for failure in [None, Some(SignalFailure::Test), Some(SignalFailure::Commit)] {
-        let mut mode = Modeset::panel();
+        let mut mode = crate::modeset::tests::panel();
         let id = OutputId::next();
         let crtc = mode.route.crtc;
         let mut flips = Flips {

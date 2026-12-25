@@ -31,26 +31,71 @@ impl<H: ResourceHandle> Properties<H> {
             .iter()
             .find(|(info, _)| info.name().to_bytes() == name.as_bytes())
     }
+}
+
+// Discovery supplies property identifiers and capabilities, never a request.
+// The same builder owns each property name, its object, and its value.
+trait Object<H: ResourceHandle> {
+    fn handle(&self) -> H;
+    fn lookup(&self, name: &str) -> Option<Field>;
 
     fn set(&self, req: &mut AtomicModeReq, name: &str, value: u64) -> io::Result<property::Handle> {
-        let (info, _) = self.get(name).ok_or_else(|| {
+        let field = self.required(name)?;
+        req.add_raw_property(self.handle().into(), field, value);
+        Ok(field)
+    }
+
+    fn required(&self, name: &str) -> io::Result<property::Handle> {
+        self.lookup(name).map(|field| field.id).ok_or_else(|| {
             io::Error::new(io::ErrorKind::Unsupported, format!("missing DRM {name}"))
-        })?;
-        req.add_raw_property(self.object.into(), info.handle(), value);
-        Ok(info.handle())
+        })
     }
 
     fn add(&self, req: &mut Request, name: &str, value: u64) -> io::Result<usize> {
-        let (info, _) = self.get(name).ok_or_else(|| {
-            io::Error::new(io::ErrorKind::Unsupported, format!("missing DRM {name}"))
-        })?;
-        Ok(req.add(self.object.into(), info.handle(), value))
+        Ok(req.add(self.handle().into(), self.required(name)?, value))
     }
 
     fn optional(&self, req: &mut Request, name: &str, value: u64) -> Option<usize> {
-        let (info, _) = self.get(name)?;
-        info.mutable()
-            .then(|| req.add(self.object.into(), info.handle(), value))
+        let field = self.lookup(name)?;
+        field
+            .mutable
+            .then(|| req.add(self.handle().into(), field.id, value))
+    }
+}
+
+struct Field {
+    id: property::Handle,
+    mutable: bool,
+    value: u64,
+    kind: Kind,
+}
+
+enum Kind {
+    Range(u64, u64),
+    Blob,
+    Bt2020(u64),
+    Other,
+}
+
+impl<H: ResourceHandle> Object<H> for Properties<H> {
+    fn handle(&self) -> H {
+        self.object
+    }
+
+    fn lookup(&self, name: &str) -> Option<Field> {
+        let (info, value) = self.get(name)?;
+        let kind = match info.value_type() {
+            property::ValueType::UnsignedRange(min, max) if min <= max => Kind::Range(*min, *max),
+            property::ValueType::Blob => Kind::Blob,
+            _ if name == "Colorspace" => bt2020(info).map_or(Kind::Other, Kind::Bt2020),
+            _ => Kind::Other,
+        };
+        Some(Field {
+            id: info.handle(),
+            mutable: info.mutable(),
+            value: *value,
+            kind,
+        })
     }
 }
 
@@ -76,48 +121,46 @@ struct Colors {
 
 impl Colors {
     fn discover(
-        connector: &Properties<connector::Handle>,
+        connector: &impl Object<connector::Handle>,
         on: &mut Request,
         off: &mut AtomicModeReq,
     ) -> io::Result<Self> {
-        let range = connector
-            .get("max bpc")
-            .and_then(|(info, _)| match info.value_type() {
-                property::ValueType::UnsignedRange(min, max) if min <= max => Some((*min, *max)),
-                _ => None,
-            });
+        let colorspace = connector.lookup("Colorspace");
+        let hdr_metadata = connector.lookup("HDR_OUTPUT_METADATA");
+        let bpc = connector.lookup("max bpc");
+        let range = bpc.as_ref().and_then(|field| match field.kind {
+            Kind::Range(min, max) => Some((min, max)),
+            _ => None,
+        });
         let sdr_depth = range.map_or(8, |(min, max)| 8_u64.clamp(min, max));
-        let mut baseline = |name, value| -> io::Result<Option<usize>> {
-            let index = connector.optional(on, name, value);
-            if index.is_some() {
-                connector.set(off, name, value)?;
-            } else if name != "max bpc" && connector.get(name).is_some_and(|(_, old)| *old != value)
-            {
-                return Err(io::ErrorKind::Unsupported.into());
+        let id = connector.handle().into();
+        let mut baseline = |field: &Option<Field>, value, required| -> io::Result<Option<usize>> {
+            let Some(field) = field else { return Ok(None) };
+            if !field.mutable {
+                if required && field.value != value {
+                    return Err(io::ErrorKind::Unsupported.into());
+                }
+                return Ok(None);
             }
-            Ok(index)
+            off.add_raw_property(id, field.id, value);
+            Ok(Some(on.add(id.into(), field.id, value)))
         };
-        let space = baseline("Colorspace", 0)?;
-        let metadata = baseline("HDR_OUTPUT_METADATA", 0)?;
-        let depth = baseline("max bpc", sdr_depth)?;
+        let space = baseline(&colorspace, 0, true)?;
+        let metadata = baseline(&hdr_metadata, 0, true)?;
+        let depth = baseline(&bpc, sdr_depth, false)?;
         let hdr = if metadata.is_none()
-            || !connector
-                .get("HDR_OUTPUT_METADATA")
-                .is_some_and(|(info, _)| matches!(info.value_type(), property::ValueType::Blob))
+            || !hdr_metadata.is_some_and(|field| matches!(field.kind, Kind::Blob))
         {
             Err(SignalFailure::HdrMetadata)
-        } else if connector.get("max bpc").is_some()
+        } else if bpc.is_some()
             && (depth.is_none() || !range.is_some_and(|(min, max)| (min..=max).contains(&10)))
         {
             Err(SignalFailure::MaxBpc)
         } else {
-            space
-                .and_then(|_| {
-                    connector
-                        .get("Colorspace")
-                        .and_then(|(info, _)| bt2020(info))
-                })
-                .ok_or(SignalFailure::Colorspace)
+            match space.and(colorspace).map(|field| field.kind) {
+                Some(Kind::Bt2020(value)) => Ok(value),
+                _ => Err(SignalFailure::Colorspace),
+            }
         };
         Ok(Self {
             space,
@@ -228,6 +271,43 @@ impl Modeset {
         let plane = Properties::read(card, route.plane)?;
         let connector = Properties::read(card, link.connector.handle())?;
         let controller = Properties::read(card, crtc)?;
+        let (mut modeset, mode_index) = Self::build(
+            route,
+            link.mode.size(),
+            initial,
+            &connector,
+            &controller,
+            &plane,
+        )?;
+        // Do not inherit another master's cursor or overlay.
+        for handle in card.plane_handles()? {
+            if handle != route.plane && card.get_plane(handle)?.crtc() == Some(crtc) {
+                let other = Properties::read(card, handle)?;
+                other.add(&mut modeset.on, "CRTC_ID", 0)?;
+                other.add(&mut modeset.on, "FB_ID", 0)?;
+            }
+        }
+        let blob = card.create_property_blob(&link.mode)?;
+        modeset.on.set(mode_index, blob.into());
+        let result = modeset
+            .on
+            .commit(None, |request, flags, key| request.submit(card, flags, key));
+        // The active CRTC holds its own reference until this mode is retired.
+        let _ = card.destroy_property_blob(blob.into());
+        result.map_err(|(_, error)| error)?;
+        modeset.on.keep_primary();
+        Ok(modeset)
+    }
+
+    fn build(
+        route: Route,
+        (width, height): (u16, u16),
+        initial: framebuffer::Handle,
+        connector: &impl Object<connector::Handle>,
+        controller: &impl Object<crtc::Handle>,
+        plane: &impl Object<plane::Handle>,
+    ) -> io::Result<(Self, usize)> {
+        let crtc = route.crtc;
         let mut off = AtomicModeReq::new();
         connector.set(&mut off, "CRTC_ID", 0)?;
         controller.set(&mut off, "ACTIVE", 0)?;
@@ -238,14 +318,13 @@ impl Modeset {
         let mut on = Request::default();
         let id = u64::from(u32::from(crtc));
         connector.add(&mut on, "CRTC_ID", id)?;
-        let colors = Colors::discover(&connector, &mut on, &mut off)?;
+        let colors = Colors::discover(connector, &mut on, &mut off)?;
         connector.optional(&mut on, "link-status", 0);
         controller.add(&mut on, "ACTIVE", 1)?;
         let mode_index = on.add(crtc.into(), mode, 0);
         for name in ["DEGAMMA_LUT", "CTM", "GAMMA_LUT", "VRR_ENABLED"] {
             controller.optional(&mut on, name, 0);
         }
-        let (width, height) = link.mode.size();
         let fb_index = on.add(route.plane.into(), fb, u64::from(u32::from(initial)));
         for (name, value) in [
             ("CRTC_ID", id),
@@ -260,30 +339,18 @@ impl Modeset {
         ] {
             plane.add(&mut on, name, value)?;
         }
-        // Do not inherit another master's cursor or overlay.
-        for handle in card.plane_handles()? {
-            if handle != plane.object && card.get_plane(handle)?.crtc() == Some(crtc) {
-                let other = Properties::read(card, handle)?;
-                other.add(&mut on, "CRTC_ID", 0)?;
-                other.add(&mut on, "FB_ID", 0)?;
-            }
-        }
-        let blob = card.create_property_blob(&link.mode)?;
-        on.set(mode_index, blob.into());
-        let result = on.commit(None, |request, flags, key| request.submit(card, flags, key));
-        // The active CRTC holds its own reference until this mode is retired.
-        let _ = card.destroy_property_blob(blob.into());
-        result.map_err(|(_, error)| error)?;
-        on.keep_primary();
-        Ok(Self {
-            route,
-            fb,
-            fb_index,
-            connector: connector.object,
-            colors,
-            on,
-            off,
-        })
+        Ok((
+            Self {
+                route,
+                fb,
+                fb_index,
+                connector: connector.handle(),
+                colors,
+                on,
+                off,
+            },
+            mode_index,
+        ))
     }
 
     pub fn hdr(&self) -> Result<(), SignalFailure> {
@@ -375,55 +442,87 @@ impl Modeset {
     pub fn disable(&mut self, card: &Card) -> io::Result<()> {
         card.atomic_commit(Flags::ALLOW_MODESET, std::mem::take(&mut self.off))
     }
-
-    // Snapshot immediately after a 1920x1080 SDR modeset. As in production
-    // the retained mode blob and geometry are not regenerated on transition.
-    #[cfg(test)]
-    pub fn panel() -> Self {
-        use drm::control::from_u32;
-
-        let prop = |n| from_u32::<property::Handle>(n).unwrap();
-        let mut on = Request::default();
-        on.add(11, prop(1), 12);
-        let colors = Colors {
-            space: Some(on.add(11, prop(2), 0)),
-            metadata: Some(on.add(11, prop(3), 0)),
-            depth: Some(on.add(11, prop(4), 8)),
-            sdr_depth: 8,
-            hdr: Ok(9),
-        };
-        on.add(11, prop(5), 0);
-        on.add(12, prop(6), 1);
-        on.add(12, prop(7), 88);
-        for n in 8..=11 {
-            on.add(12, prop(n), 0);
-        }
-        let fb_index = on.add(13, prop(12), 40);
-        for (n, value) in [12, 0, 0, 1920 << 16, 1080 << 16, 0, 0, 1920, 1080]
-            .into_iter()
-            .enumerate()
-        {
-            on.add(13, prop(13 + n as u32), value);
-        }
-        Self {
-            route: Route {
-                crtc: from_u32(12).unwrap(),
-                plane: from_u32(13).unwrap(),
-                xr30: true,
-            },
-            fb: prop(12),
-            fb_index,
-            connector: from_u32(11).unwrap(),
-            colors,
-            on,
-            off: AtomicModeReq::new(),
-        }
-    }
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
+    use drm::control::from_u32;
+
+    struct Discovery<H>(H, u32, &'static [&'static str]);
+
+    impl<H: ResourceHandle> Object<H> for Discovery<H> {
+        fn handle(&self) -> H {
+            self.0
+        }
+
+        fn lookup(&self, name: &str) -> Option<Field> {
+            let offset = self.2.iter().position(|&field| field == name)?;
+            let kind = match name {
+                "max bpc" => Kind::Range(8, 12),
+                "HDR_OUTPUT_METADATA" => Kind::Blob,
+                "Colorspace" => Kind::Bt2020(9),
+                _ => Kind::Other,
+            };
+            Some(Field {
+                id: from_u32(self.1 + offset as u32).unwrap(),
+                mutable: true,
+                value: 0,
+                kind,
+            })
+        }
+    }
+
+    pub(crate) fn panel() -> Modeset {
+        let route = Route {
+            crtc: from_u32(12).unwrap(),
+            plane: from_u32(13).unwrap(),
+            xr30: true,
+        };
+        let connector = Discovery(
+            from_u32(11).unwrap(),
+            1,
+            &[
+                "CRTC_ID",
+                "Colorspace",
+                "HDR_OUTPUT_METADATA",
+                "max bpc",
+                "link-status",
+            ],
+        );
+        let controller = Discovery(
+            route.crtc,
+            6,
+            &[
+                "ACTIVE",
+                "MODE_ID",
+                "DEGAMMA_LUT",
+                "CTM",
+                "GAMMA_LUT",
+                "VRR_ENABLED",
+            ],
+        );
+        let plane = Discovery(
+            route.plane,
+            12,
+            &[
+                "FB_ID", "CRTC_ID", "SRC_X", "SRC_Y", "SRC_W", "SRC_H", "CRTC_X", "CRTC_Y",
+                "CRTC_W", "CRTC_H",
+            ],
+        );
+        let (mut mode, slot) = Modeset::build(
+            route,
+            (1920, 1080),
+            from_u32(40).unwrap(),
+            &connector,
+            &controller,
+            &plane,
+        )
+        .unwrap();
+        mode.on.set(slot, 88);
+        mode.on.keep_primary();
+        mode
+    }
 
     #[test]
     fn rollback_clears_metadata_and_reinstates_the_sdr_constraint_even_without_a_depth_property() {
