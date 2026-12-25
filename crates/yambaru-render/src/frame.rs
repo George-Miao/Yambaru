@@ -255,25 +255,43 @@ impl Drop for Renderer {
         // SAFETY: Last queue owner. Only a successful drain or terminal device
         // loss can certify completion of all submitted commands at once.
         let drained = unsafe { self.gpu.raw.device_wait_idle() };
-        if matches!(drained, Ok(()) | Err(vk::Result::ERROR_DEVICE_LOST)) {
+        if matches!(
+            self.gpu.track(drained.map_err(Error::from)),
+            Ok(()) | Err(Error::Vulkan(vk::Result::ERROR_DEVICE_LOST))
+        ) {
             return;
         }
         // A live device can fail a global wait (e.g. host OOM). Obtain proof
         // separately for each outstanding submission without allocating.
-        for flight in self.flights.drain(..).filter(|f| f.pending) {
+        for flight in self.flights.iter_mut().filter(|f| f.pending) {
             // SAFETY: The flight owns the submitted fence, which cannot be reset.
             let result = unsafe {
                 self.gpu
                     .raw
                     .wait_for_fences(&[flight.slot.fence], true, u64::MAX)
             };
-            match result {
-                Ok(()) => {}
-                Err(vk::Result::ERROR_DEVICE_LOST) => break,
-                // No remaining owner can retry retirement after Drop. Preserve
-                // this flight, device and input leases rather than free in use.
-                Err(_) => std::mem::forget(flight),
+            match self.gpu.track(result.map_err(Error::from)) {
+                Ok(()) => flight.pending = false,
+                Err(Error::Vulkan(vk::Result::ERROR_DEVICE_LOST)) => return,
+                Err(_) => {}
             }
+        }
+        // A later wait on this queue may have completed earlier work even if
+        // its own wait failed. Keep all flights until the final status pass:
+        // terminal device loss on any fence also resolves the remaining ones.
+        for flight in self.flights.iter_mut().filter(|f| f.pending) {
+            // SAFETY: Shutdown owns each still-submitted fence exclusively.
+            let result = unsafe { self.gpu.raw.get_fence_status(flight.slot.fence) };
+            match self.gpu.track(result.map_err(Error::from)) {
+                Ok(true) => flight.pending = false,
+                Err(Error::Vulkan(vk::Result::ERROR_DEVICE_LOST)) => return,
+                Ok(false) | Err(_) => {}
+            }
+        }
+        for flight in self.flights.drain(..).filter(|f| f.pending) {
+            // No remaining owner can retry retirement after Drop. Preserve
+            // this unresolved flight and its leases rather than free in use.
+            std::mem::forget(flight);
         }
     }
 }
