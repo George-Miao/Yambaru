@@ -48,6 +48,8 @@ The Framework Laptop 13 Pro ran the packaged compositor as an unprivileged user 
 
 The internal `PIXA3854:00 093A:1343 Touchpad` reported 24 units/mm from the device, Yambaru acceleration at speed `0.1` and native drag enabled. Two live reloads switched tapping off and back on. No physical pad motion or button presses occurred, so this checks the applied settings, not gesture behavior.
 
+A follow-up run exposed a startup race: the output was listed before its first flip and before the input devices were ready. The smoke test now waits for a confirmed presentation and any required pad. Replaying the startup snapshot and the five captured Framework samples passed. Repeating the corrected test on the physical seat remains open.
+
 ## S03
 
 **Rendering and buffer lifetime** | Passed | Graphics, Display, Session, Test infrastructure
