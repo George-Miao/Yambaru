@@ -102,6 +102,7 @@ fn exercise(socket: &Path, host: &mut Host) {
         Some(value) => {
             assert_eq!(value, "1");
             delayed_acquire(host, &mut a, &mut b);
+            explicit_acquire(host, &mut a, &mut b);
         }
     }
 
@@ -168,7 +169,7 @@ fn now_ms() -> u32 {
 }
 
 fn delayed_acquire(host: &mut Host, a: &mut WindowTest, b: &mut WindowTest) {
-    let (dma, signal) = a.client.dmabuf(2);
+    let (dma, signal) = a.client.implicit_dma(2);
     dma.paint(RED);
     a.client.commit(&dma, 6);
     a.client.sync();
@@ -193,6 +194,77 @@ fn delayed_acquire(host: &mut Host, a: &mut WindowTest, b: &mut WindowTest) {
     a.client.sync();
     assert!(!a.client.events().contains(&Event::Release(2)));
     eprintln!("guest LINEAR DMA-BUF: delayed producer, released twice across two uses");
+}
+
+fn explicit_acquire(host: &mut Host, a: &mut WindowTest, b: &mut WindowTest) {
+    let dma = a.client.dmabuf(3);
+    dma.image.paint(RED);
+    let signal = dma.commit_explicit(&mut a.client, 8);
+    host.timer();
+    b.commit(7, BLUE);
+    b.present(host, 7, BLUE);
+    a.pending(8);
+    no_explicit_release(&a.client);
+
+    // Only the final pixels are valid. A compositor ignoring sync_file
+    // reads red even if it withholds both releases until producer completion.
+    dma.image.paint(LILAC);
+    signal();
+    let frame = a.hold(host, LILAC);
+    a.pending(8);
+    released(&mut a.client, 8);
+    a.displayed(8, host.flip(frame));
+
+    // Reuse the same wl_buffer with a new release object and a new wait.
+    // Replacing it unread must retire this use without waiting on the writer.
+    dma.image.paint(GOLD);
+    let late = dma.commit_explicit(&mut a.client, 9);
+    host.timer();
+    a.pending(9);
+    no_explicit_release(&a.client);
+    a.commit(10, GREEN);
+    a.client.expect(Event::Discarded(9));
+    released(&mut a.client, 9);
+    late();
+    let frame = a.hold(host, GREEN);
+    a.pending(9);
+    a.pending(10);
+    let stamp = host.flip(frame);
+    a.displayed(10, stamp);
+    a.client
+        .expect(Event::Frame(9, stamp.time.as_millis() as u32));
+    a.pending(9);
+    no_explicit_release(&a.client);
+    // Destroying the proxy and closing the client-side DMA-BUF fd cannot
+    // revoke an outstanding committed use or its independent release object.
+    dma.image.paint(BLUE);
+    let finish = dma.commit_explicit(&mut a.client, 11);
+    drop(dma);
+    host.timer();
+    a.pending(11);
+    no_explicit_release(&a.client);
+    finish();
+    a.present(host, 11, BLUE);
+    a.client.expect(Event::Immediate(11));
+    a.client.sync();
+    no_explicit_release(&a.client);
+    eprintln!("guest sync_file: independent acquire and release verified");
+}
+
+fn released(client: &mut Client, commit: u32) {
+    client.expect(Event::Immediate(commit));
+    client.expect(Event::Release(3));
+    client.sync();
+    no_explicit_release(client);
+}
+
+fn no_explicit_release(client: &Client) {
+    for event in client.events() {
+        assert!(
+            !matches!(event, Event::Immediate(_) | Event::Release(3)),
+            "premature or duplicate DMA-BUF release: {event:?}"
+        );
+    }
 }
 
 struct WindowTest {
