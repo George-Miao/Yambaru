@@ -28,6 +28,7 @@ pub(super) fn weston(runtime: &Path, exe: &Path) -> Command {
         .args([
             "--backend=headless",
             "--renderer=pixman",
+            "--fake-seat",
             "--socket=parent",
             "--idle-time=0",
             "--",
@@ -52,6 +53,7 @@ struct Terminal {
     name: &'static str,
     process: Process,
     lines: mpsc::Receiver<String>,
+    focus: mpsc::Receiver<String>,
     reader: thread::JoinHandle<()>,
     surface: String,
 }
@@ -79,9 +81,15 @@ impl Terminal {
         );
         let stderr = process.0.stderr.take().unwrap();
         let (tx, lines) = mpsc::channel();
+        let (keys, focus) = mpsc::channel();
         let reader = thread::spawn(move || {
             for line in BufReader::new(stderr).lines() {
-                if tx.send(line.unwrap()).is_err() {
+                let line = line.unwrap();
+                // Focus and frame completion can arrive in either order.
+                let keyboard = line.contains("wl_keyboard")
+                    && (line.contains(".enter(") || line.contains(".leave("));
+                let output = if keyboard { &keys } else { &tx };
+                if output.send(line).is_err() {
                     break;
                 }
             }
@@ -90,6 +98,7 @@ impl Terminal {
             name,
             process,
             lines,
+            focus,
             reader,
             surface: String::new(),
         };
@@ -101,17 +110,22 @@ impl Terminal {
             .trim_end_matches(')')
             .to_owned();
         terminal.redraw(None);
+        terminal.keyboard(".enter(");
         eprintln!(
-            "foot {name}: mapped {} and received a frame",
+            "foot {name}: mapped {}, received a frame and keyboard focus",
             terminal.surface
         );
         terminal
     }
 
     fn keyboard(&self, event: &str) {
-        self.wait_for(event, |line| {
-            line.contains("wl_keyboard") && line.contains(event) && line.contains(&self.surface)
+        let line = self.focus.recv_timeout(TIMEOUT).unwrap_or_else(|error| {
+            panic!("foot {} awaiting keyboard {event}: {error}", self.name)
         });
+        assert!(
+            line.contains(event) && line.contains(&self.surface),
+            "{line}"
+        );
     }
 
     fn resize_and_close(mut self, input: &Input, width: i32, height: i32) {
