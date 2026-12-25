@@ -57,18 +57,20 @@ pub(super) fn take(
     if fences.acquire.is_none() && fences.release.is_none() {
         return Ok(fences);
     }
-    let error = match assignment {
-        Some(BufferAssignment::NewBuffer(buffer)) if buffer.data::<Option<Dma>>().is_some() => {
-            return Ok(fences);
+    let (error, message) = match assignment {
+        Some(BufferAssignment::NewBuffer(buffer))
+            if fences.acquire.is_some() && buffer.data::<Option<Dma>>().is_none() =>
+        {
+            (Error::UnsupportedBuffer, "acquire fence requires a DMA-BUF")
         }
-        Some(BufferAssignment::NewBuffer(_)) => Error::UnsupportedBuffer,
-        _ => Error::NoBuffer,
+        Some(BufferAssignment::NewBuffer(_)) => return Ok(fences),
+        _ => (Error::NoBuffer, "expected an attached buffer"),
     };
     if let Some(sync) = &pending.extension {
-        sync.post_error(error, "expected an attached DMA-BUF");
+        sync.post_error(error, message);
     } else if let Some(listener) = fences.release {
         // Destroying the extension discards only its acquire fence.
-        listener.post_error(error, "expected an attached DMA-BUF");
+        listener.post_error(error, message);
     }
     Err(())
 }

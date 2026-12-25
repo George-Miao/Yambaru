@@ -839,6 +839,48 @@ fn file_releases_follow_commits_not_the_busy_period_or_extension() {
 }
 
 #[test]
+#[ignore = "requires isolated Lavapipe"]
+fn release_only_accepts_shm_but_requires_a_new_non_null_attachment() {
+    let mut peer = Peer::new(true);
+    let surface = peer.surface();
+    let qh = peer.events.handle();
+    let manager = peer.client.fences.clone().unwrap();
+    let sync = manager.get_synchronization(&surface, &qh, ());
+    sync.get_release(&qh, 21);
+    attach(&surface, &peer.shm(1, 8));
+    peer.turn();
+    assert_eq!(peer.client.immediate, [21]);
+    assert_eq!(peer.client.released, [1]);
+    sync.destroy();
+    let next = manager.get_synchronization(&surface, &qh, ());
+    next.get_release(&qh, 22);
+    surface.attach(None, 0, 0);
+    surface.commit();
+    let error = peer.protocol_error().unwrap();
+    assert_eq!(error.object_id, next.id().protocol_id());
+    assert_eq!(error.code, FenceError::NoBuffer as u32);
+}
+
+#[test]
+#[ignore = "requires isolated Lavapipe and KVM timeline device"]
+fn acquire_requires_a_new_buffer_even_with_a_current_attachment() {
+    let mut peer = Peer::new(true);
+    let surface = peer.surface();
+    attach(&surface, &peer.shm(1, 8));
+    peer.turn();
+    let sync = peer.client.fences.as_ref().unwrap().get_synchronization(
+        &surface,
+        &peer.events.handle(),
+        (),
+    );
+    sync.set_acquire_fence(signaled_file().as_fd());
+    surface.commit();
+    let error = peer.protocol_error().unwrap();
+    assert_eq!(error.object_id, sync.id().protocol_id());
+    assert_eq!(error.code, FenceError::NoBuffer as u32);
+}
+
+#[test]
 #[ignore = "requires isolated Lavapipe and KVM timeline device"]
 fn file_requests_validate_fences_surface_and_attachment_before_reading() {
     let acquire = signaled_file();
