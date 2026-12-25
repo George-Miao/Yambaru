@@ -8,7 +8,10 @@ use compio::runtime::Runtime;
 use compio::time::timeout;
 use futures_channel::oneshot;
 use futures_util::future::join;
-use yambaru_ipc::native::{Acceleration, MAX_OUTPUTS, Output, Pad, Report, ResolutionSource, Seat};
+use yambaru_ipc::native::{
+    Acceleration, Encoding, Format, MAX_OUTPUTS, Output, Pad, Report, ResolutionSource, Seat,
+    Signal, SignalFailure, SignalPolicy,
+};
 use yambaru_ipc::{Client, Command, Failure, Outcome, Reply, Request, Server};
 
 async fn query(path: &Path, command: Command, revision: u64) -> Reply {
@@ -36,6 +39,24 @@ fn pad(id: u64) -> Pad {
     }
 }
 
+const SDR: Signal = Signal {
+    requested: SignalPolicy::Sdr,
+    target: Encoding::Sdr,
+    presented: None,
+    format: None,
+    sdr_white_nits: 203,
+    peak_nits: None,
+    link_bpc: None,
+    fallback_reason: None,
+    errno: None,
+};
+
+const PRESENTED_SDR: Signal = Signal {
+    presented: Some(Encoding::Sdr),
+    format: Some(Format::Xr24),
+    ..SDR
+};
+
 fn output(generation: u64) -> Output {
     Output {
         generation,
@@ -45,6 +66,7 @@ fn output(generation: u64) -> Output {
         height: 720,
         refresh_mhz: 60_000,
         scale: 1.0,
+        signal: SDR,
         presented_frame: None,
     }
 }
@@ -83,6 +105,7 @@ fn explicit_queries_sample_local_state_without_publishing_motion_revisions() {
             {
                 let mut current = state.borrow_mut();
                 current.outputs[0].presented_frame = Some(8);
+                current.outputs[0].signal = PRESENTED_SDR;
                 current.seat = Seat {
                     pointer: [145.5, 260.25],
                     focus: Some(27),
@@ -185,10 +208,20 @@ fn snapshots_keep_independent_flip_histories_and_reject_partial_head_lists() {
         let heads = RefCell::new(vec![
             Output {
                 connector: "Virtual-2".into(),
+                signal: PRESENTED_SDR,
                 presented_frame: Some(13),
                 ..output(1)
             },
             Output {
+                signal: Signal {
+                    requested: SignalPolicy::Auto,
+                    target: Encoding::Pq,
+                    presented: Some(Encoding::Pq),
+                    format: Some(Format::Xr30),
+                    peak_nits: Some(1000),
+                    sdr_white_nits: 230,
+                    ..SDR
+                },
                 presented_frame: Some(7),
                 ..output(2)
             },
@@ -208,6 +241,46 @@ fn snapshots_keep_independent_flip_histories_and_reject_partial_head_lists() {
             assert!(initial.native.is_none());
             let both = query(&path, Command::Snapshot, 0).await.native.unwrap();
             assert_eq!(both.outputs, *heads.borrow());
+
+            // A flip alone does not prove that the expected properties latched.
+            // Preserve the frame receipt but report no encoding or depth until
+            // the fresh SDR fallback is confirmed.
+            {
+                let mut current = heads.borrow_mut();
+                current[1].presented_frame = Some(8);
+                current[1].signal = Signal {
+                    requested: SignalPolicy::Auto,
+                    fallback_reason: Some(SignalFailure::Verification),
+                    sdr_white_nits: 230,
+                    ..SDR
+                };
+            }
+            let unverified = query(&path, Command::Snapshot, 0).await.native.unwrap();
+            assert_eq!(unverified.outputs[0], both.outputs[0]);
+            let pending = &unverified.outputs[1];
+            assert_eq!(pending.presented_frame, Some(8));
+            assert_eq!(pending.signal.presented, None);
+            assert_eq!(pending.signal.format, None);
+            assert_eq!(pending.signal.link_bpc, None);
+            assert_eq!(
+                pending.signal.fallback_reason,
+                Some(SignalFailure::Verification)
+            );
+            {
+                let mut current = heads.borrow_mut();
+                current[1].presented_frame = Some(9);
+                current[1].signal.presented = Some(Encoding::Sdr);
+                current[1].signal.format = Some(Format::Xr24);
+            }
+            let restored = query(&path, Command::Snapshot, 0).await.native.unwrap();
+            assert_eq!(restored.outputs[1].signal.requested, SignalPolicy::Auto);
+            assert_eq!(restored.outputs[1].signal.presented, Some(Encoding::Sdr));
+            assert_eq!(
+                restored.outputs[1].signal.fallback_reason,
+                Some(SignalFailure::Verification)
+            );
+            assert_eq!(both.outputs[1].signal.presented, Some(Encoding::Pq));
+            assert_eq!(both.outputs[1].signal.link_bpc, None);
 
             // Replace only Virtual-1. Virtual-2 keeps its completed frame;
             // the new generation must not inherit the old generation's flip.

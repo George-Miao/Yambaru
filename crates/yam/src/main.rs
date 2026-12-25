@@ -11,7 +11,7 @@ enum Yam {
     /// Report the server and protocol versions.
     Version,
 
-    /// Show policy state, revision and, on native sessions, a live device sample.
+    /// Show policy state, revision and, on native sessions, output signals and input state.
     Snapshot,
 
     /// Stream policy snapshots and ordered changes, excluding device samples.

@@ -10,7 +10,10 @@ use compio::runtime::Runtime;
 use compio::time::timeout;
 use futures_channel::oneshot;
 use serde_json::Value;
-use yambaru_ipc::native::{Acceleration, Output, Pad, Report, ResolutionSource, Seat};
+use yambaru_ipc::native::{
+    Acceleration, Encoding, Format, Output, Pad, Report, ResolutionSource, Seat, Signal,
+    SignalFailure, SignalPolicy,
+};
 use yambaru_ipc::{Server, Stats};
 
 fn start(
@@ -113,6 +116,17 @@ fn snapshot_exposes_the_current_native_sample_at_the_top_level() {
             height: 720,
             refresh_mhz: 60_000,
             scale: 1.0,
+            signal: Signal {
+                requested: SignalPolicy::Hdr,
+                target: Encoding::Sdr,
+                presented: Some(Encoding::Sdr),
+                format: Some(Format::Xr24),
+                sdr_white_nits: 203,
+                peak_nits: None,
+                link_bpc: None,
+                fallback_reason: Some(SignalFailure::Test),
+                errno: Some(22),
+            },
             presented_frame: Some(9),
         }],
         pads: vec![Pad {
@@ -156,6 +170,20 @@ fn snapshot_exposes_the_current_native_sample_at_the_top_level() {
     assert_eq!(outputs.len(), 1);
     assert_eq!(outputs[0]["generation"], 2);
     assert_eq!(outputs[0]["presented_frame"], 9);
+    assert_eq!(
+        outputs[0]["signal"],
+        serde_json::json!({
+            "requested": "hdr",
+            "target": "sdr",
+            "presented": "sdr",
+            "format": "XR24",
+            "sdr_white_nits": 203,
+            "peak_nits": null,
+            "link_bpc": null,
+            "fallback_reason": "test",
+            "errno": 22,
+        })
+    );
     let pad = &native["pads"][0];
     assert_eq!(pad["native_drag"], true);
     assert_eq!(pad["acceleration"], "yambaru");
