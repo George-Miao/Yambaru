@@ -140,6 +140,7 @@ impl State {
     }
 
     fn leave_keyboard(&mut self) {
+        self.dismiss_popup();
         self.keyboard_active = false;
         self.focus(None);
         for key in self.keyboard.pressed_keys() {
@@ -147,7 +148,7 @@ impl State {
         }
         self.binding_down = false;
         self.host_modifiers = None;
-        self.last_press = None;
+        self.trigger = None;
     }
 
     fn enter_keyboard(&mut self, held: Vec<u32>) {
@@ -163,7 +164,7 @@ impl State {
                 self.key(key, true, self.time());
             }
         }
-        self.last_press = None;
+        self.trigger = None;
         self.keyboard_active = true;
         let window = self.space.elements().next_back().cloned();
         self.focus(window.as_ref());

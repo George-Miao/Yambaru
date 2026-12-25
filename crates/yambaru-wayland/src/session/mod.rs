@@ -5,12 +5,12 @@ use std::task::Poll;
 use std::time::{Duration, Instant};
 
 use smithay::backend::renderer::pixman::PixmanRenderer;
-use smithay::desktop::{PopupManager, Space, Window};
+use smithay::desktop::{PopupGrab, PopupManager, Space, Window};
 use smithay::input::keyboard::{KeyboardHandle, SerializedMods};
 use smithay::input::pointer::{CursorImageStatus, PointerHandle};
 use smithay::input::{Seat, SeatState};
 use smithay::reexports::wayland_server::{DisplayHandle, ListeningSocket};
-use smithay::utils::{Logical, Point, Serial};
+use smithay::utils::{Logical, Point};
 use smithay::wayland::compositor::CompositorState;
 use smithay::wayland::fractional_scale::FractionalScaleManagerState;
 use smithay::wayland::output::OutputManagerState;
@@ -93,6 +93,7 @@ struct State {
     display: DisplayHandle,
     compositor: CompositorState,
     shell: XdgShellState,
+    objects: configure::ShellObjects,
     shm: ShmState,
     clipboard: DataDeviceState,
     seats: SeatState<Self>,
@@ -107,7 +108,8 @@ struct State {
     pad: Trackpad,
     binding: Box<dyn FnMut()>,
     binding_down: bool,
-    last_press: Option<Serial>,
+    trigger: Option<input::Trigger>,
+    popup_grab: Option<PopupGrab<Self>>,
     space: Space<Window>,
     windows: Vec<(Window, Point<i32, Logical>)>,
     heads: Vec<Head>,
@@ -255,6 +257,7 @@ impl State {
         Ok(Self {
             compositor: CompositorState::new_v6::<Self>(&display),
             shell: XdgShellState::new_with_capabilities::<Self>(&display, []),
+            objects: configure::ShellObjects::default(),
             shm: ShmState::new::<Self>(&display, []),
             clipboard: DataDeviceState::new::<Self>(&display),
             display,
@@ -270,7 +273,8 @@ impl State {
             pad: Trackpad::new(40.0).expect("valid virtual pad resolution"),
             binding: Box::new(binding),
             binding_down: false,
-            last_press: None,
+            trigger: None,
+            popup_grab: None,
             space: Space::default(),
             windows: Vec::new(),
             heads: Vec::new(),

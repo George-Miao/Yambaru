@@ -7,8 +7,9 @@ use smithay::input::pointer::{
 };
 use smithay::input::{Seat, SeatHandler, SeatState};
 use smithay::reexports::wayland_server::Resource;
+use smithay::reexports::wayland_server::backend::ObjectId;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
-use smithay::utils::{Logical, Point, SERIAL_COUNTER};
+use smithay::utils::{Logical, Point, SERIAL_COUNTER, Serial};
 use smithay::wayland::pointer_constraints::{
     PointerConstraint, PointerConstraintsHandler, with_pointer_constraint,
 };
@@ -25,6 +26,21 @@ use super::State;
 
 type Position = Point<f64, Logical>;
 type Hit = (WlSurface, Position);
+
+/// A matching release is part of the same click, not a fresh grab authority.
+pub(super) struct Trigger {
+    owner: ObjectId,
+    button: Option<u32>,
+    press: Serial,
+    release: Option<Serial>,
+}
+
+impl Trigger {
+    pub fn permits(&self, root: &WlSurface, serial: Serial) -> bool {
+        (serial == self.press || self.release == Some(serial))
+            && self.owner.same_client_as(&root.id())
+    }
+}
 
 impl State {
     pub(super) fn focus(&mut self, window: Option<&Window>) {
@@ -68,7 +84,12 @@ impl State {
         };
         let serial = SERIAL_COUNTER.next_serial();
         if down {
-            self.last_press = Some(serial);
+            self.trigger = self.keyboard.current_focus().map(|surface| Trigger {
+                owner: surface.id(),
+                button: None,
+                press: serial,
+                release: None,
+            });
         }
         let keyboard = self.keyboard.clone();
         let (_, changed) = keyboard.input_intercept(self, key.into(), state, |_, _, _| ());
@@ -93,8 +114,20 @@ impl State {
             self.focus(window.as_ref());
         }
         let serial = SERIAL_COUNTER.next_serial();
+        let target = pointer.current_focus();
         if down {
-            self.last_press = Some(serial);
+            self.trigger = target.map(|surface| Trigger {
+                owner: surface.id(),
+                button: Some(code),
+                press: serial,
+                release: None,
+            });
+        } else if let (Some(trigger), Some(target)) = (&mut self.trigger, target)
+            && trigger.button == Some(code)
+            && trigger.release.is_none()
+            && trigger.owner.same_client_as(&target.id())
+        {
+            trigger.release = Some(serial);
         }
         pointer.button(
             self,

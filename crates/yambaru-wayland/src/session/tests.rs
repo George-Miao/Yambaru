@@ -12,7 +12,7 @@ use smithay::reexports::wayland_server::ListeningSocket;
 use wayland_client::protocol::{
     wl_buffer, wl_compositor, wl_registry, wl_shm, wl_shm_pool, wl_surface,
 };
-use wayland_client::{Connection, Dispatch, EventQueue, QueueHandle, delegate_noop};
+use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, delegate_noop};
 use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
 
 use super::{Session, Target, TestInput};
@@ -137,6 +137,7 @@ impl Dispatch<wl_buffer::WlBuffer, ()> for Client {
     }
 }
 
+delegate_noop!(Client: ignore wayland_client::protocol::wl_callback::WlCallback);
 delegate_noop!(Client: ignore wl_compositor::WlCompositor);
 delegate_noop!(Client: ignore wl_surface::WlSurface);
 delegate_noop!(Client: ignore wl_shm::WlShm);
@@ -215,6 +216,44 @@ fn committed_pixels_survive_until_detach_and_release_once() {
     receive(&mut queue, &mut client);
     assert_eq!(client.releases, 1);
     assert!(session.state.keyboard.current_focus().is_none());
+}
+
+#[test]
+fn early_attach_targets_the_recreated_xdg_object_not_an_unassigned_sibling() {
+    let dir = tempfile::tempdir().unwrap();
+    let listener = ListeningSocket::bind_absolute(dir.path().join("yambaru")).unwrap();
+    let mut session = Session::new(listener, Target::Headless, || {}).unwrap();
+    let file = tempfile::tempfile().unwrap();
+    file.set_len(16384).unwrap();
+    let (conn, mut queue, mut client, _) = attach(&mut session, &file);
+    receive(&mut queue, &mut client);
+    let qh = queue.handle();
+    let compositor = client.compositor.as_ref().unwrap();
+    let shell = client.shell.as_ref().unwrap();
+    let a = compositor.create_surface(&qh, ());
+    let b = compositor.create_surface(&qh, ());
+    let old = shell.get_xdg_surface(&a, &qh, ());
+    let _other = shell.get_xdg_surface(&b, &qh, ());
+    old.destroy();
+    conn.display().sync(&qh, ());
+    conn.flush().unwrap();
+    session.dispatch().unwrap();
+    receive(&mut queue, &mut client);
+    let replacement = client.shell.as_ref().unwrap().get_xdg_surface(&a, &qh, ());
+    assert_eq!(replacement.id().protocol_id(), old.id().protocol_id());
+    let pool = client
+        .shm
+        .as_ref()
+        .unwrap()
+        .create_pool(file.as_fd(), 16384, &qh, ());
+    let buffer = pool.create_buffer(0, 64, 64, 256, wl_shm::Format::Xrgb8888, &qh, ());
+    a.attach(Some(&buffer), 0, 0);
+    conn.flush().unwrap();
+    session.dispatch().unwrap();
+    let _ = queue.prepare_read().unwrap().read();
+    let error = conn.protocol_error().unwrap();
+    assert_eq!(error.object_id, replacement.id().protocol_id());
+    assert_eq!(error.code, xdg_surface::Error::UnconfiguredBuffer as u32);
 }
 
 #[test]

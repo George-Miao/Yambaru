@@ -2,8 +2,8 @@ use std::cell::Cell;
 
 use smithay::backend::renderer::utils::{on_commit_buffer_handler, with_renderer_surface_state};
 use smithay::desktop::{
-    PopupKeyboardGrab, PopupKind, PopupPointerGrab, Window, find_popup_root_surface,
-    get_popup_toplevel_coords,
+    PopupKeyboardGrab, PopupKind, PopupPointerGrab, PopupUngrabStrategy, Window,
+    find_popup_root_surface, get_popup_toplevel_coords,
 };
 use smithay::input::Seat;
 use smithay::input::pointer::{CursorImageStatus, Focus};
@@ -25,10 +25,7 @@ use smithay::wayland::shell::xdg::{
     XdgShellState,
 };
 use smithay::wayland::shm::{ShmHandler, ShmState};
-use smithay::{
-    delegate_compositor, delegate_fractional_scale, delegate_output, delegate_shm,
-    delegate_viewporter,
-};
+use smithay::{delegate_fractional_scale, delegate_output, delegate_shm, delegate_viewporter};
 
 use super::{State, configure, server};
 
@@ -79,7 +76,7 @@ fn top(window: &Window) -> &ToplevelSurface {
     window.toplevel().expect("only Wayland windows are mapped")
 }
 
-fn mapped(surface: &WlSurface) -> bool {
+pub(super) fn mapped(surface: &WlSurface) -> bool {
     with_renderer_surface_state(surface, |state| state.buffer().is_some()).unwrap_or(false)
 }
 
@@ -142,7 +139,8 @@ impl State {
         let top = top(window);
         let visible = self.space.element_location(window).is_some();
         if mapped(top.wl_surface()) {
-            if !visible && configure::ready(top.wl_surface()) {
+            if !visible {
+                self.dismiss_popup();
                 self.space.map_element(window.clone(), origin, false);
                 self.focus(Some(window));
             }
@@ -171,7 +169,28 @@ impl State {
         }
     }
 
-    fn place_popup(&self, popup: &PopupSurface, positioner: PositionerState) {
+    pub(super) fn dismiss_popup(&mut self) {
+        let Some(mut grab) = self.popup_grab.take() else {
+            return;
+        };
+        if !grab.has_ended() {
+            grab.ungrab(PopupUngrabStrategy::All);
+        }
+        if self.keyboard.has_grab(grab.serial()) {
+            self.keyboard.clone().unset_grab(self);
+        }
+        if self.pointer.has_grab(grab.serial()) {
+            self.pointer
+                .clone()
+                .unset_grab(self, SERIAL_COUNTER.next_serial(), self.time());
+        }
+        self.dirty = true;
+    }
+
+    fn place_popup(&self, popup: &PopupSurface, mut positioner: PositionerState) {
+        if let Some(anchor) = self.objects.anchor {
+            positioner.anchor_rect = anchor;
+        }
         let kind = PopupKind::Xdg(popup.clone());
         let geometry = find_popup_root_surface(&kind)
             .ok()
@@ -230,9 +249,7 @@ impl CompositorHandler for State {
         self.dirty = true;
         self.popups.commit(surface);
         if let Some(PopupKind::Xdg(popup)) = self.popups.find_popup(surface) {
-            if mapped(surface) {
-                configure::ready(surface);
-            } else if !popup.is_initial_configure_sent() {
+            if !mapped(surface) && !popup.is_initial_configure_sent() {
                 let _ = popup.send_configure();
             }
             return;
@@ -328,7 +345,10 @@ impl XdgShellHandler for State {
             return;
         };
         if Seat::<Self>::from_resource(&seat).as_ref() != Some(&self.seat)
-            || self.last_press != Some(serial)
+            || !self
+                .trigger
+                .as_ref()
+                .is_some_and(|trigger| trigger.permits(&root, serial))
             || self
                 .keyboard
                 .current_focus()
@@ -346,6 +366,7 @@ impl XdgShellHandler for State {
         self.pointer
             .clone()
             .set_grab(self, PopupPointerGrab::new(&grab), serial, Focus::Keep);
+        self.popup_grab = Some(grab);
     }
 
     fn reposition_request(
@@ -360,6 +381,13 @@ impl XdgShellHandler for State {
 
     fn popup_destroyed(&mut self, popup: PopupSurface) {
         self.popups.cleanup();
+        if self
+            .popup_grab
+            .as_ref()
+            .is_some_and(|grab| grab.has_ended())
+        {
+            self.dismiss_popup();
+        }
         self.refocus();
         if self.keyboard.current_focus().as_ref() == Some(popup.wl_surface()) {
             self.keyboard.clone().set_focus(
@@ -386,7 +414,6 @@ impl ShmHandler for State {
 impl OutputHandler for State {}
 impl FractionalScaleHandler for State {}
 
-delegate_compositor!(State);
 delegate_output!(State);
 delegate_fractional_scale!(State);
 delegate_viewporter!(State);
