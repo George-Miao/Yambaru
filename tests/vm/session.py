@@ -1,0 +1,207 @@
+"""Observe the tty session using only the public CLI and two Wayland clients."""
+
+import json
+import os
+import pwd
+from contextlib import contextmanager
+from pathlib import Path
+from select import select
+from subprocess import PIPE, Popen, check_output, run
+from time import monotonic, sleep
+
+
+RUNTIME = Path("/run/user/1000")
+DISPLAY = "yambaru-0"
+
+
+def pilot():
+    user = pwd.getpwnam("pilot")
+    assert user.pw_uid == 1000
+    return dict(
+        user=user.pw_uid, group=user.pw_gid, extra_groups=[], cwd=user.pw_dir,
+        env=dict(PATH=os.environ["PATH"], HOME=user.pw_dir, USER=user.pw_name,
+                 XDG_RUNTIME_DIR=str(RUNTIME), WAYLAND_DISPLAY=DISPLAY,
+                 LANG="en_US.UTF-8"),
+    )
+
+
+def check_login():
+    pid = int((RUNTIME / "yambaru.pid").read_text())
+    process = Path(f"/proc/{pid}")
+    assert process.stat().st_uid == 1000
+    assert (process / "fd/0").readlink() == Path("/dev/tty1")
+    session = (RUNTIME / "tty-session").read_text().strip()
+    fields = check_output(["loginctl", "show-session", session], text=True)
+    print(fields)
+    assert {"Name=pilot", "Seat=seat0", "TTY=tty1", "Active=yes"}.issubset(
+        fields.splitlines())
+
+
+def reload_profile(settings, *, valid=True):
+    # Write, rename and signal as the user who owns this tty session.
+    log = RUNTIME / "yambaru.log"
+    offset = log.stat().st_size
+    run(["sh", "-eu", "-c", """
+        cd "$XDG_RUNTIME_DIR"
+        cat > pads.new
+        mv pads.new pads.toml
+        kill -HUP "$(cat yambaru.pid)"
+    """], input="version = 1\n" + settings, text=True, check=True, **pilot())
+    deadline = monotonic() + 5
+    with log.open() as stream:
+        stream.seek(offset)
+        result = "accepted" if valid else "rejected"
+        while monotonic() < deadline:
+            line = stream.readline()
+            if not line:
+                sleep(0.01)
+            elif "yambaru: config reload " in line:
+                assert f"yambaru: config reload {result}" in line, line
+                return
+        raise TimeoutError("no SIGHUP result")
+
+
+def profile(native):
+    pad, = native["pads"]
+    assert pad["name"] == "Yambaru Touchpad", pad
+    assert pad["native_drag"] and pad["drag_requested"], pad
+    assert pad["tap"] and pad["tap_requested"], pad
+    assert pad["acceleration"] == "yambaru" and pad["speed"] == 0.1, pad
+    assert pad["resolution_x"] == 31 and pad["resolution_source"] == "device"
+    return pad["id"]
+
+
+def snapshot(ready=lambda n: True):
+    deadline = monotonic() + 8
+    while True:
+        reply = json.loads(check_output(["yam", "snapshot"], timeout=3, **pilot()))
+        assert reply["type"] == "snapshot", reply
+        native = reply["native"]
+        if ready(native):
+            print("revision", reply["revision"], native)
+            return native
+        if monotonic() >= deadline:
+            raise TimeoutError(reply)
+        sleep(0.01)
+
+
+def seat(ready=lambda s: True):
+    return snapshot(lambda n: ready(n["seat"]))["seat"]
+
+
+def start():
+    Path("/run/start-yambaru").write_text("start\n")
+    deadline = monotonic() + 15
+    while not ((RUNTIME / "yambaru.sock").is_socket() and
+               (RUNTIME / DISPLAY).is_socket()):
+        if monotonic() >= deadline:
+            raise TimeoutError("native sockets")
+        sleep(0.02)
+    check_login()
+    state = snapshot(lambda n: n["active"] and n["pads"] and n["output"] and
+                     n["output"]["presented_frame"] is not None)
+    output = state["output"]
+    check_output_mode(output)
+    profile(state)
+    return output["presented_frame"]
+
+
+def check_output_mode(output):
+    assert output["driver"] == "vkms" and output["scale"] == 1, output
+    assert output["connector"].startswith("Virtual-"), output
+    assert (output["width"], output["height"], output["refresh_mhz"]) == (
+        1280, 720, 60000), output
+
+
+def replaced(old):
+    state = snapshot(lambda n: n["active"] and n["pads"] and n["output"] and
+                     n["output"]["generation"] > old["generation"] and
+                     n["output"]["presented_frame"] is not None)
+    assert state["output"]["presented_frame"] > old["presented_frame"]
+    profile(state)
+    check_output_mode(state["output"])
+    return state["output"]
+
+
+def lifecycle():
+    # Force only the test guest's VKMS connector, never QEMU's boot GPU.
+    port, = Path("/sys/bus/faux/devices/vkms/drm").glob("card*/card*-Virtual-*/status")
+    current = snapshot()["output"]
+    for status in ("off", "detect"):
+        port.write_text(status + "\n")
+        run(["udevadm", "trigger", "--action=change", "--subsystem-match=drm"],
+            check=True)
+        if status == "off":
+            snapshot(lambda n: n["active"] and n["output"] is None)
+    current = replaced(current)
+    run(["chvt", "2"], check=True)
+    snapshot(lambda n: not n["active"] and n["output"] is None and not n["pads"])
+    run(["chvt", "1"], check=True)
+    replaced(current)
+    check_login()
+
+
+class Clients:
+    def __init__(self, process):
+        self.process = process
+        self.pending = b""
+        self.events = []
+
+    def read(self, deadline):
+        fd = self.process.stdout.fileno()
+        while b"\n" not in self.pending:
+            if not select([fd], [], [], max(0, deadline - monotonic()))[0]:
+                raise TimeoutError(self.events[-5:])
+            chunk = os.read(fd, 4096)
+            if not chunk:
+                raise EOFError(self.process.poll())
+            self.pending += chunk
+        line, _, self.pending = self.pending.partition(b"\n")
+        event = json.loads(line)
+        print("client", event)
+        self.events.append(event)
+        return event
+
+    def wait(self, name, **fields):
+        deadline = monotonic() + 8
+        while monotonic() < deadline:
+            event = self.read(deadline)
+            if event["event"] == name and fields.items() <= event.items():
+                return event
+        raise TimeoutError((name, fields))
+
+    def send(self, line):
+        self.process.stdin.write(line.encode() + b"\n")
+        self.process.stdin.flush()
+
+    def sync(self):
+        self.send("sync")
+        self.wait("synced")
+
+    def mode(self, name):
+        self.send(name)
+        self.wait("mode", mode=name)
+        self.events.clear()
+
+    def all(self, name):
+        return [ev for ev in self.events if ev["event"] == name]
+
+    def one(self, name, client):
+        event, = self.all(name)
+        assert event["client"] == client, event
+        return event
+
+
+@contextmanager
+def clients():
+    with Popen(["yambaru-native-clients", str(RUNTIME / DISPLAY)],
+               stdin=PIPE, stdout=PIPE, **pilot()) as process:
+        try:
+            pair = Clients(process)
+            pair.wait("ready")
+            yield pair
+            pair.send("quit")
+            assert process.wait(timeout=5) == 0
+        finally:
+            if process.poll() is None:
+                process.kill()
