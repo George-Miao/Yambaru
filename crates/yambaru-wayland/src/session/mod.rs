@@ -1,0 +1,311 @@
+use std::future::poll_fn;
+use std::io;
+use std::os::unix::net::UnixStream;
+use std::task::Poll;
+use std::time::{Duration, Instant};
+
+use smithay::backend::renderer::pixman::PixmanRenderer;
+use smithay::desktop::{PopupGrab, PopupManager, Space, Window};
+use smithay::input::keyboard::{KeyboardHandle, SerializedMods};
+use smithay::input::pointer::{CursorImageStatus, PointerHandle};
+use smithay::input::{Seat, SeatState};
+use smithay::reexports::wayland_server::{DisplayHandle, ListeningSocket};
+use smithay::utils::{Logical, Point};
+use smithay::wayland::compositor::CompositorState;
+use smithay::wayland::fractional_scale::FractionalScaleManagerState;
+use smithay::wayland::output::OutputManagerState;
+use smithay::wayland::pointer_constraints::PointerConstraintsState;
+use smithay::wayland::relative_pointer::RelativePointerManagerState;
+use smithay::wayland::selection::data_device::DataDeviceState;
+use smithay::wayland::shell::xdg::XdgShellState;
+use smithay::wayland::shm::ShmState;
+use smithay::wayland::viewporter::ViewporterState;
+
+use crate::Trackpad;
+use host::Nested;
+use render::{Head, VirtualOutput};
+use server::Server;
+
+mod configure;
+mod host;
+mod input;
+mod render;
+mod scene;
+mod server;
+mod shell;
+mod subsurface;
+
+#[cfg(test)]
+mod tests;
+
+const REFRESH: Duration = Duration::from_nanos(1_000_000_000 / 60);
+
+/// Destination for the same protocol, scene and input dispatcher.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Target {
+    /// Two adjacent 640x480 logical outputs at 100% and 150%.
+    Headless,
+
+    /// One SDR window paced by the parent compositor.
+    Nested,
+
+    /// Unscaled fixture output without vsync. Each dirty dispatch presents
+    /// synchronously, so subsequent fixture input observes that exact frame.
+    /// Client callbacks are still paced at the advertised refresh rate.
+    Virtual { width: i32, height: i32 },
+}
+
+/// In-process fixture events. No Wayland or IPC request exposes these controls.
+/// Key and button codes are evdev codes. Absolute positions are logical pixels.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum TestInput {
+    Motion(f64, f64, u32),
+    Relative(f64, f64, u64),
+    Button(u32, bool, u32),
+    Key(u32, bool, u32),
+
+    /// Raw counts of the 40 counts/mm virtual pad, before clipping or scaling.
+    Pad {
+        time_us: u64,
+        dx: f64,
+        dy: f64,
+    },
+
+    Resize(i32, i32),
+    Close,
+    RemoveOutput(usize),
+    Position {
+        client: u64,
+        surface: u32,
+        x: i32,
+        y: i32,
+    },
+}
+
+/// Owned by the session thread. Dispatch once before sleeping and again after
+/// readiness, a deadline or fixture input. Dropping it unregisters the sources.
+pub struct Session {
+    server: Server,
+    state: State,
+    renderer: PixmanRenderer,
+    outputs: Vec<VirtualOutput>,
+    nested: Option<Box<Nested>>,
+    next_frame: Instant,
+    synchronous: bool,
+    delayed_callbacks: bool,
+}
+
+struct State {
+    display: DisplayHandle,
+    compositor: CompositorState,
+    shell: XdgShellState,
+    objects: configure::ShellObjects,
+    shm: ShmState,
+    clipboard: DataDeviceState,
+    seats: SeatState<Self>,
+    seat: Seat<Self>,
+    keyboard: KeyboardHandle<Self>,
+    pointer: PointerHandle<Self>,
+    pointer_origin: Option<Point<f64, Logical>>,
+    pointer_inside: bool,
+    keyboard_active: bool,
+    host_modifiers: Option<SerializedMods>,
+    cursor: CursorImageStatus,
+    pad: Trackpad,
+    binding: Box<dyn FnMut()>,
+    binding_down: bool,
+    trigger: Option<input::Trigger>,
+    popup_grab: Option<PopupGrab<Self>>,
+    space: Space<Window>,
+    windows: Vec<(Window, Point<i32, Logical>)>,
+    heads: Vec<Head>,
+    popups: PopupManager,
+    popup_order: u64,
+    layers: Vec<scene::Layer>,
+    dirty: bool,
+    started: Instant,
+}
+
+impl Session {
+    /// Listen on a fresh socket in a private XDG_RUNTIME_DIR. The binding runs
+    /// synchronously on this thread, once per F12 press, not on key release.
+    pub fn bind(socket: &str, target: Target, binding: impl FnMut() + 'static) -> io::Result<Self> {
+        Self::new(server::bind(socket)?, target, binding)
+    }
+
+    fn new(
+        listener: ListeningSocket,
+        target: Target,
+        binding: impl FnMut() + 'static,
+    ) -> io::Result<Self> {
+        let server = Server::new(listener)?;
+        let mut state = State::new(server.display.handle(), binding)?;
+        let mut nested = None;
+        let outputs = match target {
+            Target::Nested => {
+                nested = Some(Box::new(Nested::connect(&mut state)?));
+                Vec::new()
+            }
+            Target::Headless => vec![
+                state.virtual_output(0, 0, 1.0, 640, 480)?,
+                state.virtual_output(1, 640, 1.5, 960, 720)?,
+            ],
+            Target::Virtual { width, height } => {
+                let output = state.virtual_output(0, 0, 1.0, width, height)?;
+                state
+                    .pointer
+                    .set_location((f64::from(width) / 2.0, f64::from(height) / 2.0).into());
+                vec![output]
+            }
+        };
+        Ok(Self {
+            server,
+            state,
+            renderer: PixmanRenderer::new().map_err(io::Error::other)?,
+            outputs,
+            nested,
+            next_frame: Instant::now(),
+            synchronous: matches!(target, Target::Virtual { .. }),
+            delayed_callbacks: false,
+        })
+    }
+
+    /// Wait for file descriptor readiness. Cancelling this wait leaves queued
+    /// work intact. The driver races it with [`Self::deadline`] and shutdown.
+    pub async fn ready(&self) -> io::Result<()> {
+        poll_fn(|cx| match self.server.poll_ready(cx) {
+            Poll::Pending if let Some(nested) = &self.nested => nested.host.poll_ready(cx),
+            result => result,
+        })
+        .await
+    }
+
+    /// Earliest pending frame. Idle outputs have no periodic wakeup.
+    pub fn deadline(&self) -> Option<Instant> {
+        ((self.state.dirty || self.delayed_callbacks) && !self.outputs.is_empty())
+            .then_some(self.next_frame)
+    }
+
+    /// Process protocol requests and present due frames without blocking.
+    /// Returns false when the display host has requested shutdown.
+    pub fn dispatch(&mut self) -> io::Result<bool> {
+        self.server.dispatch(&mut self.state)?;
+        if let Some(nested) = &mut self.nested
+            && !nested.dispatch(&mut self.state)?
+        {
+            return Ok(false);
+        }
+        if self.state.dirty {
+            self.state.refresh();
+            if let Some(nested) = &mut self.nested {
+                self.state.dirty = !nested.present(&mut self.state, &mut self.renderer)?;
+            }
+        }
+        let now = Instant::now();
+        let due = self.deadline().is_some_and(|time| time <= now);
+        if self.state.dirty && (due || self.synchronous) {
+            self.state.publish();
+            for output in &mut self.outputs {
+                self.state
+                    .draw(&mut self.renderer, &output.head, &mut output.image)?;
+            }
+            self.state.dirty = false;
+            self.delayed_callbacks = !due && self.state.has_callbacks();
+        }
+        if due {
+            for output in &self.outputs {
+                self.state.frame(&output.head);
+            }
+            self.delayed_callbacks = false;
+            self.next_frame = now + REFRESH;
+        }
+        self.server.display.flush_clients()?;
+        Ok(true)
+    }
+
+    /// Attach one end of a private socket pair to the conformance fixture.
+    /// Its unique key disambiguates per-client Wayland protocol IDs.
+    pub fn connect_test(&mut self, id: u64, server: UnixStream) -> io::Result<()> {
+        self.server.connect(Some(id), server)
+    }
+
+    /// Apply one in-process fixture event. Dispatch before waiting again.
+    pub fn input(&mut self, input: TestInput) {
+        let state = &mut self.state;
+        match input {
+            TestInput::Motion(x, y, time) => state.motion((x, y).into(), time),
+            TestInput::Relative(dx, dy, time_us) => state.relative((dx, dy), (dx, dy), time_us),
+            TestInput::Button(code, down, time) => state.button(code, down, time),
+            TestInput::Key(code, down, time) => state.key(code, down, time),
+            TestInput::Pad { time_us, dx, dy } => {
+                let delta = state.pad.motion(time_us, dx, dy);
+                state.relative(delta, (dx, dy), time_us);
+            }
+            TestInput::Resize(w, h) => state.resize(w, h),
+            TestInput::Close => state.close(),
+            TestInput::RemoveOutput(id) => {
+                if let Some(index) = self.outputs.iter().position(|output| output.id == id) {
+                    self.outputs.remove(index);
+                    state.remove_output(id);
+                }
+            }
+            TestInput::Position {
+                client,
+                surface,
+                x,
+                y,
+            } => state.position(client, surface, (x, y).into()),
+        }
+    }
+}
+
+impl State {
+    fn new(display: DisplayHandle, binding: impl FnMut() + 'static) -> io::Result<Self> {
+        let mut seats = SeatState::new();
+        let mut seat = seats.new_wl_seat(&display, "seat0");
+        let keyboard = seat
+            .add_keyboard(Default::default(), 400, 25)
+            .map_err(io::Error::other)?;
+        let pointer = seat.add_pointer();
+        pointer.set_location((32.0, 32.0).into());
+        RelativePointerManagerState::new::<Self>(&display);
+        PointerConstraintsState::new::<Self>(&display);
+        FractionalScaleManagerState::new::<Self>(&display);
+        ViewporterState::new::<Self>(&display);
+        OutputManagerState::new_with_xdg_output::<Self>(&display);
+        Ok(Self {
+            compositor: CompositorState::new_v6::<Self>(&display),
+            shell: XdgShellState::new_with_capabilities::<Self>(&display, []),
+            objects: configure::ShellObjects::default(),
+            shm: ShmState::new::<Self>(&display, []),
+            clipboard: DataDeviceState::new::<Self>(&display),
+            display,
+            seats,
+            seat,
+            keyboard,
+            pointer,
+            pointer_origin: None,
+            pointer_inside: true,
+            keyboard_active: true,
+            host_modifiers: None,
+            cursor: CursorImageStatus::default_named(),
+            pad: Trackpad::new(40.0).expect("valid virtual pad resolution"),
+            binding: Box::new(binding),
+            binding_down: false,
+            trigger: None,
+            popup_grab: None,
+            space: Space::default(),
+            windows: Vec::new(),
+            heads: Vec::new(),
+            popups: PopupManager::default(),
+            popup_order: 0,
+            layers: Vec::new(),
+            dirty: true,
+            started: Instant::now(),
+        })
+    }
+
+    fn time(&self) -> u32 {
+        self.started.elapsed().as_millis() as u32
+    }
+}
