@@ -12,7 +12,7 @@ use std::process::ExitCode;
 
 use clap::{ArgGroup, Parser};
 use compio::runtime::fd::PollFd;
-use nix::sys::signal::{SIGINT, SIGTERM, SigSet};
+use nix::sys::signal::{SIGINT, SIGTERM, SIGUSR1, SigSet};
 use nix::sys::signalfd::{SfdFlags, SignalFd};
 use yambaru::{Backend, Driver};
 
@@ -47,9 +47,18 @@ struct Args {
     )]
     drm_driver: Option<String>,
 
-    /// Native touchpad profiles in TOML. Reload with SIGHUP.
+    /// Native output, scene and touchpad settings in TOML.
     #[arg(long, conflicts_with_all = ["probe", "headless", "nested"], value_name = "PATH")]
     config: Option<PathBuf>,
+
+    /// Arm one private SDR PNG export per SIGUSR1 for this native connector.
+    #[arg(
+        long,
+        conflicts_with_all = ["probe", "headless", "nested"],
+        value_name = "CONNECTOR",
+        value_parser = clap::builder::NonEmptyStringValueParser::new()
+    )]
+    export_sdr: Option<String>,
 
     /// Wayland socket name in XDG_RUNTIME_DIR.
     #[arg(long, default_value = "yambaru-0", conflicts_with = "probe")]
@@ -77,8 +86,10 @@ fn start(args: Args) -> io::Result<()> {
     let mut mask = SigSet::empty();
     mask.add(SIGINT);
     mask.add(SIGTERM);
-    mask.thread_block()?;
     let fd = SignalFd::with_flags(&mask, SfdFlags::SFD_NONBLOCK | SfdFlags::SFD_CLOEXEC)?;
+    // Also block USR1 when unarmed. It must never act as a shutdown signal.
+    mask.add(SIGUSR1);
+    mask.thread_block()?;
     let config = args.config.map(native::Source::new).transpose()?;
     let runtime = args.driver.runtime()?;
     let driver = if runtime.driver_type().is_iouring() {
@@ -93,6 +104,7 @@ fn start(args: Args) -> io::Result<()> {
             &args.socket,
             args.drm_driver.as_deref(),
             config,
+            args.export_sdr,
             ready,
             shutdown,
         ));
@@ -180,7 +192,7 @@ mod tests {
 
     #[test]
     fn native_options_require_explicit_ownership() {
-        for option in ["--drm-driver", "--config"] {
+        for option in ["--drm-driver", "--config", "--export-sdr"] {
             assert!(Args::try_parse_from(["yambaru", option, "x"]).is_err());
             for mode in ["--probe", "--headless", "--nested"] {
                 assert!(Args::try_parse_from(["yambaru", mode, option, "x"]).is_err());

@@ -1,5 +1,55 @@
-use yambaru_ipc::native::{Acceleration, MAX_OUTPUTS, Output, Pad, Report, ResolutionSource, Seat};
+use yambaru_ipc::native::{
+    Acceleration, Encoding, Format, MAX_OUTPUTS, Output, Pad, Report, ResolutionSource, Seat,
+    Signal, SignalFailure, SignalPolicy,
+};
+use yambaru_kms as kms;
 use yambaru_wayland::{Session, native};
+
+fn signal(state: kms::SignalState, sdr_white_nits: u16) -> Signal {
+    let encoding = |value| match value {
+        kms::Encoding::Sdr => Encoding::Sdr,
+        kms::Encoding::Pq => Encoding::Pq,
+    };
+    Signal {
+        requested: match state.policy {
+            kms::SignalPolicy::Sdr => SignalPolicy::Sdr,
+            kms::SignalPolicy::Auto => SignalPolicy::Auto,
+            kms::SignalPolicy::Hdr => SignalPolicy::Hdr,
+        },
+        target: encoding(state.target),
+        presented: state.presented.map(encoding),
+        format: state.presented.map(|value| match value {
+            kms::Encoding::Sdr => Format::Xr24,
+            kms::Encoding::Pq => Format::Xr30,
+        }),
+        sdr_white_nits,
+        peak_nits: state.peak_nits,
+        link_bpc: state.link_bpc,
+        fallback_reason: state.failure.map(failure),
+        errno: state.errno,
+    }
+}
+
+fn failure(reason: kms::SignalFailure) -> SignalFailure {
+    use kms::SignalFailure as Kms;
+    match reason {
+        Kms::Edid => SignalFailure::Edid,
+        Kms::Pq => SignalFailure::Pq,
+        Kms::Metadata => SignalFailure::Metadata,
+        Kms::Colorimetry => SignalFailure::Colorimetry,
+        Kms::Luminance => SignalFailure::Luminance,
+        Kms::Renderer => SignalFailure::Renderer,
+        Kms::Plane => SignalFailure::Plane,
+        Kms::Colorspace => SignalFailure::Colorspace,
+        Kms::HdrMetadata => SignalFailure::HdrMetadata,
+        Kms::MaxBpc => SignalFailure::MaxBpc,
+        Kms::Allocation => SignalFailure::Allocation,
+        Kms::Test => SignalFailure::Test,
+        Kms::Commit => SignalFailure::Commit,
+        Kms::Verification => SignalFailure::Verification,
+        Kms::Restore => SignalFailure::Restore,
+    }
+}
 
 pub(super) fn sample(session: &Session) -> Report {
     let status = session.native_status().expect("bound native session");
@@ -19,6 +69,7 @@ pub(super) fn sample(session: &Session) -> Report {
                 refresh_mhz: out.refresh_mhz,
                 scale: out.scale,
                 presented_frame: out.presented_frame,
+                signal: signal(out.signal, out.white_nits),
             })
             .collect(),
         pads: status.pads().take(65).map(pad).collect(),
