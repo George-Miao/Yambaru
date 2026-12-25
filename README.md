@@ -345,27 +345,30 @@ white_nits = 203
 ```
 
 On the active tty, start a new foreground session. `exec` preserves the PID
-printed by this launch:
+in its private IPC socket name:
 
 ```sh
 nix build
-sh -c 'echo "HDR session PID: $$"; exec ./result/bin/yambaru --native \
+sh -c 'export YAMBARU_SOCKET="$XDG_RUNTIME_DIR/yambaru-hdr-$$.sock"
+  echo "$YAMBARU_SOCKET"
+  exec ./result/bin/yambaru --native \
   --socket yambaru-0 --drm-driver amdgpu --config "$PWD/session.toml" \
   --export-sdr DP-1'
 ```
 
 Wait for `WAYLAND_DISPLAY=yambaru-0` from this process. In a separate
-control terminal with the same `XDG_RUNTIME_DIR`, enter the PID just printed,
-not a value from an earlier run:
+control terminal with the same `XDG_RUNTIME_DIR`, paste the full socket
+path printed by this launch:
 
 ```sh
-printf 'HDR session PID: '
-read -r pid
+printf 'HDR session socket: '
+read -r YAMBARU_SOCKET
+export YAMBARU_SOCKET
 ./result/bin/yam snapshot
 ```
 
 Continue only while that foreground process is running and the snapshot
-shows the intended active seat and connector. Repeat the PID handoff after
+shows the intended active seat and connector. Repeat the socket handoff after
 every restart.
 
 The driver filter is not a device selector. Record the card, monitor model,
@@ -388,10 +391,29 @@ the top left, at scale 1.
    `248` in steps of 16. Their input codes are 0, 520, 594, 616, 636, 668,
    712 and 769 (about 0, 100, 203, 250, 300, 400, 600 and 1000 nits).
    Check distinct highlights below the reported peak. In the control terminal
-   request a [one-shot SDR export](#one-shot-sdr-export) from the same daemon:
+   request a [one-shot SDR export](#one-shot-sdr-export). This checks both
+   socket peers and signals only the original process via a Linux pidfd:
 
    ```sh
-   test "/proc/$pid/exe" -ef ./result/bin/yambaru && kill -USR1 "$pid"
+   nix shell --inputs-from . nixpkgs#python3 -c python3 -I - <<'PY'
+   import os, re, signal, socket, struct
+   from pathlib import Path
+
+   root = Path(os.environ["XDG_RUNTIME_DIR"])
+   ipc = Path(os.environ["YAMBARU_SOCKET"])
+   match = re.fullmatch(r"yambaru-hdr-([1-9][0-9]*)\.sock", ipc.name)
+   if not match or not root.is_absolute() or ipc.parent != root:
+       raise SystemExit("Expected this launch's HDR session socket")
+   pid = int(match[1])
+   fd = os.pidfd_open(pid)
+   for path in (ipc, root / "yambaru-0"):
+       with socket.socket(socket.AF_UNIX) as peer:
+           peer.connect(str(path))
+           cred = peer.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
+           if struct.unpack("iII", cred)[:2] != (pid, os.geteuid()):
+               raise SystemExit("Wrong session; no signal sent")
+   signal.pidfd_send_signal(fd, signal.SIGUSR1)
+   PY
    ```
 
    Compare the independent SDR rendering. A PNG is not a link measurement.
