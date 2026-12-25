@@ -1,27 +1,49 @@
-use std::fs;
+use std::{
+    fs,
+    path::PathBuf,
+    time::{SystemTime, UNIX_EPOCH},
+};
 
 use super::*;
 
 #[test]
 fn compile_local_file_and_reject_failed_replacement() {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/effects/panel.wgsl");
-    let program = Program::load(&path).unwrap();
+    struct Fixture(PathBuf);
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(&self.0);
+        }
+    }
+
+    let pid = std::process::id();
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let path = std::env::temp_dir().join(format!("yambaru-{pid}-{nonce}.wgsl"));
+    let file = File::options()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)
+        .unwrap();
+    let fixture = Fixture(path);
+    let path = &fixture.0;
+    fs::write(path, include_str!("panel.wgsl")).unwrap();
+    let program = Program::load(path).unwrap();
     assert_eq!(program.words(), Program::bundled().unwrap().words());
     assert_eq!(program.words()[0], 0x0723_0203);
 
-    let path = std::env::temp_dir().join(format!("yambaru-{}-effect.wgsl", std::process::id()));
-    let file = File::create_new(&path).unwrap();
     file.set_len(MAX_BYTES as u64 + 1).unwrap();
-    let oversize = Program::load(&path).unwrap_err();
-    fs::write(&path, "fn effect(").unwrap();
-    let malformed = Program::load(&path).unwrap_err();
+    let oversize = Program::load(path).unwrap_err();
+    fs::write(path, "fn effect(").unwrap();
+    let malformed = Program::load(path).unwrap_err();
     fs::write(
-        &path,
+        path,
         "fn effect(b:vec4f,s:f32,p:f32,w:f32)->vec4f{return b;}",
     )
     .unwrap();
-    let replacement = Program::load(&path);
-    fs::remove_file(path).unwrap();
+    let replacement = Program::load(path);
     assert_eq!(oversize.kind(), io::ErrorKind::InvalidData);
     assert_eq!(malformed.kind(), io::ErrorKind::InvalidData);
     assert_ne!(replacement.unwrap().words(), program.words());
