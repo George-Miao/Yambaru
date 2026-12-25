@@ -5,7 +5,9 @@ module=${1:?expected a path to libyambaru_wlcs.so}
 umask 077
 runtime=$(mktemp -d --tmpdir yambaru-wlcs.XXXXXXXX)
 trap 'rm -rf -- "$runtime"' EXIT
-unset DISPLAY WAYLAND_DISPLAY WAYLAND_SOCKET GTEST_TOTAL_SHARDS GTEST_SHARD_INDEX
+unset DISPLAY WAYLAND_DISPLAY WAYLAND_SOCKET
+# Never inherit a caller's sharding, repeat count, filter or output mode.
+unset "${!GTEST_@}"
 export XDG_RUNTIME_DIR=$runtime
 
 # WLCS 1.8.1 also instantiates old shells, touch devices and window management
@@ -35,7 +37,7 @@ cases=(
     'PointerCrossingSurfaceCorner/SurfacePointerMotionTest.*'
     'PointerCrossingSurfaceEdge/SurfacePointerMotionTest.*'
     'RelativePointer.*'
-    'PointerConstraints.*locked_pointer*'
+    'PointerConstraints.*'
 )
 
 case ${2:-} in
@@ -65,7 +67,8 @@ case ${2:-} in
 esac
 
 filter=$(IFS=:; echo "${cases[*]}")
-if ! timeout --kill-after=2s 45s wlcs "$module" --gtest_color=no --gtest_filter="$filter" \
+if ! timeout --kill-after=2s 45s wlcs "$module" \
+    --gtest_brief=0 --gtest_color=no --gtest_filter="$filter" \
     > "$runtime/results" 2>&1; then
     cat "$runtime/results" >&2
     exit 1
