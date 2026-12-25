@@ -12,6 +12,7 @@ from time import monotonic, sleep
 
 RUNTIME = Path("/run/user/1000")
 DISPLAY = "yambaru-0"
+LOG = RUNTIME / "yambaru.log"
 
 
 def pilot():
@@ -39,26 +40,39 @@ def check_login():
 
 def reload_profile(settings, *, valid=True):
     # Write, rename and signal as the user who owns this tty session.
-    log = RUNTIME / "yambaru.log"
-    offset = log.stat().st_size
+    offset = LOG.stat().st_size
     run(["sh", "-eu", "-c", """
         cd "$XDG_RUNTIME_DIR"
-        cat > pads.new
+        cat output.toml - > pads.new
         mv pads.new pads.toml
         kill -HUP "$(cat yambaru.pid)"
-    """], input="version = 1\n" + settings, text=True, check=True, **pilot())
+    """], input=settings, text=True, check=True, **pilot())
+    result = "accepted" if valid else "rejected"
+    line = diagnostic(offset, "yambaru: config reload ")
+    assert f"yambaru: config reload {result}" in line, line
+
+
+def diagnostic(offset, prefix):
     deadline = monotonic() + 5
-    with log.open() as stream:
+    with LOG.open() as stream:
         stream.seek(offset)
-        result = "accepted" if valid else "rejected"
         while monotonic() < deadline:
             line = stream.readline()
             if not line:
                 sleep(0.01)
-            elif "yambaru: config reload " in line:
-                assert f"yambaru: config reload {result}" in line, line
-                return
-        raise TimeoutError("no SIGHUP result")
+            elif prefix in line:
+                return line
+        raise TimeoutError(prefix)
+
+
+def reject_export():
+    # The stock Pixman path cannot export a separately composed SDR scene.
+    offset = LOG.stat().st_size
+    run(["sh", "-eu", "-c", 'kill -USR1 "$(cat "$XDG_RUNTIME_DIR/yambaru.pid")"'],
+        check=True, **pilot())
+    line = diagnostic(offset, "yambaru: SDR export ")
+    assert "yambaru: SDR export failed: " in line and "SDR export requires a GPU session" in line, line
+    assert not list(RUNTIME.glob("yambaru-sdr-*.png"))
 
 
 def profile(native):
@@ -71,6 +85,18 @@ def profile(native):
     return pad["id"]
 
 
+def check_signal(output):
+    signal = output["signal"]
+    assert signal["requested"] == "hdr" and signal["target"] == "sdr", output
+    assert signal["sdr_white_nits"] == 203, output
+    assert signal["link_bpc"] is None and signal["peak_nits"] is None, output
+    if output["presented_frame"] is None:
+        assert signal["presented"] is None and signal["format"] is None, output
+    else:
+        assert signal["presented"] == "sdr" and signal["format"] == "XR24", output
+        assert signal["fallback_reason"] == "edid" and signal["errno"] is None, output
+
+
 def snapshot(ready=lambda n: True):
     deadline = monotonic() + 8
     while True:
@@ -78,6 +104,8 @@ def snapshot(ready=lambda n: True):
         assert reply["type"] == "snapshot", reply
         native = reply["native"]
         assert "output" not in native and isinstance(native["outputs"], list), native
+        for output in native["outputs"]:
+            check_signal(output)
         if ready(native):
             print("revision", reply["revision"], native)
             return native
@@ -90,8 +118,16 @@ def seat(ready=lambda s: True):
     return snapshot(lambda n: ready(n["seat"]))["seat"]
 
 
+def vkms_port():
+    port, = Path("/sys/bus/faux/devices/vkms/drm").glob("card*/card*-Virtual-*/status")
+    return port
+
+
 def start():
-    Path("/run/start-yambaru").write_text("start\n")
+    port = vkms_port()
+    assert not port.with_name("edid").read_bytes(), "expected VKMS without EDID"
+    connector = port.parent.name.split("-", 1)[1]
+    Path("/run/start-yambaru").write_text(connector + "\n")
     deadline = monotonic() + 15
     while not ((RUNTIME / "yambaru.sock").is_socket() and
                (RUNTIME / DISPLAY).is_socket()):
@@ -99,7 +135,10 @@ def start():
             raise TimeoutError("native sockets")
         sleep(0.02)
     check_login()
-    return wait_for_head()["presented_frame"]
+    head = wait_for_head()
+    assert head["connector"] == connector, head
+    reject_export()
+    return head["presented_frame"]
 
 
 def single_head(native):
@@ -121,6 +160,7 @@ def presented(native, after=None):
 def check_head(state, old=None):
     output = single_head(state)
     if old is not None:
+        assert output["connector"] == old["connector"], output
         assert output["generation"] > old["generation"], output
         assert output["presented_frame"] > old["presented_frame"], output
     profile(state)
@@ -134,7 +174,7 @@ def wait_for_head(old=None):
 
 def lifecycle():
     # Force only the test guest's VKMS connector, never QEMU's boot GPU.
-    port, = Path("/sys/bus/faux/devices/vkms/drm").glob("card*/card*-Virtual-*/status")
+    port = vkms_port()
     current = wait_for_head()
     for status in ("off", "detect"):
         port.write_text(status + "\n")
