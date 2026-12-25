@@ -218,7 +218,7 @@ fn clipped_parent(host: &mut Host, video: &mut Client) {
     }
     for id in [10, 11] {
         if id == 11 {
-            dialog.detach();
+            dialog.set_parent(None);
         }
         let content = video.shm(id);
         content.paint([255; 4]);
@@ -236,6 +236,59 @@ fn clipped_parent(host: &mut Host, video: &mut Client) {
         }
     }
     eprintln!("clipped parent: transient redacted until explicit detach");
+
+    // Reparent the public leaf through a second, visible toplevel. After a
+    // null commit it must inherit the clipped grandparent, not become public.
+    let middle = video.transient("org.example.Middle");
+    host.input(Position {
+        client: 2,
+        surface: middle.surface_id(),
+        x: 32,
+        y: 64,
+    });
+    let pixels = video.shm(12);
+    pixels.paint([255; 4]);
+    video.commit_transient(&middle, &pixels, 12);
+    let visible = find(host, 0, Kind::Hdr10, (80, 96), 594);
+    host.flip(visible.target);
+    presented(video, 12);
+    dialog.set_parent(Some(&middle));
+    video.sync();
+    check_capture(&host.capture(), (224, 96), 0);
+
+    middle.unmap();
+    video.sync();
+    let promoted = find(host, 0, Kind::Hdr10, (80, 96), 0);
+    promoted.check((224, 96), 594);
+    host.flip(promoted.target);
+    check_capture(&host.capture(), (224, 96), 0);
+
+    // The promoted leaf now has no effective parent. Restoring the old
+    // middle surface as a private app must not restore its former children.
+    video.unmap();
+    check_capture(&host.capture(), (224, 96), 245);
+    video.configure_transient(&middle, VIDEO);
+    video.expect(Event::Release(12));
+    video.commit_transient(&middle, &pixels, 13);
+    let restored = find(host, 0, Kind::Hdr10, (80, 96), 594);
+    restored.check((224, 96), 594);
+    host.flip(restored.target);
+    presented(video, 13);
+    let capture = host.capture();
+    check_capture(&capture, (80, 96), 0);
+    check_capture(&capture, (224, 96), 245);
+
+    // Only a fresh set_parent establishes the link again. Destroying that
+    // mapped role has the same unmap semantics as a null-buffer commit.
+    dialog.set_parent(Some(&middle));
+    video.sync();
+    check_capture(&host.capture(), (224, 96), 0);
+    drop(middle);
+    video.sync();
+    check_capture(&host.capture(), (224, 96), 245);
+    eprintln!(
+        "private ancestry: promoted on unmap, released when the root unmapped, not restored on remap"
+    );
 }
 
 fn presented(client: &mut Client, id: u32) {
