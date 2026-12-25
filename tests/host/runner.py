@@ -206,14 +206,19 @@ def reply(peer, message):
         peer.send(message)
 
 
-def serve_trial(peer, stopping, seat, flags):
+def serve_trial(peer, stopping, seat, flags, retired):
     try:
         output = trial(peer, stopping, seat, flags)
     except ERRORS as error:
         print(error, file=sys.stderr, flush=True)
-        reply(peer, b"error: " + str(error).encode()[:OUTPUT])
+        result = b"error: " + str(error).encode()[:OUTPUT]
     else:
-        reply(peer, b"ok\n" + output)
+        result = b"ok\n" + output
+    finally:
+        # trial() has completed its return path. Publish this before a peer
+        # can receive the result and immediately submit another request.
+        retired.set()
+    reply(peer, result)
 
 
 def same_user(peer):
@@ -240,6 +245,7 @@ def endpoint(path, prepare):
 
 def serve(server, seat, stopping, flags):
     worker = None
+    retired = threading.Event()
     stop = None
     try:
         while not stopping.is_set():
@@ -247,7 +253,6 @@ def serve(server, seat, stopping, flags):
                 peer, _ = server.accept()
             except TimeoutError:
                 continue
-            busy = worker and worker.is_alive()
             peer.settimeout(0.25)
             try:
                 request = peer.recv(5) if same_user(peer) else b""
@@ -259,10 +264,13 @@ def serve(server, seat, stopping, flags):
                 break
             if request != b"run":
                 reply(peer, b"invalid request")
-            elif busy:
+            elif worker and not retired.is_set():
                 reply(peer, b"busy")
             else:
-                worker = threading.Thread(target=serve_trial, args=(peer, stopping, seat, flags))
+                if worker:
+                    worker.join()
+                retired.clear()
+                worker = threading.Thread(target=serve_trial, args=(peer, stopping, seat, flags, retired))
                 worker.start()
     finally:
         stopping.set()

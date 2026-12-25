@@ -23,6 +23,74 @@ class SeatTests(unittest.TestCase):
                          State="online", Active="no")
         self.seat = runner.Seat.pair(runner.Login.read(self.test, console=True), [self.desktop])
 
+    def test_busy_ends_with_trial_not_with_thread_exit(self):
+        checking = threading.Event()
+        refuse = threading.Event()
+        received = threading.Event()
+        desktop = {**self.desktop, "LockedHint": "yes"}
+        console = self.test
+
+        class LockedDesktop(runner.Seat):
+            def active(self, deadline):
+                checking.set()
+                refuse.wait(timeout=3)
+                return self.validate(console, desktop)
+
+        class Peer(socket.socket):
+            def recv(self, size):
+                command = super().recv(size)
+                if self.number == 3:
+                    received.set()
+                return command
+
+            def close(self):
+                super().close()
+                if self.number == 1:
+                    # Hold the first worker past its actual terminal reply until
+                    # the server reads the next sequential request.
+                    received.wait(timeout=3)
+
+        class Connections:
+            number = 0
+
+            def accept(self):
+                client, address = server.accept()
+                peer = Peer(fileno=client.detach())
+                self.number += 1
+                peer.number = self.number
+                return peer, address
+
+        def request():
+            peer = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+            peer.settimeout(2)
+            peer.connect(str(path))
+            peer.send(b"run")
+            return peer
+
+        stopping = threading.Event()
+        seat = LockedDesktop(self.seat.test, self.seat.desktop)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "control"
+            with runner.endpoint(path, lambda: None) as server:
+                thread = threading.Thread(target=runner.serve, args=(Connections(), seat, stopping, ()))
+                thread.start()
+                try:
+                    with request() as first:
+                        self.assertTrue(checking.wait(timeout=2))
+                        with request() as overlap:
+                            self.assertEqual(overlap.recv(256), b"busy")
+                        refuse.set()
+                        refusal = first.recv(256)
+                        self.assertIn(b"locked", refusal)
+                    with request() as following:
+                        self.assertEqual(following.recv(256), refusal)
+                finally:
+                    refuse.set()
+                    received.set()
+                    stopping.set()
+                    thread.join(timeout=2)
+                self.assertFalse(thread.is_alive())
+
     def test_alternate_console_and_x11_desktop_need_distinct_unambiguous_vts(self):
         self.test.update(Class="user-early", VTNr="4", TTY="tty4")
         self.desktop.update(VTNr="7", TTY="", Type="x11")
