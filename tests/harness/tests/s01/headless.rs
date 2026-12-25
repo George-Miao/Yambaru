@@ -9,7 +9,7 @@ use super::{DISPLAY, Input, TIMEOUT, ipc};
 
 const BTN_LEFT: u32 = 0x110;
 
-pub(super) fn run(runtime: &Path, input: &Input) {
+pub(super) fn run(runtime: &Path, input: &Input, subscription: &ipc::Subscription) {
     let mut a = Client::new(runtime, "A");
     let first = a.present(640, 480);
     let left = a.output();
@@ -57,14 +57,18 @@ pub(super) fn run(runtime: &Path, input: &Input) {
     b.expect(Event::PreferredScale(180));
     b.expect(Event::KeyboardFocus(true));
     a.expect(Event::KeyboardFocus(false));
-    input.send(Motion(740.0, 150.0, 10));
+    input.send(Motion(740.0, 150.0, 9));
     b.expect(Event::PointerFocus(Some(Surface::Toplevel)));
-    input.send(Motion(760.0, 160.0, 11));
+    input.send(Motion(760.0, 160.0, 10));
     b.expect(Event::Motion { x: 120.0, y: 160.0 });
 
     // Delay B's resize ACK across a keyboard focus transfer and redraw of A.
     input.send(Resize(360, 280));
     b.configure(360, 280);
+    // The future right edge still belongs to B until the resized buffer commits.
+    const EDGE: f64 = 640.0 + 360.0;
+    input.send(Motion(EDGE, 140.0, 11));
+    b.expect(Event::Motion { x: 360.0, y: 140.0 });
     input.send(Motion(160.0, 140.0, 12));
     b.expect(Event::PointerFocus(None));
     input.send(Button(BTN_LEFT, true, 13));
@@ -79,16 +83,17 @@ pub(super) fn run(runtime: &Path, input: &Input) {
     b.expect(Event::Released(initial));
 
     // The resized hit box must end at logical x = 640 + 360, even at 150%.
-    input.send(Motion(999.0, 140.0, 15));
+    input.send(Motion(EDGE - 1.0, 140.0, 15));
     b.expect(Event::PointerFocus(Some(Surface::Toplevel)));
-    input.send(Motion(1000.0, 140.0, 16));
+    input.send(Motion(EDGE, 140.0, 16));
     b.expect(Event::PointerFocus(None));
     input.send(Motion(160.0, 140.0, 17));
     a.sync();
-    input.send(Motion(180.0, 160.0, 18));
-    a.expect(Event::Motion { x: 180.0, y: 160.0 });
-    ipc::under_load(runtime, || {
-        pad_motion(&mut a, input);
+    let (x, y) = (180.0, 160.0);
+    input.send(Motion(x, y, 18));
+    a.expect(Event::Motion { x, y });
+    ipc::under_load(runtime, subscription, || {
+        pad_motion(&mut a, input, (x, y));
         // Request another frame immediately after the first callback, forcing
         // the paced deadline to fire even if no more input arrives.
         let paced = a.present(400, 320);
@@ -124,7 +129,7 @@ pub(super) fn run(runtime: &Path, input: &Input) {
     assert_eq!(error.1, xdg_surface::Error::UnconfiguredBuffer as u32);
 }
 
-fn pad_motion(client: &mut Client, input: &Input) {
+fn pad_motion(client: &mut Client, input: &Input, origin: (f64, f64)) {
     let mut clock = Clock::default();
     let start = (1 << 32) + 123;
     client
@@ -165,11 +170,16 @@ fn pad_motion(client: &mut Client, input: &Input) {
             assert!((got.1 - want.1).abs() <= 1.0 / 256.0, "{got:?} vs {want:?}");
         }
         client.sync();
-        let motion = client
-            .pending
-            .iter()
-            .any(|event| matches!(event, Event::Motion { .. }));
-        assert_eq!(motion, time == start, "absolute motion during pointer lock");
+        let mut motions = client.pending.iter().filter_map(|event| match event {
+            Event::Motion { x, y } => Some((*x, *y)),
+            _ => None,
+        });
+        if time == start {
+            let (x, y) = motions.next().expect("missing unlocked motion");
+            assert!((x - origin.0 - expected.0).abs() <= 1.0 / 256.0, "x = {x}");
+            assert!((y - origin.1 - expected.1).abs() <= 1.0 / 256.0, "y = {y}");
+        }
+        assert_eq!(motions.next(), None, "unexpected absolute motion");
         assert!(!client.pending.contains(&Event::Locked(false)));
     }
 }

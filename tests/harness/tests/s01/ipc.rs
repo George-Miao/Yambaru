@@ -3,7 +3,6 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::thread;
 
@@ -70,6 +69,15 @@ impl Subscription {
         serde_json::from_str(&line).unwrap()
     }
 
+    fn action(&self, args: &[&str]) -> Value {
+        let mut receipt = request(args, "applied");
+        assert_eq!(receipt["source"]["kind"], "ipc");
+        receipt["type"] = "delta".into();
+        let event = self.next();
+        assert_eq!(event, receipt);
+        event
+    }
+
     pub(super) fn finish(mut self) {
         assert_eq!(
             self.events.recv_timeout(TIMEOUT),
@@ -96,17 +104,10 @@ pub(super) fn exercise(input: &Input) -> Subscription {
             let event = subscription.next();
             assert_eq!(event["source"]["kind"], "binding");
             event
+        } else if revision == 1 {
+            subscription.action(&["test-action", "--expected-revision", "0"])
         } else {
-            let mut receipt = if revision == 1 {
-                request(&["test-action", "--expected-revision", "0"], "applied")
-            } else {
-                request(&["test-action"], "applied")
-            };
-            assert_eq!(receipt["source"]["kind"], "ipc");
-            receipt["type"] = "delta".into();
-            let event = subscription.next();
-            assert_eq!(event, receipt);
-            event
+            subscription.action(&["test-action"])
         };
         assert_eq!(event["type"], "delta");
         assert_eq!(event["epoch"], epoch);
@@ -123,37 +124,37 @@ pub(super) fn exercise(input: &Input) -> Subscription {
     subscription
 }
 
-// Keep more requests in flight than fit in one turn. Each connection must
-// successfully complete a full burst before we begin testing frame/input wakes.
-pub(super) fn under_load(runtime: &Path, exercise: impl FnOnce()) {
-    const CLIENTS: usize = 8;
+// The server admits only one request per connection and reduces 16 per turn.
+// Keep two bursts outstanding on each of 24 independent connections; replace
+// one burst at a time so no connection needs a fresh request to make progress.
+pub(super) fn under_load(runtime: &Path, subscription: &Subscription, exercise: impl FnOnce()) {
+    const CLIENTS: usize = 24;
     const BURST: usize = 8;
     const REQUEST: &[u8] = br#"{"version":1,"id":1,"command":"snapshot"}"#;
-    let mut burst = Vec::new();
+    let mut burst = Vec::with_capacity((REQUEST.len() + 4) * BURST);
     for _ in 0..BURST {
         burst.extend((REQUEST.len() as u32).to_be_bytes());
         burst.extend(REQUEST);
     }
-    let running = AtomicBool::new(true);
-    let replies = AtomicUsize::new(0);
-    let (ready, rx) = mpsc::channel();
     thread::scope(|scope| {
-        struct Stop<'a>(&'a AtomicBool);
-        impl Drop for Stop<'_> {
-            fn drop(&mut self) {
-                self.0.store(false, Ordering::Relaxed);
-            }
-        }
-        let _stop = Stop(&running);
-        for _ in 0..CLIENTS {
-            scope.spawn(|| {
-                let mut stream = UnixStream::connect(runtime.join(IPC)).unwrap();
+        let (ready, started) = mpsc::channel();
+        let (stop, running) = mpsc::channel::<()>();
+        let load = scope.spawn(move || {
+            let mut clients = Vec::with_capacity(CLIENTS);
+            for _ in 0..CLIENTS {
+                let stream = UnixStream::connect(runtime.join(IPC)).unwrap();
                 stream.set_read_timeout(Some(TIMEOUT)).unwrap();
                 stream.set_write_timeout(Some(TIMEOUT)).unwrap();
-                let mut frame = Vec::new();
-                let mut first = true;
-                while running.load(Ordering::Relaxed) {
-                    stream.write_all(&burst).unwrap();
+                clients.push((stream, 3));
+            }
+            for (stream, _) in &mut clients {
+                stream.write_all(&burst).unwrap();
+                stream.write_all(&burst).unwrap();
+            }
+            let mut frame = Vec::new();
+            let mut replies = 0;
+            let mut round = |refill: bool| {
+                for (stream, revision) in &mut clients {
                     for _ in 0..BURST {
                         let mut header = [0; 4];
                         stream.read_exact(&mut header).unwrap();
@@ -163,20 +164,38 @@ pub(super) fn under_load(runtime: &Path, exercise: impl FnOnce()) {
                         stream.read_exact(&mut frame).unwrap();
                         let snapshot: Value = serde_json::from_slice(&frame).unwrap();
                         assert_eq!(snapshot["type"], "snapshot");
-                        assert_eq!(snapshot["revision"], 3);
+                        let next = snapshot["revision"].as_u64().unwrap();
+                        assert!((*revision..=4).contains(&next));
+                        assert_eq!(snapshot["counter"], next);
+                        *revision = next;
                     }
-                    replies.fetch_add(BURST, Ordering::Relaxed);
-                    if first {
-                        ready.send(()).unwrap();
-                        first = false;
+                    replies += BURST;
+                    if refill {
+                        stream.write_all(&burst).unwrap();
                     }
                 }
-            });
-        }
-        for _ in 0..CLIENTS {
-            rx.recv_timeout(TIMEOUT).expect("IPC load did not start");
-        }
+            };
+            round(true);
+            ready.send(()).unwrap();
+            while running.try_recv() == Err(mpsc::TryRecvError::Empty) {
+                round(true);
+            }
+            // One final refill after the receipt, then drain both queued bursts.
+            round(true);
+            round(false);
+            round(false);
+            assert!(clients.iter().all(|(_, revision)| *revision == 4));
+            replies
+        });
+        started
+            .recv_timeout(TIMEOUT)
+            .expect("IPC load did not start");
+        let event = subscription.action(&["test-action", "--expected-revision", "3"]);
+        assert_eq!(event["revision"], 4);
+        assert_eq!(event["counter"], 4);
         exercise();
+        stop.send(()).unwrap();
+        let replies = load.join().unwrap();
+        eprintln!("{replies} snapshots across {CLIENTS} clients; revision 4 delivered under load");
     });
-    eprintln!("{} IPC snapshots under load", replies.into_inner());
 }

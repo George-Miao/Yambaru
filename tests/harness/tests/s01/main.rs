@@ -31,7 +31,7 @@ fn two_clients() {
             let run = |driver| {
                 session(runtime, driver, Backend::Headless, |input| {
                     let subscription = ipc::exercise(input);
-                    headless::run(runtime, input);
+                    headless::run(runtime, input, &subscription);
                     subscription
                 })
                 .finish();
