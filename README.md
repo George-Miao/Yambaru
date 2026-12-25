@@ -323,25 +323,121 @@ nix build -L .#checks.x86_64-linux.yambaru-export
 These checks use pinned Lavapipe and Vulkan validation. Only the test build
 can pair a virtual DRM display with an unrelated software Vulkan device.
 The export guest runs the actual daemon, presents private and public windows,
-checks exported pixels and exercises failed requests.
+checks exported pixels and exercises failed requests. It also drives the same
+`yambaru-patches` client used below. This client runs from the checkout, not
+from the installed daemon package.
 
 ### Physical HDR and mixed displays (pending)
 
-On a dedicated seat, start with one PQ display. Record the model, EDID,
-connector and mode including refresh. Save snapshots before and after each
-measurement. Match the same output generation and confirmed PQ frame;
-record white, peak and framebuffer format. Check the active link separately
-with an inline DP or HDMI analyzer at that timing: RGB at least 10 bits per
-component, BT.2020 RGB, ST 2084 EOTF and static metadata type 1. Save the
-analyzer trace with the snapshots.
+Use an authorized, otherwise empty native session on the Radeon RX 6900 XT.
+Start with one PQ display at scale 1 and at least 640 x 480. Use its actual
+connector in the [output settings](#output-color-and-protected-windows).
+Request `hdr` with 203 nits reference white. Leave `scene.effect` off and
+`private_apps` empty for the first run. For example, save `session.toml`
+with the following settings, replacing `DP-1` in both places as needed:
 
-Add an SDR display and make an SDR export. With a fixed transform, compare
-an SDR editor patch before and after opening a tagged HDR client. Require
-stability within one output code and distinct highlights below peak. Force
-a failed HDR transition, reconnect and repeat across seat suspend and resume.
-Verify that fallback restores SDR with default colorimetry and no HDR
-metadata and that the other head stays usable. No physical link or panel
-measurement is implied by the software checks.
+```toml
+version = 1
+
+[outputs."DP-1"]
+mode = "hdr"
+white_nits = 203
+```
+
+On the active tty, start a new foreground session. `exec` preserves the PID
+in its private IPC socket name:
+
+```sh
+nix build
+sh -c 'export YAMBARU_SOCKET="$XDG_RUNTIME_DIR/yambaru-hdr-$$.sock"
+  echo "$YAMBARU_SOCKET"
+  exec ./result/bin/yambaru --native \
+  --socket yambaru-0 --drm-driver amdgpu --config "$PWD/session.toml" \
+  --export-sdr DP-1'
+```
+
+Wait for `WAYLAND_DISPLAY=yambaru-0` from this process. In a separate
+control terminal with the same `XDG_RUNTIME_DIR`, paste the full socket
+path printed by this launch:
+
+```sh
+printf 'HDR session socket: '
+read -r YAMBARU_SOCKET
+export YAMBARU_SOCKET
+./result/bin/yam snapshot
+```
+
+Continue only while that foreground process is running and the snapshot
+shows the intended active seat and connector. Repeat the socket handoff after
+every restart.
+
+The driver filter is not a device selector. Record the card, monitor model,
+EDID, connector, mode, refresh and analyzer settings. From another terminal
+on the same host as the same user, without switching VTs, run:
+
+```sh
+nix develop -c cargo run --locked -p yambaru-render-tests --bin yambaru-patches -- \
+  --socket "$XDG_RUNTIME_DIR/yambaru-0"
+```
+
+Keep other clients closed. The session places one untagged editor on each
+output, then one tagged PQ window beside each editor. Move the cursor away
+from the top row of patches. Coordinates below are output-local pixels from
+the top left, at scale 1.
+
+1. Wait for `READY editor`. Sample the white editor at `(64, 48)`.
+2. Type `show` and press Enter. At `READY mixed`, measure the same editor
+   and read the eight neutral patches at `y = 48`, from `x = 136` through
+   `248` in steps of 16. Their input codes are 0, 520, 594, 616, 636, 668,
+   712 and 769 (about 0, 100, 203, 250, 300, 400, 600 and 1000 nits).
+   Check distinct highlights below the reported peak. In the control terminal
+   request a [one-shot SDR export](#one-shot-sdr-export). This checks both
+   socket peers and signals only the original process via a Linux pidfd:
+
+   ```sh
+   nix shell --inputs-from . nixpkgs#python3 -c python3 -I - <<'PY'
+   import os, re, signal, socket, struct
+   from pathlib import Path
+
+   root = Path(os.environ["XDG_RUNTIME_DIR"])
+   ipc = Path(os.environ["YAMBARU_SOCKET"])
+   match = re.fullmatch(r"yambaru-hdr-([1-9][0-9]*)\.sock", ipc.name)
+   if not match or not root.is_absolute() or ipc.parent != root:
+       raise SystemExit("Expected this launch's HDR session socket")
+   pid = int(match[1])
+   fd = os.pidfd_open(pid)
+   for path in (ipc, root / "yambaru-0"):
+       with socket.socket(socket.AF_UNIX) as peer:
+           peer.connect(str(path))
+           cred = peer.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
+           if struct.unpack("iII", cred)[:2] != (pid, os.geteuid()):
+               raise SystemExit("Wrong session; no signal sent")
+   signal.pidfd_send_signal(fd, signal.SIGUSR1)
+   PY
+   ```
+
+   Compare the independent SDR rendering. A PNG is not a link measurement.
+3. Type `hide`. At `READY editor`, remeasure the white patch. With the same
+   output transform throughout, require stability within one output code
+   across the three readings. Type `quit` and wait for `CLOSED`.
+
+Bracket each reading with `./result/bin/yam snapshot` from a separate shell.
+Save the snapshots and analyzer trace together. Check the same connector,
+generation, confirmed encoding and timing before and after. Record the
+presented frame IDs, white, peak and format. Client readiness alone does
+not establish HDR. Require confirmed PQ and XR30 on the HDR head and
+independently verify **active** RGB at 10 or more bits per component,
+BT.2020 RGB, ST 2084 EOTF and static metadata type 1 with an inline DP or
+HDMI analyzer at that timing.
+
+Repeat with a second display configured for `sdr`, checking both displays
+and the SDR export. Try `panel.wgsl` separately to check the animated panel
+without changing the baseline. Restart the client after a topology change
+or VT switch. Repeat after replug and seat resume. With an SDR-only sink on
+the HDR-requesting connector, check the specific fallback, confirmed SDR,
+default colorimetry, no HDR metadata and continued operation of the other
+head. A parked head or lost signal is not a successful fallback. No physical
+link or panel measurement is implied by the software checks.
 
 ## Native probes
 
