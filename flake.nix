@@ -16,7 +16,7 @@
         overlays = [ devshell.overlays.default ];
       };
       deps = import ./nix/dependencies.nix { inherit pkgs; };
-      yambaru = import ./nix/package.nix { inherit pkgs deps; };
+      inherit (import ./nix/package.nix { inherit pkgs deps; }) yambaru headless;
     in
     {
       devShells.${system}.default = import ./nix/shell.nix { inherit pkgs deps; };
@@ -26,6 +26,7 @@
       };
       checks.${system} = {
         inherit yambaru;
+        yambaru-headless = headless;
         yambaru-vm = import ./tests/vm {
           inherit pkgs yambaru;
           inherit (deps) libinput;

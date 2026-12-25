@@ -1,4 +1,4 @@
-name: S00
+name: S01
 on:
   push:
   pull_request:
@@ -18,13 +18,13 @@ jobs:
       - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
         with:
           enable_kvm: true
-      - name: Verify workspace and seeded replay
+      - name: Verify workspace, replay and headless sessions
         shell: bash
         run: |
           mkdir -p target/ci
           echo "$GITHUB_SHA" > target/ci/commit
           sha256sum Cargo.lock flake.lock > target/ci/locks.sha256
-          nix develop --no-update-lock-file -c cargo xtask verify S00 2>&1 | tee target/ci/verify.log
+          nix develop --no-update-lock-file -c cargo xtask verify S01 2>&1 | tee target/ci/verify.log
       - name: Expand replay seeds
         if: github.event_name == 'schedule'
         shell: bash
@@ -37,13 +37,13 @@ jobs:
               cargo xtask replay target/ci/nightly.trace
             done
           SEEDS
-      - name: Check package and boot KVM guest
+      - name: Check package, isolated headless sessions and KVM guest
         shell: bash
         run: nix flake check --no-update-lock-file -L 2>&1 | tee target/ci/flake.log
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: failure()
         with:
-          name: s00-failure
+          name: s01-failure
           path: |
             target/ci/
             tests/traces/
