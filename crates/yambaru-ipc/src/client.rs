@@ -55,7 +55,14 @@ impl Client {
                     "missing IPC reply",
                 ));
             };
-            if reply.version != VERSION || reply.id != self.request.id {
+            if reply.version != VERSION
+                || reply.id != self.request.id
+                || reply.native.as_ref().is_some_and(|report| {
+                    self.request.command != Command::Snapshot
+                        || !matches!(reply.result, Outcome::Snapshot(_))
+                        || !report.fits()
+                })
+            {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "mismatched IPC reply",

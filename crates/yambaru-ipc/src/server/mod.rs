@@ -20,6 +20,7 @@ use futures_util::{StreamExt, TryStreamExt, stream};
 
 use self::inbox::Inbox;
 use crate::endpoint::{Endpoint, peer, socket_path};
+use crate::native::Report;
 use crate::protocol::{Incoming, incoming, send};
 use crate::{Command, Failure, Handle, Outcome, Reply, Source};
 
@@ -63,6 +64,27 @@ impl Server {
     /// Drive I/O and reduction locally. No client can outlive this future.
     /// Shutdown takes priority over the inbox, including when it is full.
     pub async fn run(self, shutdown: impl Future<Output = ()>) -> io::Result<()> {
+        self.drive(shutdown, None).await
+    }
+
+    /// Drive a native session. Sample current state synchronously on this
+    /// thread during each accepted, revision-matched snapshot query. The
+    /// callback must be nonblocking and return at most 64 pads with device,
+    /// connector, driver and fallback strings of at most 255 bytes. Sampling never
+    /// increments a revision or contributes events to subscription history.
+    pub async fn run_native(
+        self,
+        shutdown: impl Future<Output = ()>,
+        sample: impl Fn() -> Report,
+    ) -> io::Result<()> {
+        self.drive(shutdown, Some(&sample)).await
+    }
+
+    async fn drive(
+        self,
+        shutdown: impl Future<Output = ()>,
+        sample: Option<&dyn Fn() -> Report>,
+    ) -> io::Result<()> {
         let mut shutdown = pin!(shutdown);
         let stop = CancelToken::new();
         let inbox = Inbox::new(&self.handle, self.slots);
@@ -74,7 +96,7 @@ impl Server {
             if let Poll::Ready(result) = clients.as_mut().poll(cx) {
                 return Poll::Ready(Some(result));
             }
-            if inbox.dispatch(TURN) {
+            if inbox.dispatch(TURN, sample) {
                 cx.waker().wake_by_ref();
             }
             Poll::Pending

@@ -5,6 +5,8 @@ use compio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use compio::net::UnixStream;
 use serde::{Deserialize, Serialize};
 
+use crate::native::Report;
+
 pub const VERSION: u32 = 1;
 const MAX_FRAME: usize = 1 << 20;
 
@@ -89,13 +91,18 @@ pub enum Outcome {
     Error { error: Failure },
 }
 
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct Reply {
     pub version: u32,
     pub id: u64,
 
     #[serde(flatten)]
     pub result: Outcome,
+
+    /// Present on successful native snapshot queries only. Subscription
+    /// baselines and replacement snapshots always carry policy state alone.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub native: Option<Box<Report>>,
 }
 
 impl Reply {
@@ -104,6 +111,7 @@ impl Reply {
             version: VERSION,
             id,
             result,
+            native: None,
         }
     }
 

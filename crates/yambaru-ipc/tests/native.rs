@@ -1,0 +1,171 @@
+use std::cell::{Cell, RefCell};
+use std::fs::Permissions;
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+use std::time::Duration;
+
+use compio::runtime::Runtime;
+use compio::time::timeout;
+use futures_channel::oneshot;
+use futures_util::future::join;
+use yambaru_ipc::native::{Acceleration, Output, Pad, Report, ResolutionSource, Seat};
+use yambaru_ipc::{Client, Command, Failure, Outcome, Reply, Request, Server};
+
+async fn query(path: &Path, command: Command, revision: u64) -> Reply {
+    let mut request = Request::new(1, command);
+    request.expected_revision = Some(revision);
+    let mut client = Client::send(path, request).await.unwrap();
+    client.next().await.unwrap().unwrap()
+}
+
+fn pad(id: u64) -> Pad {
+    Pad {
+        id,
+        name: "Internal Touchpad".into(),
+        drag_requested: true,
+        native_drag: true,
+        tap_requested: true,
+        tap: true,
+        tap_drag: false,
+        drag_lock: false,
+        acceleration: Acceleration::Yambaru,
+        speed: 0.1,
+        resolution_x: Some(42),
+        resolution_source: ResolutionSource::Device,
+        fallback_reason: None,
+    }
+}
+
+fn output(generation: u64) -> Output {
+    Output {
+        generation,
+        driver: "vkms".into(),
+        connector: "Virtual-1".into(),
+        width: 1280,
+        height: 720,
+        refresh_mhz: 60_000,
+        scale: 1.0,
+        presented_frame: None,
+    }
+}
+
+#[test]
+fn explicit_queries_sample_local_state_without_publishing_motion_revisions() {
+    Runtime::new().unwrap().block_on(async {
+        let dir = tempfile::Builder::new()
+            .permissions(Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap();
+        let path = dir.path().join("session");
+        let server = Server::bind_at(&path).unwrap();
+        let handle = server.handle();
+        let state = RefCell::new(Report {
+            active: true,
+            output: Some(output(1)),
+            pads: vec![pad(5)],
+            seat: Seat::default(),
+        });
+        let samples = Cell::new(0);
+        let (stop, shutdown) = oneshot::channel();
+        let run = server.run_native(async { shutdown.await.unwrap() }, || {
+            samples.set(samples.get() + 1);
+            state.borrow().clone()
+        });
+        let check = async {
+            let mut events = Client::send(&path, Request::new(2, Command::Subscribe))
+                .await
+                .unwrap();
+            let initial = events.next().await.unwrap().unwrap();
+            assert_eq!(initial.result, Outcome::Snapshot(handle.snapshot()));
+            assert!(initial.native.is_none());
+            let before = query(&path, Command::Snapshot, 0).await;
+            assert_eq!(before.native.as_deref(), Some(&*state.borrow()));
+            {
+                let mut current = state.borrow_mut();
+                current.output.as_mut().unwrap().presented_frame = Some(8);
+                current.seat = Seat {
+                    pointer: [145.5, 260.25],
+                    focus: Some(27),
+                    motions: 3,
+                    pad_motions: 2,
+                    gain_applications: 2,
+                    presses: 1,
+                    buttons_down: 1,
+                    grabbed: true,
+                    drag: true,
+                    last_press_us: Some(1_234_567),
+                    first_motion_after_press_us: Some(1_234_567),
+                    ..Seat::default()
+                };
+            }
+            let during = query(&path, Command::Snapshot, 0).await;
+            assert_eq!(during.native.as_deref(), Some(&*state.borrow()));
+            assert_eq!(before.native.unwrap().output.unwrap().presented_frame, None);
+            assert_eq!(before.result, during.result);
+            {
+                let mut current = state.borrow_mut();
+                current.active = false;
+                current.output = None;
+                current.pads.clear();
+                current.seat.buttons_down = 0;
+                current.seat.grabbed = false;
+                current.seat.drag = false;
+                current.seat.releases += 1;
+            }
+            let suspended = query(&path, Command::Snapshot, 0).await;
+            assert_eq!(suspended.native.as_deref(), Some(&*state.borrow()));
+            {
+                let mut current = state.borrow_mut();
+                current.active = true;
+                current.output = Some(output(2));
+                current.pads.push(Pad {
+                    acceleration: Acceleration::Libinput,
+                    resolution_x: None,
+                    resolution_source: ResolutionSource::Unavailable,
+                    fallback_reason: Some("missing X axis".into()),
+                    ..pad(6)
+                });
+            }
+            let resumed = query(&path, Command::Snapshot, 0).await;
+            assert_eq!(resumed.native.as_deref(), Some(&*state.borrow()));
+            let applied = query(&path, Command::TestAction, 0).await;
+            assert!(applied.native.is_none());
+            let Outcome::Applied(change) = applied.result else {
+                panic!("expected an action receipt")
+            };
+            assert_eq!(change.state.revision, 1);
+            let event = events.next().await.unwrap().unwrap();
+            assert_eq!(event.result, Outcome::Delta(change));
+            assert!(event.native.is_none());
+            let stale = query(&path, Command::Snapshot, 0).await;
+            assert_eq!(
+                stale.result,
+                Outcome::Error {
+                    error: Failure::StaleRevision
+                }
+            );
+            assert!(stale.native.is_none());
+            assert_eq!(samples.get(), 4);
+            // Reject oversized provider data before serialization. A failure
+            // must still settle the request and leave room for the next one.
+            state.borrow_mut().pads = (0..65).map(pad).collect();
+            let oversized = query(&path, Command::Snapshot, 1).await;
+            assert_eq!(
+                oversized.result,
+                Outcome::Error {
+                    error: Failure::Exhausted
+                }
+            );
+            assert!(oversized.native.is_none());
+            state.borrow_mut().pads.clear();
+            let after = query(&path, Command::Snapshot, 1).await;
+            assert_eq!(after.native.as_deref(), Some(&*state.borrow()));
+            stop.send(()).unwrap();
+        };
+        let (result, ()) = timeout(Duration::from_secs(3), join(run, check))
+            .await
+            .unwrap();
+        result.unwrap();
+        assert_eq!(handle.stats().admitted, handle.stats().settled);
+    });
+}

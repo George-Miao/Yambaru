@@ -75,7 +75,7 @@ fn failed_reply_write_cannot_undo_or_repeat_a_commit() {
         let mut job = pin!(server.serve(stream, &inbox, &stop, &turn));
         let drive = poll_fn(|cx| {
             let result = job.as_mut().poll(cx);
-            inbox.dispatch(1);
+            inbox.dispatch(1, None);
             result
         });
         let err = timeout(Duration::from_secs(2), drive)
