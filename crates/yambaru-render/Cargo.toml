@@ -10,6 +10,7 @@ drm-ffi = "0.9.1"
 half = "2.7"
 libc = "0.2"
 memmap2 = "0.9"
+naga = { version = "31", features = ["wgsl-in", "spv-out"] }
 yambaru-color = { path = "../yambaru-color" }
 
 [build-dependencies]

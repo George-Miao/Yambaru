@@ -149,6 +149,10 @@ pub struct Draw<'a> {
     pub texture: &'a Texture,
     /// Latched per commit, independent of buffer storage or texture reuse.
     pub color: Color,
+    pub privacy: crate::effects::Privacy,
+    /// Contiguous trailing draws above the panel (drag icons, popups).
+    /// The explicit cursor is always on top, independent of this flag.
+    pub overlay: bool,
     /// Destination in physical output pixels, before clipping to the output.
     pub origin: [i32; 2],
     pub size: [u32; 2],
@@ -166,6 +170,8 @@ impl<'a> Draw<'a> {
         Self {
             texture,
             color: Color::SRGB,
+            privacy: Default::default(),
+            overlay: false,
             origin,
             size,
             source: [0.0, 0.0, size[0] as f32, size[1] as f32],
@@ -196,21 +202,23 @@ impl<'a> Draw<'a> {
         if self.opacity == 0.0 {
             return None;
         }
-        let [x, y] = self.origin;
-        let [w, h] = self.size;
-        let [width, height] = target;
-        let right = x.saturating_add_unsigned(w).min(width as i32);
-        let bottom = y.saturating_add_unsigned(h).min(height as i32);
-        let x = x.max(0);
-        let y = y.max(0);
-        (x < right && y < bottom).then(|| vk::Rect2D {
-            offset: vk::Offset2D { x, y },
-            extent: vk::Extent2D {
-                width: (right - x) as u32,
-                height: (bottom - y) as u32,
-            },
-        })
+        clip(self.origin, self.size, target)
     }
+}
+
+pub(crate) fn clip([x, y]: [i32; 2], [w, h]: [u32; 2], target: [u32; 2]) -> Option<vk::Rect2D> {
+    let [width, height] = target;
+    let right = x.saturating_add_unsigned(w).min(width as i32);
+    let bottom = y.saturating_add_unsigned(h).min(height as i32);
+    let x = x.max(0);
+    let y = y.max(0);
+    (x < right && y < bottom).then(|| vk::Rect2D {
+        offset: vk::Offset2D { x, y },
+        extent: vk::Extent2D {
+            width: (right - x) as u32,
+            height: (bottom - y) as u32,
+        },
+    })
 }
 
 /// Identity survives a hotplug or an obsolete frame finishing late.

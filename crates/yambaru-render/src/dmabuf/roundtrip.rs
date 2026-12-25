@@ -339,6 +339,70 @@ fn exported_linear_rgb_plane_is_imported_not_copied_as_shm() {
 
 #[test]
 #[ignore = "requires isolated Lavapipe with real DMA-BUF export"]
+fn protected_import_fully_releases_before_capture_retires() {
+    use crate::effects::Panel;
+
+    let mut renderer = renderer();
+    let (fd, layout) = export(&renderer).unwrap();
+    let commit = Commit {
+        epoch: 1,
+        generation: 1,
+        surface: 9,
+        serial: 8,
+    };
+    let released = Rc::new(Cell::new(false));
+    let observed = released.clone();
+    let lease = Lease::implicit(commit, fd, move |_, status| {
+        status.unwrap();
+        assert!(!observed.replace(true));
+    })
+    .unwrap();
+    // SAFETY: Same device, immutable source from the matching export.
+    let texture = unsafe { renderer.import(layout, LINEAR, lease.read(commit).unwrap()) }.unwrap();
+    let mut draw = Draw::new(&texture, [0, 0]);
+    draw.privacy.private = true;
+    let frame = renderer
+        .panel(
+            Plan {
+                target: Target {
+                    epoch: 1,
+                    output: 1,
+                    generation: 1,
+                    frame: 1,
+                    revision: 1,
+                },
+                size: layout.size,
+                draws: &[draw],
+                cursor: Some(draw),
+                deadline: Instant::now(),
+                readback: true,
+            },
+            yambaru_color::Target::CAPTURE,
+            0,
+            Panel {
+                origin: [0, 0],
+                size: layout.size,
+                seconds: 0.,
+                progress: 0.,
+            },
+        )
+        .unwrap();
+    drop(lease);
+    drop(texture);
+    assert!(released.get());
+    assert!(frame.commits().is_empty());
+    let timeout = Instant::now() + Duration::from_secs(3);
+    while !frame.is_ready().unwrap() {
+        assert!(Instant::now() < timeout);
+        thread::sleep(Duration::from_micros(100));
+    }
+    for pixel in frame.pixels().unwrap().unwrap() {
+        assert_eq!(pixel.map(half::f16::to_f32), [0., 0., 0., 1.]);
+    }
+}
+
+#[test]
+#[ignore = "requires isolated Lavapipe with real DMA-BUF export"]
 fn ar30_linear_dma_import_and_client_snapshot_preserve_pq_and_two_bit_alpha() {
     use yambaru_color::{Alpha, Color};
 
