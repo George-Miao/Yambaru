@@ -18,10 +18,10 @@ pub enum Intent {
 #[repr(u32)]
 pub enum Alpha {
     /// Premultiplied after transfer encoding (the Wayland default).
-    Encoded = 0,
+    Encoded  = 0,
 
     /// Premultiplied before transfer encoding.
-    Linear = 1,
+    Linear   = 1,
 
     /// Not premultiplied.
     Straight = 2,
@@ -36,22 +36,22 @@ pub struct Color {
 }
 
 impl Color {
+    pub const PQ: Self = Self {
+        encoding: Encoding::Bt2020Pq,
+        ..Self::SRGB
+    };
     pub const SRGB: Self = Self {
         encoding: Encoding::Srgb,
         intent: Intent::Perceptual,
         alpha: Alpha::Encoded,
     };
 
-    pub const PQ: Self = Self {
-        encoding: Encoding::Bt2020Pq,
-        ..Self::SRGB
-    };
-
     pub const fn with_alpha(self, alpha: Alpha) -> Self {
         Self { alpha, ..self }
     }
 
-    /// Packed `color_decode` argument. Bits 0-1 select alpha and bit 2 selects PQ.
+    /// Packed `color_decode` argument. Bits 0-1 select alpha and bit 2 selects
+    /// PQ.
     pub const fn selector(self) -> u32 {
         let encoding = match self.encoding {
             Encoding::Srgb => 0,

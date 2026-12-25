@@ -1,22 +1,28 @@
-use smithay::backend::input::{ButtonState, KeyState};
-use smithay::desktop::Window;
-use smithay::input::keyboard::{KeyboardTarget, ModifiersState};
-use smithay::input::pointer::{
-    ButtonEvent, CursorImageStatus, MotionEvent, PointerHandle, RelativeMotionEvent,
+use smithay::{
+    backend::input::{ButtonState, KeyState},
+    delegate_pointer_constraints, delegate_relative_pointer, delegate_seat,
+    desktop::Window,
+    input::{
+        Seat, SeatHandler, SeatState,
+        keyboard::{KeyboardTarget, ModifiersState},
+        pointer::{
+            ButtonEvent, CursorImageStatus, MotionEvent, PointerHandle, RelativeMotionEvent,
+        },
+    },
+    reexports::wayland_server::{Resource, backend::ObjectId, protocol::wl_surface::WlSurface},
+    utils::{Logical, Point, SERIAL_COUNTER, Serial},
+    wayland::{
+        pointer_constraints::{
+            PointerConstraint, PointerConstraintsHandler, with_pointer_constraint,
+        },
+        selection::{
+            SelectionHandler,
+            data_device::{
+                DataDeviceHandler, DataDeviceState, ServerDndGrabHandler, set_data_device_focus,
+            },
+        },
+    },
 };
-use smithay::input::{Seat, SeatHandler, SeatState};
-use smithay::reexports::wayland_server::Resource;
-use smithay::reexports::wayland_server::backend::ObjectId;
-use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
-use smithay::utils::{Logical, Point, SERIAL_COUNTER, Serial};
-use smithay::wayland::pointer_constraints::{
-    PointerConstraint, PointerConstraintsHandler, with_pointer_constraint,
-};
-use smithay::wayland::selection::SelectionHandler;
-use smithay::wayland::selection::data_device::{
-    DataDeviceHandler, DataDeviceState, ServerDndGrabHandler, set_data_device_focus,
-};
-use smithay::{delegate_pointer_constraints, delegate_relative_pointer, delegate_seat};
 
 use super::State;
 
@@ -39,6 +45,8 @@ impl Trigger {
 }
 
 impl State {
+    pub(super) const KEY_F12: u32 = 88;
+
     pub(super) fn focus(&mut self, window: Option<&Window>) {
         let window = window.filter(|_| self.keyboard_active);
         if let Some(window) = window {
@@ -59,8 +67,6 @@ impl State {
         }
         self.dirty = true;
     }
-
-    pub(super) const KEY_F12: u32 = 88;
 
     pub(super) fn key(&mut self, code: u32, down: bool, time: u32) {
         if code == Self::KEY_F12 {
@@ -384,7 +390,8 @@ impl PointerConstraintsHandler for State {
         self.dirty = true;
     }
 
-    // Cursor position hints are advisory. Keep the real seat position on unlock.
+    // Cursor position hints are advisory. Keep the real seat position on
+    // unlock.
     fn cursor_position_hint(&mut self, _: &WlSurface, _: &PointerHandle<Self>, _: Position) {}
 }
 

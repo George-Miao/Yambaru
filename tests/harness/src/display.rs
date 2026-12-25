@@ -1,5 +1,7 @@
-use std::collections::BTreeMap;
-use std::thread::{self, ThreadId};
+use std::{
+    collections::BTreeMap,
+    thread::{self, ThreadId},
+};
 
 use crate::Clock;
 
@@ -31,7 +33,8 @@ pub enum Completion {
     Stale(Frame),
 }
 
-/// Synthetic connectors and GPU fences, independent of the host display and clock.
+/// Synthetic connectors and GPU fences, independent of the host display and
+/// clock.
 #[derive(Debug)]
 pub struct FakeDisplay {
     epoch: u64,
@@ -81,7 +84,8 @@ impl FakeDisplay {
         true
     }
 
-    /// Schedule a fence at an absolute clock time. Reject obsolete work before submission.
+    /// Schedule a fence at an absolute clock time. Reject obsolete work before
+    /// submission.
     pub fn submit(&mut self, output: Output, ready_us: u64) -> Option<Frame> {
         if !self.is_live(output) {
             return None;

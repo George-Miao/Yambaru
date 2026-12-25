@@ -1,20 +1,25 @@
-use std::ffi::OsStr;
-use std::io;
-use std::os::fd::OwnedFd;
-use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::task::{Context, Poll};
+use std::{
+    ffi::OsStr,
+    io,
+    os::fd::OwnedFd,
+    path::Path,
+    sync::atomic::{AtomicU64, Ordering},
+    task::{Context, Poll},
+};
 
 use compio::runtime::fd::PollFd;
 use libseat::SeatEvent;
 use udev::{EventType, MonitorBuilder, MonitorSocket};
 
-use crate::heads::Heads;
-use crate::scanout::Scanout;
-use crate::seat::{Devices, Seat};
-use crate::{Encoding, FlipStamp, SignalPolicy, SignalState, card};
+use crate::{
+    Encoding, FlipStamp, SignalPolicy, SignalState, card,
+    heads::Heads,
+    scanout::Scanout,
+    seat::{Devices, Seat},
+};
 
-/// One live modeset. Pair the generation with the session epoch outside the process.
+/// One live modeset. Pair the generation with the session epoch outside the
+/// process.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct OutputId(u64);
 
@@ -183,8 +188,8 @@ pub struct Display {
 }
 
 impl Display {
-    /// Select by exact DRM driver name, or prefer the boot GPU when unspecified.
-    /// VKMS uses the fixed 1280x720 60 Hz fixture timing.
+    /// Select by exact DRM driver name, or prefer the boot GPU when
+    /// unspecified. VKMS uses the fixed 1280x720 60 Hz fixture timing.
     pub fn open(driver: Option<&str>) -> io::Result<Self> {
         let seat = Seat::open()?;
         // Start the monitor before the first enumeration, including when the

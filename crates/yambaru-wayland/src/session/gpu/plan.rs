@@ -1,22 +1,25 @@
-use std::rc::Rc;
-use std::time::Instant;
+use std::{rc::Rc, time::Instant};
 
-use smithay::input::pointer::{CursorImageStatus, CursorImageSurfaceData};
-use smithay::reexports::pixman::{Box32, Overlap, Region32};
-use smithay::utils::{Buffer, Logical, Physical, Point, Rectangle, Size, Transform};
-use smithay::wayland::compositor::{
-    RectangleKind, RegionAttributes, SurfaceData, TraversalAction, with_states,
+use smithay::{
+    input::pointer::{CursorImageStatus, CursorImageSurfaceData},
+    reexports::pixman::{Box32, Overlap, Region32},
+    utils::{Buffer, Logical, Physical, Point, Rectangle, Size, Transform},
+    wayland::compositor::{
+        RectangleKind, RegionAttributes, SurfaceData, TraversalAction, with_states,
+    },
 };
 use wayland_server::protocol::wl_surface::WlSurface;
 use yambaru_color::{Color, Target as Destination};
-use yambaru_render::effects::{Panel, Privacy};
 use yambaru_render::{
-    Draw, Error, Format, Plan, Target, Texture, Transform as Rotation, lease::Commit,
+    Draw, Error, Format, Frame, Plan, Renderer, Target, Texture, Transform as Rotation,
+    effects::{Panel, Privacy},
+    lease::Commit,
 };
-use yambaru_render::{Frame, Renderer};
 
-use super::super::{State, buffer, presentation::Feedback, scene::Queued, subsurface};
-use super::Head;
+use super::{
+    super::{State, buffer, presentation::Feedback, scene::Queued, subsurface},
+    Head,
+};
 
 type Pixels = Rectangle<i32, Physical>;
 

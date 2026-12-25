@@ -1,12 +1,12 @@
 use std::io;
 
-use wayland_client::protocol::{wl_keyboard, wl_pointer, wl_seat};
-use wayland_client::{Connection, Dispatch, Proxy, QueueHandle, WEnum, delegate_noop};
-use wayland_protocols::wp::pointer_constraints::zv1::client::{
-    zwp_locked_pointer_v1, zwp_pointer_constraints_v1,
+use wayland_client::{
+    Connection, Dispatch, Proxy, QueueHandle, WEnum, delegate_noop,
+    protocol::{wl_keyboard, wl_pointer, wl_seat},
 };
-use wayland_protocols::wp::relative_pointer::zv1::client::{
-    zwp_relative_pointer_manager_v1, zwp_relative_pointer_v1,
+use wayland_protocols::wp::{
+    pointer_constraints::zv1::client::{zwp_locked_pointer_v1, zwp_pointer_constraints_v1},
+    relative_pointer::zv1::client::{zwp_relative_pointer_manager_v1, zwp_relative_pointer_v1},
 };
 
 use super::{ClientEvent, Surface, Window, XdgClient};
@@ -21,12 +21,14 @@ pub(super) struct Seat {
 }
 
 impl XdgClient {
-    /// The first seat advertised to this client, shared with its pointer and keyboard.
+    /// The first seat advertised to this client, shared with its pointer and
+    /// keyboard.
     pub fn seat(&self) -> Option<&wl_seat::WlSeat> {
         self.window.seat.proxy.as_ref()
     }
 
-    /// Forward the initiating serial unchanged. The compositor decides whether to grab.
+    /// Forward the initiating serial unchanged. The compositor decides whether
+    /// to grab.
     pub fn request_move(&self, serial: u32) -> io::Result<()> {
         let seat = self
             .seat()
@@ -35,7 +37,8 @@ impl XdgClient {
         self.queue.flush().map_err(io::Error::other)
     }
 
-    /// Request a lock on this window. Wait for `Locked(true)` before sending motion.
+    /// Request a lock on this window. Wait for `Locked(true)` before sending
+    /// motion.
     pub fn lock_pointer(&self) -> io::Result<()> {
         let seat = &self.window.seat;
         let (Some(constraints), Some(pointer)) = (&seat.constraints, &seat.pointer) else {

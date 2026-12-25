@@ -4,8 +4,10 @@ use wayland_protocols::xdg::shell::client::xdg_surface;
 use yambaru::TestInput::{Button, Key, Motion, Pad, RemoveOutput, Resize};
 use yambaru_harness::{ClientEvent as Event, Clock, Surface, XdgClient};
 
-use super::support::{BTN_LEFT, Client};
-use super::{DISPLAY, Input, ipc};
+use super::{
+    DISPLAY, Input, ipc,
+    support::{BTN_LEFT, Client},
+};
 
 pub(super) fn run(runtime: &Path, input: &Input, subscription: &ipc::Subscription) {
     let mut a = Client::new(runtime, "A");
@@ -64,7 +66,8 @@ pub(super) fn run(runtime: &Path, input: &Input, subscription: &ipc::Subscriptio
     // Delay B's resize ACK across a keyboard focus transfer and redraw of A.
     input.send(Resize(360, 280));
     b.configure(360, 280);
-    // The future right edge still belongs to B until the resized buffer commits.
+    // The future right edge still belongs to B until the resized buffer
+    // commits.
     const EDGE: f64 = 640.0 + 360.0;
     input.send(Motion(EDGE, 140.0, 11));
     b.expect(Event::Motion { x: 360.0, y: 140.0 });

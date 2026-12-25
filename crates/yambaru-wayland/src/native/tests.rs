@@ -1,8 +1,10 @@
 use std::num::NonZeroU32;
 
-use super::pad::{calibration, filter};
-use super::seat::{Control, Motion, Seat};
-use super::{Config, Event, Gesture, Owner, Phase, Profile, ResolutionSource};
+use super::{
+    Config, Event, Gesture, Owner, Phase, Profile, ResolutionSource,
+    pad::{calibration, filter},
+    seat::{Control, Motion, Seat},
+};
 use crate::Trackpad;
 
 const LEFT: Control = Control::Button(0x110);

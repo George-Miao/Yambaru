@@ -3,17 +3,14 @@ pub mod client;
 mod color;
 mod host;
 
-use std::env;
-use std::path::Path;
-use std::time::Instant;
+use std::{env, path::Path, time::Instant};
 
+use client::{Buffer, Client, Event};
+use host::{Host, Stamp};
 use rustix::time::{ClockId, clock_gettime};
 use yambaru_harness::ClientEvent as Window;
 use yambaru_render::Target;
 use yambaru_wayland::TestInput::{Close, Motion, Position, RemoveOutput};
-
-use client::{Buffer, Client, Event};
-use host::{Host, Stamp};
 
 type Color = [u8; 4];
 const RED: Color = [0, 0, 255, 255];
@@ -69,7 +66,8 @@ fn baseline() {
         left.close();
         right.close();
         eprintln!(
-            "steady: single session thread, Lavapipe, synthetic pointer and flips, 128x128 SHM per head; durations in us [p50, p99]"
+            "steady: single session thread, Lavapipe, synthetic pointer and flips, 128x128 SHM \
+             per head; durations in us [p50, p99]"
         );
         for (head, result) in results.into_iter().enumerate() {
             assert_eq!(result.input_samples, SAMPLES as usize);
@@ -77,7 +75,9 @@ fn baseline() {
             assert_eq!(result.gpu_samples as u64, result.samples);
             let gpu_us = result.gpu_us.unwrap();
             eprintln!(
-                "steady synthetic head={head} frame_n={} input_n={} gpu_n={} missed={} input_delay_us={:?} prepare_us={:?} record_us={:?} submit_us={:?} gpu_us={gpu_us:?}",
+                "steady synthetic head={head} frame_n={} input_n={} gpu_n={} missed={} \
+                 input_delay_us={:?} prepare_us={:?} record_us={:?} submit_us={:?} \
+                 gpu_us={gpu_us:?}",
                 result.samples,
                 result.input_samples,
                 result.gpu_samples,

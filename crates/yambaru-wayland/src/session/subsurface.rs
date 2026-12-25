@@ -1,25 +1,32 @@
 //! The wl_subsurface role has two independent clocks: a direct parent commit
-//! latches placement; effective sync determines when child contents are applied.
+//! latches placement; effective sync determines when child contents are
+//! applied.
 
-use std::cell::{Cell, RefCell};
-use std::mem;
+use std::{
+    cell::{Cell, RefCell},
+    mem,
+};
 
-use smithay::reexports::wayland_server::backend::ClientId;
-use smithay::reexports::wayland_server::protocol::{
-    wl_subsurface::{self, WlSubsurface},
-    wl_surface::{self, WlSurface},
+use smithay::{
+    reexports::wayland_server::{
+        Client, DataInit, Dispatch, DisplayHandle, Resource, Weak,
+        backend::ClientId,
+        protocol::{
+            wl_subsurface::{self, WlSubsurface},
+            wl_surface::{self, WlSurface},
+        },
+    },
+    utils::{Logical, Point},
+    wayland::{
+        compositor::{
+            Cacheable, CompositorState, SubsurfaceCachedState, SubsurfaceUserData,
+            SurfaceAttributes, SurfaceData, TraversalAction, get_children, get_parent,
+            is_sync_subsurface, with_states, with_surface_tree_downward,
+        },
+        presentation::PresentationFeedbackCachedState,
+        viewporter::ViewportCachedState,
+    },
 };
-use smithay::reexports::wayland_server::{
-    Client, DataInit, Dispatch, DisplayHandle, Resource, Weak,
-};
-use smithay::utils::{Logical, Point};
-use smithay::wayland::compositor::{
-    Cacheable, CompositorState, SubsurfaceCachedState, SubsurfaceUserData, SurfaceAttributes,
-    SurfaceData, TraversalAction, get_children, get_parent, is_sync_subsurface, with_states,
-    with_surface_tree_downward,
-};
-use smithay::wayland::presentation::PresentationFeedbackCachedState;
-use smithay::wayland::viewporter::ViewportCachedState;
 
 use super::State;
 

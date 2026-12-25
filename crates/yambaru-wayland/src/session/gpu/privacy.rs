@@ -1,11 +1,11 @@
 //! Capture ownership follows roles, not neighboring draws. An omitted or
 //! off-output ancestor can still restrict all of its visible descendants.
 
-use smithay::desktop::Window;
-use smithay::wayland::compositor::with_states;
-use smithay::wayland::shell::xdg::XdgToplevelSurfaceData;
-use wayland_server::Resource;
-use wayland_server::protocol::wl_surface::WlSurface;
+use smithay::{
+    desktop::Window,
+    wayland::{compositor::with_states, shell::xdg::XdgToplevelSurfaceData},
+};
+use wayland_server::{Resource, protocol::wl_surface::WlSurface};
 
 use super::State;
 

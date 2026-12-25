@@ -6,29 +6,29 @@ mod description;
 mod feedback;
 mod representation;
 
-use std::cell::RefCell;
-use std::sync::Mutex;
+use std::{cell::RefCell, sync::Mutex};
 
+use description::{Image, Parameters};
+pub(super) use feedback::{forget, output, preferred};
 use smithay::wayland::compositor::{SurfaceData, with_states};
-use wayland_protocols::wp::color_management::v1::server::{
-    wp_color_management_surface_v1::{self as surface, WpColorManagementSurfaceV1 as Managed},
-    wp_color_manager_v1::{self as manager, RenderIntent, WpColorManagerV1 as Manager},
-    wp_image_description_creator_icc_v1::{self as icc, WpImageDescriptionCreatorIccV1 as Icc},
+use wayland_protocols::wp::{
+    color_management::v1::server::{
+        wp_color_management_surface_v1::{self as surface, WpColorManagementSurfaceV1 as Managed},
+        wp_color_manager_v1::{self as manager, RenderIntent, WpColorManagerV1 as Manager},
+        wp_image_description_creator_icc_v1::{self as icc, WpImageDescriptionCreatorIccV1 as Icc},
+    },
+    color_representation::v1::server::{
+        wp_color_representation_manager_v1::WpColorRepresentationManagerV1 as Representation,
+        wp_color_representation_surface_v1::WpColorRepresentationSurfaceV1 as Represented,
+    },
 };
-use wayland_protocols::wp::color_representation::v1::server::{
-    wp_color_representation_manager_v1::WpColorRepresentationManagerV1 as Representation,
-    wp_color_representation_surface_v1::WpColorRepresentationSurfaceV1 as Represented,
-};
-use wayland_server::backend::GlobalId;
-use wayland_server::protocol::wl_surface::WlSurface;
 use wayland_server::{
     Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, Resource, WEnum, Weak,
+    backend::GlobalId, protocol::wl_surface::WlSurface,
 };
 use yambaru_color::Color;
 
 use super::State;
-use description::{Image, Parameters};
-pub(super) use feedback::{forget, output, preferred};
 
 pub(super) fn register(display: &DisplayHandle) -> [GlobalId; 2] {
     [

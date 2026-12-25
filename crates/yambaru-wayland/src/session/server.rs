@@ -1,17 +1,17 @@
-use std::env;
-use std::fs;
-use std::io;
-use std::os::fd::{AsFd, OwnedFd};
-use std::os::unix::fs::MetadataExt;
-use std::os::unix::net::UnixStream;
-use std::path::PathBuf;
-use std::sync::Arc;
-use std::task::{Context, Poll};
+use std::{
+    env, fs, io,
+    os::{
+        fd::{AsFd, OwnedFd},
+        unix::{fs::MetadataExt, net::UnixStream},
+    },
+    path::PathBuf,
+    sync::Arc,
+    task::{Context, Poll},
+};
 
 use compio::runtime::fd::PollFd;
 use smithay::wayland::compositor::CompositorClientState;
-use wayland_server::backend::ClientData;
-use wayland_server::{Display, ListeningSocket};
+use wayland_server::{Display, ListeningSocket, backend::ClientData};
 
 use super::State;
 
@@ -43,8 +43,9 @@ pub(super) fn bind(name: &str) -> io::Result<ListeningSocket> {
         ));
     }
     let path = dir.join(name);
-    // ListeningSocket removes pre-existing socket paths and truncates lock files.
-    // Never let it claim an unrelated endpoint, including a dangling symlink.
+    // ListeningSocket removes pre-existing socket paths and truncates lock
+    // files. Never let it claim an unrelated endpoint, including a dangling
+    // symlink.
     for candidate in [&path, &path.with_extension("lock")] {
         match candidate.symlink_metadata() {
             Ok(_) => {
@@ -70,7 +71,8 @@ impl ClientData for Client {}
 
 pub(super) struct Server {
     // PollFd can hold a submitted PollOnce beyond cancellation of ready(). Keep
-    // ownership of the lock file and display lifetime independent of those waits.
+    // ownership of the lock file and display lifetime independent of those
+    // waits.
     listening: PollFd<OwnedFd>,
     requests: PollFd<OwnedFd>,
     listener: ListeningSocket,

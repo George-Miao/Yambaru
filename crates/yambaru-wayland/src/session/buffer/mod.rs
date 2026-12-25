@@ -13,35 +13,42 @@ mod upload;
 #[cfg(test)]
 mod tests;
 
-use std::cell::RefCell;
-use std::collections::BTreeMap;
-use std::future::poll_fn;
-use std::io;
-use std::os::fd::OwnedFd;
-use std::rc::Rc;
-use std::task::{Context, Poll};
-use std::time::Instant;
-
-use smithay::backend::renderer::utils::{SurfaceView, on_commit_buffer_handler};
-use smithay::utils::{Logical, Rectangle, Transform};
-use smithay::wayland::compositor::{
-    BufferAssignment, Cacheable, Damage, RegionAttributes, SurfaceAttributes, SurfaceData,
-    TraversalAction, with_states, with_surface_tree_downward,
+use std::{
+    cell::RefCell,
+    collections::BTreeMap,
+    future::poll_fn,
+    io,
+    os::fd::OwnedFd,
+    rc::Rc,
+    task::{Context, Poll},
+    time::Instant,
 };
-use wayland_protocols::wp::color_management::v1::server::wp_image_description_info_v1::WpImageDescriptionInfoV1;
-use wayland_server::backend::GlobalId;
-use wayland_server::protocol::{wl_callback::WlCallback, wl_surface::WlSurface};
-use wayland_server::{DisplayHandle, Resource, Weak};
-use yambaru_color::Color;
-use yambaru_render::Renderer;
-use yambaru_render::lease::Commit;
 
-use super::presentation::{Feedback, Wake};
-use super::{REFRESH, State, color};
 pub(super) use dmabuf::shm_formats;
 pub(super) use geometry::{bbox, geometry, has_explicit_geometry, mapped, view};
+use smithay::{
+    backend::renderer::utils::{SurfaceView, on_commit_buffer_handler},
+    utils::{Logical, Rectangle, Transform},
+    wayland::compositor::{
+        BufferAssignment, Cacheable, Damage, RegionAttributes, SurfaceAttributes, SurfaceData,
+        TraversalAction, with_states, with_surface_tree_downward,
+    },
+};
 pub(super) use stack::with_tree;
 use upload::{Content, Job, Releases};
+use wayland_protocols::wp::color_management::v1::server::wp_image_description_info_v1::WpImageDescriptionInfoV1;
+use wayland_server::{
+    DisplayHandle, Resource, Weak,
+    backend::GlobalId,
+    protocol::{wl_callback::WlCallback, wl_surface::WlSurface},
+};
+use yambaru_color::Color;
+use yambaru_render::{Renderer, lease::Commit};
+
+use super::{
+    REFRESH, State, color,
+    presentation::{Feedback, Wake},
+};
 
 #[derive(Default)]
 pub(super) struct Buffers(Option<Box<Gpu>>);

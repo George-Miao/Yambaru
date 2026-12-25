@@ -1,7 +1,9 @@
 use std::io;
 
-use wayland_client::protocol::{wl_subcompositor, wl_subsurface, wl_surface};
-use wayland_client::{Connection, Dispatch, QueueHandle, delegate_noop};
+use wayland_client::{
+    Connection, Dispatch, QueueHandle, delegate_noop,
+    protocol::{wl_subcompositor, wl_subsurface, wl_surface},
+};
 use wayland_protocols::xdg::shell::client::{xdg_popup, xdg_positioner, xdg_surface};
 
 use super::{Buffer, ClientEvent, Surface, Window, XdgClient};
@@ -48,8 +50,9 @@ impl Children {
 }
 
 impl XdgClient {
-    /// Queue two overlapping synchronized children (B below A) and an independent
-    /// popup. Only the siblings must wait for the next parent commit.
+    /// Queue two overlapping synchronized children (B below A) and an
+    /// independent popup. Only the siblings must wait for the next parent
+    /// commit.
     pub fn show_children(&mut self) -> io::Result<(u64, u64, u64)> {
         if self.buffer_id == 0 || self.window.children.siblings.is_some() {
             return Err(io::Error::other(

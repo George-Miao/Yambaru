@@ -1,11 +1,11 @@
-use std::path::Path;
-use std::process::Command;
-
-use yambaru::TestInput::{Button, Motion};
-use yambaru::{Backend, Driver};
-use yambaru_harness::ClientEvent as Event;
+use std::{path::Path, process::Command};
 
 use support::{BTN_LEFT, Client, Input, isolated, session};
+use yambaru::{
+    Backend, Driver,
+    TestInput::{Button, Motion},
+};
+use yambaru_harness::ClientEvent as Event;
 
 mod support;
 

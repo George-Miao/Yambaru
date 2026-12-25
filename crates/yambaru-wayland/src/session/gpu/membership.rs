@@ -1,11 +1,9 @@
 //! The first connected output with a confirmed placement owns feedback.
 //! A pending or failed submission never changes a surface's preference.
 
-use std::collections::HashMap;
-use std::mem;
+use std::{collections::HashMap, mem};
 
-use wayland_server::Resource;
-use wayland_server::protocol::wl_surface::WlSurface;
+use wayland_server::{Resource, protocol::wl_surface::WlSurface};
 
 use super::{Head, color};
 

@@ -1,18 +1,21 @@
 //! Two independent Wayland clients, driven by a guest's line-oriented commands.
 //! The socket is explicit: never fall back to the caller's desktop.
 
-use std::env;
-use std::io;
-use std::path::Path;
-use std::time::{Duration, Instant};
+use std::{
+    env, io,
+    path::Path,
+    time::{Duration, Instant},
+};
 
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use wayland_client::backend::WaylandError;
 use yambaru_harness::XdgClient;
 
-use self::drag::Drag;
-use self::input::{Batch, Input, Mode, Request};
-use self::trace::{Client, Event, Trace};
+use self::{
+    drag::Drag,
+    input::{Batch, Input, Mode, Request},
+    trace::{Client, Event, Trace},
+};
 
 mod drag;
 mod input;

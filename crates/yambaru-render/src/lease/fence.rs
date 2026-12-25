@@ -1,7 +1,9 @@
-use std::cell::OnceCell;
-use std::io;
-use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
-use std::rc::Rc;
+use std::{
+    cell::OnceCell,
+    io,
+    os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd},
+    rc::Rc,
+};
 
 use drm_ffi::syncobj;
 
@@ -106,8 +108,9 @@ impl Acquire {
     }
 
     pub(super) fn implicit(dmabuf: BorrowedFd<'_>) -> io::Result<Self> {
-        // linux/dma-buf.h: DMA_BUF_IOCTL_EXPORT_SYNC_FILE with DMA_BUF_SYNC_READ
-        // waits only for writers, allowing simultaneous readers on other outputs.
+        // linux/dma-buf.h: DMA_BUF_IOCTL_EXPORT_SYNC_FILE with
+        // DMA_BUF_SYNC_READ waits only for writers, allowing simultaneous
+        // readers on other outputs.
         #[repr(C)]
         struct Export {
             flags: u32,

@@ -56,7 +56,8 @@ pub(super) fn sample(session: &Session) -> Report {
     let stats = status.stats;
     Report {
         active: status.active,
-        // Keep one overflow item so IPC rejects rather than truncates the report.
+        // Keep one overflow item so IPC rejects rather than truncates the
+        // report.
         outputs: status
             .outputs()
             .take(MAX_OUTPUTS + 1)

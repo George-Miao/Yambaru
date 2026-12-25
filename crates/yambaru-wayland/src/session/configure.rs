@@ -2,36 +2,44 @@
 //! xdg_surface is not itself a role: it must nevertheless reject a premature
 //! wl_surface.attach, including one that is never followed by a commit.
 
-use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::{
+    cell::RefCell,
+    collections::{HashMap, HashSet},
+};
 
-use smithay::reexports::wayland_protocols::xdg::shell::server::{
-    xdg_popup::{self, XdgPopup},
-    xdg_positioner::{self, XdgPositioner},
-    xdg_surface::{self, XdgSurface},
-    xdg_toplevel::XdgToplevel,
-    xdg_wm_base::{self, XdgWmBase},
-};
-use smithay::reexports::wayland_server::backend::{ClientId, ObjectId};
-use smithay::reexports::wayland_server::protocol::{
-    wl_callback::WlCallback,
-    wl_compositor::WlCompositor,
-    wl_region::WlRegion,
-    wl_subcompositor::WlSubcompositor,
-    wl_surface::{self, WlSurface},
-};
-use smithay::reexports::wayland_server::{
-    Client, DataInit, Dispatch, DisplayHandle, Resource, Weak, delegate_dispatch,
-    delegate_global_dispatch,
-};
-use smithay::utils::{Logical, Rectangle};
-use smithay::wayland::compositor::{
-    BufferAssignment, CompositorState, RegionUserData, SurfaceAttributes, SurfaceUserData,
-    with_states,
-};
-use smithay::wayland::shell::xdg::{
-    XdgPositionerUserData, XdgShellState, XdgShellSurfaceUserData, XdgSurfaceUserData,
-    XdgWmBaseUserData,
+use smithay::{
+    reexports::{
+        wayland_protocols::xdg::shell::server::{
+            xdg_popup::{self, XdgPopup},
+            xdg_positioner::{self, XdgPositioner},
+            xdg_surface::{self, XdgSurface},
+            xdg_toplevel::XdgToplevel,
+            xdg_wm_base::{self, XdgWmBase},
+        },
+        wayland_server::{
+            Client, DataInit, Dispatch, DisplayHandle, Resource, Weak,
+            backend::{ClientId, ObjectId},
+            delegate_dispatch, delegate_global_dispatch,
+            protocol::{
+                wl_callback::WlCallback,
+                wl_compositor::WlCompositor,
+                wl_region::WlRegion,
+                wl_subcompositor::WlSubcompositor,
+                wl_surface::{self, WlSurface},
+            },
+        },
+    },
+    utils::{Logical, Rectangle},
+    wayland::{
+        compositor::{
+            BufferAssignment, CompositorState, RegionUserData, SurfaceAttributes, SurfaceUserData,
+            with_states,
+        },
+        shell::xdg::{
+            XdgPositionerUserData, XdgShellState, XdgShellSurfaceUserData, XdgSurfaceUserData,
+            XdgWmBaseUserData,
+        },
+    },
 };
 
 use super::{State, buffer};

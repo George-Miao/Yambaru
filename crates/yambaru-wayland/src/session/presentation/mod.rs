@@ -2,16 +2,17 @@
 //! callbacks only when due, and publishes them only after a matching flip.
 //! A renderer flight owns its texture reads independently of these handles.
 
-use std::cell::Cell;
-use std::io;
-use std::os::fd::{BorrowedFd, OwnedFd};
-use std::task::{Context, Poll};
-use std::time::{Duration, Instant};
+use std::{
+    cell::Cell,
+    io,
+    os::fd::{BorrowedFd, OwnedFd},
+    task::{Context, Poll},
+    time::{Duration, Instant},
+};
 
 use compio::runtime::fd::PollFd;
 use smithay::output::Output;
-use yambaru_render::lease;
-use yambaru_render::{Frame, Target};
+use yambaru_render::{Frame, Target, lease};
 
 mod feedback;
 pub(super) use feedback::{Feedback, Stamp, install};

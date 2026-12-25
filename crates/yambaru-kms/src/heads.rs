@@ -1,19 +1,23 @@
-use std::io;
-use std::os::fd::{AsFd, OwnedFd};
-use std::rc::Rc;
-use std::task::{Context, Poll};
-use std::time::Duration;
+use std::{
+    io,
+    os::fd::{AsFd, OwnedFd},
+    rc::Rc,
+    task::{Context, Poll},
+    time::Duration,
+};
 
 use compio::runtime::fd::PollFd;
 use drm::control::{Device, PageFlipEvent, connector, from_u32};
 use drm_ffi::{DRM_EVENT_FLIP_COMPLETE, drm_event, drm_event_vblank};
 use rustix::io::{Errno, read};
 
-use crate::card::{self, Card, Nodes};
-use crate::display::Change;
-use crate::modeset::Route;
-use crate::scanout::{PresentError, Scanout};
-use crate::{Encoding, Event, OutputId};
+use crate::{
+    Encoding, Event, OutputId,
+    card::{self, Card, Nodes},
+    display::Change,
+    modeset::Route,
+    scanout::{PresentError, Scanout},
+};
 
 /// One open file description, hence one kernel event queue, across all
 /// connectors. Drop scanouts before the watch and the seat's master fd.

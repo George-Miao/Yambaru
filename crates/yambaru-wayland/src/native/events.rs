@@ -1,20 +1,28 @@
 use std::cell::RefCell;
 
-use input::Event as InputEvent;
-use input::event::gesture::{
-    GestureEndEvent, GestureEvent, GestureEventCoordinates, GestureEventTrait, GestureHoldEvent,
-    GesturePinchEvent, GesturePinchEventTrait, GestureSwipeEvent,
+use input::{
+    Event as InputEvent,
+    event::{
+        gesture::{
+            GestureEndEvent, GestureEvent, GestureEventCoordinates, GestureEventTrait,
+            GestureHoldEvent, GesturePinchEvent, GesturePinchEventTrait, GestureSwipeEvent,
+        },
+        keyboard::{KeyState, KeyboardEvent, KeyboardEventTrait},
+        pointer::{
+            Axis as InputAxis, ButtonState, PointerEvent, PointerEventTrait, PointerScrollEvent,
+        },
+    },
 };
-use input::event::keyboard::{KeyState, KeyboardEvent, KeyboardEventTrait};
-use input::event::pointer::{
-    Axis as InputAxis, ButtonState, PointerEvent, PointerEventTrait, PointerScrollEvent,
+use smithay::{
+    backend::input::{Axis, AxisRelativeDirection, AxisSource},
+    input::pointer::AxisFrame,
 };
-use smithay::backend::input::{Axis, AxisRelativeDirection, AxisSource};
-use smithay::input::pointer::AxisFrame;
 
-use super::devices::Nodes;
-use super::seat::{Control, Motion as Source, Seat};
-use super::{Connection, Event, Gesture, Phase};
+use super::{
+    Connection, Event, Gesture, Phase,
+    devices::Nodes,
+    seat::{Control, Motion as Source, Seat},
+};
 
 impl Connection {
     pub fn translate(

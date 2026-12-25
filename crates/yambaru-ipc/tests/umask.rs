@@ -1,12 +1,9 @@
 //! Keep this test alone in its own process: umask affects the whole process.
 
-use std::fs::Permissions;
-use std::io::ErrorKind;
-use std::os::unix::fs::PermissionsExt;
+use std::{fs::Permissions, io::ErrorKind, os::unix::fs::PermissionsExt};
 
 use compio::runtime::Runtime;
-use rustix::fs::Mode;
-use rustix::process::umask;
+use rustix::{fs::Mode, process::umask};
 use yambaru_ipc::Server;
 
 #[test]

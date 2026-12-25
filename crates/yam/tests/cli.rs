@@ -1,20 +1,23 @@
-use std::fs::Permissions;
-use std::io::{BufRead, BufReader};
-use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
-use std::process::{Command, Stdio};
-use std::sync::mpsc;
-use std::time::Duration;
+use std::{
+    fs::Permissions,
+    io::{BufRead, BufReader},
+    os::unix::fs::PermissionsExt,
+    path::Path,
+    process::{Command, Stdio},
+    sync::mpsc,
+    time::Duration,
+};
 
-use compio::runtime::Runtime;
-use compio::time::timeout;
+use compio::{runtime::Runtime, time::timeout};
 use futures_channel::oneshot;
 use serde_json::Value;
-use yambaru_ipc::native::{
-    Acceleration, Encoding, Format, Output, Pad, Report, ResolutionSource, Seat, Signal,
-    SignalFailure, SignalPolicy,
+use yambaru_ipc::{
+    Server, Stats,
+    native::{
+        Acceleration, Encoding, Format, Output, Pad, Report, ResolutionSource, Seat, Signal,
+        SignalFailure, SignalPolicy,
+    },
 };
-use yambaru_ipc::{Server, Stats};
 
 fn start(
     socket: &Path,

@@ -1,8 +1,9 @@
-use std::cell::RefCell;
-use std::collections::HashSet;
+use std::{cell::RefCell, collections::HashSet};
 
-use smithay::output::{Output, WeakOutput};
-use smithay::wayland::compositor::with_states;
+use smithay::{
+    output::{Output, WeakOutput},
+    wayland::compositor::with_states,
+};
 use wayland_protocols::wp::color_management::v1::server::{
     wp_color_management_output_v1::{self as head, WpColorManagementOutputV1 as Head},
     wp_color_management_surface_feedback_v1::{
@@ -10,13 +11,17 @@ use wayland_protocols::wp::color_management::v1::server::{
     },
     wp_image_description_v1::Cause,
 };
-use wayland_server::backend::ClientId;
-use wayland_server::protocol::{wl_output::WlOutput, wl_surface::WlSurface};
-use wayland_server::{Client, DataInit, Dispatch, DisplayHandle, New, Resource, Weak};
+use wayland_server::{
+    Client, DataInit, Dispatch, DisplayHandle, New, Resource, Weak,
+    backend::ClientId,
+    protocol::{wl_output::WlOutput, wl_surface::WlSurface},
+};
 use yambaru_color::Target;
 
-use super::State;
-use super::description::{Description, Image};
+use super::{
+    State,
+    description::{Description, Image},
+};
 
 struct Signal {
     current: Option<Description>,

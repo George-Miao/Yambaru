@@ -1,15 +1,18 @@
-use std::env;
-use std::fs::{self, Permissions};
-use std::os::unix::fs::PermissionsExt;
-use std::os::unix::process::CommandExt;
-use std::path::Path;
-use std::process::{Command, Stdio};
-use std::sync::mpsc;
-use std::thread;
-use std::time::{Duration, Instant};
+use std::{
+    env,
+    fs::{self, Permissions},
+    os::unix::{fs::PermissionsExt, process::CommandExt},
+    path::Path,
+    process::{Command, Stdio},
+    sync::mpsc,
+    thread,
+    time::{Duration, Instant},
+};
 
-use rustix::event::{PollFd, PollFlags, Timespec, poll};
-use rustix::process::{Pid, PidfdFlags, Signal, kill_process_group, pidfd_open};
+use rustix::{
+    event::{PollFd, PollFlags, Timespec, poll},
+    process::{Pid, PidfdFlags, Signal, kill_process_group, pidfd_open},
+};
 use yambaru::{Backend, Driver, TestInput};
 use yambaru_harness::{ClientEvent as Event, XdgClient};
 
@@ -18,8 +21,9 @@ pub(super) const BTN_LEFT: u32 = 0x110;
 pub(super) const DISPLAY: &str = "child";
 pub(super) const IPC: &str = "control.sock";
 
-// Re-exec rather than mutating the multithreaded test runner's process environment.
-// Check a completion marker as well as exit status: --exact accepts zero tests.
+// Re-exec rather than mutating the multithreaded test runner's process
+// environment. Check a completion marker as well as exit status: --exact
+// accepts zero tests.
 pub(super) fn isolated(name: &str, launch: fn(&Path, &Path) -> Command, run: impl FnOnce(&Path)) {
     if let Some(runtime) = env::var_os("YAMBARU_S01_RUNTIME") {
         let runtime = Path::new(&runtime);

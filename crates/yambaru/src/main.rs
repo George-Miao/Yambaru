@@ -4,16 +4,14 @@ mod pad;
 mod vulkan;
 mod wayland;
 
-use std::fmt::Display;
-use std::io;
-use std::os::fd::AsFd;
-use std::path::PathBuf;
-use std::process::ExitCode;
+use std::{fmt::Display, io, os::fd::AsFd, path::PathBuf, process::ExitCode};
 
 use clap::{ArgGroup, Parser};
 use compio::runtime::fd::PollFd;
-use nix::sys::signal::{SIGINT, SIGTERM, SIGUSR1, SigSet};
-use nix::sys::signalfd::{SfdFlags, SignalFd};
+use nix::sys::{
+    signal::{SIGINT, SIGTERM, SIGUSR1, SigSet},
+    signalfd::{SfdFlags, SignalFd},
+};
 use yambaru::{Backend, Driver};
 
 #[derive(Parser)]

@@ -1,18 +1,21 @@
-use std::env;
-use std::fs::{File, OpenOptions};
-use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
-
-use rustix::event::{PollFd, PollFlags, Timespec, poll};
-use rustix::fs::{SealFlags, fcntl_add_seals};
-use wayland_client::{Connection, Dispatch, QueueHandle, delegate_noop};
-use wayland_protocols::wp::linux_dmabuf::zv1::client::{
-    zwp_linux_buffer_params_v1 as params, zwp_linux_dmabuf_v1 as dma,
+use std::{
+    env,
+    fs::{File, OpenOptions},
+    os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd},
 };
 
-use wayland_protocols::wp::linux_explicit_synchronization::zv1::client::{
-    zwp_linux_buffer_release_v1 as release,
-    zwp_linux_explicit_synchronization_v1::ZwpLinuxExplicitSynchronizationV1,
-    zwp_linux_surface_synchronization_v1::ZwpLinuxSurfaceSynchronizationV1,
+use rustix::{
+    event::{PollFd, PollFlags, Timespec, poll},
+    fs::{SealFlags, fcntl_add_seals},
+};
+use wayland_client::{Connection, Dispatch, QueueHandle, delegate_noop};
+use wayland_protocols::wp::{
+    linux_dmabuf::zv1::client::{zwp_linux_buffer_params_v1 as params, zwp_linux_dmabuf_v1 as dma},
+    linux_explicit_synchronization::zv1::client::{
+        zwp_linux_buffer_release_v1 as release,
+        zwp_linux_explicit_synchronization_v1::ZwpLinuxExplicitSynchronizationV1,
+        zwp_linux_surface_synchronization_v1::ZwpLinuxSurfaceSynchronizationV1,
+    },
 };
 
 use super::{Buffer, Client, Event, SIDE, SIZE, STRIDE, State, fence::Fence, storage};
@@ -174,7 +177,8 @@ fn allocate() -> (File, OwnedFd) {
         offset: 0,
         size: SIZE as u64,
     };
-    // SAFETY: UDMABUF_CREATE reads the repr(C) request synchronously; both descriptors are live.
+    // SAFETY: UDMABUF_CREATE reads the repr(C) request synchronously; both
+    // descriptors are live.
     let raw = unsafe {
         libc::ioctl(
             device.as_raw_fd(),

@@ -3,26 +3,22 @@ mod inbox;
 #[cfg(test)]
 mod tests;
 
-use std::cell::Cell;
-use std::future::poll_fn;
-use std::io;
-use std::path::Path;
-use std::pin::pin;
-use std::task::Poll;
-use std::time::Duration;
+use std::{cell::Cell, future::poll_fn, io, path::Path, pin::pin, task::Poll, time::Duration};
 
-use compio::io::AsyncReadExt;
-use compio::net::UnixStream;
-use compio::runtime::CancelToken;
-use compio::time::timeout;
-use futures_util::future::{Either, select};
-use futures_util::{StreamExt, TryStreamExt, stream};
+use compio::{io::AsyncReadExt, net::UnixStream, runtime::CancelToken, time::timeout};
+use futures_util::{
+    StreamExt, TryStreamExt,
+    future::{Either, select},
+    stream,
+};
 
 use self::inbox::Inbox;
-use crate::endpoint::{Endpoint, peer, socket_path};
-use crate::native::Report;
-use crate::protocol::{Incoming, incoming, send};
-use crate::{Command, Failure, Handle, Outcome, Reply, Source};
+use crate::{
+    Command, Failure, Handle, Outcome, Reply, Source,
+    endpoint::{Endpoint, peer, socket_path},
+    native::Report,
+    protocol::{Incoming, incoming, send},
+};
 
 const TURN: usize = 16;
 const DEADLINE: Duration = Duration::from_secs(10);
@@ -69,9 +65,10 @@ impl Server {
 
     /// Drive a native session. Sample current state synchronously on this
     /// thread during each accepted, revision-matched snapshot query. The
-    /// callback must be nonblocking. Reports exceeding [`crate::native::MAX_OUTPUTS`]
-    /// heads, 64 pads or 255 bytes per string fail with `exhausted`. Sampling
-    /// never increments a revision or contributes to subscription history.
+    /// callback must be nonblocking. Reports exceeding
+    /// [`crate::native::MAX_OUTPUTS`] heads, 64 pads or 255 bytes per string
+    /// fail with `exhausted`. Sampling never increments a revision or
+    /// contributes to subscription history.
     pub async fn run_native(
         self,
         shutdown: impl Future<Output = ()>,
@@ -127,7 +124,8 @@ impl Server {
             incoming
                 .take_until(stop.clone().wait())
                 .try_for_each_concurrent(self.jobs + 1, |(stream, _)| async {
-                    // A failed or truncated client must not take down the listener.
+                    // A failed or truncated client must not take down the
+                    // listener.
                     let _ = self.serve(stream, inbox, stop, &turn).await;
                     Ok(())
                 },)

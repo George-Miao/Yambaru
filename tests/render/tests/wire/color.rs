@@ -1,16 +1,18 @@
 //! Simulated destinations, real Wayland metadata, Vulkan resolves and capture.
-//! All codes below are independent neutral anchors, not the renderer's transform.
+//! All codes below are independent neutral anchors, not the renderer's
+//! transform.
 
-use std::path::Path;
-use std::time::Instant;
+use std::{path::Path, time::Instant};
 
 use yambaru_color::{Kind, Target as Display};
 use yambaru_render::Target;
 use yambaru_wayland::TestInput::{Position, RemoveOutput};
 
-use super::Window;
-use super::client::{Client, Event, TIMEOUT};
-use super::host::Host;
+use super::{
+    Window,
+    client::{Client, Event, TIMEOUT},
+    host::Host,
+};
 
 const VIDEO: &str = "org.example.Video";
 type Point = (usize, usize);
@@ -117,7 +119,8 @@ pub(super) fn exercise(socket: &Path, host: &mut Host) {
     video.commit(&image, 6);
     redisplayed(host, &mut video, 6, [pq, sdr]);
     eprintln!(
-        "simulated PQ10 editor={white:?} patches=520,668,769; mirrored SDR and independent capture stable"
+        "simulated PQ10 editor={white:?} patches=520,668,769; mirrored SDR and independent \
+         capture stable"
     );
 
     // Change every protected pixel, including the child's overhang. Both
@@ -156,7 +159,8 @@ pub(super) fn exercise(socket: &Path, host: &mut Host) {
     assert_ne!(before, after, "display backdrop did not update");
     same(&dark, &bright);
     eprintln!(
-        "fixed panel at 375 ms: private parent and child changed on both displays, identical permitted capture and stable display bytes after export"
+        "fixed panel at 375 ms: private parent and child changed on both displays, identical \
+         permitted capture and stable display bytes after export"
     );
 
     // This is an injected controller failure, not evidence of physical HDR.
@@ -287,7 +291,8 @@ fn clipped_parent(host: &mut Host, video: &mut Client) {
     video.sync();
     check_capture(&host.capture(), (224, 96), 245);
     eprintln!(
-        "private ancestry: promoted on unmap, released when the root unmapped, not restored on remap"
+        "private ancestry: promoted on unmap, released when the root unmapped, not restored on \
+         remap"
     );
 }
 

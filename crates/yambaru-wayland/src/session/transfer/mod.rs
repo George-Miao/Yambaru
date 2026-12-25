@@ -1,24 +1,31 @@
 //! A seat has one implicit pointer grab. Only its live initiating press may
 //! promote it to a window operation or a client data-device drag.
 
-use smithay::desktop::Window;
-use smithay::input::Seat;
-use smithay::input::pointer::{
-    AxisFrame, ButtonEvent, ClickGrab, Focus, GestureHoldBeginEvent, GestureHoldEndEvent,
-    GesturePinchBeginEvent, GesturePinchEndEvent, GesturePinchUpdateEvent, GestureSwipeBeginEvent,
-    GestureSwipeEndEvent, GestureSwipeUpdateEvent, GrabStartData, MotionEvent, PointerGrab,
-    PointerInnerHandle, RelativeMotionEvent,
+use device::Drag;
+use smithay::{
+    desktop::Window,
+    input::{
+        Seat,
+        pointer::{
+            AxisFrame, ButtonEvent, ClickGrab, Focus, GestureHoldBeginEvent, GestureHoldEndEvent,
+            GesturePinchBeginEvent, GesturePinchEndEvent, GesturePinchUpdateEvent,
+            GestureSwipeBeginEvent, GestureSwipeEndEvent, GestureSwipeUpdateEvent, GrabStartData,
+            MotionEvent, PointerGrab, PointerInnerHandle, RelativeMotionEvent,
+        },
+    },
+    reexports::{
+        wayland_protocols::xdg::shell::server::xdg_toplevel::ResizeEdge,
+        wayland_server::{
+            Resource,
+            protocol::{wl_seat::WlSeat, wl_surface::WlSurface},
+        },
+    },
+    utils::{Logical, Point, SERIAL_COUNTER, Serial},
+    wayland::{compositor::get_parent, shell::xdg::ToplevelSurface},
 };
-use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::ResizeEdge;
-use smithay::reexports::wayland_server::Resource;
-use smithay::reexports::wayland_server::protocol::{wl_seat::WlSeat, wl_surface::WlSurface};
-use smithay::utils::{Logical, Point, SERIAL_COUNTER, Serial};
-use smithay::wayland::compositor::get_parent;
-use smithay::wayland::shell::xdg::ToplevelSurface;
+use window::Operation;
 
 use super::{State, shell};
-use device::Drag;
-use window::Operation;
 
 mod device;
 mod window;
@@ -259,6 +266,17 @@ macro_rules! gestures {
 }
 
 impl PointerGrab<State> for Capture {
+    gestures! {
+        gesture_swipe_begin: GestureSwipeBeginEvent,
+        gesture_swipe_update: GestureSwipeUpdateEvent,
+        gesture_swipe_end: GestureSwipeEndEvent,
+        gesture_pinch_begin: GesturePinchBeginEvent,
+        gesture_pinch_update: GesturePinchUpdateEvent,
+        gesture_pinch_end: GesturePinchEndEvent,
+        gesture_hold_begin: GestureHoldBeginEvent,
+        gesture_hold_end: GestureHoldEndEvent,
+    }
+
     fn start_data(&self) -> &GrabStartData<State> {
         &self.start
     }
@@ -320,16 +338,5 @@ impl PointerGrab<State> for Capture {
 
     fn frame(&mut self, state: &mut State, handle: &mut PointerInnerHandle<'_, State>) {
         handle.frame(state);
-    }
-
-    gestures! {
-        gesture_swipe_begin: GestureSwipeBeginEvent,
-        gesture_swipe_update: GestureSwipeUpdateEvent,
-        gesture_swipe_end: GestureSwipeEndEvent,
-        gesture_pinch_begin: GesturePinchBeginEvent,
-        gesture_pinch_update: GesturePinchUpdateEvent,
-        gesture_pinch_end: GesturePinchEndEvent,
-        gesture_hold_begin: GestureHoldBeginEvent,
-        gesture_hold_end: GestureHoldEndEvent,
     }
 }

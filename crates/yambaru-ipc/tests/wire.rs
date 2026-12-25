@@ -1,13 +1,12 @@
-use std::fs::Permissions;
-use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
-use std::time::Duration;
+use std::{fs::Permissions, os::unix::fs::PermissionsExt, path::Path, time::Duration};
 
-use compio::driver::{DriverType, ProactorBuilder};
-use compio::io::{AsyncReadExt, AsyncWriteExt};
-use compio::net::UnixStream;
-use compio::runtime::Runtime;
-use compio::time::timeout;
+use compio::{
+    driver::{DriverType, ProactorBuilder},
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::UnixStream,
+    runtime::Runtime,
+    time::timeout,
+};
 use futures_channel::oneshot;
 use futures_util::future::join;
 use serde_json::Value;
@@ -55,7 +54,8 @@ fn fragmented_and_invalid_frames_do_not_stall_other_connections_or_mutate_state(
             let mut split = UnixStream::connect(&path).await.unwrap();
             let valid = frame(br#"{"version":1,"command":"test-action","id":17}"#);
             split.write_all(valid[..2].to_vec()).await.unwrap();
-            // These invalid lengths must be rejected without waiting for a body.
+            // These invalid lengths must be rejected without waiting for a
+            // body.
             for length in [0_u32, (1 << 20) + 1, u32::MAX] {
                 malformed(&path, length.to_be_bytes().to_vec()).await;
             }

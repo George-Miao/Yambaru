@@ -158,7 +158,8 @@ impl Pipeline {
     }
 
     pub fn destroy(&self, device: &Device) {
-        // SAFETY: Called once on the owning device after the final descriptor use.
+        // SAFETY: Called once on the owning device after the final descriptor
+        // use.
         unsafe {
             device.destroy_pipeline(self.compose, None);
             device.destroy_pipeline(self.sdr, None);

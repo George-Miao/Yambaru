@@ -1,4 +1,5 @@
-//! Deterministic input and display fixtures and a synchronous Wayland test client.
+//! Deterministic input and display fixtures and a synchronous Wayland test
+//! client.
 
 mod client;
 mod clock;

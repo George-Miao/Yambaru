@@ -8,9 +8,11 @@ pub(super) fn probe() -> Result<(), vk::Result> {
     let entry = Entry::linked();
     let app = vk::ApplicationInfo::default().api_version(vk::API_VERSION_1_1);
     let create = vk::InstanceCreateInfo::default().application_info(&app);
-    // SAFETY: The linked loader outlives the instance and all inputs live through the call.
+    // SAFETY: The linked loader outlives the instance and all inputs live
+    // through the call.
     let instance = unsafe { entry.create_instance(&create, None)? };
-    // SAFETY: The instance is live. We only query physical devices, never create child objects.
+    // SAFETY: The instance is live. We only query physical devices, never
+    // create child objects.
     let devices = unsafe { instance.enumerate_physical_devices() };
     if let Ok(devices) = &devices {
         if devices.is_empty() {
@@ -22,7 +24,8 @@ pub(super) fn probe() -> Result<(), vk::Result> {
             }
         }
     }
-    // SAFETY: All queries are finished, no child resources exist, and no custom allocator was used.
+    // SAFETY: All queries are finished, no child resources exist, and no custom
+    // allocator was used.
     unsafe { instance.destroy_instance(None) };
     devices.map(|_| ())
 }
@@ -64,7 +67,8 @@ fn inspect(instance: &Instance, device: vk::PhysicalDevice) -> Result<(), vk::Re
     if has(khr::external_fence_fd::NAME) {
         let query = vk::PhysicalDeviceExternalFenceInfo::default()
             .handle_type(vk::ExternalFenceHandleTypeFlags::SYNC_FD);
-        // SAFETY: The device supports core 1.1 and external fence FDs; the output is writable.
+        // SAFETY: The device supports core 1.1 and external fence FDs; the
+        // output is writable.
         unsafe {
             instance.get_physical_device_external_fence_properties(device, &query, &mut fence)
         };
@@ -100,7 +104,8 @@ fn dmabuf(instance: &Instance, device: vk::PhysicalDevice) -> Result<bool, vk::R
         .push_next(&mut linear);
     let mut external = vk::ExternalImageFormatProperties::default();
     let mut properties = vk::ImageFormatProperties2::default().push_next(&mut external);
-    // SAFETY: The GPU exposes both required extensions, and both pNext chains live through the call.
+    // SAFETY: The GPU exposes both required extensions, and both pNext chains
+    // live through the call.
     match unsafe {
         instance.get_physical_device_image_format_properties2(device, &query, &mut properties)
     } {

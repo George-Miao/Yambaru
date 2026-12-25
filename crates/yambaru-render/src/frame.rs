@@ -1,20 +1,24 @@
-use std::os::fd::{AsFd, BorrowedFd, FromRawFd, OwnedFd};
-use std::rc::Rc;
-use std::thread::{self, ThreadId};
-use std::time::{Duration, Instant};
+use std::{
+    os::fd::{AsFd, BorrowedFd, FromRawFd, OwnedFd},
+    rc::Rc,
+    thread::{self, ThreadId},
+    time::{Duration, Instant},
+};
 
 use ash::vk;
 use half::f16;
 
-use crate::device::{Gpu, SYNC, WORKING};
-use crate::effects::{Panel, Program};
-use crate::image::{Backing, Image};
-use crate::lease::Commit;
-use crate::passes::{Layer, Scene};
-use crate::pipeline::Installed;
-use crate::readback::Readback;
-use crate::scene::Destination;
-use crate::{DrmNode, Error, Format, Layout, Plan, Target, Texture};
+use crate::{
+    DrmNode, Error, Format, Layout, Plan, Target, Texture,
+    device::{Gpu, SYNC, WORKING},
+    effects::{Panel, Program},
+    image::{Backing, Image},
+    lease::Commit,
+    passes::{Layer, Scene},
+    pipeline::Installed,
+    readback::Readback,
+    scene::Destination,
+};
 
 const MAX_FRAMES: usize = 32;
 
@@ -298,7 +302,8 @@ impl Flight {
         let submitting = Instant::now();
         let thread = thread::current().id();
         // SAFETY: Exclusive queue and idle slot. Timeline waits target earlier
-        // submissions; each signal increases the value in queue submission order.
+        // submissions; each signal increases the value in queue submission
+        // order.
         let result = unsafe {
             gpu.raw.reset_fences(&[slot.fence])?;
             gpu.raw.queue_submit(gpu.queue, &[info], slot.fence)
@@ -315,20 +320,23 @@ impl Flight {
             }
         }
         // Export a separate binary signal: exporting the actual completion
-        // fence as SYNC_FD would reset it. Keep the fence even on export failure.
+        // fence as SYNC_FD would reset it. Keep the fence even on export
+        // failure.
         let sync_file = if let Some(export) = &gpu.export {
             let info = vk::SemaphoreGetFdInfoKHR::default()
                 .handle_type(SYNC)
                 .semaphore(slot.signal);
-            // SAFETY: A signal operation on this exportable semaphore is pending
-            // or complete. A successful nonnegative fd transfers ownership to us.
+            // SAFETY: A signal operation on this exportable semaphore is
+            // pending or complete. A successful nonnegative fd transfers
+            // ownership to us.
             match unsafe { export.get_semaphore_fd(&info) } {
                 // SAFETY: Vulkan transferred the new descriptor on success.
                 Ok(fd) if fd >= 0 => Some(unsafe { OwnedFd::from_raw_fd(fd) }),
                 Ok(_) => None,
                 Err(err @ vk::Result::ERROR_DEVICE_LOST) => return Err(err.into()),
                 Err(_) => {
-                    // An unexported signal must never be signalled a second time.
+                    // An unexported signal must never be signalled a second
+                    // time.
                     self.reusable = false;
                     None
                 }
@@ -370,7 +378,8 @@ impl Drop for Renderer {
         // A live device can fail a global wait (e.g. host OOM). Obtain proof
         // separately for each outstanding submission without allocating.
         for flight in self.flights.iter_mut().filter(|f| f.pending) {
-            // SAFETY: The flight owns the submitted fence, which cannot be reset.
+            // SAFETY: The flight owns the submitted fence, which cannot be
+            // reset.
             let result = unsafe {
                 self.gpu
                     .raw
@@ -444,7 +453,8 @@ impl Slot {
         let raw = &gpu.raw;
         let pool = vk::CommandPoolCreateInfo::default().queue_family_index(gpu.family);
         // SAFETY: Device owns the graphics queue family. Partial initialization
-        // is covered by Slot::drop, including command buffers owned by its pool.
+        // is covered by Slot::drop, including command buffers owned by its
+        // pool.
         unsafe {
             slot.pool = raw.create_command_pool(&pool, None)?;
             let allocation = vk::CommandBufferAllocateInfo::default()
@@ -480,7 +490,8 @@ impl Slot {
 impl Drop for Slot {
     fn drop(&mut self) {
         let raw = &self.target.gpu.raw;
-        // SAFETY: Only idle, failed or drained slots reach their last reference.
+        // SAFETY: Only idle, failed or drained slots reach their last
+        // reference.
         unsafe {
             raw.destroy_command_pool(self.pool, None);
             raw.destroy_fence(self.fence, None);
@@ -589,7 +600,8 @@ impl Frame {
         Ok(true)
     }
 
-    /// Nonblocking timestamp pair for the complete command buffer, if supported.
+    /// Nonblocking timestamp pair for the complete command buffer, if
+    /// supported.
     pub fn gpu_time(&self) -> Result<Option<Duration>, Error> {
         let gpu = &self.slot.target.gpu;
         if gpu.timestamp_bits == 0 || !self.is_ready()? {

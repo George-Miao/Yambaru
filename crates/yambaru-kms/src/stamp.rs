@@ -9,7 +9,8 @@ use drm::control::connector::Interface;
 pub struct FlipStamp {
     /// Kernel vblank timestamp in CLOCK_MONOTONIC, with microsecond precision.
     pub time: Duration,
-    /// Vblank counter extended across 32-bit wraps within this output generation.
+    /// Vblank counter extended across 32-bit wraps within this output
+    /// generation.
     pub sequence: u64,
     /// Hardware measurements are known to have supplied the timestamp.
     pub hardware_clock: bool,

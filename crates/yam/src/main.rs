@@ -1,5 +1,7 @@
-use std::io::{self, Write};
-use std::process::ExitCode;
+use std::{
+    io::{self, Write},
+    process::ExitCode,
+};
 
 use clap::Parser;
 use compio::runtime::Runtime;
@@ -11,7 +13,8 @@ enum Yam {
     /// Report the server and protocol versions.
     Version,
 
-    /// Show policy state, revision and, on native sessions, output signals and input state.
+    /// Show policy state, revision and, on native sessions, output signals and
+    /// input state.
     Snapshot,
 
     /// Stream policy snapshots and ordered changes, excluding device samples.

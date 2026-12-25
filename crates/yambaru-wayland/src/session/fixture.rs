@@ -1,4 +1,5 @@
-//! Private Lavapipe host. Only the final page-flip decision is supplied by the test.
+//! Private Lavapipe host. Only the final page-flip decision is supplied by the
+//! test.
 
 use std::env;
 use std::io;
@@ -39,7 +40,8 @@ impl Session {
         Ok(session)
     }
 
-    /// Controlled readback only. No physical connector or metadata is simulated.
+    /// Controlled readback only. No physical connector or metadata is
+    /// simulated.
     pub fn bind_color(socket: &str, display: Display) -> io::Result<Self> {
         let mut session = Self::software(socket, || panic!("unexpected binding"))?;
         session.fixture_time(375);
@@ -53,7 +55,8 @@ impl Session {
         self.fixture_target(id, display)
     }
 
-    /// Reject the real queued resolve and switch to SDR before another dispatch.
+    /// Reject the real queued resolve and switch to SDR before another
+    /// dispatch.
     pub fn fallback(&mut self, target: Target) -> io::Result<()> {
         assert!(self.fail(target));
         self.fixture_target(target.output as usize, Display::SDR)

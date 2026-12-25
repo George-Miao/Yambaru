@@ -1,14 +1,14 @@
-use std::future::pending;
-use std::io;
-use std::pin::pin;
-use std::time::Instant;
+use std::{future::pending, io, pin::pin, time::Instant};
 
-use compio::driver::{DriverType, ProactorBuilder};
-use compio::runtime::Runtime;
-use compio::time::sleep_until;
+use compio::{
+    driver::{DriverType, ProactorBuilder},
+    runtime::Runtime,
+    time::sleep_until,
+};
 use futures_lite::future::{or, poll_once, yield_now};
 
-/// Select the local completion driver. Only automatic selection permits fallback.
+/// Select the local completion driver. Only automatic selection permits
+/// fallback.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
 pub enum Driver {
     #[default]
@@ -43,7 +43,8 @@ impl Driver {
 /// Wait for queued input, descriptor readiness or the next session deadline.
 ///
 /// Run a full dispatch after each wake, including when queued input wins.
-/// Recompute the deadline after dispatch. Both futures must be cancellation-safe.
+/// Recompute the deadline after dispatch. Both futures must be
+/// cancellation-safe.
 pub async fn next<T>(
     ready: impl Future<Output = io::Result<()>>,
     deadline: Option<Instant>,
@@ -69,13 +70,17 @@ pub async fn next<T>(
 
 #[cfg(test)]
 mod tests {
-    use std::future::poll_fn;
-    use std::io::{Read, Write};
-    use std::os::unix::net::UnixStream;
-    use std::time::Duration;
+    use std::{
+        future::poll_fn,
+        io::{Read, Write},
+        os::unix::net::UnixStream,
+        time::Duration,
+    };
 
-    use compio::runtime::fd::PollFd;
-    use compio::time::{sleep, timeout};
+    use compio::{
+        runtime::fd::PollFd,
+        time::{sleep, timeout},
+    };
     use futures_lite::future::zip;
 
     use super::*;

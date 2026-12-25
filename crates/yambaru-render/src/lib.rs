@@ -1,5 +1,6 @@
 //! Session-local Vulkan composition in linear BT.2020 RGBA16F with independent
-//! SDR and HDR10 resolves. A [`Frame`] records GPU completion, not presentation.
+//! SDR and HDR10 resolves. A [`Frame`] records GPU completion, not
+//! presentation.
 
 mod device;
 mod dmabuf;
