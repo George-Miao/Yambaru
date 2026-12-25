@@ -145,6 +145,22 @@ impl Card {
             devices: devices.clone(),
             path: device.syspath().to_owned(),
         });
+        // Enumeration predates the seat open. A replacement can reuse both
+        // /dev/dri/cardN and its dev_t. Bind this fd to the selected sysfs
+        // device before issuing any DRM ioctl on it.
+        let stat = fstat(&card)?;
+        if stat.st_nlink == 0 || Some(stat.st_rdev) != device.devnum() {
+            return Ok(None);
+        }
+        if FileType::from_raw_mode(stat.st_mode) != FileType::CharacterDevice {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        match sysfs_device(stat.st_rdev) {
+            Ok(path) if path != card.path => return Ok(None),
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        }
         let driver =
             card.get_driver()?.name.into_string().map_err(|_| {
                 io::Error::new(io::ErrorKind::InvalidData, "invalid DRM driver name")
@@ -165,12 +181,10 @@ impl Card {
                 ));
             }
         }
-        let nodes = Nodes::query(&card)?;
-        // A devnode can be replaced between enumeration and libseat open.
-        // Never issue a modeset using a different device than the candidate.
-        if Some(nodes.primary) != device.devnum() {
-            return Ok(None);
-        }
+        let nodes = Nodes {
+            primary: stat.st_rdev,
+            timeline: timeline(&card)?,
+        };
         Heads::probe(card, driver, nodes, events)
     }
 
@@ -221,14 +235,11 @@ pub(super) struct Nodes {
     pub timeline: bool,
 }
 
-impl Nodes {
-    pub fn query(card: &Card) -> io::Result<Self> {
-        Ok(Self {
-            primary: fstat(card)?.st_rdev,
-            timeline: timeline(card)?,
-        })
-    }
+fn sysfs_device(dev: Dev) -> io::Result<PathBuf> {
+    std::fs::canonicalize(format!("/sys/dev/char/{}:{}", major(dev), minor(dev)))
+}
 
+impl Nodes {
     pub fn pin(&self, card: &Card) -> Primary {
         Primary {
             path: card.path.clone(),
@@ -261,8 +272,7 @@ impl Nodes {
             return Err(io::ErrorKind::InvalidData.into());
         }
         let actual = stat.st_rdev;
-        let sysfs =
-            std::fs::canonicalize(format!("/sys/dev/char/{}:{}", major(actual), minor(actual)))?;
+        let sysfs = sysfs_device(actual)?;
         if !render_sibling(&card.path, self.primary, &path, &sysfs, actual) {
             return Err(io::ErrorKind::NotFound.into());
         }
