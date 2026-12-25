@@ -25,17 +25,20 @@ use std::time::Instant;
 use smithay::backend::renderer::utils::{SurfaceView, on_commit_buffer_handler};
 use smithay::utils::{Logical, Rectangle, Transform};
 use smithay::wayland::compositor::{
-    BufferAssignment, Cacheable, RegionAttributes, SurfaceAttributes, SurfaceData, TraversalAction,
-    with_states, with_surface_tree_downward,
+    BufferAssignment, Cacheable, Damage, RegionAttributes, SurfaceAttributes, SurfaceData,
+    TraversalAction, with_states, with_surface_tree_downward,
 };
+use wayland_protocols::wp::color_management::v1::server::wp_image_description_info_v1::WpImageDescriptionInfoV1;
 use wayland_server::backend::GlobalId;
 use wayland_server::protocol::{wl_callback::WlCallback, wl_surface::WlSurface};
 use wayland_server::{DisplayHandle, Resource, Weak};
+use yambaru_color::Color;
 use yambaru_render::Renderer;
 use yambaru_render::lease::Commit;
 
 use super::presentation::{Feedback, Wake};
-use super::{REFRESH, State};
+use super::{REFRESH, State, color};
+pub(super) use dmabuf::shm_formats;
 pub(super) use geometry::{bbox, geometry, has_explicit_geometry, mapped, view};
 pub(super) use stack::with_tree;
 use upload::{Content, Job, Releases};
@@ -49,6 +52,8 @@ struct Gpu {
     epoch: u64,
     generation: u64,
     global: Option<GlobalId>,
+    colors: Option<[GlobalId; 2]>,
+    information: Vec<WpImageDescriptionInfoV1>,
     fences: Option<GlobalId>,
     timelines: syncobj::Timelines,
     releases: Rc<Releases>,
@@ -64,6 +69,8 @@ pub(super) struct Sample {
     pub commit: Commit,
     pub feedback: Option<Feedback>,
     pub content: Rc<Content>,
+    pub color: Color,
+    pub damage: Rc<Vec<Damage>>,
     pub view: SurfaceView,
     pub scale: i32,
     pub transform: Transform,
@@ -89,6 +96,8 @@ impl Cacheable for Submitted {
 
 struct Update {
     commit: Commit,
+    color: Color,
+    damage: Vec<Damage>,
     content: Option<Rc<Content>>,
     feedback: Option<Feedback>,
     callbacks: Vec<WlCallback>,
@@ -176,16 +185,21 @@ impl Slot {
         let Some(mut update) = self.queued.take() else {
             return;
         };
-        let callbacks = if let Some(old) = self.pending.take() {
+        // A newer transaction can displace a batch that never became
+        // drawable. Keep its invalidations but not its source description.
+        if let Some(old) = self.pending.take() {
             let mut callbacks = old.callbacks;
             callbacks.append(&mut update.callbacks);
-            callbacks
-        } else {
-            update.callbacks
-        };
-        let sample = update
-            .content
-            .and_then(|content| geometry::build(data, content, update.commit, update.feedback));
+            update.callbacks = callbacks;
+            if let Some(sample) = old.sample {
+                let mut damage =
+                    Rc::try_unwrap(sample.damage).expect("unpublished sample is private");
+                damage.append(&mut update.damage);
+                update.damage = damage;
+            }
+        }
+        let callbacks = std::mem::take(&mut update.callbacks);
+        let sample = geometry::build(data, update);
         self.pending = Some(Pending {
             root,
             stack: stack::Stack::default(),
@@ -262,6 +276,8 @@ impl Buffers {
             epoch,
             generation: 0,
             global,
+            colors: Some(color::register(display)),
+            information: Vec::new(),
             fences,
             timelines: syncobj::Timelines::default(),
             releases: Rc::default(),
@@ -316,15 +332,21 @@ impl Buffers {
             let mut attrs = data.cached_state.get::<SurfaceAttributes>();
             let attrs = attrs.pending();
             let assignment = attrs.buffer.take();
+            let attached = match assignment {
+                Some(BufferAssignment::NewBuffer(_)) => true,
+                Some(BufferAssignment::Removed) => false,
+                None => slot.attached,
+            };
+            let Some(color) = color::commit(data, attached) else {
+                return false;
+            };
             let Ok(points) = syncobj::take(data, assignment.as_ref()) else {
                 return false;
             };
             let Ok(fences) = fence::take(data, assignment.as_ref()) else {
                 return false;
             };
-            if let Some(assignment) = &assignment {
-                slot.attached = matches!(assignment, BufferAssignment::NewBuffer(_));
-            }
+            slot.attached = attached;
             let content = match assignment {
                 Some(BufferAssignment::NewBuffer(buffer)) => {
                     gpu.releases
@@ -333,14 +355,17 @@ impl Buffers {
                 Some(BufferAssignment::Removed) => None,
                 None => slot.content(),
             };
-            let mut callbacks = slot
+            let (mut callbacks, mut damage) = slot
                 .queued
                 .take()
-                .map(|old| old.callbacks)
+                .map(|old| (old.callbacks, old.damage))
                 .unwrap_or_default();
             callbacks.append(&mut attrs.frame_callbacks);
+            damage.append(&mut attrs.damage);
             slot.queued = Some(Update {
                 commit,
+                color,
+                damage,
                 content,
                 callbacks,
                 feedback: Feedback::capture(data),
@@ -447,6 +472,7 @@ impl Buffers {
     pub fn destroyed(&mut self, surface: &WlSurface) {
         self.unparented(surface);
         let Some(gpu) = &mut self.0 else { return };
+        color::forget(surface);
         with_states(surface, |data| {
             if let Some(slot) = data.data_map.get::<Local>() {
                 let old = slot.take();
@@ -488,12 +514,24 @@ impl Buffers {
         ready
     }
 
+    // `done` destroys the new resource. The system backend installs child
+    // data only after the constructor returns, so a destructor event inside
+    // that callback would free its slot before initialization completes.
+    pub(super) fn finish_information(&mut self, information: WpImageDescriptionInfoV1) {
+        self.gpu_mut().information.push(information);
+    }
+
     /// Return exactly the roots whose complete transaction became drawable.
     pub fn dispatch(&mut self) -> io::Result<Vec<WlSurface>> {
         let mut changed = Vec::new();
         let Some(gpu) = &mut self.0 else {
             return Ok(changed);
         };
+        for info in gpu.information.drain(..) {
+            if info.is_alive() {
+                info.done();
+            }
+        }
         for index in (0..gpu.jobs.len()).rev() {
             if gpu.jobs[index].finished() {
                 gpu.jobs.swap_remove(index).finish(&gpu.renderer)?;
@@ -530,6 +568,11 @@ impl Buffers {
         }
         if let Some(global) = gpu.fences.take() {
             gpu.display.disable_global::<State>(global);
+        }
+        if let Some(colors) = gpu.colors.take() {
+            for global in colors {
+                gpu.display.disable_global::<State>(global);
+            }
         }
         gpu.timelines.set_device(&gpu.display, None);
         gpu.batches.clear();
