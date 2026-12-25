@@ -50,6 +50,7 @@ struct Window {
     synced: bool,
     size: (i32, i32),
     pending: Option<u32>,
+    configured: bool,
     outputs: BTreeMap<u32, OutputInfo>,
     events: Vec<ClientEvent>,
 }
@@ -203,6 +204,7 @@ impl XdgClient {
             return false;
         };
         self.xdg.ack_configure(serial);
+        self.window.configured = true;
         true
     }
 
@@ -253,7 +255,7 @@ impl XdgClient {
     /// Acknowledge the newest configure and commit a fresh black XRGB buffer.
     /// Returns its release ID. Reject pre-configure commits and invalid SHM dimensions.
     pub fn commit(&mut self, width: i32, height: i32) -> io::Result<u64> {
-        if self.buffer_id == 0 && self.window.pending.is_none() {
+        if !self.window.configured && self.window.pending.is_none() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "missing initial configure",

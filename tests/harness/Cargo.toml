@@ -8,6 +8,10 @@ publish = false
 default = ["replay"]
 replay = ["dep:yambaru-wayland"]
 
+[[test]]
+name = "replay"
+required-features = ["replay"]
+
 [dependencies]
 fastrand = "2"
 rustix = { version = "1", features = ["event", "fs"] }
