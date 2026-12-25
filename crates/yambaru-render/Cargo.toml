@@ -5,14 +5,14 @@ edition = "2024"
 publish = false
 
 [dependencies]
-ash = { version = "0.38", default-features = false, features = ["linked", "std", "debug"] }
-drm-ffi = "0.9.1"
+ash = { workspace = true, features = ["debug"] }
+drm-ffi.workspace = true
 half = "2.7"
-libc = "0.2"
-memmap2 = "0.9"
-naga = { version = "31", features = ["wgsl-in", "spv-out"] }
-yambaru-color = { path = "../yambaru-color" }
+libc.workspace = true
+memmap2.workspace = true
+naga.workspace = true
+yambaru-color.workspace = true
 
 [build-dependencies]
-naga = { version = "31", features = ["wgsl-in", "spv-out"] }
-yambaru-color = { path = "../yambaru-color" }
+naga.workspace = true
+yambaru-color.workspace = true

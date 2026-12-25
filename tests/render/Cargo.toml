@@ -9,17 +9,17 @@ name = "yambaru-patches"
 path = "src/main.rs"
 
 [dependencies]
-libc = "0.2"
-rustix = { version = "1", features = ["event", "fs"] }
-wayland-client = "0.31"
-wayland-protocols = { version = "0.32", features = ["client", "unstable", "staging"] }
-yambaru-harness = { path = "../harness", default-features = false }
+libc.workspace = true
+rustix = { workspace = true, features = ["event", "fs"] }
+wayland-client.workspace = true
+wayland-protocols.workspace = true
+yambaru-harness.workspace = true
 
 [dev-dependencies]
-async-channel = "2"
-rustix = { version = "1", features = ["process", "time"] }
-tempfile = "3"
-yambaru = { path = "../../crates/yambaru" }
-yambaru-color = { path = "../../crates/yambaru-color" }
-yambaru-render = { path = "../../crates/yambaru-render" }
-yambaru-wayland = { path = "../../crates/yambaru-wayland", features = ["test-input"] }
+async-channel.workspace = true
+rustix = { workspace = true, features = ["process", "time"] }
+tempfile.workspace = true
+yambaru.workspace = true
+yambaru-color.workspace = true
+yambaru-render.workspace = true
+yambaru-wayland = { workspace = true, features = ["test-input"] }
