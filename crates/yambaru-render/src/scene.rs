@@ -89,16 +89,72 @@ impl Layout {
     }
 }
 
+/// Transform already applied by the client, in wl_output.transform order.
+/// Sampling maps a destination point to the corresponding buffer texel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum Transform {
+    Normal,
+    Rotate90,
+    Rotate180,
+    Rotate270,
+    Flipped,
+    Flipped90,
+    Flipped180,
+    Flipped270,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Draw<'a> {
     pub texture: &'a Texture,
+    /// Destination in physical output pixels, before clipping to the output.
     pub origin: [i32; 2],
+    pub size: [u32; 2],
+    /// x, y, width, height in raw buffer texels, sampled at pixel centers.
+    pub source: [f32; 4],
+    pub transform: Transform,
+    /// Additional opacity in [0, 1], applied after transfer decoding.
+    pub opacity: f32,
 }
 
-impl Draw<'_> {
+impl<'a> Draw<'a> {
+    /// Draw the entire texture at its native size, preserving source alpha.
+    pub fn new(texture: &'a Texture, origin: [i32; 2]) -> Self {
+        let size = texture.size();
+        Self {
+            texture,
+            origin,
+            size,
+            source: [0.0, 0.0, size[0] as f32, size[1] as f32],
+            transform: Transform::Normal,
+            opacity: 1.0,
+        }
+    }
+
+    pub(crate) fn validate(self) -> Result<(), Error> {
+        let [x, y, w, h] = self.source;
+        let [width, height] = self.texture.size();
+        if !self.size.contains(&0)
+            && (0.0..=1.0).contains(&self.opacity)
+            && x >= 0.0
+            && y >= 0.0
+            && w > 0.0
+            && h > 0.0
+            && x + w <= width as f32
+            && y + h <= height as f32
+        {
+            Ok(())
+        } else {
+            Err(Error::InvalidLayout)
+        }
+    }
+
     pub(crate) fn clip(self, target: [u32; 2]) -> Option<vk::Rect2D> {
+        if self.opacity == 0.0 {
+            return None;
+        }
         let [x, y] = self.origin;
-        let [w, h] = self.texture.size();
+        let [w, h] = self.size;
         let [width, height] = target;
         let right = x.saturating_add_unsigned(w).min(width as i32);
         let bottom = y.saturating_add_unsigned(h).min(height as i32);
@@ -125,7 +181,8 @@ pub struct Target {
 }
 
 /// A permitted scene in physical pixels, ordered back to front. Cursor origin
-/// already accounts for its hotspot. Readback is opt-in to avoid a CPU copy.
+/// already accounts for its hotspot. `readback` requests linear RGBA16F pixels
+/// independently of any SDR output produced by [`crate::Renderer::submit_sdr`].
 #[derive(Clone, Copy, Debug)]
 pub struct Plan<'a> {
     pub target: Target,

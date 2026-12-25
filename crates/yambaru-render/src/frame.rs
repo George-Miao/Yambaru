@@ -6,11 +6,11 @@ use std::time::{Duration, Instant};
 use ash::vk;
 use half::f16;
 
-use crate::device::{Gpu, SYNC};
+use crate::device::{Gpu, SDR, SYNC, WORKING};
 use crate::image::{Backing, Image};
 use crate::lease::Commit;
 use crate::readback::Readback;
-use crate::{DrmNode, Error, Plan, Target, Texture};
+use crate::{DrmNode, Error, Format, Layout, Plan, Target, Texture};
 
 const MAX_FRAMES: usize = 32;
 
@@ -50,9 +50,15 @@ struct Flight {
     reusable: bool,
 }
 
+pub(crate) struct Sdr {
+    pub image: Image,
+    pub readback: Readback<[u8; 4]>,
+}
+
 pub(crate) struct Slot {
     pub target: Image,
-    pub readback: Option<Readback>,
+    pub readback: Option<Readback<[f16; 4]>>,
+    pub sdr: Option<Sdr>,
     pub pool: vk::CommandPool,
     pub cmd: vk::CommandBuffer,
     pub queries: vk::QueryPool,
@@ -63,7 +69,8 @@ pub(crate) struct Slot {
 
 impl Renderer {
     /// Select a Vulkan 1.3 graphics device, requiring an exact node match when
-    /// requested. `None` uses the first compatible device exposed by the loader.
+    /// requested and excluding CPU drivers in that case. `None` uses the first
+    /// compatible device exposed by the loader, including software devices.
     pub fn new(node: Option<DrmNode>) -> Result<Self, Error> {
         Ok(Self {
             gpu: Rc::new(Gpu::new(node)?),
@@ -73,6 +80,13 @@ impl Renderer {
 
     pub fn device_name(&self) -> &str {
         &self.gpu.name
+    }
+
+    /// Revalidate a native DRM node after resume or hotplug. This performs
+    /// fresh enumeration and checks both device and driver UUIDs. Renderers
+    /// opened without a node never claim a hardware match.
+    pub fn matches_node(&self, node: DrmNode) -> Result<bool, Error> {
+        self.gpu.matches_node(node)
     }
 
     /// Reclaim signalled submissions even when their frame was discarded.
@@ -93,26 +107,46 @@ impl Renderer {
     /// Record and submit without waiting. When all 32 slots are pending or
     /// pinned by live frame handles, returns [`Error::Busy`] before recording.
     pub fn submit(&mut self, plan: Plan<'_>) -> Result<Frame, Error> {
+        self.submit_inner(plan, false)
+    }
+
+    /// Compose the same linear image as [`Self::submit`], then resolve to
+    /// full-range SDR over black. The same fence covers both passes and the
+    /// transfer to host memory. No wait or CPU color conversion is performed.
+    pub fn submit_sdr(&mut self, plan: Plan<'_>) -> Result<Frame, Error> {
+        self.submit_inner(plan, true)
+    }
+
+    fn submit_inner(&mut self, plan: Plan<'_>, sdr: bool) -> Result<Frame, Error> {
         self.gpu.alive()?;
-        let result = self.submit_inner(plan);
+        let result = self.enqueue(plan, sdr);
         self.gpu.track(result)
     }
 
-    fn submit_inner(&mut self, plan: Plan<'_>) -> Result<Frame, Error> {
+    fn enqueue(&mut self, plan: Plan<'_>, sdr: bool) -> Result<Frame, Error> {
         let start = Instant::now();
         self.gpu.check_size(plan.size)?;
         self.retire()?;
-        let index = self
-            .flights
-            .iter()
-            .position(|f| !f.pending && Rc::strong_count(&f.slot) == 1);
-        let flight = if let Some(index) = index {
+        // Prefer a compatible slot when outputs use different sizes or paths.
+        let matches = |f: &Flight| {
+            f.reusable
+                && f.slot.target.size == plan.size
+                && f.slot.readback.is_some() == plan.readback
+                && f.slot.sdr.is_some() == sdr
+        };
+        let mut idle = None;
+        for (index, flight) in self.flights.iter().enumerate() {
+            if !flight.pending && Rc::strong_count(&flight.slot) == 1 {
+                idle = Some(index);
+                if matches(flight) {
+                    break;
+                }
+            }
+        }
+        let flight = if let Some(index) = idle {
             let f = &mut self.flights[index];
-            if !f.reusable
-                || f.slot.target.size != plan.size
-                || f.slot.readback.is_some() != plan.readback
-            {
-                f.slot = Rc::new(Slot::new(&self.gpu, plan)?);
+            if !matches(f) {
+                f.slot = Rc::new(Slot::new(&self.gpu, plan, sdr)?);
                 f.reusable = true;
             }
             f
@@ -121,7 +155,7 @@ impl Renderer {
                 return Err(Error::Busy);
             }
             self.flights.push(Flight {
-                slot: Rc::new(Slot::new(&self.gpu, plan)?),
+                slot: Rc::new(Slot::new(&self.gpu, plan, sdr)?),
                 sources: Vec::new(),
                 pending: false,
                 reusable: true,
@@ -145,6 +179,7 @@ impl Flight {
         let mut wait = 0;
         let gpu = &slot.target.gpu;
         for draw in plan.draws.iter().copied().chain(plan.cursor) {
+            draw.validate()?;
             let texture = draw.texture;
             if !Rc::ptr_eq(gpu, &texture.0.image.gpu) {
                 return Err(Error::ForeignTexture);
@@ -297,12 +332,20 @@ impl Drop for Renderer {
 }
 
 impl Slot {
-    fn new(gpu: &Rc<Gpu>, plan: Plan<'_>) -> Result<Self, Error> {
-        let target = Image::target(gpu, plan.size)?;
+    fn new(gpu: &Rc<Gpu>, plan: Plan<'_>, sdr: bool) -> Result<Self, Error> {
+        let target = Image::target(gpu, plan.size, WORKING, sdr)?;
         let readback = plan.readback.then(|| Readback::new(&target)).transpose()?;
+        let sdr = if sdr {
+            let image = Image::target(gpu, plan.size, SDR, false)?;
+            let readback = Readback::new(&image)?;
+            Some(Sdr { image, readback })
+        } else {
+            None
+        };
         let mut slot = Self {
             target,
             readback,
+            sdr,
             pool: vk::CommandPool::null(),
             cmd: vk::CommandBuffer::null(),
             queries: vk::QueryPool::null(),
@@ -396,6 +439,47 @@ impl Frame {
         // SAFETY: This frame's Rc pins the slot past the returned borrow; the
         // submitted copy and host memory dependency have completed.
         Ok(Some(unsafe { readback.pixels() }))
+    }
+
+    /// Tightly packed, top-to-bottom full-range sRGB (B, G, R, 255). Returns
+    /// `None` before completion or for frames submitted without an SDR target.
+    pub fn xrgb8888(&self) -> Result<Option<&[u8]>, Error> {
+        let Some(sdr) = &self.slot.sdr else {
+            return Ok(None);
+        };
+        if !self.is_ready()? {
+            return Ok(None);
+        }
+        // SAFETY: This frame pins the completed four-byte SDR transfer and
+        // host dependency. Every [u8; 4] bit pattern is valid.
+        Ok(Some(unsafe { sdr.readback.pixels() }.as_flattened()))
+    }
+
+    /// Copy a completed SDR frame into a mapped XRGB8888 dumb buffer. Stride
+    /// is in bytes; row padding is untouched. `false` means still pending.
+    pub fn copy_xrgb8888(&self, dst: &mut [u8], stride: u32) -> Result<bool, Error> {
+        if self.slot.sdr.is_none() {
+            return Err(Error::InvalidLayout);
+        }
+        let layout = Layout {
+            size: self.size(),
+            format: Format::Xrgb8888,
+            offset: 0,
+            stride,
+        };
+        layout.validate(dst.len() as u64)?;
+        let Some(src) = self.xrgb8888()? else {
+            return Ok(false);
+        };
+        let row = layout.size[0] as usize * 4;
+        if stride as usize == row {
+            dst[..src.len()].copy_from_slice(src);
+        } else {
+            for (out, pixels) in dst.chunks_mut(stride as usize).zip(src.chunks_exact(row)) {
+                out[..row].copy_from_slice(pixels);
+            }
+        }
+        Ok(true)
     }
 
     /// Nonblocking timestamp pair for the complete command buffer, if supported.

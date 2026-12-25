@@ -2,7 +2,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use yambaru_render::{
-    Draw, DrmNode, Error, Format, Frame, Layout, Plan, Renderer, Target, Texture,
+    Draw, DrmNode, Error, Format, Frame, Layout, Plan, Renderer, Target, Texture, Transform,
 };
 
 fn renderer() -> Renderer {
@@ -84,24 +84,12 @@ fn upload_blend_clip_and_cursor() {
     let cursor = solid(&renderer, [64, 64, 64, 128]);
     let transparent = solid(&renderer, [255, 12, 34, 0]);
     let draws = [
-        Draw {
-            texture: &background,
-            origin: [-1, 0],
-        },
-        Draw {
-            texture: &transparent,
-            origin: [0, 0],
-        },
-        Draw {
-            texture: &transparent,
-            origin: [i32::MAX, i32::MIN],
-        },
+        Draw::new(&background, [-1, 0]),
+        Draw::new(&transparent, [0, 0]),
+        Draw::new(&transparent, [i32::MAX, i32::MIN]),
     ];
     let mut plan = plan([3, 2], &draws);
-    plan.cursor = Some(Draw {
-        texture: &cursor,
-        origin: [0, 1],
-    });
+    plan.cursor = Some(Draw::new(&cursor, [0, 1]));
     let frame = renderer.submit(plan).unwrap();
     assert_eq!(frame.timings.thread, thread::current().id());
     drop((cursor, transparent, background));
@@ -132,6 +120,7 @@ fn rejects_stale_device_and_bad_inputs_without_poisoning_queue() {
         Renderer::new(Some(impossible)),
         Err(Error::NoDevice)
     ));
+    assert!(!first.matches_node(impossible).unwrap());
     assert!(!first.accepts(Format::Argb8888, u64::MAX));
     assert!(matches!(
         first.submit(plan([0, 1], &[])),
@@ -149,16 +138,7 @@ fn rejects_stale_device_and_bad_inputs_without_poisoning_queue() {
     ));
     let texture = solid(&first, [0, 0, 0, 255]);
     let foreign = solid(&other, [0, 0, 0, 255]);
-    let draws = [
-        Draw {
-            texture: &texture,
-            origin: [0, 0],
-        },
-        Draw {
-            texture: &foreign,
-            origin: [1, 0],
-        },
-    ];
+    let draws = [Draw::new(&texture, [0, 0]), Draw::new(&foreign, [1, 0])];
     assert!(matches!(
         first.submit(plan([2, 1], &draws)),
         Err(Error::ForeignTexture)
@@ -176,10 +156,7 @@ fn retained_frames_apply_backpressure_and_reuse_only_unpinned_storage() {
     let mut frames = Vec::new();
     for i in 1..=32 {
         let texture = solid(&renderer, [0, 0, 0, i]);
-        let draws = [Draw {
-            texture: &texture,
-            origin: [0, 0],
-        }];
+        let draws = [Draw::new(&texture, [0, 0])];
         frames.push(renderer.submit(plan([1, 1], &draws)).unwrap());
     }
     assert!(matches!(
@@ -199,6 +176,222 @@ fn retained_frames_apply_backpressure_and_reuse_only_unpinned_storage() {
     }
 }
 
+fn check_sdr(frame: &Frame, expected: &[[u8; 3]]) {
+    wait(frame);
+    let bytes = frame.xrgb8888().unwrap().unwrap();
+    assert_eq!(bytes.len(), expected.len() * 4);
+    for (i, (got, want)) in bytes.as_chunks::<4>().0.iter().zip(expected).enumerate() {
+        assert_eq!(got[3], 255);
+        for channel in 0..3 {
+            // The RGBA16F working image rounds the BT.2020 components before
+            // conversion back to sRGB, most visible near saturated primaries.
+            assert!(
+                got[channel].abs_diff(want[channel]) <= 1,
+                "pixel {i}: {got:?} != {want:?}"
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires isolated Lavapipe"]
+fn full_range_sdr_keeps_the_linear_image_and_copies_only_visible_bytes() {
+    let mut renderer = renderer();
+    let colors = [
+        [0, 0, 0],
+        [255, 255, 255],
+        [10, 11, 12],
+        [32, 128, 240],
+        [255, 0, 0],
+        [0, 255, 0],
+        [0, 0, 255],
+        [128, 128, 128],
+    ];
+    let mut pool = [42; 40];
+    for (i, color) in colors.iter().enumerate() {
+        let start = 4 + i / 4 * 20 + i % 4 * 4;
+        pool[start..start + 3].copy_from_slice(color);
+    }
+    let texture = renderer
+        .upload(
+            Layout {
+                size: [4, 2],
+                offset: 4,
+                stride: 20,
+                format: Format::Xrgb8888,
+            },
+            &pool,
+        )
+        .unwrap();
+    let draws = [Draw::new(&texture, [0, 0])];
+    let frame = renderer.submit_sdr(plan([4, 2], &draws)).unwrap();
+    check_sdr(&frame, &colors);
+    close(frame.pixels().unwrap().unwrap()[1], [2.03, 2.03, 2.03, 1.0]);
+    assert_eq!(renderer.retire().unwrap(), 1);
+    let mut dst = [73; 80];
+    for (stride, len) in [(15, 80), (64, 79)] {
+        assert!(matches!(
+            frame.copy_xrgb8888(&mut dst[..len], stride),
+            Err(Error::InvalidLayout)
+        ));
+    }
+    assert_eq!(dst, [73; 80]);
+    drop(renderer);
+    assert!(frame.copy_xrgb8888(&mut dst, 64).unwrap());
+    let packed = frame.xrgb8888().unwrap().unwrap();
+    assert_eq!(&dst[..16], &packed[..16]);
+    assert_eq!(&dst[16..64], &[73; 48]);
+    assert_eq!(&dst[64..], &packed[16..]);
+}
+
+#[test]
+#[ignore = "requires isolated Lavapipe"]
+fn encoded_alpha_and_opacity_blend_in_linear_light_over_blue_or_black() {
+    let mut renderer = renderer();
+    let blue = solid(&renderer, [255, 0, 0, 255]);
+    let red = solid(&renderer, [0, 0, 128, 128]);
+    let gray = solid(&renderer, [64, 64, 64, 128]);
+    let clear = solid(&renderer, [0, 255, 255, 0]);
+    let draws = [
+        Draw::new(&blue, [0, 0]),
+        Draw {
+            size: [2, 1],
+            opacity: 0.5,
+            ..Draw::new(&red, [0, 0])
+        },
+        Draw {
+            opacity: 0.5,
+            ..Draw::new(&gray, [2, 0])
+        },
+        Draw {
+            size: [4, 1],
+            ..Draw::new(&clear, [0, 0])
+        },
+    ];
+    let frame = renderer.submit_sdr(plan([4, 1], &draws)).unwrap();
+    // Red contributes 64/255 linear light. Straight gray is encoded 0.5,
+    // hence 0.21404 linear before the same alpha multiplier.
+    check_sdr(&frame, &[[224, 0, 137], [0, 0, 137], [66; 3], [0; 3]]);
+    let pixels = frame.pixels().unwrap().unwrap();
+    let alpha = 64.0 / 255.0;
+    let channel = 2.03 * 0.21404114 * alpha;
+    close(pixels[2], [channel, channel, channel, alpha]);
+    close(pixels[3], [0.0; 4]);
+}
+
+#[test]
+#[ignore = "requires isolated Lavapipe"]
+fn fractional_crop_scaled_offscreen_keeps_sample_phase_and_cursor_on_top() {
+    let mut renderer = renderer();
+    let r = [0, 0, 255];
+    let g = [0, 255, 0];
+    let b = [255, 0, 0];
+    let m = [255, 0, 255];
+    let mut pool = Vec::new();
+    for color in [[13; 3], r, g, [13; 3], [13; 3], b, m, [13; 3]] {
+        pool.extend(color);
+        pool.push(255);
+    }
+    let texture = renderer
+        .upload(
+            Layout {
+                size: [4, 2],
+                offset: 0,
+                stride: 16,
+                format: Format::Argb8888,
+            },
+            &pool,
+        )
+        .unwrap();
+    let cursor = solid(&renderer, [255; 4]);
+    let draws = [Draw {
+        source: [0.75, 0.0, 2.5, 2.0],
+        size: [4, 4],
+        ..Draw::new(&texture, [-1, -1])
+    }];
+    let mut plan = plan([3, 3], &draws);
+    plan.readback = false;
+    plan.cursor = Some(Draw::new(&cursor, [2, 0]));
+    let frame = renderer.submit_sdr(plan).unwrap();
+    check_sdr(&frame, &[r, g, [255; 3], b, m, m, b, m, m]);
+    assert!(frame.pixels().unwrap().is_none());
+}
+
+#[test]
+#[ignore = "requires isolated Lavapipe"]
+fn inverse_buffer_transforms_preserve_non_square_row_order() {
+    use Transform::*;
+    let mut renderer = renderer();
+    let colors = [20, 50, 80, 110, 140, 170];
+    let pool = colors.map(|value| [value, value, value, 255]);
+    let texture = renderer
+        .upload(
+            Layout {
+                size: [3, 2],
+                offset: 0,
+                stride: 12,
+                format: Format::Argb8888,
+            },
+            pool.as_flattened(),
+        )
+        .unwrap();
+    for (transform, size, indices) in [
+        (Normal, [3, 2], [0, 1, 2, 3, 4, 5]),
+        (Rotate90, [2, 3], [3, 0, 4, 1, 5, 2]),
+        (Rotate180, [3, 2], [5, 4, 3, 2, 1, 0]),
+        (Rotate270, [2, 3], [2, 5, 1, 4, 0, 3]),
+        (Flipped, [3, 2], [2, 1, 0, 5, 4, 3]),
+        (Flipped90, [2, 3], [0, 3, 1, 4, 2, 5]),
+        (Flipped180, [3, 2], [3, 4, 5, 0, 1, 2]),
+        (Flipped270, [2, 3], [5, 2, 4, 1, 3, 0]),
+    ] {
+        let draws = [Draw {
+            size,
+            transform,
+            ..Draw::new(&texture, [0, 0])
+        }];
+        let frame = renderer.submit_sdr(plan(size, &draws)).unwrap();
+        check_sdr(&frame, &indices.map(|i| [colors[i]; 3]));
+    }
+}
+
+#[test]
+#[ignore = "requires isolated Lavapipe"]
+fn rejects_invalid_crops_and_opacity_before_recording() {
+    let mut renderer = renderer();
+    let texture = solid(&renderer, [255; 4]);
+    let draw = Draw::new(&texture, [0, 0]);
+    for bad in [
+        Draw {
+            size: [0, 1],
+            ..draw
+        },
+        Draw {
+            source: [0.0, 0.0, 1.0, 1.1],
+            ..draw
+        },
+        Draw {
+            source: [0.0, f32::NAN, 1.0, 1.0],
+            ..draw
+        },
+        Draw {
+            opacity: f32::NAN,
+            ..draw
+        },
+        Draw {
+            opacity: 1.1,
+            ..draw
+        },
+    ] {
+        assert!(matches!(
+            renderer.submit_sdr(plan([1, 1], &[bad])),
+            Err(Error::InvalidLayout)
+        ));
+    }
+    let frame = renderer.submit_sdr(plan([1, 1], &[draw])).unwrap();
+    check_sdr(&frame, &[[255; 3]]);
+}
+
 fn report(label: &str, mut samples: Vec<Duration>) {
     samples.sort_unstable();
     let percentile = |pct: usize| samples[(samples.len() * pct).div_ceil(100) - 1];
@@ -208,6 +401,16 @@ fn report(label: &str, mut samples: Vec<Duration>) {
 #[test]
 #[ignore = "requires isolated Lavapipe"]
 fn offscreen_baseline() {
+    baseline(Renderer::submit);
+}
+
+#[test]
+#[ignore = "requires isolated Lavapipe"]
+fn sdr_baseline() {
+    baseline(Renderer::submit_sdr);
+}
+
+fn baseline(submit: fn(&mut Renderer, Plan<'_>) -> Result<Frame, Error>) {
     let mut renderer = renderer();
     let layout = Layout {
         size: [64, 64],
@@ -216,16 +419,7 @@ fn offscreen_baseline() {
         format: Format::Xrgb8888,
     };
     let texture = renderer.upload(layout, &[127; 64 * 64 * 4]).unwrap();
-    let draws = [
-        Draw {
-            texture: &texture,
-            origin: [0, 0],
-        },
-        Draw {
-            texture: &texture,
-            origin: [32, 32],
-        },
-    ];
+    let draws = [Draw::new(&texture, [0, 0]), Draw::new(&texture, [32, 32])];
     let mut plan = plan([96, 96], &draws);
     plan.readback = false;
     let mut timings = Vec::new();
@@ -237,7 +431,7 @@ fn offscreen_baseline() {
         plan.target.frame = i;
         let start = Instant::now();
         plan.deadline = start + Duration::from_millis(16);
-        let frame = renderer.submit(plan).unwrap();
+        let frame = submit(&mut renderer, plan).unwrap();
         let total = start.elapsed();
         // Lavapipe's sync-file export blocks on device idle; leave that path
         // to hardware and poll the nonblocking completion fence on software.

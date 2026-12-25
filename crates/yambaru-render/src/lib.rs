@@ -14,4 +14,4 @@ mod scene;
 pub use device::DrmNode;
 pub use frame::{Frame, Renderer, Timings};
 pub use image::Texture;
-pub use scene::{Draw, Error, Format, Layout, Plan, Target};
+pub use scene::{Draw, Error, Format, Layout, Plan, Target, Transform};

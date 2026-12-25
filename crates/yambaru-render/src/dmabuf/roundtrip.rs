@@ -114,7 +114,7 @@ fn terminal_shutdown_loss_invalidates_retained_frame_readback() {
             raw.fp_v1_3().clone(),
         );
         let frame = renderer
-            .submit(Plan {
+            .submit_sdr(Plan {
                 target: Target {
                     epoch: 1,
                     output: 1,
@@ -138,6 +138,16 @@ fn terminal_shutdown_loss_invalidates_retained_frame_readback() {
             frame.pixels(),
             Err(Error::Vulkan(vk::Result::ERROR_DEVICE_LOST))
         ));
+        let mut dst = [42; 4];
+        assert!(matches!(
+            frame.xrgb8888(),
+            Err(Error::Vulkan(vk::Result::ERROR_DEVICE_LOST))
+        ));
+        assert!(matches!(
+            frame.copy_xrgb8888(&mut dst, 4),
+            Err(Error::Vulkan(vk::Result::ERROR_DEVICE_LOST))
+        ));
+        assert_eq!(dst, [42; 4]);
         assert!(matches!(
             frame.gpu_time(),
             Err(Error::Vulkan(vk::Result::ERROR_DEVICE_LOST))
@@ -202,10 +212,7 @@ fn submission_failure_releases_only_unsubmitted_reads() {
         let texture =
             unsafe { renderer.import(layout, LINEAR, lease.read(commit).unwrap()) }.unwrap();
         drop(lease);
-        let draws = [Draw {
-            texture: &texture,
-            origin: [0, 0],
-        }];
+        let draws = [Draw::new(&texture, [0, 0])];
         let plan = Plan {
             target: Target {
                 epoch: 1,
@@ -274,10 +281,7 @@ fn exported_linear_rgb_plane_is_imported_not_copied_as_shm() {
     // SAFETY: Same device, producer finished above; no other writer exists.
     let texture = unsafe { renderer.import(layout, LINEAR, lease.read(commit).unwrap()) }.unwrap();
     drop(lease);
-    let draws = [Draw {
-        texture: &texture,
-        origin: [0, 0],
-    }];
+    let draws = [Draw::new(&texture, [0, 0])];
     // Submit two displays against the same imported image without a CPU
     // wait between its FOREIGN_EXT release and the subsequent reacquire.
     let frames = [1, 2].map(|output| {
@@ -367,11 +371,8 @@ fn duplicate_allocations_cannot_bypass_a_pending_release() {
         .push_next(&mut timeline);
     // SAFETY: This queue is exclusively owned by the test. Signal below.
     unsafe { gpu.raw.queue_submit(gpu.queue, &[hold], vk::Fence::null()) }.unwrap();
-    let draws = [Draw {
-        texture: &texture,
-        origin: [0, 0],
-    }];
-    let frame = renderer.submit(Plan {
+    let draws = [Draw::new(&texture, [0, 0])];
+    let frame = renderer.submit_sdr(Plan {
         target: Target {
             epoch: 1,
             output: 1,
@@ -386,9 +387,13 @@ fn duplicate_allocations_cannot_bypass_a_pending_release() {
         readback: false,
     });
     drop(texture);
-    let pending = frame
-        .as_ref()
-        .is_ok_and(|frame| matches!(frame.is_ready(), Ok(false)));
+    let mut dst = vec![42; (layout.stride * layout.size[1]) as usize];
+    let pending = frame.as_ref().is_ok_and(|frame| {
+        matches!(frame.is_ready(), Ok(false))
+            && matches!(frame.xrgb8888(), Ok(None))
+            && matches!(frame.copy_xrgb8888(&mut dst, layout.stride), Ok(false))
+            && matches!(frame.gpu_time(), Ok(None))
+    });
     let repeated = import(&renderer, read);
     let duplicated = import(&renderer, alias.clone());
     let early = released.get();
@@ -400,6 +405,10 @@ fn duplicate_allocations_cannot_bypass_a_pending_release() {
         gpu.raw.destroy_semaphore(gate, None);
     }
     assert!(pending);
+    assert!(dst.iter().all(|byte| *byte == 42));
+    let frame = frame.unwrap();
+    assert!(frame.copy_xrgb8888(&mut dst, layout.stride).unwrap());
+    assert_eq!(dst[3], 255);
     assert!(matches!(repeated, Err(Error::Busy)));
     assert!(matches!(duplicated, Err(Error::Busy)));
     assert!(!early);
@@ -448,10 +457,7 @@ fn thousand_frames_retire_after_the_last_gpu_and_scanout_use() {
         // above has acquired it and all consumers from the last turn retired.
         let texture = unsafe { renderer.import(layout, LINEAR, read) }.unwrap();
         drop(lease);
-        let draws = [Draw {
-            texture: &texture,
-            origin: [0, 0],
-        }];
+        let draws = [Draw::new(&texture, [0, 0])];
         let mut plan = Plan {
             target: Target {
                 epoch: 0,

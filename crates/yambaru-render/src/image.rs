@@ -2,7 +2,7 @@ use std::{cell::Cell, fmt, ptr, rc::Rc};
 
 use ash::vk;
 
-use crate::device::{Gpu, RGB, WORKING};
+use crate::device::{Gpu, RGB};
 use crate::dmabuf::Allocation;
 use crate::lease::Read;
 use crate::{Error, Format, Layout, Renderer};
@@ -38,6 +38,7 @@ pub(crate) struct Image {
     pub gpu: Rc<Gpu>,
     pub handle: vk::Image,
     pub view: vk::ImageView,
+    pub descriptor: vk::DescriptorSet,
     pub size: [u32; 2],
     memory: vk::DeviceMemory,
 }
@@ -58,6 +59,7 @@ impl Image {
             gpu: Rc::clone(gpu),
             handle,
             view: vk::ImageView::null(),
+            descriptor: vk::DescriptorSet::null(),
             size,
             memory: vk::DeviceMemory::null(),
         };
@@ -81,16 +83,50 @@ impl Image {
         Ok(image)
     }
 
-    pub fn target(gpu: &Rc<Gpu>, size: [u32; 2]) -> Result<Self, Error> {
-        let info = image_info(size, WORKING)
-            .usage(vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC);
-        Self::create(gpu, &info, false, |_, req| {
+    pub fn target(
+        gpu: &Rc<Gpu>,
+        size: [u32; 2],
+        format: vk::Format,
+        sampled: bool,
+    ) -> Result<Self, Error> {
+        let mut usage = vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC;
+        if sampled {
+            usage |= vk::ImageUsageFlags::SAMPLED;
+        }
+        let info = image_info(size, format).usage(usage);
+        let mut image = Self::create(gpu, &info, false, |_, req| {
             gpu.allocate(
                 vk::MemoryAllocateInfo::default().allocation_size(req.size),
                 req.memory_type_bits,
                 vk::MemoryPropertyFlags::DEVICE_LOCAL,
             )
-        })
+        })?;
+        if sampled {
+            image.bind_sampled()?;
+        }
+        Ok(image)
+    }
+
+    fn bind_sampled(&mut self) -> Result<(), Error> {
+        let gpu = &self.gpu;
+        let layouts = [gpu.pipeline.descriptors];
+        let allocation = vk::DescriptorSetAllocateInfo::default()
+            .descriptor_pool(gpu.pipeline.pool)
+            .set_layouts(&layouts);
+        // SAFETY: Session-local access serializes pool operations. No command
+        // references this new set; its single binding matches both pipelines.
+        unsafe {
+            self.descriptor = gpu.raw.allocate_descriptor_sets(&allocation)?[0];
+            let binding = [vk::DescriptorImageInfo::default()
+                .image_view(self.view)
+                .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+            let write = vk::WriteDescriptorSet::default()
+                .dst_set(self.descriptor)
+                .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                .image_info(&binding);
+            gpu.raw.update_descriptor_sets(&[write], &[]);
+        }
+        Ok(())
     }
 
     pub fn barrier(&self) -> vk::ImageMemoryBarrier<'static> {
@@ -106,6 +142,12 @@ impl Drop for Image {
     fn drop(&mut self) {
         // SAFETY: The last reference is dropped after any submission completes.
         unsafe {
+            if self.descriptor != vk::DescriptorSet::null() {
+                let _ = self
+                    .gpu
+                    .raw
+                    .free_descriptor_sets(self.gpu.pipeline.pool, &[self.descriptor]);
+            }
             self.gpu.raw.destroy_image_view(self.view, None);
             self.gpu.raw.destroy_image(self.handle, None);
         }
@@ -127,7 +169,6 @@ impl fmt::Debug for Texture {
 
 pub(crate) struct Source {
     pub image: Image,
-    pub descriptor: vk::DescriptorSet,
     pub backing: Backing,
 }
 
@@ -147,31 +188,9 @@ impl Texture {
         self.0.image.size
     }
 
-    pub(crate) fn new(image: Image, backing: Backing) -> Result<Self, Error> {
-        let gpu = &image.gpu;
-        let layouts = [gpu.pipeline.descriptors];
-        let allocation = vk::DescriptorSetAllocateInfo::default()
-            .descriptor_pool(gpu.pipeline.pool)
-            .set_layouts(&layouts);
-        // SAFETY: Session-local access serializes pool operations. No command
-        // references this new set; its single binding matches the pipeline.
-        let descriptor = unsafe {
-            let set = gpu.raw.allocate_descriptor_sets(&allocation)?[0];
-            let binding = [vk::DescriptorImageInfo::default()
-                .image_view(image.view)
-                .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
-            let write = vk::WriteDescriptorSet::default()
-                .dst_set(set)
-                .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
-                .image_info(&binding);
-            gpu.raw.update_descriptor_sets(&[write], &[]);
-            set
-        };
-        Ok(Self(Rc::new(Source {
-            image,
-            descriptor,
-            backing,
-        })))
+    pub(crate) fn new(mut image: Image, backing: Backing) -> Result<Self, Error> {
+        image.bind_sampled()?;
+        Ok(Self(Rc::new(Source { image, backing })))
     }
 }
 
@@ -185,13 +204,6 @@ impl Drop for Source {
                 .as_ref()
                 .expect("imported image")
                 .remove(allocation);
-        }
-        // SAFETY: FREE_DESCRIPTOR_SET was enabled; in-flight submissions own
-        // references to every sampled source, including discarded frames.
-        unsafe {
-            let _ = gpu
-                .raw
-                .free_descriptor_sets(gpu.pipeline.pool, &[self.descriptor]);
         }
     }
 }
