@@ -3,6 +3,9 @@
 
 use std::array::from_fn;
 
+mod target;
+pub use target::Destination;
+
 pub const WHITE: f64 = 203.0;
 type Triple = [f64; 3];
 

@@ -1,12 +1,67 @@
 mod oracle;
 
-use oracle::{Alpha, Light, Source, WHITE, pq_code, pq_nits};
+use oracle::{Alpha, Destination, Light, Source, WHITE, pq_code, pq_nits};
 
 fn close(actual: f64, expected: f64, tolerance: f64) {
     assert!(
         (actual - expected).abs() <= tolerance,
         "got {actual}, expected {expected} within {tolerance}"
     );
+}
+
+#[test]
+fn neutral_targets_keep_headroom_and_separate_highlights() {
+    for (destination, white, middle, high) in [
+        (Destination::Hdr, 594.044725, 668.0, 769.0),
+        (Destination::Display, 254.438712, 254.988766, 254.997156),
+        (Destination::Capture, 244.525682, 254.052238, 254.746395),
+    ] {
+        for (nits, expected) in [
+            (WHITE, white),
+            (pq_nits(668.0 / 1023.0), middle),
+            (pq_nits(769.0 / 1023.0), high),
+        ] {
+            for code in destination.codes([nits; 3]) {
+                close(code, expected, 1e-6);
+            }
+        }
+        assert_eq!(destination.codes([0.0; 3]), [0.0; 3]);
+        assert_eq!(destination.codes([-10.0, 0.0, 5.0]), [0.0; 3]);
+    }
+    // A 2000 nit target has a knee at 1800. One knee-to-peak
+    // interval past the knee consumes half the available headroom.
+    for code in Destination::Hdr.codes([2000.0; 3]) {
+        close(pq_nits(code / 1023.0), 1900.0, 1e-8);
+    }
+}
+
+#[test]
+fn wide_primaries_desaturate_instead_of_clipping() {
+    // Both primaries have a negative component in linear sRGB. Projecting
+    // toward neutral until the first channel reaches zero lifts the blue.
+    for (wide, expected) in [
+        ([100.0, 0.0, 0.0], [202.895769, 0.0, 52.964416]),
+        ([0.0, 100.0, 0.0], [0.0, 179.578269, 100.406550]),
+    ] {
+        for (code, anchor) in Destination::Display.codes(wide).into_iter().zip(expected) {
+            close(code, anchor, 1e-5);
+        }
+    }
+}
+
+#[test]
+fn ordered_dither_rounds_once_at_the_destination() {
+    let capture = Destination::Capture;
+    // 203 nits maps to 244.526 codes. Eight out of sixteen thresholds
+    // round up, alternating orientation between rows.
+    for y in 0..4 {
+        for x in 0..4 {
+            let low = (x + y) % 2 == 0;
+            let code = |seed| capture.quantize([WHITE; 3], [x, y], seed);
+            assert_eq!(code(0), [if low { 244 } else { 245 }; 3]);
+            assert_eq!(code(4), [if low { 245 } else { 244 }; 3]);
+        }
+    }
 }
 
 #[test]
