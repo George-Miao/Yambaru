@@ -3,7 +3,8 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::os::fd::{AsRawFd, OwnedFd};
+use std::io;
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::rc::Rc;
 
 use smithay::wayland::compositor::{BufferAssignment, SurfaceData, with_states};
@@ -32,8 +33,13 @@ pub(super) struct Timelines {
 
 impl Timelines {
     pub fn set_device(&mut self, display: &DisplayHandle, device: Option<Rc<OwnedFd>>) {
-        // Do not advertise an explicit-sync contract we cannot validate.
-        let device = device.filter(|fd| same_file(fd, fd));
+        self.install(
+            display,
+            device.filter(|fd| supports_identity(fd.as_fd()).unwrap_or(false)),
+        );
+    }
+
+    pub(super) fn install(&mut self, display: &DisplayHandle, device: Option<Rc<OwnedFd>>) {
         if device.is_some() && self.global.is_none() {
             self.global = Some(display.create_global::<State, Manager, _>(1, ()));
         } else if device.is_none()
@@ -73,10 +79,34 @@ impl Fence {
 // description received through SCM_RIGHTS. All syncobj wrappers share an
 // anonymous inode. F_DUPFD_QUERY compares open file descriptions; separate
 // HANDLE_TO_FD exports are distinct files even for the same DRM handle.
-fn same_file(left: &OwnedFd, right: &OwnedFd) -> bool {
+pub(super) fn same_file(left: &OwnedFd, right: &OwnedFd) -> bool {
     const F_DUPFD_QUERY: libc::c_int = 1027;
     // SAFETY: both borrowed descriptors are live for the entire call.
     unsafe { libc::fcntl(left.as_raw_fd(), F_DUPFD_QUERY, right.as_raw_fd()) == 1 }
+}
+
+// A client may export a single timeline into *different* file descriptions.
+// Stock Linux currently does this. Without an identity comparator, accepting
+// equal acquire/release points risks signaling the very acquire we are waiting
+// for, and rejecting all equal values would break distinct timelines.
+fn supports_identity(device: BorrowedFd<'_>) -> io::Result<bool> {
+    fn private<T>(
+        device: BorrowedFd<'_>,
+        export: impl FnOnce(u32) -> io::Result<T>,
+    ) -> io::Result<T> {
+        let handle = drm_ffi::syncobj::create(device, false)?.handle;
+        let result = export(handle);
+        drm_ffi::syncobj::destroy(device, handle)?;
+        result
+    }
+    let export = |handle| -> io::Result<OwnedFd> {
+        let fd = drm_ffi::syncobj::handle_to_fd(device, handle, false)?.fd;
+        // SAFETY: successful HANDLE_TO_FD transferred a new descriptor.
+        Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+    };
+    let (first, again) = private(device, |handle| Ok((export(handle)?, export(handle)?)))?;
+    let separate = private(device, export)?;
+    Ok(same_file(&first, &again) && !same_file(&first, &separate))
 }
 
 struct Pending {

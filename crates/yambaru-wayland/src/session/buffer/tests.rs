@@ -664,20 +664,25 @@ fn client_disconnect_during_copy_drains_without_retaining_a_surface() {
     });
 }
 
-fn timeline_device(peer: &mut Peer) -> File {
+fn open_timeline_device() -> File {
     assert_eq!(std::env::var("YAMBARU_RENDER_KVM").as_deref(), Ok("1"));
     let path = std::env::var("YAMBARU_RENDER_TIMELINE").unwrap();
-    let open = || File::options().read(true).write(true).open(&path).unwrap();
+    File::options().read(true).write(true).open(path).unwrap()
+}
+
+fn timeline_device(peer: &mut Peer) -> File {
     assert!(peer.client.explicit.is_none());
-    // The guest's VirtIO render node supplies synchronization only. It is
-    // not claimed as a physical-device match for software Lavapipe.
+    // Exercise real timeline operations in isolation. The guest's VirtIO
+    // device neither matches Lavapipe nor guarantees cross-export identity.
     let display = peer.session.server.display.handle();
     peer.session
         .state
         .buffers
-        .set_device(&display, Some(Rc::new(open().into())));
+        .gpu_mut()
+        .timelines
+        .install(&display, Some(Rc::new(open_timeline_device().into())));
     peer.turn();
-    open()
+    open_timeline_device()
 }
 
 fn timeline(client: &File) -> (u32, OwnedFd) {
@@ -687,6 +692,32 @@ fn timeline(client: &File) -> (u32, OwnedFd) {
     let export = drm_ffi::syncobj::handle_to_fd(client.as_fd(), handle, false).unwrap();
     // SAFETY: successful HANDLE_TO_FD returned a new owned syncobj FD.
     (handle, unsafe { OwnedFd::from_raw_fd(export.fd) })
+}
+
+#[test]
+#[ignore = "requires the isolated KVM timeline device"]
+fn independent_exports_without_identity_withhold_the_timeline_manager() {
+    let mut peer = Peer::new(true);
+    let client = open_timeline_device();
+    let (handle, first) = timeline(&client);
+    let export = drm_ffi::syncobj::handle_to_fd(client.as_fd(), handle, false).unwrap();
+    // SAFETY: successful HANDLE_TO_FD transferred a new descriptor.
+    let second = unsafe { OwnedFd::from_raw_fd(export.fd) };
+    let (_, separate) = timeline(&client);
+    // This is the actual alias case on the pinned guest kernel.
+    assert!(syncobj::same_file(&first, &first));
+    assert!(!syncobj::same_file(&first, &second));
+    assert!(!syncobj::same_file(&first, &separate));
+    let display = peer.session.server.display.handle();
+    peer.session
+        .state
+        .buffers
+        .set_device(&display, Some(Rc::new(open_timeline_device().into())));
+    peer.turn();
+    assert!(peer.client.explicit.is_none());
+    let mut point = [0];
+    drm_ffi::syncobj::query(client.as_fd(), &[handle], &mut point, false).unwrap();
+    assert_eq!(point, [0]);
 }
 
 #[test]
