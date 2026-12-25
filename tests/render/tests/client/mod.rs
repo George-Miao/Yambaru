@@ -6,13 +6,17 @@ use std::time::{Duration, Instant};
 
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::fs::{MemfdFlags, memfd_create};
-use wayland_client::protocol::{wl_buffer, wl_callback, wl_registry, wl_shm, wl_shm_pool};
+use wayland_client::protocol::{
+    wl_buffer, wl_callback, wl_compositor, wl_registry, wl_shm, wl_shm_pool, wl_subcompositor,
+    wl_subsurface, wl_surface,
+};
 use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, delegate_noop};
 use wayland_protocols::wp::linux_dmabuf::zv1::client::zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1;
 use wayland_protocols::wp::linux_explicit_synchronization::zv1::client::zwp_linux_explicit_synchronization_v1::ZwpLinuxExplicitSynchronizationV1;
 use wayland_protocols::wp::presentation_time::client::{wp_presentation, wp_presentation_feedback};
 use yambaru_harness::{ClientEvent, XdgClient};
 
+pub mod color;
 mod dmabuf;
 mod fence;
 
@@ -37,12 +41,16 @@ pub enum Event {
     },
     Discarded(u32),
     ImportFailed,
+    Description(u32, Option<u32>),
 }
 
 #[derive(Default)]
 struct State {
     events: Vec<Event>,
+    compositor: Option<wl_compositor::WlCompositor>,
+    subcompositor: Option<wl_subcompositor::WlSubcompositor>,
     shm: Option<wl_shm::WlShm>,
+    colors: color::Capabilities,
     presentation: Option<wp_presentation::WpPresentation>,
     clock: Option<u32>,
     dma: Option<ZwpLinuxDmabufV1>,
@@ -65,7 +73,10 @@ pub struct Buffer {
 
 impl Buffer {
     pub fn paint(&self, bgra: [u8; 4]) {
-        let row = [bgra; SIDE as usize];
+        self.rows([bgra; SIDE as usize]);
+    }
+
+    fn rows(&self, row: [[u8; 4]; SIDE as usize]) {
         for y in 0..SIDE {
             self.file
                 .write_all_at(row.as_flattened(), (y * STRIDE) as u64)
@@ -80,9 +91,41 @@ impl Drop for Buffer {
     }
 }
 
+pub struct Child {
+    surface: wl_surface::WlSurface,
+    role: wl_subsurface::WlSubsurface,
+}
+
+impl Child {
+    /// Synchronized subsurface: these pixels latch at the parent's next commit.
+    pub fn attach(&self, buffer: &Buffer) {
+        self.surface.attach(Some(&buffer.proxy), 0, 0);
+        self.surface.damage(0, 0, SIDE, SIDE);
+        self.surface.commit();
+    }
+}
+
+impl Drop for Child {
+    fn drop(&mut self) {
+        self.role.destroy();
+        self.surface.destroy();
+    }
+}
+
 impl Client {
     pub fn connect(socket: &Path, name: &str) -> Self {
+        Self::open(socket, name, None)
+    }
+
+    pub fn connect_app(socket: &Path, name: &str, app: &str) -> Self {
+        Self::open(socket, name, Some(app))
+    }
+
+    fn open(socket: &Path, name: &str, app: Option<&str>) -> Self {
         let window = XdgClient::connect(socket, name).unwrap();
+        if let Some(id) = app {
+            window.set_app_id(id);
+        }
         let queue = window.connection().new_event_queue();
         window
             .connection()
@@ -129,7 +172,29 @@ impl Client {
         self.window.surface().id().protocol_id()
     }
 
+    pub fn child(&self, x: i32, y: i32) -> Child {
+        let qh = self.queue.handle();
+        let surface = self
+            .state
+            .compositor
+            .as_ref()
+            .unwrap()
+            .create_surface(&qh, ());
+        let role = self.state.subcompositor.as_ref().unwrap().get_subsurface(
+            &surface,
+            self.window.surface(),
+            &qh,
+            (),
+        );
+        role.set_position(x, y);
+        Child { surface, role }
+    }
+
     pub fn shm(&self, id: u32) -> Buffer {
+        self.shm_format(id, wl_shm::Format::Xrgb8888)
+    }
+
+    fn shm_format(&self, id: u32, format: wl_shm::Format) -> Buffer {
         let file = storage();
         let qh = self.queue.handle();
         let pool = self
@@ -138,7 +203,7 @@ impl Client {
             .as_ref()
             .unwrap()
             .create_pool(file.as_fd(), SIZE, &qh, ());
-        let proxy = pool.create_buffer(0, SIDE, SIDE, STRIDE, wl_shm::Format::Xrgb8888, &qh, id);
+        let proxy = pool.create_buffer(0, SIDE, SIDE, STRIDE, format, &qh, id);
         pool.destroy();
         Buffer { proxy, file }
     }
@@ -255,6 +320,8 @@ impl Dispatch<wl_registry::WlRegistry, ()> for State {
         } = event
         {
             match interface.as_str() {
+                "wl_compositor" => state.compositor = Some(registry.bind(name, 1, qh, ())),
+                "wl_subcompositor" => state.subcompositor = Some(registry.bind(name, 1, qh, ())),
                 "wl_shm" => state.shm = Some(registry.bind(name, 1, qh, ())),
                 "wp_presentation" => {
                     state.presentation = Some(registry.bind(name, version.min(2), qh, ()))
@@ -266,6 +333,12 @@ impl Dispatch<wl_registry::WlRegistry, ()> for State {
                     state.explicit = Some(registry.bind(name, 1, qh, ()))
                 }
                 "wp_linux_drm_syncobj_manager_v1" => state.syncobj = true,
+                "wp_color_manager_v1" => {
+                    state.colors.manager = Some(registry.bind(name, 1, qh, ()))
+                }
+                "wp_color_representation_manager_v1" => {
+                    state.colors.representation = Some(registry.bind(name, 1, qh, ()))
+                }
                 _ => (),
             }
         }
@@ -357,5 +430,8 @@ impl Dispatch<wl_buffer::WlBuffer, u32> for State {
     }
 }
 
-delegate_noop!(State: ignore wl_shm::WlShm);
+delegate_noop!(State: wl_compositor::WlCompositor);
+delegate_noop!(State: wl_subcompositor::WlSubcompositor);
+delegate_noop!(State: wl_subsurface::WlSubsurface);
+delegate_noop!(State: ignore wl_surface::WlSurface);
 delegate_noop!(State: ignore wl_shm_pool::WlShmPool);

@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::env;
+use std::fs;
 use std::io;
 use std::path::Path;
 use std::sync::mpsc;
@@ -10,14 +11,55 @@ use std::time::Duration;
 
 use yambaru::{Driver, next};
 use yambaru_render::{Renderer, Target};
-use yambaru_wayland::{Session, native::Config};
+use yambaru_wayland::{
+    Encoding, GraphicsConfig, OutputConfig, Session, SignalFailure, SignalPolicy, native::Config,
+};
 
 const SOCKET: &str = "yambaru-0";
+
+// The configfs device is named by nix/multihead.nix. The kernel assigns
+// connector numbers, which need not start at 1 on this boot.
+fn display_config() -> io::Result<GraphicsConfig> {
+    let mut ids = Vec::new();
+    for card in fs::read_dir("/sys/bus/faux/devices/dual/drm")? {
+        let card = card?;
+        let prefix = format!("{}-Virtual-", card.file_name().to_str().unwrap());
+        for connector in fs::read_dir(card.path())? {
+            let connector = connector?;
+            if let Some(id) = connector
+                .file_name()
+                .to_str()
+                .unwrap()
+                .strip_prefix(&prefix)
+            {
+                assert_eq!(
+                    fs::read_to_string(connector.path().join("status"))?.trim(),
+                    "connected"
+                );
+                ids.push(id.parse::<u32>().unwrap());
+            }
+        }
+    }
+    assert_eq!(ids.len(), 2);
+    ids.sort_unstable();
+    let mut config = GraphicsConfig::default();
+    for (id, mode) in ids.into_iter().zip([SignalPolicy::Auto, SignalPolicy::Hdr]) {
+        config.outputs.insert(
+            format!("Virtual-{id}"),
+            OutputConfig {
+                mode,
+                white_nits: 203,
+            },
+        );
+    }
+    Ok(config)
+}
 
 #[derive(Debug)]
 pub(super) struct Output {
     pub id: u64,
     pub connector: String,
+    pub policy: SignalPolicy,
     pub width: i32,
     pub height: i32,
     pub refresh_mhz: u32,
@@ -90,6 +132,9 @@ pub(super) fn run(test: impl FnOnce(&Path, &Host)) {
                 eprintln!("VKMS software renderer: {}", renderer.device_name());
                 let mut session =
                     Session::bind_vkms(SOCKET, Config::default(), renderer, || {}).unwrap();
+                session
+                    .configure_graphics(display_config().unwrap())
+                    .unwrap();
                 let served = serve(&mut session, commands, results).await;
                 let drained = session.drain().await;
                 served.and(drained).unwrap();
@@ -118,6 +163,14 @@ impl Observations {
         let mut active = 0;
         for out in status.outputs() {
             assert_eq!(out.driver, "vkms");
+            let signal = out.signal;
+            assert_eq!(out.white_nits, 203);
+            assert_eq!(signal.target, Encoding::Sdr);
+            assert_eq!(signal.failure, Some(SignalFailure::Edid));
+            assert_eq!(signal.peak_nits, None);
+            assert_eq!(signal.link_bpc, None);
+            assert_eq!(signal.errno, None);
+            assert_eq!(signal.presented, out.presented_frame.map(|_| Encoding::Sdr));
             let id = out.generation;
             if let Some((target, time, msc, flags)) = session.last_flip(id as usize) {
                 active += 1;
@@ -143,7 +196,7 @@ impl Observations {
                         },
                     ));
                     eprintln!(
-                        "vkms presented generation={id} connector={} frame={} revision={} time_ns={} msc={msc} sent_bgra_88_100={:08x}",
+                        "vkms presented generation={id} connector={} frame={} revision={} time_ns={} msc={msc} sent_bgra_88_100={:08x} signal={signal:?}",
                         out.connector,
                         target.frame,
                         target.revision,
@@ -185,6 +238,7 @@ async fn serve(
                     .map(|out| Output {
                         id: out.generation,
                         connector: out.connector.to_owned(),
+                        policy: out.signal.policy,
                         width: out.width,
                         height: out.height,
                         refresh_mhz: out.refresh_mhz,

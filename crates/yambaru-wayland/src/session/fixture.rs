@@ -5,13 +5,14 @@ use std::io;
 use std::time::Duration;
 
 use smithay::reexports::wayland_protocols::wp::presentation_time::server::wp_presentation_feedback::Kind;
+use yambaru_color::{Kind as Encoding, Target as Display};
 use yambaru_render::{Renderer, Target};
 
 use super::presentation::Stamp;
 use super::{Session, server};
 
 impl Session {
-    pub fn bind_render(socket: &str, binding: impl FnMut() + 'static) -> io::Result<Self> {
+    fn software(socket: &str, binding: impl FnMut() + 'static) -> io::Result<Self> {
         let icd = env::var("VK_DRIVER_FILES").map_err(io::Error::other)?;
         if env::var("YAMBARU_LAVAPIPE").as_ref() != Ok(&icd)
             || !icd.contains("lvp_icd")
@@ -26,11 +27,48 @@ impl Session {
         }
         eprintln!("wire compositor: {}", renderer.device_name());
         session.enable_gpu(renderer, None)?;
+        Ok(session)
+    }
+
+    pub fn bind_render(socket: &str, binding: impl FnMut() + 'static) -> io::Result<Self> {
+        let mut session = Self::software(socket, binding)?;
         for (id, origin, scale, size) in [(0, 0, 1., (640, 480)), (1, 640, 1.5, (960, 720))] {
             let head = session.state.output(id, (origin, 0).into(), scale, size);
             session.add_gpu_output(id, head)?;
         }
         Ok(session)
+    }
+
+    /// Controlled readback only. No physical connector or metadata is simulated.
+    pub fn bind_color(socket: &str, display: Display) -> io::Result<Self> {
+        let mut session = Self::software(socket, || panic!("unexpected binding"))?;
+        session.mirror(0, display)?;
+        Ok(session)
+    }
+
+    pub fn mirror(&mut self, id: usize, display: Display) -> io::Result<()> {
+        let head = self.state.output(id, (0, 0).into(), 1., (640, 480));
+        self.add_gpu_output(id, head)?;
+        self.fixture_target(id, display)
+    }
+
+    /// Reject the real queued resolve and switch to SDR before another dispatch.
+    pub fn fallback(&mut self, target: Target) -> io::Result<()> {
+        assert!(self.fail(target));
+        self.fixture_target(target.output as usize, Display::SDR)
+    }
+
+    pub fn resolved(&self, id: usize, encoding: Encoding) -> Option<(Target, &[u8])> {
+        let frame = self.gpu_frame(id)?;
+        assert_eq!(frame.size(), [640, 480]);
+        let bytes = match encoding {
+            Encoding::Hdr10 => frame.xrgb2101010(),
+            Encoding::Sdr => frame.xrgb8888(),
+            Encoding::Capture => panic!("capture is not scanout"),
+        }
+        .expect("display resolve format")
+        .expect("unready frame submitted");
+        Some((frame.target, bytes))
     }
 
     /// A completed SDR resolve awaiting the display controller's decision.
