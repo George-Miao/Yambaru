@@ -47,6 +47,27 @@ fn stamp() -> Stamp {
 }
 
 #[test]
+fn fallback_observes_a_short_gpu_frame_before_refresh_and_backs_off_on_stall() {
+    let due = Instant::now();
+    let submitted = due + Duration::from_micros(500);
+    let ready = submitted + Duration::from_millis(2);
+    let mut at = submitted;
+    for _ in 0..16 {
+        if at >= ready {
+            break;
+        }
+        let next = super::recheck(at, submitted, PERIOD);
+        assert!(next > at);
+        at = next;
+    }
+    assert!(at >= ready, "excessive timer wakes");
+    assert!(at < due + PERIOD, "missed despite a short GPU frame");
+
+    let stalled = due + PERIOD * 8;
+    assert!(super::recheck(stalled, submitted, PERIOD) >= stalled + PERIOD);
+}
+
+#[test]
 fn coalescing_preserves_first_deadline_and_rejects_obsolete_ids() {
     let now = Instant::now();
     let mut queue = Queue::new(LEFT, PERIOD);

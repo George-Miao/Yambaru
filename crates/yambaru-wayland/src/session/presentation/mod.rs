@@ -68,6 +68,18 @@ enum State {
     Flip,
 }
 
+// Waiting a full refresh after submission already misses the next flip. Give
+// a flight up to 16 timed checks in its first refresh, then only one per
+// refresh while stalled. Even very short modes must yield to the reactor.
+fn recheck(now: Instant, submitted: Instant, refresh: Duration) -> Instant {
+    let interval = if now.duration_since(submitted) < refresh {
+        refresh / 16
+    } else {
+        refresh
+    };
+    now + interval.max(Duration::from_micros(250))
+}
+
 impl Queue {
     pub fn new(output: lease::Output, refresh: Duration) -> Self {
         assert!(!refresh.is_zero());
@@ -170,7 +182,7 @@ impl Queue {
             } else {
                 Ok(None)
             };
-            slot.state = State::Check(now + self.refresh);
+            slot.state = State::Check(recheck(now, slot.frame.timings.submitted, self.refresh));
             // Even an FD registration error must leave a retirement deadline.
             self.current = Some(slot);
             if let Some(wake) = wake? {
