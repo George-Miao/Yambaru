@@ -58,8 +58,13 @@ let
     grep -Fq 'guest LINEAR DMA-BUF: delayed producer, released twice across two uses' results
     grep -Fq 'guest sync_file: independent acquire and release verified' results
     validated ${tests}/wire --ignored --exact baseline
+    samples='[1-9][0-9]{2,}'
+    pair='\[[0-9]+, [0-9]+\]'
+    counts="frame_n=$samples input_n=$samples gpu_n=$samples missed=[0-9]+"
+    timings="input_delay_us=$pair prepare_us=$pair record_us=$pair submit_us=$pair gpu_us=$pair"
+    test "$(grep -c '^steady synthetic head=' results)" -eq 2
     for head in 0 1; do
-      grep -Eq "steady synthetic head=$head frame_n=[1-9][0-9]{2,} input_n=[1-9][0-9]{2,} gpu_n=[1-9][0-9]{2,} missed=[0-9]+" results
+      grep -Exq "steady synthetic head=$head $counts $timings" results
     done
   '';
 in
