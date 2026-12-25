@@ -9,17 +9,17 @@ test-input = []
 
 [dependencies]
 compio = { version = "0.19.2", features = ["async-fd", "polling", "time"] }
+drm-ffi = "0.9.1"
 input = { version = "0.10", default-features = false, features = ["libinput_1_28", "udev"] }
 libc = "0.2"
 memmap2 = "0.9"
 rustix = { version = "1", features = ["fs", "net", "process", "time"] }
 smithay = { version = "0.7.1", default-features = false, features = ["desktop", "renderer_pixman", "wayland_frontend"] }
 wayland-client = "0.31"
-wayland-protocols = { version = "0.32", features = ["client", "server", "staging"] }
+wayland-protocols = { version = "0.32", features = ["client", "server", "staging", "unstable"] }
 wayland-server = { version = "0.31.14", features = ["system"] }
 yambaru-kms = { path = "../yambaru-kms" }
 yambaru-render = { path = "../yambaru-render" }
 
 [dev-dependencies]
-drm-ffi = "0.9.1"
 tempfile = "3"
