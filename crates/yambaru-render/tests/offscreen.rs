@@ -2,6 +2,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use yambaru_color::{Alpha, Color, Target as Output};
+use yambaru_render::effects::{Panel, Privacy, Program};
 use yambaru_render::{
     Draw, DrmNode, Error, Format, Frame, Layout, Plan, Renderer, Target, Texture, Transform,
 };
@@ -483,6 +484,138 @@ fn alpha_representation_is_per_draw_not_per_texture() {
     for pixel in &pixels[3..] {
         close(*pixel, [0.0; 4]);
     }
+}
+
+#[test]
+#[ignore = "requires isolated Lavapipe"]
+fn black_replacements_precede_blur_and_overlay_cursors_follow_it() {
+    let other = renderer();
+    let mut renderer = renderer();
+    let white = solid(&renderer, [255; 4]);
+    let black = solid(&renderer, [0, 0, 0, 255]);
+    // A foreign texture would fail validation on a display. Not even
+    // preflight may consult its source when a private ancestor denies it.
+    let foreign = solid(&other, [79, 22, 243, 255]);
+    let panel = Panel {
+        origin: [-1, 0],
+        size: [7, 3],
+        seconds: 0.,
+        progress: 0.,
+    };
+    let mut draws = [
+        Draw {
+            size: [7, 3],
+            ..Draw::new(&white, [0, 0])
+        },
+        Draw {
+            size: [2, 3],
+            ..Draw::new(&black, [0, 0])
+        },
+        Draw {
+            size: [2, 3],
+            ..Draw::new(&black, [2, 0])
+        },
+        Draw {
+            overlay: true,
+            ..Draw::new(&white, [3, 1])
+        },
+    ];
+    let mut cursor = Draw::new(&black, [4, 1]);
+    let reference = renderer
+        .panel(
+            Plan {
+                cursor: Some(cursor),
+                ..plan([7, 3], &draws)
+            },
+            Output::CAPTURE,
+            3,
+            panel,
+        )
+        .unwrap();
+    draws[1].texture = &foreign;
+    draws[1].privacy.private = true;
+    draws[1].opacity = 0.;
+    draws[2].texture = &foreign;
+    draws[2].privacy.parent = Some(1);
+    cursor.texture = &foreign;
+    cursor.privacy.parent = Some(2);
+    let scene = Plan {
+        cursor: Some(cursor),
+        ..plan([7, 3], &draws)
+    };
+    assert!(renderer.panel(scene, Output::SDR, 3, panel).is_err());
+    let private = renderer.panel(scene, Output::CAPTURE, 3, panel).unwrap();
+    let plain = renderer.resolve(scene, Output::CAPTURE, 3).unwrap();
+    wait(&plain);
+    for x in [0, 1, 2, 3, 11] {
+        close(plain.pixels().unwrap().unwrap()[x], [0., 0., 0., 1.]);
+    }
+    let pixels = private.pixels().unwrap().unwrap();
+    assert_eq!(pixels, reference.pixels().unwrap().unwrap());
+    assert_eq!(private.xrgb8888().unwrap(), reference.xrgb8888().unwrap());
+    // Panel edge at x=6 and the two overlays must remain unfiltered.
+    for x in [6, 10] {
+        close(pixels[x], [2.03, 2.03, 2.03, 1.]);
+    }
+    close(pixels[11], [0., 0., 0., 1.]);
+    // x=2 has one lit neighbor at reduced resolution.
+    close(pixels[2], [0.47096, 0.50344, 0.5684, 1.]);
+    draws[3].overlay = false;
+    draws[0].overlay = true;
+    assert!(matches!(
+        renderer.panel(plan([7, 3], &draws), Output::CAPTURE, 3, panel),
+        Err(Error::InvalidLayout)
+    ));
+}
+
+#[test]
+#[ignore = "requires isolated Lavapipe"]
+fn replacement_and_capture_preserve_in_flight_display_and_reject_invalid_panels() {
+    let mut renderer = renderer();
+    let white = solid(&renderer, [255; 4]);
+    let draws = [Draw {
+        privacy: Privacy {
+            private: true,
+            parent: None,
+        },
+        ..Draw::new(&white, [0, 0])
+    }];
+    let scene = plan([1, 1], &draws);
+    let hdr = Output::hdr10(203, 1000).unwrap();
+    let panel = Panel {
+        origin: [0, 0],
+        size: [1; 2],
+        seconds: 0.,
+        progress: 0.,
+    };
+    renderer.install(&Program::bundled().unwrap()).unwrap();
+    let first = renderer.panel(scene, hdr, 13, panel).unwrap();
+    let capture = renderer.panel(scene, Output::CAPTURE, 13, panel).unwrap();
+    assert!(matches!(
+        renderer.panel(
+            scene,
+            hdr,
+            13,
+            Panel {
+                seconds: f32::NAN,
+                ..panel
+            }
+        ),
+        Err(Error::InvalidLayout)
+    ));
+    renderer.install(&Program::bundled().unwrap()).unwrap();
+    let second = renderer.panel(scene, hdr, 13, panel).unwrap();
+    wait(&second);
+    assert_eq!(first.xrgb2101010().unwrap(), second.xrgb2101010().unwrap());
+    assert_eq!(first.pixels().unwrap(), second.pixels().unwrap());
+    close(
+        first.pixels().unwrap().unwrap()[0],
+        [1.68896, 1.72144, 1.7864, 1.],
+    );
+    close(
+        capture.pixels().unwrap().unwrap()[0],
+        [0.06496, 0.09744, 0.1624, 1.],
+    );
 }
 
 fn report(label: &str, mut samples: Vec<Duration>) {

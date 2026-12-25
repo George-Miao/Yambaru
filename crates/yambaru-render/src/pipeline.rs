@@ -1,13 +1,17 @@
-use std::{ffi::CStr, io::Cursor};
+#[cfg(test)]
+mod reload;
+
+use std::{ffi::CStr, io::Cursor, rc::Rc};
 
 use ash::{Device, vk};
 
 use crate::{
     Error,
-    device::{RGB, RGB10, WORKING},
+    device::{Gpu, RGB, RGB10, WORKING},
+    effects::Program,
 };
 
-// Two passes share a descriptor pool and layout. The enclosing Gpu also calls
+// All passes share a descriptor pool and layout. The enclosing Gpu also calls
 // destroy on partial initialization; Vulkan permits null handles on teardown.
 #[derive(Default)]
 pub(crate) struct Pipeline {
@@ -17,6 +21,11 @@ pub(crate) struct Pipeline {
     pub compose: vk::Pipeline,
     pub sdr: vk::Pipeline,
     pub hdr: vk::Pipeline,
+    pub reduce: vk::Pipeline,
+    pub horizontal: vk::Pipeline,
+    pub vertical: vk::Pipeline,
+    pub panel: vk::Pipeline,
+    shader: vk::ShaderModule,
 }
 
 impl Pipeline {
@@ -38,7 +47,7 @@ impl Pipeline {
             .size(64)];
         // SAFETY: One sampled image per texture; layout and push range match
         // the validated WGSL fragment entry point. All arrays live across FFI.
-        let module = unsafe {
+        unsafe {
             self.descriptors = device.create_descriptor_set_layout(
                 &vk::DescriptorSetLayoutCreateInfo::default().bindings(&binding),
                 None,
@@ -56,18 +65,28 @@ impl Pipeline {
                     .push_constant_ranges(&draw),
                 None,
             )?;
-            device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None)?
-        };
-        let result = (|| {
-            self.compose = self.create(device, module, WORKING, c"fragment")?;
-            self.sdr = self.create(device, module, RGB, c"resolve")?;
-            if hdr {
-                self.hdr = self.create(device, module, RGB10, c"resolve")?;
-            }
-            Ok(())
-        })();
-        // SAFETY: Pipeline creation consumes the module synchronously.
-        unsafe { device.destroy_shader_module(module, None) };
+            self.shader = device
+                .create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None)?;
+        }
+        self.compose = self.create(device, self.shader, WORKING, c"fragment")?;
+        self.sdr = self.create(device, self.shader, RGB, c"resolve")?;
+        if hdr {
+            self.hdr = self.create(device, self.shader, RGB10, c"resolve")?;
+        }
+        self.reduce = self.create(device, self.shader, WORKING, c"reduce")?;
+        self.horizontal = self.create(device, self.shader, WORKING, c"horizontal")?;
+        self.vertical = self.create(device, self.shader, WORKING, c"vertical")?;
+        self.panel = self.compile(device, &Program::bundled()?)?;
+        Ok(())
+    }
+
+    fn compile(&self, device: &Device, program: &Program) -> Result<vk::Pipeline, Error> {
+        let info = vk::ShaderModuleCreateInfo::default().code(program.words());
+        // SAFETY: Program is a validated panel fragment with the shared layout.
+        let shader = unsafe { device.create_shader_module(&info, None)? };
+        let result = self.create(device, shader, WORKING, c"panel");
+        // SAFETY: Pipeline creation consumes the shader synchronously.
+        unsafe { device.destroy_shader_module(shader, None) };
         result
     }
 
@@ -80,7 +99,7 @@ impl Pipeline {
     ) -> Result<vk::Pipeline, Error> {
         let stages = [
             vk::PipelineShaderStageCreateInfo::default()
-                .module(module)
+                .module(self.shader)
                 .stage(vk::ShaderStageFlags::VERTEX)
                 .name(c"vertex"),
             vk::PipelineShaderStageCreateInfo::default()
@@ -98,7 +117,7 @@ impl Pipeline {
         let samples = vk::PipelineMultisampleStateCreateInfo::default()
             .rasterization_samples(vk::SampleCountFlags::TYPE_1);
         let attachments = [vk::PipelineColorBlendAttachmentState::default()
-            .blend_enable(format == WORKING)
+            .blend_enable(fragment == c"fragment")
             .src_color_blend_factor(vk::BlendFactor::ONE)
             .dst_color_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
             .src_alpha_blend_factor(vk::BlendFactor::ONE)
@@ -121,8 +140,8 @@ impl Pipeline {
             .dynamic_state(&dynamic)
             .layout(self.layout)
             .push_next(&mut rendering);
-        // SAFETY: Dynamic rendering was enabled; the module has both requested
-        // entry points. Pipeline creation consumes the module synchronously.
+        // SAFETY: Dynamic rendering was enabled. Both validated modules have
+        // the requested entry points and match this descriptor layout.
         let handles = unsafe {
             device.create_graphics_pipelines(vk::PipelineCache::null(), &[pipeline], None)
         };
@@ -144,9 +163,39 @@ impl Pipeline {
             device.destroy_pipeline(self.compose, None);
             device.destroy_pipeline(self.sdr, None);
             device.destroy_pipeline(self.hdr, None);
+            device.destroy_pipeline(self.reduce, None);
+            device.destroy_pipeline(self.horizontal, None);
+            device.destroy_pipeline(self.vertical, None);
+            device.destroy_pipeline(self.panel, None);
+            device.destroy_shader_module(self.shader, None);
             device.destroy_pipeline_layout(self.layout, None);
             device.destroy_descriptor_pool(self.pool, None);
             device.destroy_descriptor_set_layout(self.descriptors, None);
         }
+    }
+}
+
+/// Non-default pipeline. Submitted flights pin their actual program across
+/// reloads, including when the caller discards the frame before retirement.
+pub(crate) struct Installed {
+    gpu: Rc<Gpu>,
+    pub handle: vk::Pipeline,
+}
+
+impl Installed {
+    pub fn new(gpu: &Rc<Gpu>, program: &Program) -> Result<Self, Error> {
+        gpu.alive()?;
+        let handle = gpu.track(gpu.pipeline.compile(&gpu.raw, program))?;
+        Ok(Self {
+            gpu: Rc::clone(gpu),
+            handle,
+        })
+    }
+}
+
+impl Drop for Installed {
+    fn drop(&mut self) {
+        // SAFETY: The last pending flight using this handle has retired.
+        unsafe { self.gpu.raw.destroy_pipeline(self.handle, None) };
     }
 }

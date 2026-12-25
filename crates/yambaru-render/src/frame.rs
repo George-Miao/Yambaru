@@ -7,8 +7,11 @@ use ash::vk;
 use half::f16;
 
 use crate::device::{Gpu, SYNC, WORKING};
+use crate::effects::{Panel, Program};
 use crate::image::{Backing, Image};
 use crate::lease::Commit;
+use crate::passes::{Layer, Scene};
+use crate::pipeline::Installed;
 use crate::readback::Readback;
 use crate::scene::Destination;
 use crate::{DrmNode, Error, Format, Layout, Plan, Target, Texture};
@@ -21,6 +24,7 @@ pub struct Renderer {
     pub(crate) gpu: Rc<Gpu>,
     pub(crate) copies: crate::dmabuf::Copies,
     flights: Vec<Flight>,
+    effect: Option<Rc<Installed>>,
 }
 
 /// A retained offscreen image and completion fence. Dropping this handle early
@@ -48,6 +52,7 @@ pub struct Timings {
 struct Flight {
     slot: Rc<Slot>,
     sources: Vec<Texture>,
+    effect: Option<Rc<Installed>>,
     pending: bool,
     reusable: bool,
 }
@@ -62,6 +67,8 @@ pub(crate) struct Slot {
     pub target: Image,
     pub readback: Option<Readback<[f16; 4]>>,
     pub packed: Option<Packed>,
+    pub blur: Option<[Image; 2]>,
+    capture: bool,
     pub pool: vk::CommandPool,
     pub cmd: vk::CommandBuffer,
     pub queries: vk::QueryPool,
@@ -79,6 +86,7 @@ impl Renderer {
             gpu: Rc::new(Gpu::new(node)?),
             copies: Default::default(),
             flights: Vec::new(),
+            effect: None,
         })
     }
 
@@ -102,6 +110,7 @@ impl Renderer {
             if flight.pending && flight.slot.ready()? {
                 flight.pending = false;
                 flight.sources.clear();
+                flight.effect = None;
                 completed += 1;
             }
         }
@@ -111,7 +120,7 @@ impl Renderer {
     /// Record and submit without waiting. When all 32 slots are pending or
     /// pinned by live frame handles, returns [`Error::Busy`] before recording.
     pub fn submit(&mut self, plan: Plan<'_>) -> Result<Frame, Error> {
-        self.submit_inner(plan, None)
+        self.submit_inner(Scene::new(plan, None, None)?)
     }
 
     /// Compose the same linear image as [`Self::submit`], then resolve to
@@ -135,19 +144,43 @@ impl Renderer {
         target: yambaru_color::Target,
         seed: u32,
     ) -> Result<Frame, Error> {
-        self.submit_inner(plan, Some(Destination { target, seed }))
+        self.submit_inner(Scene::new(plan, Some(Destination { target, seed }), None)?)
     }
 
-    fn submit_inner(&mut self, plan: Plan<'_>, dest: Option<Destination>) -> Result<Frame, Error> {
+    /// Replace the bundled panel only after successful Vulkan creation.
+    /// Already submitted panels retain their own pipeline through retirement.
+    pub fn install(&mut self, program: &Program) -> Result<(), Error> {
+        self.effect = Some(Rc::new(Installed::new(&self.gpu, program)?));
+        Ok(())
+    }
+
+    /// Render the destination's permitted backdrop, then translucent glass,
+    /// trailing overlays, the cursor and finally the destination transform.
+    pub fn panel(
+        &mut self,
+        plan: Plan<'_>,
+        target: yambaru_color::Target,
+        seed: u32,
+        panel: Panel,
+    ) -> Result<Frame, Error> {
+        self.submit_inner(Scene::new(
+            plan,
+            Some(Destination { target, seed }),
+            Some(panel),
+        )?)
+    }
+
+    fn submit_inner(&mut self, scene: Scene<'_>) -> Result<Frame, Error> {
         self.gpu.alive()?;
-        let result = self.enqueue(plan, dest);
+        let result = self.enqueue(scene);
         self.gpu.track(result)
     }
 
-    fn enqueue(&mut self, plan: Plan<'_>, dest: Option<Destination>) -> Result<Frame, Error> {
+    fn enqueue(&mut self, scene: Scene<'_>) -> Result<Frame, Error> {
         let start = Instant::now();
+        let plan = scene.plan;
         self.gpu.check_size(plan.size)?;
-        let format = dest.map(Destination::format);
+        let format = scene.dest.map(Destination::format);
         if let Some(format) = format {
             self.gpu.output.check(format, plan.size)?;
         }
@@ -158,6 +191,8 @@ impl Renderer {
                 && f.slot.target.size == plan.size
                 && f.slot.readback.is_some() == plan.readback
                 && f.slot.packed.as_ref().map(|p| p.format) == format
+                && f.slot.blur.is_some() == scene.glass.is_some()
+                && f.slot.capture == scene.capture()
         };
         let mut idle = None;
         for (index, flight) in self.flights.iter().enumerate() {
@@ -171,7 +206,7 @@ impl Renderer {
         let flight = if let Some(index) = idle {
             let f = &mut self.flights[index];
             if !matches(f) {
-                f.slot = Rc::new(Slot::new(&self.gpu, plan, format)?);
+                f.slot = Rc::new(Slot::new(&self.gpu, &scene)?);
                 f.reusable = true;
             }
             f
@@ -180,35 +215,37 @@ impl Renderer {
                 return Err(Error::Busy);
             }
             self.flights.push(Flight {
-                slot: Rc::new(Slot::new(&self.gpu, plan, format)?),
+                slot: Rc::new(Slot::new(&self.gpu, &scene)?),
                 sources: Vec::new(),
+                effect: None,
                 pending: false,
                 reusable: true,
             });
             self.flights.last_mut().expect("just inserted a frame slot")
         };
-        let result = flight.submit(plan, dest, start);
+        if scene.glass.is_some() {
+            flight.effect.clone_from(&self.effect);
+        }
+        let result = flight.submit(scene, start);
         if !flight.pending {
             // Ordinary errors leave the queue unchanged. Device loss during
             // submission is different: the driver may already own the work.
             flight.sources.clear();
+            flight.effect = None;
         }
         result
     }
 }
 
 impl Flight {
-    fn submit(
-        &mut self,
-        plan: Plan<'_>,
-        dest: Option<Destination>,
-        start: Instant,
-    ) -> Result<Frame, Error> {
+    fn submit(&mut self, scene: Scene<'_>, start: Instant) -> Result<Frame, Error> {
+        let plan = scene.plan;
         let slot = Rc::get_mut(&mut self.slot).expect("admission selected an idle, unpinned slot");
         slot.commits.clear();
         let mut wait = 0;
         let gpu = &slot.target.gpu;
-        for draw in plan.draws.iter().copied().chain(plan.cursor) {
+        for layer in scene.layers() {
+            let Layer::Sample(draw) = layer else { continue };
             draw.validate()?;
             let texture = draw.texture;
             if !Rc::ptr_eq(gpu, &texture.0.image.gpu) {
@@ -229,7 +266,11 @@ impl Flight {
             }
         }
         let recording = Instant::now();
-        slot.record(plan, dest, &self.sources)?;
+        let panel = self
+            .effect
+            .as_ref()
+            .map_or(gpu.pipeline.panel, |effect| effect.handle);
+        slot.record(&scene, panel, &self.sources)?;
         let commands = [slot.cmd];
         // A FOREIGN_EXT release and the next acquire must be ordered even
         // on the same queue. Wait on the latest release among this frame's
@@ -362,7 +403,18 @@ impl Drop for Renderer {
 }
 
 impl Slot {
-    fn new(gpu: &Rc<Gpu>, plan: Plan<'_>, format: Option<Format>) -> Result<Self, Error> {
+    fn new(gpu: &Rc<Gpu>, scene: &Scene<'_>) -> Result<Self, Error> {
+        let plan = scene.plan;
+        let format = scene.dest.map(Destination::format);
+        let blur = if scene.glass.is_some() {
+            let size = plan.size.map(|n| n.div_ceil(2));
+            Some([
+                Image::target(gpu, size, WORKING, true)?,
+                Image::target(gpu, size, WORKING, true)?,
+            ])
+        } else {
+            None
+        };
         let target = Image::target(gpu, plan.size, WORKING, format.is_some())?;
         let readback = plan.readback.then(|| Readback::new(&target)).transpose()?;
         let packed = if let Some(format) = format {
@@ -380,6 +432,8 @@ impl Slot {
             target,
             readback,
             packed,
+            blur,
+            capture: scene.capture(),
             pool: vk::CommandPool::null(),
             cmd: vk::CommandBuffer::null(),
             queries: vk::QueryPool::null(),

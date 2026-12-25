@@ -5,7 +5,13 @@ use naga::valid::{Capabilities, ValidationFlags, Validator};
 
 fn main() {
     println!("cargo:rerun-if-changed=src/compose.wgsl");
-    let source = [yambaru_color::WGSL, include_str!("src/compose.wgsl")].join("\n");
+    println!("cargo:rerun-if-changed=src/blur.wgsl");
+    let source = [
+        yambaru_color::WGSL,
+        include_str!("src/compose.wgsl"),
+        include_str!("src/blur.wgsl"),
+    ]
+    .join("\n");
     let module = naga::front::wgsl::parse_str(&source)
         .unwrap_or_else(|err| panic!("{}", err.emit_to_string(&source)));
     let info = Validator::new(ValidationFlags::all(), Capabilities::IMMEDIATES)

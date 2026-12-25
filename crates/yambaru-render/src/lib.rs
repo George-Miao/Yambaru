@@ -3,9 +3,11 @@
 
 mod device;
 mod dmabuf;
+pub mod effects;
 mod frame;
 mod image;
 pub mod lease;
+mod passes;
 mod pipeline;
 mod readback;
 mod record;
