@@ -246,7 +246,7 @@ mod tests {
 
     #[test]
     fn incompatible_fd_is_neither_imported_nor_consumed() {
-        let file = std::fs::File::open(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let file = std::fs::File::open(".").unwrap();
         assert!(matches!(
             dmabuf_size(file.as_fd()),
             Err(Error::InvalidDmaBuf)
