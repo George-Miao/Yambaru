@@ -51,7 +51,7 @@ impl State {
         Ok(VirtualOutput { id, head, image })
     }
 
-    fn output(
+    pub(super) fn output(
         &mut self,
         id: usize,
         origin: Point<i32, Logical>,

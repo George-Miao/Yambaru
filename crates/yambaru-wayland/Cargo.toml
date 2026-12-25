@@ -6,11 +6,12 @@ publish = false
 
 [dependencies]
 compio = { version = "0.19.2", features = ["async-fd", "polling"] }
-rustix = { version = "1", features = ["process"] }
+memmap2 = "0.9"
+rustix = { version = "1", features = ["fs", "net", "process"] }
 smithay = { version = "0.7.1", default-features = false, features = ["desktop", "renderer_pixman", "wayland_frontend"] }
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client"] }
 
 [dev-dependencies]
 compio = { version = "0.19.2", features = ["time"] }
 tempfile = "3"
-wayland-client = "0.31"
-wayland-protocols = { version = "0.32", features = ["client"] }

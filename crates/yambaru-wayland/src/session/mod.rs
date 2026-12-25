@@ -1,11 +1,12 @@
 use std::future::poll_fn;
 use std::io;
 use std::os::unix::net::UnixStream;
+use std::task::Poll;
 use std::time::{Duration, Instant};
 
 use smithay::backend::renderer::pixman::PixmanRenderer;
 use smithay::desktop::{PopupManager, Space, Window};
-use smithay::input::keyboard::KeyboardHandle;
+use smithay::input::keyboard::{KeyboardHandle, SerializedMods};
 use smithay::input::pointer::{CursorImageStatus, PointerHandle};
 use smithay::input::{Seat, SeatState};
 use smithay::reexports::wayland_server::{DisplayHandle, ListeningSocket};
@@ -21,10 +22,12 @@ use smithay::wayland::shm::ShmState;
 use smithay::wayland::viewporter::ViewporterState;
 
 use crate::Trackpad;
+use host::Nested;
 use render::{Head, VirtualOutput};
 use server::Server;
 
 mod configure;
+mod host;
 mod input;
 mod render;
 mod server;
@@ -40,6 +43,9 @@ const REFRESH: Duration = Duration::from_nanos(1_000_000_000 / 60);
 pub enum Target {
     /// Two adjacent 640x480 logical outputs at 100% and 150%.
     Headless,
+
+    /// One SDR window paced by the parent compositor.
+    Nested,
 
     /// Single unscaled output for a fixture with its own screen geometry.
     Virtual { width: i32, height: i32 },
@@ -79,6 +85,7 @@ pub struct Session {
     state: State,
     renderer: PixmanRenderer,
     outputs: Vec<VirtualOutput>,
+    nested: Option<Box<Nested>>,
     next_frame: Instant,
 }
 
@@ -93,6 +100,9 @@ struct State {
     keyboard: KeyboardHandle<Self>,
     pointer: PointerHandle<Self>,
     pointer_origin: Option<Point<f64, Logical>>,
+    pointer_inside: bool,
+    keyboard_active: bool,
+    host_modifiers: Option<SerializedMods>,
     cursor: CursorImageStatus,
     pad: Trackpad,
     binding: Box<dyn FnMut()>,
@@ -120,7 +130,12 @@ impl Session {
     ) -> io::Result<Self> {
         let server = Server::new(listener)?;
         let mut state = State::new(server.display.handle(), binding)?;
+        let mut nested = None;
         let outputs = match target {
+            Target::Nested => {
+                nested = Some(Box::new(Nested::connect(&mut state)?));
+                Vec::new()
+            }
             Target::Headless => vec![
                 state.virtual_output(0, 0, 1.0, 640, 480)?,
                 state.virtual_output(1, 640, 1.5, 960, 720)?,
@@ -138,6 +153,7 @@ impl Session {
             state,
             renderer: PixmanRenderer::new().map_err(io::Error::other)?,
             outputs,
+            nested,
             next_frame: Instant::now(),
         })
     }
@@ -145,7 +161,11 @@ impl Session {
     /// Wait for file descriptor readiness. Cancelling this wait leaves queued
     /// work intact. The driver races it with [`Self::deadline`] and shutdown.
     pub async fn ready(&self) -> io::Result<()> {
-        poll_fn(|cx| self.server.poll_ready(cx)).await
+        poll_fn(|cx| match self.server.poll_ready(cx) {
+            Poll::Pending if let Some(nested) = &self.nested => nested.host.poll_ready(cx),
+            result => result,
+        })
+        .await
     }
 
     /// Earliest pending frame. Idle outputs have no periodic wakeup.
@@ -157,8 +177,16 @@ impl Session {
     /// Returns false when the display host has requested shutdown.
     pub fn dispatch(&mut self) -> io::Result<bool> {
         self.server.dispatch(&mut self.state)?;
+        if let Some(nested) = &mut self.nested
+            && !nested.dispatch(&mut self.state)?
+        {
+            return Ok(false);
+        }
         if self.state.dirty {
             self.state.refresh();
+            if let Some(nested) = &mut self.nested {
+                self.state.dirty = !nested.present(&self.state, &mut self.renderer)?;
+            }
         }
         let now = Instant::now();
         if self.deadline().is_some_and(|time| time <= now) {
@@ -195,8 +223,10 @@ impl Session {
             TestInput::Resize(w, h) => state.resize(w, h),
             TestInput::Close => state.close(),
             TestInput::RemoveOutput(id) => {
-                self.outputs.retain(|output| output.id != id);
-                state.remove_output(id);
+                if let Some(index) = self.outputs.iter().position(|output| output.id == id) {
+                    self.outputs.remove(index);
+                    state.remove_output(id);
+                }
             }
             TestInput::Position {
                 client,
@@ -233,6 +263,9 @@ impl State {
             keyboard,
             pointer,
             pointer_origin: None,
+            pointer_inside: true,
+            keyboard_active: true,
+            host_modifiers: None,
             cursor: CursorImageStatus::default_named(),
             pad: Trackpad::new(40.0).expect("valid virtual pad resolution"),
             binding: Box::new(binding),

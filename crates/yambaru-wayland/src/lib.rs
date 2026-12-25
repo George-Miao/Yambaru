@@ -1,5 +1,6 @@
 //! Single-threaded Wayland session and trackpad motion for Yambaru.
 
+mod nested;
 mod session;
 mod trackpad;
 

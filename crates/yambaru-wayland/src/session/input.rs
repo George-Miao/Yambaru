@@ -1,7 +1,7 @@
 use smithay::backend::input::{ButtonState, KeyState};
 use smithay::backend::renderer::utils::with_renderer_surface_state;
 use smithay::desktop::{Window, WindowSurfaceType};
-use smithay::input::keyboard::FilterResult;
+use smithay::input::keyboard::{KeyboardTarget, ModifiersState};
 use smithay::input::pointer::{
     ButtonEvent, CursorImageStatus, MotionEvent, PointerHandle, RelativeMotionEvent,
 };
@@ -28,6 +28,7 @@ type Hit = (WlSurface, Position);
 
 impl State {
     pub(super) fn focus(&mut self, window: Option<&Window>) {
+        let window = window.filter(|_| self.keyboard_active);
         if let Some(window) = window {
             self.space.raise_element(window, true);
         } else {
@@ -47,9 +48,10 @@ impl State {
         self.dirty = true;
     }
 
+    pub(super) const KEY_F12: u32 = 88;
+
     pub(super) fn key(&mut self, code: u32, down: bool, time: u32) {
-        const KEY_F12: u32 = 88;
-        if code == KEY_F12 {
+        if code == Self::KEY_F12 {
             if down && !self.binding_down {
                 (self.binding)();
             }
@@ -68,11 +70,17 @@ impl State {
         if down {
             self.last_press = Some(serial);
         }
-        self.keyboard
-            .clone()
-            .input::<(), _>(self, key.into(), state, serial, time, |_, _, _| {
-                FilterResult::Forward
-            });
+        let keyboard = self.keyboard.clone();
+        let (_, changed) = keyboard.input_intercept(self, key.into(), state, |_, _, _| ());
+        // The nested host follows keys with authoritative modifier masks.
+        keyboard.input_forward(
+            self,
+            key.into(),
+            state,
+            serial,
+            time,
+            changed && self.host_modifiers.is_none(),
+        );
     }
 
     pub(super) fn button(&mut self, code: u32, down: bool, time: u32) {
@@ -132,6 +140,9 @@ impl State {
     }
 
     pub(super) fn refocus(&mut self) {
+        if !self.pointer_inside {
+            return;
+        }
         let old = self.pointer.current_location();
         let location = self.clamp(old);
         let hit = self.hit(location);
@@ -143,6 +154,11 @@ impl State {
         } else {
             self.activate_constraint();
         }
+    }
+
+    pub(super) fn leave_pointer(&mut self) {
+        self.pointer_inside = false;
+        self.move_pointer(self.pointer.current_location(), None, self.time());
     }
 
     fn move_pointer(&mut self, location: Position, hit: Option<Hit>, time: u32) {
@@ -163,6 +179,7 @@ impl State {
     }
 
     pub(super) fn motion(&mut self, location: Position, time: u32) {
+        self.pointer_inside = true;
         let mut location = self.clamp(location);
         let mut hit = self.hit(location);
         if let Some(surface) = self.pointer.current_focus() {
@@ -258,7 +275,7 @@ impl State {
                     .is_some_and(|c| c.is_active() && matches!(*c, PointerConstraint::Locked(_)))
             })
         });
-        if locked {
+        if !self.pointer_inside || locked {
             &CursorImageStatus::Hidden
         } else {
             &self.cursor
@@ -287,6 +304,13 @@ impl SeatHandler for State {
 
     fn focus_changed(&mut self, seat: &Seat<Self>, focused: Option<&WlSurface>) {
         set_data_device_focus(&self.display, seat, focused.and_then(Resource::client));
+        if let (Some(focus), Some(serialized)) = (focused, self.host_modifiers) {
+            let modifiers = ModifiersState {
+                serialized,
+                ..Default::default()
+            };
+            focus.modifiers(seat, self, modifiers, SERIAL_COUNTER.next_serial());
+        }
     }
 
     fn cursor_image(&mut self, _: &Seat<Self>, image: CursorImageStatus) {

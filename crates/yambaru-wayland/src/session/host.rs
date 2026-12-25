@@ -1,0 +1,171 @@
+use std::io;
+
+use smithay::backend::input::Axis;
+use smithay::backend::renderer::pixman::PixmanRenderer;
+use smithay::input::keyboard::{KeyboardTarget, ModifiersState, SerializedMods};
+use smithay::input::pointer::AxisFrame;
+use smithay::output::{Mode, Output};
+use smithay::reexports::pixman::{FormatCode, Image};
+use smithay::utils::SERIAL_COUNTER;
+
+use super::State;
+use crate::nested::{Event, Host};
+
+pub(super) struct Nested {
+    pub host: Host,
+    output: Output,
+}
+
+impl Nested {
+    pub fn connect(state: &mut State) -> io::Result<Self> {
+        let size = (960, 640);
+        let host = Host::connect(size.0, size.1)?;
+        let output = state.output(0, (0, 0).into(), 1.0, size);
+        state.pointer_inside = false;
+        Ok(Self { host, output })
+    }
+
+    pub fn dispatch(&mut self, state: &mut State) -> io::Result<bool> {
+        for event in self.host.dispatch()? {
+            match event {
+                Event::Close => return Ok(false),
+                Event::Resize(w, h) => state.resize_host(&self.output, w, h),
+                Event::Motion(x, y, time) => state.motion((x, y).into(), time),
+                Event::Leave => state.leave_pointer(),
+                Event::Button(code, down, time) => state.button(code, down, time),
+                Event::Axis {
+                    dx,
+                    dy,
+                    time,
+                    stop_x,
+                    stop_y,
+                } => {
+                    let mut frame = AxisFrame::new(time);
+                    for (axis, delta, stop) in
+                        [(Axis::Horizontal, dx, stop_x), (Axis::Vertical, dy, stop_y)]
+                    {
+                        if delta != 0.0 {
+                            frame = frame.value(axis, delta);
+                        }
+                        if stop {
+                            frame = frame.stop(axis);
+                        }
+                    }
+                    let pointer = state.pointer.clone();
+                    pointer.axis(state, frame);
+                    pointer.frame(state);
+                }
+                Event::Keymap(text) => state
+                    .keyboard
+                    .clone()
+                    .set_keymap_from_string(state, text)
+                    .map_err(io::Error::other)?,
+                Event::Key(code, down, time) => state.key(code, down, time),
+                Event::KeyboardLeave => state.leave_keyboard(),
+                Event::KeyboardEnter(held) => state.enter_keyboard(held),
+                Event::Modifiers(depressed, latched, locked, layout_effective) => {
+                    let serialized = SerializedMods {
+                        depressed,
+                        latched,
+                        locked,
+                        layout_effective,
+                    };
+                    state.host_modifiers = Some(serialized);
+                    if let Some(surface) = state.keyboard.current_focus() {
+                        let modifiers = ModifiersState {
+                            serialized,
+                            ..Default::default()
+                        };
+                        surface.modifiers(
+                            &state.seat.clone(),
+                            state,
+                            modifiers,
+                            SERIAL_COUNTER.next_serial(),
+                        );
+                    }
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    pub fn present(&mut self, state: &State, renderer: &mut PixmanRenderer) -> io::Result<bool> {
+        let submitted = self.host.present(|bytes, w, h| {
+            let (width, height) = (w as usize, h as usize);
+            let stride = width * 4;
+            assert_eq!(bytes.len(), stride * height);
+            let bits = bytes.as_mut_ptr().cast::<u32>();
+            assert!(bits.is_aligned());
+            // SAFETY: Host exclusively lends the complete mapped XRGB8888 slot.
+            // Smithay binds a static Image, but Pixman completes synchronously;
+            // both the binding and image drop before the slot can be submitted.
+            let mut image = unsafe {
+                Image::from_raw_mut(FormatCode::X8R8G8B8, width, height, bits, stride, false)
+            }
+            .map_err(io::Error::other)?;
+            state.draw(renderer, &self.output, &mut image)
+        })?;
+        if submitted {
+            state.frame(&self.output);
+        }
+        Ok(submitted)
+    }
+}
+
+impl State {
+    fn resize_host(&mut self, output: &Output, w: i32, h: i32) {
+        let old = output
+            .current_mode()
+            .expect("nested output has an initial mode");
+        let mode = Mode {
+            size: (w, h).into(),
+            ..old
+        };
+        if mode == old {
+            return;
+        }
+        output.change_current_state(Some(mode), None, None, None);
+        output.set_preferred(mode);
+        output.delete_mode(old);
+        for top in self
+            .shell
+            .toplevel_surfaces()
+            .iter()
+            .filter(|top| top.is_initial_configure_sent())
+        {
+            top.with_pending_state(|state| state.size = Some((w, h).into()));
+            top.send_pending_configure();
+        }
+        self.dirty = true;
+    }
+
+    fn leave_keyboard(&mut self) {
+        self.keyboard_active = false;
+        self.focus(None);
+        for key in self.keyboard.pressed_keys() {
+            self.key(key.raw() - 8, false, self.time());
+        }
+        self.binding_down = false;
+        self.host_modifiers = None;
+        self.last_press = None;
+    }
+
+    fn enter_keyboard(&mut self, held: Vec<u32>) {
+        // Seed the enter array while unfocused. A key held before host entry
+        // is not a binding press and must not run a session action.
+        if self.keyboard_active {
+            self.leave_keyboard();
+        }
+        for key in held {
+            if key == Self::KEY_F12 {
+                self.binding_down = true;
+            } else {
+                self.key(key, true, self.time());
+            }
+        }
+        self.last_press = None;
+        self.keyboard_active = true;
+        let window = self.space.elements().next_back().cloned();
+        self.focus(window.as_ref());
+    }
+}
