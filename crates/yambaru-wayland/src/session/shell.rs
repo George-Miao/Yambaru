@@ -1,3 +1,5 @@
+use std::cell::Cell;
+
 use smithay::backend::renderer::utils::{on_commit_buffer_handler, with_renderer_surface_state};
 use smithay::desktop::{
     PopupKeyboardGrab, PopupKind, PopupPointerGrab, PopupUngrabStrategy, Window,
@@ -5,11 +7,12 @@ use smithay::desktop::{
 };
 use smithay::input::Seat;
 use smithay::input::pointer::{CursorImageStatus, Focus};
+use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::ResizeEdge;
 use smithay::reexports::wayland_server::protocol::{
     wl_buffer::WlBuffer, wl_seat::WlSeat, wl_surface::WlSurface,
 };
 use smithay::reexports::wayland_server::{Client, Resource};
-use smithay::utils::{Logical, Point, SERIAL_COUNTER, Serial, Transform};
+use smithay::utils::{Logical, Point, Rectangle, SERIAL_COUNTER, Serial, Transform};
 use smithay::wayland::buffer::BufferHandler;
 use smithay::wayland::compositor::{
     CompositorClientState, CompositorHandler, CompositorState, get_parent, is_sync_subsurface,
@@ -26,6 +29,15 @@ use smithay::{delegate_fractional_scale, delegate_output, delegate_shm, delegate
 
 use super::{State, configure, server, subsurface};
 
+struct Identity {
+    id: u64,
+    placed: Cell<bool>,
+}
+
+fn identity(window: &Window) -> &Identity {
+    window.user_data().get().expect("registered toplevel")
+}
+
 fn top(window: &Window) -> &ToplevelSurface {
     window.toplevel().expect("only Wayland windows are mapped")
 }
@@ -35,23 +47,29 @@ pub(super) fn mapped(surface: &WlSurface) -> bool {
 }
 
 impl State {
-    fn focused(&self) -> Option<&ToplevelSurface> {
-        let surface = self.keyboard.current_focus()?;
+    fn focused(&self) -> Option<&Window> {
+        let mut surface = self.keyboard.current_focus()?;
+        if let Some(popup) = self.popups.find_popup(&surface) {
+            surface = find_popup_root_surface(&popup).ok()?;
+        }
         self.space
             .elements()
-            .map(top)
-            .find(|top| top.wl_surface() == &surface)
+            .find(|window| top(window).wl_surface() == &surface)
+    }
+
+    pub(super) fn focus_id(&self) -> Option<u64> {
+        self.focused().map(|window| identity(window).id)
     }
 
     pub(super) fn resize(&self, w: i32, h: i32) {
-        if let Some(top) = self.focused() {
+        if let Some(top) = self.focused().map(top) {
             top.with_pending_state(|state| state.size = Some((w, h).into()));
             top.send_pending_configure();
         }
     }
 
     pub(super) fn close(&self) {
-        if let Some(top) = self.focused() {
+        if let Some(top) = self.focused().map(top) {
             top.send_close();
         }
     }
@@ -77,7 +95,9 @@ impl State {
     }
 
     fn unmap(&mut self, window: &Window) {
-        let focused = self.keyboard.current_focus().as_ref() == Some(top(window).wl_surface());
+        let focused = self.focused() == Some(window);
+        self.retire_press(top(window).wl_surface());
+        self.clear_resize(window);
         self.space.unmap_elem(window);
         self.retire_window(window);
         // Send leave while the wl_surface still exists, before a following
@@ -88,6 +108,40 @@ impl State {
             self.focus(next.as_ref());
         }
         self.dirty = true;
+    }
+
+    // Advance over the blocking rectangles rather than stepping through pixels.
+    fn placement(&self, window: &Window, origin: Point<i32, Logical>) -> Point<i32, Logical> {
+        let Some(bounds) = self
+            .space
+            .output_under(origin.to_f64())
+            .next()
+            .and_then(|output| self.space.output_geometry(output))
+        else {
+            return origin;
+        };
+        let mut candidate = Rectangle::new(bounds.loc, window.geometry().size);
+        if candidate.is_empty() {
+            return origin;
+        }
+        let end = bounds.loc + bounds.size.to_point();
+        while candidate.loc.y <= end.y - candidate.size.h {
+            let mut next_row = end.y;
+            while candidate.loc.x <= end.x - candidate.size.w {
+                let Some(blocker) = self
+                    .space
+                    .elements()
+                    .filter_map(|other| self.space.element_geometry(other))
+                    .find(|rect| candidate.overlaps(*rect))
+                else {
+                    return candidate.loc;
+                };
+                candidate.loc.x = blocker.loc.x + blocker.size.w;
+                next_row = next_row.min(blocker.loc.y + blocker.size.h);
+            }
+            candidate.loc = (bounds.loc.x, next_row).into();
+        }
+        origin
     }
 
     fn commit_window(&mut self, window: &Window, origin: Point<i32, Logical>) {
@@ -190,6 +244,7 @@ impl CompositorHandler for State {
         // This latches the entire synchronized subtree, replacing the previous
         // SHM leases only once the new state becomes current.
         subsurface::apply_offsets(surface);
+        self.commit_icon(surface);
         on_commit_buffer_handler::<Self>(surface);
         self.dirty = true;
         self.popups.commit(surface);
@@ -218,18 +273,18 @@ impl State {
         while let Some(parent) = get_parent(&root) {
             root = parent;
         }
-        let Some((window, origin)) = self
+        let Some(index) = self
             .windows
             .iter()
-            .find(|(window, _)| top(window).wl_surface() == &root)
-            .cloned()
+            .position(|(window, _)| top(window).wl_surface() == &root)
         else {
             return;
         };
+        let (window, origin) = self.windows[index].clone();
         window.on_commit();
         // With no explicit window geometry the bbox includes children. Keep
         // the parent surface fixed even when a child extends to the left.
-        let location = if with_states(&root, |data| {
+        let mut location = if with_states(&root, |data| {
             data.cached_state
                 .get::<SurfaceCachedState>()
                 .current()
@@ -240,6 +295,15 @@ impl State {
         } else {
             origin
         };
+        if &root == surface && mapped(&root) {
+            let old = location;
+            if self.native && !identity(&window).placed.replace(true) {
+                location = self.placement(&window, origin);
+            } else {
+                location = self.resized_location(&window, location);
+            }
+            self.windows[index].1 += location - old;
+        }
         if self
             .space
             .element_location(&window)
@@ -270,8 +334,29 @@ impl XdgShellHandler for State {
             .nth(index)
             .map(|o| o.current_location())
             .unwrap_or_default();
-        self.windows
-            .push((Window::new_wayland_window(surface), origin));
+        let window = Window::new_wayland_window(surface);
+        self.transfer.next_id += 1;
+        window.user_data().insert_if_missing(|| Identity {
+            id: self.transfer.next_id,
+            placed: Cell::new(false),
+        });
+        self.windows.push((window, origin));
+    }
+
+    fn move_request(&mut self, surface: ToplevelSurface, seat: WlSeat, serial: Serial) {
+        self.interactive(surface, seat, serial, None);
+    }
+
+    fn resize_request(
+        &mut self,
+        surface: ToplevelSurface,
+        seat: WlSeat,
+        serial: Serial,
+        edge: ResizeEdge,
+    ) {
+        if edge != ResizeEdge::None {
+            self.interactive(surface, seat, serial, Some(edge));
+        }
     }
 
     fn toplevel_destroyed(&mut self, surface: ToplevelSurface) {
@@ -299,6 +384,7 @@ impl XdgShellHandler for State {
             return;
         };
         if Seat::<Self>::from_resource(&seat).as_ref() != Some(&self.seat)
+            || self.transfer_active()
             || !self
                 .trigger
                 .as_ref()

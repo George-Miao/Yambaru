@@ -1,0 +1,314 @@
+//! A seat has one implicit pointer grab. Only its live initiating press may
+//! promote it to a window operation or a client data-device drag.
+
+use smithay::desktop::Window;
+use smithay::input::Seat;
+use smithay::input::pointer::{
+    AxisFrame, ButtonEvent, ClickGrab, Focus, GestureHoldBeginEvent, GestureHoldEndEvent,
+    GesturePinchBeginEvent, GesturePinchEndEvent, GesturePinchUpdateEvent, GestureSwipeBeginEvent,
+    GestureSwipeEndEvent, GestureSwipeUpdateEvent, GrabStartData, MotionEvent, PointerGrab,
+    PointerInnerHandle, RelativeMotionEvent,
+};
+use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::ResizeEdge;
+use smithay::reexports::wayland_server::Resource;
+use smithay::reexports::wayland_server::protocol::{wl_seat::WlSeat, wl_surface::WlSurface};
+use smithay::utils::{Logical, Point, SERIAL_COUNTER, Serial};
+use smithay::wayland::compositor::get_parent;
+use smithay::wayland::shell::xdg::ToplevelSurface;
+
+use super::{State, shell};
+use device::Drag;
+use window::Operation;
+
+mod device;
+mod window;
+
+#[cfg(test)]
+mod transfers;
+
+#[derive(Default)]
+pub(super) struct Transfer {
+    pub presses: Vec<(u32, Option<Serial>)>,
+
+    // Grabs redirect or clear wl_pointer focus. Cache the real hit separately
+    // so presentation alone cannot synthesize motion or request another flip.
+    pub hover: Option<WlSurface>,
+
+    pub next_id: u64,
+    drag: Option<Drag>,
+}
+
+fn belongs_to(surface: &WlSurface, root: &WlSurface) -> bool {
+    let mut current = surface.clone();
+    loop {
+        if current == *root {
+            return true;
+        }
+        if !current.is_alive() {
+            return false;
+        }
+        let Some(parent) = get_parent(&current) else {
+            return false;
+        };
+        current = parent;
+    }
+}
+
+impl State {
+    pub(super) fn grabbed(&self) -> bool {
+        !self.transfer.presses.is_empty() || self.pointer.is_grabbed()
+    }
+
+    pub(super) fn dragging(&self) -> bool {
+        self.transfer.drag.is_some()
+    }
+
+    pub(super) fn transfer_active(&self) -> bool {
+        self.dragging() || self.pointer.with_grab(|_, grab| grab.is::<Capture>()) == Some(true)
+    }
+
+    fn initiator(&self, serial: Serial) -> Option<GrabStartData<Self>> {
+        let start = self.pointer.with_grab(|active, grab| {
+            (active == serial && grab.is::<ClickGrab<Self>>()).then(|| grab.start_data().clone())
+        })??;
+        let (surface, _) = start.focus.as_ref()?;
+        (self
+            .transfer
+            .presses
+            .contains(&(start.button, Some(serial)))
+            && surface.is_alive()
+            && shell::mapped(surface)
+            && self.pointer.current_focus().as_ref() == Some(surface)
+            && self.layers.iter().any(|layer| layer.surface == *surface))
+        .then_some(start)
+    }
+
+    pub(super) fn interactive(
+        &mut self,
+        top: ToplevelSurface,
+        seat: WlSeat,
+        serial: Serial,
+        edge: Option<ResizeEdge>,
+    ) {
+        if Seat::<Self>::from_resource(&seat).as_ref() != Some(&self.seat)
+            || self.keyboard.current_focus().as_ref() != Some(top.wl_surface())
+        {
+            return;
+        }
+        let Some(start) = self.initiator(serial) else {
+            return;
+        };
+        let (origin, _) = start.focus.as_ref().expect("validated pointer focus");
+        if let Some(layer) = self.layers.iter().find(|layer| layer.surface == *origin)
+            && layer.window.toplevel() == Some(&top)
+            && belongs_to(origin, top.wl_surface())
+        {
+            self.start_operation(layer.window.clone(), start, serial, edge);
+        }
+    }
+
+    pub(super) fn mod_move(&mut self, window: Window, button: u32, serial: Serial) {
+        let start = GrabStartData {
+            focus: None,
+            button,
+            location: self.pointer.current_location(),
+        };
+        self.start_operation(window, start, serial, None);
+    }
+
+    fn start_operation(
+        &mut self,
+        window: Window,
+        start: GrabStartData<Self>,
+        serial: Serial,
+        edge: Option<ResizeEdge>,
+    ) {
+        let Some(bounds) = self.space.element_geometry(&window) else {
+            return;
+        };
+        self.trigger = None;
+        self.clear_resize(&window);
+        let operation = Operation {
+            window,
+            bounds,
+            edge,
+        };
+        // The press and first motion may have arrived in one libinput frame,
+        // before the application could possibly send its move request.
+        operation.update(self, self.pointer.current_location() - start.location);
+        self.pointer.clone().set_grab(
+            self,
+            Capture {
+                start,
+                operation: Some(operation),
+            },
+            serial,
+            Focus::Clear,
+        );
+        self.dirty = true;
+    }
+
+    pub(super) fn cancel_transfer(&mut self, time: u32) {
+        if self.transfer_active() {
+            self.disarm(time);
+        }
+    }
+
+    fn disarm(&mut self, time: u32) {
+        let pointer = self.pointer.clone();
+        let Some(mut start) = pointer.grab_start_data() else {
+            return;
+        };
+        let serial = SERIAL_COUNTER.next_serial();
+        if self.dragging() {
+            // Smithay 0.7 tries to drop even on forced unset. Leaving the
+            // destination first revokes its offer and makes unset cancel.
+            self.leave_drag_target(time);
+        }
+        self.trigger = None;
+        start.focus = None;
+        // Drain the remaining physical releases without sending any to a new
+        // focus. The normal seat button path still balances Smithay's state.
+        pointer.set_grab(
+            self,
+            Capture {
+                start,
+                operation: None,
+            },
+            serial,
+            Focus::Clear,
+        );
+    }
+
+    fn leave_drag_target(&mut self, time: u32) {
+        self.transfer.hover = None;
+        self.pointer.clone().motion(
+            self,
+            None,
+            &MotionEvent {
+                location: self.pointer.current_location(),
+                serial: SERIAL_COUNTER.next_serial(),
+                time,
+            },
+        );
+    }
+
+    pub(super) fn retire_press(&mut self, surface: &WlSurface) {
+        if self.transfer.presses.is_empty() {
+            return;
+        }
+        let affected = self
+            .transfer
+            .drag
+            .as_ref()
+            .is_some_and(|drag| belongs_to(&drag.origin, surface))
+            || self.pointer.with_grab(|_, grab| {
+                grab.start_data()
+                    .focus
+                    .as_ref()
+                    .is_some_and(|(origin, _)| belongs_to(origin, surface))
+                    || grab
+                        .downcast_ref::<Capture>()
+                        .and_then(|capture| capture.operation.as_ref())
+                        .is_some_and(|op| {
+                            op.window
+                                .toplevel()
+                                .is_some_and(|top| top.wl_surface() == surface)
+                        })
+            }) == Some(true);
+        if affected {
+            self.disarm(self.time());
+        } else if self.dragging()
+            && self
+                .transfer
+                .hover
+                .as_ref()
+                .is_some_and(|target| belongs_to(target, surface))
+        {
+            self.leave_drag_target(self.time());
+        }
+    }
+}
+
+struct Capture {
+    start: GrabStartData<State>,
+    operation: Option<Operation>,
+}
+
+macro_rules! gestures {
+    ($($method:ident: $event:ty),+ $(,)?) => {
+        $(fn $method(&mut self, state: &mut State, handle: &mut PointerInnerHandle<'_, State>, event: &$event) {
+            handle.$method(state, event);
+        })+
+    };
+}
+
+impl PointerGrab<State> for Capture {
+    fn start_data(&self) -> &GrabStartData<State> {
+        &self.start
+    }
+
+    fn motion(
+        &mut self,
+        state: &mut State,
+        handle: &mut PointerInnerHandle<'_, State>,
+        _: Option<(WlSurface, Point<f64, Logical>)>,
+        event: &MotionEvent,
+    ) {
+        handle.motion(state, None, event);
+        if let Some(operation) = &self.operation {
+            operation.update(state, event.location - self.start.location);
+        }
+    }
+
+    fn relative_motion(
+        &mut self,
+        state: &mut State,
+        handle: &mut PointerInnerHandle<'_, State>,
+        focus: Option<(WlSurface, Point<f64, Logical>)>,
+        event: &RelativeMotionEvent,
+    ) {
+        handle.relative_motion(state, focus, event);
+    }
+
+    fn button(
+        &mut self,
+        state: &mut State,
+        handle: &mut PointerInnerHandle<'_, State>,
+        event: &ButtonEvent,
+    ) {
+        if handle.current_pressed().is_empty() {
+            handle.unset_grab(self, state, event.serial, event.time, false);
+        }
+    }
+
+    fn unset(&mut self, state: &mut State) {
+        if let Some(operation) = &self.operation {
+            operation.finish(state);
+        }
+    }
+
+    fn axis(
+        &mut self,
+        state: &mut State,
+        handle: &mut PointerInnerHandle<'_, State>,
+        frame: AxisFrame,
+    ) {
+        handle.axis(state, frame);
+    }
+
+    fn frame(&mut self, state: &mut State, handle: &mut PointerInnerHandle<'_, State>) {
+        handle.frame(state);
+    }
+
+    gestures! {
+        gesture_swipe_begin: GestureSwipeBeginEvent,
+        gesture_swipe_update: GestureSwipeUpdateEvent,
+        gesture_swipe_end: GestureSwipeEndEvent,
+        gesture_pinch_begin: GesturePinchBeginEvent,
+        gesture_pinch_update: GesturePinchUpdateEvent,
+        gesture_pinch_end: GesturePinchEndEvent,
+        gesture_hold_begin: GestureHoldBeginEvent,
+        gesture_hold_end: GestureHoldEndEvent,
+    }
+}
