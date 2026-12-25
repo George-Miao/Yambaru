@@ -38,12 +38,14 @@ The 108 selected WLCS cases passed with test-only fixes to the pinned 1.8.1 fixt
 
 ## S03
 
-**Rendering and buffer lifetime** | S03.1 and S03.2 in progress offscreen. Integration needs S01 clients and S02 flips. | Graphics, Display
+**Rendering and buffer lifetime** | Offscreen checks passed. Wayland buffer and native flip integration in progress. | Graphics, Display
 
 - [ ] **S03.1** Match devices, validate SHM and DMA-BUF imports, compose linear RGBA16F with a cursor and submit on the session thread.
 - [ ] **S03.2** Honor acquire points and retire each lease only after all readers and scanout uses finish, including failure paths.
 - [ ] **S03.3** Schedule per-output deadlines, coalesce unsent work and separate flip feedback from pacing.
 - [ ] **Exit** Run 1,000 Lavapipe frames with delayed acquisition, shared buffers, client destruction, failed commits and a stalled output. Check progress and exactly-once release. Record the single-thread timing baseline for S10.1.
+
+Offscreen evidence for S03.1 and S03.2: `cargo xtask offscreen` and the isolated KVM guest each passed 14 CPU and 9 Lavapipe checks. The renderer completed 1,000 submissions from 250 shared DMA-BUF commits with 250 final releases and no Vulkan validation errors. Separate tests covered delayed acquire, failed waits, duplicate imports and device loss. These checks do not prove presentation on a display.
 
 ## S04
 

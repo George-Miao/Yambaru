@@ -2,6 +2,13 @@
 
 Changes are grouped by [delivery stage](docs/TODO.md) and use the same item IDs as the checklist. Open items and pending exit checks stay in the checklist.
 
+## [S03](docs/TODO.md#s03) - Rendering and buffer lifetime
+
+### Unreleased
+
+- **S03.1** Added offscreen Vulkan composition of SHM and linear DMA-BUF images with a software cursor. The renderer matches DRM devices, checks layouts and keeps linear RGBA16F frames available for readback.
+- **S03.2** Added acquire and release tracking for shared buffers. Each GPU read and scanout holds a reference to the commit. Failed submissions and stale flips cannot release a buffer still in use. Run `cargo xtask offscreen` to exercise the renderer on Lavapipe.
+
 ## [S01](docs/TODO.md#s01) - Wayland and IPC on Compio
 
 ### 2026-12-25
