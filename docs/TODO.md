@@ -42,14 +42,16 @@ With motion pending, the patched library sent the press and movement in the same
 
 ## S03
 
-**Rendering and buffer lifetime** | Offscreen checks passed. Wayland buffer and native flip integration in progress. | Graphics, Display
+**Rendering and buffer lifetime** | Passed | Graphics, Display, Session, Test infrastructure
 
-- [ ] **S03.1** Match devices, validate SHM and DMA-BUF imports, compose linear RGBA16F with a cursor and submit on the session thread.
-- [ ] **S03.2** Honor acquire points and retire each lease only after all readers and scanout uses finish, including failure paths.
-- [ ] **S03.3** Schedule per-output deadlines, coalesce unsent work and separate flip feedback from pacing.
-- [ ] **Exit** Run 1,000 Lavapipe frames with delayed acquisition, shared buffers, client destruction, failed commits and a stalled output. Check progress and exactly-once release. Record the single-thread timing baseline for S10.1.
+- [x] **S03.1** Match devices, validate SHM and DMA-BUF imports, compose linear RGBA16F with a cursor and submit on the session thread.
+- [x] **S03.2** Honor acquire points and retire each lease only after all readers and scanout uses finish, including failure paths.
+- [x] **S03.3** Schedule per-output deadlines, coalesce unsent work and separate flip feedback from pacing.
+- [x] **Exit** `cargo xtask verify S03` and `nix flake check -L` passed. Lavapipe completed 1,000 submissions from 250 shared DMA-BUF commits with exactly 250 final releases. Input, timers and the other output progressed during a stall. See [S10.1](#s10) for the single-thread baseline.
 
-Offscreen evidence for S03.1 and S03.2: `cargo xtask offscreen` and the isolated KVM guest each passed 14 CPU and 9 Lavapipe checks. The renderer completed 1,000 submissions from 250 shared DMA-BUF commits with 250 final releases and no Vulkan validation errors. Separate tests covered delayed acquire, failed waits, duplicate imports and device loss. These checks do not prove presentation on a display.
+The Wayland guest exercised implicit synchronization and a separate producer's explicit fence while the consumer buffer was already readable. Delayed acquisition, client destruction, failed submissions and supersession produced no early reads, duplicate releases or leaked leases. The guest kernel could not identify separate exports of the same DRM timeline. The production timeline manager stayed hidden; a private fixture tested timeline points.
+
+On Linux 7.3.9, five client presentation receipts matched real flips on two 1280x720, 60 Hz VKMS outputs. One continued presenting while the other disconnected and returned with a new identity. This verifies virtual scanout and submitted pixels, not a physical display link.
 
 ## S04
 
@@ -115,6 +117,15 @@ Offscreen evidence for S03.1 and S03.2: `cargo xtask offscreen` and the isolated
 - [ ] **S10.1** From S03, trace median and p99 input latency, CPU preparation, Vulkan recording and submission, GPU time and missed deadlines per output. Trial a render thread only if traces justify it.
 - [ ] **S10.2** Qualify direct scanout against composition. Add opt-in VRR, temperature controls and escapable pointer confinement.
 - [ ] **Exit** Attach timing distributions and the thread decision. Verify independent refresh, equivalent output, immediate fallback and safe retirement.
+
+**S10.1 baseline from S03.** KVM, validated Lavapipe, one session thread, four warm-up rounds, then 100 synthetic pointer samples and 100 client commits per output. Each output submitted 100 measured frames. Values are p50/p99 in microseconds. Input timestamps have millisecond resolution. GPU durations use Vulkan timestamp queries.
+
+| Output | Input | Prepare | Record | Submit | GPU | Missed |
+|---|---:|---:|---:|---:|---:|---:|
+| 640x480, 60 Hz, 100% | 516/1026 | 18/36 | 286/363 | 74/118 | 2483/4057 | 0/100 |
+| 960x720, 60 Hz, 150% | 515/994 | 17/40 | 104/307 | 27/320 | 4791/6637 | 0/100 |
+
+A miss means more than one refresh elapsed from the scheduled repaint to the test controller's flip confirmation. Before the fence retry fix, both outputs missed 200/200 submitted frames on the same input workload. The frame counts differ, so this is not a GPU speedup measurement. Keep rendering on the session thread. Mixed-refresh hardware, HDR capture, scrolling and slow-subscriber measurements remain open.
 
 ## S11
 
