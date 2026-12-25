@@ -1,11 +1,12 @@
+mod offscreen;
+
 use std::env;
 use std::error::Error;
 use std::io::{self, Write};
 use std::path::Path;
 use std::process::{Command, ExitCode, Output};
 
-const USAGE: &str =
-    "Usage: cargo xtask verify S00|S01 | cargo xtask headless | cargo xtask replay <trace>";
+const USAGE: &str = "Usage: cargo xtask verify S00|S01 | cargo xtask headless | cargo xtask offscreen | cargo xtask replay <trace>";
 
 type Result<T, E = Box<dyn Error>> = std::result::Result<T, E>;
 
@@ -17,6 +18,9 @@ fn main() -> ExitCode {
             verify().and_then(|()| headless())
         }
         (Some(cmd), None, None) if cmd == "headless" => headless(),
+        (Some(cmd), dir, None) if cmd == "offscreen" => {
+            offscreen::check(dir.as_deref().map(Path::new))
+        }
         (Some(cmd), Some(path), None) if cmd == "replay" => replay(Path::new(&path)),
         (Some(cmd), None, None) if cmd == "-h" || cmd == "--help" => {
             println!("{USAGE}");

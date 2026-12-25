@@ -51,6 +51,8 @@ in
     }
   );
 
+  offscreen = import ./offscreen.nix { inherit pkgs deps common; };
+
   headless = pkgs.rustPlatform.buildRustPackage (
     common
     // {

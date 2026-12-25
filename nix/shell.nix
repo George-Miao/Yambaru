@@ -64,7 +64,11 @@ pkgs.devshell.mkShell {
     }
     {
       name = "VK_LAYER_PATH";
-      prefix = "${pkgs.vulkan-validation-layers}/share/vulkan/explicit_layer.d";
+      prefix = deps.validation;
+    }
+    {
+      name = "YAMBARU_VALIDATION";
+      value = deps.validation;
     }
   ];
 }

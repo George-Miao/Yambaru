@@ -13,6 +13,7 @@ in
     patches = (old.patches or [ ]) ++ [ ./patches/wlcs-s01-fixtures.patch ];
   });
   lavapipe = "${pkgs.mesa}/share/vulkan/icd.d/lvp_icd.x86_64.json";
+  validation = "${pkgs.vulkan-validation-layers}/share/vulkan/explicit_layer.d";
   testTools = [
     pkgs.foot
     pkgs.weston

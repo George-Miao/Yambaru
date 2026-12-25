@@ -29,8 +29,8 @@ The package checks its loaded libinput path without the development environment.
 Only Yambaru, the shell and tests use the temporary [three-finger drag change](https://github.com/George-Miao/nix-config/blob/main/unit/sys/niri/macbook-touchpad.patch#L1-L15).
 Acceleration stays in Rust.
 
-`nix flake check` also boots a NixOS guest. Use a Linux builder with KVM access
-and the `kvm` and `nixos-test` system features. To run just the VM check:
+`nix flake check` also boots NixOS guests. Use a Linux builder with KVM access
+and the `kvm` and `nixos-test` system features. To run just the input and VKMS check:
 
 ```sh
 nix build -L .#checks.x86_64-linux.yambaru-vm
@@ -88,6 +88,23 @@ for XDG commit ordering, sibling stacking and truncating a test buffer in
 release builds. In the comparison run, upstream WLCS passed 76 of the 108
 selected cases. The corrected runner passed all 108. This is not a full or
 unmodified WLCS pass. Installing Yambaru does not replace system WLCS.
+
+## Offscreen renderer
+
+```sh
+nix build -L .#checks.x86_64-linux.yambaru-offscreen
+```
+
+This runs release tests in a private NixOS guest with pinned Lavapipe, Vulkan
+synchronization validation and the guest's `/dev/udmabuf`. Tests compare
+offscreen pixels, import real DMA-BUF allocations and exercise release ordering
+across GPU reads and scanout leases. The log includes submission and GPU timing
+percentiles. These are software renderer measurements, not physical display
+timings or proof of native page flips.
+
+To run the same suites locally, use `nix develop -c cargo xtask offscreen`.
+This requires read/write access to `/dev/udmabuf`. Use the guest if this device
+is unavailable; no host GPU or change to device permissions is required.
 
 ## Native probes
 
