@@ -187,6 +187,7 @@ impl Dispatch<WlSurface, SurfaceUserData> for State {
     }
 
     fn destroyed(state: &mut Self, client: ClientId, surface: &WlSurface, data: &SurfaceUserData) {
+        state.buffers.destroyed(surface);
         CompositorState::destroyed(state, client, surface, data);
     }
 }

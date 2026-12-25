@@ -18,6 +18,7 @@ use smithay::wayland::compositor::{
     SurfaceData, TraversalAction, get_children, get_parent, is_sync_subsurface, with_states,
     with_surface_tree_downward,
 };
+use smithay::wayland::presentation::PresentationFeedbackCachedState;
 use smithay::wayland::viewporter::ViewportCachedState;
 
 use super::State;
@@ -41,6 +42,7 @@ struct Child {
     location: Cell<Point<i32, Logical>>,
     queued: Cell<bool>,
     content: RefCell<SurfaceAttributes>,
+    feedback: RefCell<PresentationFeedbackCachedState>,
     viewport: Cell<ViewportCachedState>,
 }
 
@@ -147,6 +149,14 @@ fn exchange(data: &SurfaceData) {
             data.cached_state.get::<SurfaceAttributes>().pending(),
             &mut child.content.borrow_mut(),
         );
+        if data.cached_state.has::<PresentationFeedbackCachedState>() {
+            mem::swap(
+                data.cached_state
+                    .get::<PresentationFeedbackCachedState>()
+                    .pending(),
+                &mut child.feedback.borrow_mut(),
+            );
+        }
         if data.cached_state.has::<ViewportCachedState>() {
             let mut viewport = data.cached_state.get::<ViewportCachedState>();
             *viewport.pending() = child.viewport.replace(*viewport.pending());
@@ -174,6 +184,9 @@ pub(super) fn commit(
     explicit: bool,
 ) {
     if explicit {
+        if !state.buffers.stage(surface) {
+            return;
+        }
         latch(surface);
     }
     let sync = is_sync_subsurface(surface);
@@ -315,6 +328,9 @@ impl Dispatch<WlSubsurface, SubsurfaceUserData> for State {
         data: &SubsurfaceUserData,
     ) {
         let parent = get_parent(data.surface());
+        if parent.is_some() {
+            state.buffers.unparented(data.surface());
+        }
         CompositorState::destroyed(state, client, role, data);
         if let Some(parent) = parent {
             state.retire_tree(data.surface());
