@@ -11,6 +11,7 @@
 
   outputs =
     {
+      self,
       nixpkgs,
       devshell,
       rust-overlay,
@@ -66,6 +67,10 @@
       checks.${system} = renderChecks // {
         inherit yambaru;
         yambaru-headless = headless;
+        yambaru-native-smoke = import ./tests/host/vm.nix {
+          inherit pkgs yambaru;
+          inherit (self.packages.${system}) native-smoke;
+        };
         yambaru-vm = import ./tests/vm {
           inherit pkgs yambaru;
           inherit (deps) libinput;
