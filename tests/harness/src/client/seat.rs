@@ -13,6 +13,7 @@ use super::{ClientEvent, Surface, Window, XdgClient};
 
 #[derive(Debug, Default)]
 pub(super) struct Seat {
+    pub(super) proxy: Option<wl_seat::WlSeat>,
     pub(super) relative: Option<zwp_relative_pointer_manager_v1::ZwpRelativePointerManagerV1>,
     pub(super) constraints: Option<zwp_pointer_constraints_v1::ZwpPointerConstraintsV1>,
     pointer: Option<wl_pointer::WlPointer>,
@@ -20,6 +21,20 @@ pub(super) struct Seat {
 }
 
 impl XdgClient {
+    /// The first seat advertised to this client, shared with its pointer and keyboard.
+    pub fn seat(&self) -> Option<&wl_seat::WlSeat> {
+        self.window.seat.proxy.as_ref()
+    }
+
+    /// Forward the initiating serial unchanged. The compositor decides whether to grab.
+    pub fn request_move(&self, serial: u32) -> io::Result<()> {
+        let seat = self
+            .seat()
+            .ok_or_else(|| io::Error::other("missing wl_seat"))?;
+        self.toplevel._move(seat, serial);
+        self.queue.flush().map_err(io::Error::other)
+    }
+
     /// Request a lock on this window. Wait for `Locked(true)` before sending motion.
     pub fn lock_pointer(&self) -> io::Result<()> {
         let seat = &self.window.seat;
@@ -78,11 +93,33 @@ impl Dispatch<wl_pointer::WlPointer, ()> for Window {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        window.events.push(match event {
-            wl_pointer::Event::Enter { surface, .. } => {
-                ClientEvent::PointerFocus(Some(*surface.data::<Surface>().unwrap()))
+        let event = match event {
+            wl_pointer::Event::Enter {
+                surface,
+                surface_x,
+                surface_y,
+                ..
+            } => {
+                window.events.push(ClientEvent::PointerFocus(Some(
+                    *surface.data::<Surface>().unwrap(),
+                )));
+                ClientEvent::PointerEnter {
+                    x: surface_x,
+                    y: surface_y,
+                }
             }
             wl_pointer::Event::Leave { .. } => ClientEvent::PointerFocus(None),
+            wl_pointer::Event::Button {
+                serial,
+                time,
+                button,
+                state: WEnum::Value(state),
+            } => ClientEvent::Button {
+                serial,
+                time,
+                button,
+                pressed: state == wl_pointer::ButtonState::Pressed,
+            },
             wl_pointer::Event::Motion {
                 surface_x,
                 surface_y,
@@ -92,7 +129,8 @@ impl Dispatch<wl_pointer::WlPointer, ()> for Window {
                 y: surface_y,
             },
             _ => return,
-        });
+        };
+        window.events.push(event);
     }
 }
 
@@ -108,6 +146,17 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for Window {
         window.events.push(match event {
             wl_keyboard::Event::Enter { .. } => ClientEvent::KeyboardFocus(true),
             wl_keyboard::Event::Leave { .. } => ClientEvent::KeyboardFocus(false),
+            wl_keyboard::Event::Key {
+                serial,
+                time,
+                key,
+                state: WEnum::Value(state),
+            } => ClientEvent::Key {
+                serial,
+                time,
+                key,
+                pressed: state == wl_keyboard::KeyState::Pressed,
+            },
             _ => return,
         });
     }

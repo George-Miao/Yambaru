@@ -2,7 +2,7 @@ use std::path::Path;
 use std::time::Instant;
 
 use wayland_protocols::xdg::shell::client::xdg_surface;
-use yambaru::TestInput::{Button, Close, Motion, Pad, RemoveOutput, Resize};
+use yambaru::TestInput::{Button, Close, Key, Motion, Pad, RemoveOutput, Resize};
 use yambaru_harness::{ClientEvent as Event, Clock, Surface, XdgClient};
 
 use super::{DISPLAY, Input, TIMEOUT, ipc};
@@ -59,6 +59,7 @@ pub(super) fn run(runtime: &Path, input: &Input, subscription: &ipc::Subscriptio
     a.expect(Event::KeyboardFocus(false));
     input.send(Motion(740.0, 150.0, 9));
     b.expect(Event::PointerFocus(Some(Surface::Toplevel)));
+    b.expect(Event::PointerEnter { x: 100.0, y: 150.0 });
     input.send(Motion(760.0, 160.0, 10));
     b.expect(Event::Motion { x: 120.0, y: 160.0 });
 
@@ -75,6 +76,13 @@ pub(super) fn run(runtime: &Path, input: &Input, subscription: &ipc::Subscriptio
     input.send(Button(BTN_LEFT, false, 14));
     a.expect(Event::KeyboardFocus(true));
     b.expect(Event::KeyboardFocus(false));
+    for (down, stamp) in [(true, 13), (false, 14)] {
+        let event = a.take("left button", |event| matches!(event, Event::Button { .. }));
+        assert!(
+            matches!(event, Event::Button { button: BTN_LEFT, pressed, time, .. } if (pressed, time) == (down, stamp)),
+            "{event:?}"
+        );
+    }
     input.send(Resize(400, 320));
     a.configure(400, 320);
     a.present(400, 320);
@@ -104,7 +112,7 @@ pub(super) fn run(runtime: &Path, input: &Input, subscription: &ipc::Subscriptio
     assert!(
         !b.pending
             .iter()
-            .any(|e| matches!(e, Event::Relative { .. }))
+            .any(|e| matches!(e, Event::Relative { .. } | Event::Button { .. }))
     );
 
     // Destruction of the locked window must restore focus to the survivor.
@@ -121,6 +129,15 @@ pub(super) fn run(runtime: &Path, input: &Input, subscription: &ipc::Subscriptio
     input.send(Motion(100.0, 100.0, 30));
     input.send(Motion(105.0, 110.0, 31));
     b.expect(Event::Motion { x: 105.0, y: 110.0 });
+    const KEY_A: u32 = 30;
+    for (down, stamp) in [(true, 32), (false, 33)] {
+        input.send(Key(KEY_A, down, stamp));
+        let event = b.take("key A", |event| matches!(event, Event::Key { .. }));
+        assert!(
+            matches!(event, Event::Key { key: KEY_A, pressed, time, .. } if (pressed, time) == (down, stamp)),
+            "{event:?}"
+        );
+    }
     b.close(input);
 
     // Match the protocol error, not merely an EOF or a dead compositor.
