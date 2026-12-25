@@ -5,15 +5,17 @@ use std::time::{Duration, Instant};
 use wayland_client::protocol::wl_data_device::{self, WlDataDevice};
 use wayland_client::protocol::wl_data_device_manager::{DndAction, WlDataDeviceManager};
 use wayland_client::protocol::wl_data_offer::{self, WlDataOffer};
-use wayland_client::protocol::wl_data_source::{self, WlDataSource};
+use wayland_client::protocol::wl_data_source::WlDataSource;
 use wayland_client::{EventQueue, WEnum};
 use yambaru_harness::XdgClient;
 
-use self::transfer::{MIME, Transfer, send};
+use self::source::Source;
+use self::transfer::{MIME, Transfer};
 use self::wire::{Inbox, Message};
 use crate::input::{Batch, Input};
 use crate::trace::{Client, Event, Trace};
 
+mod source;
 mod transfer;
 mod wire;
 
@@ -22,8 +24,7 @@ pub struct Drag {
     inbox: Inbox,
     manager: WlDataDeviceManager,
     device: WlDataDevice,
-    source: Option<WlDataSource>,
-    deadline: Option<Instant>,
+    source: Source<WlDataSource>,
     target: Target,
 }
 
@@ -63,8 +64,7 @@ impl Drag {
                 inbox,
                 manager,
                 device,
-                source: None,
-                deadline: None,
+                source: Source::Idle,
                 target,
             },
             batch,
@@ -78,15 +78,18 @@ impl Drag {
         source.set_actions(DndAction::Copy);
         self.device
             .start_drag(Some(&source), xdg.surface(), None, serial);
-        self.source = Some(source);
-        if !stale {
-            self.deadline = Some(Instant::now() + Duration::from_secs(20));
-        }
+        self.source = Source::Active {
+            source,
+            deadline: (!stale).then(|| Instant::now() + Duration::from_secs(20)),
+        };
         self.queue.flush().map_err(io::Error::other)
     }
 
     pub fn deadline(&self) -> Option<Instant> {
-        self.deadline
+        match self.source {
+            Source::Active { deadline, .. } => deadline,
+            _ => None,
+        }
     }
 
     pub fn reader(&self) -> Option<&File> {
@@ -94,14 +97,17 @@ impl Drag {
     }
 
     pub fn idle(&mut self) -> io::Result<()> {
-        if self.deadline.is_some() || self.target.transfer.is_some() || self.target.hover.is_some()
+        if self.deadline().is_some()
+            || self.target.transfer.is_some()
+            || self.target.hover.is_some()
         {
             return Err(io::Error::other("unfinished drag"));
         }
         // The compositor may silently ignore a stale serial. Retire that unused
         // source only after the guest has had a chance to observe rejection.
-        if let Some(stale) = self.source.take() {
-            stale.destroy();
+        if let Source::Active { source, .. } = &self.source {
+            source.destroy();
+            self.source = Source::Idle;
         }
         Ok(())
     }
@@ -115,28 +121,12 @@ impl Drag {
                 Message::Device(event) => self.target.device(xdg, event, trace)?,
                 Message::Offer(offer, event) => self.target.offer(offer, event, trace)?,
                 Message::Source(source, event) => {
-                    if self.source.as_ref() != Some(&source) {
-                        return Err(io::Error::other("event for inactive data source"));
-                    }
-                    let record = match event {
-                        wl_data_source::Event::Send { mime_type, fd } => {
-                            send(&mime_type, fd)?;
-                            Event::Sent
-                        }
-                        wl_data_source::Event::DndDropPerformed => Event::DropPerformed,
-                        wl_data_source::Event::DndFinished | wl_data_source::Event::Cancelled => {
+                    if let Some(record) = self.source.handle(&source, event)? {
+                        if matches!(record, Event::Finished | Event::Cancelled) {
                             source.destroy();
-                            self.source = None;
-                            self.deadline = None;
-                            if matches!(event, wl_data_source::Event::Cancelled) {
-                                Event::Cancelled
-                            } else {
-                                Event::Finished
-                            }
                         }
-                        _ => continue,
-                    };
-                    trace.emit(Client::A, record)?;
+                        trace.emit(Client::A, record)?;
+                    }
                 }
             }
         }
