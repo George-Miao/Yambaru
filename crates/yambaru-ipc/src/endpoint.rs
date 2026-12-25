@@ -84,6 +84,15 @@ impl Endpoint {
             dev: node.dev(),
             ino: node.ino(),
         };
+        // bind(2) also applies the process umask to the directory entry.
+        // Refuse to advertise an inaccessible endpoint. The lease removes
+        // just this inode on the failure path.
+        if node.mode() & 0o777 != 0o600 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "IPC socket requires mode 0600; check the session umask",
+            ));
+        }
         net::listen(&socket, 64)?;
         let listener = UnixListener::from_std(socket.into())?;
         Ok(Self {
