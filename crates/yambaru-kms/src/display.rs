@@ -10,8 +10,9 @@ use libseat::SeatEvent;
 use udev::{EventType, MonitorBuilder, MonitorSocket};
 
 use crate::heads::Heads;
+use crate::scanout::Scanout;
 use crate::seat::{Devices, Seat};
-use crate::{FlipStamp, card};
+use crate::{Encoding, FlipStamp, SignalPolicy, SignalState, card};
 
 /// One live modeset. Pair the generation with the session epoch outside the process.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -31,7 +32,7 @@ impl OutputId {
     }
 }
 
-/// An active XRGB8888 scanout. EDID is absent on some virtual connectors.
+/// A new SDR scanout. EDID is absent on some virtual connectors.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Output {
     pub id: OutputId,
@@ -60,6 +61,13 @@ pub enum Event {
 
     /// Discard any pending frame. A new mode gets a new generation.
     Removed(OutputId),
+
+    /// A matching flip failed signal verification. Discard this frame's
+    /// feedback and consult `signal` before scheduling the next render.
+    Discarded {
+        id: OutputId,
+        frame: u64,
+    },
 
     /// The kernel has latched this frame, not merely accepted its submission.
     Flipped {
@@ -344,13 +352,70 @@ impl Display {
 
     fn remove(&mut self, events: &mut Vec<Event>) {
         if let Some(heads) = self.heads.take() {
-            events.extend(heads.active.iter().map(|head| Event::Removed(head.id())));
+            // A read error may retire a card just probed in this batch.
+            // Never publish a transient generation or a stale completion.
+            for head in &heads.active {
+                let id = head.id();
+                let mut published = true;
+                events.retain(|event| match event {
+                    Event::Added(output) if output.id == id => {
+                        published = false;
+                        false
+                    }
+                    Event::Flipped { id: output, .. } | Event::Discarded { id: output, .. } => {
+                        *output != id
+                    }
+                    _ => true,
+                });
+                if published {
+                    events.push(Event::Removed(id));
+                }
+            }
         }
     }
 
     /// Acknowledge once per `Disabled`, after libinput has suspended.
     pub fn acknowledge_disable(&mut self) -> io::Result<()> {
         self.seat.acknowledge_disable()
+    }
+
+    fn head_mut(&mut self, id: OutputId) -> io::Result<&mut Scanout> {
+        self.heads
+            .as_mut()
+            .and_then(|heads| {
+                heads
+                    .active
+                    .iter_mut()
+                    .find(|head| !head.lost && head.id() == id)
+            })
+            .ok_or(io::ErrorKind::NotFound.into())
+    }
+
+    /// Negotiate once per `Added`, before the first frame. The first target
+    /// is always SDR; recheck `signal` after the first confirmed flip.
+    pub fn configure_signal(
+        &mut self,
+        id: OutputId,
+        policy: SignalPolicy,
+        white_nits: u16,
+        renderer_pq: bool,
+    ) -> io::Result<SignalState> {
+        self.head_mut(id)?
+            .configure_signal(policy, white_nits, renderer_pq)
+    }
+
+    /// Read cached state for this generation without probing devices.
+    pub fn signal(&self, id: OutputId) -> io::Result<SignalState> {
+        self.heads
+            .as_ref()
+            .and_then(|heads| heads.active.iter().find(|head| head.id() == id))
+            .map(Scanout::signal)
+            .ok_or(io::ErrorKind::NotFound.into())
+    }
+
+    /// The renderer rejected its PQ target. No frame may be pending.
+    pub fn reject_hdr(&mut self, id: OutputId) -> io::Result<SignalState> {
+        self.head_mut(id)?.reject_hdr()
     }
 
     /// Render a complete frame into the idle buffer (pixels, width, height,
@@ -362,11 +427,24 @@ impl Display {
         frame: u64,
         draw: impl FnOnce(&mut [u8], i32, i32, usize) -> io::Result<()>,
     ) -> io::Result<bool> {
+        self.present_encoded(id, frame, Encoding::Sdr, draw)
+    }
+
+    /// Submit only a frame encoded for the current target. A declined
+    /// submission may have changed the target: discard the rejected work
+    /// and render a fresh SDR image. `Restore` parks this generation.
+    pub fn present_encoded(
+        &mut self,
+        id: OutputId,
+        frame: u64,
+        encoding: Encoding,
+        draw: impl FnOnce(&mut [u8], i32, i32, usize) -> io::Result<()>,
+    ) -> io::Result<bool> {
         let heads = self.heads.as_mut().ok_or(io::ErrorKind::NotFound)?;
         if self.hotplug.more {
             return Ok(false);
         }
-        heads.present(id, frame, draw)
+        heads.present(id, frame, encoding, draw)
     }
 }
 
