@@ -104,48 +104,56 @@ def check_probe(report, node):
             raise AssertionError(f"{node} missing {expected}:\n{report}")
 
 
+def touchpad(internal=True):
+    return UInput(
+        TOUCHPAD,
+        name="Yambaru Touchpad" if internal else "Yambaru External Touchpad",
+        bustype=e.BUS_I2C if internal else e.BUS_USB,
+        input_props=[e.INPUT_PROP_POINTER, e.INPUT_PROP_BUTTONPAD],
+    )
+
+
+def check_pad(pad, integration):
+    node = pad.device.path
+    check_udev(node, "ID_INPUT_TOUCHPAD=1", f"ID_INTEGRATION={integration}")
+    slots = pad.device.absinfo(e.ABS_MT_SLOT)
+    if slots.min != 0 or slots.max < 3:
+        raise AssertionError(f"need at least four Type B slots: {slots}")
+    for axis in (e.ABS_MT_POSITION_X, e.ABS_MT_POSITION_Y):
+        info = pad.device.absinfo(axis)
+        if info.resolution != 31:
+            raise AssertionError(f"expected 31 units/mm: {axis} {info}")
+
+
 def main():
     with (
         UInput(KEYBOARD, name="Yambaru Keyboard") as keyboard,
         UInput(MOUSE, name="Yambaru Mouse") as mouse,
-        UInput(
-            TOUCHPAD,
-            name="Yambaru Touchpad",
-            bustype=e.BUS_I2C,
-            input_props=[e.INPUT_PROP_POINTER, e.INPUT_PROP_BUTTONPAD],
-        ) as pad,
+        touchpad() as pad,
     ):
         keys = keyboard.device.path
         pointer = mouse.device.path
-        touchpad = pad.device.path
+        node = pad.device.path
         run([
             "udevadm", "wait", "--initialized=yes", "--timeout=10",
-            keys, pointer, touchpad,
+            keys, pointer, node,
         ], check=True)
         check_udev(keys, "ID_INPUT_KEYBOARD=1")
         check_udev(pointer, "ID_INPUT_MOUSE=1")
-        check_udev(touchpad, "ID_INPUT_TOUCHPAD=1", "ID_INTEGRATION=internal")
-
-        slots = pad.device.absinfo(e.ABS_MT_SLOT)
-        if slots.min != 0 or slots.max < 3:
-            raise AssertionError(f"need at least four Type B slots: {slots}")
-        for axis in (e.ABS_MT_POSITION_X, e.ABS_MT_POSITION_Y):
-            info = pad.device.absinfo(axis)
-            if info.resolution != 31:
-                raise AssertionError(f"expected 31 units/mm: {axis} {info}")
+        check_pad(pad, "internal")
 
         listing = check_output(["libinput", "list-devices"], text=True)
         check_libinput(listing, {
             keys: {"keyboard"},
             pointer: {"pointer"},
-            touchpad: {"pointer", "gesture"},
+            node: {"pointer", "gesture"},
         })
         with vkms_node().open("rb") as card:
             report = check_output(
                 ["yambaru", "--probe", "--kms-stdin"], stdin=card, text=True
             )
         check_kms(report)
-        check_probe(report, touchpad)
+        check_probe(report, node)
         print(report)
 
 
