@@ -264,16 +264,17 @@ nix build .#native-smoke && exec ./result/bin/yambaru-native-smoke arm
 ```
 
 **From the desktop instead**, you can authorize one transient login with
-the immutable Nix build. Use the trusted host `systemd-run` outside a dev
-shell. Replace `tty8` with an unused VT. This starts the test as your user,
-not root. The timeout only bounds login startup. This example requires a
-touchpad; omit `--require-pad` for machines without one.
+the immutable Nix build. Use the absolute path to your trusted, system-owned
+`systemd-run` (replace `/usr/bin/systemd-run` with
+`/run/current-system/sw/bin/systemd-run` on NixOS). Replace `tty8` with an
+unused VT. This starts the test as your user, not root. The timeout only
+bounds login startup. This example requires a touchpad; omit `--require-pad`
+for machines without one.
 
 ```sh
 uid=$(id -u) && [ "$uid" -ne 0 ] &&
-  launcher=$(command -v systemd-run) && [ "${launcher#/}" != "$launcher" ] &&
   out=$(nix build --print-out-paths .#native-smoke) &&
-  sudo -k -- "$launcher" \
+  sudo -k -- /usr/bin/systemd-run \
     --unit=yambaru-native-smoke --collect --service-type=exec --uid="$uid" \
     -p PAMName=login --setenv=XDG_SESSION_TYPE=tty -p NoNewPrivileges=yes \
     -p TTYPath=/dev/tty8 -p TTYReset=yes -p StandardInput=tty \
