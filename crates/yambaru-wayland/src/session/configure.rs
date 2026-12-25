@@ -18,7 +18,6 @@ use smithay::reexports::wayland_server::protocol::{
     wl_compositor::WlCompositor,
     wl_region::WlRegion,
     wl_subcompositor::WlSubcompositor,
-    wl_subsurface::WlSubsurface,
     wl_surface::{self, WlSurface},
 };
 use smithay::reexports::wayland_server::{
@@ -27,8 +26,8 @@ use smithay::reexports::wayland_server::{
 };
 use smithay::utils::{Logical, Rectangle};
 use smithay::wayland::compositor::{
-    BufferAssignment, CompositorState, RegionUserData, SubsurfaceUserData, SurfaceAttributes,
-    SurfaceUserData, with_states,
+    BufferAssignment, CompositorState, RegionUserData, SurfaceAttributes, SurfaceUserData,
+    with_states,
 };
 use smithay::wayland::shell::xdg::{
     XdgPositionerUserData, XdgShellState, XdgShellSurfaceUserData, XdgSurfaceUserData,
@@ -157,6 +156,9 @@ impl Dispatch<WlSurface, SurfaceUserData> for State {
         display: &DisplayHandle,
         init: &mut DataInit<'_, Self>,
     ) {
+        if matches!(request, wl_surface::Request::Commit) {
+            return super::subsurface::commit(state, client, surface, display, init, true);
+        }
         if matches!(
             request,
             wl_surface::Request::Attach {
@@ -284,4 +286,3 @@ delegate_dispatch!(State: [WlCompositor: ()] => CompositorState);
 delegate_dispatch!(State: [WlSubcompositor: ()] => CompositorState);
 delegate_dispatch!(State: [WlRegion: RegionUserData] => CompositorState);
 delegate_dispatch!(State: [WlCallback: ()] => CompositorState);
-delegate_dispatch!(State: [WlSubsurface: SubsurfaceUserData] => CompositorState);

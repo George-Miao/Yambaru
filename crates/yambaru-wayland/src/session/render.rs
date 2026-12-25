@@ -108,6 +108,7 @@ impl State {
         }
         self.dirty = true;
         self.refresh();
+        self.refocus();
     }
 
     pub(super) fn refresh(&mut self) {
@@ -132,7 +133,6 @@ impl State {
                 });
             }
         }
-        self.refocus();
     }
 
     pub(super) fn draw(
@@ -144,10 +144,30 @@ impl State {
         let size = (image.width() as i32, image.height() as i32).into();
         let damage = [Rectangle::from_size(size)];
         let scale = output.current_scale().fractional_scale();
-        let elements = self
-            .space
-            .render_elements_for_output(renderer, output, 1.0)
-            .map_err(io::Error::other)?;
+        let bounds = self.space.output_geometry(output).expect("mapped output");
+        let mut elements = Vec::new();
+        for layer in self
+            .layers
+            .iter()
+            .filter(|layer| layer.bounds.overlaps(bounds))
+        {
+            let location = (layer.bounds.loc - bounds.loc).to_f64().to_physical(scale);
+            match with_states(&layer.surface, |data| {
+                WaylandSurfaceRenderElement::from_surface(
+                    renderer,
+                    &layer.surface,
+                    data,
+                    location,
+                    1.0,
+                    Kind::Unspecified,
+                )
+            }) {
+                Ok(Some(element)) => elements.push(element),
+                Ok(None)
+                | Err(PixmanError::BufferAccessError(_) | PixmanError::BufferDestroyed) => {}
+                Err(error) => return Err(io::Error::other(error)),
+            }
+        }
         let position = self.pointer.current_location() - output.current_location().to_f64();
         let cursor = self.visible_cursor();
         let cursor_elements: Vec<WaylandSurfaceRenderElement<PixmanRenderer>> = match cursor {

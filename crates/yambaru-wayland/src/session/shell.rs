@@ -1,5 +1,3 @@
-use std::cell::Cell;
-
 use smithay::backend::renderer::utils::{on_commit_buffer_handler, with_renderer_surface_state};
 use smithay::desktop::{
     PopupKeyboardGrab, PopupKind, PopupPointerGrab, PopupUngrabStrategy, Window,
@@ -14,9 +12,8 @@ use smithay::reexports::wayland_server::{Client, Resource};
 use smithay::utils::{Logical, Point, SERIAL_COUNTER, Serial, Transform};
 use smithay::wayland::buffer::BufferHandler;
 use smithay::wayland::compositor::{
-    CompositorClientState, CompositorHandler, CompositorState, SubsurfaceCachedState,
-    TraversalAction, add_pre_commit_hook, get_children, get_parent, is_sync_subsurface,
-    send_surface_state, with_states, with_surface_tree_downward,
+    CompositorClientState, CompositorHandler, CompositorState, get_parent, is_sync_subsurface,
+    send_surface_state, with_states,
 };
 use smithay::wayland::fractional_scale::{FractionalScaleHandler, with_fractional_scale};
 use smithay::wayland::output::OutputHandler;
@@ -27,50 +24,7 @@ use smithay::wayland::shell::xdg::{
 use smithay::wayland::shm::{ShmHandler, ShmState};
 use smithay::{delegate_fractional_scale, delegate_output, delegate_shm, delegate_viewporter};
 
-use super::{State, configure, server};
-
-// Smithay stores wl_subsurface.set_position on the child's cached state,
-// which can be committed independently or implicitly by a remote ancestor.
-// Only a real commit of the direct parent latches the requested position.
-#[derive(Default)]
-struct ParentOffset(Cell<Point<i32, Logical>>);
-
-struct HasChildren;
-
-fn latch_offsets(
-    _: &mut State,
-    _: &smithay::reexports::wayland_server::DisplayHandle,
-    parent: &WlSurface,
-) {
-    for child in get_children(parent) {
-        with_states(&child, |data| {
-            let offset = data.data_map.get_or_insert(ParentOffset::default);
-            offset.0.set(
-                data.cached_state
-                    .get::<SubsurfaceCachedState>()
-                    .pending()
-                    .location,
-            );
-        });
-    }
-}
-
-fn apply_offsets(surface: &WlSurface) {
-    with_surface_tree_downward(
-        surface,
-        (),
-        |_, _, _| TraversalAction::DoChildren(()),
-        |_, data, _| {
-            if let Some(offset) = data.data_map.get::<ParentOffset>() {
-                data.cached_state
-                    .get::<SubsurfaceCachedState>()
-                    .current()
-                    .location = offset.0.get();
-            }
-        },
-        |_, _, _| true,
-    );
-}
+use super::{State, configure, server, subsurface};
 
 fn top(window: &Window) -> &ToplevelSurface {
     window.toplevel().expect("only Wayland windows are mapped")
@@ -125,6 +79,7 @@ impl State {
     fn unmap(&mut self, window: &Window) {
         let focused = self.keyboard.current_focus().as_ref() == Some(top(window).wl_surface());
         self.space.unmap_elem(window);
+        self.retire_window(window);
         // Send leave while the wl_surface still exists, before a following
         // destroy in the same client batch makes its object ID unusable.
         self.refocus();
@@ -224,18 +179,8 @@ impl CompositorHandler for State {
             .compositor
     }
 
-    fn new_subsurface(&mut self, surface: &WlSurface, parent: &WlSurface) {
-        with_states(surface, |data| {
-            data.data_map
-                .get_or_insert(ParentOffset::default)
-                .0
-                .set(Point::default())
-        });
-        if with_states(parent, |data| {
-            data.data_map.insert_if_missing(|| HasChildren)
-        }) {
-            add_pre_commit_hook(parent, latch_offsets);
-        }
+    fn new_subsurface(&mut self, surface: &WlSurface, _: &WlSurface) {
+        subsurface::new_child(surface);
     }
 
     fn commit(&mut self, surface: &WlSurface) {
@@ -244,7 +189,7 @@ impl CompositorHandler for State {
         }
         // This latches the entire synchronized subtree, replacing the previous
         // SHM leases only once the new state becomes current.
-        apply_offsets(surface);
+        subsurface::apply_offsets(surface);
         on_commit_buffer_handler::<Self>(surface);
         self.dirty = true;
         self.popups.commit(surface);
@@ -254,6 +199,21 @@ impl CompositorHandler for State {
             }
             return;
         }
+        self.surface_changed(surface);
+    }
+
+    fn destroyed(&mut self, surface: &WlSurface) {
+        self.retire_surface(surface);
+        if matches!(&self.cursor, CursorImageStatus::Surface(cursor) if surface == cursor) {
+            self.cursor = CursorImageStatus::default_named();
+        }
+        self.dirty = true;
+    }
+}
+
+impl State {
+    pub(super) fn surface_changed(&mut self, surface: &WlSurface) {
+        self.dirty = true;
         let mut root = surface.clone();
         while let Some(parent) = get_parent(&root) {
             root = parent;
@@ -291,13 +251,6 @@ impl CompositorHandler for State {
             self.commit_window(&window, location);
         }
     }
-
-    fn destroyed(&mut self, surface: &WlSurface) {
-        if matches!(&self.cursor, CursorImageStatus::Surface(cursor) if surface == cursor) {
-            self.cursor = CursorImageStatus::default_named();
-        }
-        self.dirty = true;
-    }
 }
 
 impl XdgShellHandler for State {
@@ -333,6 +286,7 @@ impl XdgShellHandler for State {
     }
 
     fn new_popup(&mut self, surface: PopupSurface, positioner: PositionerState) {
+        self.track_order(surface.wl_surface());
         self.place_popup(&surface, positioner);
         if self.popups.track_popup(surface.clone().into()).is_err() {
             surface.send_popup_done();
@@ -380,6 +334,7 @@ impl XdgShellHandler for State {
     }
 
     fn popup_destroyed(&mut self, popup: PopupSurface) {
+        self.retire_surface(popup.wl_surface());
         self.popups.cleanup();
         if self
             .popup_grab

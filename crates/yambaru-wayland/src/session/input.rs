@@ -1,6 +1,6 @@
 use smithay::backend::input::{ButtonState, KeyState};
 use smithay::backend::renderer::utils::with_renderer_surface_state;
-use smithay::desktop::{Window, WindowSurfaceType};
+use smithay::desktop::Window;
 use smithay::input::keyboard::{KeyboardTarget, ModifiersState};
 use smithay::input::pointer::{
     ButtonEvent, CursorImageStatus, MotionEvent, PointerHandle, RelativeMotionEvent,
@@ -107,10 +107,7 @@ impl State {
     pub(super) fn button(&mut self, code: u32, down: bool, time: u32) {
         let pointer = self.pointer.clone();
         if down && !pointer.is_grabbed() && !self.keyboard.is_grabbed() {
-            let window = self
-                .space
-                .element_under(pointer.current_location())
-                .map(|(window, _)| window.clone());
+            let window = self.window_at(pointer.current_location());
             self.focus(window.as_ref());
         }
         let serial = SERIAL_COUNTER.next_serial();
@@ -146,11 +143,8 @@ impl State {
     }
 
     fn hit(&self, location: Position) -> Option<Hit> {
-        self.space.output_under(location).next()?;
-        let (window, origin) = self.space.element_under(location)?;
-        let (surface, offset) =
-            window.surface_under(location - origin.to_f64(), WindowSurfaceType::ALL)?;
-        Some((surface, (origin + offset).to_f64()))
+        let layer = self.layer_at(location)?;
+        Some((layer.surface.clone(), layer.bounds.loc.to_f64()))
     }
 
     fn clamp(&self, location: Position) -> Position {

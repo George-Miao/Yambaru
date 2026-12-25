@@ -30,8 +30,10 @@ mod configure;
 mod host;
 mod input;
 mod render;
+mod scene;
 mod server;
 mod shell;
+mod subsurface;
 
 #[cfg(test)]
 mod tests;
@@ -114,6 +116,8 @@ struct State {
     windows: Vec<(Window, Point<i32, Logical>)>,
     heads: Vec<Head>,
     popups: PopupManager,
+    popup_order: u64,
+    layers: Vec<scene::Layer>,
     dirty: bool,
     started: Instant,
 }
@@ -187,11 +191,12 @@ impl Session {
         if self.state.dirty {
             self.state.refresh();
             if let Some(nested) = &mut self.nested {
-                self.state.dirty = !nested.present(&self.state, &mut self.renderer)?;
+                self.state.dirty = !nested.present(&mut self.state, &mut self.renderer)?;
             }
         }
         let now = Instant::now();
         if self.deadline().is_some_and(|time| time <= now) {
+            self.state.publish();
             for output in &mut self.outputs {
                 self.state
                     .draw(&mut self.renderer, &output.head, &mut output.image)?;
@@ -279,6 +284,8 @@ impl State {
             windows: Vec::new(),
             heads: Vec::new(),
             popups: PopupManager::default(),
+            popup_order: 0,
+            layers: Vec::new(),
             dirty: true,
             started: Instant::now(),
         })

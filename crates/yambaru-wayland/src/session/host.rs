@@ -22,6 +22,7 @@ impl Nested {
         let host = Host::connect(size.0, size.1)?;
         let output = state.output(0, (0, 0).into(), 1.0, size);
         state.pointer_inside = false;
+        state.keyboard_active = false;
         Ok(Self { host, output })
     }
 
@@ -89,8 +90,13 @@ impl Nested {
         Ok(true)
     }
 
-    pub fn present(&mut self, state: &State, renderer: &mut PixmanRenderer) -> io::Result<bool> {
+    pub fn present(
+        &mut self,
+        state: &mut State,
+        renderer: &mut PixmanRenderer,
+    ) -> io::Result<bool> {
         let submitted = self.host.present(|bytes, w, h| {
+            state.publish();
             let (width, height) = (w as usize, h as usize);
             let stride = width * 4;
             assert_eq!(bytes.len(), stride * height);
@@ -124,8 +130,8 @@ impl State {
         if mode == old {
             return;
         }
-        output.change_current_state(Some(mode), None, None, None);
         output.set_preferred(mode);
+        output.change_current_state(Some(mode), None, None, None);
         output.delete_mode(old);
         for top in self
             .shell
