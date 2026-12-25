@@ -106,11 +106,18 @@ class Seat:
             return self.desktop
         raise RuntimeError("unexpected active seat")
 
-    def switch(self, target, deadline):
+    def activation(self, source, current):
+        require(current == source.id, "active seat changed")
+        return self.desktop if source == self.test else self.test
+
+    def switch(self, source, deadline):
+        # Session properties are separate calls. Recheck the seat itself
+        # immediately before activation, including on the return path.
+        query = ("show-seat", "seat0", "-p", "ActiveSession", "--value")
+        target = self.activation(source, login(*query, deadline=deadline).strip())
         login("activate", target.id, deadline=deadline)
         until = min(deadline, time.monotonic() + 3)
-        # Active can change between two show-session calls during a handoff.
-        while login("show-seat", "seat0", "-p", "ActiveSession", "--value", deadline=until).strip() != target.id:
+        while login(*query, deadline=until).strip() != target.id:
             require(time.monotonic() < until, "VT activation timed out")
             time.sleep(0.05)
         require(self.active(deadline, returning=target == self.desktop) == target, "seat changed")
@@ -118,7 +125,7 @@ class Seat:
     def restore(self, deadline):
         # Never pull the seat back from a different session or unlock anything.
         if self.active(deadline, returning=True) == self.test:
-            self.switch(self.desktop, deadline)
+            self.switch(self.test, deadline)
 
 
 def check_request(peer, stopping, deadline):
@@ -190,7 +197,7 @@ def trial(peer, stopping, seat, require_pad):
     require(seat.active(cutoff) == seat.desktop, "original desktop not active")
     check_request(peer, stopping, cutoff)
     try:
-        seat.switch(seat.test, cutoff)
+        seat.switch(seat.desktop, cutoff)
         return smoke(peer, stopping, deadline - RETURN, seat, require_pad)
     finally:
         seat.restore(deadline)

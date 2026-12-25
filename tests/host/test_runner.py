@@ -47,6 +47,17 @@ class SeatTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             self.seat.validate(self.test, self.desktop)
 
+    def test_stale_active_console_rows_cannot_reclaim_another_users_seat(self):
+        self.desktop.update(State="online", Active="no")
+        self.test.update(State="active", Active="yes")
+
+        source = self.seat.validate(self.test, self.desktop, returning=True)
+        self.assertEqual(self.seat.activation(source, "7"), self.seat.desktop)
+        with self.assertRaisesRegex(RuntimeError, "active seat changed"):
+            self.seat.activation(source, "301")
+        with self.assertRaisesRegex(RuntimeError, "active seat changed"):
+            self.seat.activation(self.seat.desktop, "301")
+
     def test_lock_does_not_prevent_safe_return_but_losing_the_console_does(self):
         self.desktop.update(State="online", Active="no", LockedHint="yes")
         self.test.update(State="active", Active="yes")
