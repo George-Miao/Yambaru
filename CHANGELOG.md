@@ -9,6 +9,15 @@ Changes are grouped by [delivery stage](docs/TODO.md) and use the same item IDs 
 - **S03.1** Added offscreen Vulkan composition of SHM and linear DMA-BUF images with a software cursor. The renderer matches DRM devices, checks layouts and keeps linear RGBA16F frames available for readback.
 - **S03.2** Added acquire and release tracking for shared buffers. Each GPU read and scanout holds a reference to the commit. Failed submissions and stale flips cannot release a buffer still in use. Run `cargo xtask offscreen` to exercise the renderer on Lavapipe.
 
+## [S02](docs/TODO.md#s02) - Native display and trackpad
+
+### Unreleased
+
+- **S02.1** Added `yambaru --native` for SDR output through libseat and DRM. Use `--drm-driver` to select a driver. `yam snapshot` reports the active connector, mode and last completed flip.
+- **S02.2** Added native three-finger drag, pointer selection, serial-checked window moves and file URI transfers between clients. Set tap and drag independently in `--config PATH`. Send SIGHUP to reload. Changes wait for the current grab to finish.
+- **S02.3** Added a VM comparison against stock libinput for fast starts, lift and recontact. On an internal pad with tapping enabled, the patched library presses the left button and delivers any pending motion in the decision frame. Four-finger gestures remain separate.
+- **S02.4** Pointing and three-finger dragging now use the same per-pad acceleration. `yam snapshot` reports the effective speed, X-axis resolution and calibration source. An explicit resolution overrides the device value; unavailable calibration falls back to libinput.
+
 ## [S01](docs/TODO.md#s01) - Wayland and IPC on Compio
 
 ### 2026-12-25

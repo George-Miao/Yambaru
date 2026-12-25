@@ -28,13 +28,17 @@ The 108 selected WLCS cases passed with test-only fixes to the pinned 1.8.1 fixt
 
 ## S02
 
-**Native display and trackpad** | In progress using the S01 seat and test clients | Display, Session, Test infrastructure
+**Native display and trackpad** | VM passed. Physical checks pending. | Display, Session, Test infrastructure
 
-- [ ] **S02.1** Acquire the seat and present SDR on VKMS and DRM. Handle suspend, unplug, zero outputs, resume and replug.
-- [ ] **S02.2** Enable native three-finger drag per pad and route grabs, moves and serial-validated URI transfers through normal pointer input.
-- [ ] **S02.3** Deliver the first fast drag frame, preserve tap and recontact semantics, reserve four fingers and balance buttons on interruption.
-- [ ] **S02.4** Calibrate both axes from X resolution, filter pointing and dragging before clipping, and report calibration fallback.
-- [ ] **Exit** Pass VM drag regressions and physical pointing, selection, moves and cross-app drops with tapping on and off. Require no unintended workspace switches.
+- [x] **S02.1** Acquire the seat and present SDR on VKMS and DRM. Handle suspend, unplug, zero outputs, resume and replug.
+- [x] **S02.2** Enable native three-finger drag per pad and route grabs, moves and serial-validated URI transfers through normal pointer input.
+- [x] **S02.3** Deliver the first fast drag frame, preserve tap and recontact semantics, reserve four fingers and balance buttons on interruption.
+- [x] **S02.4** Calibrate both axes from X resolution, filter pointing and dragging before clipping, and report calibration fallback.
+- [ ] **Exit** On a physical internal pad, check fine pointing and dragging from rest, fast starts, selection, tab and title-bar moves, Mod-drag and cross-app file drops with tapping on and off. Require continuous motion, balanced buttons and no unintended workspace switches.
+
+`cargo xtask verify S02` ran the compositor as an unprivileged tty user on Linux 6.18.68 with VKMS at 1280x720, 60 Hz and scale 1. The guest observed 72 gain applications for 72 pad motions, seven balanced presses and releases, two text selections and one URI transfer. Removing the pad during another drag canceled it without a drop. Reload deferred changes during a grab. Output replug and VT resume presented fresh frames.
+
+With motion pending, the patched library sent the press and movement in the same input frame that started a stock swipe. On fresh contact, libinput reset motion history and movement began on the next eligible sample. Tap-off and external-pad controls matched stock. The guest did not test a physical drop or four-finger navigation.
 
 ## S03
 
