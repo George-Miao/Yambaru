@@ -12,7 +12,8 @@ Yambaru is a Rust Wayland compositor for Linux.
 
 - Assign one writer per path in this checkout. Agree on shared interfaces and test fixtures before splitting work. Preserve other edits and commit only the intended paths and hunks.
 - Review the actual changes here. Check the success case and a meaningful failure case. Test the combined files, including new files, and repeat affected checks after corrections. Temporary build inputs are disposable, never a development base.
-- Use one short Conventional Commit subject, without a body or trailers. Keep PR descriptions to one brief sentence.
+- **Commit each logical change separately as soon as its checks pass.** Include its tests and relevant documentation. Leave unrelated edits untouched.
+- Use one short Conventional Commit subject without a body or trailers. Development commits may be unsigned. Keep PR descriptions to one brief sentence.
 
 ## Implementation
 
