@@ -1,8 +1,6 @@
-use std::{
-    fs::File,
-    io::{self, Read, Write},
-    os::fd::{AsFd, OwnedFd},
-};
+use std::fs::File;
+use std::io::{self, Read, Write};
+use std::os::fd::{AsFd, OwnedFd};
 
 use rustix::pipe::{PipeFlags, pipe_with};
 use wayland_client::protocol::wl_data_offer::WlDataOffer;

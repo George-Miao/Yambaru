@@ -1,6 +1,8 @@
-use std::{cell::Cell, time::Duration};
+use std::cell::Cell;
+use std::time::Duration;
 
-use drm::control::{AtomicCommitFlags as Flags, connector::Interface};
+use drm::control::AtomicCommitFlags as Flags;
+use drm::control::connector::Interface;
 use rustix::io::Errno;
 
 use super::*;

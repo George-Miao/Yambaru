@@ -1,28 +1,22 @@
-use smithay::{
-    backend::input::{ButtonState, KeyState},
-    delegate_pointer_constraints, delegate_relative_pointer, delegate_seat,
-    desktop::Window,
-    input::{
-        Seat, SeatHandler, SeatState,
-        keyboard::{KeyboardTarget, ModifiersState},
-        pointer::{
-            ButtonEvent, CursorImageStatus, MotionEvent, PointerHandle, RelativeMotionEvent,
-        },
-    },
-    reexports::wayland_server::{Resource, backend::ObjectId, protocol::wl_surface::WlSurface},
-    utils::{Logical, Point, SERIAL_COUNTER, Serial},
-    wayland::{
-        pointer_constraints::{
-            PointerConstraint, PointerConstraintsHandler, with_pointer_constraint,
-        },
-        selection::{
-            SelectionHandler,
-            data_device::{
-                DataDeviceHandler, DataDeviceState, ServerDndGrabHandler, set_data_device_focus,
-            },
-        },
-    },
+use smithay::backend::input::{ButtonState, KeyState};
+use smithay::desktop::Window;
+use smithay::input::keyboard::{KeyboardTarget, ModifiersState};
+use smithay::input::pointer::{
+    ButtonEvent, CursorImageStatus, MotionEvent, PointerHandle, RelativeMotionEvent,
 };
+use smithay::input::{Seat, SeatHandler, SeatState};
+use smithay::reexports::wayland_server::Resource;
+use smithay::reexports::wayland_server::backend::ObjectId;
+use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
+use smithay::utils::{Logical, Point, SERIAL_COUNTER, Serial};
+use smithay::wayland::pointer_constraints::{
+    PointerConstraint, PointerConstraintsHandler, with_pointer_constraint,
+};
+use smithay::wayland::selection::SelectionHandler;
+use smithay::wayland::selection::data_device::{
+    DataDeviceHandler, DataDeviceState, ServerDndGrabHandler, set_data_device_focus,
+};
+use smithay::{delegate_pointer_constraints, delegate_relative_pointer, delegate_seat};
 
 use super::State;
 

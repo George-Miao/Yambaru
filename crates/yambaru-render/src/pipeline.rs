@@ -1,15 +1,15 @@
 #[cfg(test)]
 mod reload;
 
-use std::{ffi::CStr, io::Cursor, rc::Rc};
+use std::ffi::CStr;
+use std::io::Cursor;
+use std::rc::Rc;
 
 use ash::{Device, vk};
 
-use crate::{
-    Error,
-    device::{Gpu, RGB, RGB10, WORKING},
-    effects::Program,
-};
+use crate::Error;
+use crate::device::{Gpu, RGB, RGB10, WORKING};
+use crate::effects::Program;
 
 // All passes share a descriptor pool and layout. The enclosing Gpu also calls
 // destroy on partial initialization; Vulkan permits null handles on teardown.

@@ -1,18 +1,15 @@
-use std::{
-    env,
-    fs::File,
-    future::pending,
-    io,
-    os::{fd::AsRawFd, unix::fs::MetadataExt},
-    path::{Path, PathBuf},
-};
+use std::fs::File;
+use std::future::pending;
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::{env, io};
 
-use compio::runtime::{JoinHandle, fd::PollFd, spawn_blocking};
+use compio::runtime::fd::PollFd;
+use compio::runtime::{JoinHandle, spawn_blocking};
 use futures_lite::future::or;
-use nix::sys::{
-    signal::{SIGUSR1, SigSet},
-    signalfd::{SfdFlags, SignalFd},
-};
+use nix::sys::signal::{SIGUSR1, SigSet};
+use nix::sys::signalfd::{SfdFlags, SignalFd};
 use rustix::fs::{AtFlags, CWD, Mode, OFlags, linkat, open, openat};
 use yambaru_wayland::{Export, Session};
 
@@ -247,11 +244,9 @@ fn private_dir(path: &Path) -> io::Result<File> {
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        fs::{self, Permissions},
-        io::BufReader,
-        os::unix::fs::PermissionsExt,
-    };
+    use std::fs::{self, Permissions};
+    use std::io::BufReader;
+    use std::os::unix::fs::PermissionsExt;
 
     use super::*;
 

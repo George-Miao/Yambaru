@@ -1,12 +1,9 @@
-use smithay::{
-    delegate_pointer_gestures,
-    input::pointer::{
-        GestureHoldBeginEvent, GestureHoldEndEvent, GesturePinchBeginEvent, GesturePinchEndEvent,
-        GesturePinchUpdateEvent, GestureSwipeBeginEvent, GestureSwipeEndEvent,
-        GestureSwipeUpdateEvent,
-    },
-    utils::SERIAL_COUNTER,
+use smithay::delegate_pointer_gestures;
+use smithay::input::pointer::{
+    GestureHoldBeginEvent, GestureHoldEndEvent, GesturePinchBeginEvent, GesturePinchEndEvent,
+    GesturePinchUpdateEvent, GestureSwipeBeginEvent, GestureSwipeEndEvent, GestureSwipeUpdateEvent,
 };
+use smithay::utils::SERIAL_COUNTER;
 
 use super::State;
 use crate::native::{Event, Gesture, Owner, Phase};

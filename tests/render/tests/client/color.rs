@@ -1,26 +1,19 @@
 use std::io;
 
-use wayland_client::{
-    Connection, Dispatch, Proxy, QueueHandle,
-    WEnum::Value,
-    delegate_noop,
-    protocol::{wl_shm, wl_surface},
+use wayland_client::WEnum::Value;
+use wayland_client::protocol::{wl_shm, wl_surface};
+use wayland_client::{Connection, Dispatch, Proxy, QueueHandle, delegate_noop};
+use wayland_protocols::wp::color_management::v1::client::wp_color_management_surface_v1::WpColorManagementSurfaceV1;
+use wayland_protocols::wp::color_management::v1::client::wp_color_manager_v1::{
+    self as manager, Feature, Primaries, RenderIntent, TransferFunction,
 };
-use wayland_protocols::wp::{
-    color_management::v1::client::{
-        wp_color_management_surface_v1::WpColorManagementSurfaceV1,
-        wp_color_manager_v1::{
-            self as manager, Feature, Primaries, RenderIntent, TransferFunction,
-        },
-        wp_image_description_creator_params_v1::WpImageDescriptionCreatorParamsV1,
-        wp_image_description_v1::{self as image, WpImageDescriptionV1},
-    },
-    color_representation::v1::client::{
-        wp_color_representation_manager_v1 as representation,
-        wp_color_representation_surface_v1::{
-            AlphaMode, Coefficients, Range, WpColorRepresentationSurfaceV1,
-        },
-    },
+use wayland_protocols::wp::color_management::v1::client::wp_image_description_creator_params_v1::WpImageDescriptionCreatorParamsV1;
+use wayland_protocols::wp::color_management::v1::client::wp_image_description_v1::{
+    self as image, WpImageDescriptionV1,
+};
+use wayland_protocols::wp::color_representation::v1::client::wp_color_representation_manager_v1 as representation;
+use wayland_protocols::wp::color_representation::v1::client::wp_color_representation_surface_v1::{
+    AlphaMode, Coefficients, Range, WpColorRepresentationSurfaceV1,
 };
 
 use super::{Buffer, Child, Client, Event, State};

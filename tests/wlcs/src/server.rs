@@ -1,21 +1,13 @@
-use std::{
-    io,
-    os::{
-        fd::{BorrowedFd, OwnedFd},
-        unix::net::UnixStream,
-    },
-};
+use std::io;
+use std::os::fd::{BorrowedFd, OwnedFd};
+use std::os::unix::net::UnixStream;
 
 use rustix::net::sockopt::socket_cookie;
-use wayland_sys::{
-    client::*,
-    common::{wl_fixed_t, wl_fixed_to_double},
-    ffi_dispatch,
-};
-use wlcs::{
-    Wlcs, extension_list,
-    ffi_display_server_api::{WlcsExtensionDescriptor, WlcsIntegrationDescriptor},
-};
+use wayland_sys::client::*;
+use wayland_sys::common::{wl_fixed_t, wl_fixed_to_double};
+use wayland_sys::ffi_dispatch;
+use wlcs::ffi_display_server_api::{WlcsExtensionDescriptor, WlcsIntegrationDescriptor};
+use wlcs::{Wlcs, extension_list};
 use yambaru_wayland::TestInput;
 
 use crate::session::{Command, Control, Headless};

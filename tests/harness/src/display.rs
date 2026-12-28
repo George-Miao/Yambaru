@@ -1,7 +1,5 @@
-use std::{
-    collections::BTreeMap,
-    thread::{self, ThreadId},
-};
+use std::collections::BTreeMap;
+use std::thread::{self, ThreadId};
 
 use crate::Clock;
 

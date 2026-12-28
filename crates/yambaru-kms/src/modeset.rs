@@ -1,19 +1,15 @@
 use std::io;
 
-use drm::{
-    buffer::DrmFourcc,
-    control::{
-        AtomicCommitFlags as Flags, Device, PlaneType, ResourceHandle, ResourceHandles,
-        atomic::AtomicModeReq, connector, crtc, framebuffer, plane, property,
-    },
+use drm::buffer::DrmFourcc;
+use drm::control::atomic::AtomicModeReq;
+use drm::control::{
+    AtomicCommitFlags as Flags, Device, PlaneType, ResourceHandle, ResourceHandles, connector,
+    crtc, framebuffer, plane, property,
 };
 
-use crate::{
-    SignalFailure,
-    atomic::{self, Request},
-    card::{Card, Link},
-    signal,
-};
+use crate::atomic::{self, Request};
+use crate::card::{Card, Link};
+use crate::{SignalFailure, signal};
 
 struct Properties<H> {
     object: H,

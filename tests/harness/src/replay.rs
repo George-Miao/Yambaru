@@ -1,9 +1,7 @@
-use std::{
-    fmt::Display,
-    fs, io,
-    path::Path,
-    str::{FromStr, SplitAsciiWhitespace},
-};
+use std::fmt::Display;
+use std::path::Path;
+use std::str::{FromStr, SplitAsciiWhitespace};
+use std::{fs, io};
 
 use yambaru_wayland::Trackpad;
 

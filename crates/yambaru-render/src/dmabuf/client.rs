@@ -1,20 +1,14 @@
-use std::{
-    cell::RefCell,
-    io,
-    os::fd::{AsFd, BorrowedFd, OwnedFd},
-    sync::{
-        Arc,
-        atomic::{AtomicU8, Ordering},
-    },
-};
+use std::cell::RefCell;
+use std::io;
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
 
 use memmap2::Mmap;
 
 use super::{Allocation, Imports, snapshot};
-use crate::{
-    Error, Layout, Renderer,
-    lease::{Commit, Read},
-};
+use crate::lease::{Commit, Read};
+use crate::{Error, Layout, Renderer};
 
 // Bound the whole exporter allocation (cache sync can touch all of it),
 // concurrent descriptors and the aggregate amount of staging memory.
@@ -229,7 +223,8 @@ impl Renderer {
 
 #[cfg(test)]
 mod tests {
-    use std::{cell::Cell, rc::Rc};
+    use std::cell::Cell;
+    use std::rc::Rc;
 
     use super::*;
     use crate::lease::Lease;

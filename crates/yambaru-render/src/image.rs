@@ -1,8 +1,13 @@
-use std::{cell::Cell, fmt, ptr, rc::Rc};
+use std::cell::Cell;
+use std::rc::Rc;
+use std::{fmt, ptr};
 
 use ash::vk;
 
-use crate::{Error, Format, Layout, Renderer, device::Gpu, dmabuf::Allocation, lease::Read};
+use crate::device::Gpu;
+use crate::dmabuf::Allocation;
+use crate::lease::Read;
+use crate::{Error, Format, Layout, Renderer};
 
 pub(crate) const HOST: vk::MemoryPropertyFlags = vk::MemoryPropertyFlags::from_raw(
     vk::MemoryPropertyFlags::HOST_VISIBLE.as_raw()

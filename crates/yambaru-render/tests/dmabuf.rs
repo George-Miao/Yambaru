@@ -1,19 +1,13 @@
-use std::{
-    cell::Cell,
-    fs::File,
-    os::{
-        fd::{AsFd, AsRawFd, FromRawFd, OwnedFd},
-        unix::fs::{FileExt, OpenOptionsExt},
-    },
-    rc::Rc,
-    thread,
-    time::Instant,
-};
+use std::cell::Cell;
+use std::fs::File;
+use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::fs::{FileExt, OpenOptionsExt};
+use std::rc::Rc;
+use std::thread;
+use std::time::Instant;
 
-use yambaru_render::{
-    Error, Format, Layout, Renderer,
-    lease::{Commit, Lease, Read, SyncFile},
-};
+use yambaru_render::lease::{Commit, Lease, Read, SyncFile};
+use yambaru_render::{Error, Format, Layout, Renderer};
 
 const LINEAR: u64 = 0;
 const PLANE: Layout = Layout {

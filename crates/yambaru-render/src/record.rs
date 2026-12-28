@@ -1,11 +1,9 @@
 use ash::vk::{self, AccessFlags as Access, ImageLayout as Layout, PipelineStageFlags as Stage};
 
-use crate::{
-    Error, Format, Texture,
-    frame::Slot,
-    image::{Backing, Image, Source},
-    passes::{Layer, Scene},
-};
+use crate::frame::Slot;
+use crate::image::{Backing, Image, Source};
+use crate::passes::{Layer, Scene};
+use crate::{Error, Format, Texture};
 
 impl Source {
     fn acquire(&self, cmd: vk::CommandBuffer) {

@@ -1,30 +1,31 @@
 //! Sync points are pending only until an actual wl_surface.commit. Neither
 //! object destruction nor a later parent commit may change an admitted pair.
 
-use std::{
-    cell::RefCell,
-    collections::HashMap,
-    io,
-    os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd},
-    rc::Rc,
-};
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::io;
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
+use std::rc::Rc;
 
 use smithay::wayland::compositor::{BufferAssignment, SurfaceData, with_states};
-use wayland_protocols::wp::linux_drm_syncobj::v1::server::{
-    wp_linux_drm_syncobj_manager_v1::{self as manager, WpLinuxDrmSyncobjManagerV1 as Manager},
-    wp_linux_drm_syncobj_surface_v1::{self as sync, Error, WpLinuxDrmSyncobjSurfaceV1 as Sync},
-    wp_linux_drm_syncobj_timeline_v1::{
-        self as timeline, WpLinuxDrmSyncobjTimelineV1 as ResourceTimeline,
-    },
+use wayland_protocols::wp::linux_drm_syncobj::v1::server::wp_linux_drm_syncobj_manager_v1::{
+    self as manager, WpLinuxDrmSyncobjManagerV1 as Manager,
 };
+use wayland_protocols::wp::linux_drm_syncobj::v1::server::wp_linux_drm_syncobj_surface_v1::{
+    self as sync, Error, WpLinuxDrmSyncobjSurfaceV1 as Sync,
+};
+use wayland_protocols::wp::linux_drm_syncobj::v1::server::wp_linux_drm_syncobj_timeline_v1::{
+    self as timeline, WpLinuxDrmSyncobjTimelineV1 as ResourceTimeline,
+};
+use wayland_server::backend::{ClientId, GlobalId, ObjectId};
+use wayland_server::protocol::wl_surface::WlSurface;
 use wayland_server::{
     Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, Resource, Weak,
-    backend::{ClientId, GlobalId, ObjectId},
-    protocol::wl_surface::WlSurface,
 };
 use yambaru_render::lease::{Point, Timeline};
 
-use super::{State, dmabuf::Dma};
+use super::State;
+use super::dmabuf::Dma;
 
 #[derive(Default)]
 pub(super) struct Timelines {

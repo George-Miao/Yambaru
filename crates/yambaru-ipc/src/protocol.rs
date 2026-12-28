@@ -1,10 +1,8 @@
 use std::io;
 
-use compio::{
-    buf::{BufResult, IntoInner, IoBuf},
-    io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
-    net::UnixStream,
-};
+use compio::buf::{BufResult, IntoInner, IoBuf};
+use compio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+use compio::net::UnixStream;
 use serde::{Deserialize, Serialize};
 
 use crate::native::Report;

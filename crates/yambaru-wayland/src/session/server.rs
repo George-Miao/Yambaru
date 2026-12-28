@@ -1,17 +1,15 @@
-use std::{
-    env, fs, io,
-    os::{
-        fd::{AsFd, OwnedFd},
-        unix::{fs::MetadataExt, net::UnixStream},
-    },
-    path::PathBuf,
-    sync::Arc,
-    task::{Context, Poll},
-};
+use std::os::fd::{AsFd, OwnedFd};
+use std::os::unix::fs::MetadataExt;
+use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::task::{Context, Poll};
+use std::{env, fs, io};
 
 use compio::runtime::fd::PollFd;
 use smithay::wayland::compositor::CompositorClientState;
-use wayland_server::{Display, ListeningSocket, backend::ClientData};
+use wayland_server::backend::ClientData;
+use wayland_server::{Display, ListeningSocket};
 
 use super::State;
 

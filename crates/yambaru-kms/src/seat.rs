@@ -1,19 +1,15 @@
-use std::{
-    cell::{Cell, RefCell},
-    collections::{HashMap, VecDeque},
-    io,
-    os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd},
-    path::Path,
-    rc::Rc,
-    task::{Context, Poll},
-};
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, VecDeque};
+use std::io;
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
+use std::path::Path;
+use std::rc::Rc;
+use std::task::{Context, Poll};
 
 use compio::runtime::fd::PollFd;
 use libseat::{Device, SeatEvent};
-use rustix::{
-    fs::{OFlags, fcntl_getfl, fcntl_setfl},
-    io::{FdFlags, fcntl_setfd},
-};
+use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
+use rustix::io::{FdFlags, fcntl_setfd};
 
 #[derive(Debug, Default, PartialEq, Eq, Clone, Copy)]
 enum Phase {

@@ -3,19 +3,15 @@
 
 mod privacy;
 
-use std::{
-    fs::File,
-    io::{self, Read},
-    os::unix::fs::OpenOptionsExt,
-    path::Path,
-};
+use std::fs::File;
+use std::io::{self, Read};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::Path;
 
-use naga::{
-    Expression, Statement, TypeInner,
-    back::spv,
-    front::wgsl,
-    valid::{Capabilities, ValidationFlags, Validator},
-};
+use naga::back::spv;
+use naga::front::wgsl;
+use naga::valid::{Capabilities, ValidationFlags, Validator};
+use naga::{Expression, Statement, TypeInner};
 pub use privacy::Privacy;
 pub(crate) use privacy::redactions;
 

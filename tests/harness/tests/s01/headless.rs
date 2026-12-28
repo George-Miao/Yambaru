@@ -4,10 +4,8 @@ use wayland_protocols::xdg::shell::client::xdg_surface;
 use yambaru::TestInput::{Button, Key, Motion, Pad, RemoveOutput, Resize};
 use yambaru_harness::{ClientEvent as Event, Clock, Surface, XdgClient};
 
-use super::{
-    DISPLAY, Input, ipc,
-    support::{BTN_LEFT, Client},
-};
+use super::support::{BTN_LEFT, Client};
+use super::{DISPLAY, Input, ipc};
 
 pub(super) fn run(runtime: &Path, input: &Input, subscription: &ipc::Subscription) {
     let mut a = Client::new(runtime, "A");

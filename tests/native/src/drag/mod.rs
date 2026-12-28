@@ -1,29 +1,19 @@
-use std::{
-    fs::File,
-    io,
-    time::{Duration, Instant},
-};
+use std::fs::File;
+use std::io;
+use std::time::{Duration, Instant};
 
-use wayland_client::{
-    EventQueue, WEnum,
-    protocol::{
-        wl_data_device::{self, WlDataDevice},
-        wl_data_device_manager::{DndAction, WlDataDeviceManager},
-        wl_data_offer::{self, WlDataOffer},
-        wl_data_source::WlDataSource,
-    },
-};
+use wayland_client::protocol::wl_data_device::{self, WlDataDevice};
+use wayland_client::protocol::wl_data_device_manager::{DndAction, WlDataDeviceManager};
+use wayland_client::protocol::wl_data_offer::{self, WlDataOffer};
+use wayland_client::protocol::wl_data_source::WlDataSource;
+use wayland_client::{EventQueue, WEnum};
 use yambaru_harness::XdgClient;
 
-use self::{
-    source::Source,
-    transfer::{MIME, Transfer},
-    wire::{Inbox, Message},
-};
-use crate::{
-    input::{Batch, Input},
-    trace::{Client, Event, Trace},
-};
+use self::source::Source;
+use self::transfer::{MIME, Transfer};
+use self::wire::{Inbox, Message};
+use crate::input::{Batch, Input};
+use crate::trace::{Client, Event, Trace};
 
 mod source;
 mod transfer;

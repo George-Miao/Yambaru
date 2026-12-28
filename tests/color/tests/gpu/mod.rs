@@ -1,7 +1,5 @@
-use std::{
-    env, thread,
-    time::{Duration, Instant},
-};
+use std::time::{Duration, Instant};
+use std::{env, thread};
 
 use yambaru_color::{Alpha as Representation, Color, Target};
 use yambaru_render::{Draw, Format, Frame, Layout, Plan, Renderer, Texture};

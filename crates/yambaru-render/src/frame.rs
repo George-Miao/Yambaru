@@ -1,24 +1,20 @@
-use std::{
-    os::fd::{AsFd, BorrowedFd, FromRawFd, OwnedFd},
-    rc::Rc,
-    thread::{self, ThreadId},
-    time::{Duration, Instant},
-};
+use std::os::fd::{AsFd, BorrowedFd, FromRawFd, OwnedFd};
+use std::rc::Rc;
+use std::thread::{self, ThreadId};
+use std::time::{Duration, Instant};
 
 use ash::vk;
 use half::f16;
 
-use crate::{
-    DrmNode, Error, Format, Layout, Plan, Target, Texture,
-    device::{Gpu, SYNC, WORKING},
-    effects::{Panel, Program},
-    image::{Backing, Image},
-    lease::Commit,
-    passes::{Layer, Scene},
-    pipeline::Installed,
-    readback::Readback,
-    scene::Destination,
-};
+use crate::device::{Gpu, SYNC, WORKING};
+use crate::effects::{Panel, Program};
+use crate::image::{Backing, Image};
+use crate::lease::Commit;
+use crate::passes::{Layer, Scene};
+use crate::pipeline::Installed;
+use crate::readback::Readback;
+use crate::scene::Destination;
+use crate::{DrmNode, Error, Format, Layout, Plan, Target, Texture};
 
 const MAX_FRAMES: usize = 32;
 

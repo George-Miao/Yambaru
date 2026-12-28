@@ -1,18 +1,16 @@
-use wayland_client::{WEnum, protocol::wl_output};
-use wayland_protocols::wp::{
-    color_management::v1::client::{
-        wp_color_management_output_v1 as head, wp_color_management_surface_feedback_v1 as feedback,
-        wp_color_management_surface_v1 as managed,
-        wp_color_manager_v1::{
-            self as manager, Primaries, RenderIntent, TransferFunction as Transfer,
-        },
-        wp_image_description_creator_params_v1 as params, wp_image_description_info_v1 as info,
-        wp_image_description_v1 as image,
-    },
-    color_representation::v1::client::{
-        wp_color_representation_manager_v1 as representation,
-        wp_color_representation_surface_v1::{self as represented, AlphaMode, Coefficients, Range},
-    },
+use wayland_client::WEnum;
+use wayland_client::protocol::wl_output;
+use wayland_protocols::wp::color_management::v1::client::wp_color_manager_v1::{
+    self as manager, Primaries, RenderIntent, TransferFunction as Transfer,
+};
+use wayland_protocols::wp::color_management::v1::client::{
+    wp_color_management_output_v1 as head, wp_color_management_surface_feedback_v1 as feedback,
+    wp_color_management_surface_v1 as managed, wp_image_description_creator_params_v1 as params,
+    wp_image_description_info_v1 as info, wp_image_description_v1 as image,
+};
+use wayland_protocols::wp::color_representation::v1::client::wp_color_representation_manager_v1 as representation;
+use wayland_protocols::wp::color_representation::v1::client::wp_color_representation_surface_v1::{
+    self as represented, AlphaMode, Coefficients, Range,
 };
 use yambaru_color::{Alpha, Target as Destination};
 use yambaru_render::Format;

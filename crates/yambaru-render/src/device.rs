@@ -1,8 +1,10 @@
-use std::{cell::Cell, ffi::CStr};
+use std::cell::Cell;
+use std::ffi::CStr;
 
 use ash::{Entry, ext, khr, vk};
 
-use crate::{Error, Format, dmabuf, pipeline::Pipeline};
+use crate::pipeline::Pipeline;
+use crate::{Error, Format, dmabuf};
 
 /// Major and minor of the requested DRM primary or render node.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

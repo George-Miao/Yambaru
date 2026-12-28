@@ -1,15 +1,12 @@
 use std::io;
 
-use smithay::{
-    backend::{input::Axis, renderer::pixman::PixmanRenderer},
-    input::{
-        keyboard::{KeyboardTarget, ModifiersState, SerializedMods},
-        pointer::AxisFrame,
-    },
-    output::{Mode, Output},
-    reexports::pixman::{FormatCode, Image},
-    utils::SERIAL_COUNTER,
-};
+use smithay::backend::input::Axis;
+use smithay::backend::renderer::pixman::PixmanRenderer;
+use smithay::input::keyboard::{KeyboardTarget, ModifiersState, SerializedMods};
+use smithay::input::pointer::AxisFrame;
+use smithay::output::{Mode, Output};
+use smithay::reexports::pixman::{FormatCode, Image};
+use smithay::utils::SERIAL_COUNTER;
 
 use super::State;
 use crate::nested::{Event, Host};

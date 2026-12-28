@@ -1,8 +1,10 @@
-use std::{cell::RefCell, collections::VecDeque};
+use std::cell::RefCell;
+use std::collections::VecDeque;
 
 use futures_channel::oneshot;
 
-use crate::{Command, Failure, Handle, Outcome, Reply, Request, Source, native::Report};
+use crate::native::Report;
+use crate::{Command, Failure, Handle, Outcome, Reply, Request, Source};
 
 pub(super) struct Inbox<'a> {
     handle: &'a Handle,

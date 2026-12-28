@@ -1,11 +1,9 @@
-use std::{
-    cell::RefCell,
-    ffi::OsString,
-    io::{self, Write},
-    os::fd::{AsRawFd, OwnedFd, RawFd},
-    path::Path,
-    rc::Rc,
-};
+use std::cell::RefCell;
+use std::ffi::OsString;
+use std::io::{self, Write};
+use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+use std::path::Path;
+use std::rc::Rc;
 
 use input::LibinputInterface;
 use rustix::ioctl::{Getter, Opcode, ioctl, opcode};

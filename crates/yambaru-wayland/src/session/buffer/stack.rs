@@ -2,13 +2,15 @@
 //! drawable tree must keep the previous order, membership and positions until
 //! that parent's transaction publishes, independently of desynchronized pixels.
 
-use smithay::{
-    utils::{Logical, Point},
-    wayland::compositor::{SurfaceData, TraversalAction, with_states, with_surface_tree_downward},
+use smithay::utils::{Logical, Point};
+use smithay::wayland::compositor::{
+    SurfaceData, TraversalAction, with_states, with_surface_tree_downward,
 };
-use wayland_server::{Resource, Weak, protocol::wl_surface::WlSurface};
+use wayland_server::protocol::wl_surface::WlSurface;
+use wayland_server::{Resource, Weak};
 
-use super::{super::subsurface, Local};
+use super::super::subsurface;
+use super::Local;
 
 struct Member {
     surface: Weak<WlSurface>,

@@ -3,26 +3,19 @@
 mod buffers;
 mod input;
 
-use std::{
-    env, io,
-    path::PathBuf,
-    task::{Context, Poll},
-};
+use std::path::PathBuf;
+use std::task::{Context, Poll};
+use std::{env, io};
 
 use compio::runtime::fd::PollFd;
 use rustix::net::{self, AddressFamily, SocketAddrUnix, SocketFlags, SocketType};
-use wayland_client::{
-    Connection, Dispatch, EventQueue, QueueHandle,
-    backend::WaylandError,
-    delegate_noop,
-    protocol::{wl_callback, wl_compositor, wl_registry, wl_shm, wl_surface},
-};
+use wayland_client::backend::WaylandError;
+use wayland_client::protocol::{wl_callback, wl_compositor, wl_registry, wl_shm, wl_surface};
+use wayland_client::{Connection, Dispatch, EventQueue, QueueHandle, delegate_noop};
 use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
 
-use self::{
-    buffers::{Buffers, Size},
-    input::Seat,
-};
+use self::buffers::{Buffers, Size};
+use self::input::Seat;
 
 pub(crate) struct Host {
     connection: PollFd<Connection>,

@@ -1,18 +1,16 @@
 //! Guest only: the client may inspect the controller, never complete a flip.
 
-use std::{
-    collections::{BTreeMap, VecDeque},
-    env, fs, io,
-    path::Path,
-    sync::mpsc,
-    thread,
-    time::Duration,
-};
+use std::collections::{BTreeMap, VecDeque};
+use std::path::Path;
+use std::sync::mpsc;
+use std::time::Duration;
+use std::{env, fs, io, thread};
 
 use yambaru::{Driver, next};
 use yambaru_render::{Renderer, Target};
+use yambaru_wayland::native::Config;
 use yambaru_wayland::{
-    Encoding, GraphicsConfig, OutputConfig, Session, SignalFailure, SignalPolicy, native::Config,
+    Encoding, GraphicsConfig, OutputConfig, Session, SignalFailure, SignalPolicy,
 };
 
 const SOCKET: &str = "yambaru-0";

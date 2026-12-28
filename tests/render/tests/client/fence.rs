@@ -1,9 +1,6 @@
-use std::{
-    env,
-    fs::File,
-    io,
-    os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd},
-};
+use std::fs::File;
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
+use std::{env, io};
 
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 

@@ -1,22 +1,18 @@
-use std::{
-    env,
-    fs::{self, Permissions},
-    os::unix::fs::PermissionsExt,
-    path::Path,
-    process::Command,
-    sync::mpsc,
-    thread,
-    time::{Duration, Instant},
-};
+use std::fs::{self, Permissions};
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+use std::process::Command;
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+use std::{env, thread};
 
-use rustix::{
-    event::{PollFd, PollFlags, Timespec, poll},
-    process::{Pid, PidfdFlags, pidfd_open},
-    time::{ClockId, clock_gettime},
-};
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
+use rustix::process::{Pid, PidfdFlags, pidfd_open};
+use rustix::time::{ClockId, clock_gettime};
 use yambaru::{Driver, next};
 use yambaru_color::{Kind, Target as Display};
-use yambaru_render::{Target, effects::Program};
+use yambaru_render::Target;
+use yambaru_render::effects::Program;
 use yambaru_wayland::{FrameMetrics, GraphicsConfig, Session, TestInput};
 
 use super::client::TIMEOUT;

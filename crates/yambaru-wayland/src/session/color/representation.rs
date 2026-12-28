@@ -1,11 +1,11 @@
 use smithay::wayland::compositor::with_states;
-use wayland_protocols::wp::color_representation::v1::server::{
-    wp_color_representation_manager_v1 as manager,
-    wp_color_representation_surface_v1::{AlphaMode, Coefficients, Error, Range, Request},
+use wayland_protocols::wp::color_representation::v1::server::wp_color_representation_manager_v1 as manager;
+use wayland_protocols::wp::color_representation::v1::server::wp_color_representation_surface_v1::{
+    AlphaMode, Coefficients, Error, Range, Request,
 };
+use wayland_server::protocol::wl_surface::WlSurface;
 use wayland_server::{
     Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, Resource, WEnum, Weak,
-    protocol::wl_surface::WlSurface,
 };
 use yambaru_color::Alpha;
 

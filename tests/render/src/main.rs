@@ -1,4 +1,6 @@
-use std::{env, io, path::Path, process::ExitCode};
+use std::path::Path;
+use std::process::ExitCode;
+use std::{env, io};
 
 #[path = "../tests/client/mod.rs"]
 pub mod client;

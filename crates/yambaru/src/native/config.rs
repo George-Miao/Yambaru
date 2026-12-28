@@ -1,28 +1,21 @@
-use std::{
-    collections::BTreeMap,
-    io,
-    num::NonZeroU32,
-    os::unix::fs::MetadataExt,
-    path::{Path, PathBuf},
-};
+use std::collections::BTreeMap;
+use std::io;
+use std::num::NonZeroU32;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
 
-use compio::{
-    buf::BufResult,
-    fs::{self, OpenOptions},
-    io::AsyncReadAtExt,
-    runtime::{fd::PollFd, spawn_blocking},
-};
-use nix::sys::{
-    signal::{SIGHUP, SigSet},
-    signalfd::{SfdFlags, SignalFd},
-};
+use compio::buf::BufResult;
+use compio::fs::{self, OpenOptions};
+use compio::io::AsyncReadAtExt;
+use compio::runtime::fd::PollFd;
+use compio::runtime::spawn_blocking;
+use nix::sys::signal::{SIGHUP, SigSet};
+use nix::sys::signalfd::{SfdFlags, SignalFd};
 use serde::Deserialize;
 use yambaru_kms::SignalPolicy;
 use yambaru_render::effects::Program;
-use yambaru_wayland::{
-    GraphicsConfig, OutputConfig,
-    native::{Config, Profile},
-};
+use yambaru_wayland::native::{Config, Profile};
+use yambaru_wayland::{GraphicsConfig, OutputConfig};
 
 const LIMIT: u64 = 64 * 1024;
 

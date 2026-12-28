@@ -1,22 +1,18 @@
-use std::{
-    ffi::OsStr,
-    io,
-    os::fd::OwnedFd,
-    path::Path,
-    sync::atomic::{AtomicU64, Ordering},
-    task::{Context, Poll},
-};
+use std::ffi::OsStr;
+use std::io;
+use std::os::fd::OwnedFd;
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::task::{Context, Poll};
 
 use compio::runtime::fd::PollFd;
 use libseat::SeatEvent;
 use udev::{EventType, MonitorBuilder, MonitorSocket};
 
-use crate::{
-    Encoding, FlipStamp, SignalPolicy, SignalState, card,
-    heads::Heads,
-    scanout::Scanout,
-    seat::{Devices, Seat},
-};
+use crate::heads::Heads;
+use crate::scanout::Scanout;
+use crate::seat::{Devices, Seat};
+use crate::{Encoding, FlipStamp, SignalPolicy, SignalState, card};
 
 /// One live modeset. Pair the generation with the session epoch outside the
 /// process.

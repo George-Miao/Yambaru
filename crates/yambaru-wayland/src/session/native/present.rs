@@ -1,10 +1,8 @@
 use std::io;
 
-use smithay::{
-    backend::renderer::pixman::PixmanRenderer,
-    output::Output,
-    reexports::pixman::{FormatCode, Image},
-};
+use smithay::backend::renderer::pixman::PixmanRenderer;
+use smithay::output::Output;
+use smithay::reexports::pixman::{FormatCode, Image};
 
 use super::State;
 

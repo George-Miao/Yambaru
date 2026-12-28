@@ -1,16 +1,13 @@
-use std::{
-    fs::{self, Permissions},
-    io::{BufRead, BufReader, Write},
-    os::unix::{fs::PermissionsExt, net::UnixStream},
-    path::Path,
-    process::{Child, Command, Stdio},
-    time::Duration,
-};
+use std::fs::{self, Permissions};
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixStream;
+use std::path::Path;
+use std::process::{Child, Command, Stdio};
+use std::time::Duration;
 
-use nix::{
-    sys::signal::{SIGINT, SIGTERM, Signal, kill},
-    unistd::Pid,
-};
+use nix::sys::signal::{SIGINT, SIGTERM, Signal, kill};
+use nix::unistd::Pid;
 use rustix::event::{PollFd, PollFlags, poll};
 
 struct Session(Child);

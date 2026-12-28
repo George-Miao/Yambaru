@@ -1,33 +1,28 @@
-use std::{
-    future::poll_fn,
-    io::Write,
-    os::{fd::AsFd, unix::net::UnixStream},
-    task::Poll,
-    time::Duration,
-};
+use std::future::poll_fn;
+use std::io::Write;
+use std::os::fd::AsFd;
+use std::os::unix::net::UnixStream;
+use std::task::Poll;
+use std::time::Duration;
 
-use compio::{
-    runtime::Runtime,
-    time::{timeout, timeout_at},
+use compio::runtime::Runtime;
+use compio::time::{timeout, timeout_at};
+use wayland_client::protocol::{
+    wl_buffer, wl_callback, wl_compositor, wl_output, wl_region, wl_registry, wl_shm, wl_shm_pool,
+    wl_subcompositor, wl_subsurface, wl_surface,
 };
-use wayland_client::{
-    Connection, Dispatch, EventQueue, Proxy, QueueHandle, delegate_noop,
-    protocol::{
-        wl_buffer, wl_callback, wl_compositor, wl_output, wl_region, wl_registry, wl_shm,
-        wl_shm_pool, wl_subcompositor, wl_subsurface, wl_surface,
-    },
+use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, delegate_noop};
+use wayland_protocols::wp::color_management::v1::client::{
+    wp_color_management_surface_feedback_v1 as preferred, wp_color_manager_v1 as manager,
 };
-use wayland_protocols::wp::{
-    color_management::v1::client::{
-        wp_color_management_surface_feedback_v1 as preferred, wp_color_manager_v1 as manager,
-    },
-    presentation_time::client::{wp_presentation, wp_presentation_feedback},
-    viewporter::client::{wp_viewport, wp_viewporter},
-};
+use wayland_protocols::wp::presentation_time::client::{wp_presentation, wp_presentation_feedback};
+use wayland_protocols::wp::viewporter::client::{wp_viewport, wp_viewporter};
 use wayland_server::ListeningSocket;
 use yambaru_render::{Renderer, Target};
 
-use super::super::{Session, TestInput, any_ready, presentation::Wake, tests::attach};
+use super::super::presentation::Wake;
+use super::super::tests::attach;
+use super::super::{Session, TestInput, any_ready};
 
 mod export;
 

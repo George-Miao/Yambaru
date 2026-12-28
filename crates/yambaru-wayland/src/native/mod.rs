@@ -7,21 +7,17 @@ mod seat;
 #[cfg(test)]
 mod tests;
 
-use std::{
-    cell::RefCell,
-    io,
-    os::fd::{AsFd, OwnedFd},
-    path::Path,
-    rc::Rc,
-    task::{Context, Poll},
-};
+use std::cell::RefCell;
+use std::io;
+use std::os::fd::{AsFd, OwnedFd};
+use std::path::Path;
+use std::rc::Rc;
+use std::task::{Context, Poll};
 
 use compio::runtime::fd::PollFd;
 use devices::{Binding, Change, Nodes, Restricted};
-use input::{
-    Device, Event as InputEvent, Libinput,
-    event::{DeviceEvent, EventTrait},
-};
+use input::event::{DeviceEvent, EventTrait};
+use input::{Device, Event as InputEvent, Libinput};
 use pad::Touchpad;
 pub use pad::{Acceleration, Config, Pad, Profile, ResolutionSource};
 use rustix::time::{ClockId, clock_gettime};

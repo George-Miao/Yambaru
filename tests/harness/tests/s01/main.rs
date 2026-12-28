@@ -1,7 +1,5 @@
-use std::{
-    env,
-    process::{Child, Command},
-};
+use std::env;
+use std::process::{Child, Command};
 
 use rustix::io::Errno;
 use support::{DISPLAY, IPC, Input, TIMEOUT, isolated, session};

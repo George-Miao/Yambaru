@@ -1,30 +1,23 @@
 use std::io;
 
-use smithay::{
-    backend::renderer::{
-        Bind, Color32F, Frame, Renderer,
-        element::{
-            Element, Id, Kind,
-            surface::{WaylandSurfaceRenderElement, render_elements_from_surface_tree},
-        },
-        pixman::{PixmanError, PixmanRenderer},
-        utils::draw_render_elements,
-    },
-    desktop::utils::send_frames_surface_tree,
-    input::pointer::{CursorImageStatus, CursorImageSurfaceData},
-    output::{Mode, Output, PhysicalProperties, Scale, Subpixel},
-    reexports::{
-        pixman::{FormatCode, Image},
-        wayland_server::backend::GlobalId,
-    },
-    utils::{Logical, Physical, Point, Rectangle, Transform},
-    wayland::{
-        compositor::{send_surface_state, with_states},
-        fractional_scale::with_fractional_scale,
-    },
+use smithay::backend::renderer::element::surface::{
+    WaylandSurfaceRenderElement, render_elements_from_surface_tree,
 };
+use smithay::backend::renderer::element::{Element, Id, Kind};
+use smithay::backend::renderer::pixman::{PixmanError, PixmanRenderer};
+use smithay::backend::renderer::utils::draw_render_elements;
+use smithay::backend::renderer::{Bind, Color32F, Frame, Renderer};
+use smithay::desktop::utils::send_frames_surface_tree;
+use smithay::input::pointer::{CursorImageStatus, CursorImageSurfaceData};
+use smithay::output::{Mode, Output, PhysicalProperties, Scale, Subpixel};
+use smithay::reexports::pixman::{FormatCode, Image};
+use smithay::reexports::wayland_server::backend::GlobalId;
+use smithay::utils::{Logical, Physical, Point, Rectangle, Transform};
+use smithay::wayland::compositor::{send_surface_state, with_states};
+use smithay::wayland::fractional_scale::with_fractional_scale;
 
-use super::{State, scene::Layer};
+use super::State;
+use super::scene::Layer;
 
 pub(super) struct DrawnOverlays {
     elements: [Vec<WaylandSurfaceRenderElement<PixmanRenderer>>; 2],

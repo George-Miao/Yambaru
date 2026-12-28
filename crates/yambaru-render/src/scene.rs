@@ -1,4 +1,5 @@
-use std::{fmt, io, time::Instant};
+use std::time::Instant;
+use std::{fmt, io};
 
 use ash::vk;
 use yambaru_color::{Color, Kind, Target as Output};

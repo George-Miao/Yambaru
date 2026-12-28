@@ -1,11 +1,7 @@
-use std::{
-    fs::{self, Permissions},
-    io::ErrorKind,
-    os::unix::{
-        fs::{MetadataExt, PermissionsExt, symlink},
-        net::UnixListener,
-    },
-};
+use std::fs::{self, Permissions};
+use std::io::ErrorKind;
+use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+use std::os::unix::net::UnixListener;
 
 use compio::runtime::Runtime;
 use yambaru_ipc::Server;

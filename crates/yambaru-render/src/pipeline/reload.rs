@@ -1,19 +1,15 @@
-use std::{
-    cell::Cell,
-    fs::{self, File},
-    io::Write,
-    rc::Rc,
-    thread,
-    time::{Duration, Instant},
-};
+use std::cell::Cell;
+use std::fs::{self, File};
+use std::io::Write;
+use std::rc::Rc;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use ash::vk;
 use yambaru_color::Target as Output;
 
-use crate::{
-    Error, Plan, Renderer, Target,
-    effects::{Panel, Program},
-};
+use crate::effects::{Panel, Program};
+use crate::{Error, Plan, Renderer, Target};
 
 thread_local! {
     static FORWARD: Cell<Option<vk::PFN_vkCreateGraphicsPipelines>> = const { Cell::new(None) };

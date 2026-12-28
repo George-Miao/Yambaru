@@ -1,15 +1,11 @@
-use std::{
-    io,
-    path::{Path, PathBuf},
-};
+use std::io;
+use std::path::{Path, PathBuf};
 
 use compio::net::UnixStream;
 
-use crate::{
-    Command, Outcome, Reply, Request, Snapshot, VERSION,
-    endpoint::peer,
-    protocol::{receive, send},
-};
+use crate::endpoint::peer;
+use crate::protocol::{receive, send};
+use crate::{Command, Outcome, Reply, Request, Snapshot, VERSION};
 
 /// Replies to a single request. A subscription owns a dedicated connection.
 #[derive(Debug)]
@@ -120,9 +116,12 @@ async fn connect(path: &Path, request: Request) -> io::Result<UnixStream> {
 
 #[cfg(test)]
 mod tests {
-    use std::{fs::Permissions, os::unix::fs::PermissionsExt, time::Duration};
+    use std::fs::Permissions;
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::Duration;
 
-    use compio::{runtime::Runtime, time::timeout};
+    use compio::runtime::Runtime;
+    use compio::time::timeout;
     use futures_channel::oneshot;
     use futures_util::future::join;
 

@@ -1,9 +1,8 @@
-use std::{env, fs, path::PathBuf};
+use std::path::PathBuf;
+use std::{env, fs};
 
-use naga::{
-    back::spv,
-    valid::{Capabilities, ValidationFlags, Validator},
-};
+use naga::back::spv;
+use naga::valid::{Capabilities, ValidationFlags, Validator};
 
 fn main() {
     println!("cargo:rerun-if-changed=src/compose.wgsl");

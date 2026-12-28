@@ -2,17 +2,16 @@
 //! All codes below are independent neutral anchors, not the renderer's
 //! transform.
 
-use std::{path::Path, time::Instant};
+use std::path::Path;
+use std::time::Instant;
 
 use yambaru_color::{Kind, Target as Display};
 use yambaru_render::Target;
 use yambaru_wayland::TestInput::{Position, RemoveOutput};
 
-use super::{
-    Window,
-    client::{Client, Event, TIMEOUT},
-    host::Host,
-};
+use super::Window;
+use super::client::{Client, Event, TIMEOUT};
+use super::host::Host;
 
 const VIDEO: &str = "org.example.Video";
 type Point = (usize, usize);

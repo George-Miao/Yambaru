@@ -1,12 +1,16 @@
 use std::sync::Mutex;
 
-use wayland_protocols::wp::color_management::v1::server::{
-    wp_color_manager_v1::{Primaries, TransferFunction as Transfer},
-    wp_image_description_creator_params_v1::{
-        Error, Request, WpImageDescriptionCreatorParamsV1 as Creator,
-    },
-    wp_image_description_info_v1::{self as info, WpImageDescriptionInfoV1 as Information},
-    wp_image_description_v1::{self as image, Cause, WpImageDescriptionV1 as ResourceImage},
+use wayland_protocols::wp::color_management::v1::server::wp_color_manager_v1::{
+    Primaries, TransferFunction as Transfer,
+};
+use wayland_protocols::wp::color_management::v1::server::wp_image_description_creator_params_v1::{
+    Error, Request, WpImageDescriptionCreatorParamsV1 as Creator,
+};
+use wayland_protocols::wp::color_management::v1::server::wp_image_description_info_v1::{
+    self as info, WpImageDescriptionInfoV1 as Information,
+};
+use wayland_protocols::wp::color_management::v1::server::wp_image_description_v1::{
+    self as image, Cause, WpImageDescriptionV1 as ResourceImage,
 };
 use wayland_server::{Client, DataInit, Dispatch, DisplayHandle, New, Resource, WEnum};
 use yambaru_color::{Color, Encoding, Kind, Target};

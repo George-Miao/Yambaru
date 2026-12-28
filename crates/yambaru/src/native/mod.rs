@@ -2,19 +2,18 @@ mod config;
 mod export;
 mod report;
 
-use std::{
-    cell::{Cell, RefCell},
-    future::{pending, poll_fn},
-    io,
-    pin::pin,
-    task::Poll,
-};
+use std::cell::{Cell, RefCell};
+use std::future::{pending, poll_fn};
+use std::io;
+use std::pin::pin;
+use std::task::Poll;
 
 pub(super) use config::Source;
 use futures_lite::future::or;
 use yambaru::next;
 use yambaru_ipc::Server;
-use yambaru_wayland::{Session, native::Config};
+use yambaru_wayland::Session;
+use yambaru_wayland::native::Config;
 
 pub(super) async fn run(
     socket: &str,

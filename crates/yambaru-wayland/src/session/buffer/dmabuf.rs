@@ -1,23 +1,19 @@
 //! Advertise only explicit single-plane linear RGB. Keep the supplied plane
 //! index, modifier and flags intact until validated, including on create_immed.
 
-use std::{
-    os::fd::{AsFd, OwnedFd},
-    sync::Mutex,
-};
+use std::os::fd::{AsFd, OwnedFd};
+use std::sync::Mutex;
 
 use smithay::backend::allocator::Fourcc;
-use wayland_protocols::wp::linux_dmabuf::zv1::server::{
-    zwp_linux_buffer_params_v1::{Error, Request, ZwpLinuxBufferParamsV1 as Params},
-    zwp_linux_dmabuf_v1::{self, ZwpLinuxDmabufV1 as Factory},
+use wayland_protocols::wp::linux_dmabuf::zv1::server::zwp_linux_buffer_params_v1::{
+    Error, Request, ZwpLinuxBufferParamsV1 as Params,
 };
-use wayland_server::{
-    Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, Resource,
-    protocol::{
-        wl_buffer::{self, WlBuffer},
-        wl_shm,
-    },
+use wayland_protocols::wp::linux_dmabuf::zv1::server::zwp_linux_dmabuf_v1::{
+    self, ZwpLinuxDmabufV1 as Factory,
 };
+use wayland_server::protocol::wl_buffer::{self, WlBuffer};
+use wayland_server::protocol::wl_shm;
+use wayland_server::{Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, Resource};
 use yambaru_render::{Format, Layout, Renderer};
 
 use super::State;

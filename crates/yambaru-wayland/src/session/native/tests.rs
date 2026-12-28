@@ -1,15 +1,12 @@
 use std::io;
 
-use wayland_client::{
-    Connection, Dispatch, EventQueue, Proxy, QueueHandle,
-    protocol::{wl_callback, wl_surface},
-};
+use wayland_client::protocol::{wl_callback, wl_surface};
+use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle};
 use wayland_server::ListeningSocket;
 
-use super::{
-    super::{Target, TestInput, tests::attach},
-    Session,
-};
+use super::super::tests::attach;
+use super::super::{Target, TestInput};
+use super::Session;
 use crate::native::Event;
 
 mod icon;

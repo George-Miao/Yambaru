@@ -1,26 +1,22 @@
 //! A controller owns at most one immutable submission per output. Only the
 //! owner of a confirmed flip can publish that output's geometry or callbacks.
 
-use std::{
-    future::poll_fn,
-    io,
-    os::fd::OwnedFd,
-    rc::Rc,
-    sync::atomic::{AtomicU64, Ordering},
-    task::{Context, Poll},
-    time::{Duration, Instant},
-};
+use std::future::poll_fn;
+use std::io;
+use std::os::fd::OwnedFd;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
 
 use compio::time::timeout_at;
 use smithay::output::Output;
 use yambaru_color::Target as Destination;
 use yambaru_render::{Error, Format, Layout, Renderer, Target, Texture, lease};
 
-use super::{
-    Session, State, buffer, color,
-    native::Native,
-    presentation::{self, Queue, Stamp},
-};
+use super::native::Native;
+use super::presentation::{self, Queue, Stamp};
+use super::{Session, State, buffer, color};
 
 mod export;
 mod membership;

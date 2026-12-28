@@ -4,7 +4,8 @@ use drm::control::{AtomicCommitFlags as Flags, Device, ResourceHandle, property}
 use drm_ffi::drm_mode_atomic as Atomic;
 use rustix::ioctl::{Opcode, Updater, ioctl, opcode};
 
-use crate::{SignalFailure, card::Card};
+use crate::SignalFailure;
+use crate::card::Card;
 
 /// drm-rs zeros user_data on atomic commits. Preserve a caller-owned cookie
 /// for both complete signal transactions and ordinary one-plane flips.

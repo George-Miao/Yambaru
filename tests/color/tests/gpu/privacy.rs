@@ -1,4 +1,5 @@
-use std::{array::from_fn, f32::consts::FRAC_PI_2};
+use std::array::from_fn;
+use std::f32::consts::FRAC_PI_2;
 
 use yambaru_render::effects::Panel;
 

@@ -3,7 +3,9 @@ pub mod client;
 mod color;
 mod host;
 
-use std::{env, path::Path, time::Instant};
+use std::env;
+use std::path::Path;
+use std::time::Instant;
 
 use client::{Buffer, Client, Event};
 use host::{Host, Stamp};

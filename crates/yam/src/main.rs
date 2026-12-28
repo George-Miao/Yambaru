@@ -1,7 +1,5 @@
-use std::{
-    io::{self, Write},
-    process::ExitCode,
-};
+use std::io::{self, Write};
+use std::process::ExitCode;
 
 use clap::Parser;
 use compio::runtime::Runtime;

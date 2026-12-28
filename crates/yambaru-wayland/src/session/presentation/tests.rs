@@ -1,19 +1,16 @@
-use std::{
-    cell::Cell,
-    future::poll_fn,
-    io::{self, Write},
-    os::unix::net::UnixStream,
-    rc::Rc,
-    time::{Duration, Instant},
-};
+use std::cell::Cell;
+use std::future::poll_fn;
+use std::io::{self, Write};
+use std::os::unix::net::UnixStream;
+use std::rc::Rc;
+use std::time::{Duration, Instant};
 
-use compio::{runtime::Runtime, time::timeout};
+use compio::runtime::Runtime;
+use compio::time::timeout;
 use protocol::{Event, Peer};
 use wayland_protocols::wp::presentation_time::server::wp_presentation_feedback::Kind;
-use yambaru_render::{
-    Draw, Format, Layout, Plan, Renderer, Target,
-    lease::{Commit, Lease, Output},
-};
+use yambaru_render::lease::{Commit, Lease, Output};
+use yambaru_render::{Draw, Format, Layout, Plan, Renderer, Target};
 
 use super::{Feedback, Queue, Stamp, Wake};
 use crate::session::TestInput;

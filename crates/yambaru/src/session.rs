@@ -1,4 +1,5 @@
-use std::{future::pending, io};
+use std::future::pending;
+use std::io;
 
 use futures_lite::future::or;
 use yambaru_ipc::Server;

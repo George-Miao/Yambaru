@@ -1,9 +1,7 @@
-use std::{
-    cell::OnceCell,
-    io,
-    os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd},
-    rc::Rc,
-};
+use std::cell::OnceCell;
+use std::io;
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
+use std::rc::Rc;
 
 use drm_ffi::syncobj;
 

@@ -1,38 +1,30 @@
 use std::cell::Cell;
 
-use smithay::{
-    delegate_fractional_scale, delegate_output, delegate_shm, delegate_viewporter,
-    desktop::{
-        PopupKeyboardGrab, PopupKind, PopupPointerGrab, PopupUngrabStrategy, Window,
-        find_popup_root_surface, get_popup_toplevel_coords,
-    },
-    input::{
-        Seat,
-        pointer::{CursorImageStatus, Focus},
-    },
-    reexports::{
-        wayland_protocols::xdg::shell::server::xdg_toplevel::ResizeEdge,
-        wayland_server::{
-            Client, Resource,
-            protocol::{wl_buffer::WlBuffer, wl_seat::WlSeat, wl_surface::WlSurface},
-        },
-    },
-    utils::{Logical, Point, Rectangle, SERIAL_COUNTER, Serial, Transform},
-    wayland::{
-        buffer::BufferHandler,
-        compositor::{
-            CompositorClientState, CompositorHandler, CompositorState, get_parent,
-            is_sync_subsurface, send_surface_state, with_states,
-        },
-        fractional_scale::{FractionalScaleHandler, with_fractional_scale},
-        output::OutputHandler,
-        shell::xdg::{
-            Configure, PopupSurface, PositionerState, ToplevelSurface, XdgShellHandler,
-            XdgShellState, XdgToplevelSurfaceData,
-        },
-        shm::{ShmHandler, ShmState},
-    },
+use smithay::desktop::{
+    PopupKeyboardGrab, PopupKind, PopupPointerGrab, PopupUngrabStrategy, Window,
+    find_popup_root_surface, get_popup_toplevel_coords,
 };
+use smithay::input::Seat;
+use smithay::input::pointer::{CursorImageStatus, Focus};
+use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::ResizeEdge;
+use smithay::reexports::wayland_server::protocol::wl_buffer::WlBuffer;
+use smithay::reexports::wayland_server::protocol::wl_seat::WlSeat;
+use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
+use smithay::reexports::wayland_server::{Client, Resource};
+use smithay::utils::{Logical, Point, Rectangle, SERIAL_COUNTER, Serial, Transform};
+use smithay::wayland::buffer::BufferHandler;
+use smithay::wayland::compositor::{
+    CompositorClientState, CompositorHandler, CompositorState, get_parent, is_sync_subsurface,
+    send_surface_state, with_states,
+};
+use smithay::wayland::fractional_scale::{FractionalScaleHandler, with_fractional_scale};
+use smithay::wayland::output::OutputHandler;
+use smithay::wayland::shell::xdg::{
+    Configure, PopupSurface, PositionerState, ToplevelSurface, XdgShellHandler, XdgShellState,
+    XdgToplevelSurfaceData,
+};
+use smithay::wayland::shm::{ShmHandler, ShmState};
+use smithay::{delegate_fractional_scale, delegate_output, delegate_shm, delegate_viewporter};
 
 pub(super) use super::buffer::mapped;
 use super::{State, buffer, configure, server, subsurface};

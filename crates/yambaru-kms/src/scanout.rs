@@ -1,17 +1,16 @@
-use std::{io, os::fd::AsFd, rc::Rc};
+use std::io;
+use std::os::fd::AsFd;
+use std::rc::Rc;
 
-use drm::{
-    buffer::{Buffer, DrmFourcc},
-    control::{Device, PageFlipEvent, crtc, dumbbuffer::DumbBuffer, framebuffer, from_u32},
-};
+use drm::buffer::{Buffer, DrmFourcc};
+use drm::control::dumbbuffer::DumbBuffer;
+use drm::control::{Device, PageFlipEvent, crtc, framebuffer, from_u32};
 
-use crate::{
-    Encoding, Event, Output, OutputId, SignalFailure, SignalPolicy, SignalState,
-    card::{Card, Link, Nodes, refresh},
-    modeset::{Modeset, Route},
-    signal::Signal,
-    stamp::Counter,
-};
+use crate::card::{Card, Link, Nodes, refresh};
+use crate::modeset::{Modeset, Route};
+use crate::signal::Signal;
+use crate::stamp::Counter;
+use crate::{Encoding, Event, Output, OutputId, SignalFailure, SignalPolicy, SignalState};
 
 #[cfg(test)]
 mod transaction;
@@ -353,7 +352,8 @@ impl Drop for Scanout {
 mod tests {
     use std::time::Duration;
 
-    use drm::control::{connector::Interface, from_u32};
+    use drm::control::connector::Interface;
+    use drm::control::from_u32;
 
     use super::*;
 

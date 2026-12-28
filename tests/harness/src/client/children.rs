@@ -1,9 +1,7 @@
 use std::io;
 
-use wayland_client::{
-    Connection, Dispatch, QueueHandle, delegate_noop,
-    protocol::{wl_subcompositor, wl_subsurface, wl_surface},
-};
+use wayland_client::protocol::{wl_subcompositor, wl_subsurface, wl_surface};
+use wayland_client::{Connection, Dispatch, QueueHandle, delegate_noop};
 use wayland_protocols::xdg::shell::client::{xdg_popup, xdg_positioner, xdg_surface};
 
 use super::{Buffer, ClientEvent, Surface, Window, XdgClient};

@@ -1,11 +1,9 @@
 use ash::vk;
 use yambaru_color::{Kind, Target};
 
-use crate::{
-    Draw, Error, Plan,
-    effects::{self, Panel},
-    scene::{Destination, clip},
-};
+use crate::effects::{self, Panel};
+use crate::scene::{Destination, clip};
+use crate::{Draw, Error, Plan};
 
 /// Privacy is resolved once, before inspecting, retaining or recording any
 /// source. A redacted placement has geometry but no texture or metadata.

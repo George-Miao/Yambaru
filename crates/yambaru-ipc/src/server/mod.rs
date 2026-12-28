@@ -3,22 +3,26 @@ mod inbox;
 #[cfg(test)]
 mod tests;
 
-use std::{cell::Cell, future::poll_fn, io, path::Path, pin::pin, task::Poll, time::Duration};
+use std::cell::Cell;
+use std::future::poll_fn;
+use std::io;
+use std::path::Path;
+use std::pin::pin;
+use std::task::Poll;
+use std::time::Duration;
 
-use compio::{io::AsyncReadExt, net::UnixStream, runtime::CancelToken, time::timeout};
-use futures_util::{
-    StreamExt, TryStreamExt,
-    future::{Either, select},
-    stream,
-};
+use compio::io::AsyncReadExt;
+use compio::net::UnixStream;
+use compio::runtime::CancelToken;
+use compio::time::timeout;
+use futures_util::future::{Either, select};
+use futures_util::{StreamExt, TryStreamExt, stream};
 
 use self::inbox::Inbox;
-use crate::{
-    Command, Failure, Handle, Outcome, Reply, Source,
-    endpoint::{Endpoint, peer, socket_path},
-    native::Report,
-    protocol::{Incoming, incoming, send},
-};
+use crate::endpoint::{Endpoint, peer, socket_path};
+use crate::native::Report;
+use crate::protocol::{Incoming, incoming, send};
+use crate::{Command, Failure, Handle, Outcome, Reply, Source};
 
 const TURN: usize = 16;
 const DEADLINE: Duration = Duration::from_secs(10);

@@ -1,16 +1,12 @@
 use std::cell::Cell;
 
-use smithay::{
-    desktop::Window,
-    reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::{
-        ResizeEdge, State as XdgState,
-    },
-    utils::{Logical, Point, Rectangle, Serial},
-    wayland::{
-        compositor::with_states,
-        shell::xdg::{SurfaceCachedState, XdgToplevelSurfaceData},
-    },
+use smithay::desktop::Window;
+use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::{
+    ResizeEdge, State as XdgState,
 };
+use smithay::utils::{Logical, Point, Rectangle, Serial};
+use smithay::wayland::compositor::with_states;
+use smithay::wayland::shell::xdg::{SurfaceCachedState, XdgToplevelSurfaceData};
 
 use super::State;
 

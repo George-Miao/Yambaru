@@ -1,20 +1,17 @@
 use std::rc::Rc;
 
-use smithay::{
-    backend::renderer::utils::{RendererSurfaceStateUserData, SurfaceView},
-    desktop::Window,
-    utils::{Buffer, Logical, Point, Rectangle, Size, Transform},
-    wayland::{
-        compositor::{
-            SubsurfaceCachedState, SurfaceAttributes, SurfaceData, TraversalAction, with_states,
-        },
-        shell::xdg::SurfaceCachedState,
-        viewporter::{ViewportCachedState, ensure_viewport_valid},
-    },
+use smithay::backend::renderer::utils::{RendererSurfaceStateUserData, SurfaceView};
+use smithay::desktop::Window;
+use smithay::utils::{Buffer, Logical, Point, Rectangle, Size, Transform};
+use smithay::wayland::compositor::{
+    SubsurfaceCachedState, SurfaceAttributes, SurfaceData, TraversalAction, with_states,
 };
+use smithay::wayland::shell::xdg::SurfaceCachedState;
+use smithay::wayland::viewporter::{ViewportCachedState, ensure_viewport_valid};
 use wayland_server::protocol::wl_surface::WlSurface;
 
-use super::{super::subsurface, Local, Sample, Update};
+use super::super::subsurface;
+use super::{Local, Sample, Update};
 
 pub(super) fn offset(data: &SurfaceData) -> Point<i32, Logical> {
     if data.role == Some("subsurface") {

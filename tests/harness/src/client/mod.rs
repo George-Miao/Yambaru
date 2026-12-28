@@ -1,29 +1,23 @@
-use std::{
-    collections::BTreeMap,
-    fs::File,
-    io,
-    os::{fd::AsFd, unix::net::UnixStream},
-    path::Path,
-    time::{Duration, Instant},
-};
+use std::collections::BTreeMap;
+use std::fs::File;
+use std::io;
+use std::os::fd::AsFd;
+use std::os::unix::net::UnixStream;
+use std::path::Path;
+use std::time::{Duration, Instant};
 
-use rustix::{
-    event::{PollFd, PollFlags, Timespec, poll},
-    fs::{MemfdFlags, memfd_create},
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
+use rustix::fs::{MemfdFlags, memfd_create};
+use wayland_client::backend::WaylandError;
+use wayland_client::protocol::{
+    wl_buffer, wl_callback, wl_compositor, wl_display, wl_output, wl_registry, wl_shm, wl_shm_pool,
+    wl_subcompositor, wl_surface,
 };
-use wayland_client::{
-    Connection, Dispatch, EventQueue, Proxy, QueueHandle,
-    backend::WaylandError,
-    delegate_noop,
-    protocol::{
-        wl_buffer, wl_callback, wl_compositor, wl_display, wl_output, wl_registry, wl_shm,
-        wl_shm_pool, wl_subcompositor, wl_surface,
-    },
+use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, delegate_noop};
+use wayland_protocols::wp::fractional_scale::v1::client::{
+    wp_fractional_scale_manager_v1, wp_fractional_scale_v1,
 };
-use wayland_protocols::{
-    wp::fractional_scale::v1::client::{wp_fractional_scale_manager_v1, wp_fractional_scale_v1},
-    xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base},
-};
+use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
 
 mod children;
 mod seat;

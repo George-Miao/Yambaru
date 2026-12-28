@@ -2,27 +2,21 @@
 //! promote it to a window operation or a client data-device drag.
 
 use device::Drag;
-use smithay::{
-    desktop::Window,
-    input::{
-        Seat,
-        pointer::{
-            AxisFrame, ButtonEvent, ClickGrab, Focus, GestureHoldBeginEvent, GestureHoldEndEvent,
-            GesturePinchBeginEvent, GesturePinchEndEvent, GesturePinchUpdateEvent,
-            GestureSwipeBeginEvent, GestureSwipeEndEvent, GestureSwipeUpdateEvent, GrabStartData,
-            MotionEvent, PointerGrab, PointerInnerHandle, RelativeMotionEvent,
-        },
-    },
-    reexports::{
-        wayland_protocols::xdg::shell::server::xdg_toplevel::ResizeEdge,
-        wayland_server::{
-            Resource,
-            protocol::{wl_seat::WlSeat, wl_surface::WlSurface},
-        },
-    },
-    utils::{Logical, Point, SERIAL_COUNTER, Serial},
-    wayland::{compositor::get_parent, shell::xdg::ToplevelSurface},
+use smithay::desktop::Window;
+use smithay::input::Seat;
+use smithay::input::pointer::{
+    AxisFrame, ButtonEvent, ClickGrab, Focus, GestureHoldBeginEvent, GestureHoldEndEvent,
+    GesturePinchBeginEvent, GesturePinchEndEvent, GesturePinchUpdateEvent, GestureSwipeBeginEvent,
+    GestureSwipeEndEvent, GestureSwipeUpdateEvent, GrabStartData, MotionEvent, PointerGrab,
+    PointerInnerHandle, RelativeMotionEvent,
 };
+use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::ResizeEdge;
+use smithay::reexports::wayland_server::Resource;
+use smithay::reexports::wayland_server::protocol::wl_seat::WlSeat;
+use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
+use smithay::utils::{Logical, Point, SERIAL_COUNTER, Serial};
+use smithay::wayland::compositor::get_parent;
+use smithay::wayland::shell::xdg::ToplevelSurface;
 use window::Operation;
 
 use super::{State, shell};

@@ -1,4 +1,5 @@
-use std::{error::Error, fmt};
+use std::error::Error;
+use std::fmt;
 
 // libinput 1.32's MOTION_TIMEOUT includes the last sample at exactly one
 // second.

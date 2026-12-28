@@ -1,11 +1,10 @@
-use std::{
-    ffi::CStr,
-    fs::OpenOptions,
-    io,
-    mem::MaybeUninit,
-    os::{fd::OwnedFd, unix::fs::OpenOptionsExt},
-    path::Path,
-};
+use std::ffi::CStr;
+use std::fs::OpenOptions;
+use std::io;
+use std::mem::MaybeUninit;
+use std::os::fd::OwnedFd;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::Path;
 
 use evdev::AbsoluteAxisCode as Axis;
 use input::{DeviceCapability, Libinput, LibinputInterface, ffi};

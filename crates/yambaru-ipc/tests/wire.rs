@@ -1,12 +1,13 @@
-use std::{fs::Permissions, os::unix::fs::PermissionsExt, path::Path, time::Duration};
+use std::fs::Permissions;
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+use std::time::Duration;
 
-use compio::{
-    driver::{DriverType, ProactorBuilder},
-    io::{AsyncReadExt, AsyncWriteExt},
-    net::UnixStream,
-    runtime::Runtime,
-    time::timeout,
-};
+use compio::driver::{DriverType, ProactorBuilder};
+use compio::io::{AsyncReadExt, AsyncWriteExt};
+use compio::net::UnixStream;
+use compio::runtime::Runtime;
+use compio::time::timeout;
 use futures_channel::oneshot;
 use futures_util::future::join;
 use serde_json::Value;

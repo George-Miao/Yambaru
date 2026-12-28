@@ -1,18 +1,15 @@
 //! Front to back, shared by pixel composition and cursor targeting. A commit
 //! does not replace these bounds until its presentation is confirmed.
 
-use smithay::{
-    desktop::{PopupManager, Space, Window},
-    input::pointer::CursorImageStatus,
-    reexports::wayland_server::{
-        Resource,
-        protocol::{wl_callback::WlCallback, wl_surface::WlSurface},
-    },
-    utils::{Logical, Point, Rectangle},
-    wayland::compositor::{
-        RegionAttributes, SurfaceAttributes, SurfaceData, TraversalAction, with_states,
-        with_surface_tree_downward,
-    },
+use smithay::desktop::{PopupManager, Space, Window};
+use smithay::input::pointer::CursorImageStatus;
+use smithay::reexports::wayland_server::Resource;
+use smithay::reexports::wayland_server::protocol::wl_callback::WlCallback;
+use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
+use smithay::utils::{Logical, Point, Rectangle};
+use smithay::wayland::compositor::{
+    RegionAttributes, SurfaceAttributes, SurfaceData, TraversalAction, with_states,
+    with_surface_tree_downward,
 };
 
 use super::{State, buffer};

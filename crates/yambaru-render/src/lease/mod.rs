@@ -5,12 +5,10 @@
 mod fence;
 mod scanout;
 
-use std::{
-    cell::Cell,
-    fmt, io,
-    os::fd::{AsFd, BorrowedFd, OwnedFd},
-    rc::Rc,
-};
+use std::cell::Cell;
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+use std::rc::Rc;
+use std::{fmt, io};
 
 use fence::Acquire;
 pub use fence::{Point, Timeline};

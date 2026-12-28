@@ -1,23 +1,18 @@
-use smithay::{
-    input::{Seat, pointer::Focus},
-    reexports::wayland_server::{
-        Client, DataInit, Dispatch, DisplayHandle, Resource,
-        backend::ClientId,
-        delegate_dispatch, delegate_global_dispatch,
-        protocol::{
-            wl_data_device::{self, WlDataDevice},
-            wl_data_device_manager::WlDataDeviceManager,
-            wl_data_source::{self, WlDataSource},
-            wl_surface::WlSurface,
-        },
-    },
-    utils::{Logical, Point},
-    wayland::{
-        compositor::{SurfaceAttributes, with_states},
-        selection::data_device::{
-            ClientDndGrabHandler, DataDeviceState, DataDeviceUserData, DataSourceUserData,
-        },
-    },
+use smithay::input::Seat;
+use smithay::input::pointer::Focus;
+use smithay::reexports::wayland_server::backend::ClientId;
+use smithay::reexports::wayland_server::protocol::wl_data_device::{self, WlDataDevice};
+use smithay::reexports::wayland_server::protocol::wl_data_device_manager::WlDataDeviceManager;
+use smithay::reexports::wayland_server::protocol::wl_data_source::{self, WlDataSource};
+use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
+use smithay::reexports::wayland_server::{
+    Client, DataInit, Dispatch, DisplayHandle, Resource, delegate_dispatch,
+    delegate_global_dispatch,
+};
+use smithay::utils::{Logical, Point};
+use smithay::wayland::compositor::{SurfaceAttributes, with_states};
+use smithay::wayland::selection::data_device::{
+    ClientDndGrabHandler, DataDeviceState, DataDeviceUserData, DataSourceUserData,
 };
 
 use super::{Capture, State};

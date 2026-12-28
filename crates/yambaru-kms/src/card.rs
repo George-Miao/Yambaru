@@ -1,22 +1,17 @@
-use std::{
-    ffi::OsStr,
-    io,
-    os::fd::{AsFd, BorrowedFd, OwnedFd},
-    path::{Path, PathBuf},
-    rc::Rc,
-};
+use std::ffi::OsStr;
+use std::io;
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
-use drm::{
-    ClientCapability, Device, DriverCapability,
-    control::{Device as ControlDevice, Mode, ModeFlags, ModeTypeFlags, connector},
-    node::{self, NodeType},
-};
-use rustix::{
-    fs::{Dev, FileType, Mode as FileMode, OFlags, fstat, major, minor, open},
-    io::Errno,
-};
+use drm::control::{Device as ControlDevice, Mode, ModeFlags, ModeTypeFlags, connector};
+use drm::node::{self, NodeType};
+use drm::{ClientCapability, Device, DriverCapability};
+use rustix::fs::{Dev, FileType, Mode as FileMode, OFlags, fstat, major, minor, open};
+use rustix::io::Errno;
 
-use crate::{Devices, Event, heads::Heads};
+use crate::heads::Heads;
+use crate::{Devices, Event};
 
 pub(super) struct Card {
     fd: OwnedFd,

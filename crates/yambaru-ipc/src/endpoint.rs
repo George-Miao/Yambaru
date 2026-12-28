@@ -1,18 +1,12 @@
-use std::{
-    env, fs, io,
-    os::unix::fs::{FileTypeExt, MetadataExt},
-    path::{Path, PathBuf},
-};
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
+use std::path::{Path, PathBuf};
+use std::{env, fs, io};
 
 use compio::net::{UnixListener, UnixStream};
-use rustix::{
-    fs::{Mode, fchmod},
-    net::{
-        self, AddressFamily, SocketAddrUnix, SocketFlags, SocketType, UCred,
-        sockopt::socket_peercred,
-    },
-    process::geteuid,
-};
+use rustix::fs::{Mode, fchmod};
+use rustix::net::sockopt::socket_peercred;
+use rustix::net::{self, AddressFamily, SocketAddrUnix, SocketFlags, SocketType, UCred};
+use rustix::process::geteuid;
 
 /// Resolve the per-session override, or the default socket in XDG_RUNTIME_DIR.
 pub fn socket_path() -> io::Result<PathBuf> {

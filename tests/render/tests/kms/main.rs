@@ -2,12 +2,10 @@
 pub mod client;
 mod host;
 
-use std::{
-    env,
-    fs::File,
-    path::{Path, PathBuf},
-    time::Duration,
-};
+use std::env;
+use std::fs::File;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use client::{Buffer, Client, Event};
 use host::{Host, Output};

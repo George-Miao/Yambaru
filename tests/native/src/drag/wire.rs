@@ -1,13 +1,9 @@
-use wayland_client::{
-    Connection, Dispatch, QueueHandle, delegate_noop, event_created_child,
-    protocol::{
-        wl_data_device::{self, WlDataDevice},
-        wl_data_device_manager::WlDataDeviceManager,
-        wl_data_offer::{self, WlDataOffer},
-        wl_data_source::{self, WlDataSource},
-        wl_registry::{self, WlRegistry},
-    },
-};
+use wayland_client::protocol::wl_data_device::{self, WlDataDevice};
+use wayland_client::protocol::wl_data_device_manager::WlDataDeviceManager;
+use wayland_client::protocol::wl_data_offer::{self, WlDataOffer};
+use wayland_client::protocol::wl_data_source::{self, WlDataSource};
+use wayland_client::protocol::wl_registry::{self, WlRegistry};
+use wayland_client::{Connection, Dispatch, QueueHandle, delegate_noop, event_created_child};
 
 // Drain a single dispatch batch in wire order so transfer failures propagate to
 // the guest driver rather than being lost in infallible Dispatch callbacks.

@@ -1,12 +1,10 @@
 //! Operator workload. No test-input, output configuration or capture requests.
 
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    io::{self, Write},
-    os::fd::{AsFd, BorrowedFd},
-    path::Path,
-    time::{Duration, Instant},
-};
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::{self, Write};
+use std::os::fd::{AsFd, BorrowedFd};
+use std::path::Path;
+use std::time::{Duration, Instant};
 
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use wayland_client::protocol::wl_output::Transform;

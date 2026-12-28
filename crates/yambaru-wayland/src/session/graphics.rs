@@ -1,4 +1,5 @@
-use std::{collections::BTreeMap, io};
+use std::collections::BTreeMap;
+use std::io;
 
 use yambaru_color::Target;
 use yambaru_kms::SignalPolicy;

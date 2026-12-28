@@ -1,9 +1,9 @@
-use std::{fs::File, io, os::unix::fs::FileExt};
+use std::fs::File;
+use std::io;
+use std::os::unix::fs::FileExt;
 
-use wayland_client::{
-    Connection, Dispatch, Proxy, QueueHandle, WEnum,
-    protocol::{wl_keyboard, wl_pointer, wl_registry, wl_seat},
-};
+use wayland_client::protocol::{wl_keyboard, wl_pointer, wl_registry, wl_seat};
+use wayland_client::{Connection, Dispatch, Proxy, QueueHandle, WEnum};
 
 use super::{Event, State};
 

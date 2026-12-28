@@ -1,10 +1,8 @@
-use std::{
-    future::poll_fn,
-    io,
-    os::unix::net::UnixStream,
-    task::{Context, Poll},
-    time::{Duration, Instant},
-};
+use std::future::poll_fn;
+use std::io;
+use std::os::unix::net::UnixStream;
+use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
 
 pub use gpu::Export;
 #[cfg(feature = "test-input")]
@@ -14,23 +12,22 @@ use host::Nested;
 pub use native::{NativeOutput, NativeStatus};
 use render::{Head, VirtualOutput};
 use server::Server;
-use smithay::{
-    backend::renderer::pixman::PixmanRenderer,
-    desktop::{PopupGrab, PopupManager, Space, Window},
-    input::{
-        Seat, SeatState,
-        keyboard::{KeyboardHandle, SerializedMods},
-        pointer::{CursorImageStatus, PointerHandle},
-    },
-    reexports::wayland_server::{DisplayHandle, ListeningSocket},
-    utils::{Logical, Point},
-    wayland::{
-        compositor::CompositorState, fractional_scale::FractionalScaleManagerState,
-        output::OutputManagerState, pointer_constraints::PointerConstraintsState,
-        relative_pointer::RelativePointerManagerState, selection::data_device::DataDeviceState,
-        shell::xdg::XdgShellState, shm::ShmState, viewporter::ViewporterState,
-    },
-};
+use smithay::backend::renderer::pixman::PixmanRenderer;
+use smithay::desktop::{PopupGrab, PopupManager, Space, Window};
+use smithay::input::keyboard::{KeyboardHandle, SerializedMods};
+use smithay::input::pointer::{CursorImageStatus, PointerHandle};
+use smithay::input::{Seat, SeatState};
+use smithay::reexports::wayland_server::{DisplayHandle, ListeningSocket};
+use smithay::utils::{Logical, Point};
+use smithay::wayland::compositor::CompositorState;
+use smithay::wayland::fractional_scale::FractionalScaleManagerState;
+use smithay::wayland::output::OutputManagerState;
+use smithay::wayland::pointer_constraints::PointerConstraintsState;
+use smithay::wayland::relative_pointer::RelativePointerManagerState;
+use smithay::wayland::selection::data_device::DataDeviceState;
+use smithay::wayland::shell::xdg::XdgShellState;
+use smithay::wayland::shm::ShmState;
+use smithay::wayland::viewporter::ViewporterState;
 
 use crate::Trackpad;
 

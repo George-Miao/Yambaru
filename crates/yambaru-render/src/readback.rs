@@ -1,12 +1,11 @@
-use std::{ptr, rc::Rc, slice};
+use std::rc::Rc;
+use std::{ptr, slice};
 
 use ash::vk;
 
-use crate::{
-    Error,
-    device::Gpu,
-    image::{HOST, Image},
-};
+use crate::Error;
+use crate::device::Gpu;
+use crate::image::{HOST, Image};
 
 pub(crate) struct Readback<T> {
     gpu: Rc<Gpu>,

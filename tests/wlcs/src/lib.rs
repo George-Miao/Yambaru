@@ -3,7 +3,8 @@
 mod server;
 mod session;
 
-use wlcs::{ffi_display_server_api::WlcsServerIntegration, ffi_wrappers::wlcs_server};
+use wlcs::ffi_display_server_api::WlcsServerIntegration;
+use wlcs::ffi_wrappers::wlcs_server;
 
 // SAFETY: This cdylib is the sole provider of the WLCS entry point. The binding
 // constructs the C ABI callbacks and owns the server and device allocations.

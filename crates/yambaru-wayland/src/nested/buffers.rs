@@ -1,11 +1,10 @@
-use std::{io, os::fd::AsFd};
+use std::io;
+use std::os::fd::AsFd;
 
 use memmap2::MmapMut;
 use rustix::fs::{MemfdFlags, SealFlags, fcntl_add_seals, ftruncate, memfd_create};
-use wayland_client::{
-    Connection, Dispatch, QueueHandle, delegate_noop,
-    protocol::{wl_buffer, wl_shm, wl_shm_pool},
-};
+use wayland_client::protocol::{wl_buffer, wl_shm, wl_shm_pool};
+use wayland_client::{Connection, Dispatch, QueueHandle, delegate_noop};
 
 use super::State;
 
