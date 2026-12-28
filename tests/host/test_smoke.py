@@ -3,9 +3,10 @@
 from copy import deepcopy
 from pathlib import Path
 from tempfile import TemporaryDirectory
+import tomllib
 import unittest
 
-from smoke import discover, discover_vkms, initial_wait, observe
+from smoke import configure, desktop_receipt, discover, discover_vkms, wait_reason
 
 DISPLAY = "HDMI-A-2"
 
@@ -26,6 +27,113 @@ def focused():
         "seat": {"focus": 5},
     }
 
+
+def desktop(focus):
+    native = focused()
+    workspace = dict(slot=1, generation=7)
+    native["outputs"][0]["workspace"] = dict(workspace, mode="idle", offset=0, switches=0)
+    output = dict(slot=0, generation=1)
+    space = dict(key=workspace, layout="scroll", subscriptions=[], placements=[])
+    head = dict(key=output, connector=DISPLAY, workspaces=[space],
+                displayed=dict(workspace=workspace, layout="scroll", overview=False))
+    if focus:
+        native["outputs"][0]["presented_frame"] += 1
+        space["placements"].append(dict(window=dict(slot=0, generation=2), home=True,
+                                        displayed=True, controller=True, focused=True))
+        head["workspaces"].append(dict(key=dict(slot=2, generation=1), placements=[]))
+    else:
+        native["seat"]["focus"] = None
+    snapshot = dict(type="snapshot", epoch=19, revision=0, native=native)
+    event = dict(type="desktop", epoch=19, revision=4 if focus else 2,
+                 state=dict(outputs=[head], keyboard=output if focus else None))
+    return snapshot, event
+
+
+class DesktopTrial(unittest.TestCase):
+    def test_padless_reload_requires_the_installed_keyboard_profile_without_shortcuts(self):
+        old = focused()
+        old["pads"] = []
+        with TemporaryDirectory() as tmp:
+            for tap in (True, False, True):
+                configure(Path(tmp), DISPLAY, tap, desktop=True)
+                profile = tomllib.loads((Path(tmp) / "profile.toml").read_text())
+                self.assertEqual(profile["keyboard"]["bindings"], [])
+                self.assertNotIn("desktop", profile)
+                rate = profile["keyboard"]["repeat_rate_hz"]
+                new = deepcopy(old)
+                new["outputs"][0]["presented_frame"] += 1
+                if "keyboard" in old:
+                    self.assertEqual(wait_reason(new, DISPLAY, tap, old, desktop=True),
+                                     "keyboard profile not yet applied")
+                new["keyboard"] = dict(repeat_rate_hz=rate)
+                self.assertIsNone(wait_reason(new, DISPLAY, tap, old, desktop=True))
+                old = new
+
+    def test_waits_for_presentation_not_policy_or_seat_focus(self):
+        snapshot, event = desktop(False)
+        initial = desktop_receipt(snapshot, event)
+        self.assertIsNotNone(initial)
+        head, = event["state"]["outputs"]
+        head["displayed"] = None
+        self.assertIsNone(desktop_receipt(snapshot, event))
+        snapshot, event = desktop(False)
+        del snapshot["native"]["outputs"][0]["workspace"]
+        self.assertIsNone(desktop_receipt(snapshot, event))
+        snapshot, focused_event = desktop(True)
+        self.assertIsNone(desktop_receipt(snapshot, event, initial))
+        head, = focused_event["state"]["outputs"]
+        owner, = head["workspaces"][0]["placements"]
+        for flag in ("displayed", "controller", "focused"):
+            owner[flag] = False
+            self.assertIsNone(desktop_receipt(snapshot, focused_event, initial))
+            owner[flag] = True
+        focused_event["revision"] = initial.revision
+        with self.assertRaisesRegex(RuntimeError, "stale"):
+            desktop_receipt(snapshot, focused_event, initial)
+
+    def test_empty_baseline_and_only_one_fresh_owner(self):
+        snapshot, event = desktop(True)
+        snapshot["native"]["seat"]["focus"] = None
+        with self.assertRaisesRegex(RuntimeError, "before foot"):
+            desktop_receipt(snapshot, event)
+        initial = desktop_receipt(*desktop(False))
+        for index in (0, 1):
+            snapshot, event = desktop(True)
+            current, tail = event["state"]["outputs"][0]["workspaces"]
+            (current, tail)[index]["placements"].append(dict(current["placements"][0]))
+            with self.subTest(index=index), self.assertRaises(RuntimeError):
+                desktop_receipt(snapshot, event, initial)
+
+    def test_reload_keeps_the_confirmed_head_workspace_and_window(self):
+        initial = desktop_receipt(*desktop(False))
+        receipt = desktop_receipt(*desktop(True), initial)
+        self.assertIsNotNone(receipt.window)
+        # The inventory cursor need not advance on another native flip.
+        snapshot, event = desktop(True)
+        snapshot["native"]["outputs"][0]["presented_frame"] += 1
+        self.assertEqual(desktop_receipt(snapshot, event, receipt), receipt)
+        for field, change in (
+            ("snapshot", dict(epoch=20)), ("event", dict(revision=3)),
+            ("state", dict(keyboard=None)), ("state", dict(outputs=[])),
+            ("head", dict(connector="DP-1")), ("head", dict(displayed=None)),
+            ("output", dict(generation=2)), ("view", dict(overview=True)),
+            ("workspace", dict(mode="pan")), ("workspace", dict(offset=1)),
+            ("workspace", dict(switches=2)), ("workspace", dict(generation=8)),
+            ("space", dict(key=dict(slot=2, generation=7))),
+            ("owner", dict(displayed=False)), ("owner", dict(controller=False)),
+            ("owner", dict(focused=False)), ("window", dict(generation=3)),
+        ):
+            snapshot, event = desktop(True)
+            head, = event["state"]["outputs"]
+            space = head["workspaces"][0]
+            owner, = space["placements"]
+            fields = dict(snapshot=snapshot, event=event, state=event["state"], head=head,
+                          output=head["key"], view=head["displayed"], space=space,
+                          workspace=snapshot["native"]["outputs"][0]["workspace"],
+                          owner=owner, window=owner["window"])
+            fields[field].update(change)
+            with self.subTest(field=field, change=change), self.assertRaises(RuntimeError):
+                desktop_receipt(snapshot, event, receipt)
 
 class Trial(unittest.TestCase):
     def test_vkms_requires_one_connected_virtual_port_and_no_fallback(self):
@@ -62,14 +170,14 @@ class Trial(unittest.TestCase):
         state["seat"]["focus"] = None
         head = state["outputs"][0]
         head.update(driver="vkms", connector="Virtual-4")
-        self.assertIs(observe(state, "Virtual-4", True, vkms=True), state)
+        self.assertIsNone(wait_reason(state, "Virtual-4", True, vkms=True))
         with self.assertRaises(RuntimeError):
-            observe(state, "Virtual-4", True)
+            wait_reason(state, "Virtual-4", True)
         with self.assertRaises(RuntimeError):
-            observe(state, "Virtual-1", True, vkms=True)
+            wait_reason(state, "Virtual-1", True, vkms=True)
         head["driver"] = "virtio_gpu"
         with self.assertRaises(RuntimeError):
-            observe(state, "Virtual-4", True, vkms=True)
+            wait_reason(state, "Virtual-4", True, vkms=True)
 
     def test_select_only_connected_card(self):
         with TemporaryDirectory() as tmp:
@@ -83,7 +191,7 @@ class Trial(unittest.TestCase):
                 (root / card / "device/driver").symlink_to(root / driver)
             initial = focused()
             initial["seat"]["focus"] = None
-            self.assertIs(observe(initial, discover(root), True), initial)
+            self.assertIsNone(wait_reason(initial, discover(root), True))
             (root / "card3-DP-1/status").write_text("connected")
             with self.assertRaises(RuntimeError):
                 discover(root)
@@ -93,9 +201,10 @@ class Trial(unittest.TestCase):
             pending = dict(focused(), **change)
             pending["seat"]["focus"] = None
             with self.subTest(change=change):
-                self.assertIsNone(observe(pending, DISPLAY, True))
+                expected = "no output detected" if pending["active"] else "seat inactive"
+                self.assertEqual(wait_reason(pending, DISPLAY, True), expected)
                 with self.assertRaises(RuntimeError):
-                    observe(pending, DISPLAY, True, focused())
+                    wait_reason(pending, DISPLAY, True, focused())
 
     def test_required_pad_can_enumerate_after_output_and_flip(self):
         initial = focused()
@@ -103,12 +212,13 @@ class Trial(unittest.TestCase):
         pending = deepcopy(initial)
         pending["pads"] = []
         pending["outputs"][0]["presented_frame"] = None
-        self.assertIsNone(observe(pending, DISPLAY, True, require_pad=True))
+        self.assertEqual(wait_reason(pending, DISPLAY, True, require_pad=True), "no confirmed flip")
         pending["outputs"][0]["presented_frame"] = 42
-        self.assertIsNone(observe(pending, DISPLAY, True, require_pad=True))
-        self.assertIs(observe(initial, DISPLAY, True, require_pad=True), initial)
+        self.assertEqual(wait_reason(pending, DISPLAY, True, require_pad=True),
+                         "required touchpad not detected")
+        self.assertIsNone(wait_reason(initial, DISPLAY, True, require_pad=True))
         with self.assertRaisesRegex(RuntimeError, "touchpad set changed"):
-            observe(pending, DISPLAY, True, initial, require_pad=True)
+            wait_reason(pending, DISPLAY, True, initial, require_pad=True)
 
     def test_optional_pad_can_enumerate_before_focus(self):
         old = focused()
@@ -116,22 +226,23 @@ class Trial(unittest.TestCase):
         old["pads"] = []
         new = focused()
         new["outputs"][0]["presented_frame"] += 1
-        self.assertIs(observe(new, DISPLAY, True, old), new)
+        self.assertIsNone(wait_reason(new, DISPLAY, True, old))
         with self.assertRaisesRegex(RuntimeError, "touchpad set changed"):
-            observe(new, DISPLAY, True, dict(new, pads=[]))
+            wait_reason(new, DISPLAY, True, dict(new, pads=[]))
 
     def test_display_only_is_explicitly_optional(self):
         old = focused()
         old["pads"] = []
         old["seat"]["focus"] = None
-        self.assertEqual(initial_wait(old, True), "required touchpad not detected")
-        self.assertIs(observe(old, DISPLAY, True), old)
+        self.assertEqual(wait_reason(old, DISPLAY, True, require_pad=True),
+                         "required touchpad not detected")
+        self.assertIsNone(wait_reason(old, DISPLAY, True))
         new = focused()
         new["pads"] = []
         new["outputs"][0]["presented_frame"] += 1
-        self.assertIs(observe(new, DISPLAY, True, old), new)
+        self.assertIsNone(wait_reason(new, DISPLAY, True, old))
         with self.assertRaises(RuntimeError):
-            observe(new, DISPLAY, True, focused())
+            wait_reason(new, DISPLAY, True, focused())
 
     def test_effective_tap_change_needs_fresh_flip(self):
         old = focused()
@@ -140,13 +251,47 @@ class Trial(unittest.TestCase):
         pad["tap_requested"] = False
         head = new["outputs"][0]
         head["presented_frame"] = 43
-        self.assertIsNone(observe(new, DISPLAY, False, old))  # Still deferred.
+        self.assertEqual(wait_reason(new, DISPLAY, False, old), "effective tap setting not yet applied")
         pad["tap"] = False
-        for stale in (None, 41, 42):
+        for stale in (None, 0, 41, 42):
             head["presented_frame"] = stale
-            self.assertIsNone(observe(new, DISPLAY, False, old))
+            expected = "presented frame did not advance" if stale else "no confirmed flip"
+            self.assertEqual(wait_reason(new, DISPLAY, False, old), expected)
         head["presented_frame"] = 44
-        self.assertIs(observe(new, DISPLAY, False, old), new)
+        self.assertIsNone(wait_reason(new, DISPLAY, False, old))
+
+    def test_stalled_flip_does_not_hide_a_pending_tap_change(self):
+        old = focused()
+        new = deepcopy(old)
+        self.assertEqual(wait_reason(new, DISPLAY, False, old),
+                         "presented frame did not advance; requested tap setting not applied")
+        new["pads"][0]["tap_requested"] = False
+        self.assertEqual(wait_reason(new, DISPLAY, False, old),
+                         "presented frame did not advance; effective tap setting not yet applied")
+
+    def test_request_must_reach_every_pad_before_effective_tap_can_settle(self):
+        old = focused()
+        old["pads"].append(dict(old["pads"][0], id=9))
+        new = deepcopy(old)
+        new["outputs"][0]["presented_frame"] += 1
+        first, second = new["pads"]
+        first["tap_requested"] = False
+        self.assertEqual(wait_reason(new, DISPLAY, False, old), "requested tap setting not applied")
+        second.update(tap_requested=False, tap=False)
+        self.assertEqual(wait_reason(new, DISPLAY, False, old), "effective tap setting not yet applied")
+        first["tap"] = False
+        self.assertIsNone(wait_reason(new, DISPLAY, False, old))
+
+    def test_restoring_tap_distinguishes_request_from_effective_value(self):
+        old = focused()
+        old["pads"][0].update(tap_requested=False, tap=False)
+        new = deepcopy(old)
+        new["outputs"][0]["presented_frame"] += 1
+        self.assertEqual(wait_reason(new, DISPLAY, True, old), "requested tap setting not applied")
+        new["pads"][0]["tap_requested"] = True
+        self.assertEqual(wait_reason(new, DISPLAY, True, old), "effective tap setting not yet applied")
+        new["pads"][0]["tap"] = True
+        self.assertIsNone(wait_reason(new, DISPLAY, True, old))
 
     def test_wrong_or_replaced_output(self):
         for change in (dict(driver="i915"), dict(connector="DP-1"), dict(generation=4), dict(width=0),
@@ -154,7 +299,7 @@ class Trial(unittest.TestCase):
             state = focused()
             state["outputs"][0].update(presented_frame=43, **change)
             with self.subTest(change=change), self.assertRaises(RuntimeError):
-                observe(state, DISPLAY, True, focused())
+                wait_reason(state, DISPLAY, True, focused())
 
     def test_reject_fallback_or_replaced_pad(self):
         for change in (dict(native_drag=False), dict(resolution_source="override"),
@@ -163,13 +308,13 @@ class Trial(unittest.TestCase):
             state["outputs"][0]["presented_frame"] = 43
             state["pads"][0].update(change)
             with self.subTest(change=change), self.assertRaises(RuntimeError):
-                observe(state, DISPLAY, True, focused())
+                wait_reason(state, DISPLAY, True, focused())
 
     def test_new_frame_without_client_focus_is_not_evidence(self):
         old = focused()
         old["seat"]["focus"] = None
         state = deepcopy(old)
         state["outputs"][0]["presented_frame"] = 43
-        self.assertIsNone(observe(state, DISPLAY, True, old))
-        with self.assertRaises(RuntimeError):
-            observe(state, DISPLAY, True, focused())
+        self.assertEqual(wait_reason(state, DISPLAY, True, old), "waiting for client focus")
+        with self.assertRaisesRegex(RuntimeError, "lost client focus"):
+            wait_reason(state, DISPLAY, True, focused())

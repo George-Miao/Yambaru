@@ -21,6 +21,11 @@ GRACE = 4
 REAP = 1
 RETURN = 6
 OUTPUT = 8192
+# A distinct first byte keeps even a short read by an older runner inert.
+DESKTOP_VERIFY = b"desktop-verify"
+PAIRS = (b"verify", DESKTOP_VERIFY)
+PAIR = struct.Struct("!HH")
+DESKTOP_PASS = b"PASS desktop: workspace and focused foot presented across reloads."
 ERRORS = (OSError, RuntimeError, subprocess.SubprocessError)
 
 
@@ -110,11 +115,13 @@ class Seat:
         require(current == source.id, "active seat changed")
         return self.desktop if source == self.test else self.test
 
-    def switch(self, source, deadline):
+    def switch(self, source, deadline, *, before_activate=None):
         # Session properties are separate calls. Recheck the seat itself
         # immediately before activation, including on the return path.
         query = ("show-seat", "seat0", "-p", "ActiveSession", "--value")
         target = self.activation(source, login(*query, deadline=deadline).strip())
+        if before_activate:
+            before_activate()
         login("activate", target.id, deadline=deadline)
         until = min(deadline, time.monotonic() + 3)
         while login(*query, deadline=until).strip() != target.id:
@@ -189,16 +196,29 @@ def monitor(child, peer, stopping, deadline, seat):
     return bytes(output)
 
 
-def trial(peer, stopping, seat, flags):
+def trial(peer, stopping, seat, flags, *, verify=False):
     deadline = time.monotonic() + LIMIT
     cutoff = deadline - RETURN - GRACE - REAP
+
+    def admitted():
+        check_request(peer, stopping, cutoff)
+
+    admitted()
     require(seat.active(cutoff) == seat.desktop, "original desktop not active")
-    check_request(peer, stopping, cutoff)
+    admitted()
     try:
-        seat.switch(seat.desktop, cutoff)
-        return smoke(peer, stopping, deadline - RETURN, seat, flags)
+        seat.switch(seat.desktop, cutoff, before_activate=admitted)
+        output = smoke(peer, stopping, deadline - RETURN, seat, flags)
     finally:
         seat.restore(deadline)
+    if verify:
+        # Restoration must work even when locked. A verified return additionally
+        # requires the original unlocked desktop and the same live requester.
+        check_request(peer, stopping, deadline)
+        require(seat.active(deadline) == seat.desktop, "original desktop not restored")
+        check_request(peer, stopping, deadline)
+        require(output.strip(), "empty smoke report")
+    return output
 
 
 def reply(peer, message):
@@ -206,14 +226,40 @@ def reply(peer, message):
         peer.send(message)
 
 
-def serve_trial(peer, stopping, seat, flags, retired):
+def require_desktop(report):
+    # Validate the original bytes, before decoding or stripping whitespace.
+    lines = [line for line in report.split(b"\n") if b"PASS desktop:" in line]
+    require(lines == [DESKTOP_PASS], "expected exactly one desktop PASS line per trial")
+
+
+def verify_pair(run, desktop):
+    def checked(number):
+        try:
+            report = run()
+            if desktop:
+                require_desktop(report)
+            return report
+        except ERRORS as error:
+            raise RuntimeError(f"Trial {number}/2: {error}") from error
+
+    # Don't activate the console again if the first report lacked proof.
+    first = checked(1)
+    second = checked(2)
+    return b"".join((PAIR.pack(len(first), len(second)), first, second))
+
+
+def serve_trial(peer, stopping, seat, flags, retired, command):
     try:
-        output = trial(peer, stopping, seat, flags)
-    except ERRORS as error:
-        print(error, file=sys.stderr, flush=True)
-        result = b"error: " + str(error).encode()[:OUTPUT]
-    else:
+        if command in PAIRS:
+            output = verify_pair(lambda: trial(peer, stopping, seat, flags, verify=True),
+                                 command == DESKTOP_VERIFY)
+        else:
+            output = trial(peer, stopping, seat, flags)
         result = b"ok\n" + output
+    except ERRORS as error:
+        reason = str(error)
+        print(reason, file=sys.stderr, flush=True)
+        result = b"error: " + reason.encode()[:OUTPUT]
     finally:
         # trial() has completed its return path. Publish this before a peer
         # can receive the result and immediately submit another request.
@@ -255,22 +301,27 @@ def serve(server, seat, stopping, flags):
                 continue
             peer.settimeout(0.25)
             try:
-                request = peer.recv(5) if same_user(peer) else b""
+                # Read one past the longest opcode so a truncated suffix can
+                # never turn a malformed packet into a valid command.
+                request = peer.recv(len(DESKTOP_VERIFY) + 1) if same_user(peer) else b""
             except OSError:
                 peer.close()
                 continue
             if request == b"stop":
                 stop = peer
                 break
-            if request != b"run":
+            if request != b"run" and request not in PAIRS:
                 reply(peer, b"invalid request")
             elif worker and not retired.is_set():
                 reply(peer, b"busy")
+            elif request == DESKTOP_VERIFY and "--desktop" not in flags:
+                reply(peer, b"desktop-verify requires arm --desktop")
             else:
                 if worker:
                     worker.join()
                 retired.clear()
-                worker = threading.Thread(target=serve_trial, args=(peer, stopping, seat, flags, retired))
+                args = peer, stopping, seat, flags, retired, request
+                worker = threading.Thread(target=serve_trial, args=args)
                 worker.start()
     finally:
         stopping.set()
@@ -282,10 +333,45 @@ def serve(server, seat, stopping, flags):
 
 def parse(args):
     # Only the console operator selects trial options. The socket accepts no flags.
-    flags = tuple(flag for flag in ("--require-pad", "--vkms") if flag in args[1:])
-    require(args in (["run"], ["stop"]) or (args[:1] == ["arm"] and len(args) == len(flags) + 1),
-            "usage: yambaru-native-smoke arm [--require-pad] [--vkms] | run | stop")
+    flags = tuple(flag for flag in ("--desktop", "--require-pad", "--vkms") if flag in args[1:])
+    require(args in (["run"], ["verify"], ["desktop-verify"], ["stop"]) or
+            (args[:1] == ["arm"] and len(args) == len(flags) + 1),
+            "usage: yambaru-native-smoke arm [--desktop] [--require-pad] [--vkms] "
+            "| run | verify | desktop-verify | stop")
     return args[0], flags
+
+
+def request(peer, action):
+    command = action.encode()
+    verify = command in PAIRS
+    peer.send(command)
+    peer.settimeout((2 if verify else 1) * LIMIT + 20)
+    capacity = 3 + PAIR.size + 2 * OUTPUT if verify else OUTPUT + 32
+    result, _, flags, _ = peer.recvmsg(capacity)
+    require(not flags & socket.MSG_TRUNC, "excessive runner response")
+    if action == "verify" and result == b"invalid request":
+        raise RuntimeError("verify requires re-arming with an updated runner")
+    if not result.startswith(b"ok\n"):
+        raise RuntimeError(result.decode(errors="replace") or "runner disconnected")
+    output = result[3:]
+    if not verify:
+        require(len(output) <= OUTPUT, "excessive runner response")
+        return output.decode(errors="replace").rstrip()
+
+    require(len(output) >= PAIR.size, "missing trial reports")
+    first, second = PAIR.unpack_from(output)
+    require(0 < first <= OUTPUT and 0 < second <= OUTPUT and
+            len(output) == PAIR.size + first + second, "invalid trial reports")
+    def text(report):
+        if command == DESKTOP_VERIFY:
+            require_desktop(report)
+        return report.decode(errors="replace").rstrip()
+
+    left = text(output[PAIR.size:PAIR.size + first])
+    right = text(output[PAIR.size + first:])
+    require(left and right, "empty trial report")
+    return (f"Trial 1/2\n{left}\nTrial 2/2\n{right}\n"
+            "PASS two trials; desktop restored after each.")
 
 
 def main(args):
@@ -312,11 +398,7 @@ def main(args):
         peer.settimeout(1)
         peer.connect(str(path))
         require(same_user(peer), "wrong runner owner")
-        peer.send(action.encode())
-        peer.settimeout(LIMIT + 20)
-        result = peer.recv(OUTPUT + 32)
-        require(result.startswith(b"ok\n"), result.decode(errors="replace") or "runner disconnected")
-        print(result[3:].decode(errors="replace").rstrip())
+        print(request(peer, action))
         return 0
 
 

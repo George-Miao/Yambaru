@@ -49,17 +49,15 @@ pkgs.testers.runNixOSTest {
             f"-p StandardOutput=journal -p StandardError=journal -p TimeoutStartSec=10s {command}"
         )
 
-    def operator(unit: str, *, require_pad: bool) -> None:
-        arm = "${native-smoke}/bin/yambaru-native-smoke arm"
-        login(unit, 4, "tty", arm + (" --require-pad --vkms" if require_pad else " --vkms"))
+    def operator(unit: str, flags: str, check: str, *, timeout: int = 180) -> None:
+        login(unit, 4, "tty", f"${native-smoke}/bin/yambaru-native-smoke arm {flags}")
         # PAM moves the runner to a session scope. Check the listening
         # socket rather than matching the transient unit's journal.
         machine.wait_until_succeeds(
             "ss -xlH | grep -F /run/user/1000/yambaru-native-smoke.sock",
             timeout=timedelta(seconds=15),
         )
-        check = "check-smoke" if require_pad else "check-smoke --display-only"
-        print(machine.succeed(check, timeout=timedelta(seconds=150)))
+        print(machine.succeed(check, timeout=timedelta(seconds=timeout)))
         machine.wait_until_fails(f"systemctl is-active {unit}", timeout=timedelta(seconds=10))
 
     machine.wait_for_unit("multi-user.target")
@@ -67,8 +65,9 @@ pkgs.testers.runNixOSTest {
         login("desktop", 7, "wayland", "${yambaru}/bin/yambaru --headless --socket yambaru-0")
         machine.wait_for_file("/run/user/1000/yambaru-0", timeout=timedelta(seconds=15))
         machine.succeed('loginctl activate "$(loginctl show-user pilot -p Display --value)"')
-        operator("operator", require_pad=True)
-        operator("display-only", require_pad=False)
+        operator("operator", "--require-pad --vkms", "check-smoke", timeout=270)
+        operator("display-only", "--vkms", "check-smoke --display-only")
+        operator("desktop-operator", "--desktop --require-pad --vkms", "check-smoke --desktop")
     finally:
         print(machine.execute("journalctl --no-pager _UID=1000 + _SYSTEMD_UNIT=systemd-logind.service")[1])
   '';

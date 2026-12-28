@@ -14,6 +14,10 @@ import unittest
 import runner
 
 
+DESKTOP_LINE = b"PASS desktop: workspace and focused foot presented across reloads.\n"
+DESKTOP_REPORT = b"SKIP no pad\n" + DESKTOP_LINE + b"No physical gestures tested.\n"
+
+
 class SeatTests(unittest.TestCase):
     def setUp(self):
         local = dict(User=str(os.getuid()), Seat="seat0", Remote="no", Class="user")
@@ -24,14 +28,20 @@ class SeatTests(unittest.TestCase):
         self.seat = runner.Seat.pair(runner.Login.read(self.test, console=True), [self.desktop])
 
     def test_busy_ends_with_trial_not_with_thread_exit(self):
+        self.exercise_worker(())
+        self.exercise_worker(("--desktop",))
+
+    def exercise_worker(self, flags):
         checking = threading.Event()
         refuse = threading.Event()
         received = threading.Event()
         desktop = {**self.desktop, "LockedHint": "yes"}
         console = self.test
+        admissions = []
 
         class LockedDesktop(runner.Seat):
             def active(self, deadline):
+                admissions.append(deadline)
                 checking.set()
                 refuse.wait(timeout=3)
                 return self.validate(console, desktop)
@@ -60,11 +70,11 @@ class SeatTests(unittest.TestCase):
                 peer.number = self.number
                 return peer, address
 
-        def request():
+        def request(command=b"run"):
             peer = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
             peer.settimeout(2)
             peer.connect(str(path))
-            peer.send(b"run")
+            peer.send(command)
             return peer
 
         stopping = threading.Event()
@@ -72,7 +82,7 @@ class SeatTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "control"
             with runner.endpoint(path, lambda: None) as server:
-                thread = threading.Thread(target=runner.serve, args=(Connections(), seat, stopping, ()))
+                thread = threading.Thread(target=runner.serve, args=(Connections(), seat, stopping, flags))
                 thread.start()
                 try:
                     with request() as first:
@@ -82,6 +92,24 @@ class SeatTests(unittest.TestCase):
                         refuse.set()
                         refusal = first.recv(256)
                         self.assertIn(b"locked", refusal)
+                    with request() as following:
+                        self.assertEqual(following.recv(256), refusal)
+                    checking.clear()
+                    refuse.clear()
+                    admissions.clear()
+                    if not flags:
+                        with request(b"desktop-verify") as denied:
+                            self.assertEqual(denied.recv(256), b"desktop-verify requires arm --desktop")
+                        self.assertEqual(admissions, [])
+                    with request(b"desktop-verify" if flags else b"verify") as pair:
+                        self.assertTrue(checking.wait(timeout=2))
+                        for command in (b"run", b"verify", b"desktop-verify"):
+                            with request(command) as overlap:
+                                self.assertEqual(overlap.recv(256), b"busy")
+                        refuse.set()
+                        error = pair.recv(256)
+                        self.assertEqual(error, b"error: Trial 1/2: desktop locked or lock state unknown")
+                        self.assertEqual(len(admissions), 1)
                     with request() as following:
                         self.assertEqual(following.recv(256), refusal)
                 finally:
@@ -143,10 +171,39 @@ class ControlTests(unittest.TestCase):
         self.assertEqual(runner.parse(["arm", "--vkms"]), ("arm", ("--vkms",)))
         self.assertEqual(runner.parse(["arm", "--vkms", "--require-pad"]),
                          ("arm", ("--require-pad", "--vkms")))
+        self.assertEqual(runner.parse(["verify"]), ("verify", ()))
         for args in (["run", "--vkms"], ["stop", "--vkms"], ["run", "--require-pad"],
+                     ["verify", "--require-pad"], ["verify", "--vkms"], ["verify", "2"],
                      ["arm", "--vkms", "--vkms"], ["arm", "--vkms", "--drm-driver", "xe"]):
             with self.subTest(args=args), self.assertRaises(RuntimeError):
                 runner.parse(args)
+
+    def test_only_arm_can_select_the_fixed_desktop_trial(self):
+        self.assertEqual(runner.parse(["arm"]), ("arm", ()))
+        self.assertEqual(runner.parse(["arm", "--desktop"]), ("arm", ("--desktop",)))
+        self.assertEqual(runner.parse(["desktop-verify"]), ("desktop-verify", ()))
+        self.assertEqual(runner.parse(["arm", "--vkms", "--desktop", "--require-pad"]),
+                         ("arm", ("--desktop", "--require-pad", "--vkms")))
+        for args in (["run", "--desktop"], ["verify", "--desktop"], ["stop", "--desktop"],
+                     ["desktop-verify", "--desktop"], ["desktop-verify", "--require-pad"],
+                     ["desktop-verify", "--vkms"], ["desktop-verify", "2"], ["verify-desktop"],
+                     ["arm", "--desktop", "--desktop"], ["arm", "--desktop=/tmp/client"],
+                     ["arm", "--desktop", "--config", "/tmp/profile"]):
+            with self.subTest(args=args), self.assertRaises(RuntimeError):
+                runner.parse(args)
+
+    def test_restoring_the_desktop_is_not_desktop_trial_evidence(self):
+        legacy = b"PASS vkms Virtual-1 800x600@60Hz SDR XR24 frames=[1, 3, 4]; foot focused.\n"
+        pair = runner.PAIR.pack(len(legacy), len(legacy)) + legacy + legacy
+        for action, packet in (("run", legacy), ("verify", pair)):
+            peer, caller = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+            with self.subTest(action=action), peer, caller:
+                peer.send(b"ok\n" + packet)
+                report = runner.request(caller, action)
+                self.assertEqual(peer.recv(32), action.encode())
+                self.assertNotIn("PASS desktop:", report)
+                if action == "verify":
+                    self.assertIn("desktop restored after each.", report)
 
     def test_no_socket_takeover_or_deleting_replacement(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -169,10 +226,29 @@ class ControlTests(unittest.TestCase):
                 thread = threading.Thread(target=runner.serve, args=(server, None, stopping, ()))
                 thread.start()
                 try:
+                    guarded = b"desktop-verify"
+                    malformed = [guarded[:n] for n in range(1, len(guarded))]
+                    malformed.extend(guarded + suffix for suffix in
+                                     (b"\x00", b"\n", b" --desktop", b"x" * 8192))
+                    for command in malformed:
+                        with self.subTest(command=command[:24]), socket.socket(
+                                socket.AF_UNIX, socket.SOCK_SEQPACKET) as peer:
+                            peer.settimeout(2)
+                            peer.connect(str(path))
+                            peer.send(command)
+                            self.assertEqual(peer.recv(256), b"invalid request")
                     for command, response in [(b"run /tmp/path", b"invalid request"),
                                               (b"run --vkms", b"invalid request"),
+                                              (b"run --desktop", b"invalid request"),
+                                              (b"verify --desktop", b"invalid request"),
+                                              (b"stop --desktop", b"invalid request"),
+                                              (b"desktop", b"invalid request"),
                                               (b"stop --vkms", b"invalid request"),
                                               (b"stop\x00", b"invalid request"),
+                                              (b"verif", b"invalid request"),
+                                              (b"verify\x00", b"invalid request"),
+                                              (b"verify --vkms", b"invalid request"),
+                                              (b"verify" + b"x" * 8192, b"invalid request"),
                                               (b"", b""), (b"stop", b"ok\nstopped")]:
                         with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as peer:
                             peer.settimeout(2)
@@ -185,6 +261,124 @@ class ControlTests(unittest.TestCase):
                     thread.join(timeout=2)
                 self.assertFalse(thread.is_alive())
             self.assertFalse(path.exists())
+
+    def test_old_runner_refuses_verify_without_a_fallback(self):
+        peer, caller = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        with peer, caller:
+            peer.send(b"invalid request")
+            with self.assertRaisesRegex(RuntimeError, "re-arming"):
+                runner.request(caller, "verify")
+            self.assertEqual(peer.recv(5), b"verif")
+            peer.setblocking(False)
+            with self.assertRaises(BlockingIOError):
+                peer.recv(32)
+
+    def test_guard_never_falls_back_on_a_basic_or_old_runner(self):
+        for denial in (b"invalid request", b"desktop-verify requires arm --desktop"):
+            peer, caller = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+            with self.subTest(denial=denial), peer, caller:
+                peer.send(denial)
+                with self.assertRaisesRegex(RuntimeError, "^" + denial.decode() + "$"):
+                    runner.request(caller, "desktop-verify")
+                self.assertEqual(peer.recv(32), b"desktop-verify")
+                peer.setblocking(False)
+                with self.assertRaises(BlockingIOError):
+                    peer.recv(32)
+
+    def test_guard_requires_one_exact_line_in_each_report_before_continuing(self):
+        for bad in (b"PASS two trials; desktop restored after each.\n", DESKTOP_LINE * 2,
+                    b"prefix " + DESKTOP_LINE, DESKTOP_LINE[:-1] + b" \n",
+                    DESKTOP_LINE[:-1] + b"\x00\n", DESKTOP_LINE[:-2] + b"\n"):
+            for number in (1, 2):
+                with self.subTest(bad=bad, number=number):
+                    left, right = ((bad, DESKTOP_REPORT) if number == 1 else (DESKTOP_REPORT, bad))
+                    reports = iter((left, right))
+                    with self.assertRaisesRegex(RuntimeError, f"Trial {number}/2: expected exactly one"):
+                        runner.verify_pair(reports.__next__, desktop=True)
+                    self.assertEqual(list(reports), [right] if number == 1 else [])
+
+                    # Even a success frame from a peer cannot bypass the client guard.
+                    peer, caller = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+                    with peer, caller:
+                        peer.send(b"ok\n" + runner.PAIR.pack(len(left), len(right)) + left + right)
+                        with self.assertRaisesRegex(RuntimeError, "expected exactly one"):
+                            runner.request(caller, "desktop-verify")
+
+    def test_guard_preserves_verified_pair_framing_without_requiring_a_pad(self):
+        reports = (b"first\n" + DESKTOP_REPORT, b"second\n" + DESKTOP_REPORT)
+        expected = ("Trial 1/2\n" + reports[0].decode() + "Trial 2/2\n" + reports[1].decode()
+                    + "PASS two trials; desktop restored after each.")
+        for action in ("verify", "desktop-verify"):
+            packet = runner.verify_pair(iter(reports).__next__, desktop=action == "desktop-verify")
+            peer, caller = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+            with self.subTest(action=action), peer, caller:
+                peer.send(b"ok\n" + packet)
+                self.assertEqual(runner.request(caller, action), expected)
+                self.assertEqual(peer.recv(32), action.encode())
+
+    def test_verify_requires_two_complete_bounded_reports(self):
+        def verify(packet):
+            peer, caller = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+            with peer, caller:
+                peer.send(b"ok\n" + packet)
+                result = runner.request(caller, "verify")
+                self.assertEqual(peer.recv(32), b"verify")
+                return result
+
+        size = runner.OUTPUT
+        left = b"a" * size
+        right = b"b" * (size - 1) + b"\n"
+        full = runner.PAIR.pack(size, size) + left + right
+        self.assertEqual(verify(full),
+                         f"Trial 1/2\n{left.decode()}\nTrial 2/2\n{right.decode()}"
+                         "PASS two trials; desktop restored after each.")
+        for bad in (b"", b"one single report", full[:-1], full + b"x",
+                    runner.PAIR.pack(size, 0) + left,
+                    runner.PAIR.pack(1, 1) + b"x\n",
+                    runner.PAIR.pack(size + 1, size - 1) + left + right):
+            with self.subTest(length=len(bad)), self.assertRaises(RuntimeError):
+                verify(bad)
+
+    def test_abandoned_verify_never_reaches_seat_admission(self):
+        for cause in ("requester gone", "extra data", "cancelled"):
+            with self.subTest(cause=cause):
+                peer, caller = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+                with peer, caller:
+                    stopping = threading.Event()
+                    if cause == "cancelled":
+                        stopping.set()
+                    elif cause == "extra data":
+                        caller.send(b"run")
+                    else:
+                        caller.close()
+                    with self.assertRaisesRegex(RuntimeError, cause):
+                        runner.trial(peer, stopping, None, (), verify=True)
+
+    def test_guard_cancelled_before_admission_retires_without_a_switch(self):
+        for cause in ("requester gone", "extra data", "cancelled"):
+            peer, caller = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+            with self.subTest(cause=cause), peer, caller:
+                stopping = threading.Event()
+                retired = threading.Event()
+                if cause == "cancelled":
+                    stopping.set()
+                    reason = b"trial cancelled"
+                else:
+                    reason = b"requester gone or sent extra data"
+                    if cause == "extra data":
+                        caller.send(b"verify")
+                    else:
+                        caller.shutdown(socket.SHUT_WR)
+                # A final close with unread input can reset the malformed client.
+                # Observe the rejection before teardown only for that case.
+                with peer.dup() if cause == "extra data" else peer as worker:
+                    runner.serve_trial(worker, stopping, None, ("--desktop",), retired, b"desktop-verify")
+                    self.assertTrue(retired.is_set())
+                    caller.settimeout(2)
+                    self.assertEqual(caller.recv(256), b"error: Trial 1/2: " + reason)
+                    if cause == "extra data":
+                        peer.settimeout(2)
+                        self.assertEqual(peer.recv(256), b"verify")
 
     def test_timeout_does_not_grant_an_extra_grace_period(self):
         peer, caller = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
