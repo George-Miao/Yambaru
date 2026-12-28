@@ -18,26 +18,19 @@
 
 ## Agent workflow
 
-**Leader.** Coordinate and dispatch only. Keep a compact task list with dependencies, path owners, base and candidate commits, verdicts and blockers. Send each agent its task, relevant reference sections, allowed paths and exit check. Keep source, diffs, logs, testing, review and integration with the assigned agents.
+Use the current `main` checkout for implementation, review, verification and progress tracking. See [AGENTS.md](../AGENTS.md). Assign one writer per path. Temporary test environments may consume the working files but must not become separate development bases.
 
-**Implementor.** Own one branch and one [Git worktree](https://git-scm.com/docs/git-worktree) per assignment. Read the relevant code and tests, add a regression case, implement the change and return the candidate commit with check results. Ask the leader to route changes outside your paths to their owner.
+**Leader.** Coordinate dependencies, path ownership and exit checks. Record active work in [TODO.md](TODO.md) and verified changes in the [changelog](../CHANGELOG.md) under the corresponding stage and item.
 
-**Reviewer.** Use a separate detached worktree at the exact candidate commit. Inspect the diff against the assigned base, verify path ownership, rerun the exit check and exercise a failure case. Report `approve` or `changes requested` with the commit and actionable findings. Send fixes back to the implementor and review the replacement commit.
+**Implementor.** Read the relevant code and tests, agree on shared interfaces and fixtures, then implement in this checkout. Report affected paths, focused checks and remaining gaps. Coordinate changes outside your paths with their owner.
 
-**Integration implementor.** Land approved commits in dependency order in the integration worktree. Rerun affected checks on the combined tree. Send conflict resolutions and other changes through fresh review. Return the integrated commit and gate result to the leader.
+**Reviewer.** Inspect the assigned changes in this checkout without editing. Verify path ownership, the exit check and a failure case. Report `approve` or `changes requested` with actionable findings. Review corrections against the current files.
+
+**Integration implementor.** Verify the combined working tree, including untracked source files. Rerun affected checks after changes. Preserve unrelated edits. Report the result against the files actually tested.
 
 **Task references.** This handoff sets the runtime and stage order. Use [Wayland-Feature-Plan.md](references/Wayland-Feature-Plan.md) for the 155 inventory rows, [Wayland-Compositor-RFC.md](references/Wayland-Compositor-RFC.md) for ownership and color math, and [Smithay-Feature-Survey.md](references/Smithay-Feature-Survey.md) for design precedents.
 
-### Worktree setup
-
-The leader keeps a read-only control checkout. Integration uses its own worktree. Assign one writer per path and a separate reviewer for each candidate. Agree on a fixture with the adjacent owner before changing a contract.
-
-```sh
-git worktree add -b "impl/$task" "../impl-$task" "$base"
-git worktree add --detach "../review-$task" "$candidate"
-```
-
-**Dispatch example.** S00.4 · Session implementor + independent reviewer · `crates/yambaru-wayland/` · base SHA from S00.3 · replay slow motion and verify both curve transitions against the reference.
+**Dispatch example.** S00.4 · Session implementor + independent reviewer · `crates/yambaru-wayland/` · replay slow motion and verify both curve transitions against the reference.
 
 ## Delivery map
 
@@ -345,7 +338,7 @@ nix flake check -L
 
 On failure, save the seed, minimized trace, commit, lockfile hash, device descriptor, client events, `yam` revisions and frame IDs in CI. Use synthetic images for pixel diffs. `nix develop -c cargo xtask replay <trace>` replays policy events locally. Rerun raw device traces in the VM. Debug interactively with the nested backend and `WAYLAND_DISPLAY="$test_socket" foot`.
 
-**Handoff.** Keep setup in `README.md`, contracts beside code and regressions in tests. Send one message per assignment with the task, paths, base → candidate, checks, evidence link, reviewer verdict and next action.
+**Handoff.** Keep setup in `README.md`, contracts beside code and regressions in tests. Report the task, paths, checks, evidence, reviewer verdict and next action. Identify any changes still uncommitted in this checkout.
 
 Mark missing runner or hardware results as pending. For native evidence include kernel, driver, device model, mode, scale and signal depth. The leader dispatches the next eligible task from the verdict.
 
