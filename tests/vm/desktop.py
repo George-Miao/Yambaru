@@ -4,7 +4,7 @@ import json
 import os
 from pathlib import Path
 import re
-from subprocess import Popen, run
+from subprocess import Popen, check_output, run
 import sys
 
 from evdev import ecodes as e
@@ -14,12 +14,14 @@ from native import devices, idle, key
 from navigation import exercise, identity
 from pad import open_pad
 from session import (
-    DISPLAY, LOG, RUNTIME, clients, diagnostic, lifecycle, presented,
+    DISPLAY, LOG, RUNTIME, clients, diagnostic, lifecycle, pilot, presented,
     reload_profile, single_head, snapshot, start,
 )
 
 
-KEYS = {e.EV_KEY: [*KEYBOARD[e.EV_KEY], e.KEY_LEFTMETA, e.KEY_F12]}
+KEYS = {e.EV_KEY: [
+    *KEYBOARD[e.EV_KEY], e.KEY_LEFTMETA, e.KEY_F12, e.KEY_PAGEUP, e.KEY_PAGEDOWN,
+]}
 FORBIDDEN = ["touch", str(RUNTIME / "forbidden")]
 LAUNCHES = RUNTIME / "launches"
 PID = RUNTIME / "yambaru.pid"
@@ -152,6 +154,75 @@ def close_terminal(keyboard, name, after=None):
     return empty_tail(head, ready=lambda: not process.exists())
 
 
+def inventory(head):
+    record = json.loads(check_output(["yam", "desktop"], timeout=3, **pilot()))
+    assert record["type"] == "desktop"
+    state = record["state"]
+    output, = state["outputs"]
+    assert output["connector"] == head["connector"] and state["keyboard"] == output["key"]
+    assert identity(output["displayed"]["workspace"]) == identity(head["workspace"])
+    spaces = output["workspaces"]
+    owner, = [p for space in spaces for p in space["placements"] if p["focused"]]
+    assert owner["displayed"] and owner["controller"] and owner["home"]
+    assert any(space["key"] == output["displayed"]["workspace"] and owner in space["placements"]
+               for space in spaces)
+    return record["epoch"], record["revision"], spaces, owner["window"]
+
+
+def workspace_moves(pair, keyboard, head):
+    extra = f'''
+[[keyboard.extra_bindings]]
+code = {e.KEY_Y}
+modifiers = ["super"]
+action = "move-to-next-workspace"
+'''
+    epoch, revision, spaces, moved = inventory(head)
+    origin, tail = spaces
+    assert not tail["placements"]
+    other, = [p["window"] for p in origin["placements"] if p["window"] != moved]
+
+    def step(target, client, *keys, split):
+        nonlocal head, revision, spaces
+        chord(keyboard, *keys)
+        head = idle_head(head["presented_frame"], focused=True, retired={identity(head["workspace"])})
+        assert identity(head["workspace"]) == identity(target)
+        current, newer, spaces, owner = inventory(head)
+        assert current == epoch and newer > revision
+        revision = newer
+        assert spaces[0]["key"] == origin["key"]
+        assert owner == (moved if client == "B" else other)
+        homes = [(space["key"], p["window"]) for space in spaces for p in space["placements"]
+                 if p["home"]]
+        assert len(homes) == 2 and (origin["key"], other) in homes
+        assert (tail["key"] if split else origin["key"], moved) in homes
+        for down in (True, False):
+            key(keyboard, e.KEY_A, down)
+            pair.wait("key", client=client, key=e.KEY_A, pressed=down)
+
+    reload_profile(extra)
+    step(tail["key"], "B", e.KEY_LEFTSHIFT, e.KEY_PAGEDOWN, split=True)
+    step(origin["key"], "B", e.KEY_LEFTSHIFT, e.KEY_PAGEUP, split=False)
+    print("desktop: default workspace move and return")
+
+    # Change the extra action as well as colliding with a default. Neither
+    # edit may take effect. The old empty tail may have been pruned.
+    reload_profile(extra.replace("move-to-next", "move-to-previous") + f'''
+[[keyboard.extra_bindings]]
+code = {e.KEY_PAGEUP}
+modifiers = ["super"]
+action = "next-workspace"
+''', valid=False)
+    source, tail = spaces
+    assert source["key"] == origin["key"] and not tail["placements"]
+    step(tail["key"], "B", e.KEY_Y, split=True)
+    step(origin["key"], "A", e.KEY_PAGEUP, split=True)
+    step(tail["key"], "B", e.KEY_PAGEDOWN, split=True)
+    step(origin["key"], "B", e.KEY_LEFTSHIFT, e.KEY_PAGEUP, split=False)
+    reload_profile("")
+    print("desktop: extra move and default navigation survived collision")
+    return head
+
+
 def shortcuts(keyboard, frame):
     # A replaced default and the fixture's F12 must both reach an ordinary
     # focused application. Wait for actual key edges, not a quiet interval.
@@ -165,6 +236,7 @@ def shortcuts(keyboard, frame):
         for down in (True, False):
             key(keyboard, e.KEY_F12, down)
             pair.wait("key", client="B", key=e.KEY_F12, pressed=down)
+        head = workspace_moves(pair, keyboard, head)
     empty_tail(head)
 
     # The invalid second command must not publish the first one. A failed

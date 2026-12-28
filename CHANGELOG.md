@@ -21,6 +21,7 @@ Changes are grouped by [delivery stage](docs/TODO.md) and use the same item IDs 
 ### Unreleased
 
 - **S07.1** Set startup programs and keyboard shortcuts in a [desktop profile](README.md#sdr-desktop-quickstart). Commands run without a shell. An explicit binding list replaces the defaults. Profiles can include other files and set a per-output scale from 1 to 3 in steps of 1/120. Scale changes require a restart. Reloading keeps the previous settings on error and never reruns startup programs.
+  Add `[[keyboard.extra_bindings]]` to keep the existing shortcuts while defining new ones. Home Manager accepts the same setting. A shortcut conflict in any active keyboard layout rejects the whole update.
   Use [`yambaru --check-config PATH`](README.md#check-desktop-settings) with the intended login package. It checks your desktop profile, includes and build support for X11 and monitor sharing without starting a session or running configured programs.
   Set [`desktop.rules`](README.md#initial-window-placement) to open an application on a selected monitor, on a fresh workspace or in a floating window. Changing the rules affects new windows only. `yam snapshot` can show the initial placement of the focused window without exposing its application ID or title.
   Reload [`scene.private_apps`](README.md#output-color-and-protected-windows) on the SDR desktop to protect open windows or clear the list with `[]`. Rejected changes keep the previous protection. A change to the set cancels pending SDR exports.

@@ -444,6 +444,7 @@ struct Keyboard {
     caps_lock: Option<bool>,
     num_lock: Option<bool>,
     bindings: Option<Vec<Binding>>,
+    extra_bindings: Option<Vec<Binding>>,
 }
 
 #[derive(Default, Deserialize)]
@@ -458,7 +459,7 @@ enum LayoutMemory {
 impl Keyboard {
     fn resolve(self, desktop: bool) -> io::Result<keyboard::Profile> {
         let default = keyboard::Profile::default();
-        let bindings = match self.bindings {
+        let mut bindings = match self.bindings {
             Some(bindings) => Some(
                 bindings
                     .into_iter()
@@ -468,6 +469,16 @@ impl Keyboard {
             None if desktop => keyboard::Profile::desktop().bindings,
             None => default.bindings,
         };
+        if let Some(extra) = self.extra_bindings {
+            if !desktop {
+                return Err(invalid("keyboard.extra_bindings requires --desktop"));
+            }
+            let bindings = bindings.get_or_insert_default();
+            bindings.reserve(extra.len());
+            for binding in extra {
+                bindings.push(binding.resolve(desktop)?);
+            }
+        }
         Ok(keyboard::Profile {
             rules: self.rules,
             model: self.model,

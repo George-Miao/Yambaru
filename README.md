@@ -52,14 +52,40 @@ exact command and tty, then `kill -TERM PID` with its numeric process ID.
   **Super + arrow** focuses a neighbor. **Super + O** opens the overview.
   See [workspace controls](#workspace-lab-controls) for drag and resize.
 
-To start foot once when the display is ready, save this as `desktop.toml`
-and append `--config desktop.toml` to the launch command. Use only a
-configuration you trust: it can run programs as your user. The keyboard
-example changes **Super + Return** to launch on release and keeps the exit
-shortcut. **Explicit bindings replace all defaults**, including navigation
-and **Super + L**.
-Omit both binding tables to keep the defaults, or set `bindings = []` under
-`[keyboard]` to clear them.
+### Desktop shortcuts
+
+Use only a configuration you trust: it can run programs as your user.
+Save **one** of the following examples as `desktop.toml` and append
+`--config desktop.toml` to the launch command.
+
+This adds **Super + Shift + N** as another way to move to the next
+workspace. It keeps the default navigation, exit, lock and stop-sharing keys:
+
+```toml
+version = 1
+
+[[keyboard.extra_bindings]]
+code = 49
+modifiers = ["super", "shift"]
+action = "move-to-next-workspace"
+```
+
+With [Home Manager](#optional-wayland-login), set
+`wayland.windowManager.yambaru.settings.keyboard.extra_bindings` to a list
+of the same entries. Only the desktop accepts these move actions or
+`extra_bindings`, even an empty list.
+
+**Explicit `keyboard.bindings` replaces all defaults.** Omit it to keep
+them or set `bindings = []` under `[keyboard]` to clear them. After includes
+merge, `extra_bindings` appends to that result. A later `extra_bindings`
+list replaces earlier extras; `extra_bindings = []` clears only extras.
+A collision in any keyboard layout, including aliases or conflicts with
+protected shortcuts, rejects the entire configuration rather than overriding
+a shortcut.
+
+For example, this alternative starts foot once when the display is ready,
+launches foot on **Super + Return** release and keeps **Super + Shift + Q**
+to exit. It removes the other defaults, including navigation and **Super + L**.
 
 ```toml
 version = 1
@@ -95,7 +121,7 @@ without desktop shortcuts or autostart.
 
 ### Check desktop settings
 
-Before trying a login, check the `desktop.toml` example above from the
+Before trying a login, check your chosen `desktop.toml` example from the
 checkout after `nix build .#yambaru`:
 
 ```sh
@@ -256,7 +282,8 @@ rejects the entire update. Restart the session instead.
 Each file needs `version = 1`. Include paths are absolute or relative to
 the file that lists them, without shell or wildcard expansion. Tables merge
 recursively in list order, then the including file takes precedence. Later
-arrays replace earlier ones, including bindings. A table cannot replace a
+arrays replace earlier ones, including `keyboard.bindings` and
+`keyboard.extra_bindings` independently. A table cannot replace a
 non-table or vice versa. The limits are 64 KiB per regular file, 256 KiB
 total, eight levels including the root and 32 file visits including repeats.
 Missing includes, cycles, invalid settings or files changed during loading
@@ -312,7 +339,7 @@ use still need hardware testing. Yambaru does not lock on suspend by default.
 
 - On `--native --desktop`, **Super + L** locks on press, even when an app
   inhibits shortcuts. Holding the keys does not repeat the request. With
-  custom bindings, add a `[[keyboard.bindings]]` entry with `code = 38`,
+  replacement bindings, restore the default with `code = 38`,
   `modifiers = ["super"]` and `action = "lock"`. Use no command, release
   trigger or cooldown.
 - Automatic locking is off by default. For five minutes of inactivity, set
@@ -392,8 +419,9 @@ server cannot confirm exclusive access, sharing is unavailable.
    With Home Manager, use `package = null;` and
    `settings.desktop.screencast = true;` under `wayland.windowManager.yambaru`.
    The stock package rejects this opt-in. Restart to change it.
-3. If replacing the default shortcuts, include a `[[keyboard.bindings]]`
-   entry with `code = 31`, `modifiers = ["super", "shift"]` and
+3. If replacing the default shortcuts, include a stop key in
+   `keyboard.bindings` or `keyboard.extra_bindings`, for example
+   `code = 31`, `modifiers = ["super", "shift"]` and
    `action = "stop-sharing"`. Every layout needs a reachable stop key
    that acts on press without a command or cooldown.
 

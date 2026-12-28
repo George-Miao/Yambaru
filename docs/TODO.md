@@ -1,6 +1,6 @@
 # Yambaru delivery checklist
 
-The local `docs/HANDOFF.md` defines the requirements and test fixtures. The [changelog](../CHANGELOG.md) records what landed under the same item IDs. Check an item after review, integration and its checks. Keep the stage exit open until its evidence is available, including any required hardware runs.
+The [handoff](HANDOFF.md) defines the requirements and test fixtures. The [changelog](../CHANGELOG.md) records what landed under the same item IDs. Check an item after review, integration and its checks. Keep the stage exit open until its evidence is available, including any required hardware runs.
 
 ## S00
 
@@ -131,6 +131,8 @@ The same private clients verify that a popup keeps input when a modal dialog ope
 
 The keyboard checks switch between US and German layouts, reload with AltGr latched and recover inhibited shortcuts with Super+Escape. Private clients compose Japanese text. Input method popups move to the controlling output above the workspace labels, then disappear on blur. A late frame cannot restore a detached popup. Edits for the previous editor never reach the new one.
 
+**S06.3** Bind `move-to-previous-workspace` and `move-to-next-workspace` to a press, not a repeat or release. `yambaru-desktop-vm` checks home, focus and key delivery after moves in both directions. It also checks that a custom move shortcut and built-in navigation still work after a conflicting reload is rejected.
+
 `nix build -L .#checks.x86_64-linux.yambaru-navigation-vm` uses a virtual touchpad and confirmed VKMS frames. Canceling a swipe kept the original workspace. Lifting after a second swipe switched once. A three-finger drag transferred one file URI without another switch. Both client pairs received two-finger pinches, but not the four-finger gestures or Escape used to close overview. These are guest results, not [physical touchpad qualification](#s02).
 
 `nix build -L .#checks.x86_64-linux.yambaru-devices-vm` checks [input settings](../README.md#input-settings-in-the-devices-guest) on Linux. With typing suppression enabled, typing on the internal keyboard stopped touchpad motion. Typing on USB did not. The guest verified button reversal, wheel direction across reload, lid and tablet changes, and external input during tablet mode. Switching tablet mode off restored the internal keyboard and touchpad. Removing the active switch instead restored the pad. In that case the guest verified the keyboard after reconnecting it, not automatic keyboard recovery.
@@ -154,6 +156,8 @@ The [window scene lab](../README.md#window-scene-lab) uses the last displayed fr
 - [ ] **Exit** Exercise login, rollback, reload under grab, slow subscribers, lock and recovery, hotplug and resume. Run the native demo.
 
 **S07.1** The [desktop profile](../README.md#sdr-desktop-quickstart) accepts startup programs and configurable shortcuts as literal argument lists. The private Wayland checks cover close requests, inhibited shortcuts, switching layouts, launching on an empty workspace and reloading during a held key. A release keeps its original command but loses permission to run if its input source is revoked.
+
+Use `keyboard.extra_bindings` to add shortcuts to the desktop defaults or to an explicit `keyboard.bindings` list. An empty extra list clears only the additions. Home Manager accepts the same fields. `yambaru-session` checks generated profiles and rejects chords that conflict even in just one XKB layout.
 
 Profiles can [include other files](../README.md#optional-wayland-login). Later files override earlier files and local settings take precedence. Invalid changes, include cycles and changes to output scale reject the entire reload. The session checks exercise a 150% display and rollback after a broken include.
 

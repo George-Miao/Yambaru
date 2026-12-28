@@ -233,6 +233,79 @@ let
     ];
   };
   castProfile = file (stopBinding { } // { desktop.screencast = true; });
+  movePrevious = {
+    code = 104;
+    modifiers = [
+      "super"
+      "ctrl"
+    ];
+    action = "move-to-previous-workspace";
+    cooldown_ms = 150;
+  };
+  moveNext = movePrevious // {
+    code = 109;
+    action = "move-to-next-workspace";
+    trigger = "press";
+  };
+  moveProfile = file {
+    keyboard.extra_bindings = [
+      movePrevious
+      moveNext
+    ];
+  };
+  clearMoves = file {
+    include = [ "moves.toml" ];
+    keyboard.extra_bindings = [ ];
+  };
+  extraStop = file {
+    desktop.screencast = true;
+    keyboard.bindings = [ ];
+    keyboard.extra_bindings = (stopBinding { }).keyboard.bindings;
+  };
+  inheritedStop = {
+    include = [ "extra-stop.toml" ];
+    desktop.screencast = true;
+    keyboard.bindings = [ ];
+  };
+  pageKey =
+    modifier:
+    file {
+      keyboard.extra_bindings = [
+        {
+          symbol = "Page_Up";
+          modifiers = [
+            "super"
+            modifier
+          ];
+          action = "overview";
+        }
+      ];
+    };
+  layoutKeys =
+    second:
+    file {
+      keyboard = {
+        layouts = [
+          "us"
+          second
+        ];
+        # Physical Y on US produces z on the second layout.
+        bindings = [
+          {
+            code = 21;
+            modifiers = [ "super" ];
+            action = "lock";
+          }
+        ];
+        extra_bindings = [
+          {
+            symbol = "z";
+            modifiers = [ "super" ];
+            action = "move-to-next-workspace";
+          }
+        ];
+      };
+    };
   disableCast = file {
     include = [ "sharing.toml" ];
     desktop.screencast = false;
@@ -405,6 +478,27 @@ in
     assert rejected (stopBinding {
       command = [ "foot" ];
     });
+    assert rejected {
+      desktop.screencast = true;
+      keyboard.bindings = [ movePrevious ];
+      keyboard.extra_bindings = [ moveNext ];
+    };
+    assert rejected (lib.recursiveUpdate inheritedStop { keyboard.extra_bindings = [ ]; });
+    assert rejected {
+      keyboard.extra_bindings = (stopBinding { cooldown_ms = 1; }).keyboard.bindings;
+    };
+    assert rejected {
+      keyboard.extra_bindings = [ (movePrevious // { symbol = "Page_Up"; }) ];
+    };
+    assert rejected {
+      keyboard.extra_bindings = [ (moveNext // { action = "spawn"; }) ];
+    };
+    assert rejected {
+      keyboard.bindings = [ (movePrevious // { trigger = "release"; }) ];
+    };
+    assert rejected {
+      keyboard.extra_bindings = [ (moveNext // { trigger = "repeat"; }) ];
+    };
     assert rejected { desktop.idle_lock_seconds = 0; };
     assert !(rejected { desktop.idle_lock_seconds = 1; });
     assert rejected { desktop.idle_lock_seconds = 86401; };
@@ -449,6 +543,14 @@ in
       assert tomllib.loads(Path("${file { }}").read_text()) == {"version": 1}
       explicit = tomllib.loads(Path("${file { keyboard.bindings = [ ]; }}").read_text())
       assert explicit["keyboard"]["bindings"] == []
+      moves = tomllib.loads(Path("${moveProfile}").read_text())
+      assert moves["keyboard"] == {"extra_bindings": [
+          {"code": 104, "modifiers": ["super", "ctrl"], "action": "move-to-previous-workspace", "cooldown_ms": 150},
+          {"code": 109, "modifiers": ["super", "ctrl"], "action": "move-to-next-workspace", "cooldown_ms": 150, "trigger": "press"},
+      ]}
+      cleared_moves = tomllib.loads(Path("${clearMoves}").read_text())
+      assert cleared_moves["include"] == ["moves.toml"]
+      assert cleared_moves["keyboard"] == {"extra_bindings": []}
       base = tomllib.loads(Path("${base}").read_text())
       assert base["keyboard"]["bindings"][0]["action"] == "quit"
       assert base["keyboard"]["repeat_rate_hz"] == 31
@@ -474,6 +576,9 @@ in
       assert sharing["keyboard"]["bindings"] == [
           {"code": 31, "modifiers": ["super", "shift"], "action": "stop-sharing"}
       ]
+      extra_stop = tomllib.loads(Path("${extraStop}").read_text())
+      assert extra_stop["desktop"]["screencast"] is True
+      assert extra_stop["keyboard"] == {"bindings": [], "extra_bindings": sharing["keyboard"]["bindings"]}
       disabled = tomllib.loads(Path("${disableCast}").read_text())
       assert disabled["include"] == ["sharing.toml"] and disabled["desktop"]["screencast"] is False
       assert tomllib.loads(Path("${x11Profile}").read_text())["desktop"]["xwayland"] is True
@@ -502,6 +607,23 @@ in
       config.with_name("base.toml").symlink_to("${base}")
       run([*check, config], env={}, timeout=10, check=True)
       run([*check, "${x11Profile}"], env={}, timeout=10, check=True)
+      moves_path = config.with_name("moves.toml")
+      moves_path.symlink_to("${moveProfile}")
+      clear_path = config.with_name("clear-moves.toml")
+      clear_path.symlink_to("${clearMoves}")
+      for path in (moves_path, clear_path):
+          run([*check, path], env={}, timeout=10, check=True)
+      # The offline checker deliberately reports the stage, not user input.
+      # Vary only the modifier or second layout to isolate each collision.
+      for good, bad in (
+          ("${pageKey "ctrl"}", "${pageKey "shift"}"),
+          ("${layoutKeys "gb"}", "${layoutKeys "de"}"),
+      ):
+          run([*check, good], env={}, timeout=10, check=True)
+          conflict = run([*check, bad], env={}, timeout=10, capture_output=True)
+          assert conflict.returncode == 1, conflict.returncode
+          assert b"check keyboard settings" in conflict.stderr, conflict.stderr
+      print("Desktop shortcut additions and XKB conflicts checked")
       opted_out = config.with_name("no-reload.toml")
       opted_out.symlink_to("${disableReload}")
       run([*check, opted_out], env={}, timeout=10, check=True)
@@ -509,9 +631,15 @@ in
       # The stock package lacks portal support. Check the effective value after includes.
       enabled = config.with_name("sharing.toml")
       enabled.symlink_to("${castProfile}")
-      unsupported = run([*check, enabled], env={}, timeout=10, capture_output=True)
-      assert unsupported.returncode == 1, unsupported.returncode
-      assert b"desktop.screencast" in unsupported.stderr and b"portal" in unsupported.stderr, unsupported.stderr
+      config.with_name("extra-stop.toml").symlink_to("${extraStop}")
+      inherited = config.with_name("inherited-stop.toml")
+      inherited.symlink_to("${file inheritedStop}")
+      assert tomllib.loads(inherited.read_text())["keyboard"] == {"bindings": []}
+      for path in (enabled, inherited):
+          # Only the missing portal may prevent startup, not a missing stop key.
+          unsupported = run([*check, path], env={}, timeout=10, capture_output=True)
+          assert unsupported.returncode == 1, unsupported.returncode
+          assert b"desktop.screencast" in unsupported.stderr and b"portal" in unsupported.stderr, unsupported.stderr
       disabled = config.with_name("disabled.toml")
       disabled.symlink_to("${disableCast}")
       run([*check, disabled], env={}, timeout=10, check=True)

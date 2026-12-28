@@ -37,6 +37,95 @@ fn bindings_replace_desktop_defaults_without_interpreting_arguments() {
 }
 
 #[test]
+fn extra_bindings_extend_only_the_selected_desktop_shortcuts() {
+    let extra = r#"
+        [[keyboard.extra_bindings]]
+        symbol = "Home"
+        action = "move-to-previous-workspace"
+        cooldown_ms = 200
+
+        [[keyboard.extra_bindings]]
+        code = 107
+        action = "move-to-next-workspace"
+    "#;
+    let defaults = keyboard::Profile::desktop().bindings.unwrap();
+    for (base, expected) in [("", defaults.as_slice()), ("keyboard.bindings=[]", &[][..])] {
+        let text = format!("version=1\n{base}\n{extra}");
+        let file: File = toml::from_str(&text).unwrap();
+        let bindings = file.keyboard.resolve(true).unwrap().bindings.unwrap();
+        let (base, additions) = bindings.split_at(expected.len());
+        assert_eq!(base, expected);
+        let [previous, next] = additions else {
+            panic!("expected both moves after the selected shortcuts");
+        };
+        assert_eq!(previous.action, Action::MoveToPreviousWorkspace);
+        assert_eq!(previous.key, Key::Symbol("Home".into()));
+        assert_eq!(previous.cooldown_ms, 200);
+        assert_eq!(next.action, Action::MoveToNextWorkspace);
+        assert_eq!(next.key, Key::Code(107));
+        parse(text.as_bytes(), Policy::DesktopLogin).unwrap();
+    }
+}
+
+#[test]
+fn extra_bindings_require_desktop_even_when_empty() {
+    for extra in [
+        "keyboard.extra_bindings=[]",
+        "[[keyboard.extra_bindings]]\ncode=33\naction='next-layout'",
+    ] {
+        let text = format!("version=1\n{extra}");
+        let error = parse(text.as_bytes(), Policy::Native).err().unwrap();
+        assert!(error.to_string().contains("requires --desktop"), "{error}");
+        parse(text.as_bytes(), Policy::DesktopLogin).unwrap();
+    }
+}
+
+#[test]
+fn extra_bindings_cannot_shadow_a_chord_in_any_layout() {
+    for (base, key) in [
+        ("", "symbol='q'\nmodifiers=['super']"),
+        ("", "symbol='s'\nmodifiers=['shift','super']"),
+        ("", "symbol='Page_Down'\nmodifiers=['shift','super']"),
+        // Physical Y on US is Z on German.
+        (
+            "[[keyboard.bindings]]\ncode=21\naction='lock'",
+            "symbol='z'",
+        ),
+    ] {
+        let text = format!(
+            "version=1
+             keyboard.layouts=['us','de']
+             {base}
+             [[keyboard.extra_bindings]]
+             {key}
+             action='move-to-next-workspace'"
+        );
+        let error = parse(text.as_bytes(), Policy::DesktopLogin).err().unwrap();
+        assert!(
+            error.to_string().contains("conflicting keyboard shortcuts"),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn invalid_extra_bindings_reject_the_whole_profile() {
+    for binding in [
+        "code=33\nsymbol='f'\naction='focus-up'",
+        "code=33\naction='spawn'\ncommand=[' ']",
+        "code=33\naction='move-to-previous-workspace'\ntrigger='repeat'",
+        "code=33\naction='move-to-next-workspace'\ntrigger='release'",
+        "code=33\naction='lock'\ncooldown_ms=1",
+    ] {
+        let text = format!("version=1\n[[keyboard.extra_bindings]]\n{binding}");
+        assert!(
+            parse(text.as_bytes(), Policy::DesktopLogin).is_err(),
+            "accepted {binding}"
+        );
+    }
+}
+
+#[test]
 fn native_rejects_desktop_commands_but_keeps_layout_switching() {
     for action in [
         "'close'",

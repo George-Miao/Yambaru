@@ -154,7 +154,11 @@ let
     repeat_rate_hz = optional (between 0 100) "Key repeats per second, or zero to disable.";
     caps_lock = optional types.bool "Initial Caps Lock state.";
     num_lock = optional types.bool "Initial Num Lock state.";
-    bindings = optional (listOf binding) "Replace all desktop shortcuts. An empty list disables them.";
+    bindings = optional (listOf binding) "Replace the default desktop shortcuts. An empty list leaves only extra_bindings.";
+    extra_bindings = optional (listOf binding) ''
+      Add shortcuts to the defaults or explicit bindings after resolving includes.
+      An empty list clears inherited additions. Conflicting shortcuts are rejected.
+    '';
   };
 
   duration = optional (between 0 2000) "Transition duration in milliseconds; zero skips the transition.";
@@ -229,6 +233,7 @@ let
     settings:
     let
       keys = settings.keyboard or { };
+      shortcuts = (keys.bindings or [ ]) ++ (keys.extra_bindings or [ ]);
       layouts = keys.layouts or [ ];
       variants = keys.variants or [ ];
       inheritedLayouts = settings ? include && !(keys ? layouts);
@@ -256,12 +261,14 @@ let
       else
         variants == [ ] || builtins.length variants == builtins.length layouts
     ) "Yambaru keyboard variants must align with layouts.";
-    assert lib.all checkBinding (keys.bindings or [ ]);
-    # The compositor checks reachability after loading includes and the XKB map.
+    assert lib.all checkBinding shortcuts;
+    # Either list can independently inherit a stop key. The compositor checks
+    # the merged shortcuts against every effective layout.
     assert lib.assertMsg (
       !(settings.desktop.screencast or false)
       || !(keys ? bindings)
-      || lib.any (binding: binding.action == "stop-sharing") keys.bindings
+      || (settings ? include && !(keys ? extra_bindings))
+      || lib.any (binding: binding.action == "stop-sharing") shortcuts
     ) "Yambaru monitor sharing requires a stop-sharing shortcut when replacing the default bindings.";
     settings;
 in

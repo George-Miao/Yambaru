@@ -57,6 +57,39 @@ fn replacement_shortcuts_must_cover_every_effective_layout() {
 }
 
 #[test]
+fn included_extra_stop_must_survive_the_final_layouts_and_overrides() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    fs::write(
+        dir.path().join("layer.toml"),
+        "version=1\n[[keyboard.extra_bindings]]\ncode=31\naction='stop-sharing'",
+    )
+    .unwrap();
+    let root = format!(
+        "{ENABLED}\ninclude=['layer.toml']\nkeyboard.layouts=['us','ru']\nkeyboard.bindings=[]"
+    );
+    fs::write(&path, &root).unwrap();
+    assert!(check(&path).unwrap().keyboard.unwrap().can_stop_sharing());
+
+    for replacement in [
+        "keyboard.extra_bindings=[]",
+        "[[keyboard.extra_bindings]]\ncode=33\naction='move-to-next-workspace'",
+        "[[keyboard.extra_bindings]]\nsymbol='s'\naction='stop-sharing'",
+    ] {
+        fs::write(&path, format!("{root}\n{replacement}")).unwrap();
+        let error = check(&path).err().unwrap();
+        assert!(error.to_string().contains("stop-sharing"), "{error}");
+    }
+
+    fs::write(
+        &path,
+        format!("{ENABLED}\ninclude=['layer.toml']\nkeyboard.extra_bindings=[]\n{STOP}"),
+    )
+    .unwrap();
+    assert!(check(&path).unwrap().keyboard.unwrap().can_stop_sharing());
+}
+
+#[test]
 fn merged_sharing_policy_rejects_a_reload_that_removes_the_last_stop() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("config.toml");
@@ -70,6 +103,29 @@ fn merged_sharing_policy_rejects_a_reload_that_removes_the_last_stop() {
     Driver::Polling.runtime().unwrap().block_on(async {
         let mut active = source.load().await.unwrap();
         let signal = PollFd::new(source.signal).unwrap();
+        fs::write(
+            &path,
+            format!(
+                "{root}
+                 scene.private_apps = []
+                 touchpad.tap = true
+                 keyboard.layouts = ['us']
+                 [[keyboard.extra_bindings]]
+                 symbol = 's'
+                 modifiers = ['super', 'shift']
+                 action = 'spawn'
+                 command = ['private-program']"
+            ),
+        )
+        .unwrap();
+        let message = check(&path).err().unwrap().to_string();
+        assert!(message.contains("check keyboard settings"), "{message}");
+        assert!(!message.contains("private-program"));
+        hangup(&signal, &path, Policy::DesktopReload, &mut active).await;
+        assert!(!active.pads.default.tap);
+        assert!(active.keyboard.as_ref().unwrap().can_stop_sharing());
+        assert_eq!(active.graphics.private_apps, ["org.example.Secret"]);
+
         fs::write(
             &path,
             format!("{root}\nkeyboard.bindings=[]\ntouchpad.tap=true"),
