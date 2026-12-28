@@ -17,9 +17,12 @@ yambaru-harness.workspace = true
 
 [dev-dependencies]
 async-channel.workspace = true
+compio = { workspace = true, features = ["time"] }
 rustix = { workspace = true, features = ["process", "time"] }
 tempfile.workspace = true
 yambaru.workspace = true
 yambaru-color.workspace = true
+yambaru-core.workspace = true
+yambaru-ipc.workspace = true
 yambaru-render.workspace = true
 yambaru-wayland = { workspace = true, features = ["test-input"] }

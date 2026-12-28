@@ -5,12 +5,21 @@ use std::env;
 use std::io;
 use std::time::Duration;
 
+use smithay::output::Mode;
 use smithay::reexports::wayland_protocols::wp::presentation_time::server::wp_presentation_feedback::Kind;
 use yambaru_color::{Kind as Encoding, Target as Display};
 use yambaru_render::{Renderer, Target};
 
 use super::presentation::Stamp;
 use super::{Session, server};
+
+// Reconnecting the primary must create a new queue with the same mode and
+// destination, not inherit a previous generation's presentation state.
+#[derive(Clone, Copy)]
+pub(super) struct Primary {
+    refresh: i32,
+    display: Display,
+}
 
 impl Session {
     fn software(socket: &str, binding: impl FnMut() + 'static) -> io::Result<Self> {
@@ -38,6 +47,58 @@ impl Session {
             session.add_gpu_output(id, head)?;
         }
         Ok(session)
+    }
+
+    /// Two independently paced projected outputs on the same pinned renderer.
+    pub fn bind_render_workspaces(
+        socket: &str,
+        binding: impl FnMut() + 'static,
+    ) -> io::Result<Self> {
+        Self::software(socket, binding)?.projected_outputs()
+    }
+
+    /// A 120 Hz HDR10 primary beside a 60 Hz SDR workspace. Install each
+    /// current mode before advertising it or creating its presentation queue.
+    pub fn bind_render_mixed(socket: &str, binding: impl FnMut() + 'static) -> io::Result<Self> {
+        let mut session = Self::software(socket, binding)?;
+        session.fixture_primary = Some(Primary {
+            refresh: 120_000,
+            display: Display::hdr10(203, 1000).map_err(io::Error::other)?,
+        });
+        session.projected_outputs()
+    }
+
+    fn projected_outputs(mut self) -> io::Result<Self> {
+        self.state.enable_render_workspaces()?;
+        for id in 0..2 {
+            self.add_render_workspace(id)?;
+        }
+        Ok(self)
+    }
+
+    pub(super) fn add_render_workspace(&mut self, id: usize) -> io::Result<()> {
+        let (x, scale, size) = match id {
+            0 => (0, 1., (640, 480)),
+            1 => (640, 1.5, (960, 720)),
+            _ => return Err(io::ErrorKind::InvalidInput.into()),
+        };
+        let primary = self.fixture_primary.filter(|_| id == 0);
+        let origin = (x, 0).into();
+        let head = if let Some(primary) = primary {
+            let mode = Mode {
+                size: size.into(),
+                refresh: primary.refresh,
+            };
+            self.state.output_mode(id, origin, scale, mode)
+        } else {
+            self.state.output(id, origin, scale, size)
+        };
+        self.state.connect_workspace(id, &head, &head.name())?;
+        self.add_gpu_output(id, head)?;
+        if let Some(primary) = primary {
+            self.fixture_target(id, primary.display)?;
+        }
+        Ok(())
     }
 
     /// Controlled readback only. No physical connector or metadata is
@@ -68,7 +129,15 @@ impl Session {
 
     pub fn resolved(&self, id: usize, encoding: Encoding) -> Option<(Target, &[u8])> {
         let frame = self.gpu_frame(id)?;
-        assert_eq!(frame.size(), [640, 480]);
+        let size = self
+            .state
+            .heads
+            .iter()
+            .find(|head| head.id == id)?
+            .output
+            .current_mode()?
+            .size;
+        assert_eq!(frame.size(), [size.w as u32, size.h as u32]);
         let bytes = match encoding {
             Encoding::Hdr10 => frame.xrgb2101010(),
             Encoding::Sdr => frame.xrgb8888(),

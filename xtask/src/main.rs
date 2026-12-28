@@ -6,8 +6,10 @@ use std::io::{self, Write};
 use std::path::Path;
 use std::process::{Command, ExitCode, Output};
 
-const USAGE: &str = "Usage: cargo xtask verify S00|S01|S02|S03|S04 | cargo xtask headless | cargo \
-                     xtask offscreen | cargo xtask replay <trace>";
+const USAGE: &str = "Usage: cargo xtask verify S00|S01|S02|S03|S04|S05 | cargo xtask headless | \
+                     cargo xtask workspaces | cargo xtask navigation | cargo xtask desktop | \
+                     cargo xtask lock | cargo xtask idle | cargo xtask layer | cargo xtask cast | \
+                     cargo xtask offscreen | cargo xtask replay <trace>";
 
 type Result<T, E = Box<dyn Error>> = std::result::Result<T, E>;
 
@@ -19,7 +21,15 @@ fn main() -> ExitCode {
         (Some(cmd), Some(stage), None) if cmd == "verify" && stage == "S02" => verify_s02(),
         (Some(cmd), Some(stage), None) if cmd == "verify" && stage == "S03" => verify_s03(),
         (Some(cmd), Some(stage), None) if cmd == "verify" && stage == "S04" => verify_s04(),
+        (Some(cmd), Some(stage), None) if cmd == "verify" && stage == "S05" => verify_s05(),
         (Some(cmd), None, None) if cmd == "headless" => headless(),
+        (Some(cmd), None, None) if cmd == "workspaces" => workspaces(),
+        (Some(cmd), None, None) if cmd == "navigation" => harness("s06"),
+        (Some(cmd), None, None) if cmd == "desktop" => harness("desktop"),
+        (Some(cmd), None, None) if cmd == "lock" => harness("lock"),
+        (Some(cmd), None, None) if cmd == "idle" => harness("idle"),
+        (Some(cmd), None, None) if cmd == "layer" => harness("layer"),
+        (Some(cmd), None, None) if cmd == "cast" => harness("cast"),
         (Some(cmd), dir, None) if cmd == "offscreen" => {
             offscreen::check(dir.as_deref().map(Path::new))
         }
@@ -88,6 +98,22 @@ fn verify_s04() -> Result<()> {
     verify_s03()?;
     check("yambaru-color")?;
     check("yambaru-export")
+}
+
+fn verify_s05() -> Result<()> {
+    verify_s04()?;
+    workspaces()
+}
+
+fn workspaces() -> Result<()> {
+    workspace()?;
+    suite(cargo_command()?.args(["test", "--locked", "-p", "yambaru-core", "--tests"]))?;
+    sessions(cargo_command()?, "s05")
+}
+
+fn harness(name: &str) -> Result<()> {
+    workspace()?;
+    sessions(cargo_command()?, name)
 }
 
 fn check(name: &str) -> Result<()> {

@@ -1,10 +1,10 @@
 use std::collections::BTreeMap;
-use std::ffi::OsStr;
 use std::num::NonZeroU32;
 
 use input::{AsRaw, Device, ThreeFingerDragState, ffi};
 
 use super::devices::Resolution;
+use super::pointer::{MouseProfile, Setting};
 use super::seat::Seat;
 use crate::{Trackpad, TrackpadError};
 
@@ -13,6 +13,9 @@ pub struct Profile {
     pub drag: bool,
     pub tap: bool,
     pub speed: f64,
+    pub disable_while_typing: Option<bool>,
+    pub natural_scroll: Option<bool>,
+    pub left_handed: Option<bool>,
 
     /// Override the hardware X resolution in counts/mm, on both axes.
     pub resolution_x: Option<NonZeroU32>,
@@ -24,6 +27,9 @@ impl Default for Profile {
             drag: true,
             tap: true,
             speed: 0.1,
+            disable_while_typing: None,
+            natural_scroll: None,
+            left_handed: None,
             resolution_x: None,
         }
     }
@@ -35,6 +41,9 @@ pub struct Config {
 
     /// Match the udev ID_PATH first, then the device name.
     pub pads: BTreeMap<String, Profile>,
+
+    pub mouse: MouseProfile,
+    pub mice: BTreeMap<String, MouseProfile>,
 }
 
 impl Config {
@@ -52,6 +61,13 @@ impl Config {
             .or_else(|| self.pads.get(name))
             .copied()
             .unwrap_or(self.default)
+    }
+
+    pub(super) fn mouse_profile(&self, path: Option<&str>, name: &str) -> MouseProfile {
+        path.and_then(|key| self.mice.get(key))
+            .or_else(|| self.mice.get(name))
+            .copied()
+            .unwrap_or(self.mouse)
     }
 }
 
@@ -80,6 +96,9 @@ pub struct Pad {
     pub tap: bool,
     pub tap_drag: bool,
     pub drag_lock: bool,
+    pub disable_while_typing: Setting,
+    pub natural_scroll: Setting,
+    pub left_handed: Setting,
     pub acceleration: Acceleration,
     pub speed: f64,
     pub resolution_x: Option<u32>,
@@ -95,17 +114,13 @@ pub(super) struct Touchpad {
 }
 
 impl Touchpad {
-    pub fn add(device: &mut Device, id: u64, hardware: Resolution, seat: &Seat) -> Option<Self> {
-        // SAFETY: This is a device from our udev context. The binding takes
-        // the udev reference from this same libinput device.
-        let udev = unsafe { device.udev_device() }?;
-        if udev.property_value("ID_INPUT_TOUCHPAD") != Some(OsStr::new("1")) {
-            return None;
-        }
-        let path = udev
-            .property_value("ID_PATH")
-            .and_then(OsStr::to_str)
-            .map(str::to_owned);
+    pub fn add(
+        device: &mut Device,
+        id: u64,
+        hardware: Resolution,
+        path: Option<String>,
+        seat: &Seat,
+    ) -> Self {
         let name = device.name().into_owned();
         let profile = seat.applied.profile(path.as_deref(), &name);
         let status = configure(device, id, name, hardware, profile);
@@ -117,7 +132,7 @@ impl Touchpad {
             hardware,
         };
         pad.report_pending(seat);
-        Some(pad)
+        pad
     }
 
     pub fn resume(&mut self, device: &mut Device, hardware: Resolution, seat: &Seat) {
@@ -143,6 +158,9 @@ impl Touchpad {
             let profile = config.profile(self.path.as_deref(), &self.status.name);
             self.status.drag_requested = profile.drag;
             self.status.tap_requested = profile.tap;
+            self.status.disable_while_typing.requested = profile.disable_while_typing;
+            self.status.natural_scroll.requested = profile.natural_scroll;
+            self.status.left_handed.requested = profile.left_handed;
         }
     }
 
@@ -205,6 +223,9 @@ fn configure(
         tap: device.config_tap_enabled(),
         tap_drag: device.config_tap_drag_enabled(),
         drag_lock: lock != ffi::libinput_config_drag_lock_state_LIBINPUT_CONFIG_DRAG_LOCK_DISABLED,
+        disable_while_typing: Setting::typing(device, profile.disable_while_typing),
+        natural_scroll: Setting::scroll(device, profile.natural_scroll),
+        left_handed: Setting::handedness(device, profile.left_handed),
         acceleration,
         speed,
         resolution_x: resolution.ok(),

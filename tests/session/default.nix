@@ -1,0 +1,695 @@
+{
+  pkgs,
+  yambaru,
+  session,
+  nixosModule,
+  homeModule,
+  libinput,
+  clients,
+}:
+let
+  inherit (pkgs) lib;
+  system =
+    modules:
+    (import (pkgs.path + "/nixos/lib/eval-config.nix") {
+      inherit pkgs;
+      system = pkgs.stdenv.hostPlatform.system;
+      modules = [
+        {
+          system.stateVersion = "26.05";
+          services.displayManager = {
+            enable = true;
+            sessionPackages = [ pkgs.niri ];
+            defaultSession = "niri";
+          };
+        }
+      ]
+      ++ modules;
+    }).config;
+  baseline = system [ ];
+  off = system [ nixosModule ];
+  on = system [
+    nixosModule
+    { programs.yambaru.enable = true; }
+  ];
+  hasLockerPam = config: config.security.pam.services ? swaylock;
+  sessions = config: config.services.displayManager.sessionPackages;
+
+  portal = import ../../nix/portal.nix { inherit pkgs; };
+  castPackage = yambaru.withPortal portal;
+  castSession = import ../../nix/session.nix {
+    inherit pkgs;
+    yambaru = castPackage;
+  };
+  castServices = {
+    programs.yambaru.portals.enable = true;
+    xdg.portal.enable = true;
+    services.dbus.enable = true;
+    services.pipewire = {
+      enable = true;
+      wireplumber.enable = true;
+    };
+  };
+  withoutDesktop = system [
+    nixosModule
+    castServices
+  ];
+  sharing = system [
+    nixosModule
+    castServices
+    {
+      programs.yambaru.enable = true;
+      xdg.portal.config.common.default = [ "gtk" ];
+      xdg.portal.config.niri.default = [ "gnome" ];
+    }
+  ];
+
+  # Evaluate the exported module's own options and collect its output definitions.
+  # No Home Manager input, activation or emulation of its option defaults.
+  home =
+    options:
+    (lib.evalModules {
+      specialArgs = { inherit pkgs; };
+      modules = [
+        homeModule
+        {
+          options.home.packages = lib.mkOption {
+            type = lib.types.listOf lib.types.package;
+            default = [ ];
+          };
+          options.xdg.configFile = lib.mkOption {
+            type = lib.types.attrsOf lib.types.raw;
+            default = { };
+          };
+          config.wayland.windowManager.yambaru = options;
+        }
+      ];
+    }).config;
+  disabled = home { };
+  bare = home { enable = true; };
+  systemInstall = home {
+    enable = true;
+    package = null;
+    settings = { };
+  };
+  configured =
+    settings:
+    home {
+      enable = true;
+      inherit settings;
+    };
+  file = settings: (configured settings).xdg.configFile."yambaru/config.toml".source;
+  rejected =
+    settings:
+    !(builtins.tryEval (
+      builtins.deepSeq (configured settings).wayland.windowManager.yambaru.settings true
+    )).success;
+  base = file {
+    desktop.ipc_reload = true;
+    keyboard = {
+      repeat_rate_hz = 31;
+      bindings = [
+        {
+          code = 33;
+          modifiers = [ "super" ];
+          action = "quit";
+        }
+      ];
+    };
+  };
+  disableReload = file {
+    include = [ "base.toml" ];
+    desktop.ipc_reload = false;
+  };
+  profile = file {
+    include = [ "base.toml" ];
+    outputs = {
+      Virtual-1 = {
+        mode = "sdr";
+        scale = 1.5;
+      };
+      DP-2 = {
+        mode = "sdr";
+        scale = 121.0 / 120;
+      };
+    };
+    keyboard.repeat_delay_ms = 325;
+    scene.window.radius = 8;
+    desktop.autostart = [
+      [
+        "sh"
+        "-ec"
+        ''
+          test "$XDG_CURRENT_DESKTOP" = Yambaru
+          test "$XDG_SESSION_DESKTOP" = yambaru
+          test "$DESKTOP_SESSION" = yambaru
+          test "$XDG_SESSION_TYPE" = wayland
+          test "$WAYLAND_DISPLAY" = yambaru-0
+          test -z "''${DISPLAY+x}''${WAYLAND_SOCKET+x}"
+          export WAYLAND_DEBUG=client
+          exec foot --app-id=from-settings 2>"$XDG_RUNTIME_DIR/from-settings.trace"
+        ''
+      ]
+    ];
+  };
+  lockBinding = overrides: {
+    keyboard.bindings = [
+      (
+        {
+          code = 38;
+          modifiers = [ "super" ];
+          action = "lock";
+        }
+        // overrides
+      )
+    ];
+  };
+  lockProfile = file (
+    lockBinding {
+      trigger = "press";
+      cooldown_ms = 0;
+    }
+    // {
+      desktop.idle_lock_seconds = 86400;
+    }
+  );
+
+  shellProfile = file {
+    desktop = {
+      # Shell commands have a separate, smaller limit from ordinary clients.
+      shell = lib.genList (index: [
+        "waybar"
+        "-c"
+        "panel ${toString index}"
+        ""
+      ]) 8;
+      autostart = lib.replicate 32 [ "foot" ];
+    };
+  };
+  clearShell = file {
+    include = [ "panels.toml" ];
+    desktop.shell = [ ];
+  };
+
+  placementList = count: {
+    desktop.rules = lib.genList (index: {
+      app_id = "org.example.App${toString index}";
+      floating = true;
+    }) count;
+  };
+  placement = file {
+    desktop.rules = [
+      {
+        app_id = "org.example.Terminal";
+        output = "DP-1";
+        workspace = "new";
+        floating = true;
+      }
+      {
+        app_id = "org.example.terminal";
+        floating = true;
+      }
+    ];
+  };
+  clearPlacement = file {
+    include = [ "placement.toml" ];
+    desktop.rules = [ ];
+  };
+
+  x11Profile = file { desktop.xwayland = true; };
+  stopBinding = overrides: {
+    keyboard.bindings = [
+      (
+        {
+          code = 31;
+          modifiers = [
+            "super"
+            "shift"
+          ];
+          action = "stop-sharing";
+        }
+        // overrides
+      )
+    ];
+  };
+  castProfile = file (stopBinding { } // { desktop.screencast = true; });
+  disableCast = file {
+    include = [ "sharing.toml" ];
+    desktop.screencast = false;
+  };
+
+  # Only the ordinary guest consumer needs GI and the PipeWire GStreamer source.
+  castPython =
+    let
+      python = pkgs.python3.withPackages (p: [
+        p.evdev
+        p.pygobject3
+      ]);
+      gst = [
+        pkgs.gst_all_1.gstreamer.out
+        pkgs.gst_all_1.gst-plugins-base
+      ];
+      typelibs = lib.makeSearchPath "lib/girepository-1.0" ([ pkgs.glib.out ] ++ gst);
+      plugins = lib.makeSearchPath "lib/gstreamer-1.0" (gst ++ [ pkgs.pipewire ]);
+    in
+    pkgs.writeShellScript "cast-python" ''
+      export GI_TYPELIB_PATH=${typelibs}
+      export GST_PLUGIN_SYSTEM_PATH_1_0=${plugins}
+      exec ${python}/bin/python "$@"
+    '';
+
+  entry = "share/wayland-sessions/yambaru.desktop";
+  offline = {
+    vlans = [ ];
+    qemu.networkingOptions = lib.mkForce [ "-nic none" ];
+  };
+  sessionVm =
+    {
+      sessionName,
+      sessionTest,
+      lock ? false,
+      sessionLog ? true,
+    }:
+    extra:
+    import ../vm {
+      inherit
+        pkgs
+        yambaru
+        libinput
+        clients
+        sessionName
+        sessionTest
+        lock
+        sessionLog
+        ;
+      desktop = true;
+      sessionModule =
+        { config, ... }:
+        {
+          imports = [
+            nixosModule
+            extra
+          ];
+          programs.yambaru.enable = true;
+          services.displayManager.enable = true;
+          # Session registration disables the default tty1 getty, but no greeter runs here.
+          systemd.targets.getty.wants = [ "autovt@tty1.service" ];
+          # Exec takes no test arguments. Leave only VKMS for normal DRM discovery.
+          virtualisation.qemu.options = [ "-vga none" ];
+          environment.etc."session-test/yambaru.desktop".source =
+            "${config.services.displayManager.sessionData.desktops}/${entry}";
+          environment.etc."session-test/swaylock".source = "${pkgs.swaylock}/bin/swaylock";
+        };
+    };
+in
+{
+  yambaru-session =
+    assert !off.programs.yambaru.enable;
+    assert !on.programs.yambaru.portals.enable;
+    assert on.xdg.portal.config == baseline.xdg.portal.config;
+    assert on.xdg.portal.extraPortals == baseline.xdg.portal.extraPortals;
+    assert lib.any (
+      check: !check.assertion && lib.hasInfix "programs.yambaru.enable" check.message
+    ) withoutDesktop.assertions;
+    assert builtins.elem portal sharing.xdg.portal.extraPortals;
+    assert
+      sharing.xdg.portal.config.yambaru == {
+        "org.freedesktop.impl.portal.ScreenCast" = "yambaru";
+      };
+    assert sharing.xdg.portal.config.common.default == "gtk";
+    assert sharing.xdg.portal.config.niri.default == "gnome";
+    assert sharing.services.displayManager.defaultSession == "niri";
+    assert builtins.elem castPackage sharing.environment.systemPackages;
+    assert !(builtins.elem yambaru sharing.environment.systemPackages);
+    assert lib.remove castSession (sessions sharing) == sessions off;
+    assert lib.count (pkg: pkg == castSession) (sessions sharing) == 1;
+    # An existing desktop may already supply swaylock's PAM policy.
+    assert hasLockerPam off == hasLockerPam baseline;
+    assert hasLockerPam on;
+    assert !(builtins.elem session (sessions off));
+    assert !(builtins.elem yambaru off.environment.systemPackages);
+    assert !(builtins.elem session off.environment.systemPackages);
+    assert !(builtins.elem "yambaru" off.services.displayManager.sessionData.sessionNames);
+    assert on.programs.yambaru.package == yambaru;
+    assert builtins.elem yambaru on.environment.systemPackages;
+    assert builtins.elem session on.environment.systemPackages;
+    assert builtins.elem "niri" on.services.displayManager.sessionData.sessionNames;
+    assert builtins.elem "yambaru" on.services.displayManager.sessionData.sessionNames;
+    assert lib.count (pkg: pkg == session) (sessions on) == 1;
+    assert lib.remove session (sessions on) == sessions off;
+    assert on.services.displayManager.defaultSession == "niri";
+    assert !on.services.displayManager.autoLogin.enable;
+    assert session.providedSessions == [ "yambaru" ];
+    assert !disabled.wayland.windowManager.yambaru.enable;
+    assert disabled.home.packages == [ ];
+    assert !(disabled ? xdg.configFile."yambaru/config.toml");
+    assert
+      bare.home.packages == [
+        yambaru
+        session
+      ];
+    assert !(bare ? xdg.configFile."yambaru/config.toml");
+    assert systemInstall.home.packages == [ ];
+    assert systemInstall ? xdg.configFile."yambaru/config.toml";
+    assert rejected { version = 2; };
+    assert rejected { include = [ " " ]; };
+    assert rejected { outputs.DP-1.mode = "hdr"; };
+    assert rejected { outputs.DP-1.scale = 1.001; };
+    assert rejected { desktop.autostart = [ [ " " ] ]; };
+    assert rejected { desktop.shell = [ "waybar" ]; };
+    assert rejected { desktop.shell = [ [ ] ]; };
+    assert rejected { desktop.shell = [ [ " " ] ]; };
+    assert rejected { desktop.shell = lib.replicate 9 [ "mako" ]; };
+    assert !(rejected (placementList 64));
+    assert rejected (placementList 65);
+    assert rejected {
+      desktop.rules = [
+        {
+          app_id = builtins.fromJSON ''"org.example.Terminal\u00a0"'';
+          floating = true;
+        }
+      ];
+    };
+    assert rejected {
+      desktop.rules = [
+        {
+          app_id = "org.example.Terminal";
+          floating = false;
+        }
+      ];
+    };
+    assert rejected {
+      desktop.rules = lib.replicate 2 {
+        app_id = "org.example.Terminal";
+        workspace = "new";
+      };
+    };
+    assert rejected { desktop.ipc_reload = "true"; };
+    assert rejected { desktop.ipc_reload = 1; };
+    assert rejected { desktop.xwayland = "true"; };
+    assert rejected { desktop.screencast = "true"; };
+    assert !(rejected { desktop.screencast = true; });
+    assert rejected {
+      desktop.screencast = true;
+      keyboard.bindings = [ ];
+    };
+    assert rejected (stopBinding {
+      trigger = "release";
+    });
+    assert rejected (stopBinding {
+      trigger = "repeat";
+    });
+    assert rejected (stopBinding {
+      cooldown_ms = 1;
+    });
+    assert rejected (stopBinding {
+      command = [ "foot" ];
+    });
+    assert rejected { desktop.idle_lock_seconds = 0; };
+    assert !(rejected { desktop.idle_lock_seconds = 1; });
+    assert rejected { desktop.idle_lock_seconds = 86401; };
+    assert !(rejected (lockBinding { }));
+    assert rejected (lockBinding {
+      trigger = "release";
+    });
+    assert rejected (lockBinding {
+      trigger = "repeat";
+    });
+    assert rejected (lockBinding {
+      cooldown_ms = 1;
+    });
+    assert rejected (lockBinding {
+      command = [ "foot" ];
+    });
+    assert rejected {
+      keyboard.bindings = [
+        {
+          code = 33;
+          action = "spawn";
+        }
+      ];
+    };
+    pkgs.runCommand "yambaru-session" { } ''
+      test -x ${session}/bin/yambaru-session
+      ${pkgs.python3}/bin/python - <<'PY'
+      import configparser
+      import math
+      import tomllib
+      from pathlib import Path
+      from subprocess import run
+
+      desktop = configparser.ConfigParser(interpolation=None)
+      desktop.optionxform = str
+      desktop.read("${session}/${entry}")
+      app = desktop["Desktop Entry"]
+      assert app["Type"] == "Application" and app["Name"] == "Yambaru"
+      assert app["DesktopNames"] == "Yambaru;"
+      assert app["Exec"] == app["TryExec"] == "${session}/bin/yambaru-session"
+      assert not app.getboolean("Hidden", False) and not app.getboolean("NoDisplay", False)
+      assert tomllib.loads(Path("${file { }}").read_text()) == {"version": 1}
+      explicit = tomllib.loads(Path("${file { keyboard.bindings = [ ]; }}").read_text())
+      assert explicit["keyboard"]["bindings"] == []
+      base = tomllib.loads(Path("${base}").read_text())
+      assert base["keyboard"]["bindings"][0]["action"] == "quit"
+      assert base["keyboard"]["repeat_rate_hz"] == 31
+      profile = tomllib.loads(Path("${profile}").read_text())
+      assert profile["include"] == ["base.toml"]
+      assert base["desktop"]["ipc_reload"] is True
+      assert "ipc_reload" not in profile["desktop"]
+      no_reload = tomllib.loads(Path("${disableReload}").read_text())
+      assert no_reload["include"] == ["base.toml"] and no_reload["desktop"]["ipc_reload"] is False
+      assert "shell" not in profile["desktop"]
+      assert "xwayland" not in profile["desktop"]
+      assert "screencast" not in profile["desktop"]
+      assert "rules" not in profile["desktop"]
+      placement = tomllib.loads(Path("${placement}").read_text())
+      assert placement["desktop"]["rules"] == [
+          {"app_id": "org.example.Terminal", "output": "DP-1", "workspace": "new", "floating": True},
+          {"app_id": "org.example.terminal", "floating": True},
+      ]
+      cleared = tomllib.loads(Path("${clearPlacement}").read_text())
+      assert cleared["include"] == ["placement.toml"] and cleared["desktop"]["rules"] == []
+      sharing = tomllib.loads(Path("${castProfile}").read_text())
+      assert sharing["desktop"]["screencast"] is True
+      assert sharing["keyboard"]["bindings"] == [
+          {"code": 31, "modifiers": ["super", "shift"], "action": "stop-sharing"}
+      ]
+      disabled = tomllib.loads(Path("${disableCast}").read_text())
+      assert disabled["include"] == ["sharing.toml"] and disabled["desktop"]["screencast"] is False
+      assert tomllib.loads(Path("${x11Profile}").read_text())["desktop"]["xwayland"] is True
+      panels = tomllib.loads(Path("${shellProfile}").read_text())["desktop"]
+      assert panels["shell"] == [["waybar", "-c", f"panel {i}", ""] for i in range(8)]
+      assert panels["autostart"] == [["foot"]] * 32
+      clear = tomllib.loads(Path("${clearShell}").read_text())
+      assert clear["include"] == ["panels.toml"] and clear["desktop"]["shell"] == []
+      assert profile["outputs"]["Virtual-1"]["scale"] == 1.5
+      assert abs(profile["outputs"]["DP-2"]["scale"] - 121 / 120) <= math.ulp(121 / 120)
+      assert profile["keyboard"] == {"repeat_delay_ms": 325}
+      assert profile["scene"]["window"]["radius"] == 8
+      lock = tomllib.loads(Path("${lockProfile}").read_text())
+      assert lock["desktop"]["idle_lock_seconds"] == 86400
+      assert lock["keyboard"]["bindings"] == [
+          {"code": 38, "modifiers": ["super"], "action": "lock", "trigger": "press", "cooldown_ms": 0}
+      ]
+
+      # Home Manager links both files; includes resolve beside the link, not in the store.
+      config = Path.cwd() / "desktop" / "config.toml"
+      config.parent.mkdir()
+      config.symlink_to("${profile}")
+      check = ["${yambaru}/bin/yambaru", "--check-config"]
+      missing = run([*check, config], env={}, timeout=10)
+      assert missing.returncode == 1, missing.returncode
+      config.with_name("base.toml").symlink_to("${base}")
+      run([*check, config], env={}, timeout=10, check=True)
+      run([*check, "${x11Profile}"], env={}, timeout=10, check=True)
+      opted_out = config.with_name("no-reload.toml")
+      opted_out.symlink_to("${disableReload}")
+      run([*check, opted_out], env={}, timeout=10, check=True)
+
+      # The stock package lacks portal support. Check the effective value after includes.
+      enabled = config.with_name("sharing.toml")
+      enabled.symlink_to("${castProfile}")
+      unsupported = run([*check, enabled], env={}, timeout=10, capture_output=True)
+      assert unsupported.returncode == 1, unsupported.returncode
+      assert b"desktop.screencast" in unsupported.stderr and b"portal" in unsupported.stderr, unsupported.stderr
+      disabled = config.with_name("disabled.toml")
+      disabled.symlink_to("${disableCast}")
+      run([*check, disabled], env={}, timeout=10, check=True)
+
+      rules = config.with_name("placement.toml")
+      rules.symlink_to("${placement}")
+      override = config.with_name("clear.toml")
+      override.symlink_to("${clearPlacement}")
+      for path in (rules, override):
+          run([*check, path], env={}, timeout=10, check=True)
+      PY
+      touch "$out"
+    '';
+
+  yambaru-session-vm =
+    sessionVm
+      {
+        sessionName = "yambaru-session-vm";
+        sessionTest = ./login.py;
+      }
+      {
+        environment.etc = {
+          "session-test/config.toml".source = profile;
+          "session-test/base.toml".source = base;
+        };
+      };
+
+  yambaru-apps-vm =
+    sessionVm
+      {
+        sessionName = "yambaru-apps-vm";
+        sessionTest = ./apps.py;
+      }
+      {
+        environment.systemPackages = [ pkgs.firefox ];
+        environment.etc."session-test/selection.html".source = ./selection.html;
+        virtualisation = offline // {
+          memorySize = 3072;
+        };
+      };
+
+  yambaru-lock-vm =
+    sessionVm
+      {
+        sessionName = "yambaru-lock-vm";
+        sessionTest = ./lock.py;
+        lock = true;
+      }
+      (
+        { config, ... }:
+        let
+          pam = "${config.security.pam.package}/lib/security";
+          auth = config.security.pam.services.swaylock.rules.auth;
+          policy = "/run/yambaru-deny";
+          hold = pkgs.writeScript "hold-second-request" ''
+            #!${pkgs.python3}/bin/python3 -I
+            import os
+            from pathlib import Path
+            from select import select
+
+            if Path("${policy}").stat().st_size == 0:
+                # The controller owns the fresh release pipe for this lock.
+                fd = os.open("/run/yambaru-release", os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+                Path("/run/user/1000/entered").mkdir()
+                if not select([fd], [], [], 5)[0] or os.read(fd, 1) != b"1":
+                    raise SystemExit(1)
+          '';
+        in
+        {
+          boot.kernelParams = [ "yambaru.lock-test=1" ];
+          environment.etc."session-test/lock-guest".source = ./lock.py;
+          virtualisation = offline;
+
+          # This guest alone denies the first request by policy. The observer
+          # holds the second before the unchanged normal authentication stack.
+          security.pam.services.swaylock.rules.auth = {
+            test-policy = {
+              order = auth.unix.order - 2;
+              control = "required";
+              modulePath = "${pam}/pam_listfile.so";
+              args = [
+                "quiet"
+                "item=user"
+                "sense=deny"
+                "onerr=fail"
+                "file=${policy}"
+              ];
+            };
+            test-hold = {
+              order = auth.unix.order - 1;
+              control = "requisite";
+              modulePath = "${pam}/pam_exec.so";
+              args = [
+                "quiet"
+                "quiet_log"
+                "${hold}"
+              ];
+            };
+            # Successful UNIX authentication skips the terminal deny rule.
+            test-denied = {
+              order = auth.deny.order + 1;
+              control = "optional";
+              modulePath = "${pam}/pam_exec.so";
+              args = [
+                "quiet"
+                "quiet_log"
+                "${pkgs.coreutils}/bin/mkdir"
+                "/run/user/1000/denied"
+              ];
+            };
+          };
+        }
+      );
+
+  yambaru-shell-vm =
+    sessionVm
+      {
+        sessionName = "yambaru-shell-vm";
+        sessionTest = ./shell.py;
+      }
+      {
+        # The normal login's user bus is shared by mako and notify-send.
+        services.dbus.enable = true;
+        environment.systemPackages = [
+          pkgs.waybar
+          pkgs.mako
+          pkgs.libnotify
+        ];
+        virtualisation = offline;
+      };
+
+  yambaru-x11-vm =
+    sessionVm
+      {
+        sessionName = "yambaru-x11-vm";
+        sessionTest = ./x11.py;
+        sessionLog = false;
+      }
+      {
+        boot.kernelParams = [ "yambaru.x11-test=1" ];
+        environment.etc."session-test/x11-guest".source = ./x11.py;
+        # Use the standard socket directory from systemd's x11.conf, not an X server.
+        environment.systemPackages = [ pkgs.tk ];
+        virtualisation = offline;
+      };
+
+  yambaru-cast-vm =
+    sessionVm
+      {
+        sessionName = "yambaru-cast-vm";
+        sessionTest = ./cast.py;
+        sessionLog = false;
+      }
+      {
+        imports = [ castServices ];
+        boot.kernelParams = [ "yambaru.cast-test=1" ];
+        environment.etc = {
+          "session-test/cast-guest".source = ./cast.py;
+          "session-test/cast-python".source = castPython;
+        };
+        virtualisation = offline;
+      };
+
+  yambaru-sleep-vm =
+    sessionVm
+      {
+        sessionName = "yambaru-sleep-vm";
+        sessionTest = ./sleep.py;
+        sessionLog = false;
+      }
+      {
+        boot.kernelParams = [ "yambaru.sleep-test=1" ];
+        security.polkit.enable = true;
+        environment.etc = {
+          "session-test/sleep-guest".source = ./sleep.py;
+          "session-test/yam".source = "${yambaru}/bin/yam";
+          "session-test/swayidle".source = "${pkgs.swayidle}/bin/swayidle";
+        };
+        virtualisation = offline;
+      };
+}

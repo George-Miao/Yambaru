@@ -160,16 +160,17 @@ def exports(armed):
     print(f"armed={armed}: {len(files)} owner-only exports, {len(replies)} responses")
 
 
-def exercise(armed):
+def reload_config(daemon, *, accepted):
     log = RUNTIME / "daemon.log"
-    client_log = RUNTIME / "client.log"
+    expected = b"yambaru: config reload " + (b"accepted" if accepted else b"rejected:")
+    before = log.stat().st_size
+    daemon.send_signal(signal.SIGHUP)
+    until(daemon, lambda: expected in log.read_bytes()[before:])
+    print(expected.decode())
 
-    def reload(name, level, expected):
-        configure(name, level)
-        before = log.stat().st_size
-        daemon.send_signal(signal.SIGHUP)
-        until(daemon, lambda: expected in log.read_bytes()[before:])
-        print(expected.decode())
+
+def exercise(armed):
+    client_log = RUNTIME / "client.log"
 
     configure("initial", "1.0")
     with exports(armed) as (daemon, request, unchanged):
@@ -178,7 +179,8 @@ def exercise(armed):
             until(client, lambda: "scene 1 presented" in client_log.read_text())
             unchanged()
             if armed:
-                reload("invalid", "undefined", b"yambaru: config reload rejected:")
+                configure("invalid", "undefined")
+                reload_config(daemon, accepted=False)
                 check_image(request(), 1)
             else:
                 daemon.send_signal(signal.SIGUSR1)
@@ -187,7 +189,8 @@ def exercise(armed):
             until(client, lambda: "scene 2 presented" in client_log.read_text())
             unchanged()
             if armed:
-                reload("replacement", "0.21404114", b"yambaru: config reload accepted")
+                configure("replacement", "0.21404114")
+                reload_config(daemon, accepted=True)
                 # Exercise a real write failure, not a second successful
                 # export followed by deletion or reuse of the old image.
                 RUNTIME.chmod(0o500)
@@ -202,6 +205,107 @@ def exercise(armed):
             client.stdin.write(b"quit\n")
             client.stdin.flush()
         assert "1 passed; 0 failed; 0 ignored" in client_log.read_text()
+
+
+def window_config(body, rate, open_ms=160, *, fps=5):
+    shader = RUNTIME / "window.wgsl"
+    shader.write_text(f"""
+        fn window(pixel: vec4f, uv: vec2f, event: u32, progress: f32, seconds: f32,
+                  extent: vec2f, scale: f32, white: f32) -> vec3f {{
+            {body}
+        }}
+    """)
+    CONFIG.write_text(f"""
+        version = 1
+        [outputs."{CONNECTOR}"]
+        mode = "hdr"
+        white_nits = 203
+        [keyboard]
+        repeat_rate_hz = {rate}
+        [scene]
+        private_apps = ["secret"]
+        [scene.window]
+        hook = "{shader}"
+        opacity = 255
+        inactive_dim = 0
+        preview_dim = 0
+        backdrop_dim = 0
+        [scene.window.motion]
+        reduced = true
+        open_ms = {open_ms}
+        [scene.window.background_fps]
+        "visible" = {fps}
+    """)
+
+
+def window_sample(path, value, gain):
+    # Neutral sRGB input, linear-light gain below the knee and 10% capture
+    # headroom. All fixture values use the power branch of both transfers.
+    linear = ((value / 255 + 0.055) / 1.055) ** 2.4
+    expected = round(255 * (1.055 * (linear * gain / 1.1) ** (1 / 2.4) - 0.055))
+    with capture(path) as image:
+        # One scrolling column, centered in the left half of the 1280x720 head.
+        rgb = image.crop((288, 328, 352, 392)).getextrema()[:3]
+        for lo, hi in rgb:
+            assert expected - 1 <= lo <= hi <= expected + 1, (value, gain, expected, rgb)
+        print(f"window scene: source={value} gain={gain} expected={expected} rgb={rgb}")
+
+
+def window_scene():
+    # Stable event 0 has progress 1 and elapsed time 0. The hook must run
+    # on a real client redraw without a timed screenshot or a synthetic tick.
+    initial = "return pixel.rgb * 0.25 * select(0.0, progress - seconds, event == 0u);"
+    replacement = "return pixel.rgb * 0.75 * select(0.0, progress - seconds, event == 0u);"
+    log = RUNTIME / "window-client.log"
+    frames = []
+
+    def sample(value, gain, rate, *, fps=None):
+        command = str(value) if fps is None else f"{value} {fps}"
+        client.stdin.write(f"{command}\n".encode())
+        client.stdin.flush()
+        marker = f"window {len(frames) + 1} presented {value}\n"
+        until(client, lambda: marker in log.read_text())
+        if fps is not None:
+            proof, = (line for line in log.read_text().splitlines()
+                      if line.startswith(f"background fps={fps} hidden_ms="))
+            assert proof.endswith(" restored"), proof
+            print(proof)
+        state = json.loads(check_output(["yam", "snapshot"], timeout=3))["native"]
+        head, = state["outputs"]
+        assert head["workspace"] is not None, head
+        assert state["keyboard"]["repeat_rate_hz"] == rate, state["keyboard"]
+        frames.append(request())
+        window_sample(frames[-1], value, gain)
+
+    window_config(initial, 31)
+    with exports(True) as (daemon, request, _):
+        cmd = [CLIENT, "--ignored", "--exact", "window_scene", "--nocapture", "--test-threads=1"]
+        with launch(log, cmd) as client:
+            sample(255, 0.25, 31)
+            for value, body, duration in [
+                (128, "return undefined;", 160),
+                (192, "if event == 0u { return pixel.rgb; } " + replacement, 160),
+                (224, replacement, 2001),
+            ]:
+                window_config(body, 47, duration)
+                reload_config(daemon, accepted=False)
+                sample(value, 0.25, 31)
+            # Change only the invalid rate between proposals. Require the
+            # running session to retain or replace all three settings together.
+            window_config(replacement, 47, fps=31)
+            reload_config(daemon, accepted=False)
+            sample(128, 0.25, 31, fps=5)
+            window_config(replacement, 47, fps=2)
+            reload_config(daemon, accepted=True)
+            sample(128, 0.75, 47, fps=2)
+            client.stdin.write(b"quit\n")
+            client.stdin.flush()
+        assert "1 passed; 0 failed; 0 ignored" in log.read_text()
+    archive = RUNTIME / "window-scene"
+    archive.mkdir()
+    for path in frames:
+        path.rename(archive / path.name)
+    print("window scene: accepted, retained and replaced pipeline verified")
 
 
 def patch_samples(path, state):
@@ -274,4 +378,5 @@ def patches():
 assert os.getuid() != 0 and stat.S_IMODE(RUNTIME.stat().st_mode) == 0o700
 exercise(False)
 patches()
+window_scene()
 exercise(True)

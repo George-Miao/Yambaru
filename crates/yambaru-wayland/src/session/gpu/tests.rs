@@ -24,7 +24,11 @@ use super::super::presentation::Wake;
 use super::super::tests::attach;
 use super::super::{Session, TestInput, any_ready};
 
+mod cast;
 mod export;
+mod layer;
+mod lock;
+mod workspace;
 
 #[test]
 fn continuous_input_and_retirement_do_not_starve_later_fences() {
@@ -66,6 +70,8 @@ fn continuous_input_and_retirement_do_not_starve_later_fences() {
 
 #[derive(Default)]
 struct Client {
+    locker: Option<lock::Locker>,
+    shell: Option<layer::Shell>,
     colors: Option<manager::WpColorManagerV1>,
     color_changes: Vec<u32>,
     compositor: Option<wl_compositor::WlCompositor>,
@@ -97,7 +103,12 @@ impl Dispatch<wl_registry::WlRegistry, ()> for Client {
                 "wl_subcompositor" => state.sub = Some(reg.bind(name, 1, qh, ())),
                 "wp_viewporter" => state.viewporter = Some(reg.bind(name, 1, qh, ())),
                 "wp_presentation" => state.presentation = Some(reg.bind(name, 1, qh, ())),
-                _ => (),
+                "zwlr_layer_shell_v1" => state.shell = Some(reg.bind(name, 4, qh, ())),
+                _ => {
+                    if let Some(locker) = &mut state.locker {
+                        locker.bind(reg, name, &interface, qh);
+                    }
+                }
             }
         }
     }

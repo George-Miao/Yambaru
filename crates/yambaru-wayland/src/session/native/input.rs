@@ -1,3 +1,6 @@
+use std::time::Instant;
+
+use smithay::backend::input::AxisSource;
 use smithay::delegate_pointer_gestures;
 use smithay::input::pointer::{
     GestureHoldBeginEvent, GestureHoldEndEvent, GesturePinchBeginEvent, GesturePinchEndEvent,
@@ -5,13 +8,67 @@ use smithay::input::pointer::{
 };
 use smithay::utils::SERIAL_COUNTER;
 
-use super::State;
-use crate::native::{Event, Gesture, Owner, Phase};
+use super::{Activation, Native, State};
+use crate::native::{Event, Gesture, Owner, Phase, Sources};
+
+#[cfg(test)]
+mod tests;
+
+impl Native {
+    pub(in crate::session) fn reset_lock_input(&mut self, state: &mut State) {
+        if state.take_lock_reset() && self.seat == Activation::Ready {
+            // The logical seat has already been balanced. Discard both the
+            // old generation's terminal edges and unread kernel/libinput
+            // batches; timestamps cannot distinguish a queued old press.
+            let input = self.input.as_mut().expect("enabled seat");
+            input.cancel(drop);
+            input.measure(!state.locked());
+            state.scroll = Default::default();
+        }
+    }
+}
+
+fn activity(event: &Event) -> bool {
+    match event {
+        Event::Key { cancelled, .. } | Event::Button { cancelled, .. } => !cancelled,
+        Event::KeyRevoked { .. } => false,
+        Event::Motion { delta, raw, .. } => *delta != (0., 0.) || *raw != (0., 0.),
+        Event::Axis { frame, .. } => {
+            frame.axis != (0., 0.) || frame.v120.is_some_and(|v| v != (0, 0))
+        }
+        Event::Gesture { phase, .. } => !matches!(phase, Phase::End { cancelled: true }),
+    }
+}
+
+#[cfg(feature = "test-input")]
+impl crate::session::Session {
+    /// Dispatch a native input event in the isolated headless workspace lab.
+    pub fn workspace_input(&mut self, event: Event) {
+        assert!(self.native.is_none() && self.state.workspaces.is_some());
+        self.state.native_event(event);
+    }
+}
 
 impl State {
     pub(super) fn native_event(&mut self, event: Event) {
-        if !self.keyboard_active {
+        self.source_event(event, None);
+    }
+
+    pub(super) fn source_event(&mut self, event: Event, sources: Option<Sources<'_>>) {
+        if !self.keyboard_active || (sources.is_some() && self.lock_reset_pending()) {
             return;
+        }
+        if self.locked() {
+            match event {
+                Event::Key { .. } | Event::KeyRevoked { .. } => {}
+                Event::Axis { device, frame } if frame.source == Some(AxisSource::Finger) => {
+                    self.finger_route(device, &frame, None);
+                    return;
+                }
+                _ => return,
+            }
+        } else if activity(&event) {
+            self.activity(Instant::now());
         }
         match event {
             Event::Motion {
@@ -28,28 +85,63 @@ impl State {
             Event::Button {
                 code, down, time, ..
             } => self.button(code, down, time),
-            Event::Key { code, down, time } => self.key(code, down, time),
-            Event::Axis(axis) => {
+            Event::Key {
+                device,
+                code,
+                down,
+                time,
+                cancelled,
+            } => {
+                // A new press must see the preceding layout command. Another
+                // up may be part of the very same disconnect, so never force
+                // it.
+                if down
+                    && !cancelled
+                    && self.release_deadline().is_some()
+                    && let Some(sources) = sources
+                {
+                    self.settle_releases(Instant::now(), true, |release| sources.live(release));
+                }
+                let terminal = if down {
+                    None
+                } else {
+                    sources.and_then(Sources::release)
+                };
+                self.native_key(device, code, down, time, cancelled, terminal);
+            }
+            Event::KeyRevoked { device, code } => self.revoke_key(device, code),
+            Event::Axis { device, frame } => {
+                if self.navigation_axis(device, &frame) {
+                    return;
+                }
                 let pointer = self.pointer.clone();
-                pointer.axis(self, axis);
+                pointer.axis(self, frame);
                 pointer.frame(self);
             }
             Event::Gesture {
+                device,
                 kind,
                 phase,
                 fingers,
                 time,
                 owner: Owner::Client,
-                ..
             } => {
-                self.gesture(kind, phase, fingers, time);
+                if self.forward_gesture(device, kind, phase) {
+                    self.gesture(kind, phase, fingers, time);
+                }
             }
-            // Reserved for shell navigation. The input source counts the
-            // admission; no client gesture or workspace action is generated.
             Event::Gesture {
+                device,
+                kind,
+                phase,
+                fingers,
                 owner: Owner::Navigation,
                 ..
-            } => (),
+            } => {
+                if fingers == 4 {
+                    self.navigation_gesture(device, kind, phase);
+                }
+            }
         }
     }
 

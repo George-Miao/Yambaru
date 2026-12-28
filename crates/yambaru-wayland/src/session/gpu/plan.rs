@@ -17,8 +17,12 @@ use yambaru_render::{
 
 use super::super::presentation::Feedback;
 use super::super::scene::Queued;
-use super::super::{State, buffer, subsurface};
+use super::super::{State, buffer, cast, subsurface};
 use super::Head;
+
+mod workspace;
+
+pub(super) use workspace::{Evidence, Workspace};
 
 type Pixels = Rectangle<i32, Physical>;
 
@@ -34,6 +38,7 @@ struct Sample {
     texture: Rc<Texture>,
     color: Color,
     private: bool,
+    transient: bool,
     source: [f32; 4],
     transform: Rotation,
     opaque: Opacity,
@@ -64,9 +69,17 @@ impl Head {
         cursor: &Texture,
         clock: Option<f32>,
     ) -> Result<(), Error> {
+        if self.workspace.is_some() {
+            return self.compose_workspace(state, target, deadline, cursor, clock);
+        }
         let start = Instant::now();
         let mut queued = std::mem::take(&mut state.head(self.id).queued);
-        let mut scene = self.collect(state, &mut queued, false);
+        let mut scene = if self.cover.is_some() {
+            self.cover_scene(state, &mut queued)
+        } else {
+            self.collect(state, &mut queued, false)
+        };
+        queued.lock = Some(state.lock_frame(self.id));
         self.members.queued = scene.members.take().unwrap();
         if self.image.as_ref() == Some(&scene.image) {
             self.queue.failed(target);
@@ -74,7 +87,7 @@ impl Head {
             state.head(self.id).queued = queued;
             return Ok(());
         }
-        let feedback = scene.visible_feedback();
+        let feedback = scene.visible_feedback(&[], None, [], false);
         let frame = scene.render(
             state.buffers.renderer(),
             self.destination,
@@ -101,9 +114,12 @@ impl Head {
         cursor: &Texture,
         clock: Option<f32>,
     ) -> Result<Frame, Error> {
-        let scene = self.collect(state, &mut Queued::default(), true);
         let destination =
             Destination::capture(self.destination.white()).expect("validated output white");
+        if self.workspace.is_some() {
+            return self.capture_workspace(state, destination, target, deadline, cursor);
+        }
+        let scene = self.collect(state, &mut Queued::default(), true);
         scene.render(
             state.buffers.renderer(),
             destination,
@@ -114,17 +130,33 @@ impl Head {
         )
     }
 
-    fn collect(&mut self, state: &State, queued: &mut Queued, capture: bool) -> Scene {
-        let bounds = state.space.output_geometry(&self.output).unwrap();
+    fn scene(&mut self, capture: bool) -> Scene {
         let size = self.output.current_mode().unwrap().size;
-        let mut scene = Scene {
+        Scene {
             scale: self.output.current_scale().fractional_scale(),
             clip: Rectangle::from_size(size),
             image: Image::default(),
             samples: Vec::new(),
             members: (!capture).then(|| self.members.stage()),
             overlays: 0,
-        };
+        }
+    }
+
+    // A plain resolve clears the entire linear target and resolves over
+    // opaque black. Bind only the committed locker tree; a synchronized
+    // indicator can change independently of the retained root attachment.
+    fn cover_scene(&mut self, state: &State, queued: &mut Queued) -> Scene {
+        queued.discard();
+        let mut scene = self.scene(false);
+        if let Some(root) = state.lock_surface(self.id) {
+            scene.overlay(root, Point::default(), queued, false, true);
+        }
+        scene
+    }
+
+    fn collect(&mut self, state: &State, queued: &mut Queued, capture: bool) -> Scene {
+        let bounds = state.space.output_geometry(&self.output).unwrap();
+        let mut scene = self.scene(capture);
         state.stage(self.id, bounds, queued);
         let mut owner = None;
         let mut private = false;
@@ -139,15 +171,28 @@ impl Head {
             });
         }
         scene.overlays = scene.samples.len();
-        let pointer = state.pointer.current_location() - bounds.loc.to_f64();
+        Self::overlays(state, &mut scene, queued, bounds.loc.to_f64(), capture);
+        scene
+    }
+
+    fn overlays(
+        state: &State,
+        scene: &mut Scene,
+        queued: &mut Queued,
+        origin: Point<f64, Logical>,
+        capture: bool,
+    ) -> usize {
+        let pointer = state.pointer.current_location() - origin;
         if let Some(icon) = state.drag_icon() {
             scene.overlay(
                 icon,
                 pointer + state.drag_icon_offset().to_f64(),
                 queued,
                 capture && state.private_overlay(icon),
+                false,
             );
         }
+        let cursor = scene.samples.len();
         match state.visible_cursor() {
             CursorImageStatus::Surface(surface) => {
                 let hotspot = with_states(surface, |data| {
@@ -161,6 +206,7 @@ impl Head {
                     pointer - hotspot.to_f64(),
                     queued,
                     capture && state.private_overlay(surface),
+                    false,
                 );
             }
             CursorImageStatus::Named(_) => {
@@ -171,7 +217,7 @@ impl Head {
             }
             CursorImageStatus::Hidden => (),
         }
-        scene
+        cursor
     }
 }
 
@@ -186,31 +232,10 @@ impl Scene {
         clock: Option<f32>,
     ) -> Result<Frame, Error> {
         let mut draws = Vec::with_capacity(self.samples.len() + 2);
-        for (index, (sample, (_, destination))) in
-            self.samples.iter().zip(&self.image.surfaces).enumerate()
-        {
-            draws.push(Draw {
-                size: [destination.size.w as u32, destination.size.h as u32],
-                source: sample.source,
-                transform: sample.transform,
-                color: sample.color,
-                overlay: index >= self.overlays,
-                privacy: Privacy {
-                    private: sample.private,
-                    parent: None,
-                },
-                ..Draw::new(&sample.texture, [destination.loc.x, destination.loc.y])
-            });
+        for index in 0..self.samples.len() {
+            draws.push(self.draw(index, cursor, self.samples[index].private));
         }
-        if let Some(hot) = self.image.cross {
-            for rect in cross(hot) {
-                draws.push(Draw {
-                    size: [rect.size.w as u32, rect.size.h as u32],
-                    overlay: true,
-                    ..Draw::new(cursor, [rect.loc.x, rect.loc.y])
-                });
-            }
-        }
+        self.crosshair(&mut draws, cursor);
         let size = [self.clip.size.w as u32, self.clip.size.h as u32];
         let plan = Plan {
             target,
@@ -221,16 +246,19 @@ impl Scene {
             readback: false,
         };
         if let Some(seconds) = clock {
-            let panel = Panel {
-                origin: size.map(|extent| (extent / 4) as i32),
-                size: size.map(|extent| (extent / 2).max(1)),
-                seconds,
-                progress: seconds.fract(),
-            };
-            renderer.panel(plan, destination, 0, panel)
+            renderer.panel(plan, destination, 0, panel(size, seconds))
         } else {
             renderer.resolve(plan, destination, 0)
         }
+    }
+}
+
+fn panel(size: [u32; 2], seconds: f32) -> Panel {
+    Panel {
+        origin: size.map(|extent| (extent / 4) as i32),
+        size: size.map(|extent| (extent / 2).max(1)),
+        seconds,
+        progress: seconds.fract(),
     }
 }
 
@@ -240,21 +268,116 @@ fn cross(hot: Point<i32, Physical>) -> [Pixels; 2] {
 }
 
 impl Scene {
+    fn draw<'a>(&'a self, index: usize, blank: &'a Texture, private: bool) -> Draw<'a> {
+        let destination = self.image.surfaces[index].1;
+        let origin = [destination.loc.x, destination.loc.y];
+        let mut draw = if private {
+            // Redaction is decided before binding sources. No descriptor in
+            // the export pass can address a protected image.
+            Draw::new(blank, origin)
+        } else {
+            let sample = &self.samples[index];
+            Draw {
+                source: sample.source,
+                transform: sample.transform,
+                color: sample.color,
+                ..Draw::new(&sample.texture, origin)
+            }
+        };
+        draw.size = [destination.size.w as u32, destination.size.h as u32];
+        draw.overlay = index >= self.overlays;
+        draw.privacy = Privacy {
+            private,
+            parent: None,
+        };
+        draw
+    }
+
+    fn crosshair<'a>(&self, draws: &mut Vec<Draw<'a>>, cursor: &'a Texture) {
+        if let Some(hot) = self.image.cross {
+            for rect in cross(hot) {
+                draws.push(Draw {
+                    size: [rect.size.w as u32, rect.size.h as u32],
+                    overlay: true,
+                    ..Draw::new(cursor, [rect.loc.x, rect.loc.y])
+                });
+            }
+        }
+    }
+
     // Walk the submitted stack from front to back. Only known opacity
     // occludes. A hidden request stays on its sample for a later reveal;
     // frame callbacks were captured independently when staging the scene.
-    fn visible_feedback(&mut self) -> Vec<Feedback> {
-        let Some(first) = self.samples.iter().position(|s| s.feedback.is_some()) else {
+    fn visible_feedback(
+        &mut self,
+        windows: &[yambaru_render::Window],
+        shell: Option<(&mut Scene, usize)>,
+        opaque_fills: impl IntoIterator<Item = Pixels>,
+        indicator: bool,
+    ) -> Vec<Feedback> {
+        let first = self.samples.iter().position(|s| s.feedback.is_some());
+        let shell_first = shell
+            .as_ref()
+            .and_then(|(s, _)| s.samples.iter().position(|s| s.feedback.is_some()));
+        if first.is_none() && shell_first.is_none() {
             return Vec::new();
-        };
+        }
         let mut covered = Region32::default();
+        if indicator {
+            let size = [self.clip.size.w as u32, self.clip.size.h as u32];
+            cast::indicator(size, |[x, y, w, h], _| {
+                covered = covered.union_rect(x as i32, y as i32, w, h);
+            });
+        }
         if let Some(hot) = self.image.cross {
             for rect in cross(hot) {
                 covered = union_rect(&covered, rect);
             }
         }
         let mut feedback = Vec::new();
-        for i in (first..self.samples.len()).rev() {
+        if let Some((shell, foreground)) = shell {
+            // Occlusion follows the actual interleaved draw order, even
+            // though the shell is never part of a retained workspace.
+            self.collect_feedback(
+                foreground..self.samples.len(),
+                windows,
+                &mut covered,
+                &mut feedback,
+            );
+            shell.collect_feedback(
+                shell.overlays..shell.samples.len(),
+                &[],
+                &mut covered,
+                &mut feedback,
+            );
+            self.collect_feedback(0..foreground, windows, &mut covered, &mut feedback);
+            if let Some(first) = shell_first.filter(|&i| i < shell.overlays) {
+                // Card fills sit behind workspace samples but in front of
+                // the lower shell band, even on an empty workspace.
+                for rect in opaque_fills {
+                    covered = union_rect(&covered, rect);
+                }
+                shell.collect_feedback(first..shell.overlays, &[], &mut covered, &mut feedback);
+            }
+        } else {
+            self.collect_feedback(
+                first.unwrap()..self.samples.len(),
+                windows,
+                &mut covered,
+                &mut feedback,
+            );
+        }
+        feedback
+    }
+
+    fn collect_feedback(
+        &mut self,
+        range: std::ops::Range<usize>,
+        windows: &[yambaru_render::Window],
+        covered: &mut Region32,
+        feedback: &mut Vec<Feedback>,
+    ) {
+        for i in range.rev() {
             let sample = &mut self.samples[i];
             let destination = self.image.surfaces[i].1;
             let rect = destination.intersection(self.clip).unwrap();
@@ -270,17 +393,22 @@ impl Scene {
             if let Some(ticket) = sample.feedback.take() {
                 feedback.push(ticket);
             }
-            if i != first {
-                match &sample.opaque {
-                    Opacity::Full => covered = union_rect(&covered, rect),
-                    Opacity::Region(region, size) => {
-                        covered = covered.union(&opaque_region(region, *size, destination));
-                    }
-                    Opacity::Unknown => (),
+            let window = windows
+                .iter()
+                .rev()
+                .find(|window| (window.first..window.first + window.count).contains(&i));
+            if let Some(window) = window {
+                *covered = workspace::occlude(std::mem::take(covered), window, sample, rect);
+                continue;
+            }
+            match &sample.opaque {
+                Opacity::Full => *covered = union_rect(covered, rect),
+                Opacity::Region(region, size) => {
+                    *covered = covered.union(&opaque_region(region, *size, destination));
                 }
+                Opacity::Unknown => (),
             }
         }
-        feedback
     }
 
     fn overlay(
@@ -289,6 +417,7 @@ impl Scene {
         origin: Point<f64, Logical>,
         queued: &mut Queued,
         private: bool,
+        locker: bool,
     ) {
         let first = self.samples.len();
         buffer::with_tree(
@@ -301,7 +430,16 @@ impl Scene {
                 _ => TraversalAction::SkipChildren,
             },
             |surface, data, origin| {
-                if let Some(view) = buffer::view(data)
+                if locker && surface == root {
+                    // The configured root fills the mode even with fractional
+                    // rounding. Only an actual sample earns a UI receipt.
+                    if let Some(sample) = buffer::sample(data)
+                        && self.push(surface, data, sample, self.clip, false)
+                    {
+                        queued.drawn = Some(surface.clone());
+                        queued.pace(surface, data);
+                    }
+                } else if let Some(view) = buffer::view(data)
                     && subsurface::visible(data)
                     && self.sample(surface, data, *origin + view.offset.to_f64(), private)
                     && self.members.is_some()
@@ -334,6 +472,17 @@ impl Scene {
         if !destination.overlaps(self.clip) {
             return false;
         }
+        self.push(surface, data, sample, destination, private)
+    }
+
+    fn push(
+        &mut self,
+        surface: &WlSurface,
+        data: &SurfaceData,
+        sample: buffer::Sample,
+        destination: Pixels,
+        private: bool,
+    ) -> bool {
         let Some(texture) = sample.content.texture() else {
             if self.members.is_some() {
                 buffer::discard(data, sample.commit);
@@ -361,6 +510,7 @@ impl Scene {
         self.samples.push(Sample {
             texture,
             private,
+            transient: false,
             color: sample.color,
             source: [
                 src.loc.x as f32,
@@ -379,8 +529,7 @@ impl Scene {
         if let Some(members) = &mut self.members {
             members.insert(sample.commit.generation, surface.clone());
         }
-        // Damage belongs to the latched commit. No partial reuse: even a
-        // metadata-only commit invalidates the entire linear working image.
+        // Include metadata-only commits in the immutable image key.
         self.image.surfaces.push((sample.commit, destination));
         true
     }

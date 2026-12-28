@@ -76,7 +76,7 @@ struct State {
 }
 
 pub struct Client {
-    window: XdgClient,
+    pub(crate) window: XdgClient,
     queue: EventQueue<State>,
     state: State,
 }
@@ -171,7 +171,7 @@ impl Client {
         client
     }
 
-    fn configured(socket: &Path, name: &str, app: Option<&str>) -> io::Result<Self> {
+    pub(crate) fn configured(socket: &Path, name: &str, app: Option<&str>) -> io::Result<Self> {
         let window = XdgClient::connect(socket, name)?;
         if let Some(id) = app {
             window.set_app_id(id);
@@ -195,8 +195,12 @@ impl Client {
         Ok(client)
     }
 
-    pub fn check_software_globals(&self) {
+    pub(crate) fn check_clock(&self) {
         assert_eq!(self.state.clock, Some(libc::CLOCK_MONOTONIC as u32));
+    }
+
+    pub fn check_software_globals(&self) {
+        self.check_clock();
         assert!(
             self.state.explicit.is_some(),
             "missing Linux explicit synchronization"
@@ -364,7 +368,7 @@ impl Client {
         }
     }
 
-    fn receive(&mut self) -> io::Result<()> {
+    pub(crate) fn receive(&mut self) -> io::Result<()> {
         if let Some(guard) = self.queue.prepare_read() {
             // Backend-only messages (such as delete_id) can leave the
             // nonblocking read with no application event despite POLLIN.

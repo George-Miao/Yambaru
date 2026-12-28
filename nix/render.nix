@@ -11,6 +11,7 @@ let
     common
     // {
       pname = "yambaru-render-fixtures";
+      env.YAMBARU_LABEL_ATLAS = "${deps.labelAtlas}";
       nativeBuildInputs = deps.buildTools ++ [ pkgs.jq ];
       buildPhase = ''
         runHook preBuild
@@ -74,6 +75,16 @@ let
     for head in 0 1; do
       grep -Exq "steady synthetic head=$head $counts $timings" results
     done
+
+    validated ${tests}/wire --ignored --exact mixed_load
+    grep -Fq 'test result: ok. 1 passed; 0 failed; 0 ignored;' results
+    mixed="frame_n=($samples) input_n=100 gpu_n=\1 missed=[0-9]+"
+    test "$(grep -c '^mixed synthetic head=' results)" -eq 2
+    grep -Exq "mixed synthetic head=0 refresh_mhz=120000 $mixed $timings" results
+    grep -Exq "mixed synthetic head=1 refresh_mhz=60000 $mixed $timings" results
+    repeated='([2-9]|[1-9][0-9]+)'
+    test "$(grep -c '^mixed workload ' results)" -eq 1
+    grep -Exq "mixed workload scroll_n=$repeated capture_n=$repeated snapshot_n=$repeated delta_n=[1-9][0-9]*" results
   '';
 in
 {
@@ -92,8 +103,19 @@ in
         ${validation}
         export XDG_RUNTIME_DIR=$(mktemp -d)
         validated ${tests}/optical --include-ignored
+        for probe in rounded_window_in_linear_light window_hook_and_replacement \
+          permitted_backdrop history_matches_full_redraw; do
+          grep -Fq "test gpu::scene::$probe ... " results
+        done
         validated ${tests}/wire --ignored --exact mixed_color
         grep -Fq 'mixed color: tagged, captured and restored' results
+        validated ${tests}/wire --ignored --exact workspace_scene
+        grep -Fq 'workspace scene: displayed motion and input verified' results
+        validated ${tests}/yambaru_wayland --ignored --exact \
+          session::gpu::tests::workspace::unanswered_resize_gates_only_the_affected_head \
+          session::gpu::tests::workspace::passive_receipts_follow_only_visible_or_authority_changes \
+          session::gpu::tests::export::workspace_export_and_damage_follow_only_the_confirmed_generation
+        grep -Fq 'test result: ok. 3 passed; 0 failed; 0 ignored;' results
         touch "$out"
       '';
   yambaru-export = import ./export.nix {

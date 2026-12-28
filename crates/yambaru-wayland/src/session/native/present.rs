@@ -45,22 +45,13 @@ impl State {
             )
         }
         .map_err(io::Error::other)?;
-        let head = self
+        let id = self
             .heads
-            .iter_mut()
+            .iter()
             .find(|head| head.output == *output)
-            .unwrap();
-        let id = head.id;
-        let mut queued = std::mem::take(&mut head.queued);
-        self.stage(
-            id,
-            self.space.output_geometry(output).expect("mapped scanout"),
-            &mut queued,
-        );
-        let drawn = self.draw_layers(renderer, output, &mut image, &queued.layers)?;
-        queued.overlays(self, &drawn);
-        self.head(id).queued = queued;
-        Ok(())
+            .expect("mapped scanout")
+            .id;
+        self.draw_head(id, renderer, output, &mut image)
     }
 
     pub(super) fn submitted(
@@ -71,10 +62,18 @@ impl State {
         result: io::Result<bool>,
     ) -> io::Result<bool> {
         if matches!(result, Ok(true)) {
+            if self.head(id).queued.workspace.is_some() {
+                self.submit_workspace(id);
+            }
             self.head(id).queued.key = Some((generation, frame));
         } else {
             // The display may decline even after drawing into the back buffer.
             // Keep the last presented geometry and all outstanding callbacks.
+            // The retained linear backing, unlike the receipt, was overwritten.
+            self.reject_cast(id);
+            if let Some(lab) = &mut self.workspaces {
+                lab.discard_canvas(id);
+            }
             self.head(id).queued.discard();
         }
         result
@@ -83,12 +82,12 @@ impl State {
     pub(super) fn discard_scanout(&mut self, generation: u64, frame: u64) -> bool {
         let Some(head) = self
             .heads
-            .iter_mut()
+            .iter()
             .find(|head| head.queued.key == Some((generation, frame)))
         else {
             return false;
         };
-        head.queued.discard();
+        self.discard_scene(head.id);
         true
     }
 
@@ -138,17 +137,26 @@ impl State {
     }
 
     pub(super) fn enter_scanout(&mut self) {
-        self.pointer_inside = true;
         self.keyboard_active = true;
-        let window = self.layers.first().map(|layer| layer.window.clone());
-        self.focus(window.as_ref());
+        if self.locked() {
+            return;
+        }
+        self.pointer_inside = true;
+        if self.workspaces.is_some() {
+            self.focus_workspace();
+        } else {
+            let window = self.layers.first().map(|layer| layer.window.clone());
+            self.focus(window.as_ref());
+        }
         self.refocus();
     }
 
     pub(super) fn retire_scanout(&mut self, id: usize) {
         self.cancel_input();
         self.keyboard_active = false;
-        self.layers.clear();
+        if self.workspaces.is_none() {
+            self.layers.clear();
+        }
         self.remove_output(id);
     }
 }

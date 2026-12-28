@@ -1,118 +1,150 @@
 use std::collections::BTreeMap;
 use std::io;
 use std::num::NonZeroU32;
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
 
-use compio::buf::BufResult;
-use compio::fs::{self, OpenOptions};
-use compio::io::AsyncReadAtExt;
-use compio::runtime::fd::PollFd;
 use compio::runtime::spawn_blocking;
 use nix::sys::signal::{SIGHUP, SigSet};
 use nix::sys::signalfd::{SfdFlags, SignalFd};
 use serde::Deserialize;
 use yambaru_kms::SignalPolicy;
-use yambaru_render::effects::Program;
-use yambaru_wayland::native::{Config, Profile};
-use yambaru_wayland::{GraphicsConfig, OutputConfig};
+use yambaru_render::effects::{Program, WindowProgram};
+use yambaru_wayland::keyboard::{self, Action, Key, Memory, Modifiers, Trigger};
+use yambaru_wayland::native::{Config, MouseProfile, Profile};
+use yambaru_wayland::{
+    Background, GraphicsConfig, InitialPlacement, OutputConfig, PlacementRules, SceneProfile,
+    Style, Timing, WindowConfig,
+};
 
-const LIMIT: u64 = 64 * 1024;
+mod include;
+pub(super) mod watch;
 
 #[derive(Default)]
 pub(super) struct ProfileSet {
     pub pads: Config,
+    pub keyboard: Option<keyboard::Prepared>,
     pub graphics: GraphicsConfig,
+    pub window: Option<WindowConfig>,
+    pub rules: PlacementRules,
+    pub idle_lock: Option<Duration>,
+    pub xwayland: bool,
+    pub screencast: bool,
+    pub ipc_reload: bool,
+
+    // Only the first load can publish commands to the launcher.
+    pub autostart: Vec<Arc<[String]>>,
+    pub shell: Vec<Arc<[String]>>,
+}
+
+impl ProfileSet {
+    pub(super) async fn desktop() -> io::Result<Self> {
+        let keyboard = spawn_blocking(|| keyboard::Profile::desktop().prepare())
+            .await
+            .map_err(|_| io::Error::other("desktop keyboard preparation failed"))?
+            .map_err(invalid)?;
+        Ok(Self {
+            keyboard: Some(keyboard),
+            ..Self::default()
+        })
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Policy {
+    Native,
+    DesktopLogin,
+    DesktopReload,
 }
 
 pub(crate) struct Source {
     path: PathBuf,
     signal: SignalFd,
+    desktop: bool,
 }
 
 impl Source {
     // Block SIGHUP before creating the runtime, separately from shutdown.
-    pub(crate) fn new(path: PathBuf) -> io::Result<Self> {
+    pub(crate) fn new(path: PathBuf, desktop: bool) -> io::Result<Self> {
         let mut mask = SigSet::empty();
         mask.add(SIGHUP);
         mask.thread_block()?;
         let signal = SignalFd::with_flags(&mask, SfdFlags::SFD_NONBLOCK | SfdFlags::SFD_CLOEXEC)?;
-        Ok(Self { path, signal })
-    }
-
-    pub(super) async fn load(&self) -> io::Result<ProfileSet> {
-        load(&self.path).await.map_err(|error| {
-            io::Error::new(error.kind(), format!("{}: {error}", self.path.display()))
+        Ok(Self {
+            path,
+            signal,
+            desktop,
         })
     }
 
-    pub(super) async fn watch(
-        self,
-        mut apply: impl FnMut(ProfileSet) -> io::Result<()>,
-    ) -> io::Result<()> {
-        let signal = PollFd::new(self.signal)?;
-        loop {
-            // One read and parse at a time. Linux coalesces pending SIGHUPs.
-            reload(&signal, &self.path, &mut apply).await?;
-        }
+    pub(super) async fn load(&self) -> io::Result<ProfileSet> {
+        let policy = if self.desktop {
+            Policy::DesktopLogin
+        } else {
+            Policy::Native
+        };
+        load(&self.path, policy).await.map_err(|error| {
+            io::Error::new(error.kind(), format!("{}: {error}", self.path.display()))
+        })
     }
 }
 
-async fn reload(
-    signal: &PollFd<SignalFd>,
-    path: &Path,
-    apply: impl FnOnce(ProfileSet) -> io::Result<()>,
-) -> io::Result<()> {
-    signal.read_ready().await?;
-    if signal.read_signal()?.is_some() {
-        match load(path).await.and_then(apply) {
-            Ok(()) => eprintln!("yambaru: config reload accepted"),
-            Err(error) => eprintln!("yambaru: config reload rejected: {error}"),
-        }
-    }
-    Ok(())
-}
-
-async fn load(path: &Path) -> io::Result<ProfileSet> {
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
-        .open(path)
-        .await?;
-    let before = file.metadata().await?;
-    if !before.is_file() || before.len() > LIMIT {
-        return Err(invalid("expected a regular config file of at most 64 KiB"));
-    }
-    let BufResult(result, bytes) = file
-        .read_exact_at(Vec::with_capacity(before.len() as usize), 0)
-        .await;
-    result?;
-    let config = spawn_blocking(move || parse(&bytes))
+async fn load(path: &Path, policy: Policy) -> io::Result<ProfileSet> {
+    let path = path.to_owned();
+    spawn_blocking(move || prepare(&path, policy))
         .await
-        .map_err(|_| io::Error::other("config parser failed"))??;
-    // Reject concurrent replacement or mutation before publishing the result.
-    let after = fs::metadata(path).await?;
-    if before.dev() != after.dev()
-        || before.ino() != after.ino()
-        || before.len() != after.len()
-        || before.ctime() != after.ctime()
-        || before.ctime_nsec() != after.ctime_nsec()
-    {
-        return Err(invalid("configuration changed while loading"));
-    }
-    Ok(config)
+        .map_err(|_| io::Error::other("config preparation failed"))?
+}
+
+fn prepare(path: &Path, policy: Policy) -> io::Result<ProfileSet> {
+    compile(path, policy).map_err(|(_, error)| error)
+}
+
+// Parser and include errors can quote arbitrary values, including argv.
+// Report the failing stage and I/O category, not the source, in offline mode.
+pub(super) fn check(path: &Path) -> io::Result<ProfileSet> {
+    compile(path, Policy::DesktopLogin).map_err(|(stage, error)| {
+        io::Error::new(error.kind(), format!("{stage} ({})", error.kind()))
+    })
+}
+
+fn compile(path: &Path, policy: Policy) -> Result<ProfileSet, (&'static str, io::Error)> {
+    let mut stage = "check version 1 TOML and included files";
+    include::load(path, |table| {
+        stage = "unknown field, missing field or invalid value type";
+        let file: File = toml::Value::Table(table)
+            .try_into()
+            .map_err(|error| invalid(error.message()))?;
+        let profile = resolve(file, policy, &mut stage)?;
+        stage = "could not verify unchanged configuration files";
+        Ok(profile)
+    })
+    .map_err(|error| (stage, error))
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct File {
-    version: u32,
+    // The loader checks every file's version before merging.
+    #[serde(rename = "version")]
+    _version: u32,
+    desktop: Option<Desktop>,
 
     #[serde(default)]
     touchpad: Settings,
 
     #[serde(default)]
     pads: BTreeMap<String, Settings>,
+
+    #[serde(default)]
+    mouse: Mouse,
+
+    #[serde(default)]
+    mice: BTreeMap<String, Mouse>,
+
+    #[serde(default)]
+    keyboard: Keyboard,
 
     #[serde(default)]
     outputs: BTreeMap<String, Output>,
@@ -123,11 +155,178 @@ struct File {
 
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
+struct Desktop {
+    #[serde(default)]
+    autostart: Vec<Vec<String>>,
+    #[serde(default)]
+    shell: Vec<Vec<String>>,
+    #[serde(default)]
+    rules: Vec<Rule>,
+    idle_lock_seconds: Option<u64>,
+    #[serde(default)]
+    xwayland: bool,
+    #[serde(default)]
+    screencast: bool,
+
+    #[serde(default)]
+    ipc_reload: bool,
+}
+
+impl Desktop {
+    fn idle_lock(&self) -> io::Result<Option<Duration>> {
+        match self.idle_lock_seconds {
+            None => Ok(None),
+            Some(seconds @ 1..=86_400) => Ok(Some(Duration::from_secs(seconds))),
+            Some(_) => Err(invalid("desktop.idle_lock_seconds must be in 1..=86400")),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Rule {
+    app_id: String,
+    output: Option<String>,
+    workspace: Option<String>,
+    #[serde(default)]
+    floating: bool,
+}
+
+fn placement(rules: Vec<Rule>) -> io::Result<PlacementRules> {
+    let mut table = PlacementRules::default();
+    for (index, rule) in rules.into_iter().enumerate() {
+        let new_workspace = match rule.workspace.as_deref() {
+            None => false,
+            Some("new") => true,
+            Some(_) => {
+                return Err(invalid(format_args!(
+                    "desktop.rules[{index}].workspace must be 'new'"
+                )));
+            }
+        };
+        let placement = InitialPlacement {
+            output: rule.output,
+            new_workspace,
+            floating: rule.floating,
+        };
+        table
+            .try_insert(rule.app_id, placement)
+            .map_err(|error| invalid(format_args!("desktop.rules[{index}]: {error}")))?;
+    }
+    Ok(table)
+}
+
+fn startup(
+    policy: Policy,
+    name: &str,
+    commands: Vec<Vec<String>>,
+    limit: usize,
+) -> io::Result<Vec<Arc<[String]>>> {
+    if commands.len() > limit {
+        return Err(invalid(format_args!(
+            "desktop.{name} allows at most {limit} commands"
+        )));
+    }
+    for (index, argv) in commands.iter().enumerate() {
+        keyboard::validate_command(argv)
+            .map_err(|error| invalid(format_args!("desktop.{name}[{index}]: {error}")))?;
+    }
+    // Validate replacements on SIGHUP but only publish commands at login.
+    if policy != Policy::DesktopLogin {
+        return Ok(Vec::new());
+    }
+    Ok(commands.into_iter().map(Arc::from).collect())
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Scene {
     effect: Option<PathBuf>,
+    window: Option<Window>,
 
     #[serde(default)]
     private_apps: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Window {
+    radius: Option<u8>,
+    ring: Option<u8>,
+    shadow: Option<u8>,
+    opacity: Option<u8>,
+    inactive_dim: Option<u8>,
+    preview_dim: Option<u8>,
+    backdrop_dim: Option<u8>,
+    shadow_alpha: Option<u8>,
+    hook: Option<PathBuf>,
+
+    #[serde(default)]
+    motion: Motion,
+
+    #[serde(default)]
+    background_fps: BTreeMap<String, u8>,
+}
+
+impl Window {
+    fn resolve(self) -> io::Result<WindowConfig> {
+        let base = Style::default();
+        let profile = SceneProfile {
+            style: Style {
+                radius: self.radius.unwrap_or(base.radius),
+                ring: self.ring.unwrap_or(base.ring),
+                shadow: self.shadow.unwrap_or(base.shadow),
+                opacity: self.opacity.unwrap_or(base.opacity),
+                inactive_dim: self.inactive_dim.unwrap_or(base.inactive_dim),
+                preview_dim: self.preview_dim.unwrap_or(base.preview_dim),
+                backdrop_dim: self.backdrop_dim.unwrap_or(base.backdrop_dim),
+                shadow_alpha: self.shadow_alpha.unwrap_or(base.shadow_alpha),
+            },
+            timing: self.motion.resolve()?,
+        };
+        profile.validate()?;
+        let background = Background::new(self.background_fps)?;
+        let hook = match self.hook {
+            None => None,
+            Some(path) if path.is_absolute() => Some(WindowProgram::load(&path)?),
+            Some(_) => return Err(invalid("expected an absolute window hook path")),
+        };
+        Ok(WindowConfig {
+            profile,
+            hook,
+            background,
+        })
+    }
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct Motion {
+    reduced: bool,
+    open_ms: Option<u16>,
+    move_ms: Option<u16>,
+    resize_ms: Option<u16>,
+    close_ms: Option<u16>,
+    settle_ms: Option<u16>,
+}
+
+impl Motion {
+    fn resolve(self) -> io::Result<Timing> {
+        let base = Timing::default();
+        let timing = Timing::new(
+            self.open_ms.unwrap_or(base.open_ms()),
+            self.move_ms.unwrap_or(base.move_ms()),
+            self.resize_ms.unwrap_or(base.resize_ms()),
+            self.close_ms.unwrap_or(base.close_ms()),
+            self.settle_ms.unwrap_or(base.settle_ms()),
+        )
+        .ok_or_else(|| invalid("expected motion durations in 0..=2000 ms"))?;
+        Ok(if self.reduced {
+            Timing::REDUCED
+        } else {
+            timing
+        })
+    }
 }
 
 #[derive(Default, Deserialize)]
@@ -137,6 +336,7 @@ struct Output {
     mode: Mode,
 
     white_nits: Option<u16>,
+    scale: Option<f64>,
 }
 
 #[derive(Default, Deserialize)]
@@ -150,8 +350,28 @@ enum Mode {
 }
 
 impl Output {
-    fn resolve(self) -> io::Result<OutputConfig> {
-        let white_nits = self.white_nits.unwrap_or(203);
+    fn resolve(self, desktop: bool) -> io::Result<OutputConfig> {
+        if desktop && !matches!(self.mode, Mode::Sdr) {
+            return Err(invalid("--desktop requires SDR output mode"));
+        }
+        let default = OutputConfig::default();
+        let scale = match self.scale {
+            None => default.scale,
+            Some(_) if !desktop => return Err(invalid("output scale requires --desktop")),
+            Some(value) => {
+                let units = (value * 120.0).round();
+                let exact = units / 120.0;
+                // Decimal serializers can differ by one ULP. Do not silently
+                // round genuine intermediate values to the nearest step.
+                if !(1.0..=3.0).contains(&value)
+                    || !(exact.next_down()..=exact.next_up()).contains(&value)
+                {
+                    return Err(invalid("expected output scale in 1..=3 in steps of 1/120"));
+                }
+                OutputConfig::scale_120(units as u32).map_err(invalid)?
+            }
+        };
+        let white_nits = self.white_nits.unwrap_or(default.white_nits);
         if !(1..=9090).contains(&white_nits) {
             return Err(invalid("white_nits must allow 10% headroom (1 to 9090)"));
         }
@@ -160,7 +380,11 @@ impl Output {
             Mode::Auto => SignalPolicy::Auto,
             Mode::Hdr => SignalPolicy::Hdr,
         };
-        Ok(OutputConfig { mode, white_nits })
+        Ok(OutputConfig {
+            mode,
+            white_nits,
+            scale,
+        })
     }
 }
 
@@ -171,6 +395,9 @@ struct Settings {
     tap: Option<bool>,
     speed: Option<f64>,
     resolution_x: Option<NonZeroU32>,
+    disable_while_typing: Option<bool>,
+    natural_scroll: Option<bool>,
+    left_handed: Option<bool>,
 }
 
 impl Settings {
@@ -180,19 +407,222 @@ impl Settings {
             tap: self.tap.unwrap_or(base.tap),
             speed: self.speed.unwrap_or(base.speed),
             resolution_x: self.resolution_x.or(base.resolution_x),
+            disable_while_typing: self.disable_while_typing.or(base.disable_while_typing),
+            natural_scroll: self.natural_scroll.or(base.natural_scroll),
+            left_handed: self.left_handed.or(base.left_handed),
         }
     }
 }
 
-fn parse(bytes: &[u8]) -> io::Result<ProfileSet> {
-    let file: File = toml::from_slice(bytes).map_err(|e| invalid(e.message()))?;
-    if file.version != 1 {
-        return Err(invalid("expected config version 1"));
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Mouse {
+    natural_scroll: Option<bool>,
+    left_handed: Option<bool>,
+}
+
+impl Mouse {
+    fn resolve(self, base: MouseProfile) -> MouseProfile {
+        MouseProfile {
+            natural_scroll: self.natural_scroll.or(base.natural_scroll),
+            left_handed: self.left_handed.or(base.left_handed),
+        }
     }
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct Keyboard {
+    rules: Option<String>,
+    model: Option<String>,
+    layouts: Vec<String>,
+    variants: Vec<String>,
+    options: Vec<String>,
+    memory: LayoutMemory,
+    repeat_delay_ms: Option<u32>,
+    repeat_rate_hz: Option<u32>,
+    caps_lock: Option<bool>,
+    num_lock: Option<bool>,
+    bindings: Option<Vec<Binding>>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum LayoutMemory {
+    #[default]
+    Global,
+
+    PerWindow,
+}
+
+impl Keyboard {
+    fn resolve(self, desktop: bool) -> io::Result<keyboard::Profile> {
+        let default = keyboard::Profile::default();
+        let bindings = match self.bindings {
+            Some(bindings) => Some(
+                bindings
+                    .into_iter()
+                    .map(|binding| binding.resolve(desktop))
+                    .collect::<io::Result<_>>()?,
+            ),
+            None if desktop => keyboard::Profile::desktop().bindings,
+            None => default.bindings,
+        };
+        Ok(keyboard::Profile {
+            rules: self.rules,
+            model: self.model,
+            layouts: self.layouts,
+            variants: self.variants,
+            options: self.options,
+            memory: match self.memory {
+                LayoutMemory::Global => Memory::Global,
+                LayoutMemory::PerWindow => Memory::PerWindow,
+            },
+            repeat_delay_ms: self.repeat_delay_ms.unwrap_or(default.repeat_delay_ms),
+            repeat_rate_hz: self.repeat_rate_hz.unwrap_or(default.repeat_rate_hz),
+            caps_lock: self.caps_lock,
+            num_lock: self.num_lock,
+            bindings,
+        })
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Binding {
+    code: Option<u32>,
+    symbol: Option<String>,
+
+    #[serde(default)]
+    modifiers: Vec<Modifier>,
+
+    action: Command,
+    command: Option<Vec<String>>,
+
+    #[serde(default = "press", with = "Edge")]
+    trigger: Trigger,
+
+    #[serde(default)]
+    cooldown_ms: u32,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Modifier {
+    Ctrl,
+    Alt,
+    Shift,
+    Super,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum Command {
+    Overview,
+    FocusLeft,
+    FocusRight,
+    FocusUp,
+    FocusDown,
+    NextLayout,
+    Close,
+    Quit,
+    Lock,
+    StopSharing,
+    Spawn,
+    ToggleLayout,
+    PreviousWorkspace,
+    NextWorkspace,
+}
+
+impl Command {
+    fn resolve(self, desktop: bool, argv: Option<Vec<String>>) -> io::Result<Action> {
+        if argv.is_some() && !matches!(self, Self::Spawn) {
+            return Err(invalid("command is only valid for a spawn binding"));
+        }
+        Ok(match self {
+            Self::Overview => Action::Overview,
+            Self::FocusLeft => Action::FocusLeft,
+            Self::FocusRight => Action::FocusRight,
+            Self::FocusUp => Action::FocusUp,
+            Self::FocusDown => Action::FocusDown,
+            Self::NextLayout => Action::NextLayout,
+            _ if !desktop => return Err(invalid("desktop binding requires --desktop")),
+            Self::Close => Action::Close,
+            Self::Quit => Action::Quit,
+            Self::Lock => Action::Lock,
+            Self::StopSharing => Action::StopSharing,
+            Self::Spawn => {
+                let argv = argv.ok_or_else(|| invalid("spawn binding requires command"))?;
+                Action::Spawn(argv.into())
+            }
+            Self::ToggleLayout => Action::ToggleLayout,
+            Self::PreviousWorkspace => Action::PreviousWorkspace,
+            Self::NextWorkspace => Action::NextWorkspace,
+        })
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(remote = "Trigger", rename_all = "lowercase")]
+enum Edge {
+    Press,
+    Release,
+    Repeat,
+}
+
+fn press() -> Trigger {
+    Trigger::Press
+}
+
+impl Binding {
+    fn resolve(self, desktop: bool) -> io::Result<keyboard::Binding> {
+        let key = match (self.code, self.symbol) {
+            (Some(code), None) => Key::Code(code),
+            (None, Some(symbol)) => Key::Symbol(symbol),
+            _ => return Err(invalid("expected exactly one of code or symbol")),
+        };
+        let mut modifiers = Modifiers::default();
+        for modifier in self.modifiers {
+            let flag = match modifier {
+                Modifier::Ctrl => &mut modifiers.ctrl,
+                Modifier::Alt => &mut modifiers.alt,
+                Modifier::Shift => &mut modifiers.shift,
+                Modifier::Super => &mut modifiers.logo,
+            };
+            if *flag {
+                return Err(invalid("duplicate keyboard modifier"));
+            }
+            *flag = true;
+        }
+        Ok(keyboard::Binding {
+            key,
+            modifiers,
+            action: self.action.resolve(desktop, self.command)?,
+            trigger: self.trigger,
+            cooldown_ms: self.cooldown_ms,
+        })
+    }
+}
+
+fn resolve(file: File, policy: Policy, stage: &mut &'static str) -> io::Result<ProfileSet> {
+    *stage = "check desktop idle lock, autostart and shell commands";
+    let desktop = policy != Policy::Native;
+    if !desktop && file.desktop.is_some() {
+        return Err(invalid("[desktop] requires --desktop"));
+    }
+    let settings = file.desktop.unwrap_or_default();
+    let idle_lock = settings.idle_lock()?;
+    let autostart = startup(policy, "autostart", settings.autostart, 32)?;
+    let shell = startup(policy, "shell", settings.shell, 8)?;
+    *stage = "check window placement rules";
+    let rules = placement(settings.rules)?;
+    *stage = "check touchpad and mouse settings";
     let default = file.touchpad.resolve(Profile::default());
+    let mouse = file.mouse.resolve(MouseProfile::default());
     let mut config = Config {
         default,
-        pads: BTreeMap::new(),
+        mouse,
+        ..Config::default()
     };
     for (name, settings) in file.pads {
         if name.trim().is_empty() {
@@ -200,37 +630,80 @@ fn parse(bytes: &[u8]) -> io::Result<ProfileSet> {
         }
         config.pads.insert(name, settings.resolve(default));
     }
+    for (name, settings) in file.mice {
+        if name.trim().is_empty() {
+            return Err(invalid("empty mouse identifier"));
+        }
+        config.mice.insert(name, settings.resolve(mouse));
+    }
     config.validate().map_err(invalid)?;
+    *stage = "check output names, SDR mode, scale and white_nits";
     let mut outputs = BTreeMap::new();
     for (connector, output) in file.outputs {
         if connector.trim().is_empty() || connector.trim() != connector {
             return Err(invalid("expected an exact connector name"));
         }
-        outputs.insert(connector, output.resolve()?);
+        outputs.insert(connector, output.resolve(desktop)?);
     }
+    *stage = "check private app IDs and remove unsupported desktop shader hooks";
     let Scene {
         effect,
         private_apps,
+        window,
     } = file.scene;
-    if private_apps
+    let mut graphics = GraphicsConfig {
+        outputs,
+        private_apps,
+        effect: None,
+    };
+    // Only desktop reloads compare effective sets. Other targets require
+    // the original startup list, including its order and duplicates.
+    if desktop {
+        graphics.normalize_desktop_privacy().map_err(invalid)?;
+    } else if graphics
+        .private_apps
         .iter()
         .any(|id| id.trim().is_empty() || id.trim() != id)
     {
         return Err(invalid("expected exact protected app IDs"));
     }
-    // This function runs on a blocking worker, including Naga validation.
-    let effect = match effect {
-        None => None,
-        Some(path) if path.is_absolute() => Some(Program::load(&path)?),
-        Some(_) => return Err(invalid("expected an absolute WGSL file path")),
-    };
+    // Reject unsupported hooks before opening any user-specified asset.
+    if desktop && effect.is_some() {
+        return Err(invalid("scene.effect is not supported with --desktop"));
+    }
+    if desktop && window.as_ref().is_some_and(|window| window.hook.is_some()) {
+        return Err(invalid("scene.window.hook is not supported with --desktop"));
+    }
+    // Omitting [keyboard] restores defaults; omitting [scene.window]
+    // clears the window profile.
+    *stage = "check keyboard settings, XKB layouts and bindings";
+    let keyboard = file.keyboard.resolve(desktop)?.prepare().map_err(invalid)?;
+    if settings.screencast && !keyboard.can_stop_sharing() {
+        *stage = "screencast requires a reachable stop-sharing binding in every layout";
+        return Err(invalid(
+            "desktop.screencast requires a reachable stop-sharing binding in every keyboard layout",
+        ));
+    }
+    *stage = "check window appearance, motion and background frame rates";
+    let window = window.map(Window::resolve).transpose()?;
+    if let Some(path) = effect {
+        if !path.is_absolute() {
+            return Err(invalid("expected an absolute WGSL file path"));
+        }
+        graphics.effect = Some(Program::load(&path)?);
+    }
     Ok(ProfileSet {
         pads: config,
-        graphics: GraphicsConfig {
-            outputs,
-            private_apps,
-            effect,
-        },
+        keyboard: Some(keyboard),
+        window,
+        rules,
+        idle_lock,
+        xwayland: settings.xwayland,
+        screencast: settings.screencast,
+        ipc_reload: settings.ipc_reload,
+        autostart,
+        shell,
+        graphics,
     })
 }
 
@@ -243,13 +716,31 @@ fn invalid(error: impl std::fmt::Display) -> io::Error {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
+    mod cast;
+    mod desktop;
+    mod ipc_reload;
+    mod lock;
+    mod placement;
+    mod privacy;
+    mod profile;
+    mod shell;
+    mod xwayland;
 
+    use compio::runtime::fd::PollFd;
     use compio::time::timeout;
     use nix::sys::signal::raise;
     use yambaru::Driver;
 
+    use super::watch::reload;
     use super::*;
+
+    fn parse(bytes: &[u8], policy: Policy) -> io::Result<ProfileSet> {
+        use std::io::Write;
+
+        let mut file = tempfile::NamedTempFile::new()?;
+        file.write_all(bytes)?;
+        prepare(file.path(), policy)
+    }
 
     #[test]
     fn invalid_profiles_reject_the_entire_file() {
@@ -260,20 +751,285 @@ mod tests {
             "version = 1\n[touchpad]\ntap_drag = true",
             "version = 1\n[pads.Pad]\nresolution_x = 0",
             "version = 1\n[pads.Pad]\nspeed = nan",
+            "version = 1\n[mouse]\ndisable_while_typing = true",
+            "version = 1\n[mice.' ']\nleft_handed = true",
+            "version = 1\n[keyboard]\nrepeat_delay_ms = 0",
+            "version = 1\n[keyboard]\nrepeat_rate_hz = 101",
+            "version = 1\n[keyboard]\nlayout = 'us'",
+            "version = 1\n[keyboard]\nlayouts = ['us', 'de']\nvariants = ['']",
+            "version = 1\n[[keyboard.bindings]]\ncode = 21\nsymbol = 'z'\naction = 'overview'",
+            "version = 1\n[[keyboard.bindings]]\naction = 'next-layout'",
+            "version = 1\n[[keyboard.bindings]]\ncode = 21\nmodifiers = ['ctrl','ctrl']\naction = \
+             'focus-up'",
+            "version = 1\n[[keyboard.bindings]]\ncode = 21\naction = 'focus-up'\ncooldown_ms = \
+             60001",
             "version = 1\n[outputs.'']\nmode = 'hdr'",
             "version = 1\n[outputs.DP-1]\nmode = 'pq'",
             "version = 1\n[outputs.DP-1]\nwhite_nits = 0",
             "version = 1\n[outputs.DP-1]\nwhite_nits = 9091",
             "version = 1\n[scene]\neffect = 'local.wgsl'",
             "version = 1\n[scene]\nprivate_apps = ['private', '']",
+            "version = 1\n[scene.window]\nhook = 'local.wgsl'",
+            "version = 1\n[scene.window]\nsample_radius = 4",
+            "version = 1\n[scene.window]\nopacity = 0",
+            "version = 1\n[scene.window]\nopacity = 256",
+            "version = 1\n[scene.window]\nshadow = -1",
+            "version = 1\n[scene.window.motion]\ninterval = 200",
+            "version = 1\n[scene.window.motion]\nreduced = true\nclose_ms = 2001",
+            "version = 1\n[scene.window.background_fps]\nGame = 0",
+            "version = 1\n[scene.window.background_fps]\nGame = 31",
+            "version = 1\n[scene.window.background_fps]\nGame = 1.5",
+            "version = 1\n[scene.window.background_fps]\n' Game' = 5",
+            "version = 1\n[scene.window.background_fps]\n'' = 5",
+            "version = 1\n[scene.window.background_fps]\nGame = 5\nGame = 10",
+            "version = 1\n[scene.window.background_fps]\norg.example.Game = 5",
         ] {
-            assert!(parse(text.as_bytes()).is_err(), "accepted {text}");
+            assert!(
+                parse(text.as_bytes(), Policy::Native).is_err(),
+                "accepted {text}"
+            );
         }
     }
 
     #[test]
+    fn device_overrides_inherit_only_their_class_and_reset_on_omission() {
+        let profiles = parse(
+            br#"
+            version = 1
+            [mouse]
+            left_handed = true
+            [mice.Trackball]
+            natural_scroll = false
+            [touchpad]
+            natural_scroll = true
+            disable_while_typing = true
+            [pads.Pad]
+            disable_while_typing = false
+        "#,
+            Policy::Native,
+        )
+        .unwrap()
+        .pads;
+        let pad = profiles.pads["Pad"];
+        assert_eq!(pad.natural_scroll, Some(true));
+        assert_eq!(pad.disable_while_typing, Some(false));
+        assert_eq!(pad.left_handed, None);
+        let mouse = profiles.mice["Trackball"];
+        assert_eq!(mouse.natural_scroll, Some(false));
+        assert_eq!(mouse.left_handed, Some(true));
+        let reset = parse(b"version = 1\n[pads.Pad]\n[mice.Trackball]", Policy::Native)
+            .unwrap()
+            .pads;
+        assert_eq!(reset.pads["Pad"], Profile::default());
+        assert_eq!(reset.mice["Trackball"], MouseProfile::default());
+    }
+
+    #[test]
+    fn keyboard_preserves_physical_and_symbolic_bindings_and_explicit_clear() {
+        let file: File = toml::from_str(
+            r#"
+            version = 1
+            [keyboard]
+            layouts = ["us", "de"]
+            memory = "per-window"
+            repeat_rate_hz = 0
+            [[keyboard.bindings]]
+            code = 33
+            action = "next-layout"
+            trigger = "release"
+            [[keyboard.bindings]]
+            symbol = "z"
+            modifiers = ["super", "shift"]
+            action = "overview"
+            cooldown_ms = 240
+        "#,
+        )
+        .unwrap();
+        let profile = file.keyboard.resolve(false).unwrap();
+        assert_eq!(profile.memory, Memory::PerWindow);
+        assert_eq!(profile.repeat_rate_hz, 0);
+        let bindings = profile.bindings.as_ref().unwrap();
+        assert_eq!(bindings[0].key, Key::Code(33));
+        assert_eq!(bindings[0].trigger, Trigger::Release);
+        assert_eq!(bindings[1].key, Key::Symbol("z".into()));
+        assert!(bindings[1].modifiers.logo && bindings[1].modifiers.shift);
+        assert_eq!(bindings[1].trigger, Trigger::Press);
+        assert_eq!(bindings[1].cooldown_ms, 240);
+        let file: File = toml::from_str("version=1\n[keyboard]\nbindings=[]").unwrap();
+        assert_eq!(file.keyboard.resolve(false).unwrap().bindings, Some(vec![]));
+        let file: File = toml::from_str("version=1").unwrap();
+        assert_eq!(
+            file.keyboard.resolve(false).unwrap(),
+            keyboard::Profile::default()
+        );
+    }
+
+    #[test]
+    fn window_profile_preserves_independent_motion_and_appearance_overrides() {
+        let config = parse(
+            br#"
+            version = 1
+            [scene.window]
+            radius = 0
+            opacity = 160
+            backdrop_dim = 255
+            [scene.window.motion]
+            move_ms = 0
+            settle_ms = 2000
+        "#,
+            Policy::Native,
+        )
+        .unwrap();
+        let profile = config.window.unwrap().profile;
+        assert_eq!(
+            profile.style,
+            Style {
+                radius: 0,
+                opacity: 160,
+                backdrop_dim: 255,
+                ..Style::default()
+            }
+        );
+        assert_eq!(profile.timing.move_ms(), 0);
+        assert_eq!(profile.timing.settle_ms(), 2000);
+        assert_eq!(profile.timing.close_ms(), Timing::default().close_ms());
+        let reduced = parse(
+            b"version = 1\n[scene.window.motion]\nreduced = true\nopen_ms = 125",
+            Policy::Native,
+        )
+        .unwrap();
+        assert_eq!(reduced.window.unwrap().profile.timing, Timing::REDUCED);
+    }
+
+    const HOOK: &str =
+        "fn window(p:vec4f,uv:vec2f,e:u32,a:f32,s:f32,l:vec2f,k:f32,w:f32)->vec3f{return p.rgb*a;}";
+
+    #[test]
+    fn window_profile_admission_depends_on_target_and_hook_support() {
+        use super::super::Target;
+        let mut window = parse(b"version = 1\n[scene.window]", Policy::DesktopLogin)
+            .unwrap()
+            .window
+            .unwrap();
+        assert!(Target::Native(None).admit(&window).is_err());
+        Target::Desktop(None).admit(&window).unwrap();
+        #[cfg(feature = "test-input")]
+        Target::Workspaces(None).admit(&window).unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("window.wgsl");
+        std::fs::write(&path, HOOK).unwrap();
+        window.hook = Some(WindowProgram::load(&path).unwrap());
+        assert!(Target::Native(Some("vkms")).admit(&window).is_err());
+        assert!(Target::Desktop(None).admit(&window).is_err());
+        #[cfg(feature = "test-input")]
+        {
+            assert!(Target::Workspaces(None).admit(&window).is_err());
+            Target::Render.admit(&window).unwrap();
+        }
+    }
+
+    async fn hangup(
+        signal: &PollFd<SignalFd>,
+        path: &Path,
+        policy: Policy,
+        active: &mut ProfileSet,
+    ) {
+        // Deliver only to this thread, not to other tests.
+        raise(SIGHUP).unwrap();
+        let event = reload(signal, path, policy, None, || None);
+        let prepared = timeout(Duration::from_secs(2), event)
+            .await
+            .unwrap()
+            .unwrap();
+        prepared.settle(
+            || None,
+            |config| {
+                *active = config;
+                Ok(())
+            },
+        );
+    }
+
+    #[test]
+    fn background_budget_and_window_style_reload_together() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("background.toml");
+        let mask = SigSet::thread_get_mask().unwrap();
+        let source = Source::new(path.clone(), false).unwrap();
+        Driver::Polling.runtime().unwrap().block_on(async {
+            let initial = concat!(
+                "version = 1\n[scene.window]\nopacity = 160\n",
+                "[scene.window.background_fps]\n\"org.example.Game\" = 5",
+            );
+            std::fs::write(&path, initial).unwrap();
+            let mut active = source.load().await.unwrap();
+            let signal = PollFd::new(source.signal).unwrap();
+            let game = Background::new(BTreeMap::from([("org.example.Game".into(), 5)])).unwrap();
+            let window = active.window.as_ref().unwrap();
+            assert_eq!(window.background, game);
+            assert!(super::super::Target::Native(None).admit(window).is_err());
+
+            let replacement = "version = 1\n[scene.window]\nopacity = 220";
+            let rules = "[scene.window.background_fps]\n\"org.example.Map\"";
+            for rate in ["", "31"] {
+                std::fs::write(&path, format!("{replacement}\n{rules} = {rate}")).unwrap();
+                hangup(&signal, &path, Policy::Native, &mut active).await;
+                let window = active.window.as_ref().unwrap();
+                assert_eq!(window.background, game);
+                assert_eq!(window.profile.style.opacity, 160);
+            }
+
+            std::fs::write(&path, format!("{replacement}\n{rules} = 30")).unwrap();
+            hangup(&signal, &path, Policy::Native, &mut active).await;
+            let window = active.window.as_ref().unwrap();
+            let map = Background::new(BTreeMap::from([("org.example.Map".into(), 30)])).unwrap();
+            assert_eq!(window.background, map);
+            assert_eq!(window.profile.style.opacity, 220);
+
+            std::fs::write(&path, replacement).unwrap();
+            hangup(&signal, &path, Policy::Native, &mut active).await;
+            assert_eq!(active.window.unwrap().background, Background::default());
+        });
+        mask.thread_set_mask().unwrap();
+    }
+
+    #[test]
+    fn rejected_window_hook_does_not_publish_other_hangup_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("scene.toml");
+        let hook = dir.path().join("window.wgsl");
+        let mask = SigSet::thread_get_mask().unwrap();
+        let source = Source::new(path.clone(), false).unwrap();
+        Driver::Polling.runtime().unwrap().block_on(async {
+            std::fs::write(&hook, HOOK).unwrap();
+            let profile = format!(
+                "version = 1\n[scene.window]\nring = 5\nhook = '{}'",
+                hook.display()
+            );
+            std::fs::write(&path, &profile).unwrap();
+            let mut active = source.load().await.unwrap();
+            let signal = PollFd::new(source.signal).unwrap();
+            std::fs::write(&path, format!("{profile}\n[touchpad]\ndrag = false")).unwrap();
+            std::fs::write(&hook, "fn window() {}").unwrap();
+            hangup(&signal, &path, Policy::Native, &mut active).await;
+            assert!(active.pads.default.drag);
+            let window = active.window.as_ref().unwrap();
+            assert_eq!(window.profile.style.ring, 5);
+            assert!(window.hook.is_some());
+
+            std::fs::write(&path, "version = 1\n[touchpad]\ndrag = false").unwrap();
+            hangup(&signal, &path, Policy::Native, &mut active).await;
+            assert!(!active.pads.default.drag);
+            assert!(active.window.is_none());
+        });
+        mask.thread_set_mask().unwrap();
+    }
+
+    #[test]
     fn only_the_explicit_head_requests_hdr() {
-        let config = parse(b"version = 1\n[outputs.DP-1]\nmode = 'hdr'\nwhite_nits = 180\n[outputs.DP-2]\n[scene]\nprivate_apps = ['bank']").unwrap();
+        let config = parse(b"version = 1\n[outputs.DP-1]\nmode = 'hdr'\nwhite_nits = 180\n[outputs.DP-2]\n[scene]\nprivate_apps = ['bank']", Policy::Native).unwrap();
+        assert!(config.window.is_none());
         let heads = config.graphics.outputs;
         assert_eq!(heads["DP-1"].mode, SignalPolicy::Hdr);
         assert_eq!(heads["DP-1"].white_nits, 180);
@@ -287,40 +1043,40 @@ mod tests {
         let path = dir.path().join("pads.toml");
         let temp = dir.path().join("next");
         let mask = SigSet::thread_get_mask().unwrap();
-        let source = Source::new(path.clone()).unwrap();
+        let source = Source::new(path.clone(), false).unwrap();
         Driver::Polling.runtime().unwrap().block_on(async {
             std::fs::write(&path, "version = 1\n[touchpad]\ndrag = false").unwrap();
-            let original = source.load().await.unwrap().pads;
-            let mut active = original.clone();
+            let mut active = source.load().await.unwrap();
+            let original = active.pads.clone();
             let signal = PollFd::new(source.signal).unwrap();
             let replacement =
                 "version = 1\n[touchpad]\ntap = false\nspeed = 0.3\n[pads.Pad]\nresolution_x = 42";
             for (text, valid) in [
                 ("version = 1\n[touchpad]\nspeed = 1.1", false),
                 ("version = 1\n[pads.Pad]\ntap =", false),
+                (
+                    "version = 1\n[touchpad]\ndrag = true\n[scene.window]\nopacity = 0",
+                    false,
+                ),
+                (
+                    "version = 1\n[touchpad]\ndrag = true\n[keyboard]\nlayouts = \
+                     ['invalid-yambaru-layout']",
+                    false,
+                ),
                 (replacement, true),
             ] {
                 std::fs::write(&temp, text).unwrap();
                 std::fs::rename(&temp, &path).unwrap();
-                // Deliver only to this thread, not to other tests.
-                raise(SIGHUP).unwrap();
-                let event = reload(&signal, &path, |config| {
-                    active = config.pads;
-                    Ok(())
-                });
-                timeout(Duration::from_secs(2), event)
-                    .await
-                    .unwrap()
-                    .unwrap();
+                hangup(&signal, &path, Policy::Native, &mut active).await;
                 if !valid {
-                    assert_eq!(active, original);
+                    assert_eq!(active.pads, original);
                 }
             }
-            let pad = active.pads["Pad"];
+            let pad = active.pads.pads["Pad"];
             assert!(pad.drag && !pad.tap);
             assert_eq!(pad.speed, 0.3);
             assert_eq!(pad.resolution_x, NonZeroU32::new(42));
-            assert_eq!(active.default.resolution_x, None);
+            assert_eq!(active.pads.default.resolution_x, None);
         });
         mask.thread_set_mask().unwrap();
     }

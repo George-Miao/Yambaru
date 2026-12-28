@@ -7,6 +7,7 @@ use yambaru_render::{Draw, Format, Frame, Layout, Plan, Renderer, Texture};
 use crate::oracle::{Alpha, Destination, Light, Source, WHITE};
 
 mod privacy;
+mod scene;
 
 const SEED: u32 = 0x2d;
 const TARGETS: [Destination; 3] = [Destination::Hdr, Destination::Display, Destination::Capture];
@@ -123,7 +124,11 @@ fn compare_codes(
             let rgb = std::array::from_fn(|i| {
                 let error = tolerance(nits[i] / 100.0, stores) * 100.0;
                 if corner & (1 << i) == 0 {
-                    (nits[i] - error).max(0.0)
+                    if nits[i] < 0.0 {
+                        nits[i] - error
+                    } else {
+                        (nits[i] - error).max(0.0)
+                    }
                 } else {
                     nits[i] + error
                 }

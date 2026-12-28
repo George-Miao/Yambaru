@@ -5,6 +5,7 @@ use compio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use compio::net::UnixStream;
 use serde::{Deserialize, Serialize};
 
+use crate::desktop;
 use crate::native::Report;
 
 pub const VERSION: u32 = 1;
@@ -17,6 +18,10 @@ pub enum Command {
     Snapshot,
     Subscribe,
     TestAction,
+    Desktop,
+    WatchDesktop,
+    Lock,
+    Reload,
 }
 
 /// The authenticated peer is deliberately not part of this schema. If omitted,
@@ -79,6 +84,10 @@ pub enum Failure {
     StaleEpoch,
     StaleRevision,
     Exhausted,
+    Unavailable,
+
+    /// The requested profile was rejected without changing live settings.
+    Rejected,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -88,6 +97,9 @@ pub enum Outcome {
     Snapshot(Snapshot),
     Applied(Change),
     Delta(Change),
+    Desktop(desktop::Snapshot),
+    Locked { epoch: u64 },
+    Reloaded { epoch: u64 },
     Error { error: Failure },
 }
 
@@ -148,7 +160,9 @@ pub(crate) async fn receive(stream: &UnixStream) -> io::Result<Option<Reply>> {
     let Some(body) = frame(stream).await? else {
         return Ok(None);
     };
-    Ok(Some(serde_json::from_slice(&body)?))
+    serde_json::from_slice(&body)
+        .map(Some)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid IPC reply"))
 }
 
 async fn frame(mut stream: &UnixStream) -> io::Result<Option<Vec<u8>>> {

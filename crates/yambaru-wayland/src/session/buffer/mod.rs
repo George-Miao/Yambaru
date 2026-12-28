@@ -23,7 +23,10 @@ use std::task::{Context, Poll};
 use std::time::Instant;
 
 pub(super) use dmabuf::shm_formats;
-pub(super) use geometry::{bbox, geometry, has_explicit_geometry, mapped, view};
+pub(super) use geometry::{
+    bbox, geometry, has_explicit_geometry, mapped, prepare_projection, projected_geometry,
+    projected_view, view,
+};
 use smithay::backend::renderer::utils::{SurfaceView, on_commit_buffer_handler};
 use smithay::utils::{Logical, Rectangle, Transform};
 use smithay::wayland::compositor::{

@@ -1,8 +1,13 @@
 use std::num::NonZeroU32;
 
+use smithay::backend::input::{Axis, AxisSource};
+use smithay::input::pointer::AxisFrame;
+
 use super::pad::{calibration, filter};
 use super::seat::{Control, Motion, Seat};
-use super::{Config, Event, Gesture, Owner, Phase, Profile, ResolutionSource};
+use super::{
+    BATCH, Config, Event, Gesture, MouseProfile, Owner, Phase, Profile, Queue, ResolutionSource,
+};
 use crate::Trackpad;
 
 const LEFT: Control = Control::Button(0x110);
@@ -25,6 +30,7 @@ fn deferred_profile_survives_cancel_and_replug_without_carrying_a_grab() {
         drag: true,
         speed: -0.3,
         resolution_x: NonZeroU32::new(80),
+        ..Profile::default()
     };
     config.pads.insert(
         "Pad".into(),
@@ -34,10 +40,10 @@ fn deferred_profile_survives_cancel_and_replug_without_carrying_a_grab() {
         },
     );
     config.pads.insert("i2c-pad".into(), profile);
-    seat.reload(config).unwrap();
+    seat.reload(config, Queue::Drained).unwrap();
     let mut invalid = Config::default();
     invalid.default.speed = f64::NAN;
-    assert!(seat.reload(invalid).is_err());
+    assert!(seat.reload(invalid, Queue::Drained).is_err());
     assert!(seat.pending.is_some() && !seat.settle());
     let event = seat.motion(1, 6_100, raw, Motion::Pad(&mut first), || (74.0, 10.0));
     let mut reference = Trackpad::new(40.0).unwrap();
@@ -90,6 +96,48 @@ fn deferred_profile_survives_cancel_and_replug_without_carrying_a_grab() {
 }
 
 #[test]
+fn queued_wheel_frames_keep_the_profile_that_produced_them_across_release_and_reload() {
+    for frames in [1, BATCH - 1, 2 * BATCH] {
+        let mut initial = Config::default();
+        initial.mouse.natural_scroll = Some(false);
+        let mut seat = Seat::new(initial);
+        seat.control(3, LEFT, true, 1_000);
+        let mut next = Config::default();
+        next.mouse.natural_scroll = Some(true);
+        seat.reload(next, Queue::Drained).unwrap();
+
+        let mut input = 0..=frames;
+        loop {
+            let queue = Queue::drain(|| {
+                let i = input.next()?;
+                if i == 0 {
+                    seat.control(3, LEFT, false, 2_000);
+                } else {
+                    let wheel = AxisFrame::new(i as u32 + 2)
+                        .source(AxisSource::Wheel)
+                        .value(Axis::Vertical, 15.)
+                        .v120(Axis::Vertical, 120);
+                    assert_eq!(seat.applied.mouse.natural_scroll, Some(false));
+                    seat.axis(4, wheel);
+                }
+                Some(())
+            });
+            if queue == Queue::Drained {
+                assert!(seat.settle());
+                break;
+            }
+            // Reload between bounded turns after the button is already up.
+            seat.reload(Config::default(), queue).unwrap();
+            assert_eq!(seat.applied.mouse.natural_scroll, Some(false));
+        }
+        assert_eq!(
+            seat.applied.mouse.natural_scroll,
+            (frames < BATCH - 1).then_some(true)
+        );
+    }
+}
+
+#[test]
 fn a_resuming_pad_uses_the_applied_profile_until_the_other_device_releases() {
     let mut seat = Seat::default();
     seat.control(2, LEFT, true, 2_000);
@@ -98,7 +146,7 @@ fn a_resuming_pad_uses_the_applied_profile_until_the_other_device_releases() {
         next.default.speed = speed;
         next.default.drag = false;
         next.default.resolution_x = NonZeroU32::new(64);
-        seat.reload(next).unwrap();
+        seat.reload(next, Queue::Drained).unwrap();
     }
     let mut events = Vec::new();
     seat.cancel(1, 3_000, &mut |event| events.push(event));
@@ -173,6 +221,38 @@ fn fast_start_uses_only_nonzero_motion_from_the_pressing_device() {
 }
 
 #[test]
+fn removing_a_pad_finishes_only_its_unstopped_finger_axes() {
+    let mut seat = Seat::default();
+    let finger = |time| AxisFrame::new(time).source(AxisSource::Finger);
+    let vertical = finger(1).value(Axis::Vertical, 3.);
+    seat.axis(1, vertical.value(Axis::Horizontal, -2.));
+    seat.axis(2, vertical);
+    seat.axis(1, finger(2).stop(Axis::Vertical));
+    seat.axis(
+        3,
+        AxisFrame::new(2)
+            .source(AxisSource::Wheel)
+            .value(Axis::Vertical, 10.),
+    );
+    seat.reload(Config::default(), Queue::Drained).unwrap();
+
+    let mut events = Vec::new();
+    for id in [3, 1, 1] {
+        seat.cancel(id, 3_000, &mut |event| events.push(event));
+    }
+    assert!(matches!(
+        events.as_slice(),
+        [Event::Axis { device: 1, frame }]
+        if frame.stop == (true, false) && frame.source == Some(AxisSource::Finger)
+    ));
+    assert!(!seat.settle());
+
+    seat.axis(2, finger(4).stop(Axis::Vertical));
+    assert!(seat.settle());
+    seat.cancel(2, 5_000, &mut |_| panic!("duplicate terminal scroll frame"));
+}
+
+#[test]
 fn residual_swipes_are_consumed_and_other_sequences_keep_their_owner() {
     let mut seat = Seat::default();
     let update = Phase::Update {
@@ -199,7 +279,7 @@ fn residual_swipes_are_consumed_and_other_sequences_keep_their_owner() {
         );
     }
     assert_eq!(seat.stats.swipes_4, 1);
-    seat.reload(Config::default()).unwrap();
+    seat.reload(Config::default(), Queue::Drained).unwrap();
     let mut events = Vec::new();
     seat.cancel(2, 4_000, &mut |event| events.push(event));
     assert!(matches!(
@@ -229,20 +309,206 @@ fn cancelling_a_shared_button_revokes_a_transfer_but_preserves_other_keys() {
     seat.cancel(1, 7_000, &mut |event| events.push(event));
     assert!(matches!(
         events.as_slice(),
-        [Event::Button {
-            cancelled: true,
-            down: false,
-            ..
-        }]
+        [
+            Event::Button {
+                cancelled: true,
+                down: false,
+                ..
+            },
+            Event::KeyRevoked {
+                device: 1,
+                code: 42
+            }
+        ]
     ));
+    assert_eq!((seat.count(true), seat.count(false)), (0, 1));
     assert!(seat.control(2, LEFT, false, 8_000).is_none());
     assert!(matches!(
         seat.control(2, key, false, 8_000),
         Some(Event::Key {
+            device: 1,
             down: false,
             code: 42,
-            ..
+            cancelled: true,
+            time: 8,
         })
     ));
     assert_eq!((seat.count(true), seat.count(false)), (0, 0));
+}
+
+#[test]
+fn ordinary_owner_release_keeps_its_identity_until_the_last_holder_leaves() {
+    let key = Control::Key(30);
+    for cancel_last in [false, true] {
+        let mut seat = Seat::default();
+        assert!(matches!(
+            seat.control(7, key, true, 1_000),
+            Some(Event::Key {
+                device: 7,
+                down: true,
+                cancelled: false,
+                ..
+            })
+        ));
+        for id in [7, 8, 9] {
+            assert!(seat.control(id, key, true, 2_000).is_none());
+        }
+        seat.cancel(8, 3_000, &mut |_| panic!("non-owner released the key"));
+        assert!(seat.control(7, key, false, 4_000).is_none());
+        // An unrelated holder can leave after the origin's physical up
+        // without revoking its still-live logical press.
+        assert!(seat.control(8, key, true, 6_000).is_none());
+        seat.cancel(8, 7_000, &mut |_| panic!("duplicate revoked origin"));
+        assert_eq!(seat.count(false), 1);
+        let mut edges = Vec::new();
+        if cancel_last {
+            seat.cancel(9, 8_000, &mut |event| edges.push(event));
+        } else {
+            edges.extend(seat.control(9, key, false, 8_000));
+        }
+        assert!(
+            matches!(edges.as_slice(), [Event::Key{device:7,code:30,down:false,time:8,cancelled}] if *cancelled == cancel_last)
+        );
+        assert_eq!(seat.count(false), 0);
+    }
+}
+
+#[test]
+fn disconnect_after_kernel_ups_revokes_pending_release_without_unbalancing_duplicate_keys() {
+    let mut seat = Seat::default();
+    let action = Control::Key(33);
+    let letter = Control::Key(30);
+    let witness = Control::Key(32);
+    for key in [action, letter, witness] {
+        assert!(matches!(
+            seat.control(7, key, true, 1_000),
+            Some(Event::Key {
+                device: 7,
+                down: true,
+                ..
+            })
+        ));
+    }
+    for key in [action, letter] {
+        assert!(seat.control(9, key, true, 2_000).is_none());
+    }
+    // Linux input_disconnect_device releases keys in code order before
+    // disconnecting evdev. This dispatch has not observed close_restricted.
+    assert!(seat.control(7, letter, false, 3_000).is_none());
+    assert!(matches!(
+        seat.control(7, witness, false, 3_000),
+        Some(Event::Key {
+            device: 7,
+            code: 32,
+            down: false,
+            ..
+        })
+    ));
+    assert!(seat.control(7, action, false, 3_000).is_none());
+    assert_eq!(seat.count(false), 2);
+
+    let mut cancelled = Vec::new();
+    seat.cancel(7, 4_000, &mut |event| cancelled.push(event));
+    assert!(matches!(
+        cancelled.as_slice(),
+        [
+            Event::KeyRevoked {
+                device: 7,
+                code: 33
+            },
+            Event::KeyRevoked {
+                device: 7,
+                code: 30
+            }
+        ]
+    ));
+    seat.cancel(7, 5_000, &mut |_| panic!("revoked twice"));
+    assert_eq!(seat.count(false), 2);
+    for (key, expected) in [(action, 33), (letter, 30)] {
+        assert!(
+            matches!(seat.control(9, key, false, 6_000), Some(Event::Key {
+            device:7,code,down:false,cancelled:true,time:6
+        }) if code == expected)
+        );
+    }
+    assert_eq!(seat.count(false), 0);
+}
+
+#[test]
+fn a_repressed_origin_cannot_escape_revocation_by_becoming_a_duplicate() {
+    let mut seat = Seat::default();
+    let key = Control::Key(33);
+    seat.control(7, key, true, 1_000);
+    seat.control(9, key, true, 2_000);
+    seat.control(7, key, false, 3_000);
+    assert!(seat.control(7, key, true, 4_000).is_none());
+    let mut events = Vec::new();
+    seat.cancel(7, 5_000, &mut |event| events.push(event));
+    assert!(matches!(
+        events.as_slice(),
+        [Event::KeyRevoked {
+            device: 7,
+            code: 33
+        }]
+    ));
+    assert!(matches!(
+        seat.control(9, key, false, 6_000),
+        Some(Event::Key {
+            device: 7,
+            code: 33,
+            down: false,
+            cancelled: true,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn mouse_and_pad_overrides_are_independent_and_reset_after_the_grab() {
+    let mut config = Config::default();
+    config.default.disable_while_typing = Some(false);
+    config.mouse.left_handed = Some(true);
+    config.mice.insert(
+        "Mouse".into(),
+        MouseProfile {
+            left_handed: Some(false),
+            natural_scroll: Some(true),
+        },
+    );
+    config.mice.insert(
+        "usb-path".into(),
+        MouseProfile {
+            left_handed: Some(true),
+            natural_scroll: Some(false),
+        },
+    );
+    let mut seat = Seat::new(config);
+    seat.control(3, LEFT, true, 1_000);
+    seat.reload(Config::default(), Queue::Drained).unwrap();
+    assert_eq!(
+        seat.applied
+            .mouse_profile(Some("usb-path"), "Mouse")
+            .natural_scroll,
+        Some(false)
+    );
+    assert_eq!(
+        seat.applied
+            .mouse_profile(Some("other"), "Mouse")
+            .natural_scroll,
+        Some(true)
+    );
+    assert_eq!(
+        seat.applied.mouse_profile(None, "Pointer").left_handed,
+        Some(true)
+    );
+    let pad = seat.applied.profile(Some("usb-path"), "Mouse");
+    assert_eq!(pad.disable_while_typing, Some(false));
+    assert_eq!(pad.left_handed, None);
+    seat.control(3, LEFT, false, 2_000);
+    assert!(seat.settle());
+    assert_eq!(
+        seat.applied.mouse_profile(Some("usb-path"), "Mouse"),
+        MouseProfile::default()
+    );
+    assert_eq!(seat.applied.profile(None, "Pad").disable_while_typing, None);
 }

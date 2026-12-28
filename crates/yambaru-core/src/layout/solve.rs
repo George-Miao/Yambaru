@@ -1,0 +1,608 @@
+use std::fmt;
+use std::ops::Range;
+
+use super::resize::{Divider, Edit};
+use super::{Center, Expansion, Insets, Layer, Layout, Limits, Mode, Plan, Preset, Slot, Width};
+use crate::WindowId;
+use crate::geometry::{Point, Rect, Size};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CoordinateOverflow;
+
+impl fmt::Display for CoordinateOverflow {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("layout origin exceeds the signed logical coordinate range")
+    }
+}
+
+impl std::error::Error for CoordinateOverflow {}
+
+fn point(x: i64, y: i64) -> Result<Point, CoordinateOverflow> {
+    Ok(Point {
+        x: x.try_into().map_err(|_| CoordinateOverflow)?,
+        y: y.try_into().map_err(|_| CoordinateOverflow)?,
+    })
+}
+
+impl Insets {
+    pub(super) fn apply(self, rect: Rect) -> Result<Option<Rect>, CoordinateOverflow> {
+        let width = rect
+            .size
+            .width()
+            .saturating_sub(self.left.saturating_add(self.right));
+        let height = rect
+            .size
+            .height()
+            .saturating_sub(self.top.saturating_add(self.bottom));
+        let Some(size) = Size::new(width, height) else {
+            return Ok(None);
+        };
+        let origin = point(
+            i64::from(rect.origin.x) + i64::from(self.left),
+            i64::from(rect.origin.y) + i64::from(self.top),
+        )?;
+        Ok(Some(Rect { origin, size }))
+    }
+}
+
+impl Limits {
+    fn constrain(self, width: u32, height: u32) -> Size {
+        let width = width.clamp(self.min.width(), self.max.width());
+        let height = height.clamp(self.min.height(), self.max.height());
+        Size::new(width, height).expect("limits are positive surface sizes")
+    }
+}
+
+impl Preset {
+    fn resolve(self, available: u32) -> u32 {
+        if self.fit {
+            return available;
+        }
+        match self.width {
+            Width::Logical(width) => width.get().min(available),
+            Width::Fraction(ratio) => ratio.of(available).max(1),
+        }
+    }
+}
+
+struct Row {
+    id: WindowId,
+    limits: Limits,
+}
+
+struct Band {
+    rows: Range<usize>,
+    x: i64,
+    width: u32,
+}
+
+/// A projected column references just its visible tiled rows. Neither filtering
+/// nor a master count change edits the persistent groups.
+#[derive(Default)]
+struct Grid {
+    rows: Vec<Row>,
+    bands: Vec<Band>,
+}
+
+impl Grid {
+    fn extend(
+        &mut self,
+        order: &[WindowId],
+        tiled: impl Fn(WindowId) -> Option<Limits>,
+    ) -> Range<usize> {
+        let start = self.rows.len();
+        self.rows.extend(order.iter().filter_map(|&id| {
+            Some(Row {
+                id,
+                limits: tiled(id)?,
+            })
+        }));
+        start..self.rows.len()
+    }
+
+    fn band(&self, id: WindowId) -> Option<&Band> {
+        self.bands
+            .iter()
+            .find(|band| self.rows[band.rows.clone()].iter().any(|r| r.id == id))
+    }
+
+    fn strip(
+        &mut self,
+        layout: &Layout,
+        width: u32,
+        tiled: impl Fn(WindowId) -> Option<Limits>,
+        edit: Edit,
+    ) -> Result<(), CoordinateOverflow> {
+        let mut x = 0_i64;
+        for column in &layout.strip.columns {
+            let rows = self.extend(&column.rows, &tiled);
+            if rows.is_empty() {
+                continue;
+            }
+            let (min, max) = widths(&self.rows[rows.clone()]);
+            let requested = match edit {
+                Edit::Column {
+                    window,
+                    width: size,
+                    ..
+                } if column.rows.contains(&window) => size.min(width),
+                _ => column.preset.resolve(width),
+            };
+            let width = requested.clamp(min, max);
+            self.bands.push(Band { rows, x, width });
+            x = x
+                .checked_add(i64::from(width) + i64::from(layout.gaps.inner))
+                .ok_or(CoordinateOverflow)?;
+        }
+        Ok(())
+    }
+
+    fn master(
+        &mut self,
+        layout: &Layout,
+        width: u32,
+        tiled: impl Fn(WindowId) -> Option<Limits>,
+        edit: Edit,
+    ) -> Option<Divider> {
+        let rows = self.extend(&layout.master, tiled);
+        if rows.is_empty() {
+            return None;
+        }
+        let split = layout.masters.get();
+        if split >= rows.end {
+            self.bands.push(Band { rows, x: 0, width });
+            return None;
+        }
+        let (left, right) = self.rows.split_at(split);
+        let (min_a, max_a) = widths(left);
+        let (min_b, max_b) = widths(right);
+        let gap = layout.gaps.inner.min(width.saturating_sub(min_a + min_b));
+        let space = width - gap;
+        let desired = match edit {
+            Edit::Split(ratio) => ratio,
+            _ => layout.ratio,
+        }
+        .of(space);
+        let a = if space < 2 {
+            u32::from(!right.iter().any(|r| Some(r.id) == layout.master_focus))
+        } else if min_a + min_b > space {
+            desired.clamp(1, space - 1)
+        } else {
+            // Honor both maxima when feasible, leaving spare space only if
+            // neither side can use it.
+            let lower = min_a.max(space.saturating_sub(max_b));
+            let upper = max_a.min(space - min_b);
+            desired.clamp(lower.min(upper), upper)
+        };
+        self.bands.push(Band {
+            rows: 0..split,
+            x: 0,
+            width: a,
+        });
+        self.bands.push(Band {
+            rows: split..rows.end,
+            x: i64::from(a + gap),
+            width: space - a,
+        });
+        (space >= 2).then_some(Divider { left: a, space })
+    }
+
+    /// Preserve an anchor by identity, not by absolute strip distance.
+    /// Inserting or removing earlier columns therefore doesn't move the
+    /// anchored edge.
+    fn scroll(
+        &self,
+        layout: &Layout,
+        view: Rect,
+        pan: Option<i32>,
+        tiled: impl Fn(WindowId) -> bool,
+        edit: Edit,
+    ) -> Result<(i64, WindowId), CoordinateOverflow> {
+        let strip = &layout.strip;
+        let first = &self.bands[0];
+        let last = self.bands.last().unwrap();
+        let width = i64::from(view.size.width());
+        let extent = last.x + i64::from(last.width);
+        let projected = |id| {
+            if tiled(id) {
+                Some(id)
+            } else {
+                layout.successor(strip.column(id)?, &tiled)
+            }
+        };
+        let (id, focus) = strip
+            .focus
+            .and_then(projected)
+            .and_then(|id| Some((id, self.band(id)?)))
+            .unwrap_or((self.rows[first.rows.start].id, first));
+        let centered = if self.bands.len() == 1 {
+            layout.center_lone
+        } else {
+            layout.center == Center::Always || (layout.center == Center::Overflow && extent > width)
+        };
+        let pin = match edit {
+            Edit::Column { window, x, .. } => Some((window, x)),
+            _ => None,
+        };
+        let prior = if strip.reveal.is_some() {
+            // The drop has already reordered the bands. Applying a preview
+            // delta to the moved anchor's new coordinate would pan twice.
+            strip.offset
+        } else {
+            pin.or(strip.anchor)
+                .and_then(|(id, x)| Some(self.band(projected(id)?)?.x.saturating_sub(x)))
+                .unwrap_or(0)
+        };
+        let movement = if pin.is_some() {
+            Some(0)
+        } else {
+            strip.panned(pan.unwrap_or_default())
+        };
+        if let Some(delta) = movement {
+            // Centering can put a legitimate anchor beyond either flush edge.
+            // Keep existing padding, but never let a gesture add more. Bound
+            // it by today's column sizes in case the strip has since shrunk.
+            let end = (extent - width).max(0);
+            let (start, end) = if pin.is_some() || strip.pinned {
+                // Keep at least one visible unit at either extreme.
+                (prior.clamp(1 - width, 0), prior.clamp(end, extent - 1))
+            } else if centered {
+                let leading = (width - i64::from(first.width)).max(0) / 2;
+                let trailing = (width - i64::from(last.width) + 1).max(0) / 2;
+                (
+                    prior.clamp(-leading, 0),
+                    prior.clamp(end, end.max(extent - width + trailing)),
+                )
+            } else {
+                (0, end)
+            };
+            // Every tile, including an offscreen one, has a signed origin.
+            // Since band positions increase monotonically, bounding the two
+            // outer origins is sufficient for the entire strip.
+            let x = i64::from(view.origin.x);
+            let start = start.max(last.x - (i64::from(i32::MAX) - x));
+            let end = end.min(x - i64::from(i32::MIN));
+            if start > end {
+                return Err(CoordinateOverflow);
+            }
+            let mut offset = prior.saturating_add(delta).clamp(start, end);
+            if let Some(band) = strip.reveal.and_then(|id| self.band(id)) {
+                let flush = band.x + i64::from(band.width) - width;
+                offset = offset
+                    .clamp(flush.min(band.x), flush.max(band.x))
+                    .clamp(start, end);
+            }
+            let anchor = self
+                .bands
+                .iter()
+                .find(|b| b.x + i64::from(b.width) > offset)
+                .unwrap();
+            return Ok((offset, self.rows[anchor.rows.start].id));
+        }
+        let slack = width - i64::from(focus.width);
+        let offset = if centered {
+            focus.x - slack.div_euclid(2)
+        } else {
+            prior
+                .clamp(focus.x - slack.max(0), focus.x)
+                .clamp(0, (extent - width).max(0))
+        };
+        Ok((offset, id))
+    }
+}
+
+fn widths(rows: &[Row]) -> (u32, u32) {
+    rows.iter().fold((1, 1), |(min, max), row| {
+        (
+            min.max(row.limits.min.width()),
+            max.max(row.limits.max.width()),
+        )
+    })
+}
+
+/// Proposing an anchor is separate from accepting it. A passive projection
+/// must never affect the next frame, even if its pan was clamped.
+pub(crate) struct Projection {
+    pub(crate) plan: Plan,
+    anchor: Option<(WindowId, i64)>,
+    offset: i64,
+    pub(super) view: Option<Rect>,
+    pub(super) divider: Option<Divider>,
+}
+
+impl Layout {
+    /// Project one logical output. No anchor or pan is consumed on failure.
+    /// Use `Scale::pixels` on the resulting rectangles and clips per output.
+    pub fn solve(&mut self, output: Rect) -> Result<Plan, CoordinateOverflow> {
+        let projection = self.project(output, None, |_, p| p.visible.then_some(p.limits))?;
+        if let Some(anchor) = projection.anchor {
+            self.strip.anchor = Some(anchor);
+            self.strip.offset = projection.offset;
+            self.strip.reveal = None;
+            if self.strip.pan.is_some() {
+                self.strip.pan = Some(0);
+            }
+        }
+        Ok(projection.plan)
+    }
+
+    /// `limits` describes the eligible placements in this snapshot. Inactive
+    /// workspaces may have different limits from the last published solve.
+    pub(crate) fn project(
+        &self,
+        output: Rect,
+        pan: Option<i32>,
+        limits: impl Fn(WindowId, &super::Placement) -> Option<Limits>,
+    ) -> Result<Projection, CoordinateOverflow> {
+        self.project_edit(output, pan, limits, Edit::Current)
+    }
+
+    pub(super) fn project_edit(
+        &self,
+        output: Rect,
+        pan: Option<i32>,
+        limits: impl Fn(WindowId, &super::Placement) -> Option<Limits>,
+        edit: Edit,
+    ) -> Result<Projection, CoordinateOverflow> {
+        let work = self.reserved.apply(output)?;
+        let mut projection = Projection {
+            plan: Plan {
+                mode: self.mode,
+                work,
+                slots: Vec::new(),
+            },
+            anchor: None,
+            offset: 0,
+            view: None,
+            divider: None,
+        };
+        let plan = &mut projection.plan;
+        if let Some((window, expansion)) = self.expansion
+            && limits(window, &self.tiles[&window].placement).is_some()
+        {
+            let (layer, bounds) = match expansion {
+                Expansion::Maximized => (Layer::Maximized, work),
+                Expansion::Fullscreen => (Layer::Fullscreen, Some(output)),
+            };
+            if let Some(rect) = bounds {
+                plan.slots.push(Slot {
+                    window,
+                    layer,
+                    rect,
+                    clip: Some(rect),
+                });
+            }
+            return Ok(projection);
+        }
+        let Some(work) = work else {
+            return Ok(projection);
+        };
+        let tiled = |id| {
+            let p = &self.tiles[&id].placement;
+            if p.floating.is_none() {
+                limits(id, p)
+            } else {
+                None
+            }
+        };
+        let view = self.viewport(work, tiled)?;
+        projection.view = Some(view);
+        let mut grid = Grid::default();
+        let width = view.size.width();
+        let focus = match self.mode {
+            Mode::Scroll => {
+                grid.strip(self, width, tiled, edit)?;
+                self.strip.focus
+            }
+            Mode::Master => {
+                projection.divider = grid.master(self, width, tiled, edit);
+                self.master_focus
+            }
+        };
+        let mut offset = 0;
+        if self.mode == Mode::Scroll && !grid.bands.is_empty() {
+            let (scroll, id) = grid.scroll(self, view, pan, |id| tiled(id).is_some(), edit)?;
+            offset = scroll;
+            projection.offset = offset;
+            projection.anchor = Some((id, grid.band(id).unwrap().x - offset));
+        }
+        plan.slots.reserve(self.tiles.len());
+        for band in grid.bands {
+            let x = (band.x - offset)
+                .checked_add(view.origin.x.into())
+                .ok_or(CoordinateOverflow)?;
+            let rows = &grid.rows[band.rows];
+            plan.split(rows, x, band.width, view, self.gaps.inner, focus)?;
+        }
+        let mut raised = None;
+        for (&window, tile) in &self.tiles {
+            let p = &tile.placement;
+            if let Some(request) = p.floating
+                && let Some(limits) = limits(window, p)
+            {
+                let request = match edit {
+                    Edit::Float { window: id, offset } if window == id => offset,
+                    _ => request,
+                };
+                let slot = floating(window, request, limits, work)?;
+                if Some(window) == self.raised {
+                    raised = Some(slot);
+                } else {
+                    plan.slots.push(slot);
+                }
+            }
+        }
+        plan.slots.extend(raised);
+        Ok(projection)
+    }
+
+    fn viewport(
+        &self,
+        work: Rect,
+        tiled: impl Fn(WindowId) -> Option<Limits>,
+    ) -> Result<Rect, CoordinateOverflow> {
+        let single = self.gaps.single.is_some()
+            && self
+                .tiles
+                .keys()
+                .filter(|&&id| tiled(id).is_some())
+                .take(2)
+                .count()
+                == 1;
+        let outer = if single {
+            self.gaps.single.unwrap()
+        } else {
+            self.gaps.outer
+        };
+        let x = outer.min((work.size.width() - 1) / 2);
+        let y = outer.min((work.size.height() - 1) / 2);
+        Ok(Insets {
+            left: x,
+            right: x,
+            top: y,
+            bottom: y,
+        }
+        .apply(work)?
+        .unwrap())
+    }
+
+    /// Clamp cumulative manual movement against the current solved anchor.
+    /// Use the returned displacement, not the overshot request, for the next
+    /// autoscroll tick. No plan, frame or anchor is published.
+    pub fn clamp_pan(&self, output: Rect, delta: i32) -> Option<i32> {
+        if self.mode != Mode::Scroll
+            || self
+                .expansion
+                .is_some_and(|(id, _)| self.tiles[&id].placement.visible)
+        {
+            return None;
+        }
+        let tiled = |id| self.tiled(id).then(|| self.tiles[&id].placement.limits);
+        let view = self.viewport(self.work(output)?, tiled).ok()?;
+        let mut grid = Grid::default();
+        grid.strip(self, view.size.width(), tiled, Edit::Current)
+            .ok()?;
+        if grid.bands.is_empty() {
+            return None;
+        }
+        let offset = |pan| grid.scroll(self, view, pan, |id| self.tiled(id), Edit::Current);
+        let movement = offset(Some(delta)).ok()?.0 - offset(None).ok()?.0;
+        movement.try_into().ok()
+    }
+}
+
+impl Plan {
+    fn split(
+        &mut self,
+        rows: &[Row],
+        x: i64,
+        width: u32,
+        view: Rect,
+        inner: u32,
+        focus: Option<WindowId>,
+    ) -> Result<(), CoordinateOverflow> {
+        let height = view.size.height();
+        let count = u32::try_from(rows.len()).unwrap_or(u32::MAX);
+        let minimum = rows.iter().fold(0_u32, |sum, row| {
+            sum.saturating_add(row.limits.min.height())
+        });
+        let gap = inner.min(height.saturating_sub(minimum) / (count - 1).max(1));
+        let budget = height - (count - 1) * gap;
+
+        // Infeasible minima constrain the client, not its clip. Divide the
+        // cells fairly even if that means some have no visible pixels.
+        let lower = |row: &Row| {
+            if minimum <= height {
+                row.limits.min.height()
+            } else {
+                0
+            }
+        };
+        let share = |row: &Row, level: u32| level.clamp(lower(row), row.limits.max.height());
+        let total = |level: u32| {
+            rows.iter()
+                .fold(0_u32, |sum, row| sum.saturating_add(share(row, level)))
+        };
+        let mut level = budget / count;
+        let used = total(level);
+        // Capped rows can fit the base share exactly but reject the remainder.
+        // If another full level still fits, redistribute before assigning the
+        // final single units. At most 31 bisections for a logical extent.
+        let mut remainder =
+            if used > budget || (used < budget && level < budget && total(level + 1) <= budget) {
+                let mut high = budget;
+                level = 0;
+                while level < high {
+                    let mid = level + (high - level).div_ceil(2);
+                    if total(mid) <= budget {
+                        level = mid;
+                    } else {
+                        high = mid - 1;
+                    }
+                }
+                budget - total(level)
+            } else {
+                budget - used
+            };
+        let priority = level == 0 && rows.iter().any(|row| Some(row.id) == focus);
+        if priority {
+            remainder -= 1;
+        }
+        let mut y = i64::from(view.origin.y);
+        for row in rows {
+            let mut cell = share(row, level);
+            if priority && Some(row.id) == focus {
+                cell = 1;
+            } else if remainder != 0 && lower(row) <= level && level < row.limits.max.height() {
+                cell += 1;
+                remainder -= 1;
+            }
+            let origin = point(x, y)?;
+            let rect = Rect {
+                origin,
+                size: row.limits.constrain(width, cell),
+            };
+            let clip = Size::new(width, cell)
+                .and_then(|size| rect.intersection(Rect { origin, size }))
+                .and_then(|bounds| bounds.intersection(view));
+            self.slots.push(Slot {
+                window: row.id,
+                layer: Layer::Tile,
+                rect,
+                clip,
+            });
+            y += i64::from(cell) + i64::from(gap);
+        }
+        Ok(())
+    }
+}
+
+fn floating(
+    window: WindowId,
+    request: Rect,
+    limits: Limits,
+    work: Rect,
+) -> Result<Slot, CoordinateOverflow> {
+    let size = limits.constrain(request.size.width(), request.size.height());
+    // Leave a reachable 32-unit title-bar handle, reduced for tiny windows or
+    // outputs. Preserve the requested offset for a later, larger work area.
+    let handle = i64::from(32.min(size.width()).min(work.size.width()));
+    let title = i64::from(32.min(size.height()).min(work.size.height()));
+    let left = i64::from(work.origin.x);
+    let top = i64::from(work.origin.y);
+    let x = (left + i64::from(request.origin.x)).clamp(
+        left + handle - i64::from(size.width()),
+        work.right() - handle,
+    );
+    let y = (top + i64::from(request.origin.y)).clamp(top, work.bottom() - title);
+    let rect = Rect {
+        origin: point(x, y)?,
+        size,
+    };
+    Ok(Slot {
+        window,
+        layer: Layer::Float,
+        rect,
+        clip: rect.intersection(work),
+    })
+}

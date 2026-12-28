@@ -3,7 +3,10 @@
 import json
 import os
 import pwd
+import stat
+import tomllib
 from contextlib import contextmanager
+from functools import cache
 from pathlib import Path
 from select import select
 from subprocess import PIPE, Popen, check_output, run
@@ -13,6 +16,10 @@ from time import monotonic, sleep
 RUNTIME = Path("/run/user/1000")
 DISPLAY = "yambaru-0"
 LOG = RUNTIME / "yambaru.log"
+INSTALLED_PID = RUNTIME / "installed.pid"
+# One foreground tty session at a time. Check its scale on every head,
+# including after VKMS hotplug and VT switches.
+expected_scale = 1
 
 
 def pilot():
@@ -52,9 +59,9 @@ def reload_profile(settings, *, valid=True):
     assert f"yambaru: config reload {result}" in line, line
 
 
-def diagnostic(offset, prefix):
+def diagnostic(offset, prefix, path=LOG):
     deadline = monotonic() + 5
-    with LOG.open() as stream:
+    with path.open() as stream:
         stream.seek(offset)
         while monotonic() < deadline:
             line = stream.readline()
@@ -85,16 +92,25 @@ def profile(native):
     return pad["id"]
 
 
+@cache
+def requested_mode():
+    # The login's base output profile stays fixed across input reloads.
+    config = tomllib.loads((RUNTIME / "output.toml").read_text())
+    output, = config["outputs"].values()
+    return output["mode"]
+
+
 def check_signal(output):
     signal = output["signal"]
-    assert signal["requested"] == "hdr" and signal["target"] == "sdr", output
+    assert signal["requested"] == requested_mode() and signal["target"] == "sdr", output
     assert signal["sdr_white_nits"] == 203, output
     assert signal["link_bpc"] is None and signal["peak_nits"] is None, output
     if output["presented_frame"] is None:
         assert signal["presented"] is None and signal["format"] is None, output
     else:
         assert signal["presented"] == "sdr" and signal["format"] == "XR24", output
-        assert signal["fallback_reason"] == "edid" and signal["errno"] is None, output
+        reason = "edid" if requested_mode() == "hdr" else None
+        assert signal["fallback_reason"] == reason and signal["errno"] is None, output
 
 
 def snapshot(ready=lambda n: True):
@@ -123,27 +139,45 @@ def vkms_port():
     return port
 
 
-def start():
+def installed_ready():
+    try:
+        marker = INSTALLED_PID.lstat()
+    except FileNotFoundError:
+        return False
+    return (stat.S_ISREG(marker.st_mode) and
+            os.path.samestat(marker, (RUNTIME / "yambaru.pid").lstat()))
+
+
+def start(*, export=True, scale=1):
+    global expected_scale
+    expected_scale = scale
     port = vkms_port()
     assert not port.with_name("edid").read_bytes(), "expected VKMS without EDID"
     connector = port.parent.name.split("-", 1)[1]
+    installed = Path("/etc/session-test/yambaru.desktop").is_file()
+    if installed:
+        # Retire any prior login before releasing the next Exec. Its sockets
+        # can appear before the tty supervisor publishes the new child PID.
+        INSTALLED_PID.unlink(missing_ok=True)
     Path("/run/start-yambaru").write_text(connector + "\n")
     deadline = monotonic() + 15
     while not ((RUNTIME / "yambaru.sock").is_socket() and
-               (RUNTIME / DISPLAY).is_socket()):
+               (RUNTIME / DISPLAY).is_socket() and
+               (not installed or installed_ready())):
         if monotonic() >= deadline:
-            raise TimeoutError("native sockets")
+            raise TimeoutError("installed PID and native sockets" if installed else "native sockets")
         sleep(0.02)
     check_login()
     head = wait_for_head()
     assert head["connector"] == connector, head
-    reject_export()
+    if export:
+        reject_export()
     return head["presented_frame"]
 
 
 def single_head(native):
     output, = native["outputs"]
-    assert output["driver"] == "vkms" and output["scale"] == 1, output
+    assert output["driver"] == "vkms" and output["scale"] == expected_scale, output
     assert output["connector"].startswith("Virtual-"), output
     assert (output["width"], output["height"], output["refresh_mhz"]) == (
         1280, 720, 60000), output
@@ -195,6 +229,8 @@ class Clients:
         self.process = process
         self.pending = b""
         self.events = []
+        # Mode changes clear the local trace, not gesture subscription history.
+        self.gestures = []
 
     def read(self, deadline):
         fd = self.process.stdout.fileno()
@@ -209,6 +245,8 @@ class Clients:
         event = json.loads(line)
         print("client", event)
         self.events.append(event)
+        if event["event"] == "gesture":
+            self.gestures.append(event)
         return event
 
     def wait(self, name, **fields):
@@ -242,9 +280,13 @@ class Clients:
 
 
 @contextmanager
-def clients():
-    with Popen(["yambaru-native-clients", str(RUNTIME / DISPLAY)],
-               stdin=PIPE, stdout=PIPE, **pilot()) as process:
+def clients(*, gestures=False, devices=False):
+    command = ["yambaru-native-clients", str(RUNTIME / DISPLAY)]
+    if gestures:
+        command.append("--gestures")
+    if devices:
+        command.append("--devices")
+    with Popen(command, stdin=PIPE, stdout=PIPE, **pilot()) as process:
         try:
             pair = Clients(process)
             pair.wait("ready")

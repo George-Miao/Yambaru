@@ -1,0 +1,702 @@
+//! Ordinary XDG clients and private desktop clients share a real session, not
+//! a connection. Probe the physical scanout and each client's protocol queue.
+
+use std::io::ErrorKind;
+use std::os::unix::net::UnixStream;
+use std::path::Path;
+use std::process::Command;
+
+use client::{Cover, Shell};
+use common::{BTN_LEFT, Client, DISPLAY, isolated};
+use server::{Server, attach, head, pixel};
+use wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_shell_v1::Layer;
+use wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_surface_v1::{
+    Anchor, Error, KeyboardInteractivity,
+};
+use yambaru::TestInput::{Button, Key, Motion, RemoveOutput};
+use yambaru_core::layout::Mode;
+use yambaru_harness::ClientEvent as Event;
+use yambaru_wayland::{Session, WorkspaceMode};
+
+mod client;
+#[path = "../support/common.rs"]
+mod common;
+#[path = "../support/server.rs"]
+mod server;
+
+const RED: [u8; 3] = [255, 0, 0];
+const GREEN: [u8; 3] = [0, 255, 0];
+const BLUE: [u8; 3] = [0, 0, 255];
+const YELLOW: [u8; 3] = [255, 255, 0];
+const F1: u32 = 59;
+
+fn run(name: &str, test: fn(&Path, &Server)) {
+    isolated(
+        name,
+        |_, exe| Command::new(exe),
+        |runtime| server::run(runtime, |server| test(runtime, server)),
+    );
+}
+
+fn window(runtime: &Path, server: &Server, output: usize, color: [u8; 3]) -> (Client, u32) {
+    server.call(move |s| s.workspace_open_on(output).unwrap());
+    let mut app = Client::configured(runtime, "Document", 320, 480);
+    assert!(app.client.ack_configure());
+    attach(&mut app, 320, color);
+    let global = app.output();
+    app.expect(Event::PreferredScale(if output == 0 { 120 } else { 180 }));
+    app.sync();
+    app.pending.clear();
+    (app, global)
+}
+
+fn resize(app: &mut Client, height: i32) {
+    app.configure(320, height);
+    assert!(app.client.ack_configure());
+    let id = app.client.commit_acked(320, height, BLUE).unwrap();
+    app.expect(Event::Frame(id));
+}
+
+fn unchanged(app: &mut Client, expected: i32) {
+    app.sync();
+    for event in &app.pending {
+        if let Event::Configure { width, height, .. } = *event {
+            assert_eq!((width, height), (320, expected), "unexpected work area");
+        }
+    }
+}
+
+fn panel(shell: &mut Shell) -> u32 {
+    shell
+        .role
+        .set_anchor(Anchor::Top | Anchor::Left | Anchor::Right);
+    shell.role.set_margin(4, 0, 0, 0);
+    shell.role.set_size(0, 28);
+    shell.role.set_exclusive_zone(28);
+    let serial = shell.configure((640, 28));
+    shell.solid(640, 28, 0xff00ff00);
+    serial
+}
+
+fn notice(server: &Server, output: u32) -> Shell {
+    let mut shell = Shell::new(server, Some(output), Layer::Overlay);
+    shell.role.set_anchor(Anchor::Top | Anchor::Left);
+    shell.role.set_margin(0, 0, 0, 64);
+    shell.role.set_size(160, 96);
+    shell.configure((160, 96));
+    shell.notification();
+    shell.show();
+    shell
+}
+
+#[test]
+#[ignore = "requires the opt-in headless workspace session"]
+fn admission_and_bad_commits_are_peer_local() {
+    run(
+        "admission_and_bad_commits_are_peer_local",
+        |runtime, server| {
+            // Even the ordinary connection with matching PID, title and app ID
+            // cannot bind the private global. A named endpoint is not a pair.
+            let mut app = Client::configured(runtime, "waybar", 320, 480);
+            app.client.set_app_id("waybar");
+            app.present(320, 480);
+            let output = app.output();
+            // Activation can repeat the initial size. Validate those events
+            // now so they cannot stand in for the later 448 -> 480 resize.
+            unchanged(&mut app, 480);
+            app.pending
+                .retain(|event| !matches!(event, Event::Configure { .. }));
+            let stream = UnixStream::connect(runtime.join(DISPLAY)).unwrap();
+            let error = server.call(move |s| s.admit_shell(stream)).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::InvalidInput);
+            client::check_public(runtime, &app, server, output);
+
+            let invalid = Shell::new(server, Some(output), Layer::Top);
+            invalid.role.set_anchor(Anchor::Top);
+            invalid.role.set_size(0, 28);
+            invalid.surface.commit();
+            invalid.rejected(Error::InvalidSize);
+
+            let mut shell = Shell::new(server, Some(output), Layer::Top);
+            let serial = panel(&mut shell);
+            shell.show();
+            resize(&mut app, 448);
+            shell.role.ack_configure(serial);
+            shell.rejected(Error::InvalidSurfaceState);
+            // The error kills the shell connection, including its live
+            // reservation.
+            resize(&mut app, 480);
+            server.call(|s| assert_eq!(pixel(s, 0, 120, 18), BLUE));
+        },
+    );
+}
+
+#[test]
+#[ignore = "requires the opt-in headless workspace session"]
+fn panel_reserves_only_while_mapped_on_its_head() {
+    run(
+        "panel_reserves_only_while_mapped_on_its_head",
+        |runtime, server| {
+            let (mut left, _) = window(runtime, server, 0, RED);
+            let (mut right, output) = window(runtime, server, 1, BLUE);
+            let mut bar = Shell::new(server, Some(output), Layer::Top);
+            let first = panel(&mut bar);
+            bar.sync();
+            unchanged(&mut right, 480);
+            bar.show();
+            resize(&mut right, 448);
+            server.call(|s| {
+                // The panel occupies physical rows [6,48). At logical x=120
+                // the same point shows bare XDG content when the bar retires,
+                // outside the workspace label at x=[8,108).
+                assert_eq!(pixel(s, 1, 120, 30), GREEN);
+                assert_eq!(pixel(s, 1, 180, 30), GREEN);
+                assert_eq!(pixel(s, 1, 900, 30), GREEN);
+                assert_eq!(pixel(s, 1, 120, 54), BLUE);
+                assert_eq!(pixel(s, 0, 120, 20), RED);
+            });
+            // The new zone cannot affect XDG geometry until the surface commit.
+            right.sync();
+            right.pending.clear();
+            bar.role.set_exclusive_zone(44);
+            bar.sync();
+            unchanged(&mut right, 448);
+            bar.show();
+            resize(&mut right, 432);
+            bar.surface.attach(None, 0, 0);
+            bar.surface.commit();
+            bar.sync();
+            resize(&mut right, 480);
+            server.call(|s| assert_eq!(pixel(s, 1, 180, 30), BLUE));
+            assert_ne!(panel(&mut bar), first);
+            bar.show();
+            resize(&mut right, 448);
+            // Destroy the role alone. Keeping the wl_surface alive must not
+            // preserve a hit target or reserve the old rows.
+            bar.role.destroy();
+            bar.sync();
+            resize(&mut right, 480);
+            server.call(|s| assert_eq!(pixel(s, 1, 180, 30), BLUE));
+            click(server, 720., 20., 1);
+            right.left_button(true, 2);
+            right.left_button(false, 3);
+            bar.buttons(&[]);
+            unchanged(&mut left, 480);
+        },
+    );
+}
+
+#[test]
+#[ignore = "requires the opt-in headless workspace session"]
+fn implicit_panel_moves_to_the_survivor_and_releases_on_disconnect() {
+    run(
+        "implicit_panel_moves_to_the_survivor_and_releases_on_disconnect",
+        |runtime, server| {
+            let mut bar = Shell::new(server, None, Layer::Top);
+            let first = panel(&mut bar);
+            bar.show();
+            let (mut app, _) = window(runtime, server, 1, BLUE);
+            server.call(|s| {
+                assert_eq!(pixel(s, 0, 120, 20), GREEN);
+                assert_eq!(pixel(s, 1, 180, 30), BLUE);
+            });
+            server.input(RemoveOutput(0));
+            // The logical size is unchanged, but the panel has a new target and
+            // scale. A new configure must not depend on reattaching the buffer.
+            assert_ne!(bar.acknowledge((640, 28)), first);
+            bar.show();
+            resize(&mut app, 448);
+            server.refresh(|s| {
+                s.workspace_replug(0).unwrap();
+            });
+            server.call(|s| {
+                assert_ne!(pixel(s, 0, 120, 20), GREEN);
+                assert_eq!(pixel(s, 1, 180, 30), GREEN);
+            });
+            drop(bar);
+            resize(&mut app, 480);
+            server.call(|s| assert_eq!(pixel(s, 1, 180, 30), BLUE));
+        },
+    );
+}
+
+fn click(server: &Server, x: f64, y: f64, time: u32) {
+    server.input(Motion(x, y, time));
+    server.input(Button(BTN_LEFT, true, time + 1));
+    server.input(Button(BTN_LEFT, false, time + 2));
+}
+
+fn pair(code: u32, time: u32) -> [(u32, bool, u32); 2] {
+    [(code, true, time), (code, false, time + 1)]
+}
+
+fn tap(server: &Server, time: u32) {
+    server.input(Key(F1, true, time));
+    server.input(Key(F1, false, time + 1));
+}
+
+fn app_input(app: &mut Client, expected: &[(u32, bool, u32)]) {
+    app.sync();
+    let keys = app.pending.iter().filter_map(|e| match *e {
+        Event::Key {
+            key, pressed, time, ..
+        } => Some((key, pressed, time)),
+        Event::Button { .. } | Event::EnterKey(_) => panic!("unexpected input: {e:?}"),
+        _ => None,
+    });
+    assert!(keys.eq(expected.iter().copied()), "{:?}", app.pending);
+    app.pending.clear();
+}
+
+#[test]
+#[ignore = "requires the opt-in headless workspace session"]
+fn composition_and_hits_share_the_presented_tree() {
+    run("composition_and_hits_share_the_presented_tree", composition);
+}
+
+fn composition(runtime: &Path, server: &Server) {
+    let (mut app, output) = window(runtime, server, 1, BLUE);
+    let mut bar = Shell::new(server, Some(output), Layer::Top);
+    panel(&mut bar);
+    bar.show();
+    resize(&mut app, 448);
+    let child = bar.child();
+    bar.sync();
+    // At logical y=36 the synced child extends below the panel (y=32)
+    // but does not overlap the CONTROL label starting at y=40.
+    server.call(|s| assert_eq!(pixel(s, 1, 390, 54), BLUE));
+    bar.show();
+    let mut toast = notice(server, output);
+    server.call(|s| {
+        // Logical origin (64,32), including the bar's margin. The notification
+        // must reveal the real XDG blue through its transparent left stripe.
+        assert_eq!(pixel(s, 1, 168, 30), GREEN);
+        assert_eq!(pixel(s, 1, 120, 135), BLUE);
+        assert_eq!(pixel(s, 1, 168, 135), RED);
+        assert_eq!(pixel(s, 1, 276, 135), [0, 128, 127]);
+        assert_eq!(pixel(s, 1, 168, 204), BLUE);
+        assert_eq!(pixel(s, 1, 390, 54), YELLOW);
+    });
+    click(server, 900., 48., 1);
+    bar.buttons(&pair(BTN_LEFT, 2));
+    assert_eq!(bar.pointer(), Some((&child, 20., 32.)));
+    click(server, 752., 90., 4);
+    toast.buttons(&pair(BTN_LEFT, 5));
+    assert_eq!(toast.pointer(), Some((&toast.surface, 48., 58.)));
+    tap(server, 7);
+    app_input(&mut app, &pair(F1, 7));
+    bar.keys(&[]);
+    toast.keys(&[]);
+
+    // A visible, translucent pixel outside the input region passes through.
+    click(server, 824., 90., 9);
+    app.expect(Event::PointerEnter { x: 184., y: 58. });
+    app.left_button(true, 10);
+    app.left_button(false, 11);
+    toast.buttons(&[]);
+    assert!(toast.pointer().is_none());
+    bar.buttons(&[]);
+
+    // Ignore reservations, then lower the same buffer beneath the desktop.
+    // Neither transition needs a fresh attachment.
+    toast.role.set_exclusive_zone(-1);
+    toast.show();
+    server.call(|s| assert_eq!(pixel(s, 1, 168, 30), RED));
+    toast.role.set_layer(Layer::Bottom);
+    toast.show();
+    server.call(|s| {
+        assert_eq!(pixel(s, 1, 168, 30), GREEN);
+        assert_eq!(pixel(s, 1, 168, 120), BLUE);
+    });
+}
+
+#[test]
+#[ignore = "requires the opt-in headless workspace session"]
+fn keyboard_follows_committed_intent_and_real_clicks() {
+    run(
+        "keyboard_follows_committed_intent_and_real_clicks",
+        |runtime, server| {
+            let (mut app, output) = window(runtime, server, 0, BLUE);
+            let mut menu = notice(server, output);
+            menu.role
+                .set_keyboard_interactivity(KeyboardInteractivity::OnDemand);
+            menu.show();
+            tap(server, 1);
+            app_input(&mut app, &pair(F1, 1));
+            menu.keys(&[]);
+            click(server, 112., 40., 3);
+            menu.buttons(&pair(BTN_LEFT, 4));
+            tap(server, 6);
+            app_input(&mut app, &[]);
+            menu.keys(&pair(F1, 6));
+            click(server, 120., 200., 8);
+            app.left_button(true, 9);
+            app.left_button(false, 10);
+            menu.role
+                .set_keyboard_interactivity(KeyboardInteractivity::Exclusive);
+            menu.sync();
+            tap(server, 11);
+            app_input(&mut app, &pair(F1, 11));
+            menu.keys(&[]);
+            menu.show();
+            tap(server, 13);
+            menu.keys(&pair(F1, 13));
+            app_input(&mut app, &[]);
+            menu.role.destroy();
+            menu.sync();
+            app.expect(Event::KeyboardFocus(true));
+            tap(server, 15);
+            app_input(&mut app, &pair(F1, 15));
+            menu.keys(&[]);
+        },
+    );
+}
+
+#[test]
+#[ignore = "requires the opt-in headless workspace session"]
+fn grabbed_layer_popup_consumes_only_the_dismissing_click() {
+    run(
+        "grabbed_layer_popup_consumes_only_the_dismissing_click",
+        |runtime, server| {
+            let (mut app, output) = window(runtime, server, 1, BLUE);
+            let mut menu = notice(server, output);
+            click(server, 752., 40., 1);
+            menu.buttons(&pair(BTN_LEFT, 2));
+            let popup = menu.popup();
+            // This point is below the parent, inside its grabbed popup on the
+            // 150% head. Pointer-only parents cannot use a grab to steal keys.
+            server.call(|s| assert_eq!(pixel(s, 1, 192, 168), YELLOW));
+            click(server, 768., 112., 4);
+            menu.buttons(&pair(BTN_LEFT, 5));
+            assert_eq!(menu.pointer(), Some((&popup.surface, 24., 16.)));
+            tap(server, 7);
+            menu.keys(&[]);
+            app_input(&mut app, &pair(F1, 7));
+
+            click(server, 768., 200., 9);
+            menu.dismiss(popup);
+            menu.buttons(&[]);
+            app_input(&mut app, &[]);
+            server.call(|s| assert_eq!(pixel(s, 1, 192, 168), BLUE));
+            click(server, 768., 200., 12);
+            app.left_button(true, 13);
+            app.left_button(false, 14);
+            menu.buttons(&[]);
+        },
+    );
+}
+
+#[test]
+#[ignore = "requires the opt-in headless workspace session"]
+fn above_layer_click_preserves_overview() {
+    run("above_layer_click_preserves_overview", overview);
+}
+
+fn overview(runtime: &Path, server: &Server) {
+    const SUPER: u32 = 125;
+    const O: u32 = 24;
+    const BTN_RIGHT: u32 = 0x111;
+    let (mut left, primary) = window(runtime, server, 0, GREEN);
+    let mut panel = notice(server, primary);
+    let (mut blue, _) = window(runtime, server, 1, BLUE);
+    let (first, second) = server.call(|s| {
+        let (output, first) = head(s, 1);
+        let pages = s.workspace_scene().unwrap().desktop().list(output).unwrap();
+        (first, *pages.last().unwrap())
+    });
+    assert_ne!(first, second);
+    server.refresh(move |s| s.workspace_activate(second).unwrap());
+    let (mut green, output) = window(runtime, server, 1, GREEN);
+    let mut menu = notice(server, output);
+    server.input(Motion(742., 168., 1));
+    server.input(Key(SUPER, true, 2));
+    server.refresh(|s| s.input(Key(O, true, 3)));
+    server.input(Key(O, false, 4));
+    server.input(Key(SUPER, false, 5));
+    let (shown, heads) = server.call(move |s| {
+        let status = s.workspace_status(1).unwrap();
+        assert_eq!(status.mode, WorkspaceMode::Overview);
+        assert_eq!(head(s, 1).1, second);
+        // At 150%, the previous card covers (260,80) and the current
+        // card covers (260,240) in output-local logical coordinates.
+        assert_eq!(pixel(s, 1, 390, 120), BLUE);
+        assert_eq!(pixel(s, 1, 390, 360), GREEN);
+        (status, [head(s, 0), head(s, 1)])
+    });
+    let still_open = move |s: &mut Session| {
+        assert_eq!(s.workspace_status(1), Some(shown));
+        assert_eq!([head(s, 0), head(s, 1)], heads);
+        // The bottom of the first card is below the panel and cursor.
+        assert_eq!(pixel(s, 1, 390, 192), BLUE);
+        assert_eq!(pixel(s, 1, 390, 360), GREEN);
+    };
+
+    // Move the non-reserving action over the first card and wait for it
+    // to be painted. Motion and both button edges must name the same hit.
+    menu.role.set_margin(0, 0, 0, 212);
+    menu.show();
+    server.call(|s| assert_eq!(pixel(s, 1, 390, 120), RED));
+    server.input(Motion(900., 80., 6));
+    menu.sync();
+    assert_eq!(menu.pointer(), Some((&menu.surface, 48., 80.)));
+    // A button need not damage the scene. Reassert the same pointer
+    // position to get a fresh presentation during each implicit grab.
+    server.refresh(|s| {
+        s.input(Button(BTN_LEFT, true, 7));
+        s.input(Motion(900., 80., 7));
+    });
+    server.call(still_open);
+    server.call(|s| assert_eq!(pixel(s, 1, 390, 60), RED));
+    server.input(Button(BTN_LEFT, false, 8));
+    menu.buttons(&pair(BTN_LEFT, 7));
+    server.call(still_open);
+
+    // The same implicit grab outlives its initiating button. Observe
+    // a fresh frame after left is up but before right is released.
+    server.input(Button(BTN_LEFT, true, 9));
+    server.input(Button(BTN_RIGHT, true, 10));
+    server.input(Button(BTN_LEFT, false, 11));
+    menu.buttons(&[
+        (BTN_LEFT, true, 9),
+        (BTN_RIGHT, true, 10),
+        (BTN_LEFT, false, 11),
+    ]);
+    server.refresh(|s| s.input(Motion(900., 80., 12)));
+    menu.sync();
+    assert_eq!(menu.pointer(), Some((&menu.surface, 48., 80.)));
+    server.call(still_open);
+    server.call(|s| assert_eq!(pixel(s, 1, 390, 60), RED));
+    server.input(Button(BTN_RIGHT, false, 13));
+    menu.buttons(&[(BTN_RIGHT, false, 13)]);
+    server.call(still_open);
+
+    // Navigation is active on the dock, not a global grab on the other
+    // head's panel.
+    server.call(|s| assert_eq!(pixel(s, 0, 112, 40), RED));
+    server.input(Motion(112., 40., 14));
+    panel.sync();
+    assert_eq!(panel.pointer(), Some((&panel.surface, 48., 40.)));
+    server.refresh(|s| {
+        s.input(Button(BTN_LEFT, true, 15));
+        s.input(Motion(112., 40., 15));
+    });
+    server.call(still_open);
+    server.call(|s| assert_eq!(pixel(s, 0, 112, 16), RED));
+    server.input(Button(BTN_LEFT, false, 16));
+    panel.buttons(&pair(BTN_LEFT, 15));
+    assert_eq!(panel.pointer(), Some((&panel.surface, 48., 40.)));
+    server.call(still_open);
+
+    // The very same click now targets a visible card. The lower band
+    // must not keep intercepting the overview or its release.
+    menu.role.set_layer(Layer::Bottom);
+    menu.show();
+    server.call(still_open);
+    server.call(|s| assert_eq!(pixel(s, 1, 390, 120), BLUE));
+    server.input(Motion(900., 80., 17));
+    server.refresh(|s| s.input(Button(BTN_LEFT, true, 18)));
+    server.input(Button(BTN_LEFT, false, 19));
+    server.call(move |s| {
+        let status = s.workspace_status(1).unwrap();
+        assert_eq!(status.mode, WorkspaceMode::Idle);
+        assert_eq!(head(s, 0), heads[0]);
+        assert_eq!(head(s, 1), (heads[1].0, first));
+        assert_eq!(status.switches, shown.switches + 1);
+        assert_eq!(pixel(s, 1, 150, 300), BLUE);
+    });
+    menu.buttons(&[]);
+    panel.buttons(&[]);
+    for client in [&mut left, &mut blue, &mut green] {
+        client.sync();
+        assert!(
+            !client
+                .pending
+                .iter()
+                .any(|e| matches!(e, Event::Button { .. }))
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires the opt-in headless workspace session"]
+fn covered_layer_grab_retires_the_queued_popup() {
+    run(
+        "covered_layer_grab_retires_the_queued_popup",
+        |runtime, server| {
+            let (mut app, output) = window(runtime, server, 1, BLUE);
+            let mut menu = notice(server, output);
+            click(server, 752., 40., 1);
+            menu.buttons(&pair(BTN_LEFT, 2));
+            menu.reset_activity();
+            server.call(|s| assert!(s.request_lock()));
+            let cover = Cover::confirmed(server);
+            server.call(|s| covered(s));
+
+            // Use the same real press and grab sequence as the successful case,
+            // but create the popup only after all heads are confirmed covered.
+            let popup = menu.denied_popup();
+            menu.solid(160, 96, 0xff00ff00);
+            menu.submit();
+            menu.hidden();
+            server.call(|s| covered(s));
+            cover.unlock();
+            menu.presented();
+            server.call(|s| {
+                assert!(!s.locked());
+                assert_eq!(pixel(s, 1, 204, 60), GREEN);
+                assert_eq!(pixel(s, 1, 192, 168), BLUE);
+            });
+
+            // Leave the dismissed objects alive. Nothing may intercept the
+            // first click where the popup would have been, or disable the
+            // parent.
+            click(server, 768., 112., 4);
+            app.left_button(true, 5);
+            app.left_button(false, 6);
+            menu.buttons(&[]);
+            click(server, 752., 40., 7);
+            menu.buttons(&pair(BTN_LEFT, 8));
+            assert_eq!(menu.pointer(), Some((&menu.surface, 48., 40.)));
+            tap(server, 10);
+            menu.keys(&[]);
+            app_input(&mut app, &pair(F1, 10));
+            menu.dismiss(popup);
+        },
+    );
+}
+
+#[test]
+#[ignore = "requires the opt-in headless workspace session"]
+fn exclusive_handoffs_never_transfer_held_keys() {
+    run(
+        "exclusive_handoffs_never_transfer_held_keys",
+        |runtime, server| {
+            let (mut app, output) = window(runtime, server, 0, BLUE);
+            let mut menu = notice(server, output);
+            server.input(Key(F1, true, 1));
+            app_input(&mut app, &[(F1, true, 1)]);
+            menu.role
+                .set_keyboard_interactivity(KeyboardInteractivity::Exclusive);
+            menu.show();
+            app.expect(Event::KeyboardFocus(false));
+            server.input(Key(F1, false, 2));
+            // A fresh press of the same physical key must still work. No key
+            // from before the enter belongs in its pressed list or event
+            // stream.
+            server.input(Key(F1, true, 3));
+            menu.keys(&[(F1, true, 3)]);
+            app_input(&mut app, &[]);
+            menu.role.destroy();
+            menu.sync();
+            app.expect(Event::KeyboardFocus(true));
+            server.input(Key(F1, false, 4));
+            tap(server, 5);
+            app_input(&mut app, &pair(F1, 5));
+            menu.keys(&[]);
+        },
+    );
+}
+
+fn covered(s: &Session) {
+    assert!(s.locked());
+    for (id, x, y) in [
+        (0, 112, 40),
+        (0, 136, 40),
+        (0, 184, 40),
+        (0, 112, 200),
+        (1, 168, 60),
+        (1, 276, 60),
+        (1, 168, 300),
+    ] {
+        assert_eq!(
+            pixel(s, id, x, y),
+            [0; 3],
+            "lock leak on head {id} at {x},{y}"
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires the opt-in headless workspace session"]
+fn lock_suppresses_shell_until_fresh_presentation() {
+    run("lock_suppresses_shell_until_fresh_presentation", recovery);
+}
+
+fn recovery(runtime: &Path, server: &Server) {
+    let (mut right, dock) = window(runtime, server, 1, BLUE);
+    let (mut app, primary) = window(runtime, server, 0, BLUE);
+    let mut toast = notice(server, dock);
+    let mut menu = notice(server, primary);
+    menu.role
+        .set_keyboard_interactivity(KeyboardInteractivity::Exclusive);
+    menu.show();
+    server.call(|s| {
+        assert_eq!(pixel(s, 0, 112, 40), RED);
+        // Keep the optical witness in the opaque action but clear of
+        // the named cursor restored over the original click at (112,40).
+        assert_eq!(pixel(s, 0, 136, 40), RED);
+        assert_eq!(pixel(s, 1, 168, 60), RED);
+    });
+    click(server, 112., 40., 1);
+    menu.buttons(&pair(BTN_LEFT, 2));
+    tap(server, 4);
+    menu.keys(&pair(F1, 4));
+    menu.reset_activity();
+    toast.reset_activity();
+    app_input(&mut app, &[]);
+    let page = server.call(|s| head(s, 0).1);
+    server.at_deadline(
+        move |s| s.workspace_layout(page, Mode::Master).unwrap(),
+        |s| assert!(s.request_lock()),
+    );
+    let cover = Cover::confirmed(server);
+    server.call(|s| covered(s));
+    app.configure(640, 480);
+    assert!(app.client.ack_configure());
+    let fresh = app.client.commit_acked(640, 480, GREEN).unwrap();
+    menu.solid(160, 96, 0xffffff00);
+    menu.submit();
+    menu.sync();
+    click(server, 120., 44., 6);
+    click(server, 752., 40., 9);
+    tap(server, 12);
+    menu.hidden();
+    toast.hidden();
+    app_input(&mut app, &[]);
+    app_input(&mut right, &[]);
+    server.input(RemoveOutput(1));
+    right.expect(Event::GlobalRemoved(dock));
+    toast.closed();
+    server.frames(
+        |s| {
+            s.workspace_replug(1).unwrap();
+        },
+        |s| {
+            covered(s);
+            true
+        },
+    );
+    menu.hidden();
+    toast.hidden();
+    cover.unlock();
+    app.expect(Event::Frame(fresh));
+    menu.presented();
+    server.call(|s| {
+        assert!(!s.locked());
+        assert_eq!(pixel(s, 0, 136, 40), YELLOW);
+        assert_eq!(pixel(s, 0, 112, 200), GREEN);
+        assert_eq!(pixel(s, 1, 168, 60), BLUE);
+    });
+    click(server, 112., 40., 14);
+    menu.buttons(&pair(BTN_LEFT, 15));
+    tap(server, 17);
+    menu.keys(&pair(F1, 17));
+    app_input(&mut app, &[]);
+    let replacement = right.output();
+    assert_ne!(replacement, dock);
+    let mut new = notice(server, replacement);
+    server.call(|s| assert_eq!(pixel(s, 1, 168, 60), RED));
+    click(server, 752., 40., 19);
+    new.buttons(&pair(BTN_LEFT, 20));
+    toast.buttons(&[]);
+}

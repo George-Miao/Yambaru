@@ -11,7 +11,7 @@ futures-util = "0.3"
 getrandom = "0.4"
 local-event = "0.1"
 rustix = { workspace = true, features = ["fs", "net", "process"] }
-serde.workspace = true
+serde = { workspace = true, features = ["rc"] }
 serde_json.workspace = true
 
 [dev-dependencies]

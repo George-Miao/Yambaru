@@ -1,7 +1,8 @@
 //! The compositor owns sampling, clipping, blending order and target transfer.
-//! Local WGSL sees just one already blurred, permitted working-light pixel.
+//! Local WGSL sees only permitted working-light pixels selected by its class.
 
 mod privacy;
+mod window;
 
 use std::fs::File;
 use std::io::{self, Read};
@@ -13,7 +14,8 @@ use naga::front::wgsl;
 use naga::valid::{Capabilities, ValidationFlags, Validator};
 use naga::{Expression, Statement, TypeInner};
 pub use privacy::Privacy;
-pub(crate) use privacy::redactions;
+pub(crate) use privacy::{redactions, redactions_with};
+pub use window::{Animation, Event, WindowProgram};
 
 /// One animation snapshot. Reuse it for every destination in a frame.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -73,21 +75,7 @@ impl Program {
     /// nits per unit. Invalid hooks return `InvalidData` without changing live
     /// state.
     pub fn load(path: &Path) -> io::Result<Self> {
-        let file = File::options()
-            .read(true)
-            .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
-            .open(path)?;
-        let meta = file.metadata()?;
-        if !meta.is_file() || meta.len() > MAX_BYTES as u64 {
-            return Err(invalid("expected a regular WGSL file of at most 16 KiB"));
-        }
-        let mut source = String::with_capacity(meta.len() as usize);
-        file.take(MAX_BYTES as u64 + 1)
-            .read_to_string(&mut source)?;
-        if source.len() > MAX_BYTES {
-            return Err(invalid("WGSL file grew beyond 16 KiB"));
-        }
-        Self::compile(&source)
+        Self::compile(&read_hook(path)?)
     }
 
     pub(crate) fn words(&self) -> &[u32] {
@@ -95,27 +83,38 @@ impl Program {
     }
 
     fn compile(hook: &str) -> io::Result<Self> {
-        // Resolve the hook *alone* first. It cannot name the texture, push
-        // constants or any resource introduced by the compositor wrapper.
-        validate_hook(hook)?;
+        validate_hook(hook, "effect")?;
         let source = [hook, "\n", include_str!("fragment.wgsl")].concat();
-        let module =
-            wgsl::parse_str(&source).map_err(|err| invalid(err.emit_to_string(&source)))?;
-        let info = Validator::new(ValidationFlags::all(), Capabilities::IMMEDIATES)
-            .validate(&module)
-            .map_err(|err| invalid(err.emit_to_string(&source)))?;
-        let words = spv::write_vec(&module, &info, &spv::Options::default(), None)
-            .map_err(|err| invalid(err.to_string()))?;
-        Ok(Self(words))
+        compile(&source).map(Self)
     }
 }
 
-fn validate_hook(source: &str) -> io::Result<()> {
+fn read_hook(path: &Path) -> io::Result<String> {
+    let file = File::options()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
+        .open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.len() > MAX_BYTES as u64 {
+        return Err(invalid("expected a regular WGSL file of at most 16 KiB"));
+    }
+    let mut source = String::with_capacity(meta.len() as usize);
+    file.take(MAX_BYTES as u64 + 1)
+        .read_to_string(&mut source)?;
+    if source.len() > MAX_BYTES {
+        return Err(invalid("WGSL file grew beyond 16 KiB"));
+    }
+    Ok(source)
+}
+
+// Resolve the hook *alone* first. It cannot name any texture, push constant
+// or other resource introduced by the compositor wrapper.
+fn validate_hook(source: &str, name: &str) -> io::Result<usize> {
     let module = wgsl::parse_str(source).map_err(|err| invalid(err.emit_to_string(source)))?;
     let Some((_, hook)) = module.functions.iter().next() else {
         return Err(invalid("missing effect function"));
     };
-    if hook.name.as_deref() != Some("effect")
+    if hook.name.as_deref() != Some(name)
         || module.functions.len() != 1
         || !module.entry_points.is_empty()
         || !module.global_variables.is_empty()
@@ -139,7 +138,18 @@ fn validate_hook(source: &str) -> io::Result<()> {
     Validator::new(ValidationFlags::all(), Capabilities::empty())
         .validate(&module)
         .map_err(|err| invalid(err.emit_to_string(source)))?;
-    Ok(())
+    Ok(hook.arguments.len())
+}
+
+// Revalidate the actual call and return types against the trusted fragment
+// before emitting the candidate handed to the Vulkan pipeline.
+fn compile(source: &str) -> io::Result<Vec<u32>> {
+    let module = wgsl::parse_str(source).map_err(|err| invalid(err.emit_to_string(source)))?;
+    let info = Validator::new(ValidationFlags::all(), Capabilities::IMMEDIATES)
+        .validate(&module)
+        .map_err(|err| invalid(err.emit_to_string(source)))?;
+    spv::write_vec(&module, &info, &spv::Options::default(), None)
+        .map_err(|err| invalid(err.to_string()))
 }
 
 fn invalid(message: impl Into<String>) -> io::Error {

@@ -9,7 +9,7 @@ use ash::{Device, vk};
 
 use crate::Error;
 use crate::device::{Gpu, RGB, RGB10, WORKING};
-use crate::effects::Program;
+use crate::effects::{Program, WindowProgram};
 
 // All passes share a descriptor pool and layout. The enclosing Gpu also calls
 // destroy on partial initialization; Vulkan permits null handles on teardown.
@@ -25,6 +25,8 @@ pub(crate) struct Pipeline {
     pub horizontal: vk::Pipeline,
     pub vertical: vk::Pipeline,
     pub panel: vk::Pipeline,
+    pub window: vk::Pipeline,
+    pub retain: vk::Pipeline,
     shader: vk::ShaderModule,
 }
 
@@ -44,7 +46,7 @@ impl Pipeline {
             .descriptor_count(4096)];
         let draw = [vk::PushConstantRange::default()
             .stage_flags(vk::ShaderStageFlags::FRAGMENT)
-            .size(64)];
+            .size(128)];
         // SAFETY: One sampled image per texture; layout and push range match
         // the validated WGSL fragment entry point. All arrays live across FFI.
         unsafe {
@@ -61,7 +63,7 @@ impl Pipeline {
             )?;
             self.layout = device.create_pipeline_layout(
                 &vk::PipelineLayoutCreateInfo::default()
-                    .set_layouts(&[self.descriptors])
+                    .set_layouts(&[self.descriptors; 2])
                     .push_constant_ranges(&draw),
                 None,
             )?;
@@ -76,15 +78,21 @@ impl Pipeline {
         self.reduce = self.create(device, self.shader, WORKING, c"reduce")?;
         self.horizontal = self.create(device, self.shader, WORKING, c"horizontal")?;
         self.vertical = self.create(device, self.shader, WORKING, c"vertical")?;
-        self.panel = self.compile(device, &Program::bundled()?)?;
+        self.panel = self.compile(device, Program::bundled()?.words(), c"panel")?;
+        self.retain = self.create(device, self.shader, WORKING, c"retain")?;
+        let words = ash::util::read_spv(&mut Cursor::new(include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/window.spv"
+        ))))?;
+        self.window = self.compile(device, &words, c"window_fragment")?;
         Ok(())
     }
 
-    fn compile(&self, device: &Device, program: &Program) -> Result<vk::Pipeline, Error> {
-        let info = vk::ShaderModuleCreateInfo::default().code(program.words());
-        // SAFETY: Program is a validated panel fragment with the shared layout.
+    fn compile(&self, device: &Device, words: &[u32], entry: &CStr) -> Result<vk::Pipeline, Error> {
+        let info = vk::ShaderModuleCreateInfo::default().code(words);
+        // SAFETY: Only validated fragments with the shared layout reach here.
         let shader = unsafe { device.create_shader_module(&info, None)? };
-        let result = self.create(device, shader, WORKING, c"panel");
+        let result = self.create(device, shader, WORKING, entry);
         // SAFETY: Pipeline creation consumes the shader synchronously.
         unsafe { device.destroy_shader_module(shader, None) };
         result
@@ -117,7 +125,7 @@ impl Pipeline {
         let samples = vk::PipelineMultisampleStateCreateInfo::default()
             .rasterization_samples(vk::SampleCountFlags::TYPE_1);
         let attachments = [vk::PipelineColorBlendAttachmentState::default()
-            .blend_enable(fragment == c"fragment")
+            .blend_enable(fragment == c"fragment" || fragment == c"window_fragment")
             .src_color_blend_factor(vk::BlendFactor::ONE)
             .dst_color_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
             .src_alpha_blend_factor(vk::BlendFactor::ONE)
@@ -168,6 +176,8 @@ impl Pipeline {
             device.destroy_pipeline(self.horizontal, None);
             device.destroy_pipeline(self.vertical, None);
             device.destroy_pipeline(self.panel, None);
+            device.destroy_pipeline(self.window, None);
+            device.destroy_pipeline(self.retain, None);
             device.destroy_shader_module(self.shader, None);
             device.destroy_pipeline_layout(self.layout, None);
             device.destroy_descriptor_pool(self.pool, None);
@@ -181,15 +191,25 @@ impl Pipeline {
 pub(crate) struct Installed {
     gpu: Rc<Gpu>,
     pub handle: vk::Pipeline,
+    pub backdrop: bool,
 }
 
 impl Installed {
     pub fn new(gpu: &Rc<Gpu>, program: &Program) -> Result<Self, Error> {
+        Self::compile(gpu, program.words(), c"panel", false)
+    }
+
+    pub fn window(gpu: &Rc<Gpu>, program: &WindowProgram) -> Result<Self, Error> {
+        Self::compile(gpu, program.words(), c"window_fragment", program.backdrop())
+    }
+
+    fn compile(gpu: &Rc<Gpu>, words: &[u32], entry: &CStr, backdrop: bool) -> Result<Self, Error> {
         gpu.alive()?;
-        let handle = gpu.track(gpu.pipeline.compile(&gpu.raw, program))?;
+        let handle = gpu.track(gpu.pipeline.compile(&gpu.raw, words, entry))?;
         Ok(Self {
             gpu: Rc::clone(gpu),
             handle,
+            backdrop,
         })
     }
 }

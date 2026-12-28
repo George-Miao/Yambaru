@@ -18,6 +18,18 @@ in
     pkgs.foot
     pkgs.weston
   ];
+  # Only explicit workspace sessions need this data. FreeType and the source
+  # font are build inputs, not runtime dependencies of the compositor.
+  labelAtlas =
+    pkgs.runCommandCC "yambaru-labels"
+      {
+        nativeBuildInputs = [ pkgs.pkg-config ];
+        buildInputs = [ pkgs.freetype ];
+      }
+      ''
+        $CC -std=c11 -Wall -Wextra -Werror ${./label-atlas.c} -o label-atlas $(pkg-config --cflags --libs freetype2)
+        ./label-atlas ${pkgs.dejavu_fonts}/share/fonts/truetype/DejaVuSansMono.ttf > "$out"
+      '';
   # No includes: neither /etc/fonts nor user font directories are test inputs.
   testFonts = pkgs.writeText "yambaru-test-fonts.conf" ''
     <?xml version="1.0"?>

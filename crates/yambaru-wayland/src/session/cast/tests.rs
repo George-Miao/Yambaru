@@ -1,0 +1,377 @@
+//! Drive protocol dispatch separately from presentation to exercise races
+//! without sleeps. The renderer tests share this private socketpair client.
+
+use std::fs::File;
+use std::os::fd::AsFd;
+use std::os::unix::fs::FileExt;
+use std::os::unix::net::UnixStream;
+use std::time::{Duration, Instant};
+
+use smithay::wayland::shm::BufferData;
+use wayland_client::protocol::{wl_buffer, wl_callback, wl_output, wl_registry, wl_shm, wl_shm_pool};
+use wayland_client::{Connection, Dispatch, EventQueue, QueueHandle, delegate_noop};
+use wayland_protocols::ext::image_capture_source::v1::client::ext_image_capture_source_v1::ExtImageCaptureSourceV1 as Image;
+use wayland_protocols::ext::image_capture_source::v1::client::ext_output_image_capture_source_manager_v1::ExtOutputImageCaptureSourceManagerV1 as Outputs;
+use wayland_protocols::ext::image_copy_capture::v1::client::ext_image_copy_capture_frame_v1::{self as frame, ExtImageCopyCaptureFrameV1 as Capture};
+use wayland_protocols::ext::image_copy_capture::v1::client::ext_image_copy_capture_manager_v1::{ExtImageCopyCaptureManagerV1 as Manager, Options};
+use wayland_protocols::ext::image_copy_capture::v1::client::ext_image_copy_capture_session_v1::{self as stream, ExtImageCopyCaptureSessionV1 as Stream};
+use wayland_server::ListeningSocket;
+
+use super::{Session, Size};
+use crate::session::Target;
+
+#[derive(Default)]
+struct Client {
+    shm: Option<wl_shm::WlShm>,
+    outputs: Vec<(String, wl_output::WlOutput)>,
+    sources: Option<Outputs>,
+    manager: Option<Manager>,
+    size: Option<(u32, u32)>,
+    ready: bool,
+    failed: bool,
+    presented: Option<Duration>,
+}
+
+impl Dispatch<wl_registry::WlRegistry, ()> for Client {
+    fn event(
+        client: &mut Self,
+        registry: &wl_registry::WlRegistry,
+        event: wl_registry::Event,
+        _: &(),
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        if let wl_registry::Event::Global {
+            name, interface, ..
+        } = event
+        {
+            match interface.as_str() {
+                "wl_shm" => client.shm = Some(registry.bind(name, 1, qh, ())),
+                "wl_output" => {
+                    registry.bind::<wl_output::WlOutput, _, _>(name, 4, qh, ());
+                }
+                "ext_output_image_capture_source_manager_v1" => {
+                    client.sources = Some(registry.bind(name, 1, qh, ()))
+                }
+                "ext_image_copy_capture_manager_v1" => {
+                    client.manager = Some(registry.bind(name, 1, qh, ()))
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+impl Dispatch<wl_output::WlOutput, ()> for Client {
+    fn event(
+        client: &mut Self,
+        output: &wl_output::WlOutput,
+        event: wl_output::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wl_output::Event::Name { name } = event {
+            client.outputs.push((name, output.clone()));
+        }
+    }
+}
+
+impl Dispatch<Stream, ()> for Client {
+    fn event(
+        client: &mut Self,
+        _: &Stream,
+        event: stream::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let stream::Event::BufferSize { width, height } = event {
+            client.size = Some((width, height));
+        }
+    }
+}
+
+impl Dispatch<Capture, ()> for Client {
+    fn event(
+        client: &mut Self,
+        _: &Capture,
+        event: frame::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            frame::Event::Ready => client.ready = true,
+            frame::Event::Failed { .. } => client.failed = true,
+            frame::Event::PresentationTime {
+                tv_sec_hi,
+                tv_sec_lo,
+                tv_nsec,
+            } => {
+                let seconds = (u64::from(tv_sec_hi) << 32) | u64::from(tv_sec_lo);
+                client.presented = Some(Duration::new(seconds, tv_nsec));
+            }
+            _ => {}
+        }
+    }
+}
+
+delegate_noop!(Client: ignore wl_callback::WlCallback);
+delegate_noop!(Client: ignore wl_shm::WlShm);
+delegate_noop!(Client: ignore wl_shm_pool::WlShmPool);
+delegate_noop!(Client: ignore wl_buffer::WlBuffer);
+delegate_noop!(Client: ignore Outputs);
+delegate_noop!(Client: ignore Image);
+delegate_noop!(Client: ignore Manager);
+
+pub(in crate::session) struct Portal {
+    conn: Connection,
+    queue: EventQueue<Client>,
+    client: Client,
+    stream: Option<Stream>,
+    frame: Option<(Capture, wl_buffer::WlBuffer)>,
+    file: File,
+}
+
+impl Portal {
+    pub(in crate::session) fn new(session: &mut Session) -> Self {
+        let (server, peer) = UnixStream::pair().unwrap();
+        session.admit_portal(server).unwrap();
+        let conn = Connection::from_socket(peer).unwrap();
+        let queue = conn.new_event_queue();
+        conn.display().get_registry(&queue.handle(), ());
+        let mut portal = Self {
+            conn,
+            queue,
+            client: Client::default(),
+            stream: None,
+            frame: None,
+            file: tempfile::tempfile().unwrap(),
+        };
+        portal.read(session);
+        portal.read(session);
+        portal
+    }
+
+    pub(in crate::session) fn read(&mut self, session: &mut Session) -> bool {
+        self.conn.display().sync(&self.queue.handle(), ());
+        self.conn.flush().unwrap();
+        session.server.dispatch(&mut session.state).unwrap();
+        session.state.sync_cast();
+        session.server.flush(&mut session.state).unwrap();
+        self.queue.prepare_read().unwrap().read().unwrap();
+        self.queue.dispatch_pending(&mut self.client).unwrap();
+        self.client.ready
+    }
+
+    pub(in crate::session) fn start(&mut self, session: &mut Session, head: usize, cursor: bool) {
+        let name = session.state.head(head).output.name();
+        let (_, output) = self
+            .client
+            .outputs
+            .iter()
+            .find(|(n, _)| *n == name)
+            .unwrap();
+        let qh = self.queue.handle();
+        let source = self
+            .client
+            .sources
+            .as_ref()
+            .unwrap()
+            .create_source(output, &qh, ());
+        self.client.size = None;
+        let options = if cursor {
+            Options::PaintCursors
+        } else {
+            Options::empty()
+        };
+        self.stream = Some(self.client.manager.as_ref().unwrap().create_session(
+            &source,
+            options,
+            &qh,
+            (),
+        ));
+        source.destroy();
+        self.read(session);
+        let (width, height) = self.client.size.unwrap();
+        self.file.set_len(0).unwrap();
+        self.file.set_len(u64::from(width * height * 4)).unwrap();
+    }
+
+    pub(in crate::session) fn capture(&mut self, session: &mut Session) {
+        if let Some((frame, buffer)) = self.frame.take() {
+            frame.destroy();
+            buffer.destroy();
+        }
+        self.client.failed = false;
+        self.client.ready = false;
+        self.client.presented = None;
+        let (width, height) = self.client.size.unwrap();
+        let (w, h) = (width as i32, height as i32);
+        let qh = self.queue.handle();
+        let pool =
+            self.client
+                .shm
+                .as_ref()
+                .unwrap()
+                .create_pool(self.file.as_fd(), w * h * 4, &qh, ());
+        let buffer = pool.create_buffer(0, w, h, w * 4, wl_shm::Format::Xrgb8888, &qh, ());
+        pool.destroy();
+        let frame = self.stream.as_ref().unwrap().create_frame(&qh, ());
+        frame.attach_buffer(&buffer);
+        frame.damage_buffer(0, 0, w, h);
+        frame.capture();
+        self.frame = Some((frame, buffer));
+        self.read(session);
+    }
+
+    pub(in crate::session) fn close(&mut self, session: &mut Session) {
+        self.stream.take().unwrap().destroy();
+        self.read(session);
+    }
+
+    pub(in crate::session) fn pixel(&self, x: u32, y: u32) -> [u8; 4] {
+        let (width, height) = self.client.size.unwrap();
+        assert!(x < width && y < height);
+        let mut pixel = [0; 4];
+        self.file
+            .read_exact_at(&mut pixel, u64::from((y * width + x) * 4))
+            .unwrap();
+        pixel
+    }
+
+    #[cfg(feature = "test-input")]
+    pub(in crate::session) fn read_pixels(&self, bgra: &mut [u8]) {
+        let (width, height) = self.client.size.unwrap();
+        assert_eq!(bgra.len(), (width * height * 4) as usize);
+        self.file.read_exact_at(bgra, 0).unwrap();
+    }
+
+    pub(in crate::session) fn presented(&self) -> Option<Duration> {
+        self.client.presented
+    }
+
+    pub(in crate::session) fn failed(&self) -> bool {
+        self.client.failed
+    }
+}
+
+fn exercise(test: impl FnOnce(&mut Session, Portal)) {
+    let dir = tempfile::tempdir().unwrap();
+    let listener = ListeningSocket::bind_absolute(dir.path().join("cast")).unwrap();
+    let mut session = Session::new(
+        listener,
+        Target::Virtual {
+            width: 128,
+            height: 96,
+        },
+        || {},
+    )
+    .unwrap();
+    session.state.enable_render_workspaces().unwrap();
+    let output = &session.outputs[0].head;
+    session
+        .state
+        .connect_workspace(0, output, &output.name())
+        .unwrap();
+    session.dispatch().unwrap();
+    let mut portal = Portal::new(&mut session);
+    portal.start(&mut session, 0, false);
+    test(&mut session, portal);
+}
+
+#[test]
+fn a_previous_indicator_cannot_release_a_replacement_stream() {
+    exercise(|session, mut portal| {
+        let old = session.state.cast_frame(0).unwrap();
+        session.next_frame = Instant::now();
+        session.dispatch().unwrap();
+        portal.close(session);
+
+        portal.start(session, 0, true);
+        portal.capture(session);
+        session.state.cast_presented(old);
+        assert!(session.state.next_cast().is_none());
+        assert!(!portal.read(session));
+        assert_eq!(portal.presented(), None);
+        assert_eq!(portal.pixel(0, 0), [0; 4]);
+        session.present_workspaces().unwrap();
+        let ticket = session.state.next_cast().unwrap();
+        assert!(ticket.cursor());
+        assert!(session.state.cast_current(&ticket));
+    });
+}
+
+#[test]
+fn a_late_resolve_cannot_complete_a_different_request_on_the_same_stream() {
+    exercise(|session, mut portal| {
+        session.next_frame = Instant::now();
+        session.dispatch().unwrap();
+        portal.capture(session);
+        let ticket = session.state.next_cast().unwrap();
+        assert!(session.state.cast_current(&ticket));
+        portal.capture(session);
+        assert!(!session.state.cast_current(&ticket));
+        session
+            .state
+            .publish_cast(ticket, &[42; 128 * 96 * 4], Duration::from_secs(1));
+        assert!(!portal.read(session));
+        assert_eq!(portal.pixel(0, 0), [0; 4]);
+        portal.close(session);
+        assert!(portal.failed());
+        assert_eq!(portal.pixel(127, 95), [0, 0, 0, 255]);
+    });
+}
+
+#[test]
+fn stop_invalidates_a_chooser_and_wipes_a_pending_frame_before_returning() {
+    exercise(|session, mut portal| {
+        portal.capture(session);
+        session.state.stop_sharing();
+        assert!(!session.portal_attached());
+        assert_eq!(portal.pixel(0, 0), [0, 0, 0, 255]);
+        assert_eq!(portal.pixel(127, 95), [0, 0, 0, 255]);
+        let _new_peer = Portal::new(session);
+        let epoch = session.portal_epoch();
+        session.state.stop_sharing();
+        assert_ne!(epoch, session.portal_epoch());
+        assert!(!session.portal_attached());
+    });
+}
+
+#[test]
+fn peer_loss_blanks_even_a_pool_retained_outside_the_peer() {
+    exercise(|session, mut portal| {
+        portal.capture(session);
+        let file = portal.file.try_clone().unwrap();
+        drop(portal);
+        session.dispatch().unwrap();
+        assert!(!session.portal_attached());
+        let mut pixel = [0; 4];
+        file.read_exact_at(&mut pixel, 4).unwrap();
+        assert_eq!(pixel, [0, 0, 0, 255]);
+    });
+}
+
+#[test]
+fn checked_offsets_include_the_last_pixel_but_not_row_padding() {
+    let size = Size::new(3, 2).unwrap();
+    let data = BufferData {
+        width: 3,
+        height: 2,
+        format: wayland_server::protocol::wl_shm::Format::Xrgb8888,
+        offset: 4,
+        stride: 16,
+    };
+    assert!(size.layout(data, 32).is_some());
+    assert!(size.layout(data, 31).is_none());
+    for offset in [-4, 1, i32::MAX - 3] {
+        assert!(size.layout(BufferData { offset, ..data }, 64).is_none());
+    }
+    for stride in [-4, 8, 13, i32::MAX - 3] {
+        assert!(size.layout(BufferData { stride, ..data }, 64).is_none());
+    }
+    assert!(Size::new(i32::MAX, i32::MAX).is_none());
+    assert!(Size::new(8192, 8192).is_none());
+}

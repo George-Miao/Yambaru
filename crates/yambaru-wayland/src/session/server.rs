@@ -3,6 +3,7 @@ use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll};
 use std::{env, fs, io};
 
@@ -11,7 +12,7 @@ use smithay::wayland::compositor::CompositorClientState;
 use wayland_server::backend::ClientData;
 use wayland_server::{Display, ListeningSocket};
 
-use super::State;
+use super::{Session, State, cast};
 
 const ACCEPT_LIMIT: usize = 16;
 
@@ -63,9 +64,112 @@ pub(super) fn bind(name: &str) -> io::Result<ListeningSocket> {
 pub(super) struct Client {
     pub compositor: CompositorClientState,
     pub key: Option<u64>,
+    authority: Authority,
+}
+
+#[derive(Default)]
+enum Authority {
+    #[default]
+    Ordinary,
+
+    InputMethod,
+    Shell,
+    Portal,
+    Locker(AtomicBool),
 }
 
 impl ClientData for Client {}
+
+impl Client {
+    pub(super) fn shell() -> Self {
+        Self {
+            authority: Authority::Shell,
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn portal() -> Self {
+        Self {
+            authority: Authority::Portal,
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn locker() -> Self {
+        Self {
+            authority: Authority::Locker(AtomicBool::new(true)),
+            ..Self::default()
+        }
+    }
+}
+
+pub(super) fn is_ordinary(client: &wayland_server::Client) -> bool {
+    client
+        .get_data::<Client>()
+        .is_some_and(|data| matches!(data.authority, Authority::Ordinary))
+}
+
+pub(super) fn is_portal(client: &wayland_server::Client) -> bool {
+    client
+        .get_data::<Client>()
+        .is_some_and(|data| matches!(data.authority, Authority::Portal))
+}
+
+pub(super) fn is_input_method(client: &wayland_server::Client) -> bool {
+    client
+        .get_data::<Client>()
+        .is_some_and(|data| matches!(data.authority, Authority::InputMethod))
+}
+
+pub(super) fn is_shell(client: &wayland_server::Client) -> bool {
+    client
+        .get_data::<Client>()
+        .is_some_and(|data| matches!(data.authority, Authority::Shell))
+}
+
+fn locker(client: &wayland_server::Client) -> Option<&AtomicBool> {
+    match &client.get_data::<Client>()?.authority {
+        Authority::Locker(active) => Some(active),
+        _ => None,
+    }
+}
+
+pub(super) fn is_locker(client: &wayland_server::Client) -> bool {
+    locker(client).is_some_and(|active| active.load(Ordering::Relaxed))
+}
+
+pub(super) fn revoke_locker(client: &wayland_server::Client) {
+    if let Some(active) = locker(client) {
+        active.store(false, Ordering::Relaxed);
+    }
+}
+
+impl Session {
+    /// Admit the trusted launcher's private socketpair peer as the sole input
+    /// method. Disconnect revokes access; it never reopens admission on this
+    /// session.
+    pub fn admit_input_method(&mut self, provider: UnixStream) -> io::Result<()> {
+        let ime = self.state.ime.as_mut().ok_or(io::ErrorKind::Unsupported)?;
+        if ime.admitted {
+            return Err(io::ErrorKind::AlreadyExists.into());
+        }
+        if !provider.local_addr()?.is_unnamed() || !provider.peer_addr()?.is_unnamed() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "expected a private input method socketpair",
+            ));
+        }
+        self.server.display.handle().insert_client(
+            provider,
+            Arc::new(Client {
+                authority: Authority::InputMethod,
+                ..Client::default()
+            }),
+        )?;
+        ime.admitted = true;
+        Ok(())
+    }
+}
 
 pub(super) struct Server {
     // PollFd can hold a submitted PollOnce beyond cancellation of ready(). Keep
@@ -75,6 +179,7 @@ pub(super) struct Server {
     requests: PollFd<OwnedFd>,
     listener: ListeningSocket,
     pub display: Display<State>,
+    pub portal: Option<cast::Portal>,
     #[cfg(feature = "test-input")]
     pub next_key: Option<u64>,
 }
@@ -87,16 +192,21 @@ impl Server {
             requests: PollFd::new(display.as_fd().try_clone_to_owned()?)?,
             listener,
             display,
+            portal: None,
             #[cfg(feature = "test-input")]
             next_key: None,
         })
     }
 
     pub fn poll_ready(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        if let Poll::Ready(result) = self.listening.poll_accept_ready(cx) {
-            return Poll::Ready(result);
-        }
-        self.requests.poll_read_ready(cx)
+        super::any_ready([
+            self.listening.poll_accept_ready(cx),
+            self.requests.poll_read_ready(cx),
+            match &self.portal {
+                Some(portal) if portal.ready(cx) => Poll::Ready(Ok(())),
+                _ => Poll::Pending,
+            },
+        ])
     }
 
     pub fn connect(&mut self, key: Option<u64>, stream: UnixStream) -> io::Result<()> {
@@ -128,6 +238,18 @@ impl Server {
         // still in a client's socket keep the display fd readable, and
         // libwayland adds write interest when flushing would block.
         self.display.dispatch_clients(state)?;
+        if let Some(portal) = &mut self.portal {
+            portal.dispatch(state);
+        }
         Ok(())
+    }
+
+    pub fn flush(&mut self, state: &mut State) -> io::Result<()> {
+        if let Some(portal) = &mut self.portal
+            && !portal.flush(state)
+        {
+            self.portal = None;
+        }
+        self.display.flush_clients()
     }
 }

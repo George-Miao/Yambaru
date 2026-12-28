@@ -3,7 +3,7 @@ use ash::vk::{self, AccessFlags as Access, ImageLayout as Layout, PipelineStageF
 use crate::frame::Slot;
 use crate::image::{Backing, Image, Source};
 use crate::passes::{Layer, Scene};
-use crate::{Error, Format, Texture};
+use crate::{Error, Format, Texture, Window};
 
 impl Source {
     fn acquire(&self, cmd: vk::CommandBuffer) {
@@ -73,10 +73,12 @@ impl Slot {
         &self,
         scene: &Scene<'_>,
         panel: vk::Pipeline,
+        hook: vk::Pipeline,
+        backdrop: bool,
         sources: &[Texture],
     ) -> Result<(), Error> {
         let target = scene.dest.map_or(yambaru_color::Target::SDR, |d| d.target);
-        let white = f32::from(target.white());
+        let white = target.white();
         let gpu = &self.target.gpu;
         let raw = &gpu.raw;
         let cmd = self.cmd;
@@ -95,11 +97,37 @@ impl Slot {
             texture.0.acquire(cmd);
         }
         let pipeline = &gpu.pipeline;
-        let mut layers = scene.layers();
-        let _ = self.begin(&self.target, vk::AttachmentLoadOp::CLEAR);
+        if let Some(damage) = scene.damage {
+            let rect = self.begin(&self.target, vk::AttachmentLoadOp::DONT_CARE);
+            self.copy(&damage.previous.slot.target, rect, vk::Offset2D::default());
+            if scene.repaint.extent.width != 0 {
+                self.clear(scene.repaint, 0.);
+            }
+        } else {
+            let _ = self.begin(&self.target, vk::AttachmentLoadOp::CLEAR);
+        }
+        let paint = |span| {
+            for run in scene.runs(span) {
+                let draws = scene.layers(&run);
+                match run.window {
+                    Some(w) if scene.blocked(w) => self.clear(run.rect, 1.),
+                    Some(w) if !w.direct() => self.group(
+                        w,
+                        run.rect,
+                        draws,
+                        white,
+                        hook,
+                        backdrop && w.animation.is_some(),
+                    ),
+                    _ => self.compose(draws, white, vk::Offset2D::default()),
+                }
+            }
+        };
+        let mut first = 0;
         if let Some(glass) = &scene.glass {
             let [a, b] = self.blur.as_ref().expect("glass slot");
-            self.compose(layers.by_ref().take(glass.split), white);
+            paint(0..glass.split);
+            first = glass.split;
             self.end();
 
             self.filter(&self.target, a, pipeline.reduce);
@@ -112,7 +140,7 @@ impl Slot {
             self.push(0, glass.constants.map(f32::to_bits));
             self.draw(a, glass.rect);
         }
-        self.compose(layers, white);
+        paint(first..scene.len());
         self.end();
         for texture in sources {
             texture.0.release(cmd);
@@ -144,6 +172,67 @@ impl Slot {
             raw.end_command_buffer(cmd)?;
         }
         Ok(())
+    }
+
+    fn copy(&self, src: &Image, rect: vk::Rect2D, offset: vk::Offset2D) {
+        self.bind(self.target.gpu.pipeline.retain);
+        self.push(
+            0,
+            [
+                (offset.x as f32).to_bits(),
+                (offset.y as f32).to_bits(),
+                0,
+                0,
+            ],
+        );
+        self.draw(src, rect);
+    }
+
+    fn group<'a>(
+        &self,
+        w: Window,
+        rect: vk::Rect2D,
+        draws: impl Iterator<Item = Layer<'a>>,
+        white: u16,
+        hook: vk::Pipeline,
+        backdrop: bool,
+    ) {
+        self.end();
+        self.sample(&self.target);
+        let scratch = self.scratch.as_ref().expect("window attachment");
+        let local = vk::Rect2D::default().extent(rect.extent);
+        self.begin_area(scratch, vk::AttachmentLoadOp::CLEAR, local);
+        self.compose(draws, white, rect.offset);
+        self.end();
+        self.sample(scratch);
+        let behind = if backdrop {
+            let image = self.backdrop.as_ref().expect("window backdrop");
+            self.begin_area(image, vk::AttachmentLoadOp::DONT_CARE, local);
+            self.copy(&self.target, local, rect.offset);
+            self.end();
+            self.sample(image);
+            image
+        } else {
+            // Keep the second descriptor valid without reading the target.
+            scratch
+        };
+        let _ = self.begin(&self.target, vk::AttachmentLoadOp::LOAD);
+        self.bind(hook);
+        self.push(0, w.constants(rect.offset, white, backdrop));
+        let gpu = &self.target.gpu;
+        // SAFETY: Both sampled images are in the fragment-read layout and
+        // owned by this slot. Set zero is bound by draw below.
+        unsafe {
+            gpu.raw.cmd_bind_descriptor_sets(
+                self.cmd,
+                vk::PipelineBindPoint::GRAPHICS,
+                gpu.pipeline.layout,
+                1,
+                &[behind.descriptor],
+                &[],
+            );
+        }
+        self.draw(scratch, rect);
     }
 
     fn filter(&self, source: &Image, output: &Image, pipeline: vk::Pipeline) {
@@ -179,10 +268,14 @@ impl Slot {
     fn begin(&self, image: &Image, load: vk::AttachmentLoadOp) -> vk::Rect2D {
         let [width, height] = image.size;
         let rect = vk::Rect2D::default().extent(vk::Extent2D { width, height });
-        // Only the panel resumes earlier contents. Other passes overwrite
-        // every pixel. Include fragment reads even when discarding the old
-        // layout: the vertical blur reuses the reduction image horizontally
-        // read.
+        self.begin_area(image, load, rect);
+        rect
+    }
+
+    fn begin_area(&self, image: &Image, load: vk::AttachmentLoadOp, rect: vk::Rect2D) {
+        let vk::Extent2D { width, height } = rect.extent;
+        // Resume the backdrop after glass or a subtree. Include fragment
+        // reads even when discarding the old scratch or reduction image.
         let old = if load == vk::AttachmentLoadOp::LOAD {
             Layout::SHADER_READ_ONLY_OPTIMAL
         } else {
@@ -211,8 +304,8 @@ impl Slot {
             .height(height as f32)
             .max_depth(1.0);
         let raw = &image.gpu.raw;
-        // SAFETY: The slot owns all attachments. Every pass targets the
-        // full single-sample image, outside any previous rendering scope.
+        // SAFETY: The slot owns all attachments. Each rendering area fits
+        // its single-sample image, outside any previous rendering scope.
         unsafe {
             raw.cmd_pipeline_barrier(
                 self.cmd,
@@ -226,7 +319,6 @@ impl Slot {
             raw.cmd_begin_rendering(self.cmd, &rendering);
             raw.cmd_set_viewport(self.cmd, 0, &[viewport]);
         }
-        rect
     }
 
     fn end(&self) {
@@ -248,7 +340,7 @@ impl Slot {
     fn push<const N: usize>(&self, offset: u32, constants: [u32; N]) {
         let gpu = &self.target.gpu;
         // SAFETY: Each call passes the active fragment's WGSL members at
-        // their aligned byte offset within the shared 64-byte push range.
+        // their aligned byte offset within the shared 128-byte push range.
         unsafe {
             gpu.raw.cmd_push_constants(
                 self.cmd,
@@ -278,39 +370,51 @@ impl Slot {
         }
     }
 
-    fn compose<'a>(&self, layers: impl Iterator<Item = Layer<'a>>, white: f32) {
+    fn clear(&self, rect: vk::Rect2D, alpha: f32) {
+        let color = vk::ClearAttachment::default()
+            .aspect_mask(vk::ImageAspectFlags::COLOR)
+            .clear_value(vk::ClearValue {
+                color: vk::ClearColorValue {
+                    float32: [0., 0., 0., alpha],
+                },
+            });
+        let area = vk::ClearRect::default().rect(rect).layer_count(1);
+        // SAFETY: The region lies within the active single-layer attachment.
+        unsafe {
+            self.target
+                .gpu
+                .raw
+                .cmd_clear_attachments(self.cmd, &[color], &[area])
+        };
+    }
+
+    fn compose<'a>(
+        &self,
+        layers: impl Iterator<Item = Layer<'a>>,
+        white: u16,
+        origin: vk::Offset2D,
+    ) {
+        let white = f32::from(white);
         let gpu = &self.target.gpu;
         self.bind(gpu.pipeline.compose);
         for layer in layers {
-            let draw = match layer {
-                Layer::Sample(draw) => draw,
-                Layer::Black(None) => continue,
-                Layer::Black(Some(rect)) => {
-                    let black = vk::ClearAttachment::default()
-                        .aspect_mask(vk::ImageAspectFlags::COLOR)
-                        .clear_value(vk::ClearValue {
-                            color: vk::ClearColorValue {
-                                float32: [0.0, 0.0, 0.0, 1.0],
-                            },
-                        });
-                    let area = vk::ClearRect::default().rect(rect).layer_count(1);
-                    // SAFETY: The opaque replacement lies inside the working
-                    // attachment. No descriptor or protected texture is used.
-                    unsafe { gpu.raw.cmd_clear_attachments(self.cmd, &[black], &[area]) };
+            let (draw, mut rect) = match layer {
+                Layer::Sample(draw, rect) => (draw, rect),
+                Layer::Black(rect) => {
+                    self.clear(rect, 1.);
                     continue;
                 }
             };
-            let Some(rect) = draw.clip(self.target.size) else {
-                continue;
-            };
+            rect.offset.x -= origin.x;
+            rect.offset.y -= origin.y;
             let [x, y] = draw.origin;
             let [w, h] = draw.size;
             let [sx, sy, sw, sh] = draw.source;
             self.push(
                 0,
                 [
-                    (x as f32).to_bits(),
-                    (y as f32).to_bits(),
+                    (x as f32 - origin.x as f32).to_bits(),
+                    (y as f32 - origin.y as f32).to_bits(),
                     (w as f32).to_bits(),
                     (h as f32).to_bits(),
                     sx.to_bits(),

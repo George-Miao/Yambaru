@@ -4,6 +4,7 @@ use std::io::{self, Write};
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::path::Path;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use input::LibinputInterface;
 use rustix::ioctl::{Getter, Opcode, ioctl, opcode};
@@ -54,9 +55,60 @@ fn resolution(fd: &OwnedFd) -> Resolution {
 
 struct Node {
     generation: u64,
+    connection: Option<u64>,
     resolution: Resolution,
     name: OsString,
     fd: Option<RawFd>,
+}
+
+impl Node {
+    // evdev can report a disconnect before libinput observes ENODEV.
+    // This is evidence at command commit, not provenance of the kernel up.
+    fn live(&self) -> bool {
+        let Some(fd) = self.fd else { return false };
+        let mut status = libc::pollfd {
+            fd,
+            events: 0,
+            revents: 0,
+        };
+        // SAFETY: one writable pollfd. The single-threaded restricted
+        // callbacks cannot close or replace this generation while Nodes
+        // is borrowed. No read, ownership transfer or borrowed fd escapes.
+        let result = unsafe { libc::poll(&mut status, 1, 0) };
+        result >= 0 && status.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) == 0
+    }
+}
+
+/// Restricted generations only. Does not own or prolong either descriptor.
+#[derive(Clone, Copy, Debug)]
+pub struct Release {
+    terminal: u64,
+    origin: u64,
+}
+
+/// Borrowed for one callback. Only an uncancelled logical up carries a
+/// release; a later down can validate earlier releases before its own action.
+#[derive(Clone, Copy)]
+pub struct Sources<'a> {
+    nodes: &'a Nodes,
+    release: Option<Release>,
+}
+
+impl<'a> Sources<'a> {
+    pub(super) fn new(nodes: &'a Nodes) -> Self {
+        Self {
+            nodes,
+            release: None,
+        }
+    }
+
+    pub fn release(self) -> Option<Release> {
+        self.release
+    }
+
+    pub fn live(self, release: Release) -> bool {
+        self.nodes.live(release)
+    }
 }
 
 /// A device can outlive its restricted descriptor, e.g. on lid close.
@@ -66,48 +118,101 @@ pub(super) struct Binding {
 }
 
 impl Binding {
-    pub fn closing(&self, nodes: &Nodes) -> bool {
-        self.generation.is_some_and(|generation| {
-            nodes
-                .records
-                .iter()
-                .any(|node| node.generation == generation && node.fd.is_none())
-        })
+    pub fn active(&self) -> bool {
+        self.generation.is_some()
     }
 
-    pub fn button(
+    fn node<'a>(&self, nodes: &'a Nodes) -> Option<&'a Node> {
+        let generation = self.generation?;
+        nodes
+            .records
+            .iter()
+            .find(|node| node.generation == generation)
+    }
+
+    pub fn closing(&self, nodes: &Nodes) -> bool {
+        self.node(nodes).is_some_and(|node| node.fd.is_none())
+    }
+
+    pub fn sources<'a>(&self, nodes: &'a Nodes, event: &Event) -> Sources<'a> {
+        let mut sources = Sources::new(nodes);
+        if let Event::Key {
+            device,
+            down: false,
+            cancelled: false,
+            ..
+        } = event
+            && let Some(terminal) = self.generation
+        {
+            let origin = if *device == self.id {
+                terminal
+            } else {
+                let Some(origin) = nodes.connected(*device) else {
+                    return sources;
+                };
+                origin.generation
+            };
+            sources.release = Some(Release { terminal, origin });
+        }
+        sources
+    }
+
+    pub fn retire(&self, nodes: &mut Nodes) {
+        if let Some(node) = nodes
+            .records
+            .iter_mut()
+            .find(|node| node.connection == Some(self.id))
+        {
+            node.connection = None;
+        }
+    }
+
+    pub fn control(
         &self,
         nodes: &RefCell<Nodes>,
         seat: &mut Seat,
-        code: u32,
+        control: Control,
         down: bool,
         time_us: u64,
     ) -> Option<Event> {
-        // Delivery, not the physical release time, is the commit boundary.
+        // Delivery determines the up's cancellation, not command authority.
         // libinput_dispatch can queue both a genuine up and a restricted
         // close before returning. Its API gives that up the same fields as
         // one synthesized by suspension. Fail closed for any undelivered up
         // of that generation, at its queue position. Never undo a prior up.
-        let control = Control::Button(code);
-        if !down && self.closing(&nodes.borrow()) {
-            seat.cancel_control(self.id, control, time_us)
-        } else {
-            seat.control(self.id, control, down, time_us)
+        if down {
+            return seat.control(self.id, control, true, time_us);
         }
+        let nodes = nodes.borrow();
+        let mut event = seat.release(self.id, control, time_us, self.closing(&nodes))?;
+        // Only a terminal logical key-up can commit a release action.
+        // A second keyboard can deliver it ahead of the origin's removal.
+        if let Event::Key {
+            device, cancelled, ..
+        } = &mut event
+            && !*cancelled
+        {
+            *cancelled =
+                !self.active() || (*device != self.id && nodes.connected(*device).is_none());
+        }
+        Some(event)
     }
 
-    pub fn reconcile(&mut self, nodes: &Nodes, name: &str) -> Option<Change> {
+    pub fn reconcile(&mut self, nodes: &mut Nodes, name: &str) -> Option<Change> {
         let node = nodes
             .records
-            .iter()
+            .iter_mut()
             .find(|node| node.name == name && node.fd.is_some());
-        let generation = node.map(|node| node.generation);
+        let generation = node.as_ref().map(|node| node.generation);
         if generation == self.generation {
             return None;
         }
         self.generation = generation;
         Some(match node {
-            Some(node) => Change::Resumed(node.resolution),
+            Some(node) => {
+                node.connection = Some(self.id);
+                Change::Resumed(node.resolution)
+            }
             None => Change::Suspended,
         })
     }
@@ -127,10 +232,27 @@ pub(super) struct Nodes {
 }
 
 impl Nodes {
+    fn connected(&self, id: u64) -> Option<&Node> {
+        self.records
+            .iter()
+            .find(|node| node.connection == Some(id) && node.fd.is_some())
+    }
+
+    pub fn live(&self, release: Release) -> bool {
+        let live = |generation| {
+            self.records
+                .iter()
+                .find(|node| node.generation == generation && node.connection.is_some())
+                .is_some_and(Node::live)
+        };
+        live(release.terminal) && (release.origin == release.terminal || live(release.origin))
+    }
+
     pub fn bind(&mut self, name: &str) -> Option<(Binding, Resolution)> {
         // DeviceAdded itself can be queued when a lid switch closes the fd.
-        let node = self.records.iter().rfind(|node| node.name == name)?;
+        let node = self.records.iter_mut().rfind(|node| node.name == name)?;
         self.next += 1;
+        node.connection = Some(self.next);
         Some((
             Binding {
                 id: self.next,
@@ -146,9 +268,11 @@ impl Nodes {
     }
 
     fn opened(&mut self, name: OsString, fd: RawFd, resolution: Resolution) {
-        self.next += 1;
+        // A replacement context must not authorize its predecessor's work.
+        static NEXT: AtomicU64 = AtomicU64::new(1);
         self.records.push(Node {
-            generation: self.next,
+            generation: NEXT.fetch_add(1, Ordering::Relaxed),
+            connection: None,
             resolution,
             name,
             fd: Some(fd),
@@ -195,8 +319,33 @@ where
 }
 
 #[cfg(test)]
+pub(crate) fn with_release<T>(
+    test: impl FnOnce(Sources<'_>, std::os::unix::net::UnixStream) -> T,
+) -> T {
+    let (socket, peer) = std::os::unix::net::UnixStream::pair().unwrap();
+    let mut nodes = RefCell::new(Nodes::default());
+    nodes
+        .get_mut()
+        .opened("event1".into(), socket.as_raw_fd(), Err("keyboard"));
+    let (keyboard, _) = nodes.get_mut().bind("event1").unwrap();
+    let mut seat = Seat::default();
+    let key = Control::Key(33);
+    keyboard.control(&nodes, &mut seat, key, true, 1_000);
+    let up = keyboard
+        .control(&nodes, &mut seat, key, false, 2_000)
+        .unwrap();
+    test(keyboard.sources(nodes.get_mut(), &up), peer)
+}
+
+#[cfg(test)]
 mod tests {
+    use std::io::Read;
+    use std::os::unix::net::UnixStream;
+
     use super::*;
+
+    const LEFT: Control = Control::Button(0x110);
+    const RIGHT: Control = Control::Button(0x111);
 
     #[test]
     fn real_mt_wins_over_abs_x_but_fake_slots_do_not() {
@@ -220,7 +369,7 @@ mod tests {
         nodes.get_mut().finish();
         let id = pad.id;
         assert!(matches!(
-            pad.button(&nodes, &mut seat, 0x110, true, 10_000),
+            pad.control(&nodes, &mut seat, LEFT, true, 10_000),
             Some(Event::Button { down: true, .. })
         ));
         let modifier = Control::Key(42);
@@ -237,7 +386,7 @@ mod tests {
             assert_eq!(seat.count(true), 1);
         }
         assert!(matches!(
-            pad.button(&nodes, &mut seat, 0x110, false, 14_000),
+            pad.control(&nodes, &mut seat, LEFT, false, 14_000),
             Some(Event::Button {
                 down: false,
                 cancelled: true,
@@ -246,12 +395,14 @@ mod tests {
             })
         ));
         assert!(matches!(
-            seat.control(id, modifier, false, 15_000),
+            pad.control(&nodes, &mut seat, modifier, false, 15_000),
             Some(Event::Key {
+                device,
                 code: 42,
                 down: false,
-                ..
-            })
+                cancelled: true,
+                time: 15,
+            }) if device == id
         ));
         assert_eq!(
             pad.reconcile(nodes.get_mut(), "event3"),
@@ -271,11 +422,11 @@ mod tests {
         nodes.get_mut().finish();
         assert_eq!(pad.id, id);
         assert!(matches!(
-            pad.button(&nodes, &mut seat, 0x110, true, 20_000),
+            pad.control(&nodes, &mut seat, LEFT, true, 20_000),
             Some(Event::Button { down: true, .. })
         ));
         assert!(matches!(
-            pad.button(&nodes, &mut seat, 0x110, false, 21_000),
+            pad.control(&nodes, &mut seat, LEFT, false, 21_000),
             Some(Event::Button {
                 down: false,
                 cancelled: false,
@@ -284,7 +435,7 @@ mod tests {
         ));
 
         // Shutdown must balance the last grab even without a queued up.
-        pad.button(&nodes, &mut seat, 0x110, true, 22_000);
+        pad.control(&nodes, &mut seat, LEFT, true, 22_000);
         seat.cancel(id, 23_000, &mut |event| events.push(event));
         assert!(matches!(
             events.as_slice(),
@@ -306,12 +457,12 @@ mod tests {
             let (pad, _) = nodes.get_mut().bind("event8").unwrap();
             nodes.get_mut().opened("event9".into(), 4, Ok(38));
             let (other, _) = nodes.get_mut().bind("event9").unwrap();
-            pad.button(&nodes, &mut seat, 0x110, true, 1_000);
-            other.button(&nodes, &mut seat, 0x111, true, 1_100);
+            pad.control(&nodes, &mut seat, LEFT, true, 1_000);
+            other.control(&nodes, &mut seat, RIGHT, true, 1_100);
             if !delivered_before_close {
                 nodes.get_mut().closed(3);
             }
-            let release = pad.button(&nodes, &mut seat, 0x110, false, 2_000);
+            let release = pad.control(&nodes, &mut seat, LEFT, false, 2_000);
             if delivered_before_close {
                 nodes.get_mut().closed(3);
             }
@@ -320,7 +471,7 @@ mod tests {
                 if cancelled != delivered_before_close)
             );
             assert!(matches!(
-                other.button(&nodes, &mut seat, 0x111, false, 2_100),
+                other.control(&nodes, &mut seat, RIGHT, false, 2_100),
                 Some(Event::Button {
                     down: false,
                     cancelled: false,
@@ -335,16 +486,211 @@ mod tests {
     }
 
     #[test]
+    fn close_revokes_the_key_only_at_its_queued_up_and_only_once() {
+        let mut nodes = RefCell::new(Nodes::default());
+        let mut seat = Seat::default();
+        nodes.get_mut().opened("event1".into(), 3, Err("keyboard"));
+        let (first, _) = nodes.get_mut().bind("event1").unwrap();
+        let key = Control::Key(30);
+        let id = first.id;
+        first.control(&nodes, &mut seat, key, true, 1_000);
+        for other in [10, 20] {
+            assert!(seat.control(other, key, true, 1_100).is_none());
+        }
+        nodes.get_mut().closed(3);
+        for index in 0..super::super::BATCH {
+            assert!(matches!(
+                seat.control(10, Control::Key(42), index % 2 == 0, 2_000),
+                Some(Event::Key {
+                    device: 10,
+                    code: 42,
+                    cancelled: false,
+                    ..
+                })
+            ));
+        }
+        assert!(matches!(
+            first.control(&nodes, &mut seat, key, false, 3_000),
+            Some(Event::KeyRevoked { device, code: 30 }) if device == id
+        ));
+        for device in [id, 10] {
+            seat.cancel(device, 4_000, &mut |_| panic!("second revocation"));
+        }
+        assert_eq!(seat.count(false), 1);
+        assert!(matches!(
+            seat.control(20, key, false, 5_000),
+            Some(Event::Key { device, code: 30, time: 5, down: false, cancelled: true }) if device == id
+        ));
+    }
+
+    #[test]
+    fn key_up_preserves_unread_data_and_balances_even_after_hangup() {
+        let mut nodes = RefCell::new(Nodes::default());
+        let mut seat = Seat::default();
+        let (mut reader, mut writer) = UnixStream::pair().unwrap();
+        reader.set_nonblocking(true).unwrap();
+        nodes
+            .get_mut()
+            .opened("event1".into(), reader.as_raw_fd(), Err("keyboard"));
+        let (keyboard, _) = nodes.get_mut().bind("event1").unwrap();
+        nodes.get_mut().finish();
+        let key = Control::Key(33);
+
+        keyboard.control(&nodes, &mut seat, key, true, 1_000);
+        writer.write_all(b"ab").unwrap();
+        let up = keyboard
+            .control(&nodes, &mut seat, key, false, 2_000)
+            .unwrap();
+        let release = keyboard.sources(nodes.get_mut(), &up).release().unwrap();
+        let down = keyboard
+            .control(&nodes, &mut seat, key, true, 3_000)
+            .unwrap();
+        let sources = keyboard.sources(nodes.get_mut(), &down);
+        assert!(sources.release().is_none());
+        assert!(sources.live(release));
+        let up = keyboard
+            .control(&nodes, &mut seat, key, false, 4_000)
+            .unwrap();
+        assert!(
+            matches!(up, Event::Key {device, code:33, down:false, time:4, ..} if device == keyboard.id)
+        );
+        let second = keyboard.sources(nodes.get_mut(), &up).release().unwrap();
+        drop(writer);
+        assert!(!nodes.get_mut().live(second));
+        let mut bytes = [0; 2];
+        reader.read_exact(&mut bytes).unwrap();
+        assert_eq!(&bytes, b"ab");
+        assert_eq!(seat.count(false), 0);
+        seat.cancel(keyboard.id, 5_000, &mut |_| panic!("duplicate logical up"));
+    }
+
+    #[test]
+    fn inherited_key_up_requires_both_the_origin_and_the_releasing_keyboard() {
+        for lost in [None, Some(0), Some(1)] {
+            let mut nodes = RefCell::new(Nodes::default());
+            let mut seat = Seat::default();
+            let (origin, first_writer) = UnixStream::pair().unwrap();
+            let (usb, usb_writer) = UnixStream::pair().unwrap();
+            let mut writers = [Some(first_writer), Some(usb_writer)];
+            nodes
+                .get_mut()
+                .opened("event1".into(), origin.as_raw_fd(), Err("keyboard"));
+            let (first, _) = nodes.get_mut().bind("event1").unwrap();
+            nodes
+                .get_mut()
+                .opened("event2".into(), usb.as_raw_fd(), Err("keyboard"));
+            let (last, _) = nodes.get_mut().bind("event2").unwrap();
+            let key = Control::Key(33);
+            first.control(&nodes, &mut seat, key, true, 1_000);
+            last.control(&nodes, &mut seat, key, true, 2_000);
+            assert!(
+                first
+                    .control(&nodes, &mut seat, key, false, 3_000)
+                    .is_none()
+            );
+            let up = last.control(&nodes, &mut seat, key, false, 4_000).unwrap();
+            assert!(
+                matches!(up, Event::Key {device, code:33, time:4, down:false, ..} if device == first.id)
+            );
+            let release = last.sources(nodes.get_mut(), &up).release().unwrap();
+            if let Some(index) = lost {
+                writers[index] = None;
+            }
+            assert_eq!(nodes.get_mut().live(release), lost.is_none());
+        }
+    }
+
+    #[test]
+    fn final_usb_release_cannot_commit_for_a_closed_origin_before_device_removed() {
+        for closing in [false, true] {
+            let mut nodes = RefCell::new(Nodes::default());
+            let mut seat = Seat::default();
+            let (origin, _origin_writer) = UnixStream::pair().unwrap();
+            let mut origin = OwnedFd::from(origin);
+            let (reader, _writer) = UnixStream::pair().unwrap();
+            nodes
+                .get_mut()
+                .opened("event1".into(), origin.as_raw_fd(), Err("keyboard"));
+            let (first, _) = nodes.get_mut().bind("event1").unwrap();
+            nodes
+                .get_mut()
+                .opened("event2".into(), reader.as_raw_fd(), Err("keyboard"));
+            let (usb, _) = nodes.get_mut().bind("event2").unwrap();
+            nodes.get_mut().finish();
+            let key = Control::Key(33);
+            first.control(&nodes, &mut seat, key, true, 1_000);
+            usb.control(&nodes, &mut seat, key, true, 2_000);
+            assert!(
+                first
+                    .control(&nodes, &mut seat, key, false, 3_000)
+                    .is_none()
+            );
+            if closing {
+                let fd = origin.as_raw_fd();
+                nodes.get_mut().closed(fd);
+                // Atomically replace our test descriptor with a live one at
+                // the same number. No other thread can race to allocate it.
+                rustix::io::dup2(&reader, &mut origin).unwrap();
+                nodes.get_mut().opened("event1".into(), fd, Err("keyboard"));
+            }
+            assert!(matches!(usb.control(&nodes, &mut seat, key, false, 4_000),
+                Some(Event::Key { device, code: 33, time: 4, down: false, cancelled }) if device == first.id && cancelled == closing
+            ));
+            seat.cancel(first.id, 5_000, &mut |_| panic!("revoked completed key"));
+        }
+    }
+
+    #[test]
+    fn pending_release_cannot_follow_a_replacement_context_or_generation() {
+        super::super::with_release(|sources, _peer| {
+            let release = sources.release().unwrap();
+            assert!(sources.live(release));
+            super::super::with_release(|replacement, _peer| {
+                assert!(!replacement.live(release));
+            });
+        });
+
+        let (reader, _writer) = UnixStream::pair().unwrap();
+        let mut reader = OwnedFd::from(reader);
+        let fd = reader.as_raw_fd();
+        let mut nodes = RefCell::new(Nodes::default());
+        nodes.get_mut().opened("event1".into(), fd, Err("keyboard"));
+        let (mut keyboard, _) = nodes.get_mut().bind("event1").unwrap();
+        let mut seat = Seat::default();
+        let key = Control::Key(33);
+        keyboard.control(&nodes, &mut seat, key, true, 1_000);
+        let up = keyboard
+            .control(&nodes, &mut seat, key, false, 2_000)
+            .unwrap();
+        let old = keyboard.sources(nodes.get_mut(), &up).release().unwrap();
+        nodes.get_mut().closed(fd);
+        let (replacement, _peer) = UnixStream::pair().unwrap();
+        rustix::io::dup2(&replacement, &mut reader).unwrap();
+        nodes.get_mut().opened("event1".into(), fd, Err("keyboard"));
+        keyboard.reconcile(nodes.get_mut(), "event1").unwrap();
+        nodes.get_mut().finish();
+        assert!(!nodes.get_mut().live(old));
+        keyboard.control(&nodes, &mut seat, key, true, 3_000);
+        let up = keyboard
+            .control(&nodes, &mut seat, key, false, 4_000)
+            .unwrap();
+        let new = keyboard.sources(nodes.get_mut(), &up).release().unwrap();
+        assert!(nodes.get_mut().live(new));
+        keyboard.retire(nodes.get_mut());
+        assert!(!nodes.get_mut().live(new));
+    }
+
+    #[test]
     fn suspend_and_reopen_in_one_queue_does_not_hide_the_lost_grab() {
         let mut nodes = RefCell::new(Nodes::default());
         let mut seat = Seat::default();
         nodes.get_mut().opened("event1".into(), 8, Ok(40));
         let (mut pad, _) = nodes.get_mut().bind("event1").unwrap();
-        pad.button(&nodes, &mut seat, 0x110, true, 500);
+        pad.control(&nodes, &mut seat, LEFT, true, 500);
         nodes.get_mut().closed(8);
         nodes.get_mut().opened("event1".into(), 8, Ok(40));
         assert!(matches!(
-            pad.button(&nodes, &mut seat, 0x110, false, 0),
+            pad.control(&nodes, &mut seat, LEFT, false, 0),
             Some(Event::Button {
                 cancelled: true,
                 ..
@@ -355,7 +701,7 @@ mod tests {
             Some(Change::Resumed(Ok(40)))
         );
         nodes.get_mut().finish();
-        assert!(pad.button(&nodes, &mut seat, 0x110, false, 0).is_none());
+        assert!(pad.control(&nodes, &mut seat, LEFT, false, 0).is_none());
         assert!(!pad.closing(nodes.get_mut()));
     }
 }

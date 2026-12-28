@@ -52,11 +52,33 @@ impl XdgClient {
     /// independent popup. Only the siblings must wait for the next parent
     /// commit.
     pub fn show_children(&mut self) -> io::Result<(u64, u64, u64)> {
+        self.children(None)
+    }
+
+    /// Use a real input serial to make the new popup modal before its initial
+    /// commit. Its synchronized siblings still wait for a parent commit.
+    pub fn show_grabbed_children(&mut self, serial: u32) -> io::Result<(u64, u64, u64)> {
+        self.children(Some(serial))
+    }
+
+    fn children(&mut self, grab: Option<u32>) -> io::Result<(u64, u64, u64)> {
         if self.buffer_id == 0 || self.window.children.siblings.is_some() {
             return Err(io::Error::other(
                 "expected a mapped parent without children",
             ));
         }
+        let grab = match grab {
+            Some(serial) => {
+                let seat = self
+                    .window
+                    .seat
+                    .proxy
+                    .clone()
+                    .ok_or_else(|| io::Error::other("missing wl_seat"))?;
+                Some((seat, serial))
+            }
+            None => None,
+        };
         let first = self.buffer(50, 50)?;
         let second = self.buffer(50, 50)?;
         let popup = self.buffer(32, 24)?;
@@ -84,6 +106,9 @@ impl XdgClient {
         positioner.set_anchor_rect(80, 80, 2, 2);
         let role = xdg.get_popup(Some(&self.xdg), &positioner, &qh, ());
         positioner.destroy();
+        if let Some((seat, serial)) = grab {
+            role.grab(&seat, serial);
+        }
         surface.commit();
         children.popup = Some(Popup {
             role,

@@ -1,3 +1,4 @@
+use smithay::backend::input::{Axis, AxisSource};
 use smithay::input::pointer::AxisFrame;
 
 use super::Config;
@@ -21,12 +22,26 @@ pub enum Event {
         cancelled: bool,
     },
 
+    /// First down and last up share the original connection even when
+    /// another keyboard holds the same code across that connection's loss.
     Key {
+        device: u64,
         code: u32,
         down: bool,
         time: u32,
+        cancelled: bool,
     },
-    Axis(AxisFrame),
+
+    /// Disarm repeat and release actions without generating an XKB up.
+    KeyRevoked {
+        device: u64,
+        code: u32,
+    },
+
+    Axis {
+        device: u64,
+        frame: AxisFrame,
+    },
     Gesture {
         device: u64,
         kind: Gesture,
@@ -84,6 +99,33 @@ pub(super) enum Control {
     Button(u32),
 }
 
+// Exactly one holder carries the logical press. The first connection
+// remains responsible for a key until the last physical holder lets go.
+struct Press {
+    device: u64,
+    control: Control,
+    claim: Claim,
+}
+
+enum Claim {
+    Owner,
+    Duplicate,
+    Inherited(u64),
+    Revoked(u64),
+}
+
+impl Press {
+    fn revoke(&mut self, device: u64) -> Option<Event> {
+        if let (Control::Key(code), Claim::Inherited(origin)) = (self.control, &self.claim)
+            && *origin == device
+        {
+            self.claim = Claim::Revoked(device);
+            return Some(Event::KeyRevoked { device, code });
+        }
+        None
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Sequence {
     device: u64,
@@ -105,6 +147,102 @@ impl Sequence {
     }
 }
 
+// Libinput terminates horizontal and vertical finger axes independently.
+// The source needs the active axes to balance disconnects; the receiving
+// seat additionally latches routing at the start of each device's stream.
+#[derive(Default)]
+pub(crate) struct FingerScroll<T>(Vec<Stream<T>>);
+
+struct Stream<T> {
+    device: u64,
+    horizontal: bool,
+    vertical: bool,
+    route: T,
+}
+
+impl<T: Copy> FingerScroll<T> {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub(crate) fn update(&mut self, device: u64, frame: &AxisFrame, route: T) -> T {
+        if let Some(index) = self.0.iter().position(|stream| stream.device == device) {
+            let stream = &mut self.0[index];
+            stream.horizontal = !frame.stop.0 && (stream.horizontal || frame.axis.0 != 0.);
+            stream.vertical = !frame.stop.1 && (stream.vertical || frame.axis.1 != 0.);
+            let route = stream.route;
+            if !stream.horizontal && !stream.vertical {
+                self.0.swap_remove(index);
+            }
+            return route;
+        }
+        let horizontal = !frame.stop.0 && frame.axis.0 != 0.;
+        let vertical = !frame.stop.1 && frame.axis.1 != 0.;
+        if horizontal || vertical {
+            self.0.push(Stream {
+                device,
+                horizontal,
+                vertical,
+                route,
+            });
+        }
+        route
+    }
+}
+
+impl FingerScroll<Option<Owner>> {
+    pub(crate) fn owned(&self) -> bool {
+        self.0.iter().any(|stream| stream.route.is_some())
+    }
+
+    pub(crate) fn client_active(&self) -> bool {
+        self.0
+            .iter()
+            .any(|stream| stream.route == Some(Owner::Client))
+    }
+
+    pub(crate) fn retire_navigation(&mut self) {
+        for stream in &mut self.0 {
+            if stream.route == Some(Owner::Navigation) {
+                stream.route = None;
+            }
+        }
+    }
+
+    // A pointer leave ends the client's logical scroll, not the physical
+    // stream. Drain each retired device until its own axes stop.
+    pub(crate) fn retire_client(&mut self, time: u32) -> Option<AxisFrame> {
+        let mut frame = AxisFrame::new(time).source(AxisSource::Finger);
+        for stream in &mut self.0 {
+            if stream.route == Some(Owner::Client) {
+                stream.route = None;
+                if stream.horizontal {
+                    frame = frame.stop(Axis::Horizontal);
+                }
+                if stream.vertical {
+                    frame = frame.stop(Axis::Vertical);
+                }
+            }
+        }
+        (frame.stop.0 || frame.stop.1).then_some(frame)
+    }
+}
+
+impl FingerScroll<()> {
+    fn stop(&mut self, device: u64, time: u32) -> Option<AxisFrame> {
+        let index = self.0.iter().position(|stream| stream.device == device)?;
+        let stream = self.0.swap_remove(index);
+        let mut frame = AxisFrame::new(time).source(AxisSource::Finger);
+        if stream.horizontal {
+            frame = frame.stop(Axis::Horizontal);
+        }
+        if stream.vertical {
+            frame = frame.stop(Axis::Vertical);
+        }
+        Some(frame)
+    }
+}
+
 pub(super) enum Motion<'a> {
     Mouse,
     Fallback,
@@ -116,8 +254,10 @@ pub(super) struct Seat {
     pub applied: Config,
     pub pending: Option<Config>,
     pub stats: Stats,
-    held: Vec<(u64, Control)>,
+    private: bool,
+    held: Vec<Press>,
     sequences: Vec<Sequence>,
+    scroll: FingerScroll<()>,
     awaiting_motion: Option<u64>,
 }
 
@@ -129,13 +269,11 @@ impl Seat {
         }
     }
 
-    pub fn reload(&mut self, config: Config) -> Result<(), TrackpadError> {
+    pub fn reload(&mut self, config: Config, queue: super::Queue) -> Result<(), TrackpadError> {
         config.validate()?;
-        if self.busy() {
-            self.pending = Some(config);
-        } else {
-            self.pending = None;
-            self.applied = config;
+        self.pending = Some(config);
+        if queue == super::Queue::Drained {
+            self.settle();
         }
         Ok(())
     }
@@ -150,21 +288,30 @@ impl Seat {
 
     pub fn busy(&self) -> bool {
         !self.sequences.is_empty()
+            || !self.scroll.is_empty()
             || self
                 .held
                 .iter()
-                .any(|(_, c)| matches!(c, Control::Button(_)))
+                .any(|press| matches!(press.control, Control::Button(_)))
     }
 
     pub fn count(&self, buttons: bool) -> usize {
         self.held
             .iter()
-            .enumerate()
-            .filter(|(index, (_, c))| {
-                matches!(c, Control::Button(_)) == buttons
-                    && !self.held[..*index].iter().any(|(_, other)| other == c)
+            .filter(|press| {
+                matches!(press.control, Control::Button(_)) == buttons
+                    && !matches!(press.claim, Claim::Duplicate)
             })
             .count()
+    }
+
+    // A private interval must leave no counters or timestamps to disclose
+    // when reporting resumes. Device routes and acceleration remain live.
+    pub fn measure(&mut self, enabled: bool) {
+        self.private = !enabled;
+        if self.private {
+            self.awaiting_motion = None;
+        }
     }
 
     pub fn motion(
@@ -175,23 +322,19 @@ impl Seat {
         source: Motion<'_>,
         libinput: impl FnOnce() -> (f64, f64),
     ) -> Event {
-        self.stats.motions += 1;
-        let delta = match source {
-            Motion::Mouse => libinput(),
-            Motion::Fallback => {
-                self.stats.pad_motions += 1;
-                libinput()
+        if !self.private {
+            self.stats.motions += 1;
+            self.stats.pad_motions += u64::from(!matches!(source, Motion::Mouse));
+            self.stats.gain_applications += u64::from(matches!(source, Motion::Pad(_)));
+            if self.awaiting_motion == Some(device) && raw != (0.0, 0.0) {
+                self.stats.first_motion_after_press_us = Some(time_us);
+                self.awaiting_motion = None;
             }
-            Motion::Pad(filter) => {
-                self.stats.pad_motions += 1;
-                self.stats.gain_applications += 1;
-                filter.motion(time_us, raw.0, raw.1)
-            }
-        };
-        if self.awaiting_motion == Some(device) && raw != (0.0, 0.0) {
-            self.stats.first_motion_after_press_us = Some(time_us);
-            self.awaiting_motion = None;
         }
+        let delta = match source {
+            Motion::Mouse | Motion::Fallback => libinput(),
+            Motion::Pad(filter) => filter.motion(time_us, raw.0, raw.1),
+        };
         Event::Motion {
             delta,
             raw,
@@ -206,27 +349,87 @@ impl Seat {
         down: bool,
         time_us: u64,
     ) -> Option<Event> {
-        let press = (device, control);
-        if down {
-            if self.held.contains(&press) {
-                return None;
-            }
-            let held = self.held.iter().any(|&(_, c)| c == control);
-            self.held.push(press);
-            if held {
-                return None;
-            }
-        } else {
-            let index = self.held.iter().position(|p| *p == press)?;
-            self.held.remove(index);
-            if control == Control::Button(BTN_LEFT) && self.awaiting_motion == Some(device) {
-                self.awaiting_motion = None;
-            }
-            if self.held.iter().any(|&(_, c)| c == control) {
-                return None;
+        if !down {
+            return self.release(device, control, time_us, false);
+        }
+        let mut first = true;
+        for press in &self.held {
+            if press.control == control {
+                if press.device == device {
+                    return None;
+                }
+                first = false;
             }
         }
-        Some(self.edge(device, control, down, time_us, false))
+        self.held.push(Press {
+            device,
+            control,
+            claim: if first {
+                Claim::Owner
+            } else {
+                Claim::Duplicate
+            },
+        });
+        first.then(|| self.edge(device, control, true, time_us, false))
+    }
+
+    pub fn release(
+        &mut self,
+        device: u64,
+        control: Control,
+        time_us: u64,
+        cancelled: bool,
+    ) -> Option<Event> {
+        let index = self
+            .held
+            .iter()
+            .position(|press| press.device == device && press.control == control)?;
+        self.release_at(index, time_us, cancelled)
+    }
+
+    fn release_at(&mut self, index: usize, time_us: u64, cancelled: bool) -> Option<Event> {
+        let Press {
+            device,
+            control,
+            claim,
+        } = self.held.remove(index);
+        let origin = match claim {
+            Claim::Duplicate => {
+                // The origin may have pressed the same key again while
+                // another device carries its still-pending logical action.
+                if cancelled && matches!(control, Control::Key(_)) {
+                    return self
+                        .held
+                        .iter_mut()
+                        .find(|press| press.control == control)?
+                        .revoke(device);
+                }
+                return None;
+            }
+            Claim::Owner => device,
+            Claim::Inherited(id) | Claim::Revoked(id) => id,
+        };
+        if control == Control::Button(BTN_LEFT) && self.awaiting_motion == Some(device) {
+            self.awaiting_motion = None;
+        }
+        if cancelled && matches!(control, Control::Button(_)) {
+            // A lost pointer grab must not end in a drop by a duplicate.
+            self.held.retain(|press| press.control != control);
+        } else if let Some(next) = self.held.iter_mut().find(|press| press.control == control) {
+            next.claim = match control {
+                Control::Button(_) => Claim::Owner,
+                Control::Key(_) if matches!(claim, Claim::Revoked(_)) => Claim::Revoked(origin),
+                Control::Key(_) => Claim::Inherited(origin),
+            };
+            return if cancelled { next.revoke(device) } else { None };
+        }
+        Some(self.edge(
+            origin,
+            control,
+            false,
+            time_us,
+            cancelled || matches!(claim, Claim::Revoked(_)),
+        ))
     }
 
     fn edge(
@@ -239,9 +442,15 @@ impl Seat {
     ) -> Event {
         let time = (time_us / 1_000) as u32;
         match control {
-            Control::Key(code) => Event::Key { code, down, time },
+            Control::Key(code) => Event::Key {
+                device,
+                code,
+                down,
+                time,
+                cancelled,
+            },
             Control::Button(code) => {
-                if code == BTN_LEFT {
+                if code == BTN_LEFT && !self.private {
                     if down {
                         self.stats.presses += 1;
                         self.stats.last_press_us = Some(time_us);
@@ -262,6 +471,13 @@ impl Seat {
         }
     }
 
+    pub fn axis(&mut self, device: u64, frame: AxisFrame) -> Event {
+        if frame.source == Some(AxisSource::Finger) {
+            self.scroll.update(device, &frame, ());
+        }
+        Event::Axis { device, frame }
+    }
+
     pub fn gesture(
         &mut self,
         device: u64,
@@ -274,11 +490,11 @@ impl Seat {
             Phase::Begin => {
                 let owner = match (kind, fingers) {
                     (Gesture::Swipe, 3) => {
-                        self.stats.swipes_3 += 1;
+                        self.stats.swipes_3 += u64::from(!self.private);
                         None
                     }
                     (Gesture::Swipe, 4) => {
-                        self.stats.swipes_4 += 1;
+                        self.stats.swipes_4 += u64::from(!self.private);
                         Some(Owner::Navigation)
                     }
                     (_, 4) => Some(Owner::Navigation),
@@ -309,6 +525,9 @@ impl Seat {
     }
 
     pub fn cancel(&mut self, device: u64, time_us: u64, emit: &mut impl FnMut(Event)) {
+        if let Some(frame) = self.scroll.stop(device, (time_us / 1_000) as u32) {
+            emit(Event::Axis { device, frame });
+        }
         self.sequences.retain(|sequence| {
             if sequence.device != device {
                 return true;
@@ -320,34 +539,65 @@ impl Seat {
             }
             false
         });
-        while let Some(index) = self.held.iter().position(|&(id, _)| id == device) {
-            if let Some(event) = self.cancel_at(index, time_us) {
+        while let Some(index) = self.held.iter().position(|press| press.device == device) {
+            if let Some(event) = self.release_at(index, time_us, true) {
+                emit(event);
+            }
+        }
+        // Linux can deliver kernel key-ups before disconnecting evdev.
+        // The original keyboard may no longer hold anything physically.
+        for press in &mut self.held {
+            if let Some(event) = press.revoke(device) {
                 emit(event);
             }
         }
     }
+}
 
-    pub fn cancel_control(&mut self, device: u64, control: Control, time_us: u64) -> Option<Event> {
-        let index = self
-            .held
-            .iter()
-            .position(|press| *press == (device, control))?;
-        self.cancel_at(index, time_us)
-    }
+#[cfg(test)]
+#[test]
+fn private_interval_preserves_delivery_without_a_reportable_delta() {
+    let mut seat = Seat::default();
+    let left = Control::Button(BTN_LEFT);
+    seat.control(1, left, true, 1_000);
+    seat.motion(1, 2_000, (1., 0.), Motion::Mouse, || (1., 0.));
+    seat.cancel(1, 3_000, &mut drop);
+    let before = seat.stats;
+    assert_eq!(before.first_motion_after_press_us, Some(2_000));
 
-    fn cancel_at(&mut self, index: usize, time_us: u64) -> Option<Event> {
-        let (device, control) = self.held.remove(index);
-        // A second device holding an already-pressed key does not own it.
-        // Abort a lost pointer grab even if another button with the same
-        // code is held; its eventual release must not commit the drop.
-        let others = match control {
-            Control::Key(_) => &self.held[..],
-            Control::Button(_) => &self.held[..index],
-        };
-        if others.iter().any(|&(_, c)| c == control) {
-            return None;
+    seat.measure(false);
+    assert!(matches!(
+        seat.control(2, left, true, 4_000),
+        Some(Event::Button { down: true, .. })
+    ));
+    let mut pad = Trackpad::new(40.).unwrap();
+    let event = seat.motion(2, 5_000, (2., 0.), Motion::Pad(&mut pad), || unreachable!());
+    assert!(matches!(event, Event::Motion { delta, .. } if delta.0 > 0.));
+    seat.gesture(3, Gesture::Swipe, 3, Phase::Begin, 6);
+    seat.gesture(4, Gesture::Swipe, 4, Phase::Begin, 7);
+    let mut balanced = false;
+    seat.cancel(2, 8_000, &mut |event| {
+        balanced = matches!(
+            event,
+            Event::Button {
+                down: false,
+                cancelled: true,
+                ..
+            }
+        );
+    });
+    seat.cancel(3, 8_000, &mut drop);
+    seat.cancel(4, 8_000, &mut drop);
+    assert!(balanced && !seat.busy());
+    assert_eq!(seat.stats, before);
+
+    seat.measure(true);
+    seat.motion(1, 9_000, (1., 0.), Motion::Mouse, || (1., 0.));
+    assert_eq!(
+        seat.stats,
+        Stats {
+            motions: before.motions + 1,
+            ..before
         }
-        self.held.retain(|&(_, c)| c != control);
-        Some(self.edge(device, control, false, time_us, true))
-    }
+    );
 }

@@ -1,0 +1,401 @@
+//! A launcher-owned peer can request one monitor grant. Selection, indicator
+//! presentation and delivery to one particular buffer are separate lifetimes.
+
+mod display;
+mod feed;
+pub(super) mod paint;
+mod protocol;
+mod shm;
+
+#[cfg(test)]
+pub(super) mod tests;
+
+use std::io;
+use std::os::unix::net::UnixStream;
+use std::time::{Duration, Instant};
+
+use smithay::output::{Mode, Output};
+use smithay::utils::Transform;
+use wayland_protocols::ext::image_capture_source::v1::server::ext_output_image_capture_source_manager_v1::ExtOutputImageCaptureSourceManagerV1 as Outputs;
+use wayland_protocols::ext::image_copy_capture::v1::server::ext_image_copy_capture_frame_v1::{ExtImageCopyCaptureFrameV1 as Capture, FailureReason};
+use wayland_protocols::ext::image_copy_capture::v1::server::ext_image_copy_capture_manager_v1::ExtImageCopyCaptureManagerV1 as Manager;
+use wayland_protocols::ext::image_copy_capture::v1::server::ext_image_copy_capture_session_v1::ExtImageCopyCaptureSessionV1 as Stream;
+use wayland_server::backend::ObjectId;
+use wayland_server::protocol::{wl_buffer::WlBuffer, wl_output, wl_shm};
+use wayland_server::{Client, Resource};
+
+pub(super) use self::display::Portal;
+pub(super) use self::paint::indicator;
+use self::shm::Size;
+use super::{Session, State, server};
+
+const PERIOD: Duration = Duration::from_nanos(1_000_000_000_u64.div_ceil(15));
+const TIMEOUT: Duration = Duration::from_secs(5);
+
+#[derive(Default)]
+pub(super) struct Cast {
+    peer: Option<display::Peer>,
+    epoch: u64,
+    revision: u64,
+    grant: Option<Grant>,
+    paint: Option<paint::Job>,
+    next: Option<Instant>,
+}
+
+// The same identity must travel with the display plan and its flip. It is
+// constant across requests but never reused for a subsequent approval.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Frame {
+    head: usize,
+    revision: u64,
+}
+
+#[derive(Clone)]
+struct Source {
+    frame: Frame,
+    output: Output,
+    mode: Mode,
+    scale: f64,
+    size: Size,
+}
+
+impl Source {
+    fn current(&self, state: &State) -> bool {
+        state
+            .heads
+            .iter()
+            .any(|head| head.id == self.frame.head && head.output == self.output)
+            && self.output.current_mode() == Some(self.mode)
+            && self.output.current_scale().fractional_scale() == self.scale
+            && self.output.current_transform() == Transform::Normal
+            && state.workspace_status(self.frame.head).is_some()
+    }
+}
+
+struct Grant {
+    source: Source,
+    stream: Stream,
+    cursor: bool,
+    presented: bool,
+    pending: Option<Pending>,
+}
+
+struct Pending {
+    resource: Capture,
+    buffer: WlBuffer,
+    expires: Instant,
+    rendering: bool,
+}
+
+#[derive(Debug)]
+pub(super) struct Ticket {
+    frame: Frame,
+    request: ObjectId,
+    size: Size,
+    cursor: bool,
+}
+
+impl Ticket {
+    pub(super) fn head(&self) -> usize {
+        self.frame.head
+    }
+
+    pub(super) fn size(&self) -> [u32; 2] {
+        self.size.0
+    }
+
+    pub(super) fn cursor(&self) -> bool {
+        self.cursor
+    }
+}
+
+impl Session {
+    /// Admission requires a confirmed desktop, including after a hotplug or
+    /// unlock. This does not authorize starting a broker without opt-in.
+    pub fn portal_ready(&self) -> bool {
+        self.state.portal_ready()
+            && self
+                .native
+                .as_ref()
+                .is_none_or(|native| native.portal_ready())
+    }
+
+    /// A stop can occur while the launcher has not yet handed over the
+    /// socket. Only admit a finished launch in the same interval.
+    pub fn portal_epoch(&self) -> u64 {
+        self.state.cast.epoch
+    }
+
+    pub fn portal_attached(&self) -> bool {
+        self.state.portal_connected()
+    }
+
+    /// Admit only the compositor end of a dedicated socketpair created by
+    /// the trusted desktop launcher. Never transfer an existing public peer.
+    pub fn admit_portal(&mut self, stream: UnixStream) -> io::Result<()> {
+        if self.state.workspaces.is_none() {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
+        self.state.sync_cast();
+        if self.portal_attached() {
+            return Err(io::ErrorKind::AlreadyExists.into());
+        }
+        if !self.portal_ready() {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        if !stream.local_addr()?.is_unnamed() || !stream.peer_addr()?.is_unnamed() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "expected a private portal socketpair",
+            ));
+        }
+        self.server.portal = Some(Portal::new(&mut self.state, stream)?);
+        Ok(())
+    }
+
+    /// Revoke before replacing a child even if its socket is still open.
+    pub fn portal_exited(&mut self) {
+        self.state.stop_sharing();
+        self.server.portal = None;
+    }
+}
+
+impl State {
+    fn portal_ready(&self) -> bool {
+        self.keyboard_active
+            && !self.locked()
+            && !self.heads.is_empty()
+            && self
+                .heads
+                .iter()
+                .all(|head| self.workspace_status(head.id).is_some())
+    }
+
+    fn portal_connected(&self) -> bool {
+        self.cast
+            .peer
+            .as_ref()
+            .is_some_and(display::Peer::connected)
+    }
+
+    fn cast_source(&self, client: &Client, output: &wl_output::WlOutput) -> Option<Source> {
+        if !self
+            .cast
+            .peer
+            .as_ref()
+            .is_some_and(|peer| peer.owns(client))
+            || self.cast.grant.is_some()
+            || !self.keyboard_active
+            || self.locked()
+        {
+            return None;
+        }
+        let live = display::monitor(output)?;
+        let head = self.heads.iter().find(|head| head.output == live)?;
+        self.workspace_status(head.id)?;
+        let mode = head.output.current_mode()?;
+        Some(Source {
+            frame: Frame {
+                head: head.id,
+                revision: self.cast.revision + 1,
+            },
+            output: head.output.clone(),
+            mode,
+            scale: head.output.current_scale().fractional_scale(),
+            size: Size::new(mode.size.w, mode.size.h)?,
+        })
+    }
+
+    fn start_cast(
+        &mut self,
+        client: &Client,
+        source: Option<&Source>,
+        stream: Stream,
+        cursor: bool,
+    ) {
+        let Some(source) = source.filter(|source| {
+            self.cast
+                .peer
+                .as_ref()
+                .is_some_and(|peer| peer.owns(client))
+                && self.cast.grant.is_none()
+                && self.keyboard_active
+                && !self.locked()
+                && source.frame.revision == self.cast.revision + 1
+                && source.current(self)
+        }) else {
+            stream.stopped();
+            return;
+        };
+        // Consume this selection and all competing sources from its interval.
+        self.cast.revision = source.frame.revision;
+        let [width, height] = source.size.0;
+        stream.buffer_size(width, height);
+        stream.shm_format(wl_shm::Format::Xrgb8888);
+        stream.done();
+        self.cast.grant = Some(Grant {
+            source: source.clone(),
+            stream,
+            cursor,
+            presented: false,
+            pending: None,
+        });
+        self.dirty = true;
+    }
+
+    fn end_cast(&mut self) {
+        let Some(grant) = self.cast.grant.take() else {
+            return;
+        };
+        self.cast.paint = None;
+        self.dirty = true;
+        let connected = self.portal_connected();
+        if let Some(pending) = grant.pending {
+            // A disconnected client can leave a live shared memory pool in
+            // another process. Smithay retains that pool with the resource.
+            if pending.buffer.is_alive() || !connected {
+                grant.source.size.write(&pending.buffer, None);
+            }
+            if connected && pending.resource.is_alive() {
+                pending.resource.failed(FailureReason::Stopped);
+            }
+        }
+        if connected && grant.stream.is_alive() {
+            grant.stream.stopped();
+        }
+    }
+
+    // Even an idle peer might have a chooser open. It may not turn a delayed
+    // selection into a new grant after this boundary.
+    pub(super) fn stop_sharing(&mut self) {
+        self.cast.epoch += 1;
+        self.end_cast();
+        if let Some(peer) = self.cast.peer.take() {
+            peer.disconnect();
+        }
+    }
+
+    pub(super) fn sync_cast(&mut self) {
+        if self.cast.peer.is_none() {
+            return;
+        }
+        if !self.portal_ready() || !self.portal_connected() {
+            self.stop_sharing();
+            return;
+        }
+        let Some(grant) = &self.cast.grant else {
+            return;
+        };
+        if !grant.source.current(self)
+            || !grant.stream.is_alive()
+            || grant
+                .pending
+                .as_ref()
+                .is_some_and(|pending| Instant::now() >= pending.expires)
+        {
+            self.stop_sharing();
+            return;
+        }
+        if let Some(pending) = &grant.pending
+            && !pending.buffer.is_alive()
+        {
+            pending.resource.failed(FailureReason::BufferConstraints);
+            self.cast.grant.as_mut().unwrap().pending = None;
+            self.cast.paint = None;
+        }
+    }
+
+    pub(super) fn cast_frame(&self, head: usize) -> Option<Frame> {
+        let grant = self.cast.grant.as_ref()?;
+        let frame = grant.source.frame;
+        (head == frame.head
+            && self.keyboard_active
+            && !self.locked()
+            && grant.stream.is_alive()
+            && grant.source.current(self)
+            && self.portal_connected())
+        .then_some(frame)
+    }
+
+    pub(super) fn cast_presented(&mut self, frame: Frame) {
+        if self.cast_frame(frame.head) == Some(frame) {
+            self.cast.grant.as_mut().unwrap().presented = true;
+        }
+    }
+
+    pub(super) fn cast_deadline(&self) -> Option<Instant> {
+        let grant = self.cast.grant.as_ref()?;
+        let pending = grant.pending.as_ref()?;
+        if grant.presented && !pending.rendering {
+            Some(self.cast.next.unwrap_or(self.started).min(pending.expires))
+        } else {
+            Some(pending.expires)
+        }
+    }
+
+    pub(super) fn next_cast(&mut self) -> Option<Ticket> {
+        self.sync_cast();
+        let grant = self.cast.grant.as_mut()?;
+        let pending = grant.pending.as_mut()?;
+        if !grant.presented
+            || pending.rendering
+            || self.cast.next.is_some_and(|due| Instant::now() < due)
+        {
+            return None;
+        }
+        pending.rendering = true;
+        self.cast.next = Some(Instant::now() + PERIOD);
+        Some(Ticket {
+            frame: grant.source.frame,
+            request: pending.resource.id(),
+            size: grant.source.size,
+            cursor: grant.cursor,
+        })
+    }
+
+    pub(super) fn cast_current(&self, ticket: &Ticket) -> bool {
+        self.cast_frame(ticket.head()) == Some(ticket.frame)
+            && self.cast.grant.as_ref().is_some_and(|grant| {
+                grant.presented
+                    && grant.pending.as_ref().is_some_and(|pending| {
+                        pending.rendering
+                            && pending.resource.id() == ticket.request
+                            && pending.resource.is_alive()
+                            && pending.buffer.is_alive()
+                            && Instant::now() < pending.expires
+                    })
+            })
+    }
+
+    pub(super) fn fail_cast(&mut self, ticket: Ticket) {
+        if self.cast_current(&ticket) {
+            self.end_cast();
+        }
+    }
+
+    pub(super) fn publish_cast(&mut self, ticket: Ticket, bgra: &[u8], presented: Duration) {
+        if !self.cast_current(&ticket) {
+            return;
+        }
+        let grant = self.cast.grant.as_mut().unwrap();
+        let pending = grant.pending.as_ref().unwrap();
+        if !ticket.size.write(&pending.buffer, Some(bgra)) {
+            self.end_cast();
+            return;
+        }
+        let resource = &pending.resource;
+        let [width, height] = ticket.size.0;
+        let seconds = presented.as_secs();
+        resource.transform(wl_output::Transform::Normal);
+        resource.damage(0, 0, width as i32, height as i32);
+        resource.presentation_time(
+            (seconds >> 32) as u32,
+            seconds as u32,
+            presented.subsec_nanos(),
+        );
+        resource.ready();
+        grant.pending = None;
+        self.cast.paint = None;
+        self.cast.next = Some(Instant::now() + PERIOD);
+    }
+}

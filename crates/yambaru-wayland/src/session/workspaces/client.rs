@@ -1,0 +1,531 @@
+use std::time::{Duration, Instant};
+use std::{io, mem};
+
+use smithay::desktop::Window;
+use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
+use smithay::utils::Transform;
+use smithay::wayland::compositor::{send_surface_state, with_states};
+use smithay::wayland::fractional_scale::with_fractional_scale;
+use smithay::wayland::shell::xdg::{SurfaceCachedState, ToplevelSurface};
+use wayland_protocols::xdg::shell::server::xdg_toplevel::State as XdgState;
+use yambaru_core::control::Control;
+use yambaru_core::geometry::Size;
+use yambaru_core::layout::{Expansion, Limits};
+use yambaru_core::presented::{Configures, Error, Surface};
+use yambaru_core::{OutputId, Placement, WindowId, WorkspaceId, scene};
+
+use super::super::buffer;
+use super::super::shell::{key, top};
+use super::rules::Initial;
+use super::{Focus, PlacementEffect, Policy, State, Workspaces, rect};
+
+const LAYOUT_WAIT: Duration = Duration::from_millis(70);
+
+// A dialog and a toplevel have the same wire identity. Only an independent
+// window owns a desktop membership or a per-output presentation history.
+enum Role {
+    Attached(Option<WindowId>, Configures),
+    Member(WindowId, Surface),
+}
+
+pub(super) struct Client {
+    pub window: Window,
+    pub urgent: bool,
+    pub registered: u64,
+    pub(super) origin: Option<(OutputId, WorkspaceId)>,
+    pub(super) initial: Option<Initial>,
+    role: Role,
+    respond: bool,
+}
+
+impl Client {
+    pub(super) fn initial_placement(&self) -> Option<PlacementEffect> {
+        match self.initial {
+            Some(Initial::Applied(effect)) => Some(effect),
+            _ => None,
+        }
+    }
+
+    pub(super) fn committed_size(&self) -> Size {
+        match &self.role {
+            Role::Attached(_, history) => history.committed(),
+            Role::Member(_, surface) => surface.committed(),
+        }
+        .expect("first mapped buffer")
+        .geometry
+        .size
+    }
+
+    pub fn family(&self) -> Option<WindowId> {
+        match self.role {
+            Role::Attached(parent, _) => parent,
+            Role::Member(id, _) => Some(id),
+        }
+    }
+
+    pub fn surface(&self) -> Option<&Surface> {
+        match &self.role {
+            Role::Member(_, surface) => Some(surface),
+            Role::Attached(..) => None,
+        }
+    }
+
+    pub fn surface_mut(&mut self) -> Option<&mut Surface> {
+        match &mut self.role {
+            Role::Member(_, surface) => Some(surface),
+            Role::Attached(..) => None,
+        }
+    }
+
+    pub fn state(&self) -> scene::Client {
+        let limits = with_states(top(&self.window).wl_surface(), |data| {
+            let mut cached = data.cached_state.get::<SurfaceCachedState>();
+            let state = cached.current();
+            let min = state.min_size;
+            let max = state.max_size;
+            let upper = |axis| {
+                if axis == 0 {
+                    i32::MAX as u32
+                } else {
+                    axis as u32
+                }
+            };
+            let min = Size::new(min.w.max(1) as u32, min.h.max(1) as u32).unwrap();
+            let max = Size::new(upper(max.w), upper(max.h)).unwrap();
+            Limits::new(min, max).unwrap_or_default()
+        });
+        scene::Client {
+            geometry: self
+                .surface()
+                .and_then(Surface::committed)
+                .map(|commit| commit.geometry),
+            limits,
+        }
+    }
+
+    fn configure(&mut self, control: &Control, now: Duration) -> Result<(), Error> {
+        let top = top(&self.window);
+        if let Role::Member(_, surface) = &mut self.role
+            && surface
+                .sync_with(control, now, |feedback| {
+                    top.with_pending_state(|state| {
+                        state.size = Some(
+                            (feedback.size.width() as i32, feedback.size.height() as i32).into(),
+                        );
+                    });
+                    top.send_configure().into()
+                })?
+                .is_some()
+        {
+            self.respond = false;
+            return Ok(());
+        }
+        // Initial dialogs and offscreen windows still require an initial
+        // configure. Activation-only serials also participate in XDG ack order.
+        if self.respond || top.has_pending_changes() {
+            let send = || top.send_configure().into();
+            match &mut self.role {
+                Role::Attached(_, history) => history.configure_with(now, send)?,
+                Role::Member(_, surface) => surface.configure_with(now, send)?,
+            };
+            self.respond = false;
+        }
+        Ok(())
+    }
+}
+
+impl State {
+    // The outgoing membership was pruned. Its successor isn't visible yet,
+    // and a client on another head isn't a substitute for that receipt.
+    pub(in crate::session) fn focus_after_prune(&mut self, workspace: WorkspaceId, live: bool) {
+        let lab = self.workspaces.as_mut().unwrap();
+        let pending = lab.pending_focus.take();
+        let reveal = lab.reveal.take();
+        let follow = lab.follow.take();
+        if live {
+            self.focus(None);
+        } else {
+            // During disconnect, leave would reference a clientless surface.
+            lab.keyboard_output = None;
+            lab.focus_revision += 1;
+        }
+        let lab = self.workspaces.as_mut().unwrap();
+        lab.reveal = reveal;
+        lab.follow = follow;
+        lab.pending_focus = if pending.is_none() && lab.reveal.is_none() && lab.follow.is_none() {
+            lab.scene
+                .desktop()
+                .output(workspace)
+                .map(|output| Focus::Pruned(output, workspace))
+        } else {
+            pending
+        };
+    }
+}
+
+impl Workspaces {
+    pub(in crate::session) fn register(&mut self, window: &Window) {
+        let origin = if self.policy == Policy::Desktop {
+            self.placement_origin()
+        } else {
+            None
+        };
+        self.clients.entry(key(window)).or_insert_with(|| Client {
+            window: window.clone(),
+            registered: self.focus_revision,
+            origin,
+            initial: None,
+            urgent: false,
+            role: Role::Attached(None, Configures::default()),
+            respond: false,
+        });
+    }
+
+    pub(in crate::session) fn close(&mut self, window: &Window) -> Option<WorkspaceId> {
+        self.background.withdraw(key(window));
+        self.activation.revoke(top(window).wl_surface());
+        if matches!(&self.pending_focus, Some(Focus::Window(pending)) if pending == window) {
+            self.pending_focus = None;
+        }
+        let Role::Member(id, _) = self.clients.remove(&key(window))?.role else {
+            return None;
+        };
+        self.members.remove(&id);
+        let owner = self.scene.control().owner(id).filter(|target| {
+            self.keyboard_output == Some(target.output)
+                && self.scene.desktop().active(target.output) == Some(target.placement.workspace)
+        });
+        let recovering = match self.pending_focus {
+            Some(Focus::Pruned(output, workspace)) => {
+                self.scene.desktop().active(output) == Some(workspace)
+                    && self.keyboard_output.is_none()
+                    && self.reveal.is_none()
+                    && self.follow.is_none()
+            }
+            _ => false,
+        };
+        self.scene.desktop_mut().close(id).expect("live membership");
+        let desktop = self.scene.desktop();
+        match self.pending_focus {
+            Some(Focus::Workspace(output, workspace))
+                if desktop.output(workspace) != Some(output) =>
+            {
+                self.pending_focus = None;
+            }
+            Some(Focus::Pruned(output, workspace))
+                if !recovering || desktop.active(output) != Some(workspace) =>
+            {
+                // The last member of the successor can disappear in the
+                // same disconnect. A queued frame for it cannot grant focus.
+                self.focus_revision += 1;
+                self.pending_focus = if recovering && desktop.output(workspace).is_none() {
+                    desktop
+                        .active(output)
+                        .map(|next| Focus::Pruned(output, next))
+                } else {
+                    None
+                };
+            }
+            _ => {}
+        }
+        let owner = owner?;
+        let shown = self.displayed.get(&owner.output)?;
+        let next = desktop.active(owner.output)?;
+        (shown.workspace == owner.placement.workspace
+            && shown.preview.is_none()
+            && !shown.targets.is_passive()
+            && next != shown.workspace)
+            .then_some(next)
+    }
+
+    // Before the initial role commit no configure may be sent. Thereafter
+    // even redundant or denied requests need a serial in the ACK history.
+    pub(in crate::session) fn respond(&mut self, surface: &ToplevelSurface) -> Option<WindowId> {
+        let client = self
+            .clients
+            .values_mut()
+            .find(|client| top(&client.window) == surface)?;
+        client.respond = true;
+        match client.role {
+            Role::Member(id, _) => Some(id),
+            Role::Attached(..) => None,
+        }
+    }
+
+    pub(in crate::session) fn expand(
+        &mut self,
+        surface: &ToplevelSurface,
+        kind: Expansion,
+        set: bool,
+    ) {
+        let Some(window) = self.respond(surface) else {
+            return;
+        };
+        let Some(owner) = self.scene.control().owner(window) else {
+            return;
+        };
+        let workspace = owner.placement.workspace;
+        if !self.scene.desktop().is_visible(owner.placement)
+            || self.scene.desktop().output(workspace) != Some(owner.output)
+        {
+            return;
+        }
+        let layout = self.scene.layout_mut(workspace).expect("owner workspace");
+        let current = layout.expansion();
+        let maximized = Some((window, Expansion::Maximized));
+        let fullscreen = Some((window, Expansion::Fullscreen));
+        match (kind, set) {
+            (Expansion::Maximized, _) if current == fullscreen => {
+                if set {
+                    self.restore.insert(workspace, window);
+                } else {
+                    self.restore.remove(&workspace);
+                }
+            }
+            (Expansion::Fullscreen, true) if current != fullscreen => {
+                if current == maximized {
+                    self.restore.insert(workspace, window);
+                } else {
+                    self.restore.remove(&workspace);
+                }
+                layout.expand(fullscreen);
+            }
+            (Expansion::Fullscreen, false) if current == fullscreen => {
+                let restore = self.restore.remove(&workspace) == Some(window);
+                layout.expand(if restore { maximized } else { None });
+            }
+            (Expansion::Maximized, true) => {
+                layout.expand(maximized);
+            }
+            (Expansion::Maximized, false) if current == maximized => {
+                layout.expand(None);
+            }
+            _ => {}
+        }
+    }
+
+    pub(in crate::session) fn ack(&mut self, surface: &WlSurface, serial: u32) -> bool {
+        let Some(client) = self
+            .clients
+            .values_mut()
+            .find(|client| top(&client.window).wl_surface() == surface)
+        else {
+            return false;
+        };
+        match &mut client.role {
+            Role::Attached(_, history) => history.ack(serial).is_ok(),
+            Role::Member(id, surface) => surface.ack(*id, serial).is_ok(),
+        }
+    }
+
+    pub(in crate::session) fn commit(&mut self, window: &Window) {
+        let geometry = rect(buffer::projected_geometry(window));
+        let client = self.clients.get_mut(&key(window)).expect("configured role");
+        let committed = match &mut client.role {
+            Role::Attached(_, history) => {
+                let next = history.committed().map_or(1, |commit| commit.id + 1);
+                history.commit(next, geometry)
+            }
+            Role::Member(id, surface) => {
+                let next = surface.committed().map_or(1, |commit| commit.id + 1);
+                surface.commit(*id, next, geometry)
+            }
+        };
+        committed.expect("attach requires an acknowledged configure");
+        self.background.applied(window);
+    }
+
+    pub(in crate::session) fn subsurface_changed(&mut self, window: &Window) {
+        let Some(client) = self.clients.get_mut(&key(window)) else {
+            return;
+        };
+        if with_states(top(window).wl_surface(), buffer::projected_view).is_none()
+            || buffer::has_explicit_geometry(window)
+        {
+            return;
+        }
+        let geometry = rect(buffer::projected_geometry(window));
+        match &mut client.role {
+            Role::Attached(_, history) => history.update_geometry(geometry),
+            Role::Member(id, surface) => surface
+                .update_geometry(*id, geometry)
+                .expect("live generation"),
+        };
+    }
+
+    pub(super) fn membership(&mut self) -> io::Result<()> {
+        // Promote and demote first. A parent can itself be reparented in the
+        // same dispatch, so resolve ancestry only once memberships are final.
+        let mut waiting = Vec::new();
+        for (&key, client) in &mut self.clients {
+            let top = top(&client.window);
+            let parent = top.parent();
+            if parent.is_some() {
+                client.initial = None;
+            }
+            match (&mut client.role, parent) {
+                (Role::Attached(_, history), None) => {
+                    let desktop = self.scene.desktop_mut();
+                    // An app launch does not reserve a destination. Choose
+                    // from the live presentations when membership is formed.
+                    let workspace = match self.policy {
+                        Policy::Desktop => {
+                            let confirmed = |output| {
+                                let shown = self.displayed.get(&output)?;
+                                let active = desktop.active(output)?;
+                                (shown.workspace == active
+                                    && shown.preview.is_none()
+                                    && !shown.targets.is_passive())
+                                .then_some(active)
+                            };
+                            self.keyboard_output
+                                .and_then(confirmed)
+                                .or_else(|| self.displayed.keys().copied().find_map(confirmed))
+                                .or_else(|| {
+                                    self.heads.values().find_map(|(id, _)| desktop.active(*id))
+                                })
+                        }
+                        Policy::Lab => self
+                            .heads
+                            .get(&self.open_on)
+                            .or_else(|| self.heads.values().next())
+                            .and_then(|(output, _)| desktop.active(*output))
+                            .or_else(|| desktop.workspaces().next()),
+                    };
+                    let Some(workspace) = workspace else {
+                        // Native clients can connect before the first head.
+                        // Keep their configure and actual commit history until
+                        // there is a real workspace to own the membership.
+                        continue;
+                    };
+                    let window = desktop.open(workspace).map_err(io::Error::other)?;
+                    self.members.insert(window, key);
+                    client.role =
+                        Role::Member(window, mem::take(history).into_surface(window, LAYOUT_WAIT));
+                    if client.registered == self.focus_revision
+                        && self.scene.control().grab().is_none()
+                        && !self.navigation.active()
+                        && self.pending_focus.is_none()
+                    {
+                        self.scene
+                            .focus(Placement { window, workspace })
+                            .map_err(io::Error::other)?;
+                    }
+                }
+                (Role::Member(id, _), Some(_)) => {
+                    self.scene
+                        .desktop_mut()
+                        .close(*id)
+                        .map_err(io::Error::other)?;
+                    self.members.remove(id);
+                    let Role::Member(_, surface) = mem::replace(
+                        &mut client.role,
+                        Role::Attached(None, Configures::default()),
+                    ) else {
+                        unreachable!()
+                    };
+                    client.role = Role::Attached(None, surface.into_configures());
+                    client.urgent = false;
+                    top.with_pending_state(|state| state.size = None);
+                }
+                _ => {}
+            }
+            if let Some(Initial::Waiting(_)) = client.initial
+                && !self.heads.is_empty()
+                && let Role::Member(id, _) = client.role
+            {
+                waiting.push(id);
+            }
+        }
+        for id in waiting {
+            let client = self.clients.get_mut(&self.members[&id]).unwrap();
+            let Some(Initial::Waiting(decision)) = client.initial.take() else {
+                unreachable!()
+            };
+            // Applying a headless map cannot revive its original focus grant.
+            let _ = self.place_initial(id, decision);
+        }
+        let mut ancestry = Vec::new();
+        for (&key, client) in &self.clients {
+            if let Role::Attached(..) = client.role {
+                let mut ancestor = client;
+                while let Some(parent) = top(&ancestor.window).parent() {
+                    ancestor = self
+                        .clients
+                        .values()
+                        .find(|c| top(&c.window).wl_surface() == &parent)
+                        .expect("mapped parent");
+                }
+                ancestry.push((key, ancestor.family()));
+            }
+        }
+        for (key, id) in ancestry {
+            if let Role::Attached(parent, _) = &mut self.clients.get_mut(&key).unwrap().role {
+                *parent = id;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn configure(&mut self, started: Instant) -> io::Result<()> {
+        let now = started.elapsed();
+        let control = self.scene.control();
+        self.restore.retain(|workspace, window| {
+            self.scene
+                .layout(*workspace)
+                .and_then(|layout| layout.expansion())
+                == Some((*window, Expansion::Fullscreen))
+        });
+        self.waiting.clear();
+        for client in self.clients.values_mut() {
+            let expansion = match client.role {
+                Role::Attached(..) => None,
+                Role::Member(window, _) => control
+                    .owner(window)
+                    .and_then(|owner| self.scene.layout(owner.placement.workspace)?.expansion())
+                    .and_then(|(id, kind)| (id == window).then_some(kind)),
+            };
+            top(&client.window).with_pending_state(|state| {
+                for (kind, bit) in [
+                    (Expansion::Maximized, XdgState::Maximized),
+                    (Expansion::Fullscreen, XdgState::Fullscreen),
+                ] {
+                    if expansion == Some(kind) {
+                        state.states.set(bit);
+                    } else {
+                        state.states.unset(bit);
+                    }
+                }
+            });
+            if let Some(feedback) = client.family().and_then(|id| control.feedback(id)) {
+                let units = feedback.scale.units();
+                client.window.with_surfaces(|surface, data| {
+                    send_surface_state(
+                        surface,
+                        data,
+                        units.div_ceil(120) as i32,
+                        Transform::Normal,
+                    );
+                    with_fractional_scale(data, |state| {
+                        state.set_preferred_scale(f64::from(units) / 120.)
+                    });
+                });
+            }
+            match client.configure(control, now) {
+                Ok(()) | Err(Error::Backpressure) => {}
+                Err(error) => return Err(io::Error::other(error)),
+            }
+            if let Role::Member(window, surface) = &mut client.role
+                && surface.committed().is_some()
+                && surface.waiting(now)
+            {
+                self.waiting.push(*window);
+                // The cap belongs to the pending multi-head frame. A later
+                // resize, even on another output, cannot renew its budget.
+                let deadline = started + surface.requested().expect("waiting for request").deadline;
+                self.cap = Some(self.cap.map_or(deadline, |prior| prior.min(deadline)));
+            }
+        }
+        Ok(())
+    }
+}

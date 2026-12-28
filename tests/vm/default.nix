@@ -2,11 +2,32 @@
   pkgs,
   libinput,
   yambaru,
-  native ? false,
+  desktop ? false,
+  sessionModule ? null,
+  sessionTest ? null,
+  sessionName ? "yambaru-session-vm",
+  lock ? false,
+  sessionLog ? true,
+  native ? desktop,
+  navigation ? false,
+  devices ? false,
   clients ? null,
-  compare ? native,
+  compare ? native && !navigation && !devices && !desktop,
 }:
 let
+  workspaces = navigation || devices || desktop;
+  installed = sessionTest != null;
+  # Never export a PAM test log, even if a caller requests session diagnostics.
+  publishLog = sessionLog && !lock;
+  test =
+    if desktop then
+      "desktop"
+    else if devices then
+      "peripherals"
+    else if navigation then
+      "navigation"
+    else
+      "native";
   checkInput = pkgs.writers.writePython3Bin "check-input" {
     libraries = [ pkgs.python3Packages.evdev ];
   } ./devices.py;
@@ -26,15 +47,42 @@ let
         $CC -Wall -Werror ${./observe.c} -o $out/bin/${name} $(pkg-config --cflags --libs libinput)
       '';
   compareInput = pkgs.writeShellScriptBin "compare-input" ''
-    export PATH=${pkgs.lib.makeBinPath [
-      (observer "stock" pkgs.libinput)
-      (observer "patched" libinput)
-    ]}:$PATH
+    export PATH=${
+      pkgs.lib.makeBinPath [
+        (observer "stock" pkgs.libinput)
+        (observer "patched" libinput)
+      ]
+    }:$PATH
     exec ${python}/bin/python -u ${./.}/pad.py
   '';
-  nativeInput = pkgs.writeShellScriptBin "check-native" ''
-    exec ${python}/bin/python -u ${./.}/native.py
-  '';
+  controller =
+    if installed then
+      "PYTHONPATH=${./.}:${../session} exec ${python}/bin/python -u ${sessionTest}"
+    else
+      "exec ${python}/bin/python -u ${./.}/${test}.py";
+  nativeInput = pkgs.writeShellScriptBin "check-native" (
+    pkgs.lib.optionalString lock ''
+      export PATH=${pkgs.shadow}/bin:$PATH
+    ''
+    + controller
+  );
+  launcher =
+    if desktop then
+      "${python}/bin/python -u ${./.}/desktop.py --login "
+    else
+      pkgs.lib.optionalString devices "${python}/bin/python -u ${./.}/launch.py ";
+  launch =
+    if installed then
+      ''${controller} --login "$connector"''
+    else
+      ''
+        cp "$XDG_RUNTIME_DIR/output.toml" "$XDG_RUNTIME_DIR/pads.toml"
+        ${pkgs.lib.optionalString (navigation || devices) "export YAMBARU_WORKSPACES_VKMS=1"}
+        exec ${launcher}${yambaru}/bin/yambaru --native --drm-driver vkms --socket yambaru-0 \
+          --config "$XDG_RUNTIME_DIR/pads.toml" ${
+            pkgs.lib.optionalString (!workspaces) ''--export-sdr "$connector"''
+          }
+      '';
   login = {
     users.users.pilot = {
       isNormalUser = true;
@@ -56,38 +104,73 @@ let
         exec > "$XDG_RUNTIME_DIR/yambaru.log" 2>&1
         echo $$ > "$XDG_RUNTIME_DIR/yambaru.pid"
         export LIBSEAT_BACKEND=logind WAYLAND_DISPLAY=yambaru-0
-        printf 'version = 1\n[outputs."%s"]\nmode = "hdr"\nwhite_nits = 203\n' "$connector" \
+        printf 'version = 1\n[outputs."%s"]\nmode = "${
+          if desktop then "sdr" else "hdr"
+        }"\nwhite_nits = 203\n' "$connector" \
           > "$XDG_RUNTIME_DIR/output.toml"
-        cp "$XDG_RUNTIME_DIR/output.toml" "$XDG_RUNTIME_DIR/pads.toml"
-        exec ${yambaru}/bin/yambaru --native --drm-driver vkms --socket yambaru-0 \
-          --config "$XDG_RUNTIME_DIR/pads.toml" --export-sdr "$connector"
+        ${launch}
       fi
     '';
   };
 in
-assert !native || (clients != null && compare);
+assert installed == (sessionModule != null);
+assert !installed || desktop;
+assert !lock || (native && installed);
+assert !desktop || (!navigation && !devices && !compare);
+assert !devices || (!navigation && !compare);
+assert !workspaces || native;
+assert !native || (clients != null && (compare || workspaces));
 pkgs.testers.runNixOSTest {
-  name = "yambaru-vm";
+  name =
+    if installed then
+      sessionName
+    else if desktop then
+      "yambaru-desktop-vm"
+    else if devices then
+      "yambaru-devices-vm"
+    else if navigation then
+      "yambaru-navigation-vm"
+    else
+      "yambaru-vm";
 
   nodes.machine = {
-    imports = pkgs.lib.optional compare login;
+    imports =
+      pkgs.lib.optional (compare || workspaces) login ++ pkgs.lib.optional installed sessionModule;
+    # Keep the disposable seat awake while libinput handles the real lid switch.
+    services.logind.settings.Login = pkgs.lib.optionalAttrs devices {
+      HandleLidSwitch = "ignore";
+    };
     boot.kernelModules = [ "vkms" ];
     hardware.uinput.enable = true;
+    # Only the installed compositor package supplies the desktop's terminal.
+    fonts = pkgs.lib.optionalAttrs desktop {
+      fontconfig.enable = true;
+      packages = [ pkgs.dejavu_fonts ];
+    };
 
-    environment.systemPackages = [
-      yambaru
-      libinput.bin
-      checkInput
-    ] ++ pkgs.lib.optional compare compareInput ++ pkgs.lib.optionals native [
-      clients
-      nativeInput
-      pkgs.kbd
-    ];
+    # The installed session must get the daemon and CLI from the module.
+    environment.systemPackages =
+      pkgs.lib.optional (!installed) yambaru
+      ++ [
+        libinput.bin
+        checkInput
+      ]
+      ++ pkgs.lib.optional compare compareInput
+      ++ pkgs.lib.optional (navigation || desktop) (observer "stock" pkgs.libinput)
+      ++ pkgs.lib.optionals native [
+        clients
+        nativeInput
+        pkgs.kbd
+      ];
 
     # Leave device classification to udev's input_id builtin.
     services.udev.extraRules = ''
       SUBSYSTEM=="input", KERNEL=="event*", ATTRS{name}=="Yambaru Touchpad", ENV{ID_INTEGRATION}="internal"
       SUBSYSTEM=="input", KERNEL=="event*", ATTRS{name}=="Yambaru External Touchpad", ENV{ID_INTEGRATION}="external"
+    ''
+    + pkgs.lib.optionalString devices ''
+      SUBSYSTEM=="input", KERNEL=="event*", ATTRS{name}=="Yambaru Internal Keyboard", ENV{ID_INTEGRATION}="internal"
+      SUBSYSTEM=="input", KERNEL=="event*", ATTRS{name}=="Yambaru USB Keyboard", ENV{ID_INTEGRATION}="external"
     '';
   };
 
@@ -96,15 +179,22 @@ pkgs.testers.runNixOSTest {
 
     machine.wait_for_unit("multi-user.target")
     print(machine.succeed("check-input", timeout=timedelta(seconds=30)))
-  '' + pkgs.lib.optionalString compare ''
+  ''
+  + pkgs.lib.optionalString (compare || workspaces) ''
     machine.wait_for_file("/run/user/1000/tty-session", timeout=timedelta(seconds=30))
     machine.succeed(
         'test "$(loginctl show-seat seat0 -p ActiveSession --value)" = '
         '"$(cat /run/user/1000/tty-session)"'
     )
+  ''
+  + pkgs.lib.optionalString compare ''
     print(machine.succeed("compare-input", timeout=timedelta(seconds=30)))
     machine.succeed("udevadm settle --timeout=10")
-  '' + pkgs.lib.optionalString native ''
+  ''
+  + pkgs.lib.optionalString (native && !publishLog) ''
+    print(machine.succeed("check-native", timeout=timedelta(seconds=90)))
+  ''
+  + pkgs.lib.optionalString (native && publishLog) ''
     try:
         print(machine.succeed("check-native", timeout=timedelta(seconds=90)))
     finally:

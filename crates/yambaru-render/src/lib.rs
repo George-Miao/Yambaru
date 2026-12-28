@@ -13,9 +13,11 @@ mod pipeline;
 mod readback;
 mod record;
 mod scene;
+mod window;
 
 pub use device::DrmNode;
 pub use dmabuf::{CopyJob, Pixels};
-pub use frame::{Frame, Renderer, Timings};
+pub use frame::{Frame, History, Renderer, Timings};
 pub use image::Texture;
 pub use scene::{Draw, Error, Format, Layout, Plan, Target, Transform};
+pub use window::{Damage, Window, WindowScene};

@@ -13,6 +13,20 @@ fn main() {
         include_str!("src/blur.wgsl"),
     ]
     .join("\n");
+    emit(source, "compose.spv");
+    println!("cargo:rerun-if-changed=src/window.wgsl");
+    println!("cargo:rerun-if-changed=src/effects/identity.wgsl");
+    emit(
+        [
+            include_str!("src/effects/identity.wgsl"),
+            include_str!("src/window.wgsl"),
+        ]
+        .join("\n"),
+        "window.spv",
+    );
+}
+
+fn emit(source: String, name: &str) {
     let module = naga::front::wgsl::parse_str(&source)
         .unwrap_or_else(|err| panic!("{}", err.emit_to_string(&source)));
     let info = Validator::new(ValidationFlags::all(), Capabilities::IMMEDIATES)
@@ -22,5 +36,5 @@ fn main() {
         .expect("composition module must lower to SPIR-V");
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     let bytes: Vec<_> = words.into_iter().flat_map(u32::to_le_bytes).collect();
-    fs::write(out.join("compose.spv"), bytes).expect("write composition module");
+    fs::write(out.join(name), bytes).expect("write composition module");
 }

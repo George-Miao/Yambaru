@@ -1,0 +1,300 @@
+//! Project desktop membership through persistent workspace layouts to control.
+//! The session supplies logical output bounds and effective client geometry;
+//! it keeps each surface's configure and presentation history across solves.
+
+mod focus;
+
+use std::collections::BTreeMap;
+use std::fmt;
+
+pub use focus::{Neighbor, Reveal};
+
+use crate::control::{Change, ColorKey, Content, Control, GrabId, Target, View};
+use crate::geometry::{Rect, Scale};
+use crate::layout::{CoordinateOverflow, Layout, Limits, Plan};
+use crate::presented::Fit;
+use crate::{Desktop, Error, OutputId, Placement, WindowId, WorkspaceId};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Output {
+    /// Full logical bounds. The workspace's reservations reduce its work area.
+    pub area: Rect,
+    pub scale: Scale,
+    pub color: ColorKey,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Client {
+    /// Effective committed window geometry, not the last requested size.
+    /// None reserves a slot for the initial configure without mapping it.
+    pub geometry: Option<Rect>,
+    pub limits: Limits,
+}
+
+/// No partial scene is published on overflow. Dispatch these withdrawals and
+/// cancellations just as for a successful solve before handling the error.
+#[derive(Debug)]
+pub struct SolveError {
+    pub source: CoordinateOverflow,
+    pub changes: Vec<Change>,
+}
+
+impl fmt::Display for SolveError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.source.fmt(f)
+    }
+}
+
+impl std::error::Error for SolveError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.source)
+    }
+}
+
+#[derive(Debug, Default)]
+struct WorkspaceLayout {
+    layout: Layout,
+    last_join: u64,
+}
+
+#[derive(Debug)]
+pub struct Scene {
+    desktop: Desktop,
+    layouts: BTreeMap<WorkspaceId, WorkspaceLayout>,
+    control: Control,
+    revealing: Option<Reveal>,
+    order: Vec<Target>,
+}
+
+impl Scene {
+    pub fn new(epoch: u64) -> Self {
+        Self {
+            desktop: Desktop::new(epoch),
+            layouts: BTreeMap::new(),
+            control: Control::default(),
+            revealing: None,
+            order: Vec::new(),
+        }
+    }
+
+    pub fn desktop(&self) -> &Desktop {
+        &self.desktop
+    }
+
+    /// Solve after a desktop change before routing input or drawing.
+    pub fn desktop_mut(&mut self) -> &mut Desktop {
+        &mut self.desktop
+    }
+
+    pub fn control(&self) -> &Control {
+        &self.control
+    }
+
+    /// Route hits and transfers here. `solve` owns scene reconciliation.
+    pub fn control_mut(&mut self) -> &mut Control {
+        &mut self.control
+    }
+
+    /// A pan is anchored even on an empty workspace. Never attach it to a
+    /// client that merely happened to be under the pointer on press.
+    pub fn begin_pan(&mut self, output: OutputId) -> Option<GrabId> {
+        self.control.begin_pan(&self.desktop, output)
+    }
+
+    /// Last materialized layout, including workspaces with no current host.
+    pub fn layout(&self, workspace: WorkspaceId) -> Option<&Layout> {
+        self.desktop.affinity(workspace)?;
+        Some(&self.layouts.get(&workspace)?.layout)
+    }
+
+    /// Edit the mode, groups, sizing, floats or pan, even immediately after
+    /// opening a window. Desktop membership and client limits remain
+    /// authoritative.
+    pub fn layout_mut(&mut self, workspace: WorkspaceId) -> Option<&mut Layout> {
+        self.desktop.affinity(workspace)?;
+        let state = self.layouts.entry(workspace).or_default();
+        state.sync_members(&self.desktop, workspace);
+        Some(&mut state.layout)
+    }
+
+    /// Remember local focus and reveal the placement in the current layout.
+    /// This neither switches the active workspace nor transfers client input.
+    pub fn focus(&mut self, placement: Placement) -> Result<(), Error> {
+        self.desktop.focus(placement)?;
+        if self
+            .revealing
+            .as_ref()
+            .is_some_and(|r| r.workspace() == placement.workspace)
+        {
+            self.revealing = None;
+        }
+        self.layout_mut(placement.workspace)
+            .expect("focused workspace is live")
+            .focus(placement.window);
+        Ok(())
+    }
+
+    /// Mapped views in paint order. Reverse for hit testing against presented
+    /// transforms; a slot or a clip alone is not proof of a client hit.
+    pub fn views(&self, output: OutputId) -> impl DoubleEndedIterator<Item = View> + '_ {
+        self.order
+            .iter()
+            .filter(move |target| target.output == output)
+            .filter_map(|&target| self.control.view(target))
+    }
+
+    /// Passive paint order for a workspace on this output generation. Call
+    /// after `solve` has materialized membership. `None` rejects a stale host
+    /// or unsynchronized join; an empty workspace returns `Some(Vec::new())`.
+    ///
+    /// `pan` is a cumulative logical displacement from the canonical strip,
+    /// not an increment on the preceding preview. Dropping a preview cancels
+    /// it. Its views do not establish input, feedback or presentation rights.
+    pub fn preview(
+        &self,
+        output: OutputId,
+        workspace: WorkspaceId,
+        head: Output,
+        pan: Option<i32>,
+        mut client: impl FnMut(WindowId) -> Client,
+    ) -> Result<Option<Vec<View>>, CoordinateOverflow> {
+        let desktop = &self.desktop;
+        if desktop.output(workspace) != Some(output) {
+            return Ok(None);
+        }
+        let mut eligible = desktop.eligible(workspace).peekable();
+        if eligible.peek().is_none() {
+            return Ok(Some(Vec::new()));
+        }
+        let Some(state) = self.layouts.get(&workspace) else {
+            return Ok(None);
+        };
+        if state.last_join != desktop.last_join(workspace) {
+            return Ok(None);
+        }
+        let clients: BTreeMap<_, _> = eligible.map(|id| (id, client(id))).collect();
+        let projection = state
+            .layout
+            .project(head.area, pan, |id, _| clients.get(&id).map(|c| c.limits))?;
+        let views = project_views(projection.plan, workspace, output, head, &clients)
+            .filter(|view| view.content == Content::Mapped)
+            .collect();
+        Ok(Some(views))
+    }
+
+    /// Reconcile one complete scene, including when no outputs remain. Supply
+    /// current data by live generation. Shared clients are sampled once, so
+    /// every placement fits the same commit. Publish changes before sending
+    /// new configures or submitting frames. An overflow publishes no views.
+    pub fn solve(
+        &mut self,
+        mut output: impl FnMut(OutputId) -> Output,
+        mut client: impl FnMut(WindowId) -> Client,
+    ) -> Result<Vec<Change>, SolveError> {
+        let desktop = &self.desktop;
+        self.layouts.retain(|&id, _| desktop.affinity(id).is_some());
+        let mut clients = BTreeMap::new();
+        let mut views = Vec::new();
+        for workspace in desktop.workspaces() {
+            let state = self.layouts.entry(workspace).or_default();
+            state.sync_members(desktop, workspace);
+            let layout = &mut state.layout;
+            let Some(first) = desktop.eligible(workspace).next() else {
+                continue;
+            };
+            if !desktop.is_visible(Placement {
+                window: first,
+                workspace,
+            }) {
+                continue;
+            }
+            let id = desktop
+                .output(workspace)
+                .expect("visible workspace has a host");
+            let head = output(id);
+            for window in desktop.eligible(workspace) {
+                let state = clients.entry(window).or_insert_with(|| client(window));
+                layout
+                    .placement_mut(window)
+                    .expect("member has a slot")
+                    .limits = state.limits;
+            }
+            let plan = layout.solve(head.area).map_err(|source| {
+                self.order.clear();
+                self.revealing = None;
+                SolveError {
+                    source,
+                    changes: self.control.withdraw(desktop),
+                }
+            })?;
+            views.extend(project_views(plan, workspace, id, head, &clients));
+        }
+        self.order.clear();
+        self.order.extend(
+            views
+                .iter()
+                .filter(|v| v.content == Content::Mapped)
+                .map(|v| v.target),
+        );
+        let changes = self.control.reconcile_scene(desktop, views);
+        self.retain_reveal(&clients);
+        Ok(changes)
+    }
+}
+
+fn project_views(
+    plan: Plan,
+    workspace: WorkspaceId,
+    output: OutputId,
+    head: Output,
+    clients: &BTreeMap<WindowId, Client>,
+) -> impl Iterator<Item = View> {
+    plan.slots.into_iter().filter_map(move |slot| {
+        let clip = slot.clip?;
+        let content = match clients[&slot.window].geometry {
+            None => Content::Provisional,
+            Some(geometry) => {
+                Fit::new(geometry, slot.rect, clip)?;
+                Content::Mapped
+            }
+        };
+        Some(View {
+            target: Target {
+                placement: Placement {
+                    window: slot.window,
+                    workspace,
+                },
+                output,
+            },
+            slot: slot.rect,
+            clip,
+            scale: head.scale,
+            color: head.color,
+            content,
+        })
+    })
+}
+
+impl WorkspaceLayout {
+    fn sync_members(&mut self, desktop: &Desktop, workspace: WorkspaceId) {
+        // Existence alone cannot distinguish a surviving placement from a new
+        // one that reused its pair of IDs since we last looked.
+        self.layout.retain(|window| {
+            desktop
+                .joined(Placement { window, workspace })
+                .is_some_and(|joined| joined <= self.last_join)
+        });
+        self.last_join = desktop.last_join(workspace);
+        // Eligibility is a filtered subsequence of the membership order. Keep
+        // suppressed tiles in both layout orders without projecting them.
+        let mut eligible = desktop.eligible(workspace).peekable();
+        for window in desktop.members(workspace) {
+            self.layout.insert(window, Limits::default());
+            let tile = self
+                .layout
+                .placement_mut(window)
+                .expect("inserted placement");
+            tile.visible = eligible.next_if_eq(&window).is_some();
+        }
+    }
+}

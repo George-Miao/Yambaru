@@ -4,6 +4,7 @@
 //! earlier history when the reader falls behind.
 
 mod client;
+pub mod desktop;
 mod endpoint;
 pub mod native;
 mod protocol;
@@ -14,4 +15,4 @@ pub use client::Client;
 pub use endpoint::socket_path;
 pub use protocol::{Change, Command, Failure, Outcome, Reply, Request, Snapshot, Source, VERSION};
 pub use server::Server;
-pub use session::{Handle, Stats};
+pub use session::{Handle, Reload, Stats};

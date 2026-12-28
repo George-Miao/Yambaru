@@ -1,10 +1,13 @@
 use std::io;
+use std::rc::Rc;
+use std::time::Instant;
 
+pub(super) use outputs::Retired;
 use smithay::backend::renderer::element::surface::{
     WaylandSurfaceRenderElement, render_elements_from_surface_tree,
 };
 use smithay::backend::renderer::element::{Element, Id, Kind};
-use smithay::backend::renderer::pixman::{PixmanError, PixmanRenderer};
+use smithay::backend::renderer::pixman::{PixmanError, PixmanFrame, PixmanRenderer};
 use smithay::backend::renderer::utils::draw_render_elements;
 use smithay::backend::renderer::{Bind, Color32F, Frame, Renderer};
 use smithay::desktop::utils::send_frames_surface_tree;
@@ -16,16 +19,43 @@ use smithay::utils::{Logical, Physical, Point, Rectangle, Transform};
 use smithay::wayland::compositor::{send_surface_state, with_states};
 use smithay::wayland::fractional_scale::with_fractional_scale;
 
-use super::State;
 use super::scene::Layer;
+use super::{State, cast, layer};
+
+mod outputs;
 
 pub(super) struct DrawnOverlays {
     elements: [Vec<WaylandSurfaceRenderElement<PixmanRenderer>>; 2],
     clip: Rectangle<i32, Physical>,
     scale: f64,
+    cross: Option<Point<i32, Physical>>,
 }
 
 impl DrawnOverlays {
+    // Repeat only the cursor that participated in this exact display draw,
+    // never the drag icon or a later cursor commit.
+    pub(super) fn paint_cursor(
+        &self,
+        renderer: &mut PixmanRenderer,
+        image: &mut Image<'static, 'static>,
+    ) -> Result<(), PixmanError> {
+        let mut target = renderer.bind(image)?;
+        let mut frame = renderer.render(&mut target, self.clip.size, Transform::Normal)?;
+        if !self.elements[1].is_empty() {
+            draw_render_elements::<PixmanRenderer, _, _>(
+                &mut frame,
+                self.scale,
+                &self.elements[1],
+                &[self.clip],
+            )?;
+        }
+        if let Some(hot) = self.cross {
+            cross(&mut frame, self.clip, hot)?;
+        }
+        let _ = frame.finish()?;
+        Ok(())
+    }
+
     pub fn contains(&self, surface: &wayland_server::protocol::wl_surface::WlSurface) -> bool {
         let id = Id::from_wayland_resource(surface);
         self.elements.iter().flatten().any(|element| {
@@ -34,10 +64,25 @@ impl DrawnOverlays {
     }
 }
 
+fn cross(
+    frame: &mut PixmanFrame<'_, '_>,
+    clip: Rectangle<i32, Physical>,
+    hot: Point<i32, Physical>,
+) -> Result<(), PixmanError> {
+    for (w, h) in [(13, 3), (3, 13)] {
+        let cross = Rectangle::new(hot - Point::from((w / 2, h / 2)), (w, h).into());
+        if let Some(rect) = clip.intersection(cross) {
+            frame.clear(Color32F::new(1.0, 1.0, 1.0, 1.0), &[rect])?;
+        }
+    }
+    Ok(())
+}
+
 pub(super) struct Head {
     pub id: usize,
     pub output: Output,
     pub queued: super::scene::Queued,
+    pub shell: Vec<Rc<layer::Surface>>,
     global: GlobalId,
 }
 
@@ -53,6 +98,17 @@ impl State {
             .iter_mut()
             .find(|head| head.id == id)
             .expect("connected output")
+    }
+
+    pub(super) fn headless_output(&mut self, id: usize) -> io::Result<VirtualOutput> {
+        match id {
+            0 => self.virtual_output(0, 0, 1.0, 640, 480),
+            1 => self.virtual_output(1, 640, 1.5, 960, 720),
+            _ => Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "unknown virtual head",
+            )),
+        }
     }
 
     pub(super) fn virtual_output(
@@ -82,6 +138,20 @@ impl State {
         scale: f64,
         size: (i32, i32),
     ) -> Output {
+        let mode = Mode {
+            size: size.into(),
+            refresh: 60_000,
+        };
+        self.output_mode(id, origin, scale, mode)
+    }
+
+    pub(super) fn output_mode(
+        &mut self,
+        id: usize,
+        origin: Point<i32, Logical>,
+        scale: f64,
+        mode: Mode,
+    ) -> Output {
         let output = Output::new(
             format!("Yambaru-{id}"),
             PhysicalProperties {
@@ -91,10 +161,6 @@ impl State {
                 model: "Virtual".into(),
             },
         );
-        let mode = Mode {
-            size: size.into(),
-            refresh: 60_000,
-        };
         let output = self.map_output(id, output, origin, scale, mode);
         if self.native {
             self.rehome_scanouts();
@@ -110,6 +176,7 @@ impl State {
         scale: f64,
         mode: Mode,
     ) -> Output {
+        self.stop_sharing();
         output.change_current_state(
             Some(mode),
             None,
@@ -122,16 +189,42 @@ impl State {
             id,
             output: output.clone(),
             queued: super::scene::Queued::default(),
+            shell: Vec::new(),
             global: output.create_global::<Self>(&self.display),
         });
+        self.lock_outputs();
+        self.layer_outputs();
         output
+    }
+
+    fn retire_workspace_targets(&mut self, id: usize) {
+        // Native already cancels the entire seat when its last confirmed
+        // scanout vanishes. Virtual sessions have no such outer owner.
+        if self.workspaces.is_none()
+            || (self.native
+                && !self
+                    .heads
+                    .iter()
+                    .any(|head| head.id != id && self.workspace_status(head.id).is_some()))
+        {
+            return;
+        }
+        self.retire_workspace_input(id);
+        self.retire_workspace_focus(id);
     }
 
     pub(super) fn remove_output(&mut self, id: usize) {
         let Some(index) = self.heads.iter().position(|head| head.id == id) else {
             return;
         };
+        self.stop_sharing();
+        self.retire_workspace_targets(id);
         let head = self.heads.remove(index);
+        for item in head.shell {
+            head.output.leave(&item.surface);
+        }
+        self.lock_outputs();
+        self.layer_outputs();
         self.layers.retain(|layer| {
             if layer.output == Some(id) {
                 head.output.leave(&layer.surface);
@@ -141,8 +234,16 @@ impl State {
             }
         });
         self.space.unmap_output(&head.output);
+        self.retired
+            .withdraw(&self.display, head.global, Instant::now());
+        if let Some(lab) = &mut self.workspaces {
+            lab.disconnect(id);
+            self.reconcile_navigation();
+            self.dirty = true;
+            self.refocus();
+            return;
+        }
         self.space.refresh();
-        self.display.remove_global::<Self>(head.global);
         let fallback = self
             .space
             .outputs()
@@ -167,6 +268,11 @@ impl State {
 
     pub(super) fn refresh(&mut self) {
         self.popups.cleanup();
+        if self.workspaces.is_some() {
+            // Space tracks stacking, not workspace visibility. Refreshing it
+            // would send enter/leave for the unprojected window positions.
+            return;
+        }
         self.space.refresh();
         for window in self.space.elements() {
             let Some(origin) = self.space.element_location(window) else {
@@ -189,6 +295,37 @@ impl State {
         }
     }
 
+    pub(super) fn draw_head(
+        &mut self,
+        id: usize,
+        renderer: &mut PixmanRenderer,
+        output: &Output,
+        image: &mut Image<'static, 'static>,
+    ) -> io::Result<()> {
+        let frame = self.lock_frame(id);
+        let mut queued = std::mem::take(&mut self.head(id).queued);
+        if frame.covering() {
+            self.draw_lock(id, renderer, image, &mut queued)?;
+        } else if self.workspaces.is_some() {
+            self.draw_workspace(id, renderer, output, image, &mut queued)?;
+            if let Some(frame) = self.cast_frame(id) {
+                cast::paint::mark(image)?;
+                queued.cast = Some(frame);
+            }
+        } else {
+            self.stage(
+                id,
+                self.space.output_geometry(output).expect("mapped scanout"),
+                &mut queued,
+            );
+            let drawn = self.draw_layers(renderer, output, image, &queued.layers)?;
+            queued.overlays(self, &drawn);
+        }
+        queued.lock = Some(frame);
+        self.head(id).queued = queued;
+        Ok(())
+    }
+
     pub(super) fn draw(
         &self,
         renderer: &mut PixmanRenderer,
@@ -206,8 +343,6 @@ impl State {
         image: &mut Image<'static, 'static>,
         layers: &[Layer],
     ) -> io::Result<DrawnOverlays> {
-        let size = (image.width() as i32, image.height() as i32).into();
-        let damage = [Rectangle::from_size(size)];
         let scale = output.current_scale().fractional_scale();
         let bounds = self.space.output_geometry(output).expect("mapped output");
         let mut elements = Vec::new();
@@ -229,6 +364,20 @@ impl State {
                 Err(error) => return Err(io::Error::other(error)),
             }
         }
+        self.finish_layers(renderer, output, image, Some(&elements))
+    }
+
+    // None preserves an already rendered projected scene under the overlays.
+    pub(super) fn finish_layers(
+        &self,
+        renderer: &mut PixmanRenderer,
+        output: &Output,
+        image: &mut Image<'static, 'static>,
+        elements: Option<&[WaylandSurfaceRenderElement<PixmanRenderer>]>,
+    ) -> io::Result<DrawnOverlays> {
+        let size = (image.width() as i32, image.height() as i32).into();
+        let damage = [Rectangle::from_size(size)];
+        let scale = output.current_scale().fractional_scale();
         let position = self.pointer.current_location() - output.current_location().to_f64();
         let icon_elements: Vec<WaylandSurfaceRenderElement<PixmanRenderer>> = self
             .drag_icon()
@@ -246,7 +395,7 @@ impl State {
             })
             .unwrap_or_default();
         let cursor = self.visible_cursor();
-        let cursor_elements: Vec<WaylandSurfaceRenderElement<PixmanRenderer>> = match cursor {
+        let mut cursor_elements: Vec<WaylandSurfaceRenderElement<PixmanRenderer>> = match cursor {
             CursorImageStatus::Surface(surface) => {
                 let hotspot = with_states(surface, |states| {
                     states
@@ -272,31 +421,38 @@ impl State {
         let mut frame = renderer
             .render(&mut target, size, Transform::Normal)
             .map_err(io::Error::other)?;
-        frame
-            .clear(Color32F::new(0.05, 0.07, 0.09, 1.0), &damage)
-            .map_err(io::Error::other)?;
+        if elements.is_some() {
+            frame
+                .clear(Color32F::new(0.05, 0.07, 0.09, 1.0), &damage)
+                .map_err(io::Error::other)?;
+        }
         // A faulty SHM mapping is a client protocol error. Smithay reports it
         // to that client; never terminate the display along with the offender.
-        for elements in [&elements, &icon_elements, &cursor_elements] {
+        let mut cursor_failed = false;
+        for (elements, cursor) in [
+            (elements.unwrap_or_default(), false),
+            (&icon_elements[..], false),
+            (&cursor_elements[..], true),
+        ] {
             if elements.is_empty() {
                 continue;
             }
             match draw_render_elements::<PixmanRenderer, _, _>(&mut frame, scale, elements, &damage)
             {
-                Ok(_) | Err(PixmanError::BufferAccessError(_) | PixmanError::BufferDestroyed) => {}
+                Ok(_) => {}
+                Err(PixmanError::BufferAccessError(_) | PixmanError::BufferDestroyed) => {
+                    cursor_failed |= cursor
+                }
                 Err(error) => return Err(io::Error::other(error)),
             }
         }
-        if matches!(cursor, CursorImageStatus::Named(_)) {
-            let hot = position.to_physical(scale).to_i32_round::<i32>();
-            for (w, h) in [(13, 3), (3, 13)] {
-                let cross = Rectangle::new(hot - Point::from((w / 2, h / 2)), (w, h).into());
-                if let Some(rect) = damage[0].intersection(cross) {
-                    frame
-                        .clear(Color32F::new(1.0, 1.0, 1.0, 1.0), &[rect])
-                        .map_err(io::Error::other)?;
-                }
-            }
+        if cursor_failed {
+            cursor_elements.clear();
+        }
+        let marker = matches!(cursor, CursorImageStatus::Named(_))
+            .then(|| position.to_physical(scale).to_i32_round::<i32>());
+        if let Some(hot) = marker {
+            cross(&mut frame, damage[0], hot).map_err(io::Error::other)?;
         }
         // Pixman writes synchronously. The host owns this image again only
         // after finish; Smithay retains current source buffers across frames.
@@ -305,6 +461,7 @@ impl State {
             elements: [icon_elements, cursor_elements],
             clip: damage[0],
             scale,
+            cross: marker,
         })
     }
 

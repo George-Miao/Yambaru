@@ -1,0 +1,1005 @@
+use std::time::{Duration, Instant};
+use std::{io, mem};
+
+use smithay::backend::renderer::Color32F;
+use smithay::backend::renderer::pixman::PixmanRenderer;
+use smithay::desktop::Window;
+use smithay::output::Output;
+use smithay::reexports::pixman::Image;
+use smithay::reexports::wayland_server::Resource;
+use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
+use smithay::utils::{Logical, Point, Rectangle, Transform};
+use smithay::wayland::compositor::{send_surface_state, with_states};
+use smithay::wayland::fractional_scale::with_fractional_scale;
+use yambaru_color::style::Role as Accent;
+use yambaru_core::control::{Role, Target, View};
+use yambaru_core::geometry::{PixelRect, Point as Position, Rect, Size};
+use yambaru_core::layout::Mode;
+use yambaru_core::motion::Timing;
+use yambaru_core::navigation::Preview;
+use yambaru_core::presented::{Fit, Submission};
+use yambaru_core::scene::Scene;
+use yambaru_core::{OutputId, WindowId, WorkspaceId, drag};
+
+use super::super::ime::Popup;
+use super::super::projected::{self, Projection};
+use super::super::scene::{self, Layer, Queued};
+use super::super::shell::{key, top};
+use super::super::{Session, State, buffer};
+use super::indicators::Shelf;
+use super::interaction::Interaction;
+use super::motion::Picture;
+use super::preview::Pass;
+use super::{Displayed, Visual, Workspaces};
+
+#[path = "status.rs"]
+mod status;
+
+// A drag may use the confirmed projection for placement, never a queued
+// guide. Canonical hits borrow State::layers. A displaced strip retains
+// its own hit regions without publishing any of them to the client seat.
+#[derive(Default)]
+pub(super) struct Targets {
+    head: Option<drag::Head>,
+    layout: Option<Mode>,
+    pub(super) tiles: Vec<(View, Fit, Option<drag::Tile>)>,
+    pub(super) indicators: Vec<(Rect, drag::Indicator)>,
+    pub(super) shelf: Option<Shelf>,
+    pub(super) obstructions: Vec<Rect>,
+    passive: Option<Vec<Layer>>,
+}
+
+impl Targets {
+    pub(super) fn is_passive(&self) -> bool {
+        self.passive.is_some()
+    }
+
+    pub(super) fn passive(
+        &mut self,
+        scene: &Scene,
+        pan: drag::Pan,
+        views: &[View],
+        layers: &[Layer],
+    ) {
+        for &view in views.iter().rev() {
+            if let Some(fit) = layers
+                .iter()
+                .filter_map(|l| l.projection)
+                .find(|p| !p.popup && p.target == view.target)
+                .map(|p| p.fit)
+            {
+                self.tiles
+                    .push((view, fit, drag::Tile::preview(scene, view, fit, pan)));
+            }
+        }
+        self.passive = Some(Vec::new());
+    }
+
+    fn accepted(&mut self, layers: &[Layer]) {
+        self.tiles.retain(|(view, ..)| {
+            layers.iter().any(|layer| {
+                layer
+                    .projection
+                    .is_some_and(|p| !p.popup && p.target == view.target)
+            })
+        });
+        for layer in layers
+            .iter()
+            .filter(|l| l.projection.is_some_and(|p| p.popup))
+        {
+            let start: Point<i32, Logical> = layer.global(Point::default()).to_i32_floor();
+            let end: Point<i32, Logical> = layer
+                .global(layer.bounds.size.to_f64().to_point())
+                .to_i32_ceil();
+            if let Some(size) = Size::new(end.x.abs_diff(start.x), end.y.abs_diff(start.y)) {
+                self.obstructions.push(Rect {
+                    origin: Position {
+                        x: start.x,
+                        y: start.y,
+                    },
+                    size,
+                });
+            }
+        }
+    }
+
+    fn hit(
+        &self,
+        point: Point<f64, Logical>,
+        target: Option<Target>,
+        blocked: bool,
+    ) -> drag::Hit<'_> {
+        let at = Position {
+            x: point.x.floor() as i32,
+            y: point.y.floor() as i32,
+        };
+        if let Some((_, indicator)) = self
+            .indicators
+            .iter()
+            .find(|(bounds, _)| bounds.contains(at))
+        {
+            return drag::Hit::Indicator(indicator);
+        }
+        if blocked || self.obstructions.iter().any(|rect| rect.contains(at)) {
+            return drag::Hit::Blocked;
+        }
+        let Some(target) = target else {
+            return drag::Hit::Background;
+        };
+        self.tiles
+            .iter()
+            .find(|(view, ..)| view.target == target)
+            .and_then(|(_, _, tile)| tile.as_ref())
+            .map_or(drag::Hit::Blocked, drag::Hit::Window)
+    }
+}
+
+impl State {
+    pub(super) fn with_drag_sample<R>(
+        &mut self,
+        at: Duration,
+        x: f64,
+        y: f64,
+        f: impl FnOnce(&mut Scene, &mut Interaction, drag::Sample<'_>) -> R,
+    ) -> Option<R> {
+        if self.locked() {
+            return None;
+        }
+        let point = Point::from((x, y));
+        let output = self.space.output_under(point).next()?;
+        let id = self.heads.iter().find(|head| head.output == *output)?.id;
+        let lab = self.workspaces.as_deref()?;
+        let output = lab.heads.get(&id)?.0;
+        let shown = lab.displayed.get(&output)?;
+        let current = shown.preview.is_none() && lab.shelf_current(output, &shown.targets);
+        let layer = match &shown.targets.passive {
+            Some(layers) => layers.iter().find(|layer| layer.contains(point)),
+            None => self
+                .layers
+                .iter()
+                .find(|layer| layer.output == Some(id) && layer.contains(point)),
+        };
+        // The modal leaf accepts ordinary presses, but no member of its
+        // family is a shell drag destination, even on a displaced strip.
+        let target = layer
+            .filter(|layer| {
+                layer.surface.is_alive()
+                    && (shown.targets.is_passive() || layer.current(self))
+                    && self.modal_for(&layer.window).is_none()
+            })
+            .and_then(|layer| layer.projection)
+            .filter(|p| !p.popup)
+            .map(|p| p.target);
+        let blocked = layer.is_some() && target.is_none();
+        let lab = self.workspaces.as_deref_mut()?;
+        let targets = &lab.displayed.get(&output)?.targets;
+        let head = targets.head.as_ref()?;
+        let hit = if current {
+            targets.hit(point, target, blocked)
+        } else {
+            drag::Hit::Blocked
+        };
+        Some(f(
+            &mut lab.scene,
+            &mut lab.interaction,
+            drag::Sample {
+                at,
+                x,
+                y,
+                head,
+                hit,
+            },
+        ))
+    }
+}
+
+// A software render is only a plan. Admission turns visible plans into
+// submitted frames or culls and adds exclusions for vanished placements.
+// The output queue owns those exact tickets until flip, discard or unplug.
+pub(in crate::session) struct WorkspaceFrame {
+    output: OutputId,
+    workspace: WorkspaceId,
+    pub(super) preview: Option<Preview>,
+    focus_revision: u64,
+    pub(super) targets: Targets,
+    picture: Picture,
+    pass: Pass,
+    ghost: Vec<Layer>,
+    work: Vec<(WindowId, Submission)>,
+    methods: Vec<MethodFrame>,
+}
+
+// An input method shares the editor's projection but is never a seat
+// target. Keep its actual output membership separate from the hit list.
+pub(super) struct ShownMethod {
+    pub(super) head: usize,
+    output: Output,
+    popup: Popup,
+    layers: Vec<Layer>,
+}
+
+impl Drop for ShownMethod {
+    fn drop(&mut self) {
+        for layer in &self.layers {
+            self.output.leave(&layer.surface);
+        }
+    }
+}
+
+struct MethodFrame {
+    popup: Popup,
+    local: Rectangle<i32, Logical>,
+    target: Target,
+    queued: Queued,
+}
+
+impl MethodFrame {
+    fn plan(state: &State, layers: &[Layer], head: &Output) -> Vec<Self> {
+        let mut popups = state.ime_popups().peekable();
+        let Some(first) = popups.peek() else {
+            return Vec::new();
+        };
+        let Some(target) = state.focused_target() else {
+            return Vec::new();
+        };
+        let Some(parent) = layers.iter().find(|layer| {
+            layer.surface == first.parent && layer.projection.is_some_and(|p| p.target == target)
+        }) else {
+            return Vec::new();
+        };
+        let Some(bounds) = state.space.output_geometry(head) else {
+            return Vec::new();
+        };
+        let projection = Projection {
+            popup: true,
+            ..parent.projection.unwrap()
+        };
+        let start = parent.local(bounds.loc.to_f64()).to_i32_ceil::<i32>();
+        let end = parent
+            .local((bounds.loc + bounds.size.to_point()).to_f64())
+            .to_i32_floor::<i32>();
+        let location = parent.bounds.loc;
+        let mut frames = Vec::with_capacity(1);
+        // Newest first, growing away from the committed caret. Fit each
+        // role independently, flipping above the line as space runs out.
+        let cursor = first.cursor;
+        let mut below = cursor.loc.y.saturating_add(cursor.size.h);
+        let mut above = cursor.loc.y;
+        for popup in popups {
+            let size = with_states(&popup.surface, buffer::projected_view)
+                .map(|view| view.dst)
+                .unwrap_or_default();
+            let x = cursor
+                .loc
+                .x
+                .clamp(start.x, end.x.saturating_sub(size.w).max(start.x));
+            let bottom = end.y.saturating_sub(size.h).max(start.y);
+            let y = if below > bottom {
+                above = above.saturating_sub(size.h).clamp(start.y, bottom);
+                above
+            } else {
+                let y = below.max(start.y);
+                below = y.saturating_add(size.h);
+                y
+            };
+            let local = Rectangle::new(
+                (
+                    cursor.loc.x.saturating_sub(x),
+                    cursor.loc.y.saturating_sub(y),
+                )
+                    .into(),
+                cursor.size,
+            );
+            let origin = Point::from((location.x.saturating_add(x), location.y.saturating_add(y)));
+            let mut queued = Queued::default();
+            scene::tree(&mut queued.layers, &parent.window, &popup.surface, origin);
+            for layer in &mut queued.layers {
+                layer.projection = Some(projection);
+            }
+            frames.push(Self {
+                popup,
+                local,
+                target,
+                queued,
+            });
+        }
+        frames
+    }
+}
+
+impl WorkspaceFrame {
+    pub(in crate::session) fn retire_method(&mut self, surface: &WlSurface) -> bool {
+        self.methods
+            .iter_mut()
+            .any(|method| method.queued.retire(surface))
+    }
+
+    pub(in crate::session) fn passive(&self) -> bool {
+        self.preview.is_some() || self.targets.is_passive()
+    }
+
+    pub(in crate::session) fn accepted(&mut self, layers: &[Layer]) {
+        self.targets.accepted(layers);
+    }
+
+    pub(in crate::session) fn visuals(&self) -> &[Visual] {
+        &self.picture.visuals
+    }
+
+    pub(in crate::session) fn damage(&self) -> &[PixelRect] {
+        &self.picture.damage
+    }
+
+    /// Closing visuals only have pixels if the renderer retained a copy
+    /// for this exact lifetime. Unavailable exits cannot drive another wake.
+    pub(in crate::session) fn retain_exits(
+        &mut self,
+        mut keep: impl FnMut(yambaru_core::control::Lifetime) -> bool,
+    ) {
+        self.picture
+            .visuals
+            .retain(|v| !v.closing || keep(v.lifetime));
+    }
+
+    pub(in crate::session) fn ghost_layers(&self) -> &[Layer] {
+        &self.ghost
+    }
+
+    pub(in crate::session) fn preview_fits(&self) -> &[(WorkspaceId, Fit)] {
+        &self.pass.fits
+    }
+
+    pub(in crate::session) fn preview_fills(&self) -> &[(Rect, Color32F)] {
+        &self.pass.fills
+    }
+
+    /// The renderer already compared its full draw list against the last
+    /// confirmed image. Publish an otherwise identical frame only if input
+    /// evidence or the ownership of that image would also change.
+    pub(in crate::session) fn needs_receipt(&self, state: &State) -> bool {
+        let lab = state.workspaces.as_ref().unwrap();
+        let Some(shown) = lab.displayed.get(&self.output) else {
+            return true;
+        };
+        let old = &shown.targets;
+        let new = &self.targets;
+        !self.damage().is_empty()
+            || shown.workspace != self.workspace
+            || shown.focus_revision != self.focus_revision
+            || (!self.passive() && lab.pending_focus.is_some())
+            || shown.preview != self.preview
+            || old.is_passive() != new.is_passive()
+            || old.head != new.head
+            || old.layout != new.layout
+            || old.tiles != new.tiles
+            || old.indicators != new.indicators
+            || old.obstructions != new.obstructions
+            || old.shelf.is_some() != new.shelf.is_some()
+            || !lab.shelf_current(self.output, old)
+            || shown.picture.visuals.len() != self.visuals().len()
+            // Drag evidence normally compares the role and lifetime as part
+            // of `tiles`. Non-draggable projections still need a receipt if
+            // ownership changes without any corresponding pixel damage.
+            || (!self.passive()
+                && new.tiles.iter().any(|(view, _, tile)| {
+                    tile.is_none()
+                        && lab.displayed_role(view.target) != lab.scene.control().role(view.target)
+                }))
+    }
+}
+
+impl State {
+    pub(in crate::session) fn ime_layers(&self) -> impl Iterator<Item = &Layer> {
+        self.workspaces
+            .iter()
+            .flat_map(|lab| &lab.methods)
+            .flat_map(|shown| &shown.layers)
+    }
+
+    pub(in crate::session) fn retire_ime_surface(&mut self, surface: &WlSurface) {
+        if let Some(lab) = &mut self.workspaces {
+            for shown in &mut lab.methods {
+                shown.layers.retain(|layer| layer.surface != *surface);
+            }
+        }
+    }
+
+    pub(in crate::session) fn ime_editor(&self, editor: &WlSurface) -> bool {
+        self.activation_source(editor).is_some() && !self.workspace_keyboard_blocked()
+    }
+
+    pub(in crate::session) fn sync_ime_output(&mut self) {
+        let Some(lab) = &mut self.workspaces else {
+            return;
+        };
+        if lab.methods.is_empty() {
+            return;
+        }
+        let mut methods = mem::take(&mut lab.methods);
+        methods.retain(|shown| {
+            self.ime_popups()
+                .any(|current| current.same_activation(&shown.popup))
+                && self.ime_editor(&shown.popup.parent)
+        });
+        self.workspaces.as_mut().unwrap().methods = methods;
+    }
+
+    fn confirm_methods(&mut self, head: usize, mut frames: Vec<MethodFrame>, time: u32) {
+        frames.retain(|frame| {
+            self.focused_target() == Some(frame.target) && self.ime_editor(&frame.popup.parent)
+        });
+        let lab = self.workspaces.as_mut().unwrap();
+        lab.methods.retain(|shown| {
+            let moves_here = frames
+                .iter()
+                .any(|frame| frame.popup.same_activation(&shown.popup));
+            (shown.head == head) == moves_here
+        });
+        if frames.is_empty() {
+            return;
+        }
+        let output = &self.heads.iter().find(|h| h.id == head).unwrap().output;
+        let scale = output.current_scale();
+        for mut frame in frames {
+            // A newer caret does not unmap an already shown role. Wait for
+            // the matching receipt before sending geometry or new grants.
+            if !self.ime_popups().any(|popup| popup == frame.popup) {
+                continue;
+            }
+            self.ime_rectangle(&frame.popup, frame.local);
+            frame
+                .queued
+                .retain_current(self, Some(&frame.popup.surface));
+            for layer in &frame.queued.layers {
+                with_states(&layer.surface, |data| {
+                    send_surface_state(
+                        &layer.surface,
+                        data,
+                        scale.integer_scale(),
+                        Transform::Normal,
+                    );
+                    with_fractional_scale(data, |state| {
+                        state.set_preferred_scale(scale.fractional_scale())
+                    });
+                });
+            }
+            let methods = &mut self.workspaces.as_mut().unwrap().methods;
+            let index = methods
+                .iter()
+                .position(|shown| frame.popup.same_activation(&shown.popup));
+            let shown = if let Some(index) = index {
+                &mut methods[index]
+            } else {
+                methods.push(ShownMethod {
+                    head,
+                    output: output.clone(),
+                    popup: frame.popup,
+                    layers: Vec::new(),
+                });
+                methods.last_mut().unwrap()
+            };
+            frame.queued.present(&mut shown.layers, head, output, time);
+        }
+    }
+
+    pub(in crate::session) fn popup_bounds(
+        &self,
+        window: &Window,
+    ) -> Option<Rectangle<i32, Logical>> {
+        let lab = self.workspaces.as_ref()?;
+        let owner = lab.scene.control().owner(lab.family(window)?)?;
+        let layer = self.layers.iter().find(|layer| {
+            layer.surface == *top(window).wl_surface()
+                && layer.projection.is_some_and(|p| p.target == owner)
+        })?;
+        let head = self
+            .heads
+            .iter()
+            .find(|head| Some(head.id) == layer.output)?;
+        let output = self.space.output_geometry(&head.output)?;
+        let start = layer.local(output.loc.to_f64()).to_i32_ceil();
+        let end = layer
+            .local((output.loc + output.size.to_point()).to_f64())
+            .to_i32_floor();
+        Some(Rectangle::new(
+            start - buffer::projected_geometry(window).loc,
+            (end - start).to_size(),
+        ))
+    }
+
+    fn plan_workspace(&mut self, queued: &mut Queued, plan: &mut WorkspaceFrame) {
+        let grabbed = self.popup_owner().map(key);
+        let focused = self.focused_target();
+        let restoring = self.locked();
+        let lab = self.workspaces.as_deref_mut().expect("workspace session");
+        // Revocation removed every prior picture. Restored windows are not
+        // new maps: a zero-opacity opening frame cannot restore seat targets.
+        let mut profile = lab.profile;
+        if restoring && let Some(profile) = &mut profile {
+            profile.timing = Timing::REDUCED;
+        }
+        let output = plan.output;
+        let spec = lab.heads.values().find(|(id, _)| *id == output).unwrap().1;
+        let control = lab.scene.control();
+        for view in lab.scene.views(output).rev() {
+            let target = view.target;
+            let id = target.placement.window;
+            let member = lab.members[&id];
+            let pose = profile.map(|profile| plan.picture.pose(lab, view, profile));
+            let client = lab.clients.get_mut(&member).unwrap();
+            let surface = client.surface_mut().expect("independent toplevel");
+            let frame = match (&pose, lab.profile) {
+                (Some(pose), Some(profile)) => {
+                    let clip = if !pose.sample.active
+                        && view.slot.intersection(spec.area) != Some(view.clip)
+                    {
+                        view.clip
+                    } else {
+                        spec.area
+                    };
+                    surface.plan_at(
+                        control,
+                        target,
+                        pose.sample.slot,
+                        clip,
+                        profile.style.radius.into(),
+                    )
+                }
+                _ => surface.plan(control, target),
+            }
+            .expect("visible committed view");
+            let fit = frame.fit();
+            let owner = control.role(target) == Some(Role::Owner);
+            let transparent = pose.as_ref().is_some_and(|pose| pose.sample.opacity == 0.);
+            if let Some(pose) = pose {
+                let role = if !owner {
+                    Accent::Preview
+                } else if lab.urgent(id) {
+                    Accent::Urgent
+                } else if focused == Some(target) {
+                    Accent::Active
+                } else {
+                    Accent::Inactive
+                };
+                plan.picture
+                    .visuals
+                    .push(pose.visual(fit, frame.commit(), role));
+            }
+            plan.targets
+                .tiles
+                .push((view, fit, drag::Tile::new(&lab.scene, view, &frame)));
+            let geometry = frame.commit().geometry;
+            let origin = Point::from((geometry.origin.x, geometry.origin.y));
+            let root = &lab.clients[&member].window;
+            let projection = Projection {
+                target,
+                fit,
+                popup: false,
+            };
+            if owner {
+                // A late modal cannot cover or replace a live hard popup.
+                if grabbed == Some(member) {
+                    Self::collect_popups(&mut queued.layers, root, origin, Some(projection));
+                }
+                let foreground = grabbed
+                    .filter(|&key| key != member)
+                    .and_then(|key| lab.clients.get(&key))
+                    .map(|client| &client.window)
+                    .filter(|window| lab.family(window) == Some(id))
+                    .or_else(|| lab.modal_leaf(&self.space, id));
+                let siblings = self.space.elements().rev().filter(|window| {
+                    key(window) != member
+                        && lab.family(window) == Some(id)
+                        && Some(*window) != foreground
+                });
+                for dialog in foreground.into_iter().chain(siblings) {
+                    // Dialog geometry is centered in the parent's committed
+                    // geometry and uses its exact displayed scale and origin.
+                    let size = buffer::projected_geometry(dialog).size;
+                    let offset = Point::from((
+                        (geometry.size.width() as i32 - size.w) / 2,
+                        (geometry.size.height() as i32 - size.h) / 2,
+                    ));
+                    Self::collect_window(
+                        &mut queued.layers,
+                        dialog,
+                        origin + offset,
+                        Some(Projection {
+                            target,
+                            fit,
+                            popup: true,
+                        }),
+                        true,
+                    );
+                }
+            }
+            let menus = owner && grabbed != Some(member);
+            if transparent {
+                // An opening tree gets no input, callbacks or shelf tile on
+                // the blank receipt. Its mapped menus have their own pixels.
+                if menus {
+                    Self::collect_popups(&mut queued.layers, root, origin, Some(projection));
+                }
+            } else {
+                Self::collect_window(&mut queued.layers, root, origin, Some(projection), menus);
+            }
+            plan.work.push((id, frame.into()));
+        }
+        plan.picture.exits(lab, output, spec);
+    }
+
+    /// Stage one real GPU submission. Admission, failure and presentation
+    /// share the same tickets with the synchronous software path below.
+    pub(in crate::session) fn stage_workspace(&mut self, id: usize, queued: &mut Queued) {
+        let mut plan = self.prepare_workspace(id, queued);
+        let lab = self.workspaces.as_ref().unwrap();
+        let spec = lab.heads[&id].1;
+        if let Some(ghost) = self.drag_preview().and_then(|p| p.ghost)
+            && ghost.intersection(spec.area).is_some()
+            && let Some(source) = lab.scene.control().grab().and_then(|g| g.target())
+        {
+            lab.collect_passive(&mut plan.ghost, source, ghost, spec.area);
+        }
+        plan.picture.measure(
+            lab.displayed.get(&plan.output).map(|d| &d.picture),
+            spec,
+            &queued.layers,
+        );
+        queued.workspace = Some(plan);
+    }
+
+    fn prepare_workspace(&mut self, id: usize, queued: &mut Queued) -> Box<WorkspaceFrame> {
+        queued.discard();
+        let lab = self.workspaces.as_ref().expect("workspace session");
+        let output = lab.heads[&id].0;
+        let workspace = lab.scene.desktop().active(output).expect("connected head");
+        let preview = lab.navigation.preview().filter(|preview| {
+            let (Preview::Pan { output: target, .. }
+            | Preview::Switch { output: target, .. }
+            | Preview::Overview { output: target, .. }) = preview;
+            *target == output
+        });
+        let mut plan = Box::new(WorkspaceFrame {
+            output,
+            workspace,
+            preview,
+            focus_revision: lab.focus_revision,
+            picture: Picture::new(self.scene_time(), lab.profile),
+            pass: Pass::default(),
+            ghost: Vec::new(),
+            targets: Targets {
+                head: drag::Head::new(&lab.scene, output, lab.heads[&id].1),
+                layout: lab.scene.layout(workspace).map(|layout| layout.mode),
+                ..Targets::default()
+            },
+            work: Vec::new(),
+            methods: Vec::new(),
+        });
+        let passive = preview.and_then(|_| lab.preview_pass(id)).or_else(|| {
+            plan.preview = None;
+            self.drag_pass(id)
+        });
+        if let Some(mut pass) = passive {
+            queued.layers = mem::take(&mut pass.layers);
+            if let Some(pan) = pass.pan {
+                plan.targets
+                    .passive(&lab.scene, pan, &pass.views, &queued.layers);
+            }
+            if lab.profile.is_some() {
+                pass.track(&mut plan.picture);
+            }
+            plan.pass = pass;
+        } else {
+            self.plan_workspace(queued, &mut plan);
+        }
+        plan
+    }
+
+    pub(in crate::session) fn draw_workspace(
+        &mut self,
+        id: usize,
+        renderer: &mut PixmanRenderer,
+        head: &Output,
+        image: &mut Image<'static, 'static>,
+        queued: &mut Queued,
+    ) -> io::Result<()> {
+        let mut plan = self.prepare_workspace(id, queued);
+        let mut cast = self.begin_cast(id, &queued.layers, plan.passive());
+        let (mut panels, split) = self.sample_panels(id, head, renderer, image, queued)?;
+        let (above, below) = panels.split_at_mut(split);
+        let lab = self.workspaces.as_mut().unwrap();
+        if plan.passive() {
+            projected::compose(
+                renderer,
+                head,
+                image,
+                &mut queued.layers,
+                projected::Pass::Workspace(
+                    &plan.pass.fits,
+                    &plan.pass.fills,
+                    lab.profile.map(|p| p.style),
+                    below,
+                    None,
+                ),
+            )?;
+            lab.canvases.remove(&plan.output);
+        } else if let Some(profile) = lab.profile {
+            let prior = lab.displayed.get(&plan.output).map(|d| &d.picture);
+            let visuals = plan.picture.software(prior);
+            plan.picture
+                .measure(prior, lab.heads[&id].1, &queued.layers);
+            let scene = projected::Scene {
+                visuals: &visuals,
+                style: profile.style,
+                damage: plan.damage(),
+                backdrop: below,
+                cast: cast.as_mut(),
+            };
+            let live = lab.canvases.entry(plan.output).or_default().draw(
+                renderer,
+                head,
+                image,
+                &mut queued.layers,
+                scene,
+            )?;
+            plan.picture.snapshots.extend(live);
+        } else {
+            projected::draw(
+                renderer,
+                head,
+                image,
+                &mut queued.layers,
+                below,
+                cast.as_mut(),
+            )?;
+        }
+        if plan.preview.is_none() {
+            plan.accepted(&queued.layers);
+            if !plan.passive() {
+                plan.methods = MethodFrame::plan(self, &queued.layers, head);
+            }
+            self.draw_foreground(id, renderer, head, image, &mut plan.targets)?;
+            // Input methods are above passive labels, below the cursor and
+            // outside the editor's input/capture list. Pace only drawn nodes.
+            for frame in plan.methods.iter_mut().rev() {
+                if !frame.queued.layers.is_empty() {
+                    projected::compose(
+                        renderer,
+                        head,
+                        image,
+                        &mut frame.queued.layers,
+                        projected::Pass::Overlay(self.scene_profile().is_some()),
+                    )?;
+                    frame.queued.pace_layers(id, self.control());
+                }
+            }
+        }
+        projected::front(renderer, head, image, above, self.scene_profile().is_some())?;
+        queued.painted_panels(&panels);
+        let overlays = self.finish_layers(renderer, head, image, None)?;
+        if !plan.passive() {
+            queued.overlays(self, &overlays);
+            queued.pace_layers(id, self.control());
+        }
+        if let Some(draft) = cast {
+            self.stage_cast(draft, &queued.layers, &overlays, renderer);
+        }
+        queued.workspace = Some(plan);
+        Ok(())
+    }
+
+    pub(in crate::session) fn submit_workspace(&mut self, id: usize) {
+        let mut queued = mem::take(&mut self.head(id).queued);
+        let lab = self.workspaces.as_deref_mut().expect("workspace session");
+        let plan = queued.workspace.as_mut().expect("drawn frame");
+        if let Some(layers) = &mut plan.targets.passive {
+            *layers = mem::take(&mut queued.layers);
+        }
+        if !plan.passive() {
+            let control = lab.scene.control();
+            for (window, work) in &mut plan.work {
+                let Submission::Visible(frame) = *work else {
+                    unreachable!()
+                };
+                let member = lab.members[window];
+                let surface = lab.clients.get_mut(&member).unwrap().surface_mut().unwrap();
+                if queued
+                    .layers
+                    .iter()
+                    .any(|layer| layer.projection.is_some_and(|p| p.target == frame.target()))
+                {
+                    assert!(surface.submit(control, &frame));
+                } else {
+                    *work = surface
+                        .submit_culled(control, &frame)
+                        .expect("current cull")
+                        .into();
+                }
+            }
+            for (&window, member) in &lab.members {
+                let surface = lab.clients.get_mut(member).unwrap().surface_mut().unwrap();
+                if let Some(absent) = surface.submit_exclusion(control, plan.output) {
+                    plan.work.push((window, absent.into()));
+                }
+            }
+        }
+        self.head(id).queued = queued;
+    }
+
+    pub(in crate::session) fn discard_workspace(&mut self, id: usize) {
+        let plan = self
+            .head(id)
+            .queued
+            .workspace
+            .take()
+            .expect("submitted frame");
+        let lab = self.workspaces.as_mut().unwrap();
+        lab.canvases.remove(&plan.output);
+        lab.resolve(*plan, false);
+    }
+
+    pub(in crate::session) fn confirm_workspace(&mut self, id: usize, vblank: Option<u32>) {
+        let time = vblank.unwrap_or_else(|| self.scene_time().as_millis() as u32);
+        let mut queued = mem::take(&mut self.head(id).queued);
+        let mut plan = queued.workspace.take().expect("submitted frame");
+        let methods = mem::take(&mut plan.methods);
+        let publish = !plan.passive();
+        let output = plan.output;
+        let revision = plan.focus_revision;
+        let lab = self.workspaces.as_mut().unwrap();
+        #[cfg(feature = "test-input")]
+        if !self.native {
+            lab.callback_clock = super::background::VirtualClock::accepted(vblank, lab.manual);
+        }
+        let refresh = lab.shelf_changed(output, &plan.targets);
+        lab.resolve(*plan, true);
+        let shell_changed = queued.present_shell(self.head(id));
+        // An older queued image containing the outgoing owner cannot
+        // stand in for the newer frame that actually replaces it.
+        let outgoing = publish
+            && self.focused().is_some_and(|window| {
+                queued
+                    .layers
+                    .iter()
+                    .any(|layer| layer.window == *window && !layer.current(self))
+            });
+        if publish {
+            queued.retain_current(self, None);
+            let head = self.heads.iter_mut().find(|head| head.id == id).unwrap();
+            head.queued = queued;
+            Self::replace_layers(&mut self.layers, head, time);
+        } else {
+            // Only stationary shell surfaces are paced in a passive pass.
+            // Keep the canonical window layers until a real replacement.
+            queued.finish_callbacks(time);
+            queued.discard();
+            self.head(id).queued = queued;
+        }
+        if shell_changed && !self.locked() {
+            self.sync_layer_input();
+        }
+        if publish && !outgoing && !self.locked() && !self.layer_focused() {
+            self.confirm_workspace_focus(output, revision);
+        }
+        self.sync_seat();
+        self.confirm_methods(id, methods, time);
+        if refresh
+            && !self.locked()
+            && self.pointer_inside
+            && self
+                .space
+                .output_under(self.pointer.current_location())
+                .any(|output| {
+                    self.heads
+                        .iter()
+                        .any(|head| head.id == id && head.output == *output)
+                })
+        {
+            self.update_drag(Instant::now());
+        }
+    }
+}
+
+impl Workspaces {
+    pub(in crate::session) fn revoke_scene(&mut self) {
+        self.canvases.clear();
+        self.displayed.clear();
+        self.pages.clear();
+        self.ghost = None;
+        self.methods.clear();
+        self.background.pause();
+        self.waiting.clear();
+        self.cap = None;
+    }
+
+    fn resolve(&mut self, plan: WorkspaceFrame, presented: bool) {
+        for (window, work) in plan.work {
+            let Some(member) = self.members.get(&window) else {
+                // Unmap or reparent retired this entire submission history.
+                continue;
+            };
+            let surface = self.clients.get_mut(member).unwrap().surface_mut().unwrap();
+            if presented {
+                assert!(surface.present(work));
+            } else {
+                assert!(surface.discard(work));
+            }
+        }
+        if presented {
+            let switches = self.displayed.get(&plan.output).map_or(0, |prior| {
+                prior.switches + u64::from(prior.workspace != plan.workspace)
+            });
+            self.displayed.insert(
+                plan.output,
+                Displayed {
+                    picture: plan.picture,
+                    focus_revision: plan.focus_revision,
+                    targets: plan.targets,
+                    workspace: plan.workspace,
+                    preview: plan.preview,
+                    switches,
+                },
+            );
+        }
+    }
+}
+
+impl Session {
+    #[cfg(test)]
+    pub(in crate::session) fn present_workspaces(&mut self) -> io::Result<()> {
+        self.present_workspace_heads(true, Instant::now())
+    }
+
+    pub(in crate::session) fn present_workspace_heads(
+        &mut self,
+        all: bool,
+        now: Instant,
+    ) -> io::Result<()> {
+        let state = &mut self.state;
+        for output in &mut self.outputs {
+            let id = output.id;
+            if !all && !state.virtual_deadline(id).is_some_and(|time| time <= now) {
+                continue;
+            }
+            state.draw_head(id, &mut self.renderer, &output.head, &mut output.image)?;
+            if state.head(id).queued.workspace.is_some() {
+                state.submit_workspace(id);
+            }
+            state.confirm_scene(id, None);
+        }
+        if all {
+            state.workspace_admitted();
+        }
+        #[cfg(feature = "test-input")]
+        {
+            state.workspaces.as_mut().unwrap().frame += 1;
+        }
+        if !state.locked() {
+            state.refocus();
+        }
+        Ok(())
+    }
+
+    /// Number of completed multi-head lab frames.
+    #[cfg(feature = "test-input")]
+    pub fn workspace_frame(&self) -> Option<u64> {
+        Some(self.state.workspaces.as_ref()?.frame)
+    }
+
+    /// RGB from the actual headless image at physical pixel coordinates.
+    #[cfg(feature = "test-input")]
+    pub fn workspace_pixel(&self, head: usize, x: usize, y: usize) -> Option<[u8; 3]> {
+        self.workspace_output(head)?;
+        let image = &self.outputs.iter().find(|output| output.id == head)?.image;
+        if x >= image.width() || y >= image.height() {
+            return None;
+        }
+        let index = y * (image.stride() / size_of::<u32>()) + x;
+        // SAFETY: VirtualOutput owns the native X8R8G8B8 allocation. The
+        // coordinates are in bounds, stride is in bytes, and the shared
+        // session borrow excludes the synchronous renderer for this read.
+        let pixel = unsafe { *image.data().add(index) };
+        let [_, red, green, blue] = pixel.to_be_bytes();
+        Some([red, green, blue])
+    }
+}

@@ -1,0 +1,182 @@
+use std::collections::BTreeMap;
+
+use super::{Client, Output, Scene};
+use crate::control::{Lifetime, Role, Target};
+use crate::layout::{CoordinateOverflow, Direction};
+use crate::{Placement, WindowId, WorkspaceId};
+
+/// `Visible` can go straight to the ordinary keyboard-transfer path. A
+/// clipped slot first needs a layout solve; neither variant grants input.
+#[derive(Debug, Eq, PartialEq)]
+pub enum Neighbor {
+    Visible(Target),
+    Reveal(Reveal),
+}
+
+/// One request across a reveal solve, not an authorization to focus whichever
+/// window happens to occupy the same column afterwards.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Reveal {
+    serial: u64,
+    origin: Lifetime,
+    destination: Target,
+    joined: u64,
+    owner: Option<Lifetime>,
+}
+
+impl Reveal {
+    pub(super) fn workspace(&self) -> WorkspaceId {
+        self.destination.placement.workspace
+    }
+}
+
+impl Scene {
+    /// Start from the keyboard owner's **presented** lifetime. Supply current
+    /// committed mapping, including offscreen clients, not just visible views.
+    pub fn neighbor(
+        &self,
+        from: Lifetime,
+        direction: Direction,
+        head: Output,
+        mut mapped: impl FnMut(WindowId) -> bool,
+    ) -> Result<Option<Neighbor>, CoordinateOverflow> {
+        let origin = from.target();
+        let Placement { window, workspace } = origin.placement;
+        if !self.anchored(from)
+            || self
+                .control
+                .grab()
+                .is_some_and(|id| id.target() != Some(origin))
+        {
+            return Ok(None);
+        }
+        let Some(state) = self.layouts.get(&workspace) else {
+            return Ok(None);
+        };
+        if state.last_join != self.desktop.last_join(workspace) {
+            return Ok(None);
+        }
+        let mut plan = state
+            .layout
+            .project(head.area, None, |id, tile| {
+                self.desktop
+                    .is_visible(Placement {
+                        window: id,
+                        workspace,
+                    })
+                    .then_some(tile.limits)
+            })?
+            .plan;
+        // Provisional clients still consume geometry. Filtering them before
+        // solving would change the lane and distance of their neighbors.
+        plan.slots.retain(|slot| mapped(slot.window));
+        let Some(next) = plan.neighbor(window, direction) else {
+            return Ok(None);
+        };
+        let placement = Placement {
+            window: next,
+            workspace,
+        };
+        let destination = Target {
+            placement,
+            output: origin.output,
+        };
+        if let Some(live) = self.control.lifetime(destination) {
+            return Ok(live
+                .current(&self.desktop)
+                .then_some(Neighbor::Visible(destination)));
+        }
+        if self.control.grab().is_some() {
+            return Ok(None);
+        }
+        Ok(Some(Neighbor::Reveal(Reveal {
+            serial: self.control.serial(),
+            origin: from,
+            destination,
+            joined: self.desktop.joined(placement).expect("projected member"),
+            owner: self.controller(next),
+        })))
+    }
+
+    /// Reveal in the layout only. Remember keyboard focus through the ordinary
+    /// transfer path once the destination has a mapped view.
+    pub fn reveal(&mut self, request: &Reveal) -> bool {
+        let placement = request.destination.placement;
+        if request.serial != self.control.serial()
+            || !self.anchored(request.origin)
+            || !self.reveal_current(request)
+            || self.control.view(request.destination).is_some()
+        {
+            return false;
+        }
+        if !self
+            .layout_mut(placement.workspace)
+            .is_some_and(|layout| layout.focus(placement.window))
+        {
+            return false;
+        }
+        self.control.command();
+        self.revealing = Some(request.clone());
+        true
+    }
+
+    /// Inspect the commit snapshot before culling. Losing the origin's pixels
+    /// to clipping is expected; losing its buffer is not.
+    pub(super) fn retain_reveal(&mut self, clients: &BTreeMap<WindowId, Client>) {
+        if self.revealing.as_ref().is_some_and(|request| {
+            !self.issued(request)
+                || [request.origin.target(), request.destination]
+                    .iter()
+                    .any(|target| {
+                        clients
+                            .get(&target.placement.window)
+                            .is_none_or(|client| client.geometry.is_none())
+                    })
+        }) {
+            self.revealing = None;
+        }
+    }
+
+    fn issued(&self, request: &Reveal) -> bool {
+        request.serial + 1 == self.control.serial() && self.reveal_current(request)
+    }
+
+    /// Resolve once, immediately after the reveal solve. An intervening
+    /// keyboard transfer or capture supersedes this request even if normal
+    /// fallback would have elected the same window on another output.
+    pub fn revealed(&mut self, request: Reveal) -> Option<Target> {
+        if self.revealing.as_ref() != Some(&request) {
+            return None;
+        }
+        self.revealing = None;
+        (self.issued(&request)
+            && self.control.role(request.origin.target()) != Some(Role::Preview)
+            && self
+                .control
+                .lifetime(request.destination)?
+                .current(&self.desktop))
+        .then_some(request.destination)
+    }
+
+    fn controller(&self, window: WindowId) -> Option<Lifetime> {
+        self.control.lifetime(self.control.owner(window)?)
+    }
+
+    fn anchored(&self, origin: Lifetime) -> bool {
+        origin.current(&self.desktop)
+            && self.controller(origin.target().placement.window) == Some(origin)
+    }
+
+    fn reveal_current(&self, request: &Reveal) -> bool {
+        let placement = request.destination.placement;
+        let owner = self.controller(placement.window);
+        self.control.grab().is_none()
+            && request.origin.current(&self.desktop)
+            && self.desktop.joined(placement) == Some(request.joined)
+            && self.desktop.is_visible(placement)
+            && match request.owner {
+                Some(previous) => owner == Some(previous) && previous.current(&self.desktop),
+                None => owner.is_none_or(|now| now.target() == request.destination),
+            }
+    }
+}

@@ -6,8 +6,7 @@ use smithay::reexports::wayland_server::protocol::wl_data_device_manager::WlData
 use smithay::reexports::wayland_server::protocol::wl_data_source::{self, WlDataSource};
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::reexports::wayland_server::{
-    Client, DataInit, Dispatch, DisplayHandle, Resource, delegate_dispatch,
-    delegate_global_dispatch,
+    Client, DataInit, Dispatch, DisplayHandle, Resource, delegate_global_dispatch,
 };
 use smithay::utils::{Logical, Point};
 use smithay::wayland::compositor::{SurfaceAttributes, with_states};
@@ -15,7 +14,7 @@ use smithay::wayland::selection::data_device::{
     ClientDndGrabHandler, DataDeviceState, DataDeviceUserData, DataSourceUserData,
 };
 
-use super::{Capture, State};
+use super::{Action, Capture, State};
 
 pub(super) struct Drag {
     pub origin: WlSurface,
@@ -73,6 +72,10 @@ impl Dispatch<WlDataDevice, DataDeviceUserData> for State {
         display: &DisplayHandle,
         init: &mut DataInit<'_, Self>,
     ) {
+        if let wl_data_device::Request::SetSelection { source, .. } = request {
+            state.set_clipboard(client, source);
+            return;
+        }
         let start = matches!(request, wl_data_device::Request::StartDrag { .. });
         if let wl_data_device::Request::StartDrag { origin, serial, .. } = &request
             && (!origin.id().same_client_as(&device.id())
@@ -118,6 +121,7 @@ impl Dispatch<WlDataSource, DataSourceUserData> for State {
         {
             state.cancel_transfer(state.time());
         }
+        state.clipboard_destroyed(source);
         DataDeviceState::destroyed(state, client, source, data);
     }
 }
@@ -136,7 +140,7 @@ impl ClientDndGrabHandler for State {
             self,
             Capture {
                 start,
-                operation: None,
+                action: Action::Drain,
             },
             serial,
             Focus::Keep,
@@ -159,4 +163,3 @@ impl ClientDndGrabHandler for State {
 }
 
 delegate_global_dispatch!(State: [WlDataDeviceManager: ()] => DataDeviceState);
-delegate_dispatch!(State: [WlDataDeviceManager: ()] => DataDeviceState);

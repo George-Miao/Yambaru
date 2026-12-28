@@ -1,0 +1,352 @@
+use super::*;
+use crate::geometry::{Point, Scale};
+
+const A: WindowId = WindowId::new(1, 1, 1);
+const B: WindowId = WindowId::new(1, 2, 1);
+const C: WindowId = WindowId::new(1, 3, 1);
+const D: WindowId = WindowId::new(1, 4, 1);
+
+fn rect(x: i32, y: i32, width: u32, height: u32) -> Rect {
+    Rect {
+        origin: Point { x, y },
+        size: Size::new(width, height).unwrap(),
+    }
+}
+
+fn layout(ids: &[WindowId]) -> Layout {
+    let mut layout = Layout::default();
+    for &id in ids {
+        assert!(layout.insert(id, Limits::default()));
+    }
+    layout
+}
+
+fn logical(width: u32) -> Width {
+    Width::Logical(NonZeroU32::new(width).unwrap())
+}
+
+fn at(window: WindowId, direction: Direction) -> Target {
+    Target { window, direction }
+}
+
+fn slot(plan: &Plan, id: WindowId) -> Slot {
+    *plan.slots.iter().find(|s| s.window == id).unwrap()
+}
+
+fn order(plan: &Plan) -> Vec<WindowId> {
+    plan.slots.iter().map(|s| s.window).collect()
+}
+
+#[test]
+fn shared_placement_keeps_independent_widths_and_common_pixel_edges() {
+    let mut first = layout(&[A, B]);
+    let mut second = layout(&[C, A]);
+    second.mode = Mode::Master;
+    let output = rect(-500, 3, 1001, 701);
+    let before = first.solve(output).unwrap();
+    assert_eq!(slot(&before, A).rect, rect(-500, 3, 500, 701));
+    let other = second.solve(rect(-456, 8, 907, 803)).unwrap();
+    assert_eq!(slot(&other, A).rect, rect(-3, 8, 454, 803));
+    for units in [120, 180] {
+        let scale = Scale::new(units).unwrap();
+        let left = scale.pixels(slot(&other, C).clip.unwrap());
+        let right = scale.pixels(slot(&other, A).clip.unwrap());
+        assert_eq!(left.right, right.left);
+        assert_eq!(right.right - left.left, scale.edge(451) - scale.edge(-456));
+    }
+    second.remove(A);
+    let alone = second.solve(rect(-456, 8, 907, 803)).unwrap();
+    assert_eq!(slot(&alone, C).rect.size.width(), 907);
+    assert_eq!(first.solve(output).unwrap(), before);
+}
+
+#[test]
+fn split_expel_and_fit_recover_each_members_preset() {
+    let mut state = layout(&[A, B]);
+    let output = rect(0, 0, 900, 601);
+    state.set_width(A, logical(270));
+    state.set_width(B, Width::Fraction(Ratio::new(1, 3).unwrap()));
+    assert!(state.place(B, at(A, Direction::Up)));
+    let split = state.solve(output).unwrap();
+    assert_eq!(slot(&split, B).rect, rect(0, 0, 270, 301));
+    assert_eq!(slot(&split, A).rect, rect(0, 301, 270, 300));
+    assert_eq!(split.neighbor(A, Direction::Up), Some(B));
+    state.toggle_fit(B);
+    assert_eq!(
+        slot(&state.solve(output).unwrap(), A).rect.size.width(),
+        900
+    );
+    state.toggle_fit(A);
+    assert_eq!(state.solve(output).unwrap(), split);
+    state.place(B, at(A, Direction::Right));
+    let wide = state.solve(rect(0, 0, 1200, 601)).unwrap();
+    assert_eq!(slot(&wide, A).rect.size.width(), 270);
+    assert_eq!(slot(&wide, B).rect, rect(270, 0, 400, 601));
+    state.toggle_fit(B);
+    state.focus(B);
+    assert_eq!(slot(&state.solve(output).unwrap(), B).rect, output);
+    state.toggle_fit(B);
+    assert_eq!(
+        slot(&state.solve(output).unwrap(), B).rect.size.width(),
+        300
+    );
+}
+
+#[test]
+fn switching_keeps_orders_groups_and_anchor_by_surviving_identity() {
+    let mut state = layout(&[A, B, C]);
+    let output = rect(0, 0, 500, 600);
+    state.center = Center::Never;
+    state.set_width(A, logical(400));
+    state.set_width(B, logical(400));
+    state.place(C, at(B, Direction::Down));
+    state.focus(B);
+    state.solve(output).unwrap();
+    state.pan(-55);
+    let before = state.solve(output).unwrap();
+    assert_eq!(slot(&before, B).rect.origin.x, 155);
+    state.mode = Mode::Master;
+    state.masters = NonZeroUsize::new(2).unwrap();
+    state.ratio = Ratio::new(3, 5).unwrap();
+    state.swap_groups(A, C);
+    state.focus(C);
+    state.insert(D, Limits::default());
+    assert!(!state.insert(D, Limits::default()));
+    let master = state.solve(output).unwrap();
+    assert_eq!(order(&master), [C, D, B, A]);
+    assert_eq!(slot(&master, C).rect, rect(0, 0, 300, 300));
+    assert_eq!(slot(&master, B).rect, rect(300, 0, 200, 300));
+    state.mode = Mode::Scroll;
+    let restored = state.solve(output).unwrap();
+    assert_eq!(order(&restored), [A, B, C, D]);
+    assert_eq!(slot(&restored, B), slot(&before, B));
+    assert_eq!(slot(&restored, C), slot(&before, C));
+    state.mode = Mode::Master;
+    assert_eq!(state.solve(output).unwrap(), master);
+    state.remove(B);
+    state.mode = Mode::Scroll;
+    let after = state.solve(output).unwrap();
+    assert_eq!(order(&after), [A, C, D]);
+    assert_eq!(slot(&after, C).rect, rect(155, 0, 400, 600));
+    assert!(!state.place(C, at(B, Direction::Down)));
+    assert_eq!(state.solve(output).unwrap(), after);
+}
+
+#[test]
+fn focus_reveal_centering_lone_rule_and_clipped_drop_zones() {
+    let mut state = layout(&[A]);
+    let output = rect(0, 0, 600, 400);
+    state.center = Center::Always;
+    assert_eq!(slot(&state.solve(output).unwrap(), A).rect.origin.x, 0);
+    state.center_lone = true;
+    assert_eq!(slot(&state.solve(output).unwrap(), A).rect.origin.x, 150);
+    state.focus(A);
+    state.insert(B, Limits::default());
+    assert_eq!(slot(&state.solve(output).unwrap(), A).rect.origin.x, 150);
+    state.center = Center::Overflow;
+    assert_eq!(slot(&state.solve(output).unwrap(), A).rect.origin.x, 0);
+    state.insert(C, Limits::default());
+    let plan = state.solve(output).unwrap();
+    assert_eq!(order(&plan), [A, C, B]);
+    assert_eq!(slot(&plan, A).rect.origin.x, 150);
+    assert_eq!(slot(&plan, C).clip, Some(rect(450, 0, 150, 400)));
+    assert_eq!(slot(&plan, B).clip, None);
+    assert_eq!(plan.neighbor(C, Direction::Right), Some(B));
+    assert_eq!(
+        plan.target_at(Point { x: 450, y: 12 }),
+        Some(at(C, Direction::Left))
+    );
+    assert_eq!(
+        plan.target_at(Point { x: 520, y: 200 }),
+        Some(at(C, Direction::Down))
+    );
+    assert_eq!(
+        plan.target_at(Point { x: 599, y: 12 }),
+        Some(at(C, Direction::Right))
+    );
+    assert_eq!(plan.target_at(Point { x: 600, y: 12 }), None);
+    state.center = Center::Never;
+    state.focus(B);
+    assert_eq!(slot(&state.solve(output).unwrap(), B).rect.origin.x, 300);
+}
+
+#[test]
+fn panels_single_gap_floats_and_expansion_restore_logical_positions() {
+    let mut state = layout(&[A, B]);
+    let large = rect(-100, 10, 1000, 600);
+    state.reserved = Insets {
+        left: 20,
+        top: 30,
+        ..Insets::default()
+    };
+    state.gaps = Gaps {
+        outer: 10,
+        inner: 5,
+        single: Some(0),
+    };
+    state.placement_mut(B).unwrap().floating = Some(rect(720, 460, 200, 90));
+    let original = state.solve(large).unwrap();
+    assert_eq!(slot(&original, A).rect, rect(-80, 40, 490, 570));
+    assert_eq!(slot(&original, B).rect, rect(640, 500, 200, 90));
+    let small = rect(10, 30, 200, 100);
+    let clamped = state.solve(small).unwrap();
+    assert_eq!(slot(&clamped, B).clip, Some(rect(178, 98, 32, 32)));
+    assert_eq!(clamped.target_at(Point { x: 179, y: 99 }), None);
+    state.expand(Some((B, Expansion::Maximized)));
+    let max = state.solve(small).unwrap();
+    assert_eq!(slot(&max, B).rect, rect(30, 60, 180, 70));
+    assert_eq!(order(&max), [B]);
+    state.expand(Some((B, Expansion::Fullscreen)));
+    assert_eq!(slot(&state.solve(small).unwrap(), B).rect, small);
+    state.expand(None);
+    assert_eq!(state.solve(large).unwrap(), original);
+    state.placement_mut(B).unwrap().floating = None;
+    state.center = Center::Never;
+    let tiled = state.solve(large).unwrap();
+    assert_eq!(slot(&tiled, A).rect, rect(-70, 50, 480, 550));
+    assert_eq!(slot(&tiled, B).rect.origin.x, 415);
+}
+
+#[test]
+fn constrained_rows_redistribute_and_impossible_minima_clip_without_overlap() {
+    let mut state = layout(&[A, B, C]);
+    let output = rect(0, 0, 200, 200);
+    state.place(B, at(A, Direction::Down));
+    state.place(C, at(B, Direction::Down));
+    let limits =
+        |min, max| Limits::new(Size::new(1, min).unwrap(), Size::new(500, max).unwrap()).unwrap();
+    state.placement_mut(A).unwrap().limits = limits(100, 200);
+    state.placement_mut(B).unwrap().limits = limits(10, 20);
+    let plan = state.solve(output).unwrap();
+    assert_eq!(slot(&plan, A).rect, rect(0, 0, 100, 100));
+    assert_eq!(slot(&plan, B).rect, rect(0, 100, 100, 20));
+    assert_eq!(slot(&plan, C).rect, rect(0, 120, 100, 80));
+    state.gaps.inner = u32::MAX;
+    state.gaps.outer = u32::MAX;
+    state.focus(C);
+    let tiny = state.solve(rect(-1, -1, 1, 1)).unwrap();
+    assert_eq!(slot(&tiny, A).rect.size.height(), 100);
+    assert_eq!(slot(&tiny, A).clip, None);
+    assert_eq!(slot(&tiny, B).clip, None);
+    assert_eq!(slot(&tiny, C).clip, Some(rect(-1, -1, 1, 1)));
+    state.reserved.left = u32::MAX;
+    assert_eq!(state.solve(output).unwrap().work, None);
+    state.expand(Some((A, Expansion::Fullscreen)));
+    assert_eq!(slot(&state.solve(output).unwrap(), A).clip, Some(output));
+}
+
+#[test]
+fn extreme_master_ratio_and_constraints_do_not_cross_clips() {
+    let mut state = layout(&[A, B]);
+    state.mode = Mode::Master;
+    state.ratio = Ratio::new(u32::MAX - 1, u32::MAX).unwrap();
+    state.gaps.inner = u32::MAX;
+    let size = Size::new(i32::MAX as u32, i32::MAX as u32).unwrap();
+    for id in [A, B] {
+        state.placement_mut(id).unwrap().limits = Limits::new(size, size).unwrap();
+    }
+    let plan = state.solve(rect(0, 0, 3, 2)).unwrap();
+    assert_eq!(slot(&plan, A).clip, Some(rect(0, 0, 2, 2)));
+    assert_eq!(slot(&plan, B).clip, Some(rect(2, 0, 1, 2)));
+    state.focus(B);
+    let narrow = state.solve(rect(0, 0, 1, 1)).unwrap();
+    assert_eq!(slot(&narrow, A).clip, None);
+    assert_eq!(slot(&narrow, B).clip, Some(rect(0, 0, 1, 1)));
+}
+
+#[test]
+fn raising_overlapping_floats_preserves_manual_pan_and_blocks_tile_drops() {
+    let mut state = layout(&[A, B, C, D]);
+    let output = rect(0, 0, 500, 500);
+    state.set_width(A, logical(400));
+    state.set_width(B, logical(400));
+    for id in [C, D] {
+        state.placement_mut(id).unwrap().floating = Some(rect(100, 100, 200, 200));
+    }
+    state.pan(135);
+    let before = state.solve(output).unwrap();
+    assert_eq!(order(&before), [A, B, C, D]);
+    state.focus(C);
+    let after = state.solve(output).unwrap();
+    assert_eq!(order(&after), [A, B, D, C]);
+    assert_eq!(slot(&before, A), slot(&after, A));
+    assert_eq!(after.target_at(Point { x: 101, y: 101 }), None);
+    assert_eq!(
+        after.target_at(Point { x: 101, y: 99 }),
+        Some(at(A, Direction::Up))
+    );
+}
+
+#[test]
+fn exchanged_groups_keep_rows_and_geometric_ties_use_stable_ids() {
+    let mut state = layout(&[A, C, B]);
+    state.place(B, at(C, Direction::Down));
+    let output = rect(0, 0, 600, 500);
+    let plan = state.solve(output).unwrap();
+    assert_eq!(plan.neighbor(A, Direction::Right), Some(B));
+    state.swap_groups(A, B);
+    let swapped = state.solve(output).unwrap();
+    assert_eq!(order(&swapped), [C, B, A]);
+    assert_eq!(swapped.neighbor(A, Direction::Left), Some(B));
+    assert_eq!(swapped.neighbor(C, Direction::Down), Some(B));
+    state.mode = Mode::Master;
+    assert_eq!(order(&state.solve(output).unwrap()), [A, C, B]);
+}
+
+#[test]
+fn surviving_tiled_sibling_keeps_the_anchor_on_close_hide_or_float() {
+    let last = WindowId::new(1, 5, 1);
+    let output = rect(0, 0, 500, 600);
+    for change in ["close", "hide", "float"] {
+        let mut state = layout(&[A, B, C, D, last]);
+        for id in [A, B, last] {
+            state.set_width(id, logical(400));
+        }
+        state.place(C, at(B, Direction::Down));
+        state.place(D, at(C, Direction::Down));
+        state.placement_mut(B).unwrap().visible = false;
+        state.pan(450);
+        assert_eq!(slot(&state.solve(output).unwrap(), D).rect.origin.x, -50);
+        match change {
+            "close" => assert!(state.remove(C)),
+            "hide" => state.placement_mut(C).unwrap().visible = false,
+            _ => state.placement_mut(C).unwrap().floating = Some(rect(5, 5, 100, 100)),
+        }
+        let after = state.solve(output).unwrap();
+        assert_eq!(slot(&after, D).rect.origin.x, -50, "{change}");
+        assert_eq!(slot(&after, last).rect.origin.x, 350, "{change}");
+    }
+}
+
+#[test]
+fn capped_rows_at_the_equal_share_leave_all_spare_height_to_the_free_row() {
+    let mut state = layout(&[A, B, C]);
+    state.place(B, at(A, Direction::Down));
+    state.place(C, at(B, Direction::Down));
+    let cap = Limits::new(Size::new(1, 1).unwrap(), Size::new(100, 33).unwrap()).unwrap();
+    for id in [A, B] {
+        state.placement_mut(id).unwrap().limits = cap;
+    }
+    let plan = state.solve(rect(0, 0, 100, 101)).unwrap();
+    assert_eq!(slot(&plan, A).rect, rect(0, 0, 50, 33));
+    assert_eq!(slot(&plan, B).rect, rect(0, 33, 50, 33));
+    assert_eq!(slot(&plan, C).rect, rect(0, 66, 50, 35));
+}
+
+#[test]
+fn failed_solve_does_not_consume_pan_and_hidden_members_survive() {
+    let mut state = layout(&[A, B, C]);
+    state.center = Center::Never;
+    let output = rect(0, 0, 200, 300);
+    state.pan(75);
+    assert_eq!(
+        state.solve(rect(i32::MAX, 0, 200, 300)),
+        Err(CoordinateOverflow)
+    );
+    let panned = state.solve(output).unwrap();
+    assert_eq!(slot(&panned, A).rect.origin.x, -75);
+    state.placement_mut(B).unwrap().visible = false;
+    assert_eq!(order(&state.solve(output).unwrap()), [A, C]);
+    state.placement_mut(B).unwrap().visible = true;
+    assert_eq!(order(&state.solve(output).unwrap()), [A, B, C]);
+}

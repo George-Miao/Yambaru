@@ -1,0 +1,370 @@
+"""Run the NixOS session entry as pilot, clean and with generated and local settings."""
+
+from configparser import ConfigParser
+import json
+import os
+from pathlib import Path
+from subprocess import Popen, check_output, run
+import sys
+
+from evdev import ecodes as e
+
+from desktop import (
+    FORBIDDEN, KEYS, PID, binding, chord, desktop, framed, quit_with_terminal, released, startup,
+)
+from native import devices
+from navigation import identity
+from pad import open_pad
+from session import (
+    INSTALLED_PID, LOG, RUNTIME, check_signal, diagnostic, pilot, presented, seat, single_head,
+    snapshot, start,
+)
+
+
+INSTALLED = Path("/etc/session-test")
+CONFIG = Path("yambaru/config.toml")
+XDG = RUNTIME / "user settings"
+PLACEMENT = RUNTIME / "placement"
+
+
+def publish_pid(pid):
+    # The tty shell initially publishes its own PID. Replace it without
+    # truncating a live file, then signal which inode belongs to this Exec.
+    pending = PID.with_suffix(".pid.new")
+    with pending.open("x") as stream:
+        stream.write(str(pid))
+    pending.replace(PID)
+    INSTALLED_PID.hardlink_to(PID)
+
+
+def launch(command, env):
+    with Popen(command, env=env) as daemon:
+        publish_pid(daemon.pid)
+        status = daemon.wait(timeout=60)
+    assert status == 0, status
+    released()
+    INSTALLED_PID.unlink()
+    print("desktop: clean exit", flush=True)
+
+
+def login(connector):
+    assert os.getuid() == 1000 and os.ttyname(0) == "/dev/tty1"
+    entry = ConfigParser(interpolation=None)
+    entry.read(INSTALLED / "yambaru.desktop")
+    # The session publishes one absolute executable, never a shell command.
+    command = [entry["Desktop Entry"]["Exec"]]
+    assert Path(command[0]).is_absolute()
+    env = dict(os.environ, DISPLAY=":99", WAYLAND_DISPLAY="stale", WAYLAND_SOCKET="99",
+               XDG_SESSION_TYPE="tty", XDG_CURRENT_DESKTOP="stale",
+               XDG_SESSION_DESKTOP="stale", DESKTOP_SESSION="stale")
+    env.pop("XDG_CONFIG_HOME", None)
+    fallback = Path.home() / ".config" / CONFIG
+    assert not fallback.exists()
+    launch(command, env)
+
+    # The default path must not be ignored when present but invalid. Leave it
+    # in place for the second login to prove that the XDG path takes priority.
+    fallback.parent.mkdir(parents=True, exist_ok=True)
+    fallback.write_text('version = 1\n[outputs.DP-1]\nmode = "hdr"\n' + startup(FORBIDDEN))
+    rejected = run(command, env=env, capture_output=True, text=True, timeout=5)
+    assert rejected.returncode > 0 and "requires SDR" in rejected.stderr, rejected
+    assert "WAYLAND_DISPLAY=" not in rejected.stdout
+    released()
+    print("session: rejected invalid fallback profile", rejected.stderr, flush=True)
+    settings = XDG / CONFIG.parent
+    settings.mkdir(parents=True)
+    for name in (CONFIG.name, "base.toml"):
+        (settings / name).symlink_to(INSTALLED / name)
+    env["XDG_CONFIG_HOME"] = str(XDG)
+    with open("/run/start-yambaru") as gate:
+        assert gate.readline().strip() == connector
+    launch(command, env)
+
+    # Do not write through either of the generated settings links.
+    config = PLACEMENT / CONFIG
+    config.parent.mkdir(parents=True)
+    config.write_text(rule_profile(31, f'output = "{connector}"'))
+    env["XDG_CONFIG_HOME"] = str(PLACEMENT)
+    with open("/run/start-yambaru") as gate:
+        assert gate.readline().strip() == connector
+    launch(command, env)
+
+
+def check_environment():
+    # Inspect the installed Exec's process, not just its clients: the
+    # compositor independently sanitizes its own children's environments.
+    process = Path("/proc") / PID.read_text()
+    values = (process / "environ").read_bytes().split(b"\0")
+    env = dict(value.split(b"=", 1) for value in values if value)
+    assert env[b"XDG_CURRENT_DESKTOP"] == b"Yambaru"
+    assert env[b"XDG_SESSION_DESKTOP"] == env[b"DESKTOP_SESSION"] == b"yambaru"
+    assert env[b"XDG_SESSION_TYPE"] == b"wayland"
+    assert {b"DISPLAY", b"WAYLAND_DISPLAY", b"WAYLAND_SOCKET"}.isdisjoint(env)
+
+
+def request_reload(error=None):
+    # Give the CLI its full five-second deadline. Neither an exit code nor
+    # EOF alone confirms a decision; require one correlated, bounded reply.
+    result = run(["yam", "reload"], capture_output=True, timeout=7, **pilot())
+    assert result.returncode == (1 if error else 0)
+    assert result.stdout.endswith(b"\n") and result.stdout.count(b"\n") == 1
+    reply = json.loads(result.stdout)
+    if error:
+        messages = {
+            "unavailable": (b"Reload unavailable. Check that the desktop is unlocked and IPC "
+                            b"reload was enabled at startup.\n"),
+            "rejected": (b"Reload rejected. Previous settings retained. Check the profile and "
+                         b"includes; some changes require restarting the session.\n"),
+        }
+        assert reply == {"version": 1, "id": 1, "type": "error", "error": error}
+        assert result.stderr == messages[error]
+        return None
+    assert not result.stderr
+    epoch = reply["epoch"]
+    assert type(epoch) is int
+    assert reply == {"version": 1, "id": 1, "type": "reloaded", "epoch": epoch}
+    return epoch
+
+
+def scaled_state(rate, epoch=None):
+    # Read exactly once after each decision, retaining the envelope to
+    # compare the receipt against the live session, not a cached epoch.
+    reply = json.loads(check_output(["yam", "snapshot"], timeout=3, **pilot()))
+    assert reply["type"] == "snapshot"
+    if epoch is not None:
+        assert reply["epoch"] == epoch
+    state = reply["native"]
+    assert "output" not in state and isinstance(state["outputs"], list)
+    head = single_head(state)
+    check_signal(head)
+    assert head["scale"] == 1.5 and (head["width"], head["height"]) == (1280, 720), head
+    assert state["keyboard"]["repeat_rate_hz"] == rate
+    assert state["keyboard"]["repeat_delay_ms"] == 325
+    workspace = head["workspace"]
+    focus = state["seat"]["focus"]
+    assert focus is not None
+    return (reply["epoch"], head["connector"], head["generation"],
+            workspace["slot"], workspace["generation"], focus)
+
+
+def replace_base(profile):
+    # Replace the relative include as pilot. Never write through a store link.
+    run(["sh", "-eu", "-c", '''
+        cd "$1"
+        if [ "$2" = restore ]; then
+            ln -s "$3" base.new
+        else
+            cat > base.new
+        fi
+        mv -T base.new base.toml
+    ''', "reload", str(XDG / CONFIG.parent), "restore" if profile is None else "update",
+         str(INSTALLED / "base.toml")], input=profile, text=True, check=True, **pilot())
+
+
+def hup_base(profile, reason=""):
+    replace_base(profile)
+    offset = LOG.stat().st_size
+    run(["sh", "-eu", "-c", 'kill -HUP "$(cat "$XDG_RUNTIME_DIR/yambaru.pid")"'],
+        check=True, **pilot())
+    line = diagnostic(offset, "yambaru: config reload ")
+    assert f"yambaru: config reload rejected: {reason}" in line
+
+
+def confirmed_reload():
+    active = scaled_state(31)
+
+    def base(rate, enabled="true"):
+        return (f"version = 1\n[desktop]\nipc_reload = {enabled}\n"
+                f"[keyboard]\nrepeat_rate_hz = {rate}\n")
+
+    replace_base(base(37))
+    epoch = request_reload()
+    assert scaled_state(37, epoch) == active
+    print("session: confirmed relative include applied at 37 Hz")
+
+    # A malformed include, a wrong type and a valid but changed display
+    # policy must each reject the entire update, including the new rate.
+    for invalid in (
+        base(38) + "bindings = [\n",
+        base(38, '"true"'),
+        base(38) + '[outputs.DP-3]\nmode = "sdr"\nscale = 1.25\n',
+    ):
+        replace_base(invalid)
+        request_reload("rejected")
+        assert scaled_state(37) == active
+
+    # Neither an independent HUP nor IPC may change startup eligibility.
+    hup_base(base(38, "false"), "changing desktop.ipc_reload requires restart")
+    assert scaled_state(37) == active
+    request_reload("rejected")
+    assert scaled_state(37) == active
+    replace_base(None)
+    epoch = request_reload()
+    assert scaled_state(31, epoch) == active
+    print("session: retained 37 Hz on rejection, restored generated 31 Hz through IPC")
+
+
+def rollback(mouse):
+    active = scaled_state(31)
+    # Smithay rounds 1280x720 up to 854x480 at 1.5x. Exercise the logical
+    # boundary as well as checking the scale advertised in the snapshot.
+    before = seat()
+    for axis in (e.REL_X, e.REL_Y):
+        mouse.write(e.EV_REL, axis, 4000)
+    mouse.syn()
+    x, y = seat(lambda s: s["motions"] > before["motions"])["pointer"]
+    assert 853 < x < 854 and 479 < y < 480, (x, y)
+
+    hup_base("version = 1\n[keyboard]\nrepeat_rate_hz = 5\nbindings = [\n")
+    assert scaled_state(31) == active
+
+
+def rule_profile(rate, effect):
+    foot = ["foot", "--app-id=placed"]
+    return f'''version = 1
+[keyboard]
+repeat_rate_hz = {rate}
+{startup(foot)}
+[[desktop.rules]]
+app_id = "placed"
+{effect}
+{binding(e.KEY_ENTER, foot)}
+[[keyboard.bindings]]
+code = {e.KEY_B}
+modifiers = ["super"]
+action = "previous-workspace"
+
+[[keyboard.bindings]]
+code = {e.KEY_F}
+modifiers = ["super"]
+action = "quit"
+'''
+
+
+def reload_rules(profile, expected):
+    offset = LOG.stat().st_size
+    run(["sh", "-eu", "-c", '''
+        cd "$1"
+        cat > config.new
+        mv config.new config.toml
+        kill -HUP "$(cat "$XDG_RUNTIME_DIR/yambaru.pid")"
+    ''', "reload", str(PLACEMENT / CONFIG.parent)],
+        input=profile, text=True, check=True, **pilot())
+    assert f"yambaru: config reload {expected}" in diagnostic(offset, "yambaru: config reload ")
+
+
+def placement(keyboard):
+    start(export=False)
+    check_environment()
+    first = {"output": "matched", "workspace": "current", "floating": False}
+    later = {"output": "default", "workspace": "new", "floating": False}
+    frame = None
+
+    def shown(effect, rate, previous=None, *, after_reload=False):
+        nonlocal frame
+
+        def ready(state):
+            if not presented(state, frame if previous else None):
+                return False
+            head = single_head(state)
+            seat = state["seat"]
+            return (head["workspace"]["mode"] == "idle" and not seat["keys_down"]
+                    and state["keyboard"]["repeat_rate_hz"] == rate
+                    and seat["focus"] is not None
+                    and (effect is None or "initial_placement" in seat)
+                    and (not previous or seat["focus"] != previous["root"]))
+
+        # A completed reload must already enforce the policy on the first
+        # explicit snapshot. Do not poll until a misplaced receipt disappears.
+        if after_reload:
+            state = snapshot()
+            assert ready(state)
+        else:
+            state = snapshot(ready)
+        head = single_head(state)
+        frame = head["presented_frame"]
+        if effect is None:
+            assert "initial_placement" not in state["seat"]
+        else:
+            assert state["seat"]["initial_placement"] == effect
+        return {
+            "head": (head["connector"], head["generation"]),
+            "home": identity(head["workspace"]),
+            "root": state["seat"]["focus"],
+        }
+
+    initial = shown(first, 31)
+    # A valid local profile alone grants no IPC reload; HUP still works.
+    request_reload("unavailable")
+    active = rule_profile(32, 'workspace = "new"')
+    reload_rules(active, "accepted")
+    assert shown(first, 32, after_reload=True) == initial
+    chord(keyboard, e.KEY_ENTER)
+    second = shown(later, 32, initial)
+
+    # Valid changes to repeat, placement and privacy must all roll back
+    # when the same transaction attempts to rescale a running output.
+    protect = '\n[scene]\nprivate_apps = ["placed"]\n'
+    clear = "\n[scene]\nprivate_apps = []\n"
+    connector, _ = second["head"]
+    rejected = rule_profile(33, "floating = true") + f'\n[outputs."{connector}"]\nscale = 1.5\n'
+    reason = "rejected: output policy cannot change during a native session"
+    reload_rules(rejected + protect, reason)
+    assert shown(later, 32, after_reload=True) == second
+    chord(keyboard, e.KEY_ENTER)
+    third = shown(later, 32, second)
+    assert initial["head"] == second["head"] == third["head"]
+    assert len({initial["home"], second["home"], third["home"]}) == 3
+    assert len({initial["root"], second["root"], third["root"]}) == 3
+
+    # A standing window keeps its original home and first-map decision.
+    # Only the accepted clear may make the receipt visible again.
+    reload_rules(active + protect, "accepted")
+    assert shown(None, 32, after_reload=True) == third
+    reload_rules(rejected + clear, reason)
+    assert shown(None, 32, after_reload=True) == third
+    reload_rules(active + clear, "accepted")
+    assert shown(later, 32, after_reload=True) == third
+    print("session: protected, retained and restored the focused placement receipt")
+
+    # Navigate back through both actual homes. An unchanged historical
+    # receipt alone would not detect an existing window silently moving.
+    current = third
+    for prior, effect in ((second, later), (initial, first)):
+        chord(keyboard, e.KEY_B)
+        current = shown(effect, 32, current)
+        assert current == prior
+    print("session: confirmed distinct foot homes and retained placement after rejected reload")
+    offset = LOG.stat().st_size
+    chord(keyboard, e.KEY_F)
+    print(diagnostic(offset, "desktop: clean exit"))
+
+
+def main():
+    with devices(keys=KEYS) as (keyboard, mouse), open_pad():
+        start(export=False)
+        check_environment()
+        frame = desktop(None, focused=False)
+        request_reload("unavailable")
+        quit_with_terminal(keyboard, frame)
+
+        # Reuse the login FIFO only after the first supervisor observed a clean
+        # quit. The configured session must focus a terminal without a shortcut.
+        start(export=False, scale=1.5)
+        check_environment()
+        frame = desktop(None, focused=True, ready=lambda: framed("from-settings"))
+        print("session: generated profile presented foot", frame)
+        confirmed_reload()
+        rollback(mouse)
+        # The accepted non-default quit binding came from the malformed file.
+        offset = LOG.stat().st_size
+        chord(keyboard, e.KEY_F)
+        print(diagnostic(offset, "desktop: clean exit"))
+        placement(keyboard)
+
+
+if __name__ == "__main__":
+    if sys.argv[1:2] == ["--login"]:
+        login(sys.argv[2])
+    else:
+        main()

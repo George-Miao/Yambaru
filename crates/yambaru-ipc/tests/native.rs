@@ -9,8 +9,10 @@ use compio::time::timeout;
 use futures_channel::oneshot;
 use futures_util::future::join;
 use yambaru_ipc::native::{
-    Acceleration, Encoding, Format, MAX_OUTPUTS, Output, Pad, Report, ResolutionSource, Seat,
-    Signal, SignalFailure, SignalPolicy,
+    Acceleration, Encoding, Format, Keyboard, LayoutMemory, Lock, MAX_MICE, MAX_OUTPUTS, MAX_PADS,
+    Mouse, Output, Pad, PlacementEffect, PlacementOutput, PlacementWorkspace, Report,
+    ResolutionSource, Seat, Setting, Signal, SignalFailure, SignalPolicy, Switches, Workspace,
+    WorkspaceMode,
 };
 use yambaru_ipc::{Client, Command, Failure, Outcome, Reply, Request, Server};
 
@@ -36,6 +38,24 @@ fn pad(id: u64) -> Pad {
         resolution_x: Some(42),
         resolution_source: ResolutionSource::Device,
         fallback_reason: None,
+        disable_while_typing: None,
+        natural_scroll: None,
+        left_handed: None,
+    }
+}
+
+fn mouse(id: u64) -> Mouse {
+    Mouse {
+        id,
+        name: "External mouse".into(),
+        natural_scroll: Setting {
+            requested: Some(true),
+            effective: Some(true),
+        },
+        left_handed: Setting {
+            requested: None,
+            effective: Some(false),
+        },
     }
 }
 
@@ -68,6 +88,7 @@ fn output(generation: u64) -> Output {
         scale: 1.0,
         signal: SDR,
         presented_frame: None,
+        workspace: None,
     }
 }
 
@@ -83,9 +104,13 @@ fn explicit_queries_sample_local_state_without_publishing_motion_revisions() {
         let handle = server.handle();
         let state = RefCell::new(Report {
             active: true,
+            lock: None,
             outputs: vec![output(1)],
             pads: vec![pad(5)],
             seat: Seat::default(),
+            keyboard: None,
+            switches: None,
+            mice: None,
         });
         let samples = Cell::new(0);
         let (stop, shutdown) = oneshot::channel();
@@ -102,13 +127,46 @@ fn explicit_queries_sample_local_state_without_publishing_motion_revisions() {
             assert!(initial.native.is_none());
             let before = query(&path, Command::Snapshot, 0).await;
             assert_eq!(before.native.as_deref(), Some(&*state.borrow()));
+            // A pre-extension v1 sample passed through both the server and
+            // client. Missing reports must stay missing, not become "off".
+            let legacy = serde_json::to_value(&before.native).unwrap();
+            assert!(legacy["seat"].get("initial_placement").is_none());
+            for key in ["lock", "keyboard", "switches", "mice"] {
+                assert!(legacy.get(key).is_none());
+            }
+            for key in ["disable_while_typing", "natural_scroll", "left_handed"] {
+                assert!(legacy["pads"][0].get(key).is_none());
+            }
             {
                 let mut current = state.borrow_mut();
                 current.outputs[0].presented_frame = Some(8);
                 current.outputs[0].signal = PRESENTED_SDR;
+                current.keyboard = Some(Keyboard {
+                    group: 1,
+                    layout: "German".into(),
+                    memory: LayoutMemory::Global,
+                    repeat_delay_ms: 1,
+                    repeat_rate_hz: 0,
+                    sources: None,
+                    settled: None,
+                });
+                current.switches = Some(Switches {
+                    lid_closed: None,
+                    tablet_mode: Some(false),
+                });
+                current.mice = Some(vec![mouse(9)]);
+                current.pads[0].disable_while_typing = Some(Setting {
+                    requested: None,
+                    effective: Some(true),
+                });
                 current.seat = Seat {
                     pointer: [145.5, 260.25],
                     focus: Some(27),
+                    initial_placement: Some(PlacementEffect {
+                        output: PlacementOutput::Unavailable,
+                        workspace: PlacementWorkspace::ReusedEmpty,
+                        floating: true,
+                    }),
                     motions: 3,
                     pad_motions: 2,
                     gain_applications: 2,
@@ -125,23 +183,85 @@ fn explicit_queries_sample_local_state_without_publishing_motion_revisions() {
             assert_eq!(during.native.as_deref(), Some(&*state.borrow()));
             assert_eq!(before.native.unwrap().outputs[0].presented_frame, None);
             assert_eq!(before.result, during.result);
+            let legacy = serde_json::to_value(&during.native).unwrap();
+            assert_eq!(
+                legacy["seat"]["initial_placement"],
+                serde_json::json!({
+                    "output": "unavailable",
+                    "workspace": "reused_empty",
+                    "floating": true,
+                })
+            );
+            assert!(legacy["keyboard"].get("sources").is_none());
+            assert!(legacy["keyboard"].get("settled").is_none());
+            {
+                let mut current = state.borrow_mut();
+                let keyboard = current.keyboard.as_mut().unwrap();
+                keyboard.sources = Some(2);
+                keyboard.settled = Some(false);
+            }
+            let pending = query(&path, Command::Snapshot, 0).await;
+            assert_eq!(pending.result, during.result);
+            assert_eq!(pending.native.as_deref(), Some(&*state.borrow()));
+
+            let original = state.borrow().clone();
+            for (lock, name) in [(Lock::Covering, "covering"), (Lock::Ready, "ready")] {
+                let mut report = original.clone();
+                report.outputs[0].workspace = Some(Workspace {
+                    slot: 7,
+                    generation: 3,
+                    switches: 5,
+                    mode: WorkspaceMode::Idle,
+                    offset: 0,
+                });
+                report.seat.keys_down = 2;
+                report.redact(lock);
+                state.replace(report);
+                let reply = query(&path, Command::Snapshot, 0).await;
+                let json = serde_json::to_value(reply.native).unwrap();
+                assert_eq!(json["lock"], name);
+                assert!(json.get("keyboard").is_none());
+                assert_eq!(json["seat"], serde_json::to_value(Seat::default()).unwrap());
+                assert_eq!(json["outputs"][0]["connector"], "Virtual-1");
+                assert!(json["outputs"][0]["presented_frame"].is_null());
+                assert!(json["outputs"][0].get("workspace").is_none());
+                assert_eq!(reply.result, pending.result);
+            }
+            state.replace(original);
             {
                 let mut current = state.borrow_mut();
                 current.active = false;
                 current.outputs.clear();
+                current.seat.initial_placement = None;
+                let keyboard = current.keyboard.as_mut().unwrap();
+                keyboard.sources = Some(0);
+                keyboard.settled = Some(true);
                 current.pads.clear();
+                current.mice = Some(Vec::new());
+                current.switches = Some(Switches {
+                    lid_closed: None,
+                    tablet_mode: None,
+                });
                 current.seat.buttons_down = 0;
                 current.seat.grabbed = false;
                 current.seat.drag = false;
                 current.seat.releases += 1;
             }
             let suspended = query(&path, Command::Snapshot, 0).await;
+            assert_eq!(suspended.result, pending.result);
+            let prior = pending.native.unwrap().keyboard.unwrap();
+            assert_eq!((prior.sources, prior.settled), (Some(2), Some(false)));
             assert_eq!(suspended.native.as_deref(), Some(&*state.borrow()));
             assert!(suspended.native.unwrap().outputs.is_empty());
             {
                 let mut current = state.borrow_mut();
                 current.active = true;
                 current.outputs.push(output(2));
+                current.seat.initial_placement = Some(PlacementEffect {
+                    output: PlacementOutput::Matched,
+                    workspace: PlacementWorkspace::New,
+                    floating: false,
+                });
                 current.pads.push(Pad {
                     acceleration: Acceleration::Libinput,
                     resolution_x: None,
@@ -170,10 +290,10 @@ fn explicit_queries_sample_local_state_without_publishing_motion_revisions() {
                 }
             );
             assert!(stale.native.is_none());
-            assert_eq!(samples.get(), 4);
+            assert_eq!(samples.get(), 7);
             // Reject oversized provider data before serialization. A failure
             // must still settle the request and leave room for the next one.
-            state.borrow_mut().pads = (0..65).map(pad).collect();
+            state.borrow_mut().pads = (0..=MAX_PADS as u64).map(pad).collect();
             let oversized = query(&path, Command::Snapshot, 1).await;
             assert_eq!(
                 oversized.result,
@@ -185,6 +305,83 @@ fn explicit_queries_sample_local_state_without_publishing_motion_revisions() {
             state.borrow_mut().pads.clear();
             let after = query(&path, Command::Snapshot, 1).await;
             assert_eq!(after.native.as_deref(), Some(&*state.borrow()));
+            stop.send(()).unwrap();
+        };
+        let (result, ()) = timeout(Duration::from_secs(3), join(run, check))
+            .await
+            .unwrap();
+        result.unwrap();
+        assert_eq!(handle.stats().admitted, handle.stats().settled);
+    });
+}
+
+#[test]
+fn invalid_input_reports_are_rejected_without_truncating_the_next_sample() {
+    Runtime::new().unwrap().block_on(async {
+        let dir = tempfile::Builder::new()
+            .permissions(Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap();
+        let path = dir.path().join("session");
+        let server = Server::bind_at(&path).unwrap();
+        let handle = server.handle();
+        let keyboard = |group, layout: &str, repeat_delay_ms, repeat_rate_hz| Keyboard {
+            group,
+            layout: layout.into(),
+            memory: LayoutMemory::PerWindow,
+            repeat_delay_ms,
+            repeat_rate_hz,
+            sources: None,
+            settled: None,
+        };
+        let mut mice: Vec<_> = (0..MAX_MICE as u64).map(mouse).collect();
+        mice[0].name = "é".repeat(128);
+        let state = RefCell::new(Report {
+            active: true,
+            lock: None,
+            outputs: Vec::new(),
+            pads: (0..MAX_PADS as u64).map(pad).collect(),
+            seat: Seat::default(),
+            keyboard: None,
+            switches: None,
+            mice: Some(mice),
+        });
+        let (stop, shutdown) = oneshot::channel();
+        let run = server.run_native(async { shutdown.await.unwrap() }, || state.borrow().clone());
+        let rejected = || async {
+            let reply = query(&path, Command::Snapshot, 0).await;
+            assert_eq!(
+                reply.result,
+                Outcome::Error {
+                    error: Failure::Exhausted
+                }
+            );
+            assert!(reply.native.is_none());
+        };
+        let check = async {
+            rejected().await;
+            {
+                let mut current = state.borrow_mut();
+                let mice = current.mice.as_mut().unwrap();
+                mice[0].name = "M".repeat(255);
+                mice.push(mouse(MAX_MICE as u64));
+            }
+            rejected().await;
+            state.borrow_mut().mice.as_mut().unwrap().pop();
+            for invalid in [
+                keyboard(4, "German", 400, 25),
+                keyboard(0, "", 400, 25),
+                keyboard(0, &"é".repeat(128), 400, 25),
+                keyboard(0, "German", 0, 25),
+                keyboard(0, "German", 5001, 25),
+                keyboard(0, "German", 400, 101),
+            ] {
+                state.borrow_mut().keyboard = Some(invalid);
+                rejected().await;
+            }
+            state.borrow_mut().keyboard = Some(keyboard(3, &"日".repeat(85), 5000, 100));
+            let full = query(&path, Command::Snapshot, 0).await;
+            assert_eq!(full.native.as_deref(), Some(&*state.borrow()));
             stop.send(()).unwrap();
         };
         let (result, ()) = timeout(Duration::from_secs(3), join(run, check))
@@ -223,15 +420,26 @@ fn snapshots_keep_independent_flip_histories_and_reject_partial_head_lists() {
                     ..SDR
                 },
                 presented_frame: Some(7),
+                workspace: Some(Workspace {
+                    slot: 5,
+                    generation: 3,
+                    switches: 4_294_967_296,
+                    mode: WorkspaceMode::Switch,
+                    offset: -103,
+                }),
                 ..output(2)
             },
         ]);
         let (stop, shutdown) = oneshot::channel();
         let run = server.run_native(async { shutdown.await.unwrap() }, || Report {
             active: true,
+            lock: None,
             outputs: heads.borrow().clone(),
             pads: Vec::new(),
             seat: Seat::default(),
+            keyboard: None,
+            switches: None,
+            mice: None,
         });
         let check = async {
             let mut events = Client::send(&path, Request::new(2, Command::Subscribe))
@@ -241,6 +449,18 @@ fn snapshots_keep_independent_flip_histories_and_reject_partial_head_lists() {
             assert!(initial.native.is_none());
             let both = query(&path, Command::Snapshot, 0).await.native.unwrap();
             assert_eq!(both.outputs, *heads.borrow());
+            let outputs = serde_json::to_value(&both.outputs).unwrap();
+            assert!(outputs[0].get("workspace").is_none());
+            assert_eq!(
+                outputs[1]["workspace"],
+                serde_json::json!({
+                    "slot": 5,
+                    "generation": 3,
+                    "switches": 4_294_967_296_u64,
+                    "mode": "switch",
+                    "offset": -103,
+                })
+            );
 
             // A flip alone does not prove that the expected properties latched.
             // Preserve the frame receipt but report no encoding or depth until

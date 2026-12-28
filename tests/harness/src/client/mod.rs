@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::fs::File;
-use std::io;
+use std::io::{self, Write};
 use std::os::fd::AsFd;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
@@ -17,9 +17,14 @@ use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, deleg
 use wayland_protocols::wp::fractional_scale::v1::client::{
     wp_fractional_scale_manager_v1, wp_fractional_scale_v1,
 };
+use wayland_protocols::xdg::activation::v1::client::xdg_activation_v1::XdgActivationV1;
 use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
 
+mod activation;
 mod children;
+mod decoration;
+mod dialog;
+pub mod ime;
 mod seat;
 
 const SYNC_TIMEOUT: Duration = Duration::from_secs(5);
@@ -48,11 +53,18 @@ struct Window {
     scale: Option<wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1>,
     seat: seat::Seat,
     children: children::Children,
+    activation: Option<XdgActivationV1>,
+    decoration: decoration::Decoration,
+    dialogs: dialog::Dialogs,
+    ime: ime::State,
     synced: bool,
     size: (i32, i32),
+    maximized: bool,
+    fullscreen: bool,
     pending: Option<u32>,
     configured: bool,
     outputs: BTreeMap<u32, OutputInfo>,
+    heads: BTreeMap<u32, wl_output::WlOutput>,
     events: Vec<ClientEvent>,
 }
 
@@ -61,6 +73,7 @@ struct Window {
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct OutputInfo {
     pub mode: Option<(i32, i32)>,
+    pub refresh_mhz: Option<i32>,
     pub scale: Option<i32>,
     pub transform: Option<wl_output::Transform>,
 }
@@ -71,6 +84,7 @@ pub enum Surface {
     Popup,
     ChildA,
     ChildB,
+    Dialog(u64),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -94,6 +108,20 @@ pub enum ClientEvent {
     LeftOutput(u32),
     GlobalRemoved(u32),
     PreferredScale(u32),
+    Keymap,
+    EnterKey(u32),
+    RepeatInfo {
+        rate: i32,
+        delay: i32,
+    },
+    Modifiers {
+        serial: u32,
+        depressed: u32,
+        latched: u32,
+        locked: u32,
+        group: u32,
+    },
+    ShortcutsInhibited(bool),
     KeyboardFocus(bool),
     PointerFocus(Option<Surface>),
     /// Surface-local coordinates immediately following a pointer focus gain.
@@ -113,6 +141,26 @@ pub enum ClientEvent {
         key: u32,
         pressed: bool,
     },
+    VerticalAxis {
+        time: u32,
+        value: f64,
+    },
+    VerticalStop(u32),
+    HorizontalAxis {
+        time: u32,
+        value: f64,
+    },
+    HorizontalStop(u32),
+    AxisSource(wayland_client::protocol::wl_pointer::AxisSource),
+    AxisRelativeDirection {
+        axis: wayland_client::protocol::wl_pointer::Axis,
+        direction: wayland_client::protocol::wl_pointer::AxisRelativeDirection,
+    },
+    AxisValue120 {
+        axis: wayland_client::protocol::wl_pointer::Axis,
+        value120: i32,
+    },
+    AxisFrame,
     Locked(bool),
     Motion {
         x: f64,
@@ -129,10 +177,13 @@ impl XdgClient {
     /// Discover globals on an explicit test socket and request the initial
     /// configure.
     pub fn connect(socket: &Path, title: &str) -> io::Result<Self> {
-        let client = Self::create(socket, title)?;
-        client.surface.commit();
-        client.queue.flush().map_err(io::Error::other)?;
-        Ok(client)
+        Self::create(socket, title)?.initial_commit()
+    }
+
+    fn initial_commit(self) -> io::Result<Self> {
+        self.surface.commit();
+        self.queue.flush().map_err(io::Error::other)?;
+        Ok(self)
     }
 
     /// Deliberately violate the initial XDG handshake on a disposable
@@ -201,6 +252,42 @@ impl XdgClient {
 
     pub fn outputs(&self) -> &BTreeMap<u32, OutputInfo> {
         &self.window.outputs
+    }
+
+    pub fn maximize(&self, enabled: bool) -> io::Result<()> {
+        if enabled {
+            self.toplevel.set_maximized();
+        } else {
+            self.toplevel.unset_maximized();
+        }
+        self.connection.flush().map_err(io::Error::other)
+    }
+
+    /// Request fullscreen on a specific advertised output, or leave fullscreen.
+    pub fn fullscreen(&self, output: Option<u32>) -> io::Result<()> {
+        if let Some(name) = output {
+            let head =
+                self.window.heads.get(&name).ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "unbound wl_output")
+                })?;
+            self.toplevel.set_fullscreen(Some(head));
+        } else {
+            self.toplevel.unset_fullscreen();
+        }
+        self.connection.flush().map_err(io::Error::other)
+    }
+
+    pub fn maximized(&self) -> bool {
+        self.window.maximized
+    }
+
+    pub fn fullscreen_configured(&self) -> bool {
+        self.window.fullscreen
+    }
+
+    /// Serial the next call to `ack_configure` would acknowledge.
+    pub fn pending_configure(&self) -> Option<u32> {
+        self.window.pending
     }
 
     /// Acknowledge the newest configure before attaching a caller-owned buffer.
@@ -272,45 +359,56 @@ impl XdgClient {
         }
         let buffer = self.buffer(width, height)?;
         self.ack_configure();
+        self.attach(buffer)
+    }
+
+    /// Attach a solid XRGB frame for the last acknowledged configure. A newer
+    /// configure can already be queued without being acknowledged by this
+    /// commit.
+    pub fn commit_acked(&mut self, width: i32, height: i32, rgb: [u8; 3]) -> io::Result<u64> {
+        if !self.window.configured {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "no acknowledged configure",
+            ));
+        }
+        let buffer = self.solid(width, height, rgb)?;
+        self.attach(buffer)
+    }
+
+    fn attach(&mut self, buffer: Buffer) -> io::Result<u64> {
         buffer.commit(&self.surface, &self.queue.handle());
         self.queue.flush().map_err(io::Error::other)?;
         Ok(buffer.id)
     }
 
+    /// Create a black XRGB buffer for tests that need to order attach and
+    /// commit separately around other requests.
+    pub fn shm_buffer(&mut self, width: i32, height: i32) -> io::Result<wl_buffer::WlBuffer> {
+        Ok(self.buffer(width, height)?.buffer)
+    }
+
     fn buffer(&mut self, width: i32, height: i32) -> io::Result<Buffer> {
-        let invalid = || io::Error::new(io::ErrorKind::InvalidInput, "invalid SHM size");
-        if width <= 0 || height <= 0 {
-            return Err(invalid());
-        }
-        let stride = width.checked_mul(4).ok_or_else(invalid)?;
-        let size = stride.checked_mul(height).ok_or_else(invalid)?;
-        let file = File::from(memfd_create("yambaru-shm", MemfdFlags::CLOEXEC)?);
-        file.set_len(size as u64)?;
-        let qh = self.queue.handle();
-        let pool = self.shm.create_pool(file.as_fd(), size, &qh, ());
-        self.buffer_id += 1;
-        let buffer = pool.create_buffer(
-            0,
+        self.solid(width, height, [0; 3])
+    }
+
+    fn solid(&mut self, width: i32, height: i32, rgb: [u8; 3]) -> io::Result<Buffer> {
+        Buffer::solid(
+            &self.shm,
+            &self.queue.handle(),
+            &mut self.buffer_id,
             width,
             height,
-            stride,
-            wl_shm::Format::Xrgb8888,
-            &qh,
-            self.buffer_id,
-        );
-        pool.destroy();
-        Ok(Buffer {
-            id: self.buffer_id,
-            buffer,
-            width,
-            height,
-        })
+            rgb,
+        )
     }
 
     /// Destroy the role before the surface, collecting final releases through a
     /// display sync.
     pub fn close(mut self) -> io::Result<Vec<ClientEvent>> {
         self.window.children.destroy();
+        self.window.dialogs.destroy();
+        self.destroy_decoration();
         self.toplevel.destroy();
         self.xdg.destroy();
         self.surface.destroy();
@@ -328,6 +426,43 @@ struct Buffer {
 }
 
 impl Buffer {
+    fn solid(
+        shm: &wl_shm::WlShm,
+        qh: &QueueHandle<Window>,
+        id: &mut u64,
+        width: i32,
+        height: i32,
+        rgb: [u8; 3],
+    ) -> io::Result<Self> {
+        let invalid = || io::Error::new(io::ErrorKind::InvalidInput, "invalid SHM size");
+        if width <= 0 || height <= 0 {
+            return Err(invalid());
+        }
+        let stride = width.checked_mul(4).ok_or_else(invalid)?;
+        let size = stride.checked_mul(height).ok_or_else(invalid)?;
+        let mut file = File::from(memfd_create("yambaru-shm", MemfdFlags::CLOEXEC)?);
+        file.set_len(size as u64)?;
+        if rgb != [0; 3] {
+            let [r, g, b] = rgb;
+            let pixel = u32::from_be_bytes([0, r, g, b]).to_ne_bytes();
+            let row = pixel.repeat(width as usize);
+            for _ in 0..height {
+                file.write_all(&row)?;
+            }
+        }
+        let pool = shm.create_pool(file.as_fd(), size, qh, ());
+        *id += 1;
+        let buffer =
+            pool.create_buffer(0, width, height, stride, wl_shm::Format::Xrgb8888, qh, *id);
+        pool.destroy();
+        Ok(Self {
+            id: *id,
+            buffer,
+            width,
+            height,
+        })
+    }
+
     fn commit(&self, surface: &wl_surface::WlSurface, qh: &QueueHandle<Window>) {
         surface.attach(Some(&self.buffer), 0, 0);
         surface.damage(0, 0, self.width, self.height);
@@ -411,21 +546,42 @@ impl Dispatch<wl_registry::WlRegistry, ()> for Window {
                 interface,
                 version,
             } => match interface.as_str() {
-                "wl_compositor" => window.compositor = Some(registry.bind(name, 1, qh, ())),
+                "wl_compositor" => {
+                    window.compositor = Some(registry.bind(name, version.min(3), qh, ()));
+                }
                 "wl_shm" => window.shm = Some(registry.bind(name, 1, qh, ())),
                 "wl_subcompositor" => {
                     window.children.subcompositor = Some(registry.bind(name, 1, qh, ()));
                 }
                 "xdg_wm_base" => window.wm = Some(registry.bind(name, 1, qh, ())),
+                "xdg_activation_v1" => window.activation = Some(registry.bind(name, 1, qh, ())),
+                "xdg_wm_dialog_v1" => window.dialogs.manager = Some(registry.bind(name, 1, qh, ())),
+                "zxdg_decoration_manager_v1" => {
+                    window.decoration.manager = Some(registry.bind(name, 1, qh, ()));
+                }
+                "zwp_text_input_manager_v3" => {
+                    window.ime.editor = Some(registry.bind(name, 1, qh, ()))
+                }
+                "zwp_input_method_manager_v2" => {
+                    window.ime.advertised = true;
+                    if window.ime.private {
+                        window.ime.manager = Some(registry.bind(name, 1, qh, ()));
+                    }
+                }
                 "wp_fractional_scale_manager_v1" => {
                     window.scale = Some(registry.bind(name, 1, qh, ()));
                 }
                 "wl_output" => {
                     window.outputs.insert(name, OutputInfo::default());
-                    registry.bind::<wl_output::WlOutput, _, _>(name, version.min(4), qh, name);
+                    window
+                        .heads
+                        .insert(name, registry.bind(name, version.min(4), qh, name));
                 }
                 "wl_seat" if window.seat.proxy.is_none() => {
-                    window.seat.proxy = Some(registry.bind(name, version.min(7), qh, ()));
+                    window.seat.proxy = Some(registry.bind(name, version.min(9), qh, ()));
+                }
+                "zwp_keyboard_shortcuts_inhibit_manager_v1" => {
+                    window.seat.shortcuts = Some(registry.bind(name, 1, qh, ()));
                 }
                 "zwp_relative_pointer_manager_v1" => {
                     window.seat.relative = Some(registry.bind(name, 1, qh, ()));
@@ -437,6 +593,7 @@ impl Dispatch<wl_registry::WlRegistry, ()> for Window {
             },
             wl_registry::Event::GlobalRemove { name } => {
                 window.outputs.remove(&name);
+                window.heads.remove(&name);
                 window.events.push(ClientEvent::GlobalRemoved(name));
             }
             _ => {}
@@ -481,8 +638,11 @@ impl Dispatch<wl_output::WlOutput, u32> for Window {
                 flags: wayland_client::WEnum::Value(flags),
                 width,
                 height,
-                ..
-            } if flags.contains(wl_output::Mode::Current) => output.mode = Some((width, height)),
+                refresh,
+            } if flags.contains(wl_output::Mode::Current) => {
+                output.mode = Some((width, height));
+                output.refresh_mhz = Some(refresh);
+            }
             wl_output::Event::Geometry { transform, .. } => {
                 output.transform = transform.into_result().ok()
             }
@@ -494,27 +654,28 @@ impl Dispatch<wl_output::WlOutput, u32> for Window {
 impl Dispatch<wl_surface::WlSurface, Surface> for Window {
     fn event(
         window: &mut Self,
-        _: &wl_surface::WlSurface,
+        surface: &wl_surface::WlSurface,
         event: wl_surface::Event,
         role: &Surface,
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        if *role != Surface::Toplevel {
+        if *role != Surface::Toplevel && !window.ime.private {
             return;
         }
-        match event {
+        let event = match event {
             wl_surface::Event::Enter { output } => {
-                window
-                    .events
-                    .push(ClientEvent::EnteredOutput(*output.data::<u32>().unwrap()));
+                ClientEvent::EnteredOutput(*output.data::<u32>().unwrap())
             }
             wl_surface::Event::Leave { output } => {
-                window
-                    .events
-                    .push(ClientEvent::LeftOutput(*output.data::<u32>().unwrap()));
+                ClientEvent::LeftOutput(*output.data::<u32>().unwrap())
             }
-            _ => {}
+            _ => return,
+        };
+        if window.ime.private {
+            window.ime.membership.push((surface.clone(), event));
+        } else {
+            window.events.push(event);
         }
     }
 }
@@ -559,7 +720,19 @@ impl Dispatch<xdg_toplevel::XdgToplevel, ()> for Window {
         _: &QueueHandle<Self>,
     ) {
         match event {
-            xdg_toplevel::Event::Configure { width, height, .. } => window.size = (width, height),
+            xdg_toplevel::Event::Configure {
+                width,
+                height,
+                states,
+            } => {
+                let (states, trailing) = states.as_chunks::<4>();
+                assert!(trailing.is_empty(), "malformed xdg_toplevel state array");
+                let has =
+                    |state: xdg_toplevel::State| states.contains(&(state as u32).to_ne_bytes());
+                window.size = (width, height);
+                window.maximized = has(xdg_toplevel::State::Maximized);
+                window.fullscreen = has(xdg_toplevel::State::Fullscreen);
+            }
             xdg_toplevel::Event::Close => window.events.push(ClientEvent::Close),
             _ => {}
         }
@@ -576,6 +749,7 @@ impl Dispatch<xdg_surface::XdgSurface, ()> for Window {
         _: &QueueHandle<Self>,
     ) {
         if let xdg_surface::Event::Configure { serial } = event {
+            window.decoration.configure(serial);
             window.pending = Some(serial);
             window.events.push(ClientEvent::Configure {
                 serial,

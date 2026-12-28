@@ -18,9 +18,24 @@ pub struct Client {
 #[derive(Debug)]
 enum Phase {
     First(UnixStream),
-    Resync(UnixStream, Snapshot),
-    Live(UnixStream, Snapshot),
+    Resync(UnixStream, Cursor),
+    Live(UnixStream, Cursor),
     Done,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Cursor {
+    epoch: u64,
+    revision: u64,
+}
+
+impl From<Snapshot> for Cursor {
+    fn from(state: Snapshot) -> Self {
+        Self {
+            epoch: state.epoch,
+            revision: state.revision,
+        }
+    }
 }
 
 impl Client {
@@ -38,7 +53,9 @@ impl Client {
     /// Read the reply or next event. A delta gap discards the old stream and
     /// requests a fresh snapshot of the same session, never a replay of an
     /// action. Dropping a pending read retires this client to avoid reusing a
-    /// partial frame.
+    /// partial frame. Desktop events are complete replacements, even across
+    /// a revision gap. EOF or an error retires the desktop epoch; discard the
+    /// displayed state before reconnecting.
     pub async fn next(&mut self) -> io::Result<Option<Reply>> {
         loop {
             let (stream, floor, live) = match std::mem::replace(&mut self.phase, Phase::Done) {
@@ -74,13 +91,47 @@ impl Client {
                 | (None, Command::Version, Outcome::Version { .. })
                 | (None, Command::Snapshot, Outcome::Snapshot(_))
                 | (None, Command::TestAction, Outcome::Applied(_)) => {}
+                (None, Command::Lock, Outcome::Locked { epoch })
+                | (None, Command::Reload, Outcome::Reloaded { epoch })
+                    if self
+                        .request
+                        .epoch
+                        .is_none_or(|requested| *epoch == requested) => {}
+                (last, Command::Desktop | Command::WatchDesktop, Outcome::Desktop(snapshot))
+                    if self
+                        .request
+                        .epoch
+                        .is_none_or(|epoch| snapshot.epoch == epoch)
+                        && last.map_or_else(
+                            || {
+                                self.request
+                                    .expected_revision
+                                    .is_none_or(|revision| revision == snapshot.revision)
+                            },
+                            |cursor| {
+                                cursor.epoch == snapshot.epoch
+                                    && cursor.revision < snapshot.revision
+                            },
+                        )
+                        && snapshot.state.fits() =>
+                {
+                    if self.request.command == Command::WatchDesktop {
+                        self.phase = Phase::Live(
+                            stream,
+                            Cursor {
+                                epoch: snapshot.epoch,
+                                revision: snapshot.revision,
+                            },
+                        );
+                    }
+                }
                 (last, Command::Subscribe, Outcome::Snapshot(state))
                     if self.request.epoch.is_none_or(|epoch| state.epoch == epoch)
                         && last.is_none_or(|s| {
                             s.epoch == state.epoch && s.revision <= state.revision
                         }) =>
                 {
-                    self.phase = Phase::Live(stream, *state);
+                    self.phase = Phase::Live(stream, (*state).into());
                 }
                 (Some(last), Command::Subscribe, Outcome::Delta(change)) if live => {
                     let state = change.state;
@@ -93,7 +144,7 @@ impl Client {
                         self.phase = Phase::Resync(connect(&self.path, self.request).await?, last);
                         continue;
                     }
-                    self.phase = Phase::Live(stream, state);
+                    self.phase = Phase::Live(stream, state.into());
                 }
                 _ => {
                     return Err(io::Error::new(
@@ -127,6 +178,49 @@ mod tests {
 
     use super::*;
     use crate::{Handle, Server};
+
+    #[test]
+    fn reload_receipts_match_the_connection_request_and_session() {
+        Runtime::new().unwrap().block_on(async {
+            let dir = tempfile::Builder::new()
+                .permissions(Permissions::from_mode(0o700))
+                .tempdir()
+                .unwrap();
+            let path = dir.path().join("session");
+            let endpoint = crate::endpoint::Endpoint::bind(&path).unwrap();
+            let request = Request {
+                epoch: Some(9),
+                ..Request::new(3, Command::Reload)
+            };
+            let mut mixed = Reply::new(3, Outcome::Reloaded { epoch: 9 });
+            mixed.native = Some(Box::new(crate::native::Report {
+                active: true,
+                lock: None,
+                outputs: vec![],
+                pads: vec![],
+                seat: Default::default(),
+                keyboard: None,
+                switches: None,
+                mice: None,
+            }));
+            for reply in [
+                Reply::new(4, Outcome::Reloaded { epoch: 9 }),
+                Reply::new(3, Outcome::Reloaded { epoch: 8 }),
+                mixed,
+            ] {
+                let mut client = Client::send(&path, request).await.unwrap();
+                let (stream, _) = endpoint.listener.accept().await.unwrap();
+                crate::protocol::incoming(&stream).await.unwrap().unwrap();
+                send(&stream, &reply).await.unwrap();
+                let error = timeout(Duration::from_secs(1), client.next())
+                    .await
+                    .unwrap()
+                    .unwrap_err();
+                assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+                assert!(client.next().await.unwrap().is_none());
+            }
+        });
+    }
 
     #[test]
     fn resubscription_rejects_an_older_snapshot_from_the_same_epoch() {

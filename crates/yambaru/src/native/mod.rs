@@ -1,118 +1,591 @@
 mod config;
 mod export;
+mod launch;
 mod report;
 
 use std::cell::{Cell, RefCell};
 use std::future::{pending, poll_fn};
 use std::io;
+use std::path::Path;
 use std::pin::pin;
 use std::task::Poll;
+use std::time::Instant;
 
 pub(super) use config::Source;
 use futures_lite::future::or;
 use yambaru::next;
-use yambaru_ipc::Server;
-use yambaru_wayland::Session;
-use yambaru_wayland::native::Config;
+use yambaru_ipc::{Handle, Server};
+use yambaru_kms::Encoding;
+use yambaru_wayland::keyboard::Request;
+use yambaru_wayland::{Session, WindowConfig};
+
+pub(super) enum Target<'a> {
+    Native(Option<&'a str>),
+    Desktop(Option<&'a str>),
+
+    #[cfg(feature = "test-input")]
+    Workspaces(Option<std::os::unix::net::UnixStream>),
+
+    #[cfg(feature = "test-input")]
+    Render,
+}
+
+impl Target<'_> {
+    fn admit(&self, window: &WindowConfig) -> io::Result<()> {
+        match (self, window.hook.is_some()) {
+            (Self::Native(_), _) => Err(io::Error::other(
+                "window profiles require --desktop or a workspace guest",
+            )),
+
+            #[cfg(feature = "test-input")]
+            (Self::Render, _) => Ok(()),
+
+            (_, true) => Err(io::Error::other(
+                "window hooks require a GPU workspace guest",
+            )),
+            (_, false) => Ok(()),
+        }
+    }
+}
+
+pub(super) fn target(
+    driver: Option<&str>,
+    desktop: bool,
+    #[cfg(feature = "test-input")] input_method_fd: Option<i32>,
+) -> io::Result<Target<'_>> {
+    #[cfg(feature = "test-input")]
+    {
+        let render = std::env::var("YAMBARU_RENDER_VKMS").as_deref() == Ok("1");
+        let workspaces = std::env::var("YAMBARU_WORKSPACES_VKMS").as_deref() == Ok("1");
+        check_guest(driver, desktop, workspaces, render)?;
+        if workspaces {
+            let provider = input_method_fd
+                .map(super::provider::inherit)
+                .transpose()
+                .map_err(|error| {
+                    io::Error::new(error.kind(), format!("--input-method-fd: {error}"))
+                })?;
+            return Ok(Target::Workspaces(provider));
+        }
+        if input_method_fd.is_some() {
+            return Err(io::Error::other(
+                "--input-method-fd: requires the VKMS workspace guest",
+            ));
+        }
+        if driver == Some("vkms") && render {
+            return Ok(Target::Render);
+        }
+    }
+    Ok(if desktop {
+        Target::Desktop(driver)
+    } else {
+        Target::Native(driver)
+    })
+}
+
+pub(super) fn check(path: &Path) -> io::Result<()> {
+    let config = config::check(path)?;
+    if let Some(window) = &config.window {
+        Target::Desktop(None).admit(window)?;
+    }
+    if config.screencast {
+        launch::Portal::check_support()?;
+    }
+    if config.xwayland {
+        launch::Xwayland::check_support()?;
+    }
+    Ok(())
+}
+
+enum Turn {
+    Dispatch,
+    Reload,
+}
+
+// A reserved report can outlive this turn. Settle visibility before IPC
+// resumes, including on failure, but only inspect focus for a live receipt.
+fn update<T>(
+    session: &mut Session,
+    publisher: &Handle,
+    turn: Turn,
+    apply: impl FnOnce(&mut Session) -> io::Result<T>,
+) -> io::Result<T> {
+    let revision = session.lock_revision();
+    let privacy = matches!(turn, Turn::Reload).then(|| session.privacy_revision());
+    let owner = publisher
+        .placement_pending()
+        .then(|| session.initial_placement_owner());
+    let result = apply(session);
+    let changed = session.lock_revision() != revision;
+    if changed {
+        publisher.revoke_lock_receipts();
+    }
+    if changed || privacy.is_some_and(|before| before != session.privacy_revision()) {
+        publisher.revoke_native();
+    } else if let Some(before) = owner
+        && (before.is_none() || before != session.initial_placement_owner())
+    {
+        publisher.revoke_placement();
+    }
+    result
+}
+
+// A completed profile must not replace an expired lock timer. Always finish
+// the ordinary display turn under the old policy before settling the lease.
+fn dispatch(
+    session: &RefCell<Session>,
+    publisher: &Handle,
+    locker: Option<&mut launch::Locker>,
+    portal: Option<&mut launch::Portal>,
+    prepared: Option<config::watch::Prepared>,
+    eligible: impl FnOnce() -> Option<u64>,
+    apply: impl FnOnce(config::ProfileSet) -> io::Result<()>,
+) -> io::Result<bool> {
+    let running = update(
+        &mut session.borrow_mut(),
+        publisher,
+        Turn::Dispatch,
+        |session| {
+            if !session.dispatch()? {
+                return Ok(false);
+            }
+            // A valid unlock can be queued alongside the pidfd wakeup.
+            if let Some(locker) = locker {
+                locker.sync(session);
+            }
+            // Retire a pending chooser on lock, stop or topology changes.
+            if let Some(portal) = portal {
+                portal.sync(session);
+            }
+            Ok(true)
+        },
+    )?;
+    if running && let Some(prepared) = prepared {
+        prepared.settle(
+            || {
+                let revision = eligible()?;
+                // The old timer can mature after dispatch sampled it. Leave
+                // expiry to the next ordinary turn; only veto this IPC edit.
+                if session
+                    .borrow()
+                    .idle_lock_deadline()
+                    .is_some_and(|at| at <= Instant::now())
+                {
+                    return None;
+                }
+                Some(revision)
+            },
+            apply,
+        );
+    }
+    Ok(running)
+}
+
+fn presented(session: &Session) -> bool {
+    let status = session.native_status().expect("bound native session");
+    status.active
+        && !session.locked()
+        && status.outputs().any(|output| {
+            output.presented_frame.is_some()
+                && output.workspace.is_some()
+                && output.signal.presented == Some(Encoding::Sdr)
+        })
+}
 
 pub(super) async fn run(
     socket: &str,
-    driver: Option<&str>,
+    target: Target<'_>,
     source: Option<Source>,
     connector: Option<String>,
     ready: impl FnOnce(),
     shutdown: impl Future<Output = io::Result<()>>,
 ) -> io::Result<()> {
     let mut shutdown = pin!(shutdown);
-    let config = match &source {
-        None => config::ProfileSet::default(),
-        Some(file) => {
-            let stop = async { shutdown.as_mut().await.map(|()| None) };
-            let Some(config) = or(stop, async { file.load().await.map(Some) }).await? else {
-                return Ok(());
-            };
-            config
+    let desktop = matches!(target, Target::Desktop(_));
+    let stop = async { shutdown.as_mut().await.map(|()| None) };
+    let startup = async {
+        match &source {
+            Some(file) => file.load().await,
+            None if desktop => config::ProfileSet::desktop().await,
+            None => Ok(config::ProfileSet::default()),
         }
+        .map(Some)
     };
+    let Some(mut config) = or(stop, startup).await? else {
+        return Ok(());
+    };
+    if let Some(window) = &config.window {
+        target.admit(window)?;
+    }
+    if desktop {
+        launch::check_user()?;
+    }
+    let ipc_reload = config.ipc_reload;
+    let screencast = config.screencast;
+    let mut portal = (desktop && screencast)
+        .then(|| launch::Portal::new(socket))
+        .transpose()?;
+    let xwayland = config.xwayland;
+    // Reserve the child environment before binding either server. A stop
+    // cancels login, not the worker that must retire any paths it created.
+    let mut bridge = if desktop && xwayland {
+        let mut reserve = pin!(launch::Xwayland::new(socket));
+        let stop = async { Err(shutdown.as_mut().await) };
+        match or(stop, async { Ok(reserve.as_mut().await) }).await {
+            Ok(result) => Some(result?),
+            Err(stopped) => {
+                drop(reserve.await);
+                return stopped;
+            }
+        }
+    } else {
+        None
+    };
+    let autostart = std::mem::take(&mut config.autostart);
+    let shell_commands = std::mem::take(&mut config.shell);
+    let rules = std::mem::take(&mut config.rules);
     let server = Server::bind()?;
     let handle = server.handle();
-    let mut session = bind(socket, driver, config.pads, move || handle.binding())?;
-    let private_apps = config.graphics.private_apps.clone();
-    session.configure_graphics(config.graphics)?;
-    let mut export = connector.map(export::Sink::new).transpose()?;
+    let fixed_apps = (!desktop && source.is_some()).then(|| config.graphics.private_apps.clone());
+    let mut session = bind(socket, target, config, move || handle.binding())?;
+    let mut export = connector
+        .map(|name| export::Sink::new(name, &session))
+        .transpose()?;
+    if desktop {
+        session.install_placement_rules(rules);
+    }
+    let launcher = desktop.then(|| launch::Launcher::new(socket, bridge.as_ref()));
+    let mut locker = desktop.then(launch::Locker::default);
+    let mut shell = None;
+    let publisher = server.handle();
 
-    // The display, reload and explicit snapshot callback share one thread.
-    // Never hold a borrow while another source can be polled.
+    // Display, reload and IPC callbacks share one thread. Never hold a
+    // borrow while another source can be polled.
     let session = RefCell::new(session);
-    let reconfigured = Cell::new(false);
+    let redispatch = Cell::new(false);
+    let requested = Cell::new(None);
     let display = async {
-        if !session.borrow_mut().dispatch()? {
-            return Ok(());
-        }
-        ready();
+        let watch = source.map(Source::watch).transpose()?;
+        let requests = (desktop && ipc_reload).then_some(&publisher);
+        let eligible = || {
+            let session = session.borrow();
+            let status = session.native_status().expect("bound native session");
+            (status.active && !session.locked()).then(|| session.lock_revision())
+        };
+        let prepare = || async {
+            let Some(watch) = &watch else {
+                return pending().await;
+            };
+            watch.prepare(requests, eligible).await
+        };
+        let mut loading = pin!(prepare());
+        let mut prepared = None;
+        let apply = |config: config::ProfileSet| {
+            if config.ipc_reload != ipc_reload {
+                return Err(io::Error::other(
+                    "changing desktop.ipc_reload requires restart",
+                ));
+            }
+            if config.screencast != screencast {
+                return Err(io::Error::other(
+                    "changing desktop.screencast requires restart",
+                ));
+            }
+            if config.xwayland != xwayland {
+                return Err(io::Error::other(
+                    "changing desktop.xwayland requires restart",
+                ));
+            }
+            if fixed_apps
+                .as_ref()
+                .is_some_and(|apps| *apps != config.graphics.private_apps)
+            {
+                return Err(io::Error::other(
+                    "changing protected apps requires a restart",
+                ));
+            }
+            update(
+                &mut session.borrow_mut(),
+                &publisher,
+                Turn::Reload,
+                |session| {
+                    // The worker validated both input profiles, including
+                    // the serialized keymap. Commit the scene and both
+                    // pipelines together before either input profile can
+                    // change.
+                    session.configure_scene(config.graphics, config.window)?;
+                    session.reload_native(config.pads)?;
+                    if let Some(keyboard) = config.keyboard {
+                        session.install_keyboard(keyboard);
+                    }
+                    if desktop {
+                        // Only enabled desktop sessions reach here. The
+                        // profile already checked the duration; no partial
+                        // timer change on a rejected graphics or input
+                        // transaction.
+                        session.set_idle_lock(config.idle_lock)?;
+                        session.install_placement_rules(config.rules);
+                    }
+                    redispatch.set(true);
+                    Ok(())
+                },
+            )
+        };
+        let mut startup = Some((ready, autostart, shell_commands));
+        let mut event = None;
         loop {
+            if !dispatch(
+                &session,
+                &publisher,
+                locker.as_mut(),
+                portal.as_mut(),
+                prepared.take(),
+                eligible,
+                apply,
+            )? {
+                return Ok(());
+            }
+            {
+                let session = session.borrow();
+                if desktop {
+                    report::publish(&publisher, &session);
+                }
+                // Confirmation wakes waiters; it need not finish their writes.
+                // Keep checking the interval until the last handoff. A new
+                // cover can satisfy waiters but cannot revive an old receipt.
+                if let Some(interval) = requested.get() {
+                    if !publisher.lock_pending() {
+                        requested.set(None);
+                    } else if session.lock_interval() != Some(interval) {
+                        requested.set(None);
+                        publisher.interrupt_lock();
+                    } else if session.lock_covered() {
+                        publisher.lock_covered();
+                    } else {
+                        publisher.revoke_lock_receipts();
+                    }
+                }
+            }
+            // A connected desktop head may still be waiting for its first flip.
+            let available = !desktop
+                || ((startup.is_some() || bridge.is_some()) && presented(&session.borrow()));
+            if let Some(bridge) = &mut bridge {
+                bridge.sync(available);
+            }
+            // Consume the startup list once, never on reload or reactivation.
+            if let Some((notify, commands, shell_commands)) = startup.take_if(|_| available) {
+                notify();
+                if let Some(launcher) = &launcher {
+                    if !shell_commands.is_empty() {
+                        shell = Some(launch::Shell::new(socket, shell_commands));
+                    }
+                    for command in commands {
+                        launcher.spawn(command);
+                    }
+                }
+            }
+            if let Some(shell) = &mut shell {
+                shell.sync(&mut session.borrow_mut());
+            }
+            if let Some(launcher) = &launcher {
+                let requests = std::iter::from_fn(|| session.borrow_mut().take_desktop_request());
+                for request in requests {
+                    match request {
+                        Request::Spawn(command) => launcher.spawn(command),
+                        Request::Quit => return Ok(()),
+                    }
+                }
+            }
+            if let Some(export) = &mut export {
+                export.dispatch(&mut session.borrow_mut(), event);
+            }
             let deadline = session.borrow().deadline();
             let ready = poll_fn(|cx| {
-                if reconfigured.replace(false) {
+                if redispatch.replace(false) {
                     return Poll::Ready(Ok(()));
                 }
                 session.borrow().poll_ready(cx)
             });
-            let event = next(ready, deadline, export::wait(&mut export))
+            let supervisor = async {
+                let Some(locker) = &mut locker else {
+                    return pending().await;
+                };
+                locker.wait().await;
+                Ok(None)
+            };
+            let broker = async {
+                let Some(portal) = &mut portal else {
+                    return pending().await;
+                };
+                portal.wait().await;
+                Ok(None)
+            };
+            let admission = async {
+                let Some(shell) = &mut shell else {
+                    return pending().await;
+                };
+                shell.wait().await;
+                Ok(None)
+            };
+            let satellite = async {
+                let Some(bridge) = &mut bridge else {
+                    return pending().await;
+                };
+                bridge.wait().await?;
+                Ok(None)
+            };
+            let image = async { export::wait(&mut export).await.map(Some) };
+            // Keep the same read across other wakes. Once ready, carry its
+            // result through next's fairness yield to the next dispatch.
+            let settings = async {
+                prepared = Some(loading.as_mut().await?);
+                loading.set(prepare());
+                Ok(None)
+            };
+            let wake = or(supervisor, or(broker, or(admission, or(satellite, image))));
+            event = next(ready, deadline, or(settings, wake))
                 .await?
-                .transpose()?;
-            let mut session = session.borrow_mut();
-            if !session.dispatch()? {
-                return Ok(());
-            }
-            if let Some(export) = &mut export {
-                export.dispatch(&mut session, event);
-            }
+                .transpose()?
+                .flatten();
         }
     };
-    let reload = async {
-        let Some(source) = source else {
-            return pending().await;
-        };
-        source
-            .watch(|config| {
-                if config.graphics.private_apps != private_apps {
-                    return Err(io::Error::other(
-                        "changing protected apps requires a restart",
-                    ));
-                }
-                let mut session = session.borrow_mut();
-                // Install graphics first: pad profiles have already passed
-                // validation.
-                session.configure_graphics(config.graphics)?;
-                session.reload_native(config.pads)?;
-                reconfigured.set(true);
-                Ok(())
-            })
-            .await
-    };
     let mut result = Ok(());
-    // Poll reload first so the display sees any changed deadline in this turn.
-    let stop = async { result = or(shutdown, or(reload, display)).await };
-    let settled = server
-        .run_native(stop, || report::sample(&session.borrow()))
-        .await;
-    // All snapshot and hot-reload callbacks are gone. Retire outstanding GPU
-    // and scanout uses before dropping the display or releasing its seat.
-    let drained = session.into_inner().drain().await;
-    result.and(settled).and(drained)
+    let stop = async { result = or(shutdown, display).await };
+    let sample = || report::sample(&session.borrow());
+    let settled = if desktop {
+        let lock = || {
+            // Revoke and redact in the accepting inbox turn, before another
+            // request can sample the desktop. Only dispatch can confirm it.
+            let mut session = session.borrow_mut();
+            let revision = session.lock_revision();
+            session.request_lock();
+            let interval = session.lock_interval();
+            let previous = requested.replace(interval);
+            if session.lock_revision() != revision {
+                publisher.revoke_native();
+                // A repeat can reap a dead locker before the next dispatch.
+                if previous == interval {
+                    publisher.revoke_lock_receipts();
+                } else if previous.is_some() {
+                    publisher.interrupt_lock();
+                }
+            }
+            report::publish(&publisher, &session);
+            redispatch.set(true);
+            interval.is_some()
+        };
+        server.run_desktop(stop, sample, lock).await
+    } else {
+        server.run_native(stop, sample).await
+    };
+    // All snapshot and hot-reload callbacks are gone. Revoke capture before
+    // draining GPU and scanout uses, even on a failed display or IPC turn.
+    let drained = {
+        let mut session = session.into_inner();
+        let stopped = match portal {
+            Some(portal) => portal.settle(&mut session).await,
+            None => Ok(()),
+        };
+        stopped.and(session.drain().await)
+    };
+    if let Some(locker) = locker {
+        locker.settle().await;
+    }
+    if let Some(shell) = shell {
+        shell.settle().await;
+    }
+    if let Some(launcher) = launcher {
+        launcher.settle().await;
+    }
+    // In-flight ordinary execs must finish before the reserved display goes
+    // away.
+    let retired = match bridge {
+        Some(bridge) => bridge.settle().await,
+        None => Ok(()),
+    };
+    result.and(settled).and(drained).and(retired)
 }
 
 fn bind(
     socket: &str,
-    driver: Option<&str>,
-    config: Config,
+    target: Target<'_>,
+    config: config::ProfileSet,
     binding: impl FnMut() + 'static,
 ) -> io::Result<Session> {
-    #[cfg(feature = "test-input")]
-    if driver == Some("vkms") && std::env::var("YAMBARU_RENDER_VKMS").as_deref() == Ok("1") {
-        let renderer = yambaru_render::Renderer::new(None).map_err(io::Error::other)?;
-        return Session::bind_vkms(socket, config, renderer, binding);
+    let mut session = match target {
+        Target::Native(driver) => Session::bind_native(socket, driver, config.pads, binding)?,
+        Target::Desktop(driver) => {
+            let mut session = Session::bind_desktop(socket, driver, config.pads, binding)?;
+            session.set_idle_lock(config.idle_lock)?;
+            session
+        }
+
+        #[cfg(feature = "test-input")]
+        Target::Workspaces(provider) => {
+            let mut session = Session::bind_vkms_workspaces(socket, config.pads, binding)?;
+            if let Some(provider) = provider {
+                session.admit_input_method(provider)?;
+            }
+            session
+        }
+
+        #[cfg(feature = "test-input")]
+        Target::Render => {
+            let renderer = yambaru_render::Renderer::new(None).map_err(io::Error::other)?;
+            // Only the initial profile can opt this guest into workspaces.
+            if config.window.is_some() {
+                Session::bind_vkms_scene(socket, config.pads, renderer, binding)?
+            } else {
+                Session::bind_vkms(socket, config.pads, renderer, binding)?
+            }
+        }
+    };
+    session.configure_scene(config.graphics, config.window)?;
+    if let Some(keyboard) = config.keyboard {
+        session.install_keyboard(keyboard);
     }
-    Session::bind_native(socket, driver, config, binding)
+    Ok(session)
+}
+
+#[cfg(any(test, feature = "test-input"))]
+fn check_guest(
+    driver: Option<&str>,
+    desktop: bool,
+    workspaces: bool,
+    render: bool,
+) -> io::Result<()> {
+    if desktop && (workspaces || render) {
+        return Err(io::Error::other(
+            "--desktop conflicts with VKMS guest controls",
+        ));
+    }
+    if !workspaces {
+        return Ok(());
+    }
+    if driver != Some("vkms") {
+        return Err(io::Error::other(
+            "YAMBARU_WORKSPACES_VKMS requires --drm-driver vkms",
+        ));
+    }
+    if render {
+        return Err(io::Error::other(
+            "YAMBARU_WORKSPACES_VKMS conflicts with YAMBARU_RENDER_VKMS",
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn workspace_guest_rejects_automatic_or_physical_drm_and_the_render_guest() {
+    assert!(check_guest(None, false, true, false).is_err());
+    assert!(check_guest(Some("amdgpu"), false, true, false).is_err());
+    assert!(check_guest(Some("vkms"), false, true, true).is_err());
+}
+
+#[test]
+fn desktop_can_use_vkms_but_not_a_guest_renderer_or_provider() {
+    assert!(check_guest(Some("vkms"), true, false, false).is_ok());
+    assert!(check_guest(Some("vkms"), true, false, true).is_err());
+    assert!(check_guest(Some("vkms"), true, true, false).is_err());
+    assert!(check_guest(Some("amdgpu"), true, false, true).is_err());
 }

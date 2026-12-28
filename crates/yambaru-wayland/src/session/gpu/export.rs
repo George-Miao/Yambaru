@@ -4,9 +4,9 @@
 use std::io;
 use std::time::Instant;
 
-use yambaru_render::{Error, Frame, Target, Texture, lease};
+use yambaru_render::{Error, Frame, Target, lease};
 
-use super::{Head, Pipeline, Queue, Session, State};
+use super::{Pipeline, Queue, Session, State};
 
 /// Top-down opaque SDR pixels. The caller owns file encoding and delivery.
 pub struct Export {
@@ -18,16 +18,20 @@ pub struct Export {
 impl Export {
     fn read(frame: &Frame) -> io::Result<Self> {
         let [width, height] = frame.size();
-        let bytes = frame
-            .xrgb8888()
-            .map_err(io::Error::other)?
-            .ok_or_else(|| io::Error::other("missing completed SDR resolve"))?;
+        let bytes = pixels(frame)?;
         Ok(Self {
             width,
             height,
             bgra: bytes.to_vec(),
         })
     }
+}
+
+pub(super) fn pixels(frame: &Frame) -> io::Result<&[u8]> {
+    frame
+        .xrgb8888()
+        .map_err(io::Error::other)?
+        .ok_or_else(|| io::Error::other("missing completed SDR resolve"))
 }
 
 pub(super) enum Capture {
@@ -38,44 +42,46 @@ pub(super) enum Capture {
 
 pub(super) struct Job {
     source: usize,
-    queue: Queue,
+    pub(super) queue: Queue,
     retry: Option<Instant>,
 }
 
 impl Job {
-    fn dispatch(
+    pub(super) fn deadline(&self) -> Option<Instant> {
+        self.retry.or_else(|| self.queue.deadline())
+    }
+
+    pub(super) fn dispatch(
         &mut self,
-        state: &mut State,
-        head: &mut Head,
-        cursor: &Texture,
-        clock: Option<f32>,
-    ) -> io::Result<Option<Export>> {
+        refresh: std::time::Duration,
+        render: impl FnOnce(Target, Instant) -> Result<Frame, Error>,
+    ) -> io::Result<Option<&Frame>> {
         let now = Instant::now();
         if self.retry.is_some_and(|at| now < at) {
             return Ok(None);
         }
         if let Some((target, deadline)) = self.queue.due(now) {
             self.retry = None;
-            let frame = match head.capture(state, target, deadline, cursor, clock) {
+            let frame = match render(target, deadline) {
                 Ok(frame) => frame,
                 Err(Error::Busy) => {
-                    self.retry = Some(now + head.refresh);
+                    self.retry = Some(now + refresh);
                     return Ok(None);
                 }
                 Err(error) => return Err(io::Error::other(error)),
             };
             self.queue.submit(frame, Vec::new())?;
         }
-        let mut export = None;
-        self.queue.dispatch(Instant::now(), |frame| {
-            export = Some(Export::read(frame)?);
-            Ok(true)
-        })?;
-        Ok(export)
+        self.queue.dispatch(Instant::now(), |_| Ok(true))?;
+        Ok(self.queue.submitted_frame())
     }
 }
 
 impl Capture {
+    pub(super) fn waiting_for_slot(&self) -> bool {
+        matches!(self, Self::Pending(job) if job.retry.is_some())
+    }
+
     pub fn queue(&self) -> Option<&Queue> {
         match self {
             Self::Pending(job) => Some(&job.queue),
@@ -85,7 +91,7 @@ impl Capture {
 
     pub fn deadline(&self) -> Option<Instant> {
         match self {
-            Self::Pending(job) => job.retry.or_else(|| job.queue.deadline()),
+            Self::Pending(job) => job.deadline(),
             _ => None,
         }
     }
@@ -104,6 +110,11 @@ impl Pipeline {
         if !matches!(self.capture, Capture::Idle) {
             return Err(io::ErrorKind::WouldBlock.into());
         }
+        self.capture = Capture::Pending(Box::new(self.job(id)?));
+        Ok(())
+    }
+
+    pub(super) fn job(&mut self, id: usize) -> io::Result<Job> {
         let head = self
             .heads
             .iter()
@@ -134,12 +145,11 @@ impl Pipeline {
             },
             Instant::now(),
         )?;
-        self.capture = Capture::Pending(Box::new(Job {
+        Ok(Job {
             source: id,
             queue,
             retry: None,
-        }));
-        Ok(())
+        })
     }
 
     fn complete(&mut self, id: usize, result: io::Result<Export>) {
@@ -152,6 +162,7 @@ impl Pipeline {
     pub(in super::super) fn revoke(&mut self, source: Option<usize>) {
         if let Some(id) = self.capture.source()
             && source.is_none_or(|source| source == id)
+            && !matches!(&self.capture, Capture::Ready(_, Err(e)) if e.kind() == io::ErrorKind::Interrupted)
         {
             self.complete(
                 id,
@@ -176,7 +187,11 @@ impl Pipeline {
             self.revoke(Some(id));
             return Ok(());
         };
-        let result = job.dispatch(state, head, &self.cursor, clock);
+        let result = job
+            .dispatch(head.refresh, |target, deadline| {
+                head.capture(state, target, deadline, &self.cursor, clock)
+            })
+            .and_then(|frame| frame.map(Export::read).transpose());
         match result {
             Ok(None) => return Ok(()),
             Ok(Some(export)) => self.complete(id, Ok(export)),
@@ -208,6 +223,9 @@ impl Session {
     /// Current exportable generation, independent of queue availability.
     /// Check again before publishing a result encoded off the session thread.
     pub fn export_generation(&self, connector: &str) -> io::Result<u64> {
+        if self.state.locked() {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
         if self.gpu.is_none() {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
@@ -227,6 +245,11 @@ impl Session {
     /// Consume the one-shot result, including revocation or rendering errors.
     pub fn take_export(&mut self) -> Option<io::Result<Export>> {
         let gpu = self.gpu.as_mut()?;
+        // Lock can be requested outside dispatch. An already resolved image
+        // is still revocable until ownership passes to the encoder.
+        if self.state.locked() {
+            gpu.revoke(None);
+        }
         if !gpu.export_ready() {
             return None;
         }
@@ -240,6 +263,9 @@ impl Session {
 #[cfg(feature = "test-input")]
 impl Session {
     pub(in super::super) fn fixture_export(&mut self, id: usize) -> io::Result<()> {
+        if self.state.locked() {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
         if self.native.is_some() {
             return Err(io::ErrorKind::InvalidInput.into());
         }

@@ -11,6 +11,7 @@ use rustix::process::{Pid, PidfdFlags, pidfd_open};
 use rustix::time::{ClockId, clock_gettime};
 use yambaru::{Driver, next};
 use yambaru_color::{Kind, Target as Display};
+use yambaru_ipc::{Handle, Server, Stats};
 use yambaru_render::Target;
 use yambaru_render::effects::Program;
 use yambaru_wayland::{FrameMetrics, GraphicsConfig, Session, TestInput};
@@ -18,40 +19,79 @@ use yambaru_wayland::{FrameMetrics, GraphicsConfig, Session, TestInput};
 use super::client::TIMEOUT;
 
 const DISPLAY: &str = "render";
+const IPC: &str = "yambaru.sock";
+
+enum Fixture {
+    Display(fn() -> Session),
+    Mixed,
+}
 
 // No env mutation in the test runner and no renderer in the calling process.
 pub(super) fn isolated(test: &str, run: impl FnOnce(&Path, &mut Host)) {
     let setup = || Session::bind_render(DISPLAY, || panic!("unexpected binding")).unwrap();
-    launch(test, setup, run);
+    launch(test, Fixture::Display(setup), run);
 }
 
 pub(super) fn isolated_color(test: &str, run: impl FnOnce(&Path, &mut Host)) {
     let setup = || Session::bind_color(DISPLAY, Display::hdr10(203, 2000).unwrap()).unwrap();
-    launch(test, setup, run);
+    launch(test, Fixture::Display(setup), run);
 }
 
-fn launch(test: &str, setup: fn() -> Session, run: impl FnOnce(&Path, &mut Host)) {
+pub(super) fn isolated_scene(test: &str, run: impl FnOnce(&Path, &mut Host)) {
+    let setup = || {
+        let mut session =
+            Session::bind_render_workspaces(DISPLAY, || panic!("unexpected binding")).unwrap();
+        session.workspace_time(Duration::ZERO).unwrap();
+        session
+            .fixture_target(1, Display::hdr10(203, 2000).unwrap())
+            .unwrap();
+        session
+    };
+    launch(test, Fixture::Display(setup), run);
+}
+
+pub(super) fn isolated_mixed(test: &str, run: impl FnOnce(&Path, &mut Host)) {
+    launch(test, Fixture::Mixed, run);
+}
+
+fn launch(test: &str, fixture: Fixture, run: impl FnOnce(&Path, &mut Host)) {
     if let Some(dir) = env::var_os("YAMBARU_WIRE_RUNTIME") {
         assert_eq!(env::var_os("XDG_RUNTIME_DIR"), Some(dir.clone()));
         let runtime = Path::new(&dir);
-        let (requests, commands) = async_channel::bounded(1);
-        let (results, replies) = mpsc::channel();
-        let server = thread::spawn(move || {
-            Driver::Polling
-                .runtime()
-                .unwrap()
-                .block_on(serve(commands, results, setup));
+        // Drop the command sender before joining, even when a failed server
+        // makes the client unwind. Never detach a thread unloading Vulkan.
+        thread::scope(|scope| {
+            let (requests, commands) = async_channel::bounded(1);
+            let (results, replies) = mpsc::channel();
+            let sequence = matches!(fixture, Fixture::Display(_)).then_some(1 << 32);
+            let server = scope.spawn(move || {
+                Driver::Polling
+                    .runtime()
+                    .unwrap()
+                    .block_on(serve(commands, results, runtime, fixture))
+            });
+            let mut host = Host {
+                requests,
+                replies,
+                sequence,
+            };
+            assert!(matches!(host.reply(), Reply::Ready));
+            run(&runtime.join(DISPLAY), &mut host);
+            drop(host);
+            if let Some(stats) = server.join().unwrap() {
+                assert_eq!(
+                    stats,
+                    Stats {
+                        admitted: 2, // One subscription and one concurrent snapshot.
+                        settled: 2,
+                        cancelled: 0,
+                        active: 0,
+                    }
+                );
+            }
         });
-        let mut host = Host {
-            requests,
-            replies,
-            sequence: 1 << 32,
-        };
-        assert!(matches!(host.reply(), Reply::Ready));
-        run(&runtime.join(DISPLAY), &mut host);
-        drop(host);
-        server.join().unwrap();
         assert!(!runtime.join(DISPLAY).exists());
+        assert!(!runtime.join(IPC).exists());
         fs::write(runtime.join("complete"), b"ok").unwrap();
         return;
     }
@@ -77,6 +117,7 @@ fn launch(test: &str, setup: fn() -> Session, run: impl FnOnce(&Path, &mut Host)
         .env("XDG_CACHE_HOME", runtime)
         .env("XDG_CONFIG_HOME", runtime)
         .env("HOME", runtime)
+        .env_remove("YAMBARU_SOCKET")
         .env_remove("WAYLAND_DISPLAY")
         .env_remove("WAYLAND_SOCKET")
         .env_remove("DISPLAY")
@@ -125,7 +166,15 @@ pub(super) struct Stamp {
     pub sequence: u64,
 }
 
+enum Boundary {
+    Reset,
+    Finish,
+}
+
 enum Request {
+    Session(Box<dyn FnOnce(&mut Session) + Send>),
+    Drain,
+    Cancel(Target),
     Input(TestInput),
     Sample { output: usize, x: u32, y: u32 },
     Flip(Target, Stamp),
@@ -137,24 +186,27 @@ enum Request {
     Capture,
     Metrics(usize),
     Automatic,
-    Reset,
+    Boundary(Boundary),
+    Pulse(usize),
     Timer,
 }
 
 #[derive(Debug)]
 enum Reply {
     Ready,
+    Pending(Target),
     Frame(Target, [u8; 4]),
     Resolved(Target, Vec<u8>),
     Captured(Vec<u8>),
     Applied(bool),
     Metrics(FrameMetrics),
+    Finished([FrameMetrics; 2]),
 }
 
 pub(super) struct Host {
     requests: async_channel::Sender<Request>,
     replies: mpsc::Receiver<Reply>,
-    sequence: u64,
+    sequence: Option<u64>,
 }
 
 impl Host {
@@ -167,6 +219,43 @@ impl Host {
         self.reply()
     }
 
+    pub fn session<T: Send + 'static>(
+        &self,
+        f: impl FnOnce(&mut Session) -> T + Send + 'static,
+    ) -> T {
+        let (send, receive) = mpsc::sync_channel(1);
+        let command = Request::Session(Box::new(move |session| send.send(f(session)).unwrap()));
+        assert!(matches!(self.request(command), Reply::Ready));
+        receive.try_recv().unwrap()
+    }
+
+    // Retire all actual submissions at this manual clock tick, including
+    // independent cursor/HUD damage, before starting the next observation.
+    pub fn drain(&mut self) {
+        let deadline = Instant::now() + TIMEOUT;
+        loop {
+            match self.request(Request::Drain) {
+                Reply::Pending(target) => {
+                    assert!(
+                        Instant::now() < deadline,
+                        "rendering never settled at a frozen tick"
+                    );
+                    self.flip(target);
+                }
+                Reply::Ready => return,
+                other => panic!("unexpected drain response: {other:?}"),
+            }
+        }
+    }
+
+    pub fn cancel(&self, pending: Target) {
+        self.requests.try_send(Request::Cancel(pending)).unwrap();
+        assert!(matches!(
+            self.replies.recv_timeout(TIMEOUT),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        ));
+    }
+
     pub fn input(&self, event: TestInput) {
         assert!(matches!(self.request(Request::Input(event)), Reply::Ready));
     }
@@ -176,7 +265,22 @@ impl Host {
     }
 
     pub fn reset(&self) {
-        assert!(matches!(self.request(Request::Reset), Reply::Ready));
+        assert!(matches!(
+            self.request(Request::Boundary(Boundary::Reset)),
+            Reply::Ready
+        ));
+    }
+
+    pub fn finish(&self) -> [FrameMetrics; 2] {
+        let Reply::Finished(metrics) = self.request(Request::Boundary(Boundary::Finish)) else {
+            unreachable!()
+        };
+        metrics
+    }
+
+    pub fn pulse(&self, count: usize) {
+        assert!((1..=16).contains(&count));
+        assert!(matches!(self.request(Request::Pulse(count)), Reply::Ready));
     }
 
     pub fn timer(&self) {
@@ -251,14 +355,19 @@ impl Host {
     }
 
     pub fn flip(&mut self, target: Target) -> Stamp {
-        // Exercise both halves of the wire fields and non-millisecond
-        // precision.
-        self.sequence += 1;
-        let time = Duration::new(1 << 32, 123_457)
-            + Duration::from_nanos(16_666_666 * (self.sequence as u32 as u64));
-        let stamp = Stamp {
-            time,
-            sequence: self.sequence,
+        let stamp = if let Some(sequence) = &mut self.sequence {
+            // Exercise both halves of the wire fields and non-millisecond
+            // precision in the protocol fixtures.
+            *sequence += 1;
+            let time = Duration::new(1 << 32, 123_457)
+                + Duration::from_nanos(16_666_666 * (*sequence as u32 as u64));
+            Stamp {
+                time,
+                sequence: *sequence,
+            }
+        } else {
+            // Keep calibration receipts on the same clock as the hot path.
+            stamp(target)
         };
         assert!(matches!(
             self.request(Request::Flip(target, stamp)),
@@ -269,20 +378,48 @@ impl Host {
     }
 }
 
-// The same session and readiness race as the installed runtime. Waiting for a
-// GPU submission never occupies a turn: the next fence or deadline wakes it.
 async fn serve(
     commands: async_channel::Receiver<Request>,
     results: mpsc::Sender<Reply>,
-    setup: fn() -> Session,
+    runtime: &Path,
+    fixture: Fixture,
+) -> Option<Stats> {
+    match fixture {
+        Fixture::Display(setup) => {
+            dispatch(commands, results, setup(), None).await;
+            None
+        }
+        Fixture::Mixed => {
+            let server = Server::bind_at(runtime.join(IPC)).unwrap();
+            let handle = server.handle();
+            let binding = handle.clone();
+            let session = Session::bind_render_mixed(DISPLAY, move || binding.binding()).unwrap();
+            // As in the installed runtime, poll display work before each
+            // bounded IPC batch and settle all admitted jobs on shutdown.
+            server
+                .run(dispatch(commands, results, session, Some(&handle)))
+                .await
+                .unwrap();
+            Some(handle.stats())
+        }
+    }
+}
+
+// The same session and readiness race as the installed runtime. Waiting for a
+// GPU submission never occupies a turn: the next fence or deadline wakes it.
+async fn dispatch(
+    commands: async_channel::Receiver<Request>,
+    results: mpsc::Sender<Reply>,
+    mut session: Session,
+    ipc: Option<&Handle>,
 ) {
-    let mut session = setup();
     let mut resolve = None;
     let mut capture = false;
     let mut sample = None;
     let mut timer = None;
     let mut automatic = None;
-    let mut reset = false;
+    let mut boundary = None;
+    let mut drain = false;
     let mut reply = Some(Reply::Ready);
     loop {
         assert!(session.dispatch().unwrap());
@@ -291,9 +428,27 @@ async fn serve(
                 // Flush callbacks even if both clients are now waiting on us.
                 continue;
             }
-            if reset && session.reset_metrics() {
-                *counts = [0; 2];
-                reset = false;
+            match boundary {
+                Some(Boundary::Reset) if session.reset_metrics() => {
+                    *counts = [0; 2];
+                    boundary = None;
+                    reply = Some(Reply::Ready);
+                }
+                Some(Boundary::Finish) if session.metrics_ready() => {
+                    boundary = None;
+                    reply = Some(Reply::Finished(std::array::from_fn(|id| {
+                        metrics(&session, id, Some(counts[id]))
+                    })));
+                }
+                _ => (),
+            }
+        }
+        if drain {
+            if let Some(target) = (0..2).find_map(|id| session.pending_target(id)) {
+                drain = false;
+                reply = Some(Reply::Pending(target));
+            } else if session.reset_metrics() {
+                drain = false;
                 reply = Some(Reply::Ready);
             }
         }
@@ -334,6 +489,20 @@ async fn serve(
         };
         let Ok(request) = request else { break };
         reply = match request {
+            Request::Session(run) => {
+                run(&mut session);
+                Some(Reply::Ready)
+            }
+            Request::Drain => {
+                drain = true;
+                None
+            }
+            Request::Cancel(target) => {
+                assert_eq!(session.pending_target(0), Some(target));
+                // Exercise Session drop with a real outstanding receipt,
+                // bypassing the normal final drain.
+                return;
+            }
             Request::Sample { output, x, y } => {
                 sample = Some((output, x, y));
                 None
@@ -344,6 +513,7 @@ async fn serve(
             }
             Request::Capture => {
                 session.capture_display(0).unwrap();
+                assert!(!session.metrics_ready(), "pending export treated as idle");
                 capture = true;
                 None
             }
@@ -383,32 +553,53 @@ async fn serve(
                 automatic = Some([0; 2]);
                 Some(Reply::Ready)
             }
-            Request::Reset => {
-                reset = true;
+            Request::Boundary(next) => {
+                assert!(automatic.is_some());
+                boundary = Some(next);
                 None
             }
-            Request::Metrics(id) => {
-                let metrics = session.metrics(id).expect("output metrics");
-                if let Some(counts) = automatic {
-                    assert_eq!(counts[id], metrics.samples, "submitted without flip");
-                } else {
-                    eprintln!("output {id}: {metrics:?}");
+            Request::Pulse(count) => {
+                let handle = ipc.expect("no IPC server");
+                for _ in 0..count {
+                    handle.binding();
                 }
-                assert!(metrics.missed <= metrics.samples);
-                for [median, tail] in [
-                    metrics.input_delay_us,
-                    metrics.prepare_us,
-                    metrics.record_us,
-                    metrics.submit_us,
-                    metrics.gpu_us.expect("Lavapipe GPU timestamps"),
-                ] {
-                    assert!(median <= tail);
-                }
-                Some(Reply::Metrics(metrics))
+                Some(Reply::Ready)
             }
+            Request::Metrics(id) => Some(Reply::Metrics(metrics(
+                &session,
+                id,
+                automatic.map(|c| c[id]),
+            ))),
         };
     }
     session.drain().await.unwrap();
+}
+
+fn metrics(session: &Session, id: usize, flips: Option<u64>) -> FrameMetrics {
+    let metrics = session.metrics(id).expect("output metrics");
+    if let Some(flips) = flips {
+        assert_eq!(flips, metrics.samples, "submitted without flip");
+    } else {
+        eprintln!("output {id}: {metrics:?}");
+    }
+    assert!(metrics.missed <= metrics.samples);
+    for [median, tail] in [
+        metrics.input_delay_us,
+        metrics.prepare_us,
+        metrics.record_us,
+        metrics.submit_us,
+        metrics.gpu_us.expect("Lavapipe GPU timestamps"),
+    ] {
+        assert!(median <= tail);
+    }
+    metrics
+}
+
+fn stamp(target: Target) -> Stamp {
+    Stamp {
+        time: Duration::try_from(clock_gettime(ClockId::Monotonic)).unwrap(),
+        sequence: target.frame,
+    }
 }
 
 // The steady controller confirms each head as soon as its GPU work completes.
@@ -417,9 +608,8 @@ fn present_ready(session: &mut Session, counts: &mut [u64; 2]) -> bool {
     let mut presented = false;
     for (id, count) in counts.iter_mut().enumerate() {
         if let Some(target) = session.pending_target(id) {
-            let now = clock_gettime(ClockId::Monotonic);
-            let time = Duration::try_from(now).unwrap();
-            assert!(session.flip(target, time, target.frame));
+            let stamp = stamp(target);
+            assert!(session.flip(target, stamp.time, stamp.sequence));
             *count += 1;
             presented = true;
         }

@@ -1,0 +1,587 @@
+use std::cell::Cell;
+use std::collections::{BTreeMap, BTreeSet};
+use std::io;
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+
+use smithay::input::keyboard::{ModifiersState, xkb};
+
+use super::{
+    Action, Binding, ESC, F12, Key, Modifiers, Policy, SUPER, Trigger, invalid, validate_command,
+    workspace_bindings,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::session) enum Scope {
+    Plain,
+    Workspace,
+    Desktop,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::session) enum Gate {
+    Block,
+    BlockedDesktop,
+    Locker,
+    Inhibited,
+    InhibitedDesktop,
+    Guarded(Scope),
+    Open(Scope),
+}
+
+impl Action {
+    fn protective(&self) -> bool {
+        matches!(self, Self::Lock | Self::StopSharing)
+    }
+}
+
+impl Gate {
+    fn allows_protection(self) -> bool {
+        matches!(
+            self,
+            Self::Open(Scope::Desktop)
+                | Self::Guarded(Scope::Desktop)
+                | Self::BlockedDesktop
+                | Self::InhibitedDesktop
+        )
+    }
+
+    fn admits(self, action: &Action) -> bool {
+        matches!(self, Self::Open(scope) if scope != Scope::Plain || *action == Action::NextLayout)
+    }
+}
+
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
+pub(in crate::session) enum Route<I> {
+    Forward,
+    Ime(I),
+    Consume,
+    Fire(Action),
+    Release(Release),
+    Callback,
+    Escape,
+}
+
+/// A paired up, not permission to run a shortcut. The caller can drop this
+/// while the source is being retired, without advancing the shared cooldown.
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
+pub(in crate::session) struct Release {
+    device: u64,
+    code: u32,
+    command: Rc<Command>,
+    at: Instant,
+}
+
+impl Release {
+    pub(in crate::session) fn matches(&self, device: u64, code: u32) -> bool {
+        self.device == device && self.code == code
+    }
+
+    pub(in crate::session) fn commit(self, gate: Gate) -> Option<Action> {
+        if !gate.admits(&self.command.binding.action) {
+            return None;
+        }
+        self.command.fire(self.at)
+    }
+}
+
+type Chord = (u32, Modifiers, u32);
+
+#[derive(Debug)]
+pub(super) struct Plan {
+    pub(super) can_stop_sharing: bool,
+    commands: Vec<(Binding, Vec<Chord>)>,
+    blocked: BTreeMap<(u32, u32), ModifiersState>,
+}
+
+// A navigation or drag consumes both edges without touching the seat's XKB
+// state. Resolve held modifiers against this profile (including remapped
+// Super), solely for protective chords. Never publish them to a client.
+fn blocked_modifiers(map: &xkb::Keymap) -> BTreeMap<(u32, u32), ModifiersState> {
+    let mut modifiers = BTreeMap::new();
+    let mut state = xkb::State::new(map);
+    map.key_for_each(|_, key| {
+        let Some(code) = key.raw().checked_sub(8) else {
+            return;
+        };
+        for group in 0..map.num_layouts() {
+            state.update_mask(0, 0, 0, 0, 0, group);
+            if state.update_key(key, xkb::KeyDirection::Down) & xkb::STATE_MODS_DEPRESSED != 0 {
+                let mut mods = ModifiersState::default();
+                mods.update_with(&state);
+                modifiers.insert((code, group), mods);
+            }
+            state.update_key(key, xkb::KeyDirection::Up);
+        }
+    });
+    modifiers
+}
+
+impl Modifiers {
+    fn with(self, mods: &ModifiersState) -> Option<Self> {
+        if mods.iso_level3_shift || mods.iso_level5_shift {
+            return None;
+        }
+        Some(Self {
+            ctrl: self.ctrl || mods.ctrl,
+            alt: self.alt || mods.alt,
+            shift: self.shift || mods.shift,
+            logo: self.logo || mods.logo,
+        })
+    }
+}
+
+// Require a mapped evdev keyboard key, not a button, an XKB placeholder
+// or a modifier. Only count modifier keys that can form the exact chord
+// even during a grab, when the seat's XKB state is not updated.
+fn reachable(
+    map: &xkb::Keymap,
+    blocked: &BTreeMap<(u32, u32), ModifiersState>,
+    (code, required, group): Chord,
+) -> bool {
+    // Linux input-event-codes.h interleaves keyboard and button domains.
+    // A keymap can assign a symbol even to a button.
+    const KEY_ESC: u32 = 1;
+    const BTN_MISC: u32 = 0x100;
+    const KEY_OK: u32 = 0x160;
+    const BTN_DPAD_UP: u32 = 0x220;
+    const KEY_ALS_TOGGLE: u32 = 0x230;
+    const BTN_TRIGGER_HAPPY: u32 = 0x2c0;
+    let mapped = |key: u32| {
+        matches!(key, KEY_ESC..BTN_MISC | KEY_OK..BTN_DPAD_UP | KEY_ALS_TOGGLE..BTN_TRIGGER_HAPPY)
+            && map
+                .key_get_syms_by_level((key + 8).into(), group, 0)
+                .iter()
+                .any(|symbol| symbol.raw() != 0)
+    };
+    if blocked.contains_key(&(code, group)) || !mapped(code) {
+        return false;
+    }
+    let mut available = Modifiers::default();
+    for (&(key, layout), mods) in blocked {
+        if layout == group
+            && required.with(mods) == Some(required)
+            && mapped(key)
+            && let Some(merged) = available.with(mods)
+        {
+            available = merged;
+        }
+    }
+    available == required
+}
+
+impl Plan {
+    pub(super) fn workspace(groups: u32) -> Self {
+        Self {
+            can_stop_sharing: false,
+            commands: workspace_bindings()
+                .map(|binding| {
+                    let Key::Code(code) = binding.key else {
+                        unreachable!("workspace defaults are physical keys")
+                    };
+                    let chords = (0..groups).map(|group| (code, SUPER, group)).collect();
+                    (binding, chords)
+                })
+                .collect(),
+            blocked: BTreeMap::new(),
+        }
+    }
+
+    pub(super) fn compile(map: &xkb::Keymap, commands: Vec<Binding>) -> io::Result<Self> {
+        let mut keys = BTreeSet::new();
+        let mut resolved = Vec::with_capacity(commands.len());
+        for binding in commands {
+            if binding.action.protective()
+                && (binding.trigger != Trigger::Press || binding.cooldown_ms != 0)
+            {
+                return Err(invalid(
+                    "lock and stop-sharing require a press without cooldown",
+                ));
+            }
+            if binding.cooldown_ms > 60_000 {
+                return Err(invalid("keyboard cooldown exceeds 60000 ms"));
+            }
+            if binding.trigger == Trigger::Repeat
+                && matches!(
+                    binding.action,
+                    Action::Close | Action::Quit | Action::Spawn(_)
+                )
+            {
+                return Err(invalid("close, quit and spawn shortcuts cannot repeat"));
+            }
+            if let Action::Spawn(argv) = &binding.action {
+                validate_command(argv)?;
+            }
+            let modifiers = binding.modifiers;
+            let matches = resolve(map, &binding.key)?;
+            let mut chords = Vec::with_capacity(matches.len());
+            for (code, group) in matches {
+                if code == F12 || (code == ESC && modifiers == SUPER) {
+                    return Err(invalid("reserved keyboard shortcut"));
+                }
+                if !keys.insert((code, modifiers, group)) {
+                    return Err(invalid("conflicting keyboard shortcuts"));
+                }
+                let key = (code + 8).into();
+                if binding.trigger == Trigger::Repeat && !map.key_repeats(key) {
+                    return Err(invalid("XKB key does not repeat"));
+                }
+                // A swallowed down must not secretly operate an XKB action.
+                let mut state = xkb::State::new(map);
+                let mask = ModifiersState {
+                    ctrl: modifiers.ctrl,
+                    alt: modifiers.alt,
+                    shift: modifiers.shift,
+                    logo: modifiers.logo,
+                    ..Default::default()
+                }
+                .serialize_back(&state);
+                state.update_mask(mask.depressed, 0, 0, 0, 0, group);
+                if state.update_key(key, xkb::KeyDirection::Down) != 0
+                    || state.update_key(key, xkb::KeyDirection::Up) != 0
+                {
+                    return Err(invalid("shortcut key changes XKB state"));
+                }
+                chords.push((code, modifiers, group));
+            }
+            resolved.push((binding, chords));
+        }
+        let blocked = if resolved
+            .iter()
+            .any(|(binding, _)| binding.action.protective())
+        {
+            blocked_modifiers(map)
+        } else {
+            BTreeMap::new()
+        };
+        let can_stop_sharing = (0..map.num_layouts()).all(|group| {
+            resolved.iter().any(|(binding, chords)| {
+                binding.action == Action::StopSharing
+                    && chords
+                        .iter()
+                        .any(|&chord| chord.2 == group && reachable(map, &blocked, chord))
+            })
+        });
+        Ok(Self {
+            can_stop_sharing,
+            commands: resolved,
+            blocked,
+        })
+    }
+}
+
+fn resolve(map: &xkb::Keymap, key: &Key) -> io::Result<Vec<(u32, u32)>> {
+    const KEY_MAX: u32 = 0x2ff;
+    match key {
+        Key::Code(code) => {
+            if !(1..=KEY_MAX).contains(code) || map.key_get_name((code + 8).into()).is_none() {
+                return Err(invalid("invalid evdev key code"));
+            }
+            Ok((0..map.num_layouts()).map(|group| (*code, group)).collect())
+        }
+        Key::Symbol(name) => {
+            if name.contains('\0') {
+                return Err(invalid("invalid XKB keysym"));
+            }
+            let symbol = xkb::keysym_from_name(name, xkb::KEYSYM_NO_FLAGS);
+            if symbol.raw() == 0 {
+                return Err(invalid("unknown XKB keysym"));
+            }
+            let mut matches = Vec::new();
+            map.key_for_each(|map, key| {
+                if (9..=KEY_MAX + 8).contains(&key.raw()) {
+                    for group in 0..map.num_layouts() {
+                        if map.key_get_syms_by_level(key, group, 0).contains(&symbol) {
+                            matches.push((key.raw() - 8, group));
+                        }
+                    }
+                }
+            });
+            if matches.is_empty() {
+                return Err(invalid("keysym absent from level zero of all layouts"));
+            }
+            Ok(matches)
+        }
+    }
+}
+
+// All physical realizations of a symbol share one cooldown. A held action owns
+// its command through reload, including when the new map no longer binds it.
+#[derive(Default)]
+pub(super) struct Bindings {
+    commands: BTreeMap<Chord, Rc<Command>>,
+    blocked: BTreeMap<(u32, u32), ModifiersState>,
+}
+
+impl Bindings {
+    pub(super) fn install(&mut self, plan: Plan) {
+        let mut resolved = BTreeMap::new();
+        for (binding, chords) in plan.commands {
+            let command = self
+                .commands
+                .get(&chords[0])
+                .filter(|old| old.binding == binding)
+                .cloned()
+                .unwrap_or_else(|| {
+                    Rc::new(Command {
+                        binding,
+                        ready: Cell::new(None),
+                    })
+                });
+            for chord in chords {
+                resolved.insert(chord, command.clone());
+            }
+        }
+        self.commands = resolved;
+        self.blocked = plan.blocked;
+    }
+}
+
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
+struct Command {
+    binding: Binding,
+    ready: Cell<Option<Instant>>,
+}
+
+impl Command {
+    fn fire(&self, now: Instant) -> Option<Action> {
+        if self.ready.get().is_some_and(|ready| now < ready) {
+            return None;
+        }
+        let cooldown = Duration::from_millis(self.binding.cooldown_ms.into());
+        self.ready.set(Some(now + cooldown));
+        Some(self.binding.action.clone())
+    }
+}
+
+pub(super) struct Held<I> {
+    device: u64,
+    end: End<I>,
+}
+
+enum End<I> {
+    Forward,
+    Ime(I),
+    Consume,
+    BlockedModifier(ModifiersState),
+    Release(Rc<Command>),
+    Repeat { command: Rc<Command>, due: Instant },
+}
+
+impl<I> End<I> {
+    fn suppress(&mut self) {
+        if matches!(self, Self::Release(_) | Self::Repeat { .. }) {
+            *self = Self::Consume;
+        }
+    }
+
+    fn deadline(&self) -> Option<Instant> {
+        let Self::Repeat { command, due } = self else {
+            return None;
+        };
+        Some((*due).max(command.ready.get().unwrap_or(*due)))
+    }
+}
+
+impl<I> Policy<I> {
+    pub(in crate::session) fn accepts(&self, device: u64, code: u32, down: bool) -> bool {
+        match self.held.get(&code) {
+            Some(held) => !down && device == held.device,
+            None => down,
+        }
+    }
+
+    pub(in crate::session) fn first_held(&self) -> Option<(u64, u32)> {
+        self.held
+            .first_key_value()
+            .map(|(&code, held)| (held.device, code))
+    }
+
+    fn protective_chord(&self, (code, mut modifiers, group): Chord) -> Option<Action> {
+        for held in self.held.values() {
+            if let End::BlockedModifier(mods) = &held.end {
+                modifiers = modifiers.with(mods)?;
+            }
+        }
+        let action = &self
+            .bindings
+            .commands
+            .get(&(code, modifiers, group))?
+            .binding
+            .action;
+        action.protective().then(|| action.clone())
+    }
+
+    pub(in crate::session) fn press(
+        &mut self,
+        device: u64,
+        code: u32,
+        gate: Gate,
+        mods: ModifiersState,
+        ime: Option<I>,
+        now: Instant,
+    ) -> Route<I>
+    where
+        I: Clone,
+    {
+        let modifiers = Modifiers {
+            ctrl: mods.ctrl,
+            alt: mods.alt,
+            shift: mods.shift,
+            logo: mods.logo,
+        };
+        let exact = !mods.iso_level3_shift && !mods.iso_level5_shift;
+        let chord = (code, modifiers, mods.serialized.layout_effective);
+        let (route, end) = if gate == Gate::Locker {
+            (Route::Forward, End::Forward)
+        } else if gate.allows_protection()
+            && exact
+            && let Some(action) = self.protective_chord(chord)
+        {
+            (Route::Fire(action), End::Consume)
+        } else if gate == Gate::BlockedDesktop {
+            let end = self
+                .bindings
+                .blocked
+                .get(&(code, mods.serialized.layout_effective))
+                .copied()
+                .map_or(End::Consume, End::BlockedModifier);
+            (Route::Consume, end)
+        } else if gate == Gate::Block {
+            (Route::Consume, End::Consume)
+        } else if matches!(gate, Gate::Inhibited | Gate::InhibitedDesktop)
+            && code == ESC
+            && exact
+            && modifiers == SUPER
+        {
+            (Route::Escape, End::Consume)
+        } else if code == F12
+            && let Gate::Open(scope) | Gate::Guarded(scope) = gate
+            && scope != Scope::Desktop
+        {
+            let route = if matches!(gate, Gate::Open(_)) {
+                Route::Callback
+            } else {
+                Route::Consume
+            };
+            (route, End::Consume)
+        } else if let Gate::Open(scope) | Gate::Guarded(scope) = gate
+            && exact
+            && let Some(command) = self.bindings.commands.get(&chord)
+            && !command.binding.action.protective()
+            && (scope != Scope::Plain || command.binding.action == Action::NextLayout)
+        {
+            if !gate.admits(&command.binding.action) {
+                (Route::Consume, End::Consume)
+            } else if command.binding.trigger == Trigger::Release {
+                (Route::Consume, End::Release(command.clone()))
+            } else {
+                let end = if command.binding.trigger == Trigger::Repeat && self.repeat.rate > 0 {
+                    End::Repeat {
+                        command: command.clone(),
+                        due: now + Duration::from_millis(self.repeat.delay.into()),
+                    }
+                } else {
+                    End::Consume
+                };
+                (command.fire(now).map_or(Route::Consume, Route::Fire), end)
+            }
+        } else if let Some(target) = ime {
+            (Route::Ime(target.clone()), End::Ime(target))
+        } else {
+            (Route::Forward, End::Forward)
+        };
+        self.held.insert(code, Held { device, end });
+        route
+    }
+
+    pub(in crate::session) fn release(
+        &mut self,
+        device: u64,
+        code: u32,
+        cancelled: bool,
+        gate: Gate,
+        now: Instant,
+    ) -> Route<I> {
+        if !self.accepts(device, code, false) {
+            return Route::Consume;
+        }
+        match self.held.remove(&code).expect("matched original owner").end {
+            End::Forward => Route::Forward,
+            End::Ime(target) => Route::Ime(target),
+            End::Release(command) if !cancelled && gate.admits(&command.binding.action) => {
+                Route::Release(Release {
+                    device,
+                    code,
+                    command,
+                    at: now,
+                })
+            }
+            _ => Route::Consume,
+        }
+    }
+
+    // Revocation is not a logical up: another device may still hold the key.
+    pub(in crate::session) fn revoke(&mut self, device: u64, code: u32) {
+        if let Some(held) = self.held.get_mut(&code)
+            && held.device == device
+        {
+            held.end.suppress();
+        }
+    }
+
+    pub(in crate::session) fn suppress(&mut self) {
+        for held in self.held.values_mut() {
+            held.end.suppress();
+        }
+    }
+
+    // A new client can receive focus without a pointer click (for example
+    // by activation). Never redirect a held close to the replacement.
+    pub(super) fn disarm_close(&mut self) {
+        for held in self.held.values_mut() {
+            if matches!(&held.end, End::Release(command) if command.binding.action == Action::Close)
+            {
+                held.end = End::Consume;
+            }
+        }
+    }
+
+    pub(super) fn stop_repeats(&mut self) {
+        for held in self.held.values_mut() {
+            if matches!(held.end, End::Repeat { .. }) {
+                held.end = End::Consume;
+            }
+        }
+    }
+
+    pub(in crate::session) fn deadline(&self) -> Option<Instant> {
+        self.held
+            .values()
+            .filter_map(|held| held.end.deadline())
+            .min()
+    }
+
+    pub(in crate::session) fn tick(&mut self, gate: Gate, now: Instant) -> Option<Action> {
+        if !matches!(gate, Gate::Open(_)) {
+            self.suppress();
+            return None;
+        }
+        let (_, held) = self
+            .held
+            .values_mut()
+            .filter_map(|held| Some((held.end.deadline()?, held)))
+            .filter(|(due, _)| *due <= now)
+            .min_by_key(|(due, _)| *due)?;
+        let End::Repeat { command, due } = &mut held.end else {
+            unreachable!("only repeats have deadlines")
+        };
+        if !gate.admits(&command.binding.action) {
+            held.end = End::Consume;
+            return None;
+        }
+        // Never replay a backlog after the seat was busy.
+        *due = now + Duration::from_nanos(1_000_000_000u64.div_ceil(self.repeat.rate.into()));
+        command.fire(now)
+    }
+}

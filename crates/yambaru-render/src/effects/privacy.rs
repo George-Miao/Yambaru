@@ -14,10 +14,30 @@ pub struct Privacy {
 /// Resolve one immutable capture snapshot before acquiring or sampling draws.
 /// A set bit requires an opaque placeholder, including for the trailing cursor.
 pub(crate) fn redactions(draws: &[Draw<'_>], cursor: Option<Draw<'_>>) -> Vec<bool> {
-    resolve(draws.len(), |i| draws[i].privacy, cursor.map(|d| d.privacy))
+    redactions_with(draws, cursor, &[])
 }
 
-fn resolve(count: usize, at: impl Fn(usize) -> Privacy, cursor: Option<Privacy>) -> Vec<bool> {
+/// An outgoing snapshot can be denied independently of its original draw.
+/// Apply that restriction at the ancestor, not just to its final mask bit.
+pub(crate) fn redactions_with(
+    draws: &[Draw<'_>],
+    cursor: Option<Draw<'_>>,
+    force: &[bool],
+) -> Vec<bool> {
+    resolve(
+        draws.len(),
+        |i| draws[i].privacy,
+        cursor.map(|d| d.privacy),
+        force,
+    )
+}
+
+fn resolve(
+    count: usize,
+    at: impl Fn(usize) -> Privacy,
+    cursor: Option<Privacy>,
+    force: &[bool],
+) -> Vec<bool> {
     let mut visited = vec![false; count];
     let mut denied = vec![true; count + usize::from(cursor.is_some())];
     for start in 0..count {
@@ -37,7 +57,7 @@ fn resolve(count: usize, at: impl Fn(usize) -> Privacy, cursor: Option<Privacy>)
             }
             visited[i] = true;
             let policy = at(i);
-            if policy.private {
+            if policy.private || force.get(i) == Some(&true) {
                 break true;
             }
             next = policy.parent;
@@ -78,7 +98,7 @@ mod tests {
         let mut draws = [child(2), public, child(3), public, child(2), child(1)];
         for private in [false, true, false, true] {
             draws[3].private = private;
-            let masks = resolve(draws.len(), |i| draws[i], Some(child(0)));
+            let masks = resolve(draws.len(), |i| draws[i], Some(child(0)), &[]);
             assert_eq!(
                 masks,
                 [private, false, private, private, private, false, private]
@@ -87,16 +107,27 @@ mod tests {
         draws[3].private = false;
         draws[2].private = true;
         assert_eq!(
-            resolve(draws.len(), |i| draws[i], Some(child(1))),
+            resolve(draws.len(), |i| draws[i], Some(child(1)), &[]),
             [true, false, true, false, true, false, false]
         );
+    }
+
+    #[test]
+    fn snapshot_restriction_reaches_descendants_and_cursor_not_siblings() {
+        let draws = [child(2), child(3), child(3), Privacy::default(), child(0)];
+        let masks = |force: &[bool]| resolve(draws.len(), |i| draws[i], Some(child(4)), force);
+        assert_eq!(
+            masks(&[false, false, true]),
+            [true, false, true, false, true, true]
+        );
+        assert_eq!(masks(&[]), [false; 6]);
     }
 
     #[test]
     fn cycles_and_missing_ancestors_never_resolve_to_cursor_or_public() {
         let draws = [child(2), child(2), child(1), child(5), Privacy::default()];
         assert_eq!(
-            resolve(draws.len(), |i| draws[i], Some(child(usize::MAX))),
+            resolve(draws.len(), |i| draws[i], Some(child(usize::MAX)), &[]),
             [true, true, true, true, false, true]
         );
         assert_eq!(
@@ -106,7 +137,8 @@ mod tests {
                 Some(Privacy {
                     private: true,
                     parent: None
-                })
+                }),
+                &[]
             ),
             [true]
         );

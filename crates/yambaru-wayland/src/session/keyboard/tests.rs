@@ -1,0 +1,926 @@
+use std::convert::Infallible;
+use std::os::unix::net::UnixStream;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use smithay::backend::input::KeyState;
+use smithay::input::keyboard::{Layout, ModifiersState, xkb};
+use smithay::reexports::wayland_server::ListeningSocket;
+
+use super::{
+    Action, Binding, Gate, Key, Masks, Memory, Modifiers, Policy, Profile, Request, Route, SUPER,
+    Scope, Trigger,
+};
+use crate::session::{Session, Target, TestInput};
+
+const OPEN: Gate = Gate::Open(Scope::Workspace);
+const DESKTOP: Gate = Gate::Open(Scope::Desktop);
+type Keys = Policy<Infallible>;
+
+fn shortcut(key: Key, trigger: Trigger) -> Binding {
+    Binding {
+        key,
+        modifiers: Modifiers::default(),
+        action: Action::NextLayout,
+        trigger,
+        cooldown_ms: 0,
+    }
+}
+
+fn profile(bindings: Vec<Binding>) -> Profile {
+    Profile {
+        layouts: vec!["us".into(), "de".into()],
+        bindings: Some(bindings),
+        ..Profile::default()
+    }
+}
+
+fn keys(profile: Profile) -> Keys {
+    let mut keys = Keys::default();
+    keys.install(profile.prepare().unwrap());
+    keys.apply(true, Masks::default()).unwrap();
+    keys
+}
+
+#[test]
+fn rejects_ignored_names_bad_variants_and_ambiguous_level_zero() {
+    let us = || profile(Vec::new());
+    for rejected in [
+        Profile {
+            rules: Some("../evdev".into()),
+            ..us()
+        },
+        Profile {
+            model: Some("not-a-model".into()),
+            ..us()
+        },
+        Profile {
+            layouts: vec!["us,de".into()],
+            ..us()
+        },
+        Profile {
+            layouts: vec!["us\0de".into()],
+            ..us()
+        },
+        Profile {
+            variants: vec!["intl".into()],
+            ..us()
+        },
+        Profile {
+            variants: vec!["nodeadkeys".into(), "".into()],
+            ..us()
+        },
+        Profile {
+            options: vec!["grp:not_real".into()],
+            ..us()
+        },
+        Profile {
+            options: vec!["grp".into()],
+            ..us()
+        },
+        Profile {
+            repeat_delay_ms: 0,
+            ..us()
+        },
+        Profile {
+            repeat_rate_hz: 101,
+            ..us()
+        },
+        profile(vec![shortcut(Key::Symbol("z\0".into()), Trigger::Press)]),
+        profile(vec![shortcut(Key::Code(88), Trigger::Press)]),
+        profile(vec![shortcut(Key::Code(42), Trigger::Press)]),
+        profile(vec![Binding {
+            modifiers: SUPER,
+            ..shortcut(Key::Symbol("Escape".into()), Trigger::Press)
+        }]),
+        // Physical Y is a symbolic z only in the second group.
+        profile(vec![
+            shortcut(Key::Code(21), Trigger::Press),
+            shortcut(Key::Symbol("z".into()), Trigger::Release),
+        ]),
+    ] {
+        assert!(rejected.clone().prepare().is_err(), "accepted {rejected:?}");
+    }
+    let valid = Profile {
+        rules: Some("evdev".into()),
+        model: Some("pc105".into()),
+        variants: vec!["intl".into(), "nodeadkeys".into()],
+        options: vec!["grp:alt_shift_toggle".into()],
+        ..us()
+    };
+    let prepared = valid.prepare().unwrap();
+    assert!(prepared.names[0].contains("English"));
+    assert!(prepared.names[1].contains("German"));
+}
+
+#[test]
+fn real_xkb_group_changes_follow_root_identity_and_not_app_or_focus_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let listener = ListeningSocket::bind_absolute(dir.path().join("keyboard")).unwrap();
+    let mut session = Session::new(listener, Target::Headless, || {}).unwrap();
+    let state = &mut session.state;
+    let keyboard = state.keyboard.clone();
+    let mut keys = keyboard.with_xkb_state(state, |ctx| Keys::new(&ctx));
+    keys.install(Profile::default().prepare().unwrap());
+    assert!(
+        keys.apply(true, keyboard.with_xkb_state(state, Masks::read))
+            .is_none(),
+        "omitted map must not be resent"
+    );
+    let config = Profile {
+        memory: Memory::PerWindow,
+        options: vec!["grp:caps_toggle".into()],
+        num_lock: Some(true),
+        ..profile(vec![shortcut(Key::Symbol("z".into()), Trigger::Press)])
+    };
+    keys.install(config.clone().prepare().unwrap());
+    keys.apply(true, keyboard.with_xkb_state(state, Masks::read))
+        .unwrap()
+        .apply(state);
+    assert!(keyboard.modifier_state().num_lock);
+    assert_eq!(keys.focus(Some(4), keyboard.modifier_state()), None);
+    for edge in [KeyState::Pressed, KeyState::Released] {
+        keyboard.input_intercept(state, (58u32 + 8).into(), edge, |_, _, _| ());
+        keys.focus(Some(4), keyboard.modifier_state());
+    }
+    assert_eq!(keys.status().group, 1);
+    assert_eq!(keys.status().name, "German");
+    let now = Instant::now();
+    assert_eq!(
+        keys.press(1, 21, OPEN, keyboard.modifier_state(), None, now),
+        Route::Fire(Action::NextLayout)
+    );
+    assert_eq!(keys.release(1, 21, false, OPEN, now), Route::Consume);
+    for (root, group) in [(5, 0), (4, 1)] {
+        let target = keys.focus(Some(root), keyboard.modifier_state()).unwrap();
+        assert_eq!(target, Layout(group));
+        keyboard.with_xkb_state(state, |mut ctx| ctx.set_layout(target));
+        keys.focus(Some(root), keyboard.modifier_state());
+    }
+    for edge in [KeyState::Pressed, KeyState::Released] {
+        keyboard.input_intercept(state, (69u32 + 8).into(), edge, |_, _, _| ());
+    }
+    assert!(!keyboard.modifier_state().num_lock);
+    keys.install(config.prepare().unwrap());
+    assert!(
+        keys.apply(true, keyboard.with_xkb_state(state, Masks::read))
+            .is_none()
+    );
+    assert_eq!(keys.status().group, 1);
+    assert!(!keyboard.modifier_state().num_lock);
+    keys.forget(4);
+    assert_eq!(
+        keys.focus(Some(4), keyboard.modifier_state()),
+        Some(Layout(0))
+    );
+}
+
+#[test]
+fn changing_num_lock_waits_for_the_one_shot_altgr_symbol() {
+    let dir = tempfile::tempdir().unwrap();
+    let listener = ListeningSocket::bind_absolute(dir.path().join("latch")).unwrap();
+    let mut session = Session::new(listener, Target::Headless, || {}).unwrap();
+    let state = &mut session.state;
+    let keyboard = state.keyboard.clone();
+    let mut keys = keyboard.with_xkb_state(state, |ctx| Keys::new(&ctx));
+    let mut config = Profile {
+        variants: vec!["intl".into(), String::new()],
+        options: vec!["lv3:caps_switch_latch".into(), "lv3:ralt_switch".into()],
+        ..profile(vec![])
+    };
+    keys.install(config.clone().prepare().unwrap());
+    keys.apply(true, keyboard.with_xkb_state(state, Masks::read))
+        .unwrap()
+        .apply(state);
+    for (code, edge) in [
+        (100u32, KeyState::Pressed),
+        (58, KeyState::Pressed),
+        (58, KeyState::Released),
+        (100, KeyState::Released),
+    ] {
+        keyboard.input_intercept(state, (code + 8).into(), edge, |_, _, _| ());
+    }
+    assert!(keyboard.pressed_keys().is_empty());
+    let armed = keyboard.modifier_state().serialized;
+    assert_eq!(armed.depressed, 0);
+    assert_ne!(armed.latched, 0);
+    config.num_lock = Some(true);
+    keys.install(config.prepare().unwrap());
+    assert!(
+        keys.apply(true, keyboard.with_xkb_state(state, Masks::read))
+            .is_none()
+    );
+    assert!(keys.pending());
+    assert!(!keyboard.modifier_state().num_lock);
+
+    let e = (18u32 + 8).into();
+    for expected in ['é', 'e'] {
+        let symbol = keyboard.with_xkb_state(state, |ctx| {
+            let keyboard = ctx.xkb().lock().unwrap();
+            // SAFETY: no XKB reference escapes the locked callback.
+            unsafe { keyboard.state() }.key_get_one_sym(e).key_char()
+        });
+        assert_eq!(symbol, Some(expected));
+        for edge in [KeyState::Pressed, KeyState::Released] {
+            keyboard.input_intercept(state, e, edge, |_, _, _| ());
+        }
+        if let Some(update) = keys.apply(true, keyboard.with_xkb_state(state, Masks::read)) {
+            update.apply(state);
+        }
+        let mods = keyboard.modifier_state();
+        assert!(mods.num_lock);
+        assert_eq!(mods.serialized.depressed, 0);
+        assert_eq!(mods.serialized.latched, 0);
+        assert!(!keys.pending());
+    }
+}
+
+#[test]
+fn original_commands_and_forwarded_keys_survive_reload_and_revocation() {
+    let now = Instant::now();
+    let release = shortcut(Key::Code(30), Trigger::Release);
+    let mut keys = keys(profile(vec![release.clone()]));
+    assert_eq!(
+        keys.press(8, 30, OPEN, Default::default(), None, now),
+        Route::Consume
+    );
+    assert!(!keys.accepts(9, 30, true));
+    assert!(!keys.accepts(9, 30, false));
+    assert_eq!(keys.first_held(), Some((8, 30)));
+    keys.revoke(9, 30);
+    keys.install(profile(vec![]).prepare().unwrap());
+    assert!(keys.apply(true, Masks::default()).is_none());
+    let Route::Release(intent) = keys.release(8, 30, false, OPEN, now) else {
+        panic!("lost the release binding held across reload");
+    };
+    assert_eq!(intent.commit(OPEN), Some(Action::NextLayout));
+    assert_eq!(
+        keys.press(8, 30, OPEN, Default::default(), None, now),
+        Route::Forward
+    );
+    keys.revoke(8, 30);
+    keys.install(profile(vec![release]).prepare().unwrap());
+    keys.apply(true, Masks::default());
+    assert_eq!(keys.release(8, 30, true, Gate::Block, now), Route::Forward);
+    for cancelled in [true, false] {
+        assert_eq!(
+            keys.press(8, 30, OPEN, Default::default(), None, now),
+            Route::Consume
+        );
+        if !cancelled {
+            keys.revoke(8, 30);
+        }
+        assert_eq!(keys.release(8, 30, cancelled, OPEN, now), Route::Consume);
+    }
+}
+
+#[test]
+fn multiple_release_intents_keep_origin_and_order_across_binding_replacement() {
+    let mut overview = shortcut(Key::Code(32), Trigger::Release);
+    overview.action = Action::Overview;
+    let layout = shortcut(Key::Code(33), Trigger::Release);
+    let mut keys = keys(profile(vec![overview, layout]));
+    let now = Instant::now();
+    for code in [32, 33] {
+        keys.press(5, code, OPEN, Default::default(), None, now);
+    }
+    let intents = [33, 32].map(|code| {
+        let Route::Release(intent) = keys.release(5, code, false, OPEN, now) else {
+            panic!("expected a deferred release");
+        };
+        assert!(intent.matches(5, code));
+        assert!(!intent.matches(6, code));
+        assert!(!intent.matches(5, code ^ 1));
+        intent
+    });
+    assert_eq!(keys.first_held(), None);
+    assert_eq!(keys.release(5, 32, false, OPEN, now), Route::Consume);
+    keys.install(profile(Vec::new()).prepare().unwrap());
+    keys.apply(true, Masks::default());
+    assert_eq!(
+        intents.map(|intent| intent.commit(OPEN)),
+        [Some(Action::NextLayout), Some(Action::Overview)]
+    );
+}
+
+#[test]
+fn only_live_release_intents_spend_cooldown_at_the_original_edge() {
+    let mut binding = shortcut(Key::Symbol("z".into()), Trigger::Release);
+    binding.cooldown_ms = 100;
+    let mut keys = keys(Profile {
+        repeat_rate_hz: 0,
+        ..profile(vec![binding])
+    });
+    let start = Instant::now();
+    let mut release = |device, code, group, ms| {
+        let now = start + Duration::from_millis(ms);
+        let mut mods = ModifiersState::default();
+        mods.serialized.layout_effective = group;
+        keys.press(device, code, OPEN, mods, None, now);
+        let Route::Release(intent) = keys.release(device, code, false, OPEN, now) else {
+            panic!("a release must not depend on repeat timing");
+        };
+        intent
+    };
+    // Same symbol in two layouts. Losing the original device or a newly
+    // inhibited route must not delay another keyboard's valid release.
+    drop(release(1, 44, 0, 0));
+    assert_eq!(release(2, 21, 1, 1).commit(Gate::Inhibited), None);
+    let first = release(1, 44, 0, 2);
+    let early = release(2, 21, 1, 101);
+    let due = release(2, 21, 1, 102);
+    assert_eq!(first.commit(OPEN), Some(Action::NextLayout));
+    assert_eq!(early.commit(OPEN), None);
+    assert_eq!(due.commit(OPEN), Some(Action::NextLayout));
+    assert_eq!(keys.deadline(), None);
+}
+
+#[test]
+fn latest_prepared_map_waits_for_neutral_and_real_admission() {
+    let now = Instant::now();
+    let mut keys = keys(profile(Vec::new()));
+    keys.press(3, 30, OPEN, Default::default(), None, now);
+    for layout in ["fr", "de", "not-a-layout"] {
+        if let Ok(next) = (Profile {
+            layouts: vec![layout.into()],
+            ..Profile::default()
+        })
+        .prepare()
+        {
+            keys.install(next);
+        }
+        assert!(keys.apply(true, Masks::default()).is_none());
+        assert_eq!(keys.status().name, "English (US)");
+    }
+    assert_eq!(keys.release(3, 30, false, OPEN, now), Route::Forward);
+    assert!(keys.apply(false, Masks::default()).is_none());
+    assert!(keys.pending());
+    keys.apply(true, Masks::default()).unwrap();
+    assert_eq!(keys.status().name, "German");
+}
+
+#[test]
+fn delayed_repeat_skips_backlog_obeys_shared_cooldown_and_never_rearms() {
+    let mut repeat = shortcut(Key::Symbol("z".into()), Trigger::Repeat);
+    repeat.cooldown_ms = 250;
+    let config = Profile {
+        repeat_delay_ms: 100,
+        repeat_rate_hz: 5,
+        ..profile(vec![repeat])
+    };
+    let mut keys = keys(config.clone());
+    let start = Instant::now();
+    let time = |ms| start + Duration::from_millis(ms);
+    assert_eq!(
+        keys.press(2, 44, OPEN, Default::default(), None, start),
+        Route::Fire(Action::NextLayout)
+    );
+    assert_eq!(keys.deadline(), Some(time(250)));
+    assert_eq!(keys.tick(OPEN, time(249)), None);
+    assert_eq!(keys.tick(OPEN, time(5000)), Some(Action::NextLayout));
+    assert_eq!(keys.tick(OPEN, time(5000)), None);
+    assert_eq!(keys.deadline(), Some(time(5250)));
+    keys.revoke(2, 44);
+    assert_eq!(keys.deadline(), None);
+    keys.release(2, 44, true, OPEN, time(5001));
+    let mut de = ModifiersState::default();
+    de.serialized.layout_effective = 1;
+    assert_eq!(
+        keys.press(7, 21, OPEN, de, None, time(5020)),
+        Route::Consume
+    );
+    assert_eq!(keys.deadline(), Some(time(5250)));
+    assert_eq!(keys.tick(Gate::Inhibited, time(5250)), None);
+    assert_eq!(keys.tick(OPEN, time(6000)), None);
+    assert_eq!(keys.deadline(), None);
+    keys.release(7, 21, false, OPEN, time(6000));
+    keys.install(
+        Profile {
+            repeat_rate_hz: 0,
+            ..config
+        }
+        .prepare()
+        .unwrap(),
+    );
+    keys.apply(true, Masks::default()).unwrap();
+    assert_eq!(
+        keys.press(7, 21, OPEN, de, None, time(6001)),
+        Route::Fire(Action::NextLayout)
+    );
+    assert_eq!(keys.deadline(), None);
+}
+
+#[test]
+fn inhibition_and_safety_take_precedence_over_shortcuts() {
+    let mut keys = keys(Profile::default());
+    let now = Instant::now();
+    let logo = ModifiersState {
+        logo: true,
+        ..Default::default()
+    };
+    for (gate, code, route) in [
+        (OPEN, 88, Route::Callback),
+        (Gate::Inhibited, 88, Route::Forward),
+        (Gate::Inhibited, 1, Route::Escape),
+        (Gate::Block, 1, Route::Consume),
+        (Gate::Open(Scope::Plain), 24, Route::Forward),
+        (Gate::Guarded(Scope::Workspace), 24, Route::Consume),
+        (Gate::Inhibited, 24, Route::Forward),
+        (OPEN, 24, Route::Fire(Action::Overview)),
+    ] {
+        assert_eq!(keys.press(1, code, gate, logo, None, now), route);
+        let paired = if route == Route::Forward {
+            Route::Forward
+        } else {
+            Route::Consume
+        };
+        assert_eq!(keys.release(1, code, false, OPEN, now), paired);
+    }
+}
+
+#[test]
+fn desktop_chords_own_one_pair_but_not_f12_or_inhibited_input() {
+    let mut keys = keys(Profile::desktop());
+    let now = Instant::now();
+    let logo = ModifiersState {
+        logo: true,
+        ..Default::default()
+    };
+    let guarded = Gate::Guarded(Scope::Desktop);
+    let plain = Gate::Open(Scope::Plain);
+    for (gate, code, shift, expected) in [
+        (DESKTOP, 16, false, Route::Fire(Action::Close)),
+        (DESKTOP, 16, true, Route::Fire(Action::Quit)),
+        (DESKTOP, 31, true, Route::Fire(Action::StopSharing)),
+        (DESKTOP, 31, false, Route::Forward),
+        (OPEN, 31, true, Route::Forward),
+        (guarded, 16, true, Route::Consume),
+        (Gate::Inhibited, 16, true, Route::Forward),
+        (plain, 28, false, Route::Forward),
+        (DESKTOP, 88, false, Route::Forward),
+        (guarded, 88, false, Route::Forward),
+        (OPEN, 88, false, Route::Callback),
+        (plain, 88, false, Route::Callback),
+    ] {
+        let mods = ModifiersState { shift, ..logo };
+        assert_eq!(keys.press(1, code, gate, mods, None, now), expected);
+        assert!(!keys.accepts(1, code, true));
+        assert_eq!(keys.tick(DESKTOP, now + Duration::from_secs(5)), None);
+        let up = if expected == Route::Forward {
+            Route::Forward
+        } else {
+            Route::Consume
+        };
+        assert_eq!(keys.release(1, code, false, Gate::Block, now), up);
+    }
+}
+
+#[test]
+fn only_protective_keys_cross_desktop_grabs_and_inhibition() {
+    let mut keys = keys(Profile::desktop());
+    let now = Instant::now();
+    let logo = ModifiersState {
+        logo: true,
+        ..Default::default()
+    };
+    let guarded = Gate::Guarded(Scope::Desktop);
+    for (gate, expected_lock, expected_spawn) in [
+        (guarded, Route::Fire(Action::Lock), Route::Consume),
+        (
+            Gate::BlockedDesktop,
+            Route::Fire(Action::Lock),
+            Route::Consume,
+        ),
+        (
+            Gate::InhibitedDesktop,
+            Route::Fire(Action::Lock),
+            Route::Forward,
+        ),
+        (Gate::Locker, Route::Forward, Route::Forward),
+        (Gate::Block, Route::Consume, Route::Consume),
+        (Gate::Open(Scope::Plain), Route::Forward, Route::Forward),
+    ] {
+        let expected_stop = match expected_lock {
+            Route::Fire(Action::Lock) => Route::Fire(Action::StopSharing),
+            Route::Forward => Route::Forward,
+            Route::Consume => Route::Consume,
+            _ => unreachable!(),
+        };
+        for (code, expected) in [
+            (38, expected_lock),
+            (31, expected_stop),
+            (28, expected_spawn),
+        ] {
+            let mods = ModifiersState {
+                shift: code == 31,
+                ..logo
+            };
+            assert_eq!(keys.press(1, code, gate, mods, None, now), expected);
+            assert!(!keys.accepts(1, code, true));
+            assert_eq!(keys.tick(DESKTOP, now + Duration::from_secs(1)), None);
+            let up = if expected == Route::Forward {
+                Route::Forward
+            } else {
+                Route::Consume
+            };
+            assert_eq!(keys.release(1, code, true, gate, now), up);
+        }
+    }
+    assert_eq!(keys.press(1, 38, OPEN, logo, None, now), Route::Forward);
+    assert_eq!(keys.release(1, 38, false, OPEN, now), Route::Forward);
+    keys.install(
+        Profile {
+            bindings: Some(vec![]),
+            ..Profile::default()
+        }
+        .prepare()
+        .unwrap(),
+    );
+    keys.apply(true, Masks::default());
+    assert_eq!(keys.press(1, 38, DESKTOP, logo, None, now), Route::Forward);
+    assert_eq!(keys.release(1, 38, false, DESKTOP, now), Route::Forward);
+}
+
+#[test]
+fn protective_chord_is_immediate_and_uses_the_configured_modifiers() {
+    let lock = Binding {
+        modifiers: Modifiers {
+            ctrl: true,
+            ..Default::default()
+        },
+        action: Action::Lock,
+        ..shortcut(Key::Symbol("x".into()), Trigger::Press)
+    };
+    for (trigger, cooldown_ms) in [
+        (Trigger::Release, 0),
+        (Trigger::Repeat, 0),
+        (Trigger::Press, 1),
+    ] {
+        assert!(
+            profile(vec![Binding {
+                trigger,
+                cooldown_ms,
+                ..lock.clone()
+            }])
+            .prepare()
+            .is_err()
+        );
+    }
+    let mut keys = keys(Profile {
+        options: vec!["ctrl:swapcaps".into()],
+        ..profile(vec![lock])
+    });
+    let now = Instant::now();
+    let gate = Gate::BlockedDesktop;
+    let plain = ModifiersState::default();
+    // Even an overview that swallows the entire pair must honor a remapped
+    // Control key. Cancelling that key must not leave a synthetic modifier.
+    for (modifier, expected) in [(29, Route::Consume), (58, Route::Fire(Action::Lock))] {
+        assert_eq!(
+            keys.press(7, modifier, gate, plain, None, now),
+            Route::Consume
+        );
+        assert_eq!(keys.press(7, 45, gate, plain, None, now), expected);
+        assert_eq!(keys.release(7, 45, false, gate, now), Route::Consume);
+        assert_eq!(keys.release(7, modifier, true, gate, now), Route::Consume);
+        assert_eq!(keys.press(7, 45, DESKTOP, plain, None, now), Route::Forward);
+        assert_eq!(keys.release(7, 45, false, DESKTOP, now), Route::Forward);
+    }
+}
+
+#[test]
+fn stop_sharing_requires_reachable_keys_in_each_layout() {
+    let stop = |name: &str| Binding {
+        action: Action::StopSharing,
+        ..shortcut(Key::Symbol(name.into()), Trigger::Press)
+    };
+    let german = stop("udiaeresis");
+    assert!(
+        !profile(vec![german.clone()])
+            .prepare()
+            .unwrap()
+            .can_stop_sharing()
+    );
+    let both = profile(vec![german, stop("semicolon")]).prepare().unwrap();
+    assert!(both.can_stop_sharing());
+    let missing_super = Profile {
+        layouts: vec!["us".into()],
+        options: vec!["altwin:alt_win".into()],
+        ..Profile::desktop()
+    };
+    assert!(!missing_super.prepare().unwrap().can_stop_sharing());
+    assert!(profile(vec![stop("Shift_L")]).prepare().is_err());
+}
+
+#[test]
+fn stop_sharing_accepts_mapped_extended_evdev_keys() {
+    let now = Instant::now();
+    // KEY_SELECT and KEY_ALS_TOGGLE live on opposite sides of BTN_DPAD.
+    for (code, key) in [
+        (353, Key::Code(353)),
+        (353, Key::Symbol("XF86Select".into())),
+        (560, Key::Code(560)),
+    ] {
+        let prepared = Profile {
+            layouts: vec!["us".into()],
+            bindings: Some(vec![Binding {
+                action: Action::StopSharing,
+                ..shortcut(key, Trigger::Press)
+            }]),
+            ..Profile::default()
+        }
+        .prepare()
+        .unwrap();
+        let reachable = prepared.can_stop_sharing();
+        let mut keys = Keys::default();
+        keys.install(prepared);
+        keys.apply(true, Masks::default());
+        for (gate, expected) in [
+            (Gate::Block, Route::Consume),
+            (DESKTOP, Route::Fire(Action::StopSharing)),
+            (Gate::InhibitedDesktop, Route::Fire(Action::StopSharing)),
+        ] {
+            assert_eq!(
+                keys.press(1, code, gate, ModifiersState::default(), None, now),
+                expected
+            );
+            assert_eq!(keys.release(1, code, false, gate, now), Route::Consume);
+        }
+        assert!(reachable, "profile rejected working evdev key {code}");
+    }
+}
+
+#[test]
+fn stop_sharing_rejects_mapped_buttons_and_symbol_less_keys() {
+    // A custom keymap may assign real symbols even to a mouse, gamepad
+    // (D-pad and rear grip), or trigger-happy button. They are not keys.
+    let map = xkb::Keymap::new_from_string(
+        &xkb::Context::new(xkb::CONTEXT_NO_FLAGS),
+        r#"xkb_keymap {
+            xkb_keycodes {
+                <MSE> = 280; <PAD> = 552; <GRIP> = 556; <TRIG> = 712;
+                <KEY> = 38; <NONE> = 39;
+            };
+            xkb_types { include "basic" };
+            xkb_compatibility {};
+            xkb_symbols {
+                key <MSE> { [ F13 ] }; key <PAD> { [ F14 ] };
+                key <GRIP> { [ F15 ] }; key <TRIG> { [ F16 ] };
+                key <KEY> { [ a ] }; key <NONE> { [ NoSymbol ] };
+            };
+        };"#
+        .into(),
+        xkb::KEYMAP_FORMAT_TEXT_V1,
+        xkb::KEYMAP_COMPILE_NO_FLAGS,
+    )
+    .unwrap();
+    let reachable = |code| {
+        super::Plan::compile(
+            &map,
+            vec![Binding {
+                action: Action::StopSharing,
+                ..shortcut(Key::Code(code), Trigger::Press)
+            }],
+        )
+        .unwrap()
+        .can_stop_sharing
+    };
+    assert!(reachable(30));
+    assert!(!reachable(31));
+    for code in [0x110, 0x220, 0x224, 0x2c0] {
+        assert!(
+            !map.key_get_syms_by_level((code + 8).into(), 0, 0)
+                .is_empty()
+        );
+        assert!(!reachable(code), "button {code:#x} cannot stop sharing");
+    }
+}
+
+#[test]
+fn stop_during_overview_owns_the_pair_even_across_rebinding() {
+    let mut keys = keys(Profile::desktop());
+    let now = Instant::now();
+    let plain = ModifiersState::default();
+    let gate = Gate::BlockedDesktop;
+    for code in [125, 42] {
+        assert_eq!(keys.press(1, code, gate, plain, None, now), Route::Consume);
+    }
+    assert_eq!(
+        keys.press(1, 31, gate, plain, None, now),
+        Route::Fire(Action::StopSharing)
+    );
+    let moved = Profile {
+        bindings: Some(vec![super::shifted(30, Action::StopSharing)]),
+        ..Profile::default()
+    };
+    keys.install(moved.prepare().unwrap());
+    keys.apply(true, Masks::default());
+    assert!(!keys.accepts(1, 31, true));
+    assert_eq!(keys.release(1, 31, false, DESKTOP, now), Route::Consume);
+    assert_eq!(keys.press(1, 31, gate, plain, None, now), Route::Consume);
+    assert_eq!(keys.release(1, 31, false, gate, now), Route::Consume);
+    assert_eq!(
+        keys.press(1, 30, gate, plain, None, now),
+        Route::Fire(Action::StopSharing)
+    );
+    assert_eq!(keys.release(1, 30, true, gate, now), Route::Consume);
+    assert_eq!(keys.release(1, 42, true, gate, now), Route::Consume);
+    assert_eq!(keys.press(1, 30, gate, plain, None, now), Route::Consume);
+}
+
+#[test]
+fn overview_stop_and_lock_are_synchronous_and_orphan_input_cannot_run_commands() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = ListeningSocket::bind_absolute(dir.path().join("desktop")).unwrap();
+    let mut session = Session::new(
+        socket,
+        Target::Virtual {
+            width: 96,
+            height: 64,
+        },
+        || panic!("unexpected desktop callback"),
+    )
+    .unwrap();
+    session.state.enable_desktop().unwrap();
+    session
+        .state
+        .connect_workspace(0, &session.outputs[0].head, "Virtual-1")
+        .unwrap();
+    session.install_keyboard(Profile::desktop().prepare().unwrap());
+    session.dispatch().unwrap();
+    for (code, down) in [(125, true), (24, true), (24, false), (125, false)] {
+        session.input(TestInput::Key(code, down, 1));
+    }
+    assert!(session.state.navigation_blocked());
+    let (server, _peer) = UnixStream::pair().unwrap();
+    session.admit_portal(server).unwrap();
+    session.input(TestInput::Key(125, true, 2));
+    session.input(TestInput::Key(42, true, 2));
+    session.state.native_key(0, 31, true, 2, true, None);
+    assert!(session.portal_attached());
+    session.input(TestInput::Key(31, true, 2));
+    assert!(!session.portal_attached());
+    assert!(session.state.navigation_blocked());
+    let (server, _replacement) = UnixStream::pair().unwrap();
+    session.admit_portal(server).unwrap();
+    session.input(TestInput::Key(31, true, 2));
+    session.input(TestInput::Key(31, false, 2));
+    session.input(TestInput::Key(42, false, 2));
+    assert!(session.portal_attached());
+    session.state.native_key(0, 38, true, 3, true, None);
+    assert!(!session.locked());
+    session.input(TestInput::Key(38, true, 4));
+    assert!(session.locked());
+    assert!(!session.portal_attached());
+    assert!(session.needs_locker());
+    assert_eq!(session.take_desktop_request(), None);
+    for (code, down) in [
+        (38, true),
+        (38, false),
+        (125, false),
+        (125, true),
+        (28, true),
+        (28, false),
+        (42, true),
+        (16, true),
+        (16, false),
+        (42, false),
+        (125, false),
+    ] {
+        session.input(TestInput::Key(code, down, 5));
+    }
+    assert!(session.needs_locker());
+    assert_eq!(session.take_desktop_request(), None);
+}
+
+#[test]
+fn repeat_and_invalid_argv_fail_before_publication() {
+    let valid = Action::Spawn(Arc::from([String::from("foot")]));
+    for (action, trigger) in [
+        (valid, Trigger::Repeat),
+        (Action::Quit, Trigger::Repeat),
+        (Action::Close, Trigger::Repeat),
+        (Action::StopSharing, Trigger::Repeat),
+        (Action::StopSharing, Trigger::Release),
+        (Action::Spawn(Arc::from([])), Trigger::Press),
+        (Action::Spawn(Arc::from(["  ".into()])), Trigger::Press),
+        (
+            Action::Spawn(Arc::from(["foot".into(), "a\0b".into()])),
+            Trigger::Release,
+        ),
+    ] {
+        let config = profile(vec![Binding {
+            action,
+            ..shortcut(Key::Code(30), trigger)
+        }]);
+        assert!(config.prepare().is_err());
+    }
+}
+
+#[test]
+fn stop_cannot_be_rate_limited() {
+    let binding = Binding {
+        cooldown_ms: 1,
+        ..super::shifted(31, Action::StopSharing)
+    };
+    assert!(profile(vec![binding]).prepare().is_err());
+}
+
+#[test]
+fn held_close_does_not_follow_activation_and_cancelled_quit_never_fires() {
+    let mut keys = keys(profile(vec![
+        Binding {
+            action: Action::Close,
+            ..shortcut(Key::Code(16), Trigger::Release)
+        },
+        Binding {
+            action: Action::Quit,
+            ..shortcut(Key::Code(17), Trigger::Release)
+        },
+    ]));
+    let now = Instant::now();
+    let mods = ModifiersState::default();
+    keys.focus(Some(1), mods);
+    assert_eq!(keys.press(1, 16, DESKTOP, mods, None, now), Route::Consume);
+    keys.focus(Some(2), mods);
+    keys.focus(Some(1), mods);
+    assert_eq!(keys.release(1, 16, false, DESKTOP, now), Route::Consume);
+    for cancelled in [true, false] {
+        assert_eq!(keys.press(1, 17, DESKTOP, mods, None, now), Route::Consume);
+        if !cancelled {
+            keys.revoke(1, 17);
+        }
+        assert_eq!(keys.release(1, 17, cancelled, DESKTOP, now), Route::Consume);
+    }
+    keys.press(1, 17, DESKTOP, mods, None, now);
+    let Route::Release(intent) = keys.release(1, 17, false, DESKTOP, now) else {
+        panic!("expected a deferred quit");
+    };
+    assert_eq!(intent.commit(Gate::Guarded(Scope::Desktop)), None);
+}
+
+#[test]
+fn launches_keep_original_arguments_and_leave_room_for_quit() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = ListeningSocket::bind_absolute(dir.path().join("requests")).unwrap();
+    let mut session = Session::new(
+        socket,
+        Target::Virtual {
+            width: 96,
+            height: 64,
+        },
+        || {},
+    )
+    .unwrap();
+    session.state.enable_workspaces().unwrap();
+    session
+        .state
+        .connect_workspace(0, &session.outputs[0].head, "Virtual-1")
+        .unwrap();
+    let argv: Arc<[String]> = Arc::from(["foot".into(), "a; $b".into(), "".into()]);
+    let launch = Binding {
+        action: Action::Spawn(argv.clone()),
+        ..shortcut(Key::Code(30), Trigger::Release)
+    };
+    let quit = Binding {
+        action: Action::Quit,
+        ..shortcut(Key::Code(16), Trigger::Press)
+    };
+    session.install_keyboard(profile(vec![launch, quit.clone()]).prepare().unwrap());
+    session.input(TestInput::Key(16, true, 1));
+    session.input(TestInput::Key(16, false, 2));
+    assert_eq!(session.take_desktop_request(), None, "unpresented output");
+    session.dispatch().unwrap();
+    session.state.native_key(1, 16, true, 3, true, None);
+    assert_eq!(session.take_desktop_request(), None, "cancelled press");
+    session.input(TestInput::Key(30, true, 4));
+    let editor: Arc<[String]> = Arc::from(["editor".into()]);
+    let next = Binding {
+        action: Action::Spawn(editor.clone()),
+        ..shortcut(Key::Code(30), Trigger::Press)
+    };
+    session.install_keyboard(profile(vec![next, quit]).prepare().unwrap());
+    assert_eq!(session.take_desktop_request(), None);
+    session.input(TestInput::Key(30, false, 5));
+    for t in (6..46).step_by(2) {
+        session.input(TestInput::Key(30, true, t));
+        session.input(TestInput::Key(30, false, t + 1));
+    }
+    session.input(TestInput::Key(16, true, 46));
+    session.input(TestInput::Key(16, false, 47));
+    session.input(TestInput::Key(30, true, 48));
+    session.input(TestInput::Key(30, false, 49));
+    session.install_keyboard(profile(vec![]).prepare().unwrap());
+    assert_eq!(session.take_desktop_request(), Some(Request::Spawn(argv)));
+    let mut launches = 1;
+    while let Some(request) = session.take_desktop_request() {
+        if request == Request::Quit {
+            assert_eq!(session.take_desktop_request(), None);
+            assert!(launches > 1 && launches < 21);
+            return;
+        }
+        assert_eq!(request, Request::Spawn(editor.clone()));
+        launches += 1;
+    }
+    panic!("saturation lost the quit request");
+}

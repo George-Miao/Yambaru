@@ -47,6 +47,7 @@ fn display_config() -> io::Result<GraphicsConfig> {
             OutputConfig {
                 mode,
                 white_nits: 203,
+                ..Default::default()
             },
         );
     }

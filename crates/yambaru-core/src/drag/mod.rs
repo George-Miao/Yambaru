@@ -1,0 +1,275 @@
+//! One move-only transaction inside the seat's existing control grab. The
+//! adapter admits the chord, pairs its button and holds the grab through
+//! `finish`. On Escape or capture loss simply drop the drag. Never apply a
+//! preview to canonical layout or grant input from its passive views.
+
+mod evidence;
+mod landing;
+mod scroll;
+
+use std::time::Duration;
+
+pub use evidence::{Head, Hit, Indicator, Sample, Tile};
+use landing::Landing;
+use scroll::Scroll;
+
+use crate::control::{Grab, GrabId};
+use crate::geometry::{Point, Rect};
+use crate::layout::{Layer, Mode, Resize};
+use crate::scene::Scene;
+use crate::{OutputId, Placement, WorkspaceId};
+
+/// Chosen on the initiating press. Modifier changes never change an operation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Kind {
+    Move,
+    Share,
+    Resize,
+    Pan,
+}
+
+/// Apply `delta` to the ordinary `Scene::preview` only on this output. Retain
+/// the token with each passive `Tile` through the matching presentation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Pan {
+    grab: GrabId,
+    output: OutputId,
+    workspace: WorkspaceId,
+    delta: i32,
+}
+
+impl Pan {
+    pub fn output(self) -> OutputId {
+        self.output
+    }
+
+    pub fn workspace(self) -> WorkspaceId {
+        self.workspace
+    }
+
+    pub fn delta(self) -> i32 {
+        self.delta
+    }
+}
+
+/// Global logical feedback. `valid == false` is a temporary absence of a
+/// drop target, not cancellation. Only edge dwell requests another tick.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Preview {
+    pub ghost: Option<Rect>,
+    pub guides: [Option<Rect>; 2],
+    pub pan: Option<Pan>,
+    pub valid: bool,
+    pub deadline: Option<Duration>,
+}
+
+/// Receipt for one already committed policy action. The adapter still owns
+/// grab release, any explicit workspace activation, re-solving and redraw.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Action {
+    Moved(Placement),
+    Shared(Placement),
+    Resized(Placement),
+    Panned(Pan),
+}
+
+#[derive(Debug)]
+pub struct Drag {
+    grab: GrabId,
+    kind: Kind,
+    origin: Head,
+    source: Option<Tile>,
+    home: Option<WorkspaceId>,
+    press: (f64, f64),
+    resize: Option<Resize>,
+    scroll: Scroll,
+    hover: Option<Head>,
+    landing: Option<Landing>,
+    previous: Option<(f64, f64)>,
+    last: Duration,
+    cancelled: bool,
+}
+
+impl Drag {
+    pub fn begin(scene: &Scene, grab: GrabId, kind: Kind, sample: Sample<'_>) -> Option<Self> {
+        let origin = sample.head;
+        let point = sample.point(scene)?;
+        if scene.control().grab() != Some(grab)
+            || grab.output() != origin.output
+            || grab.workspace() != origin.active.id
+            || !origin.work.contains(point)
+        {
+            return None;
+        }
+        let source = match sample.hit {
+            Hit::Window(tile) if tile.owner() && tile.covers(sample, point) => Some(*tile),
+            Hit::Background if kind == Kind::Pan => None,
+            _ => return None,
+        };
+        let layout = scene.layout(origin.active.id)?;
+        if kind == Kind::Pan {
+            if grab.kind() != Grab::Pan || layout.mode != Mode::Scroll {
+                return None;
+            }
+        } else if grab.kind() != Grab::Drag || grab.target()? != source?.target {
+            return None;
+        }
+        let resize = if kind == Kind::Resize {
+            Some(layout.begin_resize(origin.head.area, source?.slot, point)?)
+        } else {
+            None
+        };
+        Some(Self {
+            grab,
+            kind,
+            origin: origin.clone(),
+            source,
+            home: source.and_then(|tile| scene.desktop().home(tile.slot.window)),
+            press: (sample.x, sample.y),
+            resize,
+            scroll: Scroll::default(),
+            hover: None,
+            landing: None,
+            previous: None,
+            last: sample.at,
+            cancelled: false,
+        })
+    }
+
+    /// Revalidate on scene reconciliation even if the pointer is stationary.
+    pub fn current(&self, scene: &Scene) -> bool {
+        !self.cancelled
+            && scene.control().grab() == Some(self.grab)
+            && self.origin.current(scene)
+            && self.source.is_none_or(|tile| {
+                tile.current(scene) && scene.desktop().home(tile.slot.window) == self.home
+            })
+            && self.hover.as_ref().is_none_or(|head| head.current(scene))
+            && self
+                .landing
+                .as_ref()
+                .is_none_or(|landing| landing.current(scene))
+    }
+
+    fn validate(&self, scene: &Scene, sample: Sample<'_>) -> Option<Point> {
+        if sample.at < self.last || !self.current(scene) {
+            return None;
+        }
+        for old in self.hover.iter().chain([&self.origin]) {
+            if old.output == sample.head.output && old.head != sample.head.head {
+                return None;
+            }
+        }
+        sample.point(scene)
+    }
+
+    fn pan(&self, head: &Head, delta: i32) -> Pan {
+        Pan {
+            grab: self.grab,
+            output: head.output,
+            workspace: head.active.id,
+            delta,
+        }
+    }
+
+    fn displacement(&self, scene: &Scene, x: f64) -> Option<Pan> {
+        let layout = scene.layout(self.origin.active.id)?;
+        let delta = layout.clamp_pan(self.origin.head.area, (self.press.0 - x).round() as i32)?;
+        (delta != 0).then(|| self.pan(&self.origin, delta))
+    }
+
+    fn ghost(&self, sample: Sample<'_>) -> Option<Rect> {
+        let rect = self.source?.slot.rect;
+        let offset =
+            |origin: i32, delta: f64| (i64::from(origin) + delta.round() as i64).try_into().ok();
+        let x = offset(rect.origin.x, sample.x - self.press.0)?;
+        let y = offset(rect.origin.y, sample.y - self.press.1)?;
+        Some(Rect {
+            origin: Point { x, y },
+            ..rect
+        })
+    }
+
+    /// Advance from pointer motion or a monotonic frame deadline. `None`
+    /// permanently invalidates the transaction; an invalid preview does not.
+    pub fn update(&mut self, scene: &Scene, sample: Sample<'_>) -> Option<Preview> {
+        let next = self.advance(scene, sample);
+        self.cancelled = next.is_none();
+        next
+    }
+
+    fn advance(&mut self, scene: &Scene, sample: Sample<'_>) -> Option<Preview> {
+        let point = self.validate(scene, sample)?;
+        let elapsed = sample.at - self.last;
+        self.last = sample.at;
+        self.previous = Some((sample.x, sample.y));
+        let mut preview = Preview::default();
+        match self.kind {
+            Kind::Pan => {
+                preview.pan = self.displacement(scene, sample.x);
+                preview.valid = preview.pan.is_some();
+            }
+            Kind::Resize => {
+                let resize = self.resize?;
+                let layout = scene.layout(self.origin.active.id)?;
+                let slot = layout.preview_resize(resize, point)?;
+                let (edge, corner) = resize.edges();
+                preview.guides = [slot.guide(edge), corner.and_then(|other| slot.guide(other))];
+                preview.ghost = Some(slot.rect);
+                preview.valid = true;
+            }
+            Kind::Move | Kind::Share => {
+                let source = self.source?;
+                let head = sample.head;
+                self.hover = Some(head.clone());
+                let ghost = self.ghost(sample)?;
+                preview.ghost = Some(ghost);
+                if self.kind == Kind::Move && source.slot.layer == Layer::Tile {
+                    let layout = scene.layout(head.active.id)?;
+                    preview.deadline = self.scroll.edge(layout, sample, point, elapsed);
+                    if self.scroll.delta != 0 {
+                        preview.pan = Some(self.pan(head, self.scroll.delta));
+                    }
+                }
+                self.landing = Landing::select(scene, source, self.kind, sample, point, ghost);
+                if let Some(landing) = &self.landing {
+                    preview.guides[0] = landing.guide;
+                    preview.valid = true;
+                }
+            }
+        }
+        Some(preview)
+    }
+
+    /// Consume the grab's transaction, not the control grab itself. Resolve a
+    /// final motion even without an intermediate update, but never silently
+    /// substitute a different guide beneath a stationary pointer.
+    pub fn finish(self, scene: &mut Scene, sample: Sample<'_>) -> Option<Action> {
+        let point = self.validate(scene, sample)?;
+        match self.kind {
+            Kind::Pan => {
+                let pan = self.displacement(scene, sample.x)?;
+                scene.layout_mut(pan.workspace)?.pan(pan.delta);
+                Some(Action::Panned(pan))
+            }
+            Kind::Resize => {
+                let placement = self.source?.target.placement;
+                scene
+                    .layout_mut(placement.workspace)?
+                    .resize(self.resize?, point)
+                    .then_some(Action::Resized(placement))
+            }
+            Kind::Move | Kind::Share => {
+                let source = self.source?;
+                let landing =
+                    Landing::select(scene, source, self.kind, sample, point, self.ghost(sample)?)?;
+                if self.previous == Some((sample.x, sample.y))
+                    && self.landing.as_ref() != Some(&landing)
+                {
+                    return None;
+                }
+                landing.apply(scene, source.target.placement)
+            }
+        }
+    }
+}

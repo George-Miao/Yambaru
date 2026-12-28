@@ -1,0 +1,311 @@
+use std::collections::VecDeque;
+use std::time::Instant;
+
+use smithay::backend::input::KeyState;
+use smithay::input::keyboard::KeyboardTarget;
+use smithay::reexports::wayland_server::Resource;
+use smithay::utils::SERIAL_COUNTER;
+
+use super::inhibit::Inhibition;
+use super::release::Pending;
+use super::{State, Trigger};
+use crate::native;
+use crate::session::Session;
+use crate::session::ime::ImeKeyboard;
+use crate::session::keyboard::{Gate, Masks, Policy, Prepared, Request, Route, Status};
+
+#[derive(Default)]
+pub(in crate::session) struct Keys {
+    pub(in crate::session) host: bool,
+    pub(super) policy: Policy<ImeKeyboard>,
+    pub(super) inhibition: Inhibition,
+    pub(super) releases: VecDeque<Pending>,
+    requests: VecDeque<Request>,
+}
+
+impl Keys {
+    pub(in crate::session) fn status(&self) -> Status<'_> {
+        self.policy.status()
+    }
+
+    pub(in crate::session) fn request(&mut self, request: Request) -> bool {
+        // Limit the work between dispatches, reserving a final quit even
+        // when a burst of presses has exhausted the spawn budget.
+        const SPAWNS: usize = 16;
+        if matches!(self.requests.back(), Some(Request::Quit))
+            || (self.requests.len() >= SPAWNS && request != Request::Quit)
+        {
+            return false;
+        }
+        self.requests.push_back(request);
+        true
+    }
+}
+
+impl Session {
+    /// Drain committed host actions after dispatch. A reload never changes
+    /// the arguments owned by a queued launch.
+    pub fn take_desktop_request(&mut self) -> Option<Request> {
+        self.state.keys.requests.pop_front()
+    }
+}
+
+impl State {
+    pub(in crate::session) const KEY_F12: u32 = 88;
+
+    pub(in crate::session) fn init_keyboard(&mut self) {
+        let keyboard = self.keyboard.clone();
+        self.keys.policy = keyboard.with_xkb_state(self, |ctx| Policy::new(&ctx));
+    }
+
+    pub(in crate::session) fn install_keyboard(&mut self, prepared: Prepared) {
+        self.keys.policy.install(prepared);
+        self.sync_keyboard();
+    }
+
+    pub(in crate::session) fn keyboard_repeat(&self) -> (i32, i32) {
+        self.keys.policy.repeat()
+    }
+
+    pub(in crate::session) fn forget_keyboard(&mut self, root: u64) {
+        self.keys.policy.forget(root);
+    }
+
+    pub(in crate::session) fn suppress_shortcuts(&mut self) {
+        self.keys.releases.clear();
+        self.keys.policy.suppress();
+    }
+
+    // Never enter the keyboard from a SeatHandler callback. In particular,
+    // clear and popup ungrab can change focus without a focus_changed call.
+    pub(in crate::session) fn sync_keyboard(&mut self) {
+        if self.keys.host || self.locked() {
+            return;
+        }
+        self.sync_inhibition();
+        self.sync_layout();
+        if !self.keys.releases.is_empty()
+            || self.keys.policy.pending()
+            || self.keys.policy.first_held().is_some()
+        {
+            self.prepare_keys();
+        }
+    }
+
+    pub(super) fn prepare_keys(&mut self) -> Gate {
+        let gate = self.keyboard_gate(self.keys.inhibition.active());
+        if !matches!(gate, Gate::Open(_)) {
+            self.suppress_shortcuts();
+        } else {
+            self.reconcile_releases();
+        }
+        if self.keys.releases.is_empty()
+            && self.keys.policy.pending()
+            && !matches!(gate, Gate::Block | Gate::BlockedDesktop)
+        {
+            // A one-shot modifier or group can outlive every physical key.
+            let masks = self.keyboard.clone().with_xkb_state(self, Masks::read);
+            if let Some(update) = self.keys.policy.apply(!self.captured(), masks) {
+                update.apply(self);
+                self.sync_layout();
+                self.refresh_ime_keyboard();
+            }
+        }
+        gate
+    }
+
+    fn sync_layout(&mut self) {
+        let root = self.focus_id();
+        if let Some(layout) = self.keys.policy.focus(root, self.keyboard.modifier_state()) {
+            self.keyboard
+                .clone()
+                .with_xkb_state(self, |mut ctx| ctx.set_layout(layout));
+            self.ime_modifiers(self.keyboard.modifier_state());
+        }
+    }
+
+    pub(in crate::session) fn keyboard_deadline(&self) -> Option<Instant> {
+        self.keys.policy.deadline()
+    }
+
+    pub(in crate::session) fn tick_keyboard(&mut self, now: Instant) {
+        let gate = self.keyboard_gate(self.keys.inhibition.active());
+        if let Some(action) = self.keys.policy.tick(gate, now) {
+            self.shortcut(action);
+            self.sync_keyboard();
+        }
+    }
+
+    // Host enter may seed keys while unfocused. Its map, held set and
+    // modifier masks are authoritative, not subject to native shortcuts.
+    pub(in crate::session) fn key(&mut self, code: u32, down: bool, time: u32) {
+        if code == Self::KEY_F12 {
+            if down && !self.binding_down {
+                (self.binding)();
+            }
+            self.binding_down = down;
+        } else {
+            self.deliver_key(code, down, time, None);
+        }
+    }
+
+    pub(in crate::session) fn cancel_keys(&mut self) {
+        self.keys.inhibition = Inhibition::None;
+        self.keys.requests.clear();
+        self.keys.releases.clear();
+        let time = self.time();
+        let now = Instant::now();
+        while let Some((device, code)) = self.keys.policy.first_held() {
+            // Balance both Smithay pressed sets even after the old focus
+            // was revoked. Never prepare or run commands during teardown.
+            let ime = match self
+                .keys
+                .policy
+                .release(device, code, true, Gate::Block, now)
+            {
+                Route::Forward => None,
+                Route::Ime(target) => Some(target),
+                Route::Consume => continue,
+                _ => unreachable!("a cancelled up cannot start a command"),
+            };
+            self.deliver_key(code, false, time, ime);
+        }
+    }
+
+    pub(in crate::session) fn native_key(
+        &mut self,
+        device: u64,
+        code: u32,
+        down: bool,
+        time: u32,
+        cancelled: bool,
+        terminal: Option<native::Release>,
+    ) {
+        if (down && cancelled)
+            || code.checked_add(8).is_none()
+            || !self.keys.policy.accepts(device, code, down)
+        {
+            return;
+        }
+        let gate = if self.locked() {
+            // Publication and input can interleave within a native batch.
+            // No edge may select a new lock surface on its own.
+            if !self.keyboard_active
+                || self
+                    .lock_focus()
+                    .is_none_or(|surface| self.keyboard.current_focus().as_ref() != Some(surface))
+            {
+                return;
+            }
+            Gate::Locker
+        } else {
+            self.prepare_keys()
+        };
+        let now = Instant::now();
+        let route = if down {
+            let mods = self.keyboard.modifier_state();
+            let ime = if gate == Gate::Locker {
+                None
+            } else {
+                self.ime_keyboard()
+            };
+            self.keys.policy.press(device, code, gate, mods, ime, now)
+        } else {
+            self.keys.policy.release(device, code, cancelled, gate, now)
+        };
+        match route {
+            Route::Forward => self.deliver_key(code, down, time, None),
+            Route::Ime(target) => self.deliver_key(code, down, time, Some(target)),
+            Route::Callback => (self.binding)(),
+            Route::Fire(action) => self.shortcut(action),
+            Route::Release(command) => {
+                if let Some(source) = terminal {
+                    self.queue_release(command, source, now);
+                } else if let Some(action) = command.commit(gate) {
+                    self.shortcut(action);
+                }
+            }
+            Route::Escape => self.keys.inhibition.recover(),
+            Route::Consume if down && matches!(gate, Gate::Block | Gate::BlockedDesktop) => {
+                self.navigation_key(code)
+            }
+            Route::Consume => {}
+        }
+        if self.locked() {
+            return;
+        }
+        // Publish a deferred map only after the matching release reached
+        // the target that saw the old map, including the last cancelled up.
+        if !down && self.keys.policy.pending() {
+            self.sync_keyboard();
+        } else {
+            self.sync_layout();
+        }
+    }
+
+    fn deliver_key(&mut self, code: u32, down: bool, time: u32, ime: Option<ImeKeyboard>) {
+        let Some(key) = code.checked_add(8) else {
+            return;
+        };
+        let state = if down {
+            KeyState::Pressed
+        } else {
+            KeyState::Released
+        };
+        let keyboard = self.keyboard.clone();
+        let (mods, changed) = keyboard.input_intercept(self, key.into(), state, |_, mods, _| *mods);
+        if let Some(target) = ime {
+            if down || self.ime_keyboard().as_ref() == Some(&target) {
+                target.key(
+                    code,
+                    down,
+                    time,
+                    SERIAL_COUNTER.next_serial(),
+                    changed.then_some(mods),
+                );
+            } else if changed {
+                // An enter while the IME held a modifier published the old
+                // mask. Correct it without sending a key to another editor.
+                if let Some(focus) = keyboard.current_focus() {
+                    focus.modifiers(&self.seat.clone(), self, mods, SERIAL_COUNTER.next_serial());
+                }
+                self.ime_modifiers(mods);
+            }
+            return;
+        }
+        let serial = SERIAL_COUNTER.next_serial();
+        keyboard.input_forward(
+            self,
+            key.into(),
+            state,
+            serial,
+            time,
+            changed && self.host_modifiers.is_none(),
+        );
+        if self.locked() {
+            return;
+        }
+        if changed && !self.keys.host {
+            self.ime_modifiers(mods);
+        }
+        if !down {
+            return;
+        }
+        self.trigger = None;
+        if let Some(root) = keyboard.current_focus()
+            && let Some(client) = root.client()
+            && keyboard.client_keyboards(&client).next().is_some()
+        {
+            self.trigger = Some(Trigger {
+                owner: root.id(),
+                layer: self.layer_key(&root),
+                button: None,
+                press: serial,
+                release: None,
+            });
+            if self.workspaces.is_some() && !self.layer_focused() && !keyboard.is_grabbed() {
+                self.activation_press(&root, serial);
+            }
+        }
+    }
+}

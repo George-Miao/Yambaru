@@ -26,19 +26,37 @@
       deps = import ./nix/dependencies.nix { inherit pkgs; };
       inherit (import ./nix/package.nix { inherit pkgs deps; })
         yambaru
+        fixture
         headless
         nativeClients
         renderChecks
         ;
+      session = import ./nix/session.nix { inherit pkgs yambaru; };
+      nixosModule = import ./nix/modules/nixos.nix { inherit yambaru; };
+      homeModule = import ./nix/modules/home.nix { inherit yambaru; };
+      sessionChecks = import ./tests/session {
+        inherit
+          pkgs
+          yambaru
+          session
+          nixosModule
+          homeModule
+          ;
+        inherit (deps) libinput;
+        clients = nativeClients;
+      };
     in
     {
       devShells.${system}.default = import ./nix/shell.nix {
         inherit pkgs deps;
         rustfmt = (rust-overlay.lib.mkRustBin { } pkgs).nightly."2026-12-16".rustfmt;
       };
+      nixosModules.yambaru = nixosModule;
+      homeManagerModules.yambaru = homeModule;
       packages.${system} = {
         inherit yambaru;
         default = yambaru;
+        yambaru-session = session;
         native-smoke =
           let
             scripts = pkgs.lib.fileset.toSource {
@@ -64,19 +82,44 @@
             '';
           };
       };
-      checks.${system} = renderChecks // {
-        inherit yambaru;
-        yambaru-headless = headless;
-        yambaru-native-smoke = import ./tests/host/vm.nix {
-          inherit pkgs yambaru;
-          inherit (self.packages.${system}) native-smoke;
+      checks.${system} =
+        renderChecks
+        // sessionChecks
+        // {
+          inherit yambaru;
+          yambaru-headless = headless;
+          yambaru-native-smoke = import ./tests/host/vm.nix {
+            inherit pkgs yambaru;
+            inherit (self.packages.${system}) native-smoke;
+          };
+          yambaru-vm = import ./tests/vm {
+            inherit pkgs yambaru;
+            inherit (deps) libinput;
+            native = true;
+            clients = nativeClients;
+          };
+          yambaru-desktop-vm = import ./tests/vm {
+            inherit pkgs yambaru;
+            inherit (deps) libinput;
+            desktop = true;
+            clients = nativeClients;
+          };
+          yambaru-navigation-vm = import ./tests/vm {
+            inherit pkgs;
+            inherit (deps) libinput;
+            yambaru = fixture;
+            native = true;
+            navigation = true;
+            clients = nativeClients;
+          };
+          yambaru-devices-vm = import ./tests/vm {
+            inherit pkgs;
+            inherit (deps) libinput;
+            yambaru = fixture;
+            native = true;
+            devices = true;
+            clients = nativeClients;
+          };
         };
-        yambaru-vm = import ./tests/vm {
-          inherit pkgs yambaru;
-          inherit (deps) libinput;
-          native = true;
-          clients = nativeClients;
-        };
-      };
     };
 }

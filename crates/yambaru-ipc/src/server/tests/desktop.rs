@@ -1,0 +1,348 @@
+use std::cell::Cell;
+use std::future::poll_fn;
+use std::io;
+use std::os::unix::net;
+use std::path::Path;
+use std::pin::pin;
+use std::time::Duration;
+
+use compio::buf::BufResult;
+use compio::io::AsyncReadExt;
+use compio::net::UnixStream;
+use compio::runtime::{CancelToken, Runtime};
+use compio::time::timeout;
+use futures_channel::oneshot;
+use futures_util::future::join;
+
+use super::{Inbox, Turn, private_dir};
+use crate::desktop::{
+    Key, Layout, MAX_BYTES, MAX_NAME, Output, Placement, Snapshot, State, View, Workspace,
+};
+use crate::protocol::{receive, send};
+use crate::{Client, Command, Failure, Handle, Outcome, Reply, Request, Server};
+
+fn exercise(check: impl AsyncFnOnce(&Path, Handle, oneshot::Sender<()>)) {
+    Runtime::new().unwrap().block_on(async {
+        let dir = private_dir();
+        let path = dir.path().join("session");
+        let server = Server::bind_at(&path).unwrap();
+        let handle = server.handle();
+        let (stop, shutdown) = oneshot::channel();
+        let run = server.run(async { shutdown.await.unwrap() });
+        let (result, ()) = timeout(
+            Duration::from_secs(3),
+            join(run, check(&path, handle, stop)),
+        )
+        .await
+        .unwrap();
+        result.unwrap();
+    });
+}
+
+fn inventory(generation: u32) -> State {
+    let output = Key {
+        slot: 0,
+        generation: 1,
+    };
+    let workspace = Key {
+        slot: 2,
+        generation,
+    };
+    State {
+        keyboard: Some(output),
+        outputs: vec![Output {
+            key: output,
+            connector: "DP-1".into(),
+            displayed: Some(View {
+                workspace,
+                layout: Layout::Scroll,
+                overview: false,
+            }),
+            workspaces: vec![Workspace {
+                key: workspace,
+                layout: Layout::MasterStack,
+                subscriptions: vec!["work".into()],
+                placements: vec![Placement {
+                    window: Key {
+                        slot: 1,
+                        generation: 1,
+                    },
+                    home: true,
+                    tags: vec!["work".into()],
+                    urgent: false,
+                    displayed: true,
+                    controller: true,
+                    focused: true,
+                }],
+            }],
+        }],
+    }
+}
+
+async fn read(client: &mut Client) -> Snapshot {
+    let Outcome::Desktop(snapshot) = client.next().await.unwrap().unwrap().result else {
+        panic!("expected a complete desktop replacement");
+    };
+    snapshot
+}
+
+async fn rejected(path: &Path, request: Request, error: Failure) {
+    let mut client = Client::send(path, request).await.unwrap();
+    assert_eq!(
+        client.next().await.unwrap(),
+        Some(Reply::error(request.id, error))
+    );
+    assert!(client.next().await.unwrap().is_none());
+}
+
+#[test]
+fn lag_replaces_the_whole_model_and_redaction_supersedes_pending_publications() {
+    exercise(async |path, handle, stop| {
+        let watch = Request::new(1, Command::WatchDesktop);
+        rejected(path, watch, Failure::Unavailable).await;
+        handle.publish_desktop(inventory(1));
+        let epoch = handle.snapshot().epoch;
+        handle.binding();
+        rejected(
+            path,
+            Request {
+                expected_revision: Some(1),
+                ..watch
+            },
+            Failure::StaleRevision,
+        )
+        .await;
+
+        let mut query = Client::send(path, Request::new(2, Command::Desktop))
+            .await
+            .unwrap();
+        let first = read(&mut query).await;
+        assert_eq!(first.epoch, epoch);
+        assert_eq!(*first.state, inventory(1));
+        assert!(query.next().await.unwrap().is_none());
+        let mut events = Client::send(
+            path,
+            Request {
+                epoch: Some(epoch),
+                expected_revision: Some(first.revision),
+                ..watch
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(read(&mut events).await, first);
+
+        // No yield to the writer. A policy action and identical inventories
+        // must not advance this independent cursor or enqueue events.
+        handle.binding();
+        for generation in 1..=100 {
+            handle.publish_desktop(inventory(generation));
+            handle.publish_desktop(inventory(generation));
+        }
+        let reset = read(&mut events).await;
+        assert_eq!(reset.revision, first.revision + 99);
+        assert_eq!(*reset.state, inventory(100));
+        let mut changed = inventory(100);
+        changed.outputs[0].workspaces[0].placements[0].urgent = true;
+        handle.publish_desktop(changed.clone());
+        let next = read(&mut events).await;
+        assert_eq!(next.revision, reset.revision + 1);
+        assert_eq!(*next.state, changed);
+        assert_eq!(handle.snapshot().counter, 2);
+
+        handle.publish_desktop(inventory(101));
+        handle.publish_desktop(State::default());
+        let locked = read(&mut events).await;
+        assert_eq!(*locked.state, State::default());
+        let mut late = Client::send(path, watch).await.unwrap();
+        assert_eq!(read(&mut late).await, locked);
+        stop.send(()).unwrap();
+        assert!(events.next().await.unwrap().is_none());
+        assert!(late.next().await.unwrap().is_none());
+        handle.publish_desktop(inventory(102));
+        assert!(handle.desktop().is_none());
+    });
+}
+
+#[test]
+fn revoking_an_initial_desktop_reply_closes_its_incomplete_frame() {
+    partial_frame(Command::Desktop, Handle::reject_desktop);
+}
+
+#[test]
+fn revoking_a_watch_update_survives_immediate_restoration() {
+    partial_frame(Command::WatchDesktop, |handle| {
+        handle.publish_desktop(State::default());
+        handle.publish_desktop(inventory(3));
+    });
+}
+
+fn partial_frame(command: Command, revoke: impl FnOnce(&Handle)) {
+    Runtime::new().unwrap().block_on(async {
+        let dir = private_dir();
+        let server = Server::bind_at(dir.path().join("session")).unwrap();
+        let handle = server.handle();
+        let (peer, socket) = net::UnixStream::pair().unwrap();
+        rustix::net::sockopt::set_socket_send_buffer_size(&socket, 4096).unwrap();
+        let stream = UnixStream::from_std(socket).unwrap();
+        let mut peer = UnixStream::from_std(peer).unwrap();
+        let inbox = Inbox::new(&handle, 1);
+        let turn = Turn(Cell::new(1));
+        let stop = CancelToken::new();
+        let mut job = pin!(server.serve(stream, &inbox, &stop, &turn));
+        let drive = poll_fn(|cx| {
+            let result = job.as_mut().poll(cx);
+            inbox.dispatch(1, None, None);
+            result
+        });
+        let check = async {
+            let request = Request::new(1, command);
+            let mut large = inventory(2);
+            large.outputs[0].workspaces[0].subscriptions = vec!["x".repeat(250); 240];
+            if command == Command::WatchDesktop {
+                handle.publish_desktop(inventory(1));
+                send(&peer, &request).await.unwrap();
+                let first = receive(&peer).await.unwrap().unwrap();
+                assert!(matches!(first.result, Outcome::Desktop(snapshot) if *snapshot.state == inventory(1)));
+                handle.publish_desktop(large);
+            } else {
+                handle.publish_desktop(large);
+                send(&peer, &request).await.unwrap();
+            }
+            // The header proves that the writer started. The complete body
+            // cannot fit while we withhold reads, even with SO_SNDBUF doubled.
+            let size = peer.read_u32().await.unwrap() as usize;
+            assert!(size > 60_000);
+            revoke(&handle);
+            let BufResult(result, bytes) = peer.read_exact(Vec::with_capacity(size)).await;
+            assert!(bytes.len() < size, "completed a revoked desktop frame");
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+        };
+        timeout(Duration::from_secs(2), async {
+            let (result, ()) = join(drive, check).await;
+            assert!(result.is_err());
+        }).await.unwrap();
+    });
+}
+
+#[test]
+fn revoking_a_delivered_view_keeps_healthy_readers_current() {
+    exercise(async |path, handle, stop| {
+        handle.publish_desktop(inventory(1));
+        let watch = Request::new(1, Command::WatchDesktop);
+        let mut events = Client::send(path, watch).await.unwrap();
+        assert_eq!(*read(&mut events).await.state, inventory(1));
+        handle.publish_desktop(State::default());
+        let redacted = read(&mut events).await;
+        assert_eq!(*redacted.state, State::default());
+        let mut late = Client::send(path, watch).await.unwrap();
+        assert_eq!(read(&mut late).await, redacted);
+        handle.publish_desktop(inventory(2));
+        let restored = read(&mut events).await;
+        assert_eq!(*restored.state, inventory(2));
+        assert_eq!(read(&mut late).await, restored);
+        stop.send(()).unwrap();
+    });
+}
+
+#[test]
+fn replacing_a_disconnected_session_requires_a_fresh_epoch() {
+    Runtime::new().unwrap().block_on(async {
+        let dir = private_dir();
+        let path = dir.path().join("session");
+        let watch = Request::new(1, Command::WatchDesktop);
+        for epoch in [7, 8] {
+            let handle = Handle::new(epoch, 1);
+            let server = Server::bind_session(&path, handle.clone()).unwrap();
+            handle.publish_desktop(inventory(epoch as u32));
+            let (stop, shutdown) = oneshot::channel();
+            let run = server.run(async { shutdown.await.unwrap() });
+            let check = async {
+                if epoch == 8 {
+                    rejected(
+                        &path,
+                        Request {
+                            epoch: Some(7),
+                            ..watch
+                        },
+                        Failure::StaleEpoch,
+                    )
+                    .await;
+                }
+                let mut events = Client::send(&path, watch).await.unwrap();
+                let state = read(&mut events).await;
+                assert_eq!(state.epoch, epoch);
+                assert_eq!(*state.state, inventory(epoch as u32));
+                stop.send(()).unwrap();
+                assert!(events.next().await.unwrap().is_none());
+            };
+            let (result, ()) = timeout(Duration::from_secs(3), join(run, check))
+                .await
+                .unwrap();
+            result.unwrap();
+        }
+    });
+}
+
+#[test]
+fn rejection_revokes_live_state_without_serializing_invalid_labels_or_stale_keys() {
+    exercise(async |path, handle, stop| {
+        let watch = Request::new(1, Command::WatchDesktop);
+        handle.publish_desktop(inventory(1));
+        let mut events = Client::send(path, watch).await.unwrap();
+        let first = read(&mut events).await;
+        let mut stale = inventory(2);
+        stale.outputs[0]
+            .displayed
+            .as_mut()
+            .unwrap()
+            .workspace
+            .generation = 1;
+        handle.publish_desktop(stale);
+        assert_eq!(
+            events.next().await.unwrap(),
+            Some(Reply::error(1, Failure::Exhausted))
+        );
+        assert!(events.next().await.unwrap().is_none());
+        assert!(handle.desktop().is_none());
+
+        let mut duplicate = inventory(2);
+        let workspace = &mut duplicate.outputs[0].workspaces[0];
+        workspace.placements.push(workspace.placements[0].clone());
+        handle.publish_desktop(duplicate);
+        rejected(path, watch, Failure::Exhausted).await;
+
+        let mut stream = UnixStream::connect(path).await.unwrap();
+        let request = Request::new(2, Command::Desktop);
+        for tags in [
+            vec!["x".repeat(MAX_NAME + 1)],
+            vec!["x".repeat(MAX_NAME); MAX_BYTES / MAX_NAME + 1],
+        ] {
+            handle.publish_desktop(inventory(3));
+            let mut large = inventory(4);
+            large.outputs[0].workspaces[0].subscriptions = tags;
+            handle.publish_desktop(large);
+            send(&stream, &request).await.unwrap();
+            let len = stream.read_u32().await.unwrap();
+            let (_, bytes) = stream
+                .read_exact(Vec::with_capacity(len as usize))
+                .await
+                .unwrap();
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
+                serde_json::to_value(Reply::error(2, Failure::Exhausted)).unwrap()
+            );
+        }
+        handle.publish_desktop(inventory(5));
+        let mut resumed = Client::send(path, watch).await.unwrap();
+        let current = read(&mut resumed).await;
+        assert!(current.revision > first.revision);
+        assert_eq!(*current.state, inventory(5));
+        handle.reject_desktop();
+        assert_eq!(
+            resumed.next().await.unwrap(),
+            Some(Reply::error(1, Failure::Exhausted))
+        );
+        stop.send(()).unwrap();
+    });
+}

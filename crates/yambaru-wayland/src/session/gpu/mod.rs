@@ -16,9 +16,10 @@ use yambaru_render::{Error, Format, Layout, Renderer, Target, Texture, lease};
 
 use super::native::Native;
 use super::presentation::{self, Queue, Stamp};
-use super::{Session, State, buffer, color};
+use super::{Session, State, buffer, color, lock};
 
 mod export;
+mod feed;
 mod membership;
 mod plan;
 mod privacy;
@@ -40,6 +41,7 @@ pub(super) struct Pipeline {
     heads: Vec<Head>,
     retiring: Vec<Queue>,
     capture: Capture,
+    feed: Option<Box<feed::Feed>>,
 }
 
 struct Head {
@@ -50,7 +52,9 @@ struct Head {
     refresh: Duration,
     next: Instant,
     retry: Option<Instant>,
+    cover: Option<lock::Frame>,
     image: Option<plan::Image>,
+    workspace: Option<Box<plan::Workspace>>,
     destination: Destination,
     stopped: bool,
     presented: Option<Destination>,
@@ -60,12 +64,70 @@ struct Head {
 }
 
 impl Head {
+    fn sync_lock(&mut self, state: &mut State) {
+        let frame = state.lock_frame(self.id);
+        let cover = frame.covering().then_some(frame);
+        if self.cover != cover {
+            // Neither a desktop configure barrier nor the old image's refresh
+            // budget may delay a cover. Drop retained textures, preview
+            // sources and damage history in both directions.
+            self.cover = cover;
+            self.workspace = None;
+            self.image = None;
+            self.next = Instant::now();
+            self.retry = None;
+            state.dirty = true;
+        }
+    }
+
+    fn receipt<'a>(&self, state: &'a State) -> &'a super::scene::Queued {
+        &state
+            .heads
+            .iter()
+            .find(|head| head.id == self.id)
+            .expect("connected output")
+            .queued
+    }
+
     fn reject(&mut self, state: &mut State, target: Target) {
         self.queue.failed(target);
-        state.head(self.id).queued.discard();
+        self.withdraw(state);
+        state.dirty = true;
+    }
+
+    fn withdraw(&mut self, state: &mut State) {
+        state.discard_scene(self.id);
         self.members.queued.clear();
         self.image = None;
-        state.dirty = true;
+        if let Some(workspace) = &mut self.workspace {
+            workspace.reject();
+        }
+    }
+
+    fn schedule(&mut self, epoch: u64, revision: u64, now: Instant) -> io::Result<()> {
+        self.queue.schedule(
+            Target {
+                epoch,
+                output: self.id as u64,
+                generation: self.generation,
+                frame: revision,
+                revision,
+            },
+            self.next.max(now),
+        )
+    }
+
+    fn deadline(&self) -> Option<Instant> {
+        let queued = self.retry.or_else(|| self.queue.deadline());
+        match &self.workspace {
+            Some(workspace) => {
+                // Only a plan deadline can be deferred by a configure. A
+                // pending renderer fence or KMS retry must continue to drain.
+                let plan = queued.is_some_and(|at| self.queue.due(at).is_some());
+                workspace.deadline(queued, plan)
+            }
+            None => queued,
+        }
     }
 }
 
@@ -75,8 +137,10 @@ impl Pipeline {
         mut renderer: Renderer,
         device: Option<Rc<OwnedFd>>,
     ) -> io::Result<Box<Self>> {
-        if let Some(program) = &state.graphics.effect {
-            renderer.install(program).map_err(io::Error::other)?;
+        if state.graphics.effect.is_some() || state.window_hook.is_some() {
+            renderer
+                .install_effects(state.graphics.effect.as_ref(), state.window_hook.as_ref())
+                .map_err(io::Error::other)?;
         }
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let epoch = NEXT.fetch_add(1, Ordering::Relaxed);
@@ -102,6 +166,7 @@ impl Pipeline {
             heads: Vec::new(),
             retiring: Vec::new(),
             capture: Capture::Idle,
+            feed: None,
         }))
     }
 
@@ -125,7 +190,9 @@ impl Pipeline {
             refresh,
             next: Instant::now(),
             retry: None,
+            cover: None,
             image: None,
+            workspace: None,
             destination: Destination::SDR,
             stopped: false,
             presented: None,
@@ -153,10 +220,14 @@ impl Pipeline {
         head.retry = None;
         head.image = None;
         if let Some(next) = next {
+            if let Some(workspace) = &mut head.workspace {
+                workspace.invalidate();
+            }
             head.destination = next;
             state.dirty = true;
         } else {
             head.queue.disconnect();
+            head.workspace = None;
             head.stopped = true;
             let id = head.id;
             self.revoke(Some(id));
@@ -184,6 +255,9 @@ impl Pipeline {
     pub fn invalidate(&mut self, state: &mut State) {
         for head in &mut self.heads {
             head.image = None;
+            if let Some(workspace) = &mut head.workspace {
+                workspace.invalidate();
+            }
         }
         state.dirty = true;
     }
@@ -201,6 +275,7 @@ impl Pipeline {
             head.members.leave(&self.heads);
             color::output(&head.output, None);
             self.revoke(Some(id));
+            self.detach_feed(id);
             self.disconnect(head.queue);
         }
     }
@@ -208,9 +283,10 @@ impl Pipeline {
     pub fn deadline(&self) -> Option<Instant> {
         self.heads
             .iter()
-            .filter_map(|head| head.retry.or_else(|| head.queue.deadline()))
+            .filter_map(Head::deadline)
             .chain(self.retiring.iter().filter_map(Queue::deadline))
             .chain(self.capture.deadline())
+            .chain(self.feed.as_ref().and_then(|feed| feed.job.deadline()))
             .min()
     }
 
@@ -219,7 +295,8 @@ impl Pipeline {
             .retiring
             .iter()
             .chain(self.heads.iter().map(|head| &head.queue))
-            .chain(self.capture.queue());
+            .chain(self.capture.queue())
+            .chain(self.feed.as_ref().map(|feed| &feed.job.queue));
         super::any_ready(queues.map(|queue| queue.poll_ready(cx)))
     }
 
@@ -228,39 +305,74 @@ impl Pipeline {
         state: &mut State,
         mut native: Option<&mut Native>,
     ) -> io::Result<()> {
+        if state.locked() {
+            self.revoke(None);
+        }
         self.retire(state.buffers.renderer())?;
-        let clock = state.effect_clock();
+        for head in self.heads.iter_mut().filter(|head| !head.stopped) {
+            head.sync_lock(state);
+        }
+        let covering = state.covering();
+        let clock = if covering { None } else { state.effect_clock() };
+        let workspace = !covering && state.workspaces.is_some();
+        if workspace {
+            state.sync_grab();
+        }
         if std::mem::take(&mut state.dirty) {
-            state.refresh();
+            if workspace {
+                state.update_workspaces()?;
+            } else if !covering {
+                state.refresh();
+            }
             self.revision += 1;
             let now = Instant::now();
             for head in self.heads.iter_mut().filter(|head| !head.stopped) {
-                head.queue.schedule(
-                    Target {
-                        epoch: self.epoch,
-                        output: head.id as u64,
-                        generation: head.generation,
-                        frame: self.revision,
-                        revision: self.revision,
-                    },
-                    head.next.max(now),
-                )?;
+                if workspace {
+                    head.workspace
+                        .get_or_insert_with(Box::default)
+                        .request(state.workspace_barrier_for(head.id));
+                }
+                head.schedule(self.epoch, self.revision, now)?;
             }
         }
+        // One admission instant for the cohort. Recording an eligible sibling
+        // cannot consume a waiting head's configure budget in this turn.
+        let now = Instant::now();
         for index in 0..self.heads.len() {
             let head = &mut self.heads[index];
-            let now = Instant::now();
-            if let Some(target) = state.head(head.id).queued.revoked() {
-                head.queue.failed(target);
-                head.image = None;
+            let queued = head.receipt(state);
+            if let Some(target) = queued.rendering
+                && (queued.lock != Some(state.lock_frame(head.id))
+                    || queued.cast != state.cast_frame(head.id)
+                    || !queued.shell_current(state)
+                    || queued.revoked().is_some())
+            {
+                // Keep any still-running fence but never submit stale pixels
+                // to KMS. An accepted flip must instead retire in confirm.
+                head.reject(state, target);
+            }
+            if let Some(scene) = &mut head.workspace
+                && scene.tick(now)
+            {
+                self.revision += 1;
+                head.schedule(self.epoch, self.revision, now)?;
             }
             if head.retry.is_some_and(|at| at > now) {
                 continue;
             }
-            if let Some((target, at)) = head.queue.due(now) {
+            if let Some((target, at)) = head.queue.due(now)
+                && !head
+                    .workspace
+                    .as_ref()
+                    .is_some_and(|scene| scene.blocked(now))
+            {
                 head.retry = None;
                 match head.compose(state, target, at, &self.cursor, clock) {
-                    Ok(()) => (),
+                    Ok(()) => {
+                        if let Some(scene) = &mut head.workspace {
+                            scene.admitted();
+                        }
+                    }
                     Err(Error::Busy) => {
                         // No slot was admitted. Keep the unsent plan eligible
                         // for replacement but do not spin on its old deadline.
@@ -309,7 +421,8 @@ impl Pipeline {
                 self.retarget_at(state, index, next);
                 continue;
             }
-            if let Some(target) = result? {
+            let accepted = result.inspect_err(|_| head.withdraw(state))?;
+            if let Some(target) = accepted {
                 let queued = &mut state.head(head.id).queued;
                 queued.rendering = None;
                 queued.key = Some((target.generation, target.frame));
@@ -317,6 +430,14 @@ impl Pipeline {
                 head.trace
                     .submitted(head.queue.submitted_frame().unwrap())?;
             }
+        }
+        if workspace
+            && self
+                .heads
+                .iter()
+                .all(|head| head.workspace.as_ref().is_none_or(|scene| !scene.waiting()))
+        {
+            state.workspace_admitted();
         }
         self.capture(state, clock)
     }
@@ -353,19 +474,36 @@ impl Pipeline {
             return false;
         };
         let head = &mut self.heads[index];
+        // Queue::flipped also publishes presentation feedback. Retire a stale
+        // KMS acceptance before *any* client, color or scene publication.
+        let current = state.lock_frame(head.id);
+        let queued = head.receipt(state);
+        if queued.lock != Some(current)
+            || queued.cast != state.cast_frame(head.id)
+            || !queued.shell_current(state)
+        {
+            if head.queue.submitted() == Some(target) {
+                head.reject(state, target);
+                if let Some(workspace) = &mut head.workspace {
+                    workspace.invalidate();
+                }
+            }
+            return false;
+        }
         if !head.queue.flipped(target, &head.output, stamp) {
             return false;
         }
         #[cfg(feature = "test-input")]
         head.trace.flipped(head.refresh, target, stamp);
-        let published = state.flipped(
-            target.generation,
-            target.frame,
-            stamp.time.as_millis() as u32,
-        );
+        let published = state.flipped(target.generation, target.frame, stamp.time);
         if published {
+            if let Some(scene) = &mut head.workspace {
+                // A manual clock can advance while an earlier sample is
+                // still queued. Catch up once, without arming a wall timer.
+                scene.confirm(state.virtual_deadline(head.id), stamp.time);
+            }
             membership::flipped(&mut self.heads, index);
-            if state.animating() {
+            if !current.covering() && state.animating() {
                 // Rearm this head at its own refresh cadence. A sibling's
                 // flip cannot drive an unchanged frame on this head.
                 self.heads[index].image = None;
@@ -376,8 +514,10 @@ impl Pipeline {
     }
 
     async fn drain(&mut self, state: &mut State) -> io::Result<()> {
-        while let Some(head) = self.heads.last() {
-            self.remove(head.id);
+        while let Some(head) = self.heads.last_mut() {
+            let id = head.id;
+            head.withdraw(state);
+            self.remove(id);
         }
         for head in &mut state.heads {
             head.queued.discard();
@@ -407,12 +547,15 @@ impl Session {
     /// Terminal operation after the driver has stopped accepting requests.
     /// Preserve GPU reads even if display or client teardown happened first.
     pub async fn drain(&mut self) -> io::Result<()> {
+        if let Some(mut native) = self.native.take() {
+            native.suspend(&mut self.state, self.gpu.as_deref_mut());
+        }
+        // Suspension can retire more globals. No registry binds can arrive
+        // after terminal shutdown, so their grace periods can end together.
+        self.state.retired.clear(&self.state.display);
         let Some(gpu) = &mut self.gpu else {
             return Ok(());
         };
-        if let Some(mut native) = self.native.take() {
-            native.suspend(&mut self.state, Some(gpu));
-        }
         let result = gpu.drain(&mut self.state).await;
         result.and(self.server.display.flush_clients())
     }
@@ -435,7 +578,22 @@ impl Session {
         self.gpu.as_mut().unwrap().add(id, output)
     }
 
-    pub(super) fn fixture_target(&mut self, id: usize, target: Destination) -> io::Result<()> {
+    /// Physical LTRB scissor on the last confirmed workspace frame. A full
+    /// repaint returns the entire head, not `None`.
+    pub fn workspace_gpu_damage(&self, id: usize) -> Option<[i32; 4]> {
+        self.gpu
+            .as_ref()?
+            .heads
+            .iter()
+            .find(|head| head.id == id)?
+            .workspace
+            .as_ref()?
+            .repaint()
+    }
+
+    /// Change the color target of an idle offscreen head without changing its
+    /// scale, position or generation. Native outputs require KMS validation.
+    pub fn fixture_target(&mut self, id: usize, target: Destination) -> io::Result<()> {
         if self.native.is_some()
             || target.kind() == yambaru_color::Kind::Capture
             || Destination::capture(target.white()).is_err()

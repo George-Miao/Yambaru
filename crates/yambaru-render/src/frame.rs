@@ -7,14 +7,14 @@ use ash::vk;
 use half::f16;
 
 use crate::device::{Gpu, SYNC, WORKING};
-use crate::effects::{Panel, Program};
+use crate::effects::{Panel, Program, WindowProgram};
 use crate::image::{Backing, Image};
 use crate::lease::Commit;
 use crate::passes::{Layer, Scene};
 use crate::pipeline::Installed;
 use crate::readback::Readback;
 use crate::scene::Destination;
-use crate::{DrmNode, Error, Format, Layout, Plan, Target, Texture};
+use crate::{DrmNode, Error, Format, Layout, Plan, Target, Texture, WindowScene};
 
 const MAX_FRAMES: usize = 32;
 
@@ -25,6 +25,8 @@ pub struct Renderer {
     pub(crate) copies: crate::dmabuf::Copies,
     flights: Vec<Flight>,
     effect: Option<Rc<Installed>>,
+    hook: Option<Rc<Installed>>,
+    revision: u64,
 }
 
 /// A retained offscreen image and completion fence. Dropping this handle early
@@ -36,6 +38,7 @@ pub struct Frame {
     pub timings: Timings,
     slot: Rc<Slot>,
     sync_file: Option<OwnedFd>,
+    repaint: [i32; 4],
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -47,12 +50,37 @@ pub struct Timings {
     pub submitted: Instant,
 }
 
+/// Pinned working pixels, never a chain of prior input textures or leases.
+/// Retain only the most recently confirmed output across presentations.
+#[derive(Clone)]
+pub struct History {
+    pub(crate) slot: Rc<Slot>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Identity {
+    epoch: u64,
+    output: u64,
+    generation: u64,
+    color: yambaru_color::Target,
+    revision: u64,
+}
+
+impl Texture {
+    /// Only detached uploads may outlive the mapped client in a close.
+    pub fn is_owned(&self) -> bool {
+        matches!(self.0.backing, Backing::Shm { .. })
+    }
+}
+
 // Keep GPU inputs separate from the returned image. A capture may retain its
 // output for much longer than the final GPU read of any client buffer.
 struct Flight {
     slot: Rc<Slot>,
     sources: Vec<Texture>,
     effect: Option<Rc<Installed>>,
+    hook: Option<Rc<Installed>>,
+    previous: Option<History>,
     pending: bool,
     reusable: bool,
 }
@@ -68,6 +96,9 @@ pub(crate) struct Slot {
     pub readback: Option<Readback<[f16; 4]>>,
     pub packed: Option<Packed>,
     pub blur: Option<[Image; 2]>,
+    pub scratch: Option<Image>,
+    pub backdrop: Option<Image>,
+    identity: Option<Identity>,
     capture: bool,
     pub pool: vk::CommandPool,
     pub cmd: vk::CommandBuffer,
@@ -87,6 +118,8 @@ impl Renderer {
             copies: Default::default(),
             flights: Vec::new(),
             effect: None,
+            hook: None,
+            revision: 0,
         })
     }
 
@@ -109,8 +142,7 @@ impl Renderer {
         for flight in &mut self.flights {
             if flight.pending && flight.slot.ready()? {
                 flight.pending = false;
-                flight.sources.clear();
-                flight.effect = None;
+                flight.release();
                 completed += 1;
             }
         }
@@ -151,7 +183,43 @@ impl Renderer {
     /// Already submitted panels retain their own pipeline through retirement.
     pub fn install(&mut self, program: &Program) -> Result<(), Error> {
         self.effect = Some(Rc::new(Installed::new(&self.gpu, program)?));
+        self.revision += 1;
         Ok(())
+    }
+
+    /// Atomically install a validated pair. `None` restores the corresponding
+    /// bundled shader. Even a failure during the second creation leaves both
+    /// previous programs live.
+    pub fn install_effects(
+        &mut self,
+        panel: Option<&Program>,
+        window: Option<&WindowProgram>,
+    ) -> Result<(), Error> {
+        self.gpu.alive()?;
+        let effect = panel.map(|p| Installed::new(&self.gpu, p)).transpose()?;
+        let hook = window
+            .map(|p| Installed::window(&self.gpu, p))
+            .transpose()?;
+        self.effect = effect.map(Rc::new);
+        self.hook = hook.map(Rc::new);
+        self.revision += 1;
+        Ok(())
+    }
+
+    /// Composite styled subtrees, glass, overlays and cursor into one
+    /// destination. Every group is isolated before its motion opacity.
+    pub fn windows(
+        &mut self,
+        plan: Plan<'_>,
+        target: yambaru_color::Target,
+        seed: u32,
+        scene: WindowScene<'_>,
+    ) -> Result<Frame, Error> {
+        self.submit_inner(Scene::windows(
+            plan,
+            Some(Destination { target, seed }),
+            scene,
+        )?)
     }
 
     /// Render the destination's permitted backdrop, then translucent glass,
@@ -176,7 +244,7 @@ impl Renderer {
         self.gpu.track(result)
     }
 
-    fn enqueue(&mut self, scene: Scene<'_>) -> Result<Frame, Error> {
+    fn enqueue(&mut self, mut scene: Scene<'_>) -> Result<Frame, Error> {
         let start = Instant::now();
         let plan = scene.plan;
         self.gpu.check_size(plan.size)?;
@@ -185,6 +253,20 @@ impl Renderer {
             self.gpu.output.check(format, plan.size)?;
         }
         self.retire()?;
+        let identity = scene.dest.filter(|_| !scene.capture()).map(|d| Identity {
+            epoch: plan.target.epoch,
+            output: plan.target.output,
+            generation: plan.target.generation,
+            color: d.target,
+            revision: self.revision,
+        });
+        let compatible = scene.damage.is_some_and(|damage| {
+            let slot = &damage.previous.slot;
+            slot.identity == identity
+                && slot.target.size == plan.size
+                && Rc::ptr_eq(&slot.target.gpu, &self.gpu)
+        });
+        scene.retain(compatible);
         // Prefer a compatible slot when outputs use different sizes or paths.
         let matches = |f: &Flight| {
             f.reusable
@@ -218,6 +300,8 @@ impl Renderer {
                 slot: Rc::new(Slot::new(&self.gpu, &scene)?),
                 sources: Vec::new(),
                 effect: None,
+                hook: None,
+                previous: None,
                 pending: false,
                 reusable: true,
             });
@@ -226,43 +310,68 @@ impl Renderer {
         if scene.glass.is_some() {
             flight.effect.clone_from(&self.effect);
         }
-        let result = flight.submit(scene, start);
+        if !scene.windows.is_empty() {
+            flight.hook.clone_from(&self.hook);
+        }
+        flight.previous = scene.damage.map(|d| d.previous.clone());
+        let result = flight.submit(scene, start, identity);
         if !flight.pending {
             // Ordinary errors leave the queue unchanged. Device loss during
             // submission is different: the driver may already own the work.
-            flight.sources.clear();
-            flight.effect = None;
+            flight.release();
         }
         result
     }
 }
 
 impl Flight {
-    fn submit(&mut self, scene: Scene<'_>, start: Instant) -> Result<Frame, Error> {
+    fn release(&mut self) {
+        self.sources.clear();
+        self.effect = None;
+        self.hook = None;
+        self.previous = None;
+    }
+
+    fn submit(
+        &mut self,
+        scene: Scene<'_>,
+        start: Instant,
+        identity: Option<Identity>,
+    ) -> Result<Frame, Error> {
         let plan = scene.plan;
         let slot = Rc::get_mut(&mut self.slot).expect("admission selected an idle, unpinned slot");
         slot.commits.clear();
+        slot.identity = identity;
+        let (size, behind) = scene.scratch(self.hook.as_ref().is_some_and(|h| h.backdrop));
+        if size[0] != 0 {
+            slot.reserve(size, behind)?;
+        }
         let mut wait = 0;
         let gpu = &slot.target.gpu;
-        for layer in scene.layers() {
-            let Layer::Sample(draw) = layer else { continue };
-            draw.validate()?;
-            let texture = draw.texture;
-            if !Rc::ptr_eq(gpu, &texture.0.image.gpu) {
-                return Err(Error::ForeignTexture);
-            }
-            if draw.clip(plan.size).is_some()
-                && !self.sources.iter().any(|t| Rc::ptr_eq(&t.0, &texture.0))
-            {
-                if let Backing::DmaBuf { read, released, .. } = &texture.0.backing {
-                    wait = wait.max(released.get());
-                    let commit = read.commit();
-                    if commit.epoch != plan.target.epoch {
-                        return Err(Error::StaleCommit);
-                    }
-                    slot.commits.push(commit);
+        for run in scene.runs(0..scene.len()) {
+            let closing = run.window.is_some_and(crate::Window::closing);
+            for layer in scene.layers(&run) {
+                let Layer::Sample(draw, _) = layer else {
+                    continue;
+                };
+                if closing && !draw.texture.is_owned() {
+                    return Err(Error::InvalidLayout);
                 }
-                self.sources.push(texture.clone());
+                let texture = draw.texture;
+                if !Rc::ptr_eq(gpu, &texture.0.image.gpu) {
+                    return Err(Error::ForeignTexture);
+                }
+                if !self.sources.iter().any(|t| Rc::ptr_eq(&t.0, &texture.0)) {
+                    if let Backing::DmaBuf { read, released, .. } = &texture.0.backing {
+                        wait = wait.max(released.get());
+                        let commit = read.commit();
+                        if commit.epoch != plan.target.epoch {
+                            return Err(Error::StaleCommit);
+                        }
+                        slot.commits.push(commit);
+                    }
+                    self.sources.push(texture.clone());
+                }
             }
         }
         let recording = Instant::now();
@@ -270,7 +379,8 @@ impl Flight {
             .effect
             .as_ref()
             .map_or(gpu.pipeline.panel, |effect| effect.handle);
-        slot.record(&scene, panel, &self.sources)?;
+        let hook = self.hook.as_ref().map_or(gpu.pipeline.window, |h| h.handle);
+        slot.record(&scene, panel, hook, behind, &self.sources)?;
         let commands = [slot.cmd];
         // A FOREIGN_EXT release and the next acquire must be ordered even
         // on the same queue. Wait on the latest release among this frame's
@@ -353,6 +463,7 @@ impl Flight {
             },
             slot: Rc::clone(&self.slot),
             sync_file,
+            repaint: crate::window::edges(scene.repaint),
         })
     }
 }
@@ -408,6 +519,22 @@ impl Drop for Renderer {
 }
 
 impl Slot {
+    fn reserve(&mut self, size: [u32; 2], behind: bool) -> Result<(), Error> {
+        let gpu = &self.target.gpu;
+        for image in std::iter::once(&mut self.scratch).chain(behind.then_some(&mut self.backdrop))
+        {
+            if image
+                .as_ref()
+                .is_none_or(|i| i.size[0] < size[0] || i.size[1] < size[1])
+            {
+                let capacity =
+                    std::array::from_fn(|k| size[k].next_multiple_of(64).min(self.target.size[k]));
+                *image = Some(Image::target(gpu, capacity, WORKING, true)?);
+            }
+        }
+        Ok(())
+    }
+
     fn new(gpu: &Rc<Gpu>, scene: &Scene<'_>) -> Result<Self, Error> {
         let plan = scene.plan;
         let format = scene.dest.map(Destination::format);
@@ -439,6 +566,9 @@ impl Slot {
             packed,
             blur,
             capture: scene.capture(),
+            identity: None,
+            scratch: None,
+            backdrop: None,
             pool: vk::CommandPool::null(),
             cmd: vk::CommandBuffer::null(),
             queries: vk::QueryPool::null(),
@@ -498,6 +628,20 @@ impl Drop for Slot {
 }
 
 impl Frame {
+    /// Actual physical LTRB repaint after damage qualification and expansion.
+    pub fn repaint(&self) -> [i32; 4] {
+        self.repaint
+    }
+
+    /// Resolved, non-capture working image available for later composition
+    /// on this queue. Publish history only after presentation. A linear
+    /// readback instead transitions the image to transfer source layout.
+    pub fn history(&self) -> Option<History> {
+        (self.slot.identity.is_some() && self.slot.readback.is_none()).then(|| History {
+            slot: Rc::clone(&self.slot),
+        })
+    }
+
     /// Imported reads used by this frame. Metadata does not extend the lifetime
     /// of the corresponding leases beyond GPU retirement.
     pub fn commits(&self) -> &[Commit] {

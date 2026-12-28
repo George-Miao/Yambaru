@@ -362,6 +362,7 @@ impl Dispatch<WlSubsurface, SubsurfaceUserData> for State {
         CompositorState::destroyed(state, client, role, data);
         if let Some(parent) = parent {
             state.retire_tree(data.surface());
+            state.layer_tree_changed();
             state.refocus();
             state.surface_changed(&parent);
         }

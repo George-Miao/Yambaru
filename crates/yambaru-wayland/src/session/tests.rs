@@ -10,9 +10,11 @@ use compio::runtime::Runtime;
 use compio::time::timeout;
 use smithay::reexports::wayland_server::ListeningSocket;
 use wayland_client::protocol::{
-    wl_buffer, wl_compositor, wl_registry, wl_shm, wl_shm_pool, wl_surface,
+    wl_buffer, wl_compositor, wl_keyboard, wl_pointer, wl_registry, wl_seat, wl_shm, wl_shm_pool,
+    wl_surface,
 };
-use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, delegate_noop};
+use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum, delegate_noop};
+use wayland_protocols::xdg::dialog::v1::client::{xdg_dialog_v1, xdg_wm_dialog_v1};
 use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
 
 use super::{Session, Target, TestInput};
@@ -69,10 +71,17 @@ fn binding_consumes_repeat_and_removal_cancels_deadlines() {
     }
     assert_eq!(calls.get(), 2);
     session.input(TestInput::Motion(960.0, 100.0, 2));
+    let earliest = Instant::now() + Duration::from_secs(5);
     session.input(TestInput::RemoveOutput(1));
+    let first = Instant::now() + Duration::from_secs(5);
     assert!(session.state.pointer.current_location().x < 640.0);
     session.input(TestInput::RemoveOutput(0));
+    let last = Instant::now() + Duration::from_secs(5);
     session.dispatch().unwrap();
+    // No repeat or repaint wakes a headless seat. The two registry names
+    // remain bindable until their individual withdrawal deadlines.
+    assert!((earliest..=first).contains(&session.deadline().unwrap()));
+    session.state.retired.expire(&session.state.display, last);
     assert_eq!(session.deadline(), None);
 }
 
@@ -80,6 +89,11 @@ fn binding_consumes_repeat_and_removal_cancels_deadlines() {
 pub(super) struct Client {
     compositor: Option<wl_compositor::WlCompositor>,
     shell: Option<xdg_wm_base::XdgWmBase>,
+    pub(super) toplevel: Option<xdg_toplevel::XdgToplevel>,
+    dialogs: Option<xdg_wm_dialog_v1::XdgWmDialogV1>,
+    seat: Option<wl_seat::WlSeat>,
+    keys: Vec<(u32, wl_keyboard::KeyState)>,
+    buttons: Vec<(u32, wl_pointer::ButtonState)>,
     shm: Option<wl_shm::WlShm>,
     releases: usize,
 }
@@ -98,8 +112,10 @@ impl Dispatch<wl_registry::WlRegistry, ()> for Client {
         } = event
         {
             match interface.as_str() {
-                "wl_compositor" => state.compositor = Some(reg.bind(name, 1, qh, ())),
+                "wl_compositor" => state.compositor = Some(reg.bind(name, 2, qh, ())),
+                "wl_seat" => state.seat = Some(reg.bind(name, 1, qh, ())),
                 "xdg_wm_base" => state.shell = Some(reg.bind(name, 1, qh, ())),
+                "xdg_wm_dialog_v1" => state.dialogs = Some(reg.bind(name, 1, qh, ())),
                 "wl_shm" => state.shm = Some(reg.bind(name, 1, qh, ())),
                 _ => {}
             }
@@ -144,6 +160,89 @@ delegate_noop!(Client: ignore wl_shm::WlShm);
 delegate_noop!(Client: ignore wl_shm_pool::WlShmPool);
 delegate_noop!(Client: ignore xdg_wm_base::XdgWmBase);
 delegate_noop!(Client: ignore xdg_toplevel::XdgToplevel);
+delegate_noop!(Client: ignore xdg_wm_dialog_v1::XdgWmDialogV1);
+delegate_noop!(Client: ignore xdg_dialog_v1::XdgDialogV1);
+delegate_noop!(Client: ignore wl_seat::WlSeat);
+
+impl Dispatch<wl_keyboard::WlKeyboard, ()> for Client {
+    fn event(
+        client: &mut Self,
+        _: &wl_keyboard::WlKeyboard,
+        event: wl_keyboard::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wl_keyboard::Event::Key {
+            key,
+            state: WEnum::Value(state),
+            ..
+        } = event
+        {
+            client.keys.push((key, state));
+        }
+    }
+}
+
+impl Dispatch<wl_pointer::WlPointer, ()> for Client {
+    fn event(
+        client: &mut Self,
+        _: &wl_pointer::WlPointer,
+        event: wl_pointer::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wl_pointer::Event::Button {
+            button,
+            state: WEnum::Value(state),
+            ..
+        } = event
+        {
+            client.buttons.push((button, state));
+        }
+    }
+}
+
+impl Client {
+    pub(super) fn dialog(
+        &self,
+        qh: &QueueHandle<Self>,
+    ) -> (wl_surface::WlSurface, xdg_dialog_v1::XdgDialogV1) {
+        let surface = self.compositor.as_ref().unwrap().create_surface(qh, ());
+        let xdg = self
+            .shell
+            .as_ref()
+            .unwrap()
+            .get_xdg_surface(&surface, qh, ());
+        let child = xdg.get_toplevel(qh, ());
+        child.set_parent(Some(self.toplevel.as_ref().unwrap()));
+        let hint = self
+            .dialogs
+            .as_ref()
+            .unwrap()
+            .get_xdg_dialog(&child, qh, ());
+        surface.commit();
+        (surface, hint)
+    }
+
+    pub(super) fn attach_buffer(
+        &self,
+        qh: &QueueHandle<Self>,
+        surface: &wl_surface::WlSurface,
+        file: &File,
+    ) {
+        let pool = self
+            .shm
+            .as_ref()
+            .unwrap()
+            .create_pool(file.as_fd(), 16384, qh, ());
+        let buffer = pool.create_buffer(0, 64, 64, 256, wl_shm::Format::Xrgb8888, qh, ());
+        surface.attach(Some(&buffer), 0, 0);
+        surface.damage(0, 0, 64, 64);
+        surface.commit();
+    }
+}
 
 fn receive(queue: &mut EventQueue<Client>, client: &mut Client) {
     queue.prepare_read().unwrap().read().unwrap();
@@ -169,30 +268,104 @@ pub(super) fn attach(
     conn.flush().unwrap();
     session.dispatch().unwrap();
     receive(&mut queue, &mut client);
+    let surface = attach_window(session, file, &conn, &mut queue, &mut client);
+    (conn, queue, client, surface)
+}
+
+pub(super) fn configure_window(
+    session: &mut Session,
+    conn: &Connection,
+    queue: &mut EventQueue<Client>,
+    client: &mut Client,
+) -> wl_surface::WlSurface {
+    let qh = queue.handle();
     let surface = client.compositor.as_ref().unwrap().create_surface(&qh, ());
     let xdg = client
         .shell
         .as_ref()
         .unwrap()
         .get_xdg_surface(&surface, &qh, ());
-    xdg.get_toplevel(&qh, ());
+    client.toplevel = Some(xdg.get_toplevel(&qh, ()));
     surface.commit();
     conn.flush().unwrap();
     session.dispatch().unwrap();
-    receive(&mut queue, &mut client);
-    let pool = client
-        .shm
-        .as_ref()
-        .unwrap()
-        .create_pool(file.as_fd(), 16384, &qh, ());
-    let buffer = pool.create_buffer(0, 64, 64, 256, wl_shm::Format::Xrgb8888, &qh, ());
-    surface.attach(Some(&buffer), 0, 0);
-    surface.damage(0, 0, 64, 64);
-    surface.commit();
+    receive(queue, client);
+    surface
+}
+
+pub(super) fn attach_window(
+    session: &mut Session,
+    file: &File,
+    conn: &Connection,
+    queue: &mut EventQueue<Client>,
+    client: &mut Client,
+) -> wl_surface::WlSurface {
+    let surface = configure_window(session, conn, queue, client);
+    client.attach_buffer(&queue.handle(), &surface, file);
     conn.flush().unwrap();
     session.next_frame = Instant::now();
     session.dispatch().unwrap();
-    (conn, queue, client, surface)
+    surface
+}
+
+#[test]
+fn abrupt_disconnect_restores_the_ordinary_seat_after_teardown() {
+    let dir = tempfile::tempdir().unwrap();
+    let listener = ListeningSocket::bind_absolute(dir.path().join("ordinary")).unwrap();
+    let mut session = Session::new(
+        listener,
+        Target::Virtual {
+            width: 96,
+            height: 64,
+        },
+        || {},
+    )
+    .unwrap();
+    let file = tempfile::tempfile().unwrap();
+    file.set_len(16384).unwrap();
+    let (conn, mut queue, mut client, _) = attach(&mut session, &file);
+    let survivor = session.state.focus_id().unwrap();
+    let seat = client.seat.as_ref().unwrap();
+    seat.get_keyboard(&queue.handle(), ());
+    seat.get_pointer(&queue.handle(), ());
+    conn.flush().unwrap();
+    session.dispatch().unwrap();
+    let departing = attach(&mut session, &file);
+    let qh = departing.1.handle();
+    let seat = departing.2.seat.as_ref().unwrap();
+    seat.get_keyboard(&qh, ());
+    seat.get_pointer(&qh, ());
+    departing.0.flush().unwrap();
+    session.dispatch().unwrap();
+    assert_ne!(session.state.focus_id().unwrap(), survivor);
+    drop(qh);
+    drop(departing);
+    session.dispatch().unwrap();
+    assert_eq!(session.state.focus_id(), Some(survivor));
+    for down in [true, false] {
+        session.input(TestInput::Key(30, down, 1));
+    }
+    for down in [true, false] {
+        session.input(TestInput::Button(0x110, down, 2));
+    }
+    conn.display().sync(&queue.handle(), ());
+    conn.flush().unwrap();
+    session.dispatch().unwrap();
+    receive(&mut queue, &mut client);
+    assert_eq!(
+        client.keys,
+        [
+            (30, wl_keyboard::KeyState::Pressed),
+            (30, wl_keyboard::KeyState::Released)
+        ]
+    );
+    assert_eq!(
+        client.buttons,
+        [
+            (0x110, wl_pointer::ButtonState::Pressed),
+            (0x110, wl_pointer::ButtonState::Released)
+        ]
+    );
 }
 
 #[test]

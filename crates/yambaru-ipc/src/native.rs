@@ -7,26 +7,70 @@ use serde::{Deserialize, Serialize};
 /// A larger snapshot is rejected with `exhausted`, never truncated. Providers
 /// can stop collecting after the first excess head (`take(MAX_OUTPUTS + 1)`).
 pub const MAX_OUTPUTS: usize = 64;
+pub const MAX_PADS: usize = 64;
+pub const MAX_MICE: usize = 64;
+
+/// State of the entire session, not a specific surface, credential or client.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Lock {
+    /// Includes pending coverage, locker loss and the first desktop repaint.
+    Covering,
+    /// All active heads are covered and a confirmed locker UI has keyboard
+    /// focus.
+    Ready,
+}
 
 /// A single observation of seat activation, current scanout and input state.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct Report {
     pub active: bool,
+    /// Omitted when unlocked and on older providers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lock: Option<Lock>,
     /// Connected heads in connection order, empty when none are active.
     /// Identify heads by generation within the epoch, not by list position.
     pub outputs: Vec<Output>,
     pub pads: Vec<Pad>,
     pub seat: Seat,
+    /// Installed keyboard state, never a pending configuration.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub keyboard: Option<Keyboard>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub switches: Option<Switches>,
+    /// Absent on older providers; an empty list means no connected mice.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mice: Option<Vec<Mouse>>,
 }
 
 impl Report {
+    /// Keep output and device lifecycle observable without disclosing locker
+    /// input or redraw cadence. Never expose the last unlocked workspace.
+    pub fn redact(&mut self, lock: Lock) {
+        self.lock = Some(lock);
+        self.keyboard = None;
+        self.seat = Seat::default();
+        for output in &mut self.outputs {
+            output.presented_frame = None;
+            output.workspace = None;
+        }
+    }
+
     /// Bounds JSON cost independently of the transport's 1 MiB frame cap.
     /// Reject an incomplete report rather than silently hiding devices.
     pub(crate) fn fits(&self) -> bool {
         const MAX_NAME: usize = 255;
-        const MAX_PADS: usize = 64;
         self.outputs.len() <= MAX_OUTPUTS
             && self.pads.len() <= MAX_PADS
+            && self.mice.as_ref().is_none_or(|mice| {
+                mice.len() <= MAX_MICE && mice.iter().all(|mouse| mouse.name.len() <= MAX_NAME)
+            })
+            && self.keyboard.as_ref().is_none_or(|keyboard| {
+                keyboard.group < 4
+                    && (1..=MAX_NAME).contains(&keyboard.layout.len())
+                    && (1..=5000).contains(&keyboard.repeat_delay_ms)
+                    && keyboard.repeat_rate_hz <= 100
+            })
             && self.pads.iter().all(|pad| {
                 pad.name.len() <= MAX_NAME
                     && pad.speed.is_finite()
@@ -58,6 +102,35 @@ pub struct Output {
     /// Last completed page flip, not the most recent submission. Cleared on
     /// output replacement, even if the connector name was reused.
     pub presented_frame: Option<u64>,
+
+    /// Present only when the completed frame displayed a workspace.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<Workspace>,
+}
+
+/// The displayed workspace, identified by `(slot, generation)` within the
+/// session epoch. Neither pending flips nor unpresented gestures count.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct Workspace {
+    pub slot: u32,
+    pub generation: u32,
+
+    /// Changes of workspace since this head's first workspace presentation.
+    pub switches: u64,
+
+    pub mode: WorkspaceMode,
+
+    /// Signed displacement in logical pixels along the navigation axis.
+    pub offset: i32,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum WorkspaceMode {
+    Idle,
+    Pan,
+    Switch,
+    Overview,
 }
 
 /// Signal state for this output generation. A requested policy and even a
@@ -131,6 +204,55 @@ pub enum SignalFailure {
     Restore,
 }
 
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct Keyboard {
+    /// Zero-based index of the active XKB group.
+    pub group: u32,
+    /// Display name of that group, not the keymap or a list of bindings.
+    pub layout: String,
+    pub memory: LayoutMemory,
+    pub repeat_delay_ms: u32,
+    /// Zero disables client repeat.
+    pub repeat_rate_hz: u32,
+    /// Count of admitted keyboards. Older providers omit this count.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sources: Option<usize>,
+    /// True when no release command awaits a decision, regardless of held keys.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub settled: Option<bool>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum LayoutMemory {
+    Global,
+    PerWindow,
+}
+
+/// A switch is on if any connected reporter has it on. No reporter is
+/// distinct from a reported off state.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct Switches {
+    pub lid_closed: Option<bool>,
+    pub tablet_mode: Option<bool>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct Setting {
+    /// None selects the device default.
+    pub requested: Option<bool>,
+    /// Device readback. None means unsupported, not disabled.
+    pub effective: Option<bool>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct Mouse {
+    pub id: u64,
+    pub name: String,
+    pub natural_scroll: Setting,
+    pub left_handed: Setting,
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct Pad {
     pub id: u64,
@@ -148,6 +270,12 @@ pub struct Pad {
     pub resolution_source: ResolutionSource,
     /// Calibration failure summary, never a device path or raw input data.
     pub fallback_reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub disable_while_typing: Option<Setting>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub natural_scroll: Option<Setting>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub left_handed: Option<Setting>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -165,6 +293,32 @@ pub enum ResolutionSource {
     Unavailable,
 }
 
+/// Applied behavior only. No selector or stable reference to the matching rule.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct PlacementEffect {
+    pub output: PlacementOutput,
+    pub workspace: PlacementWorkspace,
+    pub floating: bool,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlacementOutput {
+    Default,
+    Matched,
+    /// The preferred output was absent; ordinary placement applied.
+    Unavailable,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlacementWorkspace {
+    Current,
+    ReusedEmpty,
+    /// Placed on the previously inactive tail, not necessarily followed.
+    New,
+}
+
 /// Session totals, current seat state and monotonic libinput timestamps.
 /// Do not expose key identities, application names or transferred data.
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Serialize)]
@@ -172,6 +326,10 @@ pub struct Seat {
     pub pointer: [f64; 2],
     /// Session-local identity of the keyboard-focused toplevel, if any.
     pub focus: Option<u64>,
+    /// First-map result for a confirmed focused root. Omitted without a
+    /// publishable rule receipt, even if the seat still has a focus.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial_placement: Option<PlacementEffect>,
     pub buttons_down: usize,
     pub keys_down: usize,
     pub grabbed: bool,

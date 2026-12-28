@@ -4,6 +4,7 @@ use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use serde::Serialize;
 
 use crate::Mode;
+use crate::gesture::Gesture;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 pub enum Client {
@@ -22,6 +23,48 @@ pub enum Event<'a> {
         mode: Mode,
     },
     Synced,
+    InputMethodManager {
+        available: bool,
+    },
+    Keymap,
+    EnterKey {
+        key: u32,
+    },
+    RepeatInfo {
+        rate: i32,
+        delay: i32,
+    },
+    Modifiers {
+        serial: u32,
+        depressed: u32,
+        latched: u32,
+        locked: u32,
+        group: u32,
+    },
+    PointerVersion {
+        version: u32,
+    },
+    AxisRelativeDirection {
+        axis: &'static str,
+        direction: &'static str,
+    },
+    AxisSource {
+        source: &'static str,
+    },
+    AxisValue120 {
+        axis: &'static str,
+        value120: i32,
+    },
+    Axis {
+        axis: &'static str,
+        time: u32,
+        value: f64,
+    },
+    AxisStop {
+        axis: &'static str,
+        time: u32,
+    },
+    AxisFrame,
     KeyboardEnter,
     KeyboardLeave,
     Key {
@@ -35,6 +78,7 @@ pub enum Event<'a> {
         y: f64,
     },
     PointerLeave,
+    Gesture(Gesture),
     Button {
         button: u32,
         pressed: bool,

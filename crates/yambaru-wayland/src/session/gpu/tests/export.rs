@@ -11,7 +11,7 @@ use yambaru_render::effects::Program;
 use super::{Session, TestInput, wait};
 use crate::{Export, GraphicsConfig};
 
-async fn ready(session: &mut Session) {
+pub(super) async fn ready(session: &mut Session) {
     loop {
         session.dispatch().unwrap();
         if session.gpu.as_ref().unwrap().export_ready() {
@@ -32,7 +32,7 @@ fn sample(image: &Export, x: usize, y: usize) -> [u8; 4] {
     image.bgra[index..index + 4].try_into().unwrap()
 }
 
-fn revoked(session: &mut Session) {
+pub(super) fn revoked(session: &mut Session) {
     assert!(
         matches!(session.take_export(), Some(Err(error)) if error.kind() == ErrorKind::Interrupted)
     );
@@ -107,6 +107,94 @@ fn parking_revokes_pending_and_completed_exports_only_from_the_affected_head() {
             revoked(&mut session);
             session.drain().await.unwrap();
             assert!(session.take_export().is_none());
+        })
+        .await
+        .unwrap();
+    });
+}
+
+#[test]
+#[ignore = "requires isolated Lavapipe"]
+fn workspace_export_and_damage_follow_only_the_confirmed_generation() {
+    use yambaru_color::style::Style;
+
+    use crate::{SceneProfile, Timing, WindowConfig};
+
+    let icd = std::env::var("VK_DRIVER_FILES").unwrap();
+    assert!(icd.contains("lvp_icd") && !icd.contains(':'));
+    Runtime::new().unwrap().block_on(async {
+        timeout(Duration::from_secs(5), async {
+            let dir = tempfile::tempdir().unwrap();
+            let socket = ListeningSocket::bind_absolute(dir.path().join("workspace")).unwrap();
+            let mut session = Session::create(socket, "seat0", || {}).unwrap();
+            let renderer = Renderer::new(None).unwrap();
+            assert!(renderer.device_name().contains("llvmpipe"));
+            session.enable_gpu(renderer, None).unwrap();
+            session.state.enable_render_workspaces().unwrap();
+            session.add_render_workspace(0).unwrap();
+            session.workspace_time(Duration::ZERO).unwrap();
+            let windows = |opacity| {
+                Some(WindowConfig {
+                    background: Default::default(),
+                    profile: SceneProfile {
+                        timing: Timing::REDUCED,
+                        style: Style {
+                            opacity,
+                            ..Style::default()
+                        },
+                    },
+                    hook: None,
+                })
+            };
+            session
+                .configure_scene(GraphicsConfig::default(), windows(255))
+                .unwrap();
+            session.input(TestInput::Motion(36., 34., 1));
+            let first = wait(&mut session, 0).await;
+            assert_eq!(session.workspace_gpu_damage(0), None);
+            assert!(session.flip(first, Duration::ZERO, 1));
+            let full = Some([0, 0, 640, 480]);
+            assert_eq!(session.workspace_gpu_damage(0), full);
+
+            session.input(TestInput::Motion(110., 34., 2));
+            let queued = wait(&mut session, 0).await;
+            session.fixture_export(0).unwrap();
+            ready(&mut session).await;
+            assert!(session.fail(queued));
+            assert!(!session.flip(queued, Duration::from_millis(16), 2));
+            assert_eq!(session.workspace_gpu_damage(0), full);
+            assert_eq!(
+                session
+                    .configure_scene(GraphicsConfig::default(), windows(0))
+                    .unwrap_err()
+                    .kind(),
+                ErrorKind::InvalidInput
+            );
+            let image = session.take_export().unwrap().unwrap();
+            assert!((243..=246).contains(&sample(&image, 36, 34)[0]));
+            assert_eq!(sample(&image, 110, 34), [0, 0, 0, 255]);
+
+            let fresh = wait(&mut session, 0).await;
+            assert!(session.flip(fresh, Duration::from_millis(32), 3));
+            session.fixture_export(0).unwrap();
+            ready(&mut session).await;
+            let image = session.take_export().unwrap().unwrap();
+            assert_eq!(sample(&image, 36, 34), [0, 0, 0, 255]);
+            assert!((243..=246).contains(&sample(&image, 110, 34)[0]));
+
+            session.input(TestInput::Motion(180., 34., 3));
+            let stale = wait(&mut session, 0).await;
+            session.fixture_export(0).unwrap();
+            session.input(TestInput::RemoveOutput(0));
+            session.add_render_workspace(0).unwrap();
+            revoked(&mut session);
+            assert_eq!(session.workspace_gpu_damage(0), None);
+            assert!(!session.flip(stale, Duration::from_millis(48), 4));
+            let replacement = wait(&mut session, 0).await;
+            assert_ne!(replacement.generation, stale.generation);
+            assert!(session.flip(replacement, Duration::from_millis(64), 5));
+            assert_eq!(session.workspace_gpu_damage(0), full);
+            session.drain().await.unwrap();
         })
         .await
         .unwrap();

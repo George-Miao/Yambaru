@@ -6,6 +6,7 @@ use std::{
     io,
     rc::Rc,
     task::{Context, Poll},
+    time::Instant,
 };
 
 use smithay::{
@@ -15,19 +16,18 @@ use smithay::{
     wayland::pointer_gestures::PointerGesturesState,
 };
 use yambaru_color::Target as Destination;
-use yambaru_kms::{Display, Encoding, Event, OutputId, SignalFailure, SignalState};
+use yambaru_core::geometry::Scale;
+use yambaru_kms::{Display, Encoding, Event, OutputId, SignalFailure, SignalPolicy, SignalState};
 use yambaru_render::{DrmNode, Frame, Renderer};
 
-use super::{Session, State, gpu::Pipeline, presentation::Stamp, server};
-use crate::native::{Config, Input, Pad, Stats};
+use super::{Session, State, WorkspaceStatus, gpu::Pipeline, keyboard, presentation::Stamp, server};
+use crate::native::{Config, Input, Mouse, Pad, Stats, Switches};
 
 mod input;
 mod present;
 
 #[cfg(test)]
 mod tests;
-
-const SCALE: f64 = 1.0;
 
 /// A borrowed observation of one connected native output.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -44,12 +44,16 @@ pub struct NativeOutput<'a> {
 
     /// Last confirmed flip in this generation, never a submitted frame.
     pub presented_frame: Option<u64>,
+
+    /// Workspace shown by that flip when workspace policy is enabled.
+    pub workspace: Option<WorkspaceStatus>,
 }
 
 /// A point-in-time view of native devices and the shared Wayland seat.
 pub struct NativeStatus<'a> {
     pub active: bool,
     screens: &'a [Screen],
+    state: &'a State,
     pub pointer: [f64; 2],
 
     /// Session-local identity of the keyboard-focused toplevel.
@@ -73,8 +77,9 @@ impl NativeStatus<'_> {
             width: screen.mode.width,
             height: screen.mode.height,
             refresh_mhz: screen.mode.refresh_mhz,
-            scale: SCALE,
+            scale: screen.head.current_scale().fractional_scale(),
             presented_frame: screen.presented,
+            workspace: self.state.workspace_status(screen.mode.id.get() as usize),
             signal: screen.signal,
             white_nits: screen.white_nits,
         })
@@ -82,6 +87,28 @@ impl NativeStatus<'_> {
 
     pub fn pads(&self) -> impl Iterator<Item = &Pad> {
         self.input.into_iter().flat_map(Input::pads)
+    }
+
+    pub fn mice(&self) -> impl Iterator<Item = &Mouse> {
+        self.input.into_iter().flat_map(Input::mice)
+    }
+
+    pub fn switches(&self) -> Switches {
+        self.input.map(Input::switches).unwrap_or_default()
+    }
+
+    pub fn keyboard(&self) -> keyboard::Status<'_> {
+        self.state.keys.status()
+    }
+
+    /// Currently admitted keyboard devices, independent of keys held.
+    pub fn keyboard_sources(&self) -> usize {
+        self.input.map_or(0, Input::keyboard_sources)
+    }
+
+    /// No native release command is awaiting its final source check.
+    pub fn keyboard_settled(&self) -> bool {
+        self.state.release_deadline().is_none()
     }
 }
 
@@ -149,6 +176,35 @@ impl Session {
         Ok(session)
     }
 
+    /// Bind a native SDR desktop with workspace navigation and XDG activation.
+    /// The first output selects the same renderer as [`Self::bind_native`].
+    /// Install the configured keyboard profile before dispatching. F12 is a
+    /// client key here, not a reserved callback.
+    pub fn bind_desktop(
+        socket: &str,
+        driver: Option<&str>,
+        config: Config,
+        binding: impl FnMut() + 'static,
+    ) -> io::Result<Self> {
+        let mut session = Self::bind_native(socket, driver, config, binding)?;
+        session.state.enable_desktop()?;
+        Ok(session)
+    }
+
+    /// Exercise the workspace policy on real VKMS scanouts in the isolated
+    /// guest. Keep Pixman ownership even across output loss and VT switches.
+    #[cfg(feature = "test-input")]
+    pub fn bind_vkms_workspaces(
+        socket: &str,
+        config: Config,
+        binding: impl FnMut() + 'static,
+    ) -> io::Result<Self> {
+        let mut session = Self::bind_native(socket, Some("vkms"), config, binding)?;
+        session.native.as_mut().unwrap().software = true;
+        session.state.enable_workspaces()?;
+        Ok(session)
+    }
+
     /// Exercise the native display controller with a pinned software GPU in
     /// an isolated VKMS guest. No render node or timeline capability is used.
     #[cfg(feature = "test-input")]
@@ -174,7 +230,21 @@ impl Session {
         Ok(session)
     }
 
-    /// Replace the requested pad profiles. The newest valid request wins if
+    /// Isolated Vulkan workspace fixture, with the same VKMS and ICD checks
+    /// as the ordinary render fixture. No input-method provider is exposed.
+    #[cfg(feature = "test-input")]
+    pub fn bind_vkms_scene(
+        socket: &str,
+        config: Config,
+        renderer: Renderer,
+        binding: impl FnMut() + 'static,
+    ) -> io::Result<Self> {
+        let mut session = Self::bind_vkms(socket, config, renderer, binding)?;
+        session.state.enable_render_workspaces()?;
+        Ok(session)
+    }
+
+    /// Replace the requested pointer profiles. The newest valid request wins if
     /// the seat is inactive or an interaction still owns the pointer.
     pub fn reload_native(&mut self, config: Config) -> io::Result<()> {
         let native = self
@@ -189,18 +259,26 @@ impl Session {
     pub fn native_status(&self) -> Option<NativeStatus<'_>> {
         let native = self.native.as_ref()?;
         let state = &self.state;
-        let pointer = state.pointer.current_location();
+        let locked = state.locked();
+        let pointer = if locked {
+            [0.; 2]
+        } else {
+            let location = state.pointer.current_location();
+            [location.x, location.y]
+        };
         let input = native.input.as_ref();
+        let visible = input.filter(|_| !locked);
         Some(NativeStatus {
             active: native.seat != Activation::Disabled,
             screens: &native.screens,
-            pointer: [pointer.x, pointer.y],
-            focus: state.focus_id(),
-            buttons_down: input.map_or(0, Input::buttons_down),
-            keys_down: input.map_or(0, Input::keys_down),
-            grabbed: state.grabbed(),
-            drag: state.dragging(),
-            stats: input.map(Input::stats).unwrap_or_default(),
+            state,
+            pointer,
+            focus: if locked { None } else { state.focus_id() },
+            buttons_down: visible.map_or(0, Input::buttons_down),
+            keys_down: visible.map_or(0, Input::keys_down),
+            grabbed: !locked && state.grabbed(),
+            drag: !locked && state.dragging(),
+            stats: visible.map(Input::stats).unwrap_or_default(),
             input,
         })
     }
@@ -210,6 +288,8 @@ impl Drop for Session {
     fn drop(&mut self) {
         if let Some(native) = &mut self.native {
             native.suspend(&mut self.state, self.gpu.as_deref_mut());
+        } else {
+            self.state.stop_sharing();
         }
     }
 }
@@ -228,6 +308,17 @@ impl Native {
             return Err(io::ErrorKind::WouldBlock.into());
         }
         Ok(screen.mode.id.get())
+    }
+
+    // A mapped head may still be priming or parked after failed signal
+    // verification. Admit only fixed SDR with a confirmed scanout.
+    pub(super) fn portal_ready(&self) -> bool {
+        self.seat == Activation::Ready
+            && !self.screens.is_empty()
+            && self
+                .screens
+                .iter()
+                .all(|screen| screen.presented.is_some() && confirmed_sdr(&screen.signal))
     }
 
     pub(super) fn started(&self) -> bool {
@@ -269,12 +360,15 @@ impl Native {
                     let Some(screen) = self.screens.iter_mut().find(|s| s.mode.id == id) else {
                         continue;
                     };
+                    // Signal verification failed, even if the scene receipt
+                    // for this generation has already been retired.
+                    state.stop_sharing();
+                    screen.signal = self.display.signal(id)?;
                     let discarded = match gpu {
                         Some(pipeline) => pipeline.discarded(state, id.get(), frame),
                         None => state.discard_scanout(id.get(), frame),
                     };
                     if discarded {
-                        screen.signal = self.display.signal(id)?;
                         if let Some(pipeline) = gpu.as_mut() {
                             pipeline.retarget(state, id.get() as usize, screen.destination()?);
                         } else {
@@ -301,7 +395,7 @@ impl Native {
                                 flags,
                             },
                         ),
-                        None => state.flipped(id.get(), frame, stamp.time.as_millis() as u32),
+                        None => state.flipped(id.get(), frame, stamp.time),
                     };
                     if confirmed {
                         screen.presented = Some(frame);
@@ -315,7 +409,7 @@ impl Native {
         }
         // A VT transition retires all heads together. Do not push every
         // window onto a transient survivor while the batch is still changing.
-        if topology {
+        if topology && state.workspaces.is_none() {
             state.rehome_scanouts();
         }
         let visible = self.screens.iter().any(|screen| screen.presented.is_some());
@@ -333,11 +427,51 @@ impl Native {
         }
         if visible && !state.keyboard_active {
             state.enter_scanout();
+            state.sync_seat();
+        } else if topology {
+            state.sync_seat();
         }
         if let Some(input) = &mut self.input {
-            input.dispatch(|event| state.native_event(event))?;
+            let locked = state.locked();
+            input.measure(!locked);
+            // A lock shortcut can revoke this very batch. Leave the tail
+            // for reset_lock_input rather than measuring or forwarding it.
+            input.dispatch_while(|event, sources| {
+                state.source_event(event, Some(sources));
+                locked || !state.locked()
+            })?;
         }
         self.apply_config(state)
+    }
+
+    // A budgeted batch owns the next wake until libinput has drained.
+    // Don't commit in front of queued device loss or rearm an overdue timer.
+    pub(super) fn drained_input(&self) -> Option<&Input> {
+        self.input.as_ref().filter(|input| input.drained())
+    }
+
+    // A busy head already has a KMS wake. Never arm a layout timer for an
+    // outputless seat or a generation parked after signal verification.
+    pub(super) fn workspace_deadline(&self, state: &State) -> Option<Instant> {
+        self.screens
+            .iter()
+            .filter(|screen| screen.idle(state))
+            .filter_map(|screen| {
+                // A lock request or newly granted UI after paint hasn't yet
+                // propagated to screen.dirty. Busy heads have their own wake.
+                if state.dirty {
+                    return Some(state.started);
+                }
+                let id = screen.mode.id.get() as usize;
+                if screen.dirty {
+                    state.workspace_barrier_for(id)
+                } else if state.covering() {
+                    None
+                } else {
+                    state.scene_deadline(id)
+                }
+            })
+            .min()
     }
 
     pub(super) fn paint(
@@ -345,16 +479,33 @@ impl Native {
         state: &mut State,
         renderer: &mut PixmanRenderer,
     ) -> io::Result<()> {
+        let workspace = state.workspaces.is_some();
+        if workspace {
+            state.prepare_workspaces()?;
+        }
         if std::mem::take(&mut state.dirty) {
-            state.refresh();
+            if !workspace {
+                state.refresh();
+            }
             for screen in &mut self.screens {
                 screen.dirty = true;
             }
         }
+        let now = Instant::now();
         for screen in &mut self.screens {
             let id = screen.mode.id;
             let index = id.get() as usize;
-            if screen.parked() || !screen.dirty || state.head(index).queued.key.is_some() {
+            if !screen.idle(state) {
+                continue;
+            }
+            let ready = if screen.dirty {
+                state
+                    .workspace_barrier_for(index)
+                    .is_none_or(|cap| cap <= now)
+            } else {
+                !state.covering() && state.scene_due(index, now)
+            };
+            if !ready {
                 continue;
             }
             let frame = self.next_frame;
@@ -367,6 +518,9 @@ impl Native {
             } else {
                 screen.signal = self.display.signal(id)?;
             }
+        }
+        if workspace && !self.screens.iter().any(|s| s.dirty && !s.parked()) {
+            state.workspace_admitted();
         }
         Ok(())
     }
@@ -451,6 +605,7 @@ impl Native {
     }
 
     pub(super) fn suspend(&mut self, state: &mut State, mut gpu: Option<&mut Pipeline>) {
+        state.stop_sharing();
         if let Some(input) = &mut self.input {
             input.suspend(|event| state.native_event(event));
         }
@@ -518,31 +673,12 @@ impl Native {
         let signal =
             self.display
                 .configure_signal(mode.id, config.mode, config.white_nits, renderer_pq)?;
-        let output = Output::new(
-            mode.connector.clone(),
-            PhysicalProperties {
-                size: (0, 0).into(),
-                subpixel: Subpixel::Unknown,
-                make: mode.driver.clone(),
-                model: mode.connector.clone(),
-            },
-        );
         let timing = Mode {
             size: (mode.width, mode.height).into(),
             refresh: i32::try_from(mode.refresh_mhz).map_err(io::Error::other)?,
         };
         let id = mode.id.get() as usize;
-        // Reuse gaps left by departed heads without shifting any live output.
-        let mut x = 0_i32;
-        while let Some(screen) = self.screens.iter().find(|screen| {
-            let left = screen.head.current_location().x;
-            left < x.saturating_add(mode.width) && left + screen.mode.width > x
-        }) {
-            x = screen.head.current_location().x + screen.mode.width;
-        }
-        x.checked_add(mode.width)
-            .ok_or(io::ErrorKind::InvalidInput)?;
-        let head = state.map_output(id, output, (x, 0).into(), SCALE, timing);
+        let head = state.map_scanout(id, &mode.driver, &mode.connector, timing, config.scale)?;
         let screen = Screen {
             mode,
             head,
@@ -587,13 +723,76 @@ impl Native {
     }
 }
 
+impl State {
+    fn map_scanout(
+        &mut self,
+        id: usize,
+        driver: &str,
+        connector: &str,
+        timing: Mode,
+        scale: Scale,
+    ) -> io::Result<Output> {
+        let output = Output::new(
+            connector.to_owned(),
+            PhysicalProperties {
+                size: (0, 0).into(),
+                subpixel: Subpixel::Unknown,
+                make: driver.to_owned(),
+                model: connector.to_owned(),
+            },
+        );
+        // Match Space::output_geometry, including the partial last logical
+        // column. Reuse gaps on unplug without moving any surviving output.
+        let scale = f64::from(scale.units()) / 120.;
+        let width = output
+            .current_transform()
+            .transform_size(timing.size)
+            .to_f64()
+            .to_logical(scale)
+            .to_i32_ceil::<i32>()
+            .w;
+        let mut x = 0_i32;
+        loop {
+            let end = x.checked_add(width).ok_or(io::ErrorKind::InvalidInput)?;
+            let Some(bounds) = self
+                .space
+                .outputs()
+                .filter_map(|head| self.space.output_geometry(head))
+                .find(|bounds| bounds.loc.x < end && bounds.loc.x + bounds.size.w > x)
+            else {
+                break;
+            };
+            x = bounds.loc.x + bounds.size.w;
+        }
+        let head = self.map_output(id, output, (x, 0).into(), scale, timing);
+        if self.workspaces.is_some() {
+            self.connect_workspace(id, &head, connector)?;
+        }
+        Ok(head)
+    }
+}
+
 pub(super) enum Submission {
     Accepted,
     Busy,
     Repaint(Option<Destination>),
 }
 
+fn confirmed_sdr(signal: &SignalState) -> bool {
+    signal.policy == SignalPolicy::Sdr
+        && signal.presented == Some(Encoding::Sdr)
+        && signal.failure.is_none()
+}
+
 impl Screen {
+    fn idle(&self, state: &State) -> bool {
+        !self.parked()
+            && state
+                .heads
+                .iter()
+                .any(|head| head.id == self.mode.id.get() as usize && head.queued.key.is_none())
+    }
+
     fn parked(&self) -> bool {
         self.signal.failure == Some(SignalFailure::Restore)
     }
@@ -615,4 +814,25 @@ impl Screen {
         .map(Some)
         .map_err(io::Error::other)
     }
+}
+
+#[test]
+fn a_priming_or_failed_scanout_cannot_authorize_sharing() {
+    let mut signal = SignalState {
+        policy: SignalPolicy::Sdr,
+        ..SignalState::default()
+    };
+    assert!(!confirmed_sdr(&signal));
+    signal.presented = Some(Encoding::Sdr);
+    assert!(confirmed_sdr(&signal));
+
+    // The first verified flip of a pending HDR transition is also SDR.
+    signal.policy = SignalPolicy::Auto;
+    signal.target = Encoding::Pq;
+    assert!(!confirmed_sdr(&signal));
+
+    signal.policy = SignalPolicy::Sdr;
+    signal.target = Encoding::Sdr;
+    signal.failure = Some(SignalFailure::Restore);
+    assert!(!confirmed_sdr(&signal));
 }

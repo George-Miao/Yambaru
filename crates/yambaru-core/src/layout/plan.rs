@@ -1,0 +1,147 @@
+use super::Mode;
+use crate::WindowId;
+use crate::geometry::{Point, Rect};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Direction {
+    Left,
+    Right,
+    Up,
+    Down,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Target {
+    pub window: WindowId,
+    pub direction: Direction,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Layer {
+    Tile,
+    Float,
+    Maximized,
+    Fullscreen,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Slot {
+    pub window: WindowId,
+    pub layer: Layer,
+
+    /// Requested logical placement, including any offscreen portion.
+    pub rect: Rect,
+
+    /// Intersected with both its cell and the view. None means fully clipped.
+    pub clip: Option<Rect>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Plan {
+    pub mode: Mode,
+
+    /// After panel reservations, before gaps. None if panels consume the
+    /// output.
+    pub work: Option<Rect>,
+
+    /// Back to front. Only the expanded window participates during expansion.
+    pub slots: Vec<Slot>,
+}
+
+impl Plan {
+    /// Use unclipped centers so keyboard focus can reveal an offscreen column.
+    /// Prefer candidates in the same lane, then nearest along the requested
+    /// axis, then transverse distance and finally stable identity.
+    pub fn neighbor(&self, window: WindowId, direction: Direction) -> Option<WindowId> {
+        let axes = |r: Rect| {
+            let x = i64::from(r.origin.x);
+            let y = i64::from(r.origin.y);
+            let cx = x + r.right();
+            let cy = y + r.bottom();
+            match direction {
+                Direction::Left => (-cx, y, r.bottom()),
+                Direction::Right => (cx, y, r.bottom()),
+                Direction::Up => (-cy, x, r.right()),
+                Direction::Down => (cy, x, r.right()),
+            }
+        };
+        let (center, low, high) = axes(self.slots.iter().find(|s| s.window == window)?.rect);
+        self.slots
+            .iter()
+            .filter_map(|slot| {
+                let (other, start, end) = axes(slot.rect);
+                (other > center).then_some((
+                    start >= high || end <= low,
+                    other - center,
+                    (start + end).abs_diff(low + high),
+                    slot.window,
+                ))
+            })
+            .min()
+            .map(|(_, _, _, id)| id)
+    }
+
+    /// Insertion zones belong only to the frontmost visible tile at the point.
+    /// In a strip the outer quarters create columns and the middle splits rows.
+    /// Master-stack has a single order, so its halves insert before and after.
+    pub fn target_at(&self, point: Point) -> Option<Target> {
+        self.slots
+            .iter()
+            .rev()
+            .find(|s| s.visible().is_some_and(|r| r.contains(point)))?
+            .target_at(self.mode, point)
+    }
+}
+
+impl Slot {
+    fn visible(self) -> Option<Rect> {
+        self.rect.intersection(self.clip?)
+    }
+
+    /// Resolve the same insertion zones on a single accepted, possibly
+    /// transformed or partially cropped, presentation.
+    pub fn target_at(self, mode: Mode, point: Point) -> Option<Target> {
+        let clip = self.visible()?;
+        if self.layer != Layer::Tile || !clip.contains(point) {
+            return None;
+        }
+        let x = i64::from(point.x) - i64::from(clip.origin.x);
+        let y = i64::from(point.y) - i64::from(clip.origin.y);
+        let width = i64::from(clip.size.width());
+        let direction = if mode == Mode::Scroll && x * 4 < width {
+            Direction::Left
+        } else if mode == Mode::Scroll && x * 4 >= width * 3 {
+            Direction::Right
+        } else if y * 2 < i64::from(clip.size.height()) {
+            Direction::Up
+        } else {
+            Direction::Down
+        };
+        Some(Target {
+            window: self.window,
+            direction,
+        })
+    }
+
+    /// The indicated edge is drawn inside the same half-open visible bounds
+    /// as the hit, never on a neighboring tile.
+    pub fn guide(self, direction: Direction) -> Option<Rect> {
+        if !matches!(self.layer, Layer::Tile | Layer::Float) {
+            return None;
+        }
+        let mut area = self.visible()?;
+        let width = area.size.width();
+        let height = area.size.height();
+        let (w, h) = match direction {
+            Direction::Left | Direction::Right => (width.min(3), height),
+            Direction::Up | Direction::Down => (width, height.min(3)),
+        };
+        match direction {
+            Direction::Right => area.origin.x = (area.right() - i64::from(w)).try_into().ok()?,
+            Direction::Down => area.origin.y = (area.bottom() - i64::from(h)).try_into().ok()?,
+            Direction::Left | Direction::Up => {}
+        }
+        area.size = crate::geometry::Size::new(w, h)?;
+        Some(area)
+    }
+}

@@ -1,6 +1,7 @@
 """Root controls guest uinput. The compositor, yam and clients run as pilot."""
 
 import math
+from contextlib import contextmanager
 from subprocess import run
 
 from evdev import UInput, ecodes as e
@@ -69,8 +70,7 @@ def settled(pair, before, clicks=1):
     assert after["presses"] == before["presses"] + clicks
     assert after["pad_motions"] > before["pad_motions"]
     assert after["gain_applications"] == after["pad_motions"], after
-    # Navigation is not yet a workspace model. Check actual navigation
-    # candidates plus the active toplevel on both sides of the socket.
+    # Check navigation candidates plus focus on both sides of the socket.
     for field in ("swipes_3", "swipes_4", "focus"):
         assert after[field] == before[field], after
     assert not pair.all("keyboard_leave")
@@ -180,14 +180,14 @@ def recontact(pair, mouse, pad):
     assert [ev["pressed"] for ev in pair.all("button")] == [True, False]
 
 
-def drag(pair, mouse, pad):
+def drag(pair, mouse, pad, *, column=400):
     before = aim(mouse)
     pair.mode("drag")
     begin(pair, before, pad)
     request = pair.wait("drag", client="A")
     assert request["serial"] == pair.one("button", "A")["serial"]
     state = seat(lambda s: s["drag"])
-    while state["pointer"][0] < 420:
+    while state["pointer"][0] < column + 20:
         old = state["pad_motions"]
         for _ in range(3):
             pad.frame(3, 54)
@@ -195,16 +195,19 @@ def drag(pair, mouse, pad):
     pair.wait("accepted", client="B")
     pair.sync()
     assert pair.all("drag_enter")[-1]["client"] == "B"
-    assert state["drag"] and state["pointer"][0] < 700, state
+    assert state["drag"] and state["pointer"][0] < column + 300, state
     return before
 
 
 def drop(pair, mouse, pad):
     before = drag(pair, mouse, pad)
-    old = seat()
+    finish_drop(pair, pad, before, seat()["pointer"][0] - 400)
+
+
+def finish_drop(pair, pad, before, local_x):
     pad.continue_with(2)
     motion = pair.wait("drag_motion", client="B")
-    assert motion["x"] > old["pointer"][0] - 400
+    assert motion["x"] > local_x
     assert seat()["drag"]
     pad.frame(0)
     pair.wait("finished", client="A")
@@ -255,15 +258,21 @@ def exercise(pair, mouse, pad):
     return drag(pair, mouse, pad)
 
 
-def main():
+@contextmanager
+def devices(*, keys=KEYBOARD):
     with (
-        UInput(KEYBOARD, name="Yambaru Keyboard") as keyboard,
+        UInput(keys, name="Yambaru Keyboard") as keyboard,
         UInput(MOUSE, name="Yambaru Mouse") as mouse,
     ):
         run(["udevadm", "wait", "--initialized=yes", "--timeout=10",
              keyboard.device.path, mouse.device.path], check=True)
         check_udev(keyboard.device.path, "ID_INPUT_KEYBOARD=1")
         check_udev(mouse.device.path, "ID_INPUT_MOUSE=1")
+        yield keyboard, mouse
+
+
+def main():
+    with devices() as (keyboard, mouse):
         with open_pad():
             frame = start()
         snapshot(lambda n: not n["pads"])

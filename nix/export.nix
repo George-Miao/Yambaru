@@ -81,7 +81,10 @@ pkgs.testers.runNixOSTest {
     connector = output.split("-", 1)[1]
     machine.succeed(f"grep -qx connected /sys/class/drm/{output}/status && echo {connector} > /run/start-export", timeout=limit)
     try:
-        machine.wait_until_succeeds(f"test -f {root}/detach || test -f {root}/exit", timeout=limit)
+        # Run the patches and window reload probes before the unplug test.
+        machine.wait_until_succeeds(
+            f"test -f {root}/detach || test -f {root}/exit", timeout=timedelta(seconds=120)
+        )
         machine.succeed(f"test -f {root}/detach")
         machine.succeed(f"echo 2 > {card}/connectors/v/status; udevadm settle")
         machine.wait_for_file(f"{root}/exit", timeout=limit)
@@ -91,6 +94,10 @@ pkgs.testers.runNixOSTest {
         print(output)
     assert "patches: refused unsupported color management" in output
     assert "patches: stable SDR editor before, during and after the PQ ramp" in output
+    assert "window scene: accepted, retained and replaced pipeline verified" in output
+    for fps in (5, 2):
+        proof, = (line for line in output.splitlines() if line.startswith(f"background fps={fps} hidden_ms="))
+        assert proof.endswith(" restored"), proof
     assert "armed=False: 0 owner-only exports, 0 responses" in output
     assert "armed=True: 2 owner-only exports, 4 responses" in output
   '';

@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 use std::{env, io};
 
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
+use wayland_client::Proxy;
 use wayland_client::backend::WaylandError;
 use yambaru_harness::XdgClient;
 
@@ -14,7 +15,9 @@ use self::input::{Batch, Input, Mode, Request};
 use self::trace::{Client, Event, Trace};
 
 mod drag;
+mod gesture;
 mod input;
+mod provider;
 mod trace;
 
 struct Peer {
@@ -24,14 +27,24 @@ struct Peer {
 }
 
 impl Peer {
-    fn map(socket: &Path, client: Client, trace: &mut Trace) -> io::Result<Self> {
+    fn map(socket: &Path, client: Client, mode: Probe, trace: &mut Trace) -> io::Result<Self> {
         let title = match client {
             Client::A => "A",
             Client::B => "B",
         };
         let mut xdg = XdgClient::connect(socket, title)?;
-        let mut input = Input::new(client);
-        let (drag, initial) = Drag::bind(client, &mut xdg, &mut input, trace)?;
+        if mode == Probe::Devices {
+            let available = xdg.input_method_advertised();
+            trace.emit(client, Event::InputMethodManager { available })?;
+            if available {
+                return Err(io::Error::other(
+                    "private input method exposed to ordinary XDG client",
+                ));
+            }
+        }
+        let mut input = Input::new(client, mode == Probe::Devices);
+        let (drag, initial) =
+            Drag::bind(client, &mut xdg, &mut input, mode == Probe::Gestures, trace)?;
         let mut peer = Self { xdg, input, drag };
         peer.apply(initial, trace)?;
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -41,6 +54,18 @@ impl Peer {
             let events = peer.xdg.dispatch_until(deadline)?;
             let batch = peer.input.handle(events, trace)?;
             peer.apply(batch, trace)?;
+        }
+        if mode == Probe::Devices {
+            let pointer = peer
+                .xdg
+                .pointer()
+                .ok_or_else(|| io::Error::other("missing wl_pointer"))?;
+            trace.emit(
+                client,
+                Event::PointerVersion {
+                    version: pointer.version(),
+                },
+            )?;
         }
         Ok(peer)
     }
@@ -161,40 +186,72 @@ impl Pair {
                     }
                 }
             }
-            if commands {
-                let mut chunk = [0; 64];
-                let n = rustix::io::read(&stdin, &mut chunk)?;
-                if n == 0 {
-                    return Err(io::Error::other("driver closed stdin before quit"));
-                }
-                for &byte in &chunk[..n] {
-                    if byte == b'\n' {
-                        if !self.command(&line)? {
-                            return Ok(());
-                        }
-                        line.clear();
-                    } else if line.len() < 32 {
-                        line.push(byte);
-                    } else {
-                        return Err(io::Error::other("oversized native client command"));
-                    }
-                }
+            if commands && !read_commands(&stdin, &mut line, |cmd| self.command(cmd))? {
+                return Ok(());
             }
         }
     }
 }
 
+fn read_commands(
+    stdin: &io::Stdin,
+    line: &mut Vec<u8>,
+    mut handle: impl FnMut(&[u8]) -> io::Result<bool>,
+) -> io::Result<bool> {
+    let mut chunk = [0; 64];
+    let n = rustix::io::read(stdin, &mut chunk)?;
+    if n == 0 {
+        return Err(io::Error::other("driver closed stdin before quit"));
+    }
+    for &byte in &chunk[..n] {
+        if byte == b'\n' {
+            if !handle(line)? {
+                return Ok(false);
+            }
+            line.clear();
+        } else if line.len() < 32 {
+            line.push(byte);
+        } else {
+            return Err(io::Error::other("oversized native client command"));
+        }
+    }
+    Ok(true)
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Probe {
+    Pair,
+    Gestures,
+    Devices,
+}
+
 fn main() -> io::Result<()> {
     let mut args = env::args_os().skip(1);
-    let usage = || io::Error::other("usage: yambaru-native-clients /absolute/socket");
+    let usage = || {
+        io::Error::other(
+            "usage: yambaru-native-clients /absolute/socket [--gestures|--devices] | --provider",
+        )
+    };
     let socket = args.next().ok_or_else(usage)?;
+    if socket == "--provider" {
+        if args.next().is_some() {
+            return Err(usage());
+        }
+        return provider::run();
+    }
     let socket = Path::new(&socket);
+    let mode = match args.next() {
+        None => Probe::Pair,
+        Some(arg) if arg == "--gestures" => Probe::Gestures,
+        Some(arg) if arg == "--devices" => Probe::Devices,
+        _ => return Err(usage()),
+    };
     if !socket.is_absolute() || args.next().is_some() {
         return Err(usage());
     }
     let mut trace = Trace::default();
-    let mut a = Peer::map(socket, Client::A, &mut trace)?;
-    let b = Peer::map(socket, Client::B, &mut trace)?;
+    let mut a = Peer::map(socket, Client::A, mode, &mut trace)?;
+    let b = Peer::map(socket, Client::B, mode, &mut trace)?;
     a.dispatch(true, &mut trace)?;
     trace.emit(None, Event::Ready)?;
     Pair { a, b, trace }.run()

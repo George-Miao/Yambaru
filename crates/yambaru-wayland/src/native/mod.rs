@@ -3,7 +3,9 @@
 mod devices;
 mod events;
 mod pad;
+mod pointer;
 mod seat;
+mod switches;
 #[cfg(test)]
 mod tests;
 
@@ -15,23 +17,49 @@ use std::rc::Rc;
 use std::task::{Context, Poll};
 
 use compio::runtime::fd::PollFd;
+#[cfg(test)]
+pub(crate) use devices::with_release;
 use devices::{Binding, Change, Nodes, Restricted};
+pub use devices::{Release, Sources};
 use input::event::{DeviceEvent, EventTrait};
-use input::{Device, Event as InputEvent, Libinput};
-use pad::Touchpad;
+use input::{Device, DeviceCapability, Event as InputEvent, Libinput};
 pub use pad::{Acceleration, Config, Pad, Profile, ResolutionSource};
+use pointer::Pointer;
+pub use pointer::{Mouse, MouseProfile, Setting};
 use rustix::time::{ClockId, clock_gettime};
+pub(crate) use seat::FingerScroll;
 use seat::Seat;
 pub use seat::{Event, Gesture, Owner, Phase, Stats};
+pub use switches::Switches;
 
 use crate::TrackpadError;
 
 const BATCH: usize = 16;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Queue {
+    Pending,
+    Drained,
+}
+
+impl Queue {
+    fn drain(mut next: impl FnMut() -> Option<()>) -> Self {
+        for _ in 0..BATCH {
+            if next().is_none() {
+                return Self::Drained;
+            }
+        }
+        // An extra turn for an exact batch is cheaper than peeking beyond
+        // the cap. The fd need not be readable on that turn.
+        Self::Pending
+    }
+}
+
 struct Connection {
     binding: Binding,
     device: Device,
-    pad: Option<Touchpad>,
+    pointer: Pointer,
+    switches: Switches,
 }
 
 /// Owns the context and the only registration for its readiness descriptor.
@@ -42,7 +70,7 @@ pub struct Input {
     nodes: Rc<RefCell<Nodes>>,
     devices: Vec<Connection>,
     seat: Seat,
-    queued: bool,
+    queue: Queue,
     stale: bool,
 }
 
@@ -72,7 +100,7 @@ impl Input {
             nodes,
             devices: Vec::new(),
             seat: Seat::new(config),
-            queued: true,
+            queue: Queue::Pending,
             stale: false,
         })
     }
@@ -80,46 +108,68 @@ impl Input {
     pub fn poll_ready(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         match &self.ready {
             None => Poll::Pending,
-            Some(_) if self.queued => Poll::Ready(Ok(())),
+            Some(_) if self.queue == Queue::Pending => Poll::Ready(Ok(())),
             Some(fd) => fd.poll_read_ready(cx),
         }
     }
 
     /// Drain at most one batch. Configure additions already in the queue
     /// before letting libinput read the first motion from those devices.
-    pub fn dispatch(&mut self, mut emit: impl FnMut(Event)) -> io::Result<()> {
+    pub fn dispatch(&mut self, mut emit: impl FnMut(Event, Sources<'_>)) -> io::Result<()> {
+        self.dispatch_while(|event, sources| {
+            emit(event, sources);
+            true
+        })
+    }
+
+    // A seat transition ends delivery before translating the next event.
+    // Its owner will cancel the context, including unread kernel frames.
+    pub(crate) fn dispatch_while(
+        &mut self,
+        mut emit: impl FnMut(Event, Sources<'_>) -> bool,
+    ) -> io::Result<()> {
         if self.ready.is_none() {
             return Ok(());
         }
-        if !self.queued {
+        if self.queue == Queue::Drained {
             self.context.dispatch()?;
         }
-        for _ in 0..BATCH {
-            let Some(event) = self.context.next() else {
-                self.queued = false;
-                if self.stale {
-                    self.context
-                        .resume()
-                        .map_err(|()| io::Error::other("libinput resume failed"))?;
-                    self.stale = false;
-                    self.queued = true;
-                } else {
-                    self.reconcile(&mut emit);
-                }
-                return Ok(());
-            };
+        let mut keep = true;
+        self.queue = Queue::drain(|| {
+            let event = self.context.next()?;
             if !self.stale {
-                self.process(event, &mut emit);
-                self.apply_deferred();
+                self.process(event, &mut |event, sources| keep &= emit(event, sources));
+            }
+            keep.then_some(())
+        });
+        if !keep {
+            self.queue = Queue::Pending;
+        }
+        if self.queue == Queue::Pending {
+            return Ok(());
+        }
+        if self.stale {
+            self.seat.settle();
+            self.context
+                .resume()
+                .map_err(|()| io::Error::other("libinput resume failed"))?;
+            self.stale = false;
+            self.queue = Queue::Pending;
+        } else {
+            self.reconcile(&mut |event, sources| {
+                emit(event, sources);
+            });
+            // Libinput inverts wheel values at enqueue time. Readback must
+            // still describe those values when the last frame is translated.
+            // Reopening a pointer can itself have queued more work.
+            if self.queue == Queue::Drained && self.seat.settle() {
+                self.configure();
             }
         }
-        // The fd is no longer necessarily readable. One extra turn when
-        // exactly BATCH events arrived is cheaper than peeking past the cap.
-        self.queued = true;
         Ok(())
     }
 
-    fn reconcile(&mut self, emit: &mut impl FnMut(Event)) {
+    fn reconcile(&mut self, emit: &mut impl FnMut(Event, Sources<'_>)) {
         // A restricted close can mean temporary suspension. Only reconcile
         // once every event in this dispatch has reached its queue position.
         let mut nodes = self.nodes.borrow_mut();
@@ -129,28 +179,32 @@ impl Input {
         for connection in &mut self.devices {
             let Some(change) = connection
                 .binding
-                .reconcile(&nodes, connection.device.sysname())
+                .reconcile(&mut nodes, connection.device.sysname())
             else {
                 continue;
             };
-            self.seat.cancel(connection.binding.id, now_us(), emit);
-            if let (Change::Resumed(hardware), Some(pad)) = (change, &mut connection.pad) {
-                pad.resume(&mut connection.device, hardware, &self.seat);
-                self.queued = true;
+            self.seat
+                .cancel(connection.binding.id, now_us(), &mut |event| {
+                    emit(event, Sources::new(&nodes));
+                });
+            if let Change::Resumed(hardware) = change {
+                connection
+                    .pointer
+                    .resume(&mut connection.device, hardware, &self.seat);
+                self.queue = Queue::Pending;
             }
         }
         nodes.finish();
-        drop(nodes);
-        self.apply_deferred();
     }
 
-    fn process(&mut self, event: InputEvent, emit: &mut impl FnMut(Event)) {
+    fn process(&mut self, event: InputEvent, emit: &mut impl FnMut(Event, Sources<'_>)) {
         let mut device = event.device();
         if matches!(event, InputEvent::Device(DeviceEvent::Added(_))) {
             let bound = self.nodes.borrow_mut().bind(device.sysname());
             if let Some((binding, hardware)) = bound {
                 self.devices.push(Connection {
-                    pad: Touchpad::add(&mut device, binding.id, hardware, &self.seat),
+                    pointer: Pointer::add(&mut device, binding.id, hardware, &self.seat),
+                    switches: Switches::probe(&device),
                     binding,
                     device,
                 });
@@ -161,19 +215,72 @@ impl Input {
             return;
         };
         if matches!(event, InputEvent::Device(DeviceEvent::Removed(_))) {
-            self.seat
-                .cancel(self.devices.swap_remove(index).binding.id, now_us(), emit);
+            let binding = self.devices.swap_remove(index).binding;
+            binding.retire(&mut self.nodes.borrow_mut());
+            self.seat.cancel(binding.id, now_us(), &mut |event| {
+                emit(event, Sources::new(&self.nodes.borrow()));
+            });
         } else if let Some(event) =
             self.devices[index].translate(&mut self.seat, event, &self.nodes)
         {
-            emit(event);
+            let nodes = self.nodes.borrow();
+            let sources = self.devices[index].binding.sources(&nodes, &event);
+            emit(event, sources);
         }
     }
 
     pub fn pads(&self) -> impl Iterator<Item = &Pad> {
         self.devices
             .iter()
-            .filter_map(|device| device.pad.as_ref().map(|pad| &pad.status))
+            .filter_map(|device| match &device.pointer {
+                Pointer::Pad(pad) => Some(&pad.status),
+                _ => None,
+            })
+    }
+
+    pub fn mice(&self) -> impl Iterator<Item = &Mouse> {
+        self.devices
+            .iter()
+            .filter_map(|device| match &device.pointer {
+                Pointer::Mouse(mouse) => Some(mouse),
+                _ => None,
+            })
+    }
+
+    pub fn switches(&self) -> Switches {
+        // A restricted reopen retains the libinput device and its logical
+        // switches. Seat suspension and removal discard the connection.
+        Switches::aggregate(
+            self.devices
+                .iter()
+                .filter(|d| d.binding.active())
+                .map(|d| d.switches),
+        )
+    }
+
+    /// True only after draining and reconciling the complete libinput queue.
+    pub fn drained(&self) -> bool {
+        self.queue == Queue::Drained
+    }
+
+    /// Revalidate a pending command against the original restricted opens.
+    pub fn live(&self, release: Release) -> bool {
+        self.ready.is_some() && !self.stale && self.nodes.borrow().live(release)
+    }
+
+    /// Admitted keyboard-capable connections, without device identities.
+    pub fn keyboard_sources(&self) -> usize {
+        self.devices
+            .iter()
+            .filter(|connection| {
+                connection.binding.active()
+                    && connection.device.has_capability(DeviceCapability::Keyboard)
+            })
+            .count()
+    }
+
+    pub(crate) fn measure(&mut self, enabled: bool) {
+        self.seat.measure(enabled);
     }
 
     pub fn stats(&self) -> Stats {
@@ -191,23 +298,19 @@ impl Input {
     /// Keep the last validated request. A grab observes one profile from
     /// press through release; a gesture keeps its owner through cancellation.
     pub fn reload(&mut self, config: Config) -> Result<(), TrackpadError> {
-        self.seat.reload(config)?;
+        self.seat.reload(config, self.queue)?;
         self.configure();
         Ok(())
     }
 
     fn configure(&mut self) {
         for device in &mut self.devices {
-            if let Some(pad) = &mut device.pad {
-                pad.reload(&mut device.device, &self.seat);
-            }
+            device.pointer.reload(&mut device.device, &self.seat);
         }
-        self.queued = true;
-    }
-
-    fn apply_deferred(&mut self) {
-        if self.seat.settle() {
-            self.configure();
+        // A report-only update during a grab must not postpone reading
+        // the kernel frames that end it. Setters can queue new events.
+        if self.seat.pending.is_none() {
+            self.queue = Queue::Pending;
         }
     }
 
@@ -222,7 +325,7 @@ impl Input {
         self.seat.settle();
         self.context.suspend();
         self.stale = true;
-        self.queued = true;
+        self.queue = Queue::Pending;
     }
 
     /// Call before acknowledging seat disable. No live device or Compio

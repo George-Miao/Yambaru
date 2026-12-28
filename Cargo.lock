@@ -1890,6 +1890,7 @@ checksum = "6e9567599ef23e09b8dad6e429e5738d4509dfc46b3b21f32841a304d16b29c8"
 dependencies = [
  "bitflags",
  "wayland-backend",
+ "wayland-client",
  "wayland-protocols",
  "wayland-scanner",
  "wayland-server",
@@ -1903,6 +1904,7 @@ checksum = "eb04e52f7836d7c7976c78ca0250d61e33873c34156a2a1fc9474828ec268234"
 dependencies = [
  "bitflags",
  "wayland-backend",
+ "wayland-client",
  "wayland-protocols",
  "wayland-scanner",
  "wayland-server",
@@ -2137,6 +2139,7 @@ dependencies = [
  "toml",
  "udev",
  "wayland-client",
+ "yambaru-core",
  "yambaru-ipc",
  "yambaru-kms",
  "yambaru-render",
@@ -2154,9 +2157,14 @@ dependencies = [
 name = "yambaru-color-tests"
 version = "0.1.0"
 dependencies = [
+ "tempfile",
  "yambaru-color",
  "yambaru-render",
 ]
+
+[[package]]
+name = "yambaru-core"
+version = "0.1.0"
 
 [[package]]
 name = "yambaru-harness"
@@ -2166,10 +2174,14 @@ dependencies = [
  "fastrand",
  "rustix",
  "serde_json",
+ "smithay",
  "tempfile",
  "wayland-client",
  "wayland-protocols",
+ "wayland-protocols-misc",
+ "wayland-protocols-wlr",
  "yambaru",
+ "yambaru-core",
  "yambaru-wayland",
 ]
 
@@ -2208,6 +2220,7 @@ dependencies = [
  "serde",
  "serde_json",
  "wayland-client",
+ "wayland-protocols",
  "yambaru-harness",
 ]
 
@@ -2229,6 +2242,7 @@ name = "yambaru-render-tests"
 version = "0.1.0"
 dependencies = [
  "async-channel",
+ "compio",
  "libc",
  "rustix",
  "tempfile",
@@ -2236,7 +2250,9 @@ dependencies = [
  "wayland-protocols",
  "yambaru",
  "yambaru-color",
+ "yambaru-core",
  "yambaru-harness",
+ "yambaru-ipc",
  "yambaru-render",
  "yambaru-wayland",
 ]
@@ -2255,8 +2271,10 @@ dependencies = [
  "tempfile",
  "wayland-client",
  "wayland-protocols",
+ "wayland-protocols-wlr",
  "wayland-server",
  "yambaru-color",
+ "yambaru-core",
  "yambaru-kms",
  "yambaru-render",
 ]

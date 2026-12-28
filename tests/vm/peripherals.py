@@ -1,0 +1,481 @@
+"""Root drives guest devices; observe the pilot-owned seat over Wayland and yam."""
+
+import json
+import os
+from contextlib import ExitStack, contextmanager
+from struct import pack
+from subprocess import run
+
+from evdev import UInput, ecodes as e
+
+from devices import KEYBOARD, MOUSE, check_udev
+from native import controls, idle, key
+from navigation import center_y
+from pad import open_pad
+from session import (
+    RUNTIME, clients, diagnostic, pilot, presented, reload_profile, seat,
+    single_head, snapshot, start,
+)
+
+
+WHEEL = {**MOUSE, e.EV_REL: [*MOUSE[e.EV_REL], e.REL_WHEEL_HI_RES]}
+POINTER = "Yambaru USB Mouse"
+PROVIDER = RUNTIME / "provider.jsonl"
+STANDARD = """
+[touchpad]
+disable_while_typing = false
+natural_scroll = false
+[mouse]
+natural_scroll = false
+left_handed = false
+"""
+REVERSED = STANDARD + """
+[pads."Yambaru Touchpad"]
+disable_while_typing = false
+natural_scroll = true
+[mice."Yambaru USB Mouse"]
+natural_scroll = true
+left_handed = true
+"""
+TYPING = REVERSED.replace("disable_while_typing = false", "disable_while_typing = true")
+KEYS = """
+[keyboard]
+layouts = ["us", "de"]
+repeat_delay_ms = 350
+repeat_rate_hz = 31
+[[keyboard.bindings]]
+code = 33
+trigger = "release"
+action = "next-layout"
+"""
+
+
+@contextmanager
+def device(caps, name, bus, *tags):
+    run(["udevadm", "settle", "--timeout=10"], check=True)
+    with UInput(caps, name=name, bustype=bus) as dev:
+        node = dev.device.path
+        run(["udevadm", "wait", "--initialized=yes", "--timeout=10", node], check=True)
+        check_udev(node, *tags)
+        yield dev
+
+
+def internal_keyboard():
+    return device(KEYBOARD, "Yambaru Internal Keyboard", e.BUS_I8042,
+                  "ID_INPUT_KEYBOARD=1", "ID_INTEGRATION=internal")
+
+
+def provider_sync():
+    offset = PROVIDER.stat().st_size
+    run(["sh", "-ec", 'echo sync > "$XDG_RUNTIME_DIR/provider.in"'],
+        timeout=5, check=True, **pilot())
+    diagnostic(offset, '"event":"synced"', PROVIDER)
+
+
+def admission(pair):
+    diagnostic(0, '"event":"ready"', PROVIDER)
+    events = [json.loads(line) for line in PROVIDER.read_text().splitlines()]
+    print("provider", events)
+    private, = [ev for ev in events if ev["event"] == "input_method_manager"]
+    assert private["available"] is True
+    assert sorted((ev["client"], ev["available"]) for ev in
+                  pair.all("input_method_manager")) == [("A", False), ("B", False)]
+    assert {ev["client"] for ev in pair.all("frame")} == {"A", "B"}
+    assert sorted((ev["client"], ev["version"]) for ev in pair.all("pointer_version")) == [
+        ("A", 9), ("B", 9)]
+    assert {(ev["client"], ev["rate"], ev["delay"]) for ev in pair.all("repeat_info")} == {
+        ("A", 25, 400), ("B", 25, 400)}
+    provider_sync()
+
+
+def preferences(state, reverse, dwt, *, pending=False):
+    pad, = state["pads"]
+    mouse, = [m for m in state["mice"] if m["name"] == POINTER]
+    for setting, expected in (
+        (pad["disable_while_typing"], dwt), (pad["natural_scroll"], reverse),
+        (mouse["natural_scroll"], reverse), (mouse["left_handed"], reverse),
+    ):
+        assert setting["effective"] is expected, setting
+        if not pending:
+            assert setting["requested"] is expected, setting
+    return pad["id"]
+
+
+def click(pair, mouse, logical):
+    for down in (True, False):
+        key(mouse, e.BTN_LEFT, down)
+        pair.wait("button", client="A", button=logical, pressed=down)
+    assert [(ev["button"], ev["pressed"]) for ev in pair.all("button")] == [
+        (logical, True), (logical, False)]
+
+
+def direction(pair, reverse):
+    # Pointer v9 attaches direction to the following same-axis value. Stops
+    # have no value and must not be used to infer a motion's direction.
+    expected = "inverted" if reverse else "identical"
+    for axis, metadata in zip(pair.all("axis"), pair.all("axis_relative_direction"), strict=True):
+        assert metadata["client"] == axis["client"] == "A"
+        assert metadata["axis"] == axis["axis"] == "vertical"
+        assert metadata["direction"] == expected and metadata["seq"] < axis["seq"], metadata
+
+
+def detent(pair, mouse, reverse):
+    pair.mode("observe")
+    mouse.write(e.EV_REL, e.REL_WHEEL_HI_RES, 120)
+    mouse.write(e.EV_REL, e.REL_WHEEL, 1)
+    mouse.syn()
+    wheel_sample(pair, reverse)
+
+
+def wheel_sample(pair, reverse=None):
+    pair.wait("axis_value120", client="A", axis="vertical")
+    pair.sync()
+    source = pair.one("axis_source", "A")
+    assert source["source"] == "wheel"
+    value = pair.one("axis_value120", "A")
+    wheel = pair.one("axis", "A")
+    frame = pair.one("axis_frame", "A")
+    assert max(source["seq"], value["seq"], wheel["seq"]) < frame["seq"]
+    assert not pair.all("axis_stop")
+    if reverse is None:
+        # The kernel may schedule libinput between the two reports. Only a
+        # negative detent here proves a queued pre-change sample after up.
+        up = pair.one("button", "A")
+        assert up["button"] == e.BTN_LEFT and not up["pressed"]
+        assert up["seq"] < min(source["seq"], value["seq"], wheel["seq"])
+        reverse = value["value120"] > 0
+        print("wheel following release:", "post-change" if reverse else "queued pre-change")
+    sign = 1 if reverse else -1
+    assert value["value120"] == 120 * sign and sign * wheel["value"] > 0
+    direction(pair, reverse)
+
+
+def scroll(pair, mouse, pad, reverse):
+    detent(pair, mouse, reverse)
+
+    pair.mode("observe")
+    for step in range(15):
+        pad.frame(2, y=900 + 32 * step)
+    pad.frame(0)
+    pair.wait("axis_stop", client="A", axis="vertical")
+    pair.sync()
+    axes = pair.all("axis")
+    sign = -1 if reverse else 1
+    assert axes and all(ev["client"] == "A" and ev["axis"] == "vertical"
+                        and sign * ev["value"] > 0 for ev in axes), axes
+    assert not pair.all("axis_value120")
+    direction(pair, reverse)
+    assert {ev["source"] for ev in pair.all("axis_source")} == {"finger"}
+    stop, = [ev for ev in pair.all("axis_stop") if ev["axis"] == "vertical"]
+    assert axes[-1]["seq"] < stop["seq"] < pair.all("axis_frame")[-1]["seq"]
+    assert not pair.all("button")
+    idle(seat())
+
+
+def hold_across_reload(pair, mouse, pad):
+    reload_profile(STANDARD)
+    identity = preferences(snapshot(), False, False)
+    scroll(pair, mouse, pad, False)
+    pair.mode("observe")
+    key(mouse, e.BTN_LEFT, True)
+    pair.wait("button", client="A", button=e.BTN_LEFT, pressed=True)
+    reload_profile(REVERSED)
+    reload_profile(REVERSED + "\n[keyboard]\nrepeat_rate_hz = 101\n", valid=False)
+    held = snapshot()
+    assert held["seat"]["grabbed"] and held["seat"]["buttons_down"] == 1
+    assert preferences(held, False, False, pending=True) == identity
+    return identity
+
+
+def resume(pair, mouse, pad, previous):
+    held = snapshot(lambda n: n["pads"])
+    assert preferences(held, False, False, pending=True) != previous
+    assert held["seat"]["grabbed"] and held["seat"]["buttons_down"] == 1
+    # libinput flushes wheels before buttons within one SYN_REPORT. Send two
+    # adjacent reports in one write(2), release first, then one detent.
+    pair.mode("observe")
+    reports = b"".join(pack("@llHHi", 0, 0, kind, code, value) for kind, code, value in (
+        (e.EV_KEY, e.BTN_LEFT, 0), (e.EV_SYN, e.SYN_REPORT, 0),
+        (e.EV_REL, e.REL_WHEEL_HI_RES, 120), (e.EV_REL, e.REL_WHEEL, 1),
+        (e.EV_SYN, e.SYN_REPORT, 0),
+    ))
+    written = os.write(mouse.fd, reports)
+    assert written == len(reports)
+    wheel_sample(pair)
+    state = snapshot(lambda n: n["pads"][0]["natural_scroll"]["effective"] is True)
+    preferences(state, True, False)
+    idle(state["seat"])
+    scroll(pair, mouse, pad, True)
+
+
+def stroke(pair, pad, mouse, *, suppressed):
+    # Follow every real pad trace with an external mouse move and click on
+    # the same libinput seat. Wait for both edges rather than for silence.
+    pair.mode("observe")
+    before = snapshot()
+    tiny = pad.tiny()
+    if not suppressed:
+        pair.wait("relative", client="A", time_us=tiny[-1])
+    mouse.write(e.EV_REL, e.REL_X, 8)
+    mouse.syn()
+    click(pair, mouse, e.BTN_RIGHT)
+    after = snapshot(lambda n: presented(n, single_head(before)["presented_frame"]))
+    pair.sync()
+    start, end = before["seat"], after["seat"]
+    delta = end["pad_motions"] - start["pad_motions"]
+    assert (delta == 0 if suppressed else delta > 0), (start, end)
+    assert end["motions"] - start["motions"] == delta + 1
+    assert len(pair.all("relative")) == delta + 1
+    assert end["keys_down"] == start["keys_down"] and end["buttons_down"] == 0
+    assert end["focus"] == start["focus"] and not end["grabbed"]
+    assert single_head(after)["workspace"] == single_head(before)["workspace"]
+
+
+def edges(pair, keyboard, code):
+    for down in (True, False):
+        key(keyboard, code, down)
+        pair.wait("key", client="A", key=code, pressed=down)
+
+
+def keys(pair):
+    return [(ev["client"], ev["key"], ev["pressed"]) for ev in pair.all("key")]
+
+
+def switch(pair, pad, mouse, internal, usb, field, code):
+    expected = {"lid_closed": None, "tablet_mode": None}
+
+    def observe(value):
+        expected[field] = value
+        state = snapshot(lambda n: n["switches"] == expected)
+        assert presented(state)
+        idle(state["seat"])
+
+    observe(None)
+    with device({e.EV_SW: [code]}, f"Yambaru {field}", e.BUS_HOST,
+                "ID_INPUT_SWITCH=1") as sensor:
+        observe(False)
+        edges(pair, internal, e.KEY_J)
+        for on in (True, False, True):
+            sensor.write(e.EV_SW, code, int(on))
+            sensor.syn()
+            observe(on)
+            stroke(pair, pad, mouse, suppressed=on)
+            keyboard_probe(pair, internal, usb, code, on)
+            observe(on)
+    # Active sensor removal is not OFF. The pinned libinput explicitly
+    # resumes the pad here, but a tablet-paired keyboard is only unpaired.
+    observe(None)
+    stroke(pair, pad, mouse, suppressed=False)
+    keyboard_probe(pair, internal, usb, code, None)
+    observe(None)
+
+
+def keyboard_probe(pair, internal, usb, code, on):
+    pair.mode("observe")
+    expect_internal = on is False or (code == e.SW_LID and on is None)
+    expected = []
+    if expect_internal:
+        edges(pair, internal, e.KEY_J)
+        expected.extend([("A", e.KEY_J, True), ("A", e.KEY_J, False)])
+    elif code == e.SW_TABLET_MODE:
+        # Don't send an internal key while the lid is closed: it can reopen it.
+        key(internal, e.KEY_J, True)
+        key(internal, e.KEY_J, False)
+    edges(pair, usb, e.KEY_G)
+    pair.sync()
+    assert keys(pair) == expected + [("A", e.KEY_G, True), ("A", e.KEY_G, False)]
+
+
+def typing(pair, pad, mouse, keyboard, suppressed):
+    key(keyboard, e.KEY_A, True)
+    pair.wait("key", client="A", key=e.KEY_A, pressed=True)
+    assert seat()["keys_down"] == 1
+    stroke(pair, pad, mouse, suppressed=suppressed)
+    key(keyboard, e.KEY_A, False)
+    pair.wait("key", client="A", key=e.KEY_A, pressed=False)
+    idle(seat())
+
+
+def duplicate_reload(pair, internal, usb):
+    pair.mode("observe")
+    key(internal, e.KEY_A, True)
+    pair.wait("key", client="A", key=e.KEY_A, pressed=True)
+    key(usb, e.KEY_A, True)
+    # A different key from this same keyboard proves its duplicate arrived.
+    edges(pair, usb, e.KEY_B)
+    assert seat()["keys_down"] == 1
+    reload_profile(KEYS)
+    reload_profile(KEYS.replace('"de"', '"not-a-layout"'), valid=False)
+    key(internal, e.KEY_A, False)
+    edges(pair, internal, e.KEY_C)
+    pair.sync()
+    assert seat()["keys_down"] == 1 and not pair.all("keymap")
+    assert keys(pair) == [("A", e.KEY_A, True), ("A", e.KEY_B, True),
+                          ("A", e.KEY_B, False), ("A", e.KEY_C, True),
+                          ("A", e.KEY_C, False)]
+    key(usb, e.KEY_A, False)
+    up = pair.wait("key", client="A", key=e.KEY_A, pressed=False)
+    state = snapshot(lambda n: n["keyboard"]["repeat_rate_hz"] == 31)
+    assert state["keyboard"]["repeat_delay_ms"] == 350
+    assert state["keyboard"]["group"] == 0
+    mouse, = [m for m in state["mice"] if m["name"] == POINTER]
+    for field in ("natural_scroll", "left_handed"):
+        assert mouse[field] == {"requested": None, "effective": False}, mouse
+    idle(state["seat"])
+    pair.sync()
+    assert len(keys(pair)) == 6
+    assert {ev["client"] for ev in pair.all("keymap")} == {"A", "B"}
+    assert all(ev["seq"] > up["seq"] for ev in pair.all("keymap") if ev["client"] == "A")
+    assert {(ev["client"], ev["rate"], ev["delay"]) for ev in pair.all("repeat_info")} == {
+        ("A", 31, 350), ("B", 31, 350)}
+
+
+def hold_duplicates(pair, internal, usb):
+    pair.mode("observe")
+    # First prove this exact release binding can advance the layout.
+    key(internal, e.KEY_F, True)
+    seat(lambda s: s["keys_down"] == 1)
+    assert snapshot()["keyboard"]["group"] == 0
+    key(internal, e.KEY_F, False)
+    pair.wait("modifiers", client="A", group=1)
+    assert snapshot()["keyboard"]["group"] == 1
+    assert not pair.all("key")
+    key(internal, e.KEY_F, True)
+    key(internal, e.KEY_A, True)
+    key(internal, e.KEY_D, True)
+    pair.wait("key", client="A", key=e.KEY_D, pressed=True)
+    key(usb, e.KEY_F, True)
+    key(usb, e.KEY_A, True)
+    edges(pair, usb, e.KEY_B)
+    assert seat()["keys_down"] == 3
+    return snapshot()["keyboard"]["sources"]
+
+
+def removed(sources):
+    # Key ups can precede DEVICE_REMOVED. Don't use an absent client event
+    # or an empty held set as proof that a deferred action was cancelled.
+    return snapshot(lambda n: n["keyboard"]["sources"] == sources - 1
+                    and n["seat"]["keys_down"] == 0 and n["keyboard"]["settled"])
+
+
+def revoke(pair, usb, sources):
+    # D is unique to the disconnected origin. Its up witnesses teardown in
+    # progress while the other two logical keys are still down on USB.
+    pair.wait("key", client="A", key=e.KEY_D, pressed=False)
+    assert seat()["keys_down"] == 2
+    assert snapshot()["keyboard"]["group"] == 1
+    key(usb, e.KEY_F, False)
+    key(usb, e.KEY_A, False)
+    pair.wait("key", client="A", key=e.KEY_A, pressed=False)
+    state = removed(sources)
+    pair.sync()
+    assert keys(pair) == [("A", e.KEY_A, True), ("A", e.KEY_D, True),
+                          ("A", e.KEY_B, True), ("A", e.KEY_B, False),
+                          ("A", e.KEY_D, False), ("A", e.KEY_A, False)]
+    idle(state["seat"])
+    assert state["keyboard"]["group"] == 1
+    assert all(ev["group"] == 1 for ev in pair.all("modifiers"))
+
+
+def release_controls(pair, usb, *, adjacent):
+    # Idle needs no further input. In the adjacent case a single physical
+    # report must switch layouts before its layout-dependent Y/Z key.
+    for before, after in ((1, 0), (0, 1)):
+        pair.mode("observe")
+        key(usb, e.KEY_F, True)
+        seat(lambda s: s["keys_down"] == 1)
+        assert snapshot()["keyboard"]["group"] == before
+        if adjacent:
+            usb.write(e.EV_KEY, e.KEY_F, 0)
+            usb.write(e.EV_KEY, e.KEY_Y, 1)
+            usb.syn()
+        else:
+            key(usb, e.KEY_F, False)
+        changed = pair.wait("modifiers", client="A", group=after)
+        if adjacent:
+            down = pair.wait("key", client="A", key=e.KEY_Y, pressed=True)
+            assert changed["seq"] < down["seq"]
+            key(usb, e.KEY_Y, False)
+            pair.wait("key", client="A", key=e.KEY_Y, pressed=False)
+        pair.sync()
+        expected = [("A", e.KEY_Y, True), ("A", e.KEY_Y, False)] if adjacent else []
+        assert keys(pair) == expected
+        state = snapshot()
+        assert state["keyboard"]["group"] == after and state["keyboard"]["settled"]
+        idle(state["seat"])
+
+
+def hold_sole_origin(pair, usb):
+    pair.mode("observe")
+    key(usb, e.KEY_F, True)
+    key(usb, e.KEY_D, True)
+    pair.wait("key", client="A", key=e.KEY_D, pressed=True)
+    held = snapshot()
+    assert held["seat"]["keys_down"] == 2 and held["keyboard"]["group"] == 1
+    assert keys(pair) == [("A", e.KEY_D, True)]
+    return held["keyboard"]["sources"]
+
+
+def revoke_sole_origin(pair, sources):
+    pair.wait("key", client="A", key=e.KEY_D, pressed=False)
+    state = removed(sources)
+    pair.sync()
+    assert keys(pair) == [("A", e.KEY_D, True), ("A", e.KEY_D, False)]
+    assert not pair.all("keyboard_leave")
+    assert all(ev["group"] == 1 for ev in pair.all("modifiers"))
+    assert state["keyboard"]["group"] == 1
+    idle(state["seat"])
+
+
+def main():
+    with ExitStack() as session, ExitStack() as keyboard:
+        usb = keyboard.enter_context(device(
+            KEYBOARD, "Yambaru USB Keyboard", e.BUS_USB, "ID_INPUT_KEYBOARD=1",
+            "ID_INTEGRATION=external",
+        ))
+        mouse = session.enter_context(device(WHEEL, POINTER, e.BUS_USB, "ID_INPUT_MOUSE=1"))
+        # Both keyboards exist before the initial udev enumeration. Keep the
+        # clients and replacement pad alive across removal of the origin.
+        with internal_keyboard() as internal:
+            with open_pad() as pad:
+                frame = start(export=False)
+                pair = session.enter_context(clients(devices=True))
+                admission(pair)
+                snapshot(lambda n: presented(n, frame))
+                center_y(mouse)
+                controls(pair, mouse)
+                identity = hold_across_reload(pair, mouse, pad)
+            snapshot(lambda n: not n["pads"])
+            pad = session.enter_context(open_pad())
+            resume(pair, mouse, pad, identity)
+            switch(pair, pad, mouse, internal, usb, "tablet_mode", e.SW_TABLET_MODE)
+        # Replug only the internal keyboard. Its udev init precedes the lid
+        # probe, which requires the new keyboard's own positive edges.
+        with internal_keyboard() as internal:
+            switch(pair, pad, mouse, internal, usb, "lid_closed", e.SW_LID)
+            # A held typing key refreshes DWT. Exercise suppression last so
+            # the libinput timeout tail cannot mask an unsuppressed control.
+            typing(pair, pad, mouse, internal, False)
+            reload_profile(TYPING)
+            preferences(snapshot(), True, True)
+            typing(pair, pad, mouse, usb, False)
+            typing(pair, pad, mouse, internal, True)
+            duplicate_reload(pair, internal, usb)
+            detent(pair, mouse, False)
+            pair.mode("observe")
+            click(pair, mouse, e.BTN_LEFT)
+            sources = hold_duplicates(pair, internal, usb)
+        revoke(pair, usb, sources)
+        release_controls(pair, usb, adjacent=False)
+        release_controls(pair, usb, adjacent=True)
+        sources = hold_sole_origin(pair, usb)
+        keyboard.close()
+        revoke_sole_origin(pair, sources)
+        provider_sync()
+        run(["sh", "-ec", 'echo quit > "$XDG_RUNTIME_DIR/provider.in"'],
+            timeout=5, check=True, **pilot())
+        idle(seat())
+
+
+if __name__ == "__main__":
+    main()

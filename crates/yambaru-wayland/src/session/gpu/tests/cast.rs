@@ -1,0 +1,326 @@
+use std::io::Write;
+use std::time::Duration;
+
+use compio::time::timeout_at;
+use yambaru_color::Kind;
+use yambaru_core::geometry::{Point, Rect, Size};
+use yambaru_kms::SignalPolicy;
+
+use super::{Session, TestInput, attach, export, pixel, wait, workspace};
+use crate::session::cast::tests::Portal;
+use crate::{GraphicsConfig, OutputConfig};
+
+const BLACK: [u8; 4] = [0, 0, 0, 255];
+const STAMP: Duration = Duration::new(19, 197_835_421);
+
+async fn receive(session: &mut Session, portal: &mut Portal) {
+    loop {
+        session.dispatch().unwrap();
+        if portal.read(session) {
+            return;
+        }
+        assert!(!portal.failed());
+        if let Some(at) = session.deadline() {
+            if let Ok(result) = timeout_at(at, session.ready()).await {
+                result.unwrap();
+            }
+        } else {
+            session.ready().await.unwrap();
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires isolated Lavapipe"]
+fn cast_needs_its_own_indicator_flip_and_does_not_consume_the_cli_export() {
+    workspace::render(1, async |session| {
+        session.input(TestInput::Motion(400., 280., 1));
+        workspace::settle(session).await;
+        let mut portal = Portal::new(session);
+        portal.start(session, 0, false);
+        portal.capture(session);
+        let stale = wait(session, 0).await;
+        assert!(!portal.read(session));
+        assert_eq!(portal.pixel(400, 280), [0; 4]);
+        portal.close(session);
+        assert_eq!(portal.pixel(400, 280), BLACK);
+        portal.start(session, 0, true);
+        portal.capture(session);
+        assert!(!session.flip(stale, Duration::from_secs(18), 2));
+
+        let fresh = wait(session, 0).await;
+        let [blue, green, red, _] = pixel(session, 0, 0, 240);
+        assert!(red > 220 && green < 32 && blue < 80);
+        assert!(!portal.read(session));
+        assert_eq!(portal.pixel(400, 280), [0; 4]);
+        assert!(session.flip(fresh, STAMP, 3));
+        assert_eq!(session.workspace_gpu_damage(0), Some([0, 0, 640, 480]));
+        session.fixture_export(0).unwrap();
+        export::ready(session).await;
+        let cli = session.take_export().unwrap().unwrap();
+        receive(session, &mut portal).await;
+        assert_eq!(portal.presented(), Some(STAMP));
+        assert!(portal.pixel(400, 280)[0] > 235);
+        assert_eq!(portal.pixel(0, 240), BLACK);
+        let offset = (280 * 640 + 400) * 4;
+        assert_eq!(&cli.bgra[offset..offset + 4], &portal.pixel(400, 280));
+        assert_eq!(&cli.bgra[240 * 640 * 4..][..4], &BLACK);
+        assert!(session.take_export().is_none());
+        assert_eq!(session.last_flip(0).unwrap().0, fresh);
+
+        session.input(TestInput::Motion(520., 280., 2));
+        let accepted = wait(session, 0).await;
+        portal.capture(session);
+        session.fixture_export(0).unwrap();
+        assert!(session.request_lock());
+        assert!(!session.flip(accepted, Duration::from_secs(20), 4));
+        assert!(!session.portal_attached());
+        assert_eq!(portal.pixel(520, 280), BLACK);
+        export::revoked(session);
+        let cover = wait(session, 0).await;
+        let (_, image) = session.resolved(0, Kind::Sdr).unwrap();
+        let (pixels, tail) = image.as_chunks::<4>();
+        assert!(tail.is_empty());
+        assert_eq!(pixels.len(), 640 * 480);
+        assert!(pixels.iter().all(|pixel| *pixel == BLACK));
+        assert!(session.flip(cover, Duration::from_secs(21), 5));
+        assert_eq!(portal.pixel(520, 280), BLACK);
+    });
+}
+
+async fn position(session: &mut Session) {
+    workspace::settle(session).await;
+    let output = session.workspace_output(0).unwrap();
+    let target = session
+        .workspace_scene()
+        .unwrap()
+        .views(output)
+        .next()
+        .unwrap()
+        .target;
+    session
+        .workspace_float(
+            target.placement,
+            Some(Rect {
+                origin: Point { x: 16, y: 16 },
+                size: Size::new(64, 64).unwrap(),
+            }),
+        )
+        .unwrap();
+    workspace::settle(session).await;
+}
+
+#[test]
+#[ignore = "requires isolated Lavapipe"]
+fn cast_masks_the_confirmed_application_before_resolve_and_honors_cursor_opt_out() {
+    workspace::render(1, async |session| {
+        session
+            .configure_graphics(GraphicsConfig {
+                private_apps: vec!["org.test.Private".into()],
+                ..GraphicsConfig::default()
+            })
+            .unwrap();
+        session.input(TestInput::Motion(540., 410., 1));
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(&[173; 16384]).unwrap();
+        let (conn, _queue, client, surface) = attach(session, &file);
+        let top = client.toplevel.as_ref().unwrap();
+        top.set_app_id("org.test.Private".into());
+        surface.commit();
+        conn.flush().unwrap();
+        position(session).await;
+        let mut portal = Portal::new(session);
+        portal.start(session, 0, false);
+        portal.capture(session);
+        let first = wait(session, 0).await;
+        assert_eq!(pixel(session, 0, 48, 48), [173, 173, 173, 255]);
+        assert!(pixel(session, 0, 540, 410)[0] > 235);
+        assert!(session.flip(first, STAMP, 2));
+        // Loosening the live metadata cannot retroactively authorize the
+        // protected texture. No later display submission has been flipped.
+        top.set_app_id("org.test.Public".into());
+        surface.commit();
+        conn.flush().unwrap();
+        // Simultaneous readbacks of the same receipt have different cursor
+        // permissions. Neither path can substitute its result for the other.
+        session.fixture_export(0).unwrap();
+        export::ready(session).await;
+        let cli = session.take_export().unwrap().unwrap();
+        assert!(cli.bgra[(410 * 640 + 540) * 4] > 235);
+        receive(session, &mut portal).await;
+        assert_eq!(portal.pixel(48, 48), BLACK);
+        assert_eq!(portal.pixel(540, 410), BLACK);
+        assert_eq!(portal.presented(), Some(STAMP));
+
+        session.input(TestInput::Motion(500., 410., 2));
+        workspace::settle(session).await;
+        portal.capture(session);
+        receive(session, &mut portal).await;
+        let public = portal.pixel(48, 48);
+        assert!(public[..3].iter().all(|value| (140..=210).contains(value)));
+        assert_eq!(portal.pixel(500, 410), BLACK);
+
+        // Conversely, restricting a live app must mask even the last
+        // confirmed public image while the new commit awaits its flip.
+        top.set_app_id("org.test.Private".into());
+        surface.commit();
+        conn.flush().unwrap();
+        portal.capture(session);
+        receive(session, &mut portal).await;
+        assert_eq!(portal.pixel(48, 48), BLACK);
+    });
+}
+
+async fn capture(session: &mut Session) -> Vec<u8> {
+    session.fixture_export(0).unwrap();
+    export::ready(session).await;
+    let image = session.take_export().unwrap().unwrap();
+    assert_eq!((image.width, image.height), (640, 480));
+    image.bgra
+}
+
+fn assert_wiped(portal: &Portal, pixels: &mut [u8]) {
+    portal.read_pixels(pixels);
+    let (pixels, tail) = pixels.as_chunks::<4>();
+    assert!(tail.is_empty());
+    assert!(pixels.iter().all(|pixel| *pixel == BLACK));
+}
+
+#[test]
+#[ignore = "requires isolated Lavapipe"]
+fn desktop_privacy_reload_requires_new_grants_and_fresh_permitted_flips() {
+    workspace::render_desktop(async |session| {
+        let protected = |ids: &[&str]| GraphicsConfig {
+            private_apps: ids.iter().map(|id| (*id).to_owned()).collect(),
+            ..GraphicsConfig::default()
+        };
+        let app = "org.test.Private";
+        let other = "org.test.Other";
+        let initial = session.privacy_revision();
+        session.input(TestInput::Motion(540., 410., 1));
+        workspace::settle(session).await;
+        // Independent permitted reference: the same cursor, no client at all.
+        let empty = capture(session).await;
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(&[173; 16384]).unwrap();
+        let (conn, _queue, client, surface) = attach(session, &file);
+        client.toplevel.as_ref().unwrap().set_app_id(app.into());
+        surface.commit();
+        conn.flush().unwrap();
+        position(session).await;
+
+        let mut old = Portal::new(session);
+        old.start(session, 0, true);
+        old.capture(session);
+        let first = wait(session, 0).await;
+        assert!(session.flip(first, STAMP, first.frame));
+        let public = capture(session).await;
+        receive(session, &mut old).await;
+        let mut pixels = vec![0; 640 * 480 * 4];
+        old.read_pixels(&mut pixels);
+        assert!(pixels == public);
+        // The capture target reserves 10% headroom. Neutral sRGB 173
+        // resolves to 165.72 codes before ordered rounding, unlike scanout.
+        let visible = old.pixel(48, 48);
+        assert_eq!(visible[3], 255);
+        assert!(visible[..3].iter().all(|v| (165..=166).contains(v)));
+
+        // Keep a second indicator flip, an uncollected CLI result and a
+        // writable SHM request backed by the prior public pixels outstanding.
+        session.input(TestInput::Motion(500., 410., 2));
+        let stale = wait(session, 0).await;
+        session.fixture_export(0).unwrap();
+        export::ready(session).await;
+        old.capture(session);
+        assert_eq!(old.pixel(48, 48), visible);
+        session
+            .configure_scene(protected(&[app, other]), None)
+            .unwrap();
+        let restricted = session.privacy_revision();
+        assert_ne!(restricted, initial);
+        assert!(!session.portal_attached());
+        export::revoked(session);
+        assert_wiped(&old, &mut pixels);
+        assert!(!session.flip(stale, Duration::from_secs(20), stale.frame));
+
+        session.input(TestInput::Motion(540., 410., 3));
+        let mut private = Portal::new(session);
+        private.start(session, 0, true);
+        private.capture(session);
+        let next = wait(session, 0).await;
+        assert_eq!(pixel(session, 0, 48, 48), [173, 173, 173, 255]);
+        // The previous confirmed desktop cannot be exported even while its
+        // replacement is already submitted. Neither grant can use this flip
+        // yet.
+        session.fixture_export(0).unwrap();
+        export::ready(session).await;
+        let Some(Err(error)) = session.take_export() else {
+            panic!("expected an interrupted pre-presentation capture");
+        };
+        assert!(matches!(
+            error.get_ref().and_then(|e| e.downcast_ref::<yambaru_render::Error>()),
+            Some(yambaru_render::Error::Io(e)) if e.kind() == std::io::ErrorKind::Interrupted
+        ));
+        assert!(!private.read(session));
+        let stamp = Duration::from_secs(21);
+        assert!(session.flip(next, stamp, next.frame));
+        assert_eq!(session.workspace_gpu_damage(0), Some([0, 0, 640, 480]));
+        session.fixture_export(0).unwrap();
+        export::ready(session).await;
+
+        // An equivalent set and then a rejected mixed update must preserve
+        // this exact receipt, grant and already completed export.
+        session
+            .configure_scene(protected(&[other, app, app]), None)
+            .unwrap();
+        let mut invalid = GraphicsConfig::default();
+        invalid.outputs.insert(
+            "Disconnected".into(),
+            OutputConfig {
+                mode: SignalPolicy::Hdr,
+                ..OutputConfig::default()
+            },
+        );
+        assert_eq!(
+            session.configure_scene(invalid, None).unwrap_err().kind(),
+            std::io::ErrorKind::Unsupported
+        );
+        assert_eq!(session.privacy_revision(), restricted);
+        assert!(session.take_export().unwrap().unwrap().bgra == empty);
+        receive(session, &mut private).await;
+        assert_eq!(private.presented(), Some(stamp));
+        assert_eq!(private.pixel(48, 48), BLACK);
+        assert!(private.pixel(540, 410)[0] > 235);
+        private.read_pixels(&mut pixels);
+        assert!(pixels == empty);
+        assert_wiped(&old, &mut pixels);
+        workspace::settle(session).await;
+        assert_eq!(session.last_flip(0).unwrap().0, next);
+
+        // Removing the rule is also a permission boundary. No client commit
+        // is needed, but the new grant must earn a new indicator presentation.
+        private.capture(session);
+        session.fixture_export(0).unwrap();
+        session
+            .configure_scene(GraphicsConfig::default(), None)
+            .unwrap();
+        assert_ne!(session.privacy_revision(), restricted);
+        assert_ne!(session.privacy_revision(), initial);
+        assert!(!session.portal_attached());
+        export::revoked(session);
+        assert_wiped(&private, &mut pixels);
+        let mut restored = Portal::new(session);
+        restored.start(session, 0, true);
+        restored.capture(session);
+        let fresh = wait(session, 0).await;
+        assert!(!restored.read(session));
+        let stamp = Duration::from_secs(22);
+        assert!(session.flip(fresh, stamp, fresh.frame));
+        assert!(capture(session).await == public);
+        receive(session, &mut restored).await;
+        assert_eq!(restored.presented(), Some(stamp));
+        restored.read_pixels(&mut pixels);
+        assert!(pixels == public);
+        assert_wiped(&private, &mut pixels);
+    });
+}

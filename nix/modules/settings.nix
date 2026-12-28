@@ -1,0 +1,293 @@
+{ lib }:
+let
+  inherit (lib) mkOption types;
+  inherit (types)
+    addCheck
+    attrsOf
+    enum
+    listOf
+    nullOr
+    ;
+  inherit (types.ints) between;
+
+  table = options: types.submodule { inherit options; };
+  optional =
+    type: description:
+    mkOption {
+      inherit description;
+      type = nullOr type;
+      default = null;
+    };
+  nonBlank = s: lib.trim s != "";
+  exact = s: s != "" && lib.trim s == s;
+  named = valid: type: addCheck (attrsOf type) (attrs: lib.all valid (builtins.attrNames attrs));
+
+  mouse = {
+    natural_scroll = optional types.bool "Scroll in the direction of finger movement.";
+    left_handed = optional types.bool "Swap the primary and secondary buttons.";
+  };
+  pad = table (
+    mouse
+    // {
+      drag = optional types.bool "Enable native three-finger drag.";
+      tap = optional types.bool "Tap to click.";
+      speed = optional (addCheck types.number (n: n >= -1 && n <= 1)) "Acceleration speed from -1 to 1.";
+      resolution_x = optional (between 1 4294967295) "Override both axes' resolution in counts per millimeter.";
+      disable_while_typing = optional types.bool "Suppress touchpad input while typing.";
+    }
+  );
+
+  scale = addCheck types.number (
+    n: n >= 1 && n <= 3 && (builtins.floor (n * 120 + 0.5)) / 120.0 == n
+  );
+  output = table {
+    mode = optional (enum [ "sdr" ]) "Output signal policy. The desktop supports SDR only.";
+    white_nits = optional (between 1 9090) "Reference white in nits.";
+    scale = optional scale "Logical scale from 1 to 3 in steps of 1/120.";
+  };
+
+  # Nix matches bytes. Spell out multibyte controls and boundary whitespace
+  # as whole UTF-8 sequences to match Rust's char::is_control and str::trim.
+  ruleSelector =
+    let
+      c1 = lib.concatMapStringsSep "|" (n: builtins.fromJSON ''"\u00${lib.toHexString n}"'') (
+        lib.range 128 159
+      );
+      space = builtins.fromJSON ''"( |\u00a0|\u1680|\u2000|\u2001|\u2002|\u2003|\u2004|\u2005|\u2006|\u2007|\u2008|\u2009|\u200a|\u2028|\u2029|\u202f|\u205f|\u3000)"'';
+      invalid = builtins.match ".*([[:cntrl:]]|${c1}).*|${space}.*|.*${space}";
+    in
+    addCheck types.str (s: s != "" && builtins.stringLength s <= 255 && invalid s == null);
+  rule = table {
+    app_id = mkOption {
+      type = ruleSelector;
+      description = "Exact case-sensitive app ID reported by the client, not a trusted identity.";
+    };
+    output = optional ruleSelector "Preferred connector name. If disconnected, use ordinary placement.";
+    workspace = optional (enum [
+      "new"
+    ]) "Use the trailing workspace, reusing an empty active workspace.";
+    floating = optional types.bool "Open the window floating instead of tiled.";
+  };
+
+  argv = addCheck (types.nonEmptyListOf types.str) (args: nonBlank (builtins.head args));
+  desktop = table {
+    rules = optional (listOf rule) ''
+      Initial placement for newly mapped independent windows, keyed by exact app ID.
+      Each of up to 64 rules must select an output, request a new workspace or enable
+      floating. An empty list clears rules from included profiles.
+    '';
+    autostart = optional (listOf argv) "Up to 32 ordinary commands to launch once at login, without shell expansion.";
+    shell = optional (listOf argv) ''
+      Up to eight trusted argument vectors to launch once at login with private
+      layer-shell access. Use absolute executables for panels and notification
+      daemons. Use autostart for ordinary applications. An empty list clears
+      commands from included profiles.
+    '';
+    idle_lock_seconds = optional (between 1 86400) "Idle time in seconds before locking. Omit to disable automatic locking.";
+    ipc_reload = optional types.bool ''
+      Allow any same-user client with access to the IPC socket, including
+      sandboxed status readers, to request a reload of the startup profile.
+      Disabled by default. Set false to override an included profile.
+      Changes require a new login. SIGHUP works independently.
+    '';
+    screencast = optional types.bool ''
+      Allow requests to share one monitor after confirmation. Disabled by
+      default. Changes require a new login. Use a portal-enabled system
+      installation and keep a stop-sharing shortcut in each keyboard layout.
+    '';
+    xwayland = optional types.bool ''
+      Enable on-demand X11 application support for this session. Disabled by
+      default. Changes require a new login. X11 applications share an X server
+      and are not isolated from each other.
+    '';
+  };
+  binding = table {
+    code = optional (between 1 767) "Physical evdev key code, instead of symbol.";
+    symbol = optional (addCheck types.str exact) "Level-zero XKB keysym, instead of code.";
+    modifiers = optional (listOf (enum [
+      "ctrl"
+      "alt"
+      "shift"
+      "super"
+    ])) "Required modifiers.";
+    trigger = optional (enum [
+      "press"
+      "release"
+      "repeat"
+    ]) "Key event that fires this binding.";
+    cooldown_ms = optional (between 0 60000) "Minimum interval between activations in milliseconds.";
+    action = mkOption {
+      type = enum [
+        "overview"
+        "focus-left"
+        "focus-right"
+        "focus-up"
+        "focus-down"
+        "next-layout"
+        "toggle-layout"
+        "previous-workspace"
+        "next-workspace"
+        "lock"
+        "stop-sharing"
+        "close"
+        "quit"
+        "spawn"
+      ];
+      description = "Desktop action to perform.";
+    };
+    command = optional argv "Argument vector required for spawn and forbidden otherwise.";
+  };
+  xkbName = types.strMatching "[a-zA-Z0-9_-]+";
+  keyboard = table {
+    rules = optional xkbName "XKB rules name.";
+    model = optional xkbName "XKB keyboard model.";
+    layouts = optional (listOf xkbName) "Up to four XKB layouts.";
+    variants = optional (listOf (types.strMatching "[a-zA-Z0-9_-]*")) "One variant per layout, with empty strings for defaults.";
+    options = optional (listOf (types.strMatching "[a-zA-Z0-9_-]+(:[a-zA-Z0-9_-]+)+")) "XKB options.";
+    memory = optional (enum [
+      "global"
+      "per-window"
+    ]) "How to remember the active keyboard layout.";
+    repeat_delay_ms = optional (between 1 5000) "Delay before key repeat in milliseconds.";
+    repeat_rate_hz = optional (between 0 100) "Key repeats per second, or zero to disable.";
+    caps_lock = optional types.bool "Initial Caps Lock state.";
+    num_lock = optional types.bool "Initial Num Lock state.";
+    bindings = optional (listOf binding) "Replace all desktop shortcuts. An empty list disables them.";
+  };
+
+  duration = optional (between 0 2000) "Transition duration in milliseconds; zero skips the transition.";
+  motion = table {
+    reduced = optional types.bool "Skip all window transitions.";
+    open_ms = duration;
+    move_ms = duration;
+    resize_ms = duration;
+    close_ms = duration;
+    settle_ms = duration;
+  };
+  byte = between 0 255;
+  window = table {
+    radius = optional byte "Corner radius in logical pixels.";
+    ring = optional byte "Focus ring width in logical pixels.";
+    shadow = optional byte "Shadow reach in logical pixels.";
+    opacity = optional (between 1 255) "Window opacity in 255ths.";
+    inactive_dim = optional byte "Inactive window dimming in 255ths.";
+    preview_dim = optional byte "Preview dimming in 255ths.";
+    backdrop_dim = optional byte "Backdrop dimming in 255ths.";
+    shadow_alpha = optional byte "Shadow opacity in 255ths.";
+    motion = optional motion "Window motion settings.";
+    background_fps = optional (named exact (between 1 30)) "Hidden-window frame limits by exact app ID.";
+  };
+  scene = table {
+    private_apps = optional (listOf (addCheck types.str exact)) "Exact protected application IDs.";
+    window = optional window "Window appearance, motion and hidden-window frame limits.";
+  };
+
+  # TOML has no null. Preserve explicit empty tables and lists, including bindings = [].
+  omitNulls =
+    value:
+    if builtins.isAttrs value then
+      lib.mapAttrs (_: omitNulls) (lib.filterAttrs (_: v: v != null) value)
+    else if builtins.isList value then
+      map omitNulls value
+    else
+      value;
+  checkBinding =
+    b:
+    assert lib.assertMsg (
+      (b ? code) != (b ? symbol)
+    ) "Yambaru bindings require exactly one of code or symbol.";
+    assert lib.assertMsg (
+      (b.action == "spawn") == (b ? command)
+    ) "Yambaru bindings must set command if and only if the action is spawn.";
+    assert lib.assertMsg (lib.allUnique (b.modifiers or [ ])) "Duplicate Yambaru shortcut modifier.";
+    assert lib.assertMsg (
+      !(lib.elem b.action [
+        "lock"
+        "stop-sharing"
+      ])
+      || (b.trigger or "press" == "press" && b.cooldown_ms or 0 == 0)
+    ) "Yambaru ${b.action} bindings require a key press and no cooldown.";
+    assert lib.assertMsg (
+      b.trigger or "press" != "repeat"
+      || !(lib.elem b.action [
+        "spawn"
+        "close"
+        "quit"
+      ])
+    ) "Yambaru cannot repeat spawn, close or quit.";
+    true;
+  check =
+    settings:
+    let
+      keys = settings.keyboard or { };
+      layouts = keys.layouts or [ ];
+      variants = keys.variants or [ ];
+      inheritedLayouts = settings ? include && !(keys ? layouts);
+      rules = settings.desktop.rules or [ ];
+    in
+    # Validate the combined lists, not individual module contributions.
+    assert lib.assertMsg (builtins.length rules <= 64) "Yambaru supports up to 64 placement rules.";
+    assert lib.assertMsg (lib.allUnique (
+      map (r: r.app_id) rules
+    )) "Duplicate Yambaru placement app ID.";
+    assert lib.assertMsg (lib.all (r: r ? output || r ? workspace || r.floating or false)
+      rules
+    ) "Each Yambaru placement rule must select an output, request a new workspace or enable floating.";
+    assert lib.assertMsg (
+      builtins.length (settings.desktop.autostart or [ ]) <= 32
+    ) "Yambaru supports up to 32 autostart commands.";
+    assert lib.assertMsg (
+      builtins.length (settings.desktop.shell or [ ]) <= 8
+    ) "Yambaru supports up to eight trusted shell commands.";
+    assert lib.assertMsg (builtins.length layouts <= 4) "Yambaru supports up to four keyboard layouts.";
+    assert lib.assertMsg (lib.allUnique (keys.options or [ ])) "Duplicate Yambaru XKB option.";
+    assert lib.assertMsg (
+      if inheritedLayouts then
+        builtins.length variants <= 4
+      else
+        variants == [ ] || builtins.length variants == builtins.length layouts
+    ) "Yambaru keyboard variants must align with layouts.";
+    assert lib.all checkBinding (keys.bindings or [ ]);
+    # The compositor checks reachability after loading includes and the XKB map.
+    assert lib.assertMsg (
+      !(settings.desktop.screencast or false)
+      || !(keys ? bindings)
+      || lib.any (binding: binding.action == "stop-sharing") keys.bindings
+    ) "Yambaru monitor sharing requires a stop-sharing shortcut when replacing the default bindings.";
+    settings;
+in
+mkOption {
+  description = "Version 1 desktop settings for yambaru/config.toml, or null to leave the file unmanaged.";
+  default = null;
+  apply =
+    settings:
+    if settings == null then
+      null
+    else
+      check (
+        omitNulls (if settings.include == [ ] then removeAttrs settings [ "include" ] else settings)
+      );
+  type = nullOr (table {
+    version = mkOption {
+      type = between 1 1;
+      default = 1;
+      description = "Configuration format version.";
+    };
+    include = mkOption {
+      type = listOf (addCheck types.str nonBlank);
+      default = [ ];
+      description = ''
+        Version 1 profiles to merge in order before these settings.
+        Relative paths resolve from the including file. Arrays replace earlier arrays.
+      '';
+    };
+    touchpad = optional pad "Default touchpad settings.";
+    pads = optional (named nonBlank pad) "Touchpad overrides by device path or name.";
+    mouse = optional (table mouse) "Default mouse settings.";
+    mice = optional (named nonBlank (table mouse)) "Mouse overrides by device path or name.";
+    outputs = optional (named exact output) "Output settings by exact connector name.";
+    keyboard = optional keyboard "Keyboard and shortcut settings.";
+    desktop = optional desktop "Desktop startup, idle lock and initial window placement settings.";
+    scene = optional scene "Desktop scene settings.";
+  });
+}

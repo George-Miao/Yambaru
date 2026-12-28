@@ -1,0 +1,407 @@
+use std::collections::BTreeSet;
+use std::rc::Rc;
+
+use super::{Desktop, Error, Membership, Subscription, Window, Workspace, label, remember};
+use crate::{Placement, WindowId, WorkspaceId};
+
+impl Workspace {
+    fn add(&mut self, window: WindowId) {
+        self.reasons
+            .entry(window)
+            .and_modify(|member| member.count += 1)
+            .or_insert_with(|| {
+                self.last_join = self
+                    .last_join
+                    .checked_add(1)
+                    .expect("workspace join serial exhausted");
+                self.order.push(window);
+                Membership {
+                    count: 1,
+                    joined: self.last_join,
+                }
+            });
+    }
+
+    fn remove_reason(&mut self, window: WindowId) -> bool {
+        let member = self.reasons.get_mut(&window).expect("matched placement");
+        member.count -= 1;
+        if member.count != 0 {
+            return false;
+        }
+        self.reasons.remove(&window);
+        true
+    }
+
+    fn forget(&mut self, window: WindowId) {
+        self.order.retain(|&id| id != window);
+        self.focus.retain(|&id| id != window);
+    }
+
+    fn remove(&mut self, window: WindowId) {
+        if self.remove_reason(window) {
+            self.forget(window);
+        }
+    }
+
+    fn allows(&self, id: WindowId, window: &Window) -> bool {
+        !window.minimized && !window.hidden && !self.hidden.contains(&id)
+    }
+}
+
+impl Desktop {
+    pub fn home(&self, window: WindowId) -> Option<WorkspaceId> {
+        Some(self.windows.get(&window)?.home)
+    }
+
+    /// Explicit shares in label order, independent of current subscribers.
+    pub fn tags(&self, window: WindowId) -> impl Iterator<Item = &str> {
+        self.windows
+            .get(&window)
+            .into_iter()
+            .flat_map(|window| window.tags.iter().map(AsRef::as_ref))
+    }
+
+    /// All current subscriptions in label order, including unmatched views.
+    pub fn subscriptions(
+        &self,
+        workspace: WorkspaceId,
+    ) -> impl Iterator<Item = (&str, Subscription)> {
+        self.subscription_keys(workspace)
+            .map(|(tag, mode)| (tag.as_ref(), mode))
+    }
+
+    /// Delayed presentation can retain a label without copying the string.
+    pub(crate) fn subscription_keys(
+        &self,
+        workspace: WorkspaceId,
+    ) -> impl Iterator<Item = (&Rc<str>, Subscription)> {
+        self.spaces
+            .get(&workspace)
+            .into_iter()
+            .flat_map(|space| space.subscriptions.iter().map(|(tag, &mode)| (tag, mode)))
+    }
+
+    /// Attention belongs to the live window, not to any one of its placements.
+    pub fn urgent(&self, id: WindowId) -> bool {
+        self.windows.get(&id).is_some_and(|window| window.urgent)
+    }
+
+    /// Record a request for attention. Only the seat adapter can confirm actual
+    /// keyboard focus and clear it; local workspace focus is not confirmation.
+    pub fn set_urgent(&mut self, id: WindowId, urgent: bool) -> Result<(), Error> {
+        self.window(id)?.urgent = urgent;
+        Ok(())
+    }
+
+    /// All placements, in insertion order, including suppressed references.
+    pub fn members(&self, workspace: WorkspaceId) -> impl Iterator<Item = WindowId> + '_ {
+        self.spaces
+            .get(&workspace)
+            .into_iter()
+            .flat_map(|space| space.order.iter().copied())
+    }
+
+    pub fn is_member(&self, placement: Placement) -> bool {
+        self.joined(placement).is_some()
+    }
+
+    /// Stable across suppression and overlapping membership reasons, unlike
+    /// leaving and rejoining the same workspace between two policy solves.
+    pub(crate) fn joined(&self, placement: Placement) -> Option<u64> {
+        let space = self.spaces.get(&placement.workspace)?;
+        Some(space.reasons.get(&placement.window)?.joined)
+    }
+
+    pub(crate) fn last_join(&self, workspace: WorkspaceId) -> u64 {
+        self.spaces[&workspace].last_join
+    }
+
+    /// Would this pair pass suppression if it were a member? Local hides can
+    /// outlive a tag match. This checks neither output visibility nor sleep.
+    pub(crate) fn allows(&self, p: Placement) -> bool {
+        let Some(space) = self.spaces.get(&p.workspace) else {
+            return false;
+        };
+        self.windows
+            .get(&p.window)
+            .is_some_and(|window| space.allows(p.window, window))
+    }
+
+    /// Local layout candidates, whether or not the workspace is on screen.
+    pub fn eligible(&self, workspace: WorkspaceId) -> impl Iterator<Item = WindowId> + '_ {
+        self.spaces.get(&workspace).into_iter().flat_map(|space| {
+            space
+                .order
+                .iter()
+                .copied()
+                .filter(|id| space.allows(*id, &self.windows[id]))
+        })
+    }
+
+    /// Candidates for presentation on active, awake outputs. A layout may
+    /// further clip a candidate out of the presented frame.
+    pub fn visible(&self) -> impl Iterator<Item = Placement> + '_ {
+        self.outputs()
+            .filter(|_| !self.sleeping())
+            .filter_map(|id| self.active(id))
+            .flat_map(|workspace| {
+                self.eligible(workspace)
+                    .map(move |window| Placement { window, workspace })
+            })
+    }
+
+    pub fn is_visible(&self, p: Placement) -> bool {
+        !self.sleeping()
+            && self.spaces.get(&p.workspace).is_some_and(|space| {
+                space.reasons.contains_key(&p.window)
+                    && space.output.and_then(|id| self.active(id)) == Some(p.workspace)
+            })
+            && self.allows(p)
+    }
+
+    pub fn open(&mut self, home: WorkspaceId) -> Result<WindowId, Error> {
+        self.window_ids.check()?;
+        self.consume_tail(home)?;
+        let id = self.window_ids.issue();
+        self.windows.insert(
+            id,
+            Window {
+                home,
+                tags: BTreeSet::new(),
+                minimized: false,
+                hidden: false,
+                urgent: false,
+            },
+        );
+        let space = self.spaces.get_mut(&home).expect("validated home");
+        space.homes += 1;
+        space.add(id);
+        Ok(id)
+    }
+
+    /// Move only the home contribution. Neither tags nor local hide decisions
+    /// follow it.
+    pub fn move_home(&mut self, window: WindowId, home: WorkspaceId) -> Result<(), Error> {
+        let old = self.window(window)?.home;
+        if old == home {
+            return Ok(());
+        }
+        self.consume_tail(home)?;
+        self.windows
+            .get_mut(&window)
+            .expect("validated window")
+            .home = home;
+        let from = self.spaces.get_mut(&old).expect("live home");
+        from.homes -= 1;
+        from.remove(window);
+        let to = self.spaces.get_mut(&home).expect("validated home");
+        to.homes += 1;
+        to.add(window);
+        self.prune(old);
+        Ok(())
+    }
+
+    /// Remove every reference, even local hides whose tag no longer matches.
+    pub fn close(&mut self, window: WindowId) -> Result<(), Error> {
+        let closed = self.windows.remove(&window).ok_or(Error::Window(window))?;
+        self.window_ids.release(window);
+        for tag in closed.tags {
+            self.tags
+                .get_mut(&tag)
+                .expect("indexed tag")
+                .windows
+                .remove(&window);
+            self.prune_tag(&tag);
+        }
+        for space in self.spaces.values_mut() {
+            space.hidden.remove(&window);
+            if space.reasons.remove(&window).is_some() {
+                space.forget(window);
+            }
+        }
+        self.spaces.get_mut(&closed.home).expect("live home").homes -= 1;
+        self.prune(closed.home);
+        Ok(())
+    }
+
+    fn tag(&mut self, name: &str) -> Rc<str> {
+        if let Some((key, _)) = self.tags.get_key_value(name) {
+            return Rc::clone(key);
+        }
+        let key = Rc::from(name);
+        self.tags.insert(Rc::clone(&key), Default::default());
+        key
+    }
+
+    fn prune_tag(&mut self, name: &str) {
+        let tag = &self.tags[name];
+        if tag.windows.is_empty() && tag.subscribers.is_empty() {
+            self.tags.remove(name);
+        }
+    }
+
+    pub fn share(&mut self, window: WindowId, name: &str) -> Result<(), Error> {
+        label(name)?;
+        if self.window(window)?.tags.contains(name) {
+            return Ok(());
+        }
+        let key = self.tag(name);
+        self.windows
+            .get_mut(&window)
+            .expect("validated window")
+            .tags
+            .insert(key);
+        let tag = self.tags.get_mut(name).expect("indexed tag");
+        tag.windows.insert(window);
+        for id in &tag.subscribers {
+            self.spaces
+                .get_mut(id)
+                .expect("live subscriber")
+                .add(window);
+        }
+        Ok(())
+    }
+
+    pub fn unshare(&mut self, window: WindowId, name: &str) -> Result<(), Error> {
+        label(name)?;
+        if !self.window(window)?.tags.remove(name) {
+            return Ok(());
+        }
+        let tag = self.tags.get_mut(name).expect("indexed tag");
+        tag.windows.remove(&window);
+        for id in &tag.subscribers {
+            self.spaces
+                .get_mut(id)
+                .expect("live subscriber")
+                .remove(window);
+        }
+        self.prune_tag(name);
+        Ok(())
+    }
+
+    /// Set or replace the lifetime of this subscription. New matches append
+    /// in stable window ID order, without disturbing existing placements.
+    pub fn subscribe(
+        &mut self,
+        workspace: WorkspaceId,
+        name: &str,
+        mode: Subscription,
+    ) -> Result<(), Error> {
+        label(name)?;
+        if mode == Subscription::Saved {
+            self.consume_tail(workspace)?;
+        }
+        if let Some(old) = self.space(workspace)?.subscriptions.get_mut(name) {
+            *old = mode;
+            self.prune(workspace);
+            return Ok(());
+        }
+        let key = self.tag(name);
+        let tag = self.tags.get_mut(name).expect("indexed tag");
+        tag.subscribers.insert(workspace);
+        let space = self
+            .spaces
+            .get_mut(&workspace)
+            .expect("validated workspace");
+        space.subscriptions.insert(key, mode);
+        for &window in &tag.windows {
+            space.add(window);
+        }
+        Ok(())
+    }
+
+    pub fn unsubscribe(&mut self, workspace: WorkspaceId, name: &str) -> Result<(), Error> {
+        label(name)?;
+        let space = self.space(workspace)?;
+        if space.subscriptions.remove(name).is_none() {
+            return Ok(());
+        }
+        let space = self
+            .spaces
+            .get_mut(&workspace)
+            .expect("validated workspace");
+        let tag = self.tags.get_mut(name).expect("indexed tag");
+        tag.subscribers.remove(&workspace);
+        let mut removed = false;
+        for &window in &tag.windows {
+            removed |= space.remove_reason(window);
+        }
+        if removed {
+            space.order.retain(|id| space.reasons.contains_key(id));
+            space.focus.retain(|id| space.reasons.contains_key(id));
+        }
+        self.prune_tag(name);
+        self.prune(workspace);
+        Ok(())
+    }
+
+    pub(super) fn discard(&mut self, id: WorkspaceId) {
+        let space = self.spaces.remove(&id).expect("live workspace");
+        debug_assert_eq!(space.homes, 0);
+        self.space_ids.release(id);
+        for tag in space.subscriptions.into_keys() {
+            self.tags
+                .get_mut(&tag)
+                .expect("indexed tag")
+                .subscribers
+                .remove(&id);
+            self.prune_tag(&tag);
+        }
+    }
+
+    fn member(&mut self, p: Placement) -> Result<&mut Workspace, Error> {
+        self.window(p.window)?;
+        let space = self.space(p.workspace)?;
+        if !space.reasons.contains_key(&p.window) {
+            return Err(Error::NotMember(p));
+        }
+        Ok(space)
+    }
+
+    /// Hide only this reference, even if its membership reasons later change.
+    pub fn hide(&mut self, p: Placement) -> Result<(), Error> {
+        self.member(p)?.hidden.insert(p.window);
+        Ok(())
+    }
+
+    pub fn unhide(&mut self, p: Placement) -> Result<(), Error> {
+        self.window(p.window)?;
+        self.space(p.workspace)?.hidden.remove(&p.window);
+        Ok(())
+    }
+
+    pub fn set_hidden(&mut self, id: WindowId, hidden: bool) -> Result<(), Error> {
+        self.window(id)?.hidden = hidden;
+        Ok(())
+    }
+
+    pub fn set_minimized(&mut self, id: WindowId, minimized: bool) -> Result<(), Error> {
+        self.window(id)?.minimized = minimized;
+        Ok(())
+    }
+
+    /// Remember local focus without switching outputs or transferring control.
+    pub fn focus(&mut self, p: Placement) -> Result<(), Error> {
+        self.member(p)?;
+        let space = self
+            .spaces
+            .get_mut(&p.workspace)
+            .expect("validated workspace");
+        if !space.allows(p.window, &self.windows[&p.window]) {
+            return Err(Error::Suppressed(p));
+        }
+        remember(&mut space.focus, p.window);
+        Ok(())
+    }
+
+    pub fn focused(&self, workspace: WorkspaceId) -> Option<WindowId> {
+        let space = self.spaces.get(&workspace)?;
+        space
+            .focus
+            .iter()
+            .rev()
+            .chain(&space.order)
+            .copied()
+            .find(|id| space.allows(*id, &self.windows[id]))
+    }
+}

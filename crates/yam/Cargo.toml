@@ -6,7 +6,7 @@ publish = false
 
 [dependencies]
 clap = { workspace = true, default-features = true }
-compio.workspace = true
+compio = { workspace = true, features = ["time"] }
 serde_json.workspace = true
 yambaru-ipc.workspace = true
 

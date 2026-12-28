@@ -18,9 +18,11 @@ use smithay::utils::{Logical, Point, SERIAL_COUNTER, Serial};
 use smithay::wayland::compositor::get_parent;
 use smithay::wayland::shell::xdg::ToplevelSurface;
 use window::Operation;
+use yambaru_core::control::GrabId;
 
 use super::{State, shell};
 
+mod control;
 mod device;
 mod window;
 
@@ -30,6 +32,7 @@ mod transfers;
 #[derive(Default)]
 pub(super) struct Transfer {
     pub presses: Vec<(u32, Option<Serial>)>,
+    pub grab: Option<GrabId>,
 
     // Grabs redirect or clear wl_pointer focus. Cache the real hit separately
     // so presentation alone cannot synthesize motion or request another flip.
@@ -65,12 +68,20 @@ impl State {
     }
 
     pub(super) fn transfer_active(&self) -> bool {
-        self.dragging() || self.pointer.with_grab(|_, grab| grab.is::<Capture>()) == Some(true)
+        self.dragging()
+            || self.pointer.with_grab(|_, grab| {
+                grab.downcast_ref::<Capture>()
+                    .is_some_and(|capture| !matches!(capture.action, Action::Click))
+            }) == Some(true)
     }
 
     fn initiator(&self, serial: Serial) -> Option<GrabStartData<Self>> {
         let start = self.pointer.with_grab(|active, grab| {
-            (active == serial && grab.is::<ClickGrab<Self>>()).then(|| grab.start_data().clone())
+            let implicit = grab.is::<ClickGrab<Self>>()
+                || grab
+                    .downcast_ref::<Capture>()
+                    .is_some_and(|capture| matches!(capture.action, Action::Click));
+            (active == serial && implicit).then(|| grab.start_data().clone())
         })??;
         let (surface, _) = start.focus.as_ref()?;
         (self
@@ -80,7 +91,15 @@ impl State {
             && surface.is_alive()
             && shell::mapped(surface)
             && self.pointer.current_focus().as_ref() == Some(surface)
-            && self.layers.iter().any(|layer| layer.surface == *surface))
+            && self.layers.iter().any(|layer| {
+                layer.surface == *surface
+                    && layer.current(self)
+                    && layer.projection.is_none_or(|view| {
+                        self.transfer
+                            .grab
+                            .is_some_and(|id| id.target() == Some(view.target))
+                    })
+            }))
         .then_some(start)
     }
 
@@ -91,7 +110,9 @@ impl State {
         serial: Serial,
         edge: Option<ResizeEdge>,
     ) {
-        if Seat::<Self>::from_resource(&seat).as_ref() != Some(&self.seat)
+        // Freeform Space geometry cannot override a solved workspace slot.
+        if self.control().is_some()
+            || Seat::<Self>::from_resource(&seat).as_ref() != Some(&self.seat)
             || self.keyboard.current_focus().as_ref() != Some(top.wl_surface())
         {
             return;
@@ -141,7 +162,7 @@ impl State {
             self,
             Capture {
                 start,
-                operation: Some(operation),
+                action: Action::Window(operation),
             },
             serial,
             Focus::Clear,
@@ -174,7 +195,7 @@ impl State {
             self,
             Capture {
                 start,
-                operation: None,
+                action: Action::Drain,
             },
             serial,
             Focus::Clear,
@@ -229,14 +250,11 @@ impl State {
                     .focus
                     .as_ref()
                     .is_some_and(|(origin, _)| revoked(origin))
-                    || grab
-                        .downcast_ref::<Capture>()
-                        .and_then(|capture| capture.operation.as_ref())
-                        .is_some_and(|op| {
-                            op.window
+                    || grab.downcast_ref::<Capture>().is_some_and(|capture| {
+                        matches!(&capture.action, Action::Window(op) if op.window
                                 .toplevel()
-                                .is_some_and(|top| revoked(top.wl_surface()))
-                        })
+                                .is_some_and(|top| revoked(top.wl_surface())))
+                    })
             }) == Some(true);
         if affected {
             self.disarm(self.time());
@@ -248,7 +266,13 @@ impl State {
 
 struct Capture {
     start: GrabStartData<State>,
-    operation: Option<Operation>,
+    action: Action,
+}
+
+enum Action {
+    Click,
+    Window(Operation),
+    Drain,
 }
 
 macro_rules! gestures {
@@ -279,11 +303,15 @@ impl PointerGrab<State> for Capture {
         &mut self,
         state: &mut State,
         handle: &mut PointerInnerHandle<'_, State>,
-        _: Option<(WlSurface, Point<f64, Logical>)>,
+        focus: Option<(WlSurface, Point<f64, Logical>)>,
         event: &MotionEvent,
     ) {
+        if matches!(self.action, Action::Click) {
+            handle.motion(state, focus, event);
+            return;
+        }
         handle.motion(state, None, event);
-        if let Some(operation) = &self.operation {
+        if let Action::Window(operation) = &self.action {
             operation.update(state, event.location - self.start.location);
         }
     }
@@ -304,19 +332,23 @@ impl PointerGrab<State> for Capture {
         handle: &mut PointerInnerHandle<'_, State>,
         event: &ButtonEvent,
     ) {
+        if matches!(self.action, Action::Click) {
+            handle.button(state, event);
+        }
         if handle.current_pressed().is_empty() {
             handle.unset_grab(self, state, event.serial, event.time, false);
         } else if !handle.current_pressed().contains(&self.start.button)
-            && let Some(operation) = self.operation.take()
+            && let Action::Window(operation) = &self.action
         {
             // Retain capture for the other buttons, not the window operation.
             self.start.focus = None;
             operation.finish(state);
+            self.action = Action::Drain;
         }
     }
 
     fn unset(&mut self, state: &mut State) {
-        if let Some(operation) = &self.operation {
+        if let Action::Window(operation) = &self.action {
             operation.finish(state);
         }
     }

@@ -2,6 +2,9 @@
 pub mod client;
 mod color;
 mod host;
+mod mixed;
+mod scene;
+mod slow;
 
 use std::env;
 use std::path::Path;
@@ -30,8 +33,21 @@ fn mixed_color() {
 
 #[test]
 #[ignore = "requires the pinned Lavapipe and validation environment"]
+fn workspace_scene() {
+    host::isolated_scene("workspace_scene", scene::exercise);
+    println!("workspace scene: displayed motion and input verified");
+}
+
+#[test]
+#[ignore = "requires the pinned Lavapipe and validation environment"]
 fn presentation() {
     host::isolated("presentation", exercise);
+}
+
+#[test]
+#[ignore = "requires the pinned Lavapipe and validation environment"]
+fn mixed_load() {
+    host::isolated_mixed("mixed_load", mixed::exercise);
 }
 
 #[test]
@@ -344,8 +360,13 @@ struct WindowTest {
 
 impl WindowTest {
     fn new(socket: &Path, name: &str, output: usize) -> Self {
+        let window = Self::shm(socket, name, output);
+        window.client.check_software_globals();
+        window
+    }
+
+    fn shm(socket: &Path, name: &str, output: usize) -> Self {
         let client = Client::connect(socket, name);
-        client.check_software_globals();
         let buffer = client.shm(1);
         Self {
             client,
@@ -430,6 +451,10 @@ impl WindowTest {
     }
 
     fn receipt(&mut self, id: u32) -> Stamp {
+        self.receipt_at(id, 16_666_666)
+    }
+
+    fn receipt_at(&mut self, id: u32, refresh_ns: u32) -> Stamp {
         if self.global == 0 {
             let Event::Window(Window::EnteredOutput(output)) = self
                 .client
@@ -446,13 +471,14 @@ impl WindowTest {
         let Event::Displayed {
             time,
             sequence,
-            refresh: 16_666_666,
+            refresh,
             flags: 0,
             ..
         } = result
         else {
             panic!("unexpected feedback: {result:?}");
         };
+        assert_eq!(refresh, refresh_ns, "feedback on output {}", self.output);
         self.client
             .expect(Event::Frame(id, time.as_millis() as u32));
         self.pending(id);

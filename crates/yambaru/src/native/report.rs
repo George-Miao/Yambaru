@@ -1,9 +1,14 @@
+mod desktop;
+
+pub(super) use desktop::publish;
 use yambaru_ipc::native::{
-    Acceleration, Encoding, Format, MAX_OUTPUTS, Output, Pad, Report, ResolutionSource, Seat,
-    Signal, SignalFailure, SignalPolicy,
+    Acceleration, Encoding, Format, Keyboard, LayoutMemory, Lock, MAX_MICE, MAX_OUTPUTS, MAX_PADS,
+    Mouse, Output, Pad, PlacementEffect, PlacementOutput, PlacementWorkspace, Report,
+    ResolutionSource, Seat, Setting, Signal, SignalFailure, SignalPolicy, Switches, Workspace,
+    WorkspaceMode,
 };
 use yambaru_kms as kms;
-use yambaru_wayland::{Session, native};
+use yambaru_wayland::{Session, WorkspaceMode as Mode, WorkspaceStatus, keyboard, native};
 
 fn signal(state: kms::SignalState, sdr_white_nits: u16) -> Signal {
     let encoding = |value| match value {
@@ -51,11 +56,47 @@ fn failure(reason: kms::SignalFailure) -> SignalFailure {
     }
 }
 
+fn workspace(status: WorkspaceStatus) -> Workspace {
+    Workspace {
+        slot: status.slot,
+        generation: status.generation,
+        switches: status.switches,
+        mode: match status.mode {
+            Mode::Idle => WorkspaceMode::Idle,
+            Mode::Pan => WorkspaceMode::Pan,
+            Mode::Switch => WorkspaceMode::Switch,
+            Mode::Overview => WorkspaceMode::Overview,
+        },
+        offset: status.offset,
+    }
+}
+
+fn placement(effect: yambaru_wayland::PlacementEffect) -> PlacementEffect {
+    use yambaru_wayland::{PlacementOutput as Output, PlacementWorkspace as Workspace};
+
+    PlacementEffect {
+        output: match effect.output {
+            Output::Default => PlacementOutput::Default,
+            Output::Matched => PlacementOutput::Matched,
+            Output::Unavailable => PlacementOutput::Unavailable,
+        },
+        workspace: match effect.workspace {
+            Workspace::Current => PlacementWorkspace::Current,
+            Workspace::ReusedEmpty => PlacementWorkspace::ReusedEmpty,
+            Workspace::New => PlacementWorkspace::New,
+        },
+        floating: effect.floating,
+    }
+}
+
 pub(super) fn sample(session: &Session) -> Report {
     let status = session.native_status().expect("bound native session");
     let stats = status.stats;
-    Report {
+    let switches = status.switches();
+    let locked = session.locked();
+    let mut report = Report {
         active: status.active,
+        lock: None,
         // Keep one overflow item so IPC rejects rather than truncates the
         // report.
         outputs: status
@@ -70,13 +111,39 @@ pub(super) fn sample(session: &Session) -> Report {
                 refresh_mhz: out.refresh_mhz,
                 scale: out.scale,
                 presented_frame: out.presented_frame,
+                workspace: out.workspace.map(workspace),
                 signal: signal(out.signal, out.white_nits),
             })
             .collect(),
-        pads: status.pads().take(65).map(pad).collect(),
+        pads: status.pads().take(MAX_PADS + 1).map(pad).collect(),
+        mice: Some(status.mice().take(MAX_MICE + 1).map(mouse).collect()),
+        switches: Some(Switches {
+            lid_closed: switches.lid_closed,
+            tablet_mode: switches.tablet_mode,
+        }),
+        keyboard: (!locked).then(|| {
+            let keyboard = status.keyboard();
+            Keyboard {
+                group: keyboard.group,
+                layout: keyboard.name.to_owned(),
+                memory: match keyboard.memory {
+                    keyboard::Memory::Global => LayoutMemory::Global,
+                    keyboard::Memory::PerWindow => LayoutMemory::PerWindow,
+                },
+                repeat_delay_ms: keyboard.repeat_delay_ms,
+                repeat_rate_hz: keyboard.repeat_rate_hz,
+                sources: Some(status.keyboard_sources()),
+                settled: Some(status.keyboard_settled()),
+            }
+        }),
         seat: Seat {
             pointer: status.pointer,
             focus: status.focus,
+            initial_placement: if status.active {
+                session.focused_initial_placement().map(placement)
+            } else {
+                None
+            },
             buttons_down: status.buttons_down,
             keys_down: status.keys_down,
             grabbed: status.grabbed,
@@ -91,6 +158,30 @@ pub(super) fn sample(session: &Session) -> Report {
             last_press_us: stats.last_press_us,
             first_motion_after_press_us: stats.first_motion_after_press_us,
         },
+    };
+    if locked {
+        report.redact(if session.locker_ready() {
+            Lock::Ready
+        } else {
+            Lock::Covering
+        });
+    }
+    report
+}
+
+fn setting(setting: native::Setting) -> Setting {
+    Setting {
+        requested: setting.requested,
+        effective: setting.effective,
+    }
+}
+
+fn mouse(mouse: &native::Mouse) -> Mouse {
+    Mouse {
+        id: mouse.id,
+        name: mouse.name.clone(),
+        natural_scroll: setting(mouse.natural_scroll),
+        left_handed: setting(mouse.left_handed),
     }
 }
 
@@ -104,6 +195,9 @@ fn pad(pad: &native::Pad) -> Pad {
         tap: pad.tap,
         tap_drag: pad.tap_drag,
         drag_lock: pad.drag_lock,
+        disable_while_typing: Some(setting(pad.disable_while_typing)),
+        natural_scroll: Some(setting(pad.natural_scroll)),
+        left_handed: Some(setting(pad.left_handed)),
         acceleration: match pad.acceleration {
             native::Acceleration::Yambaru => Acceleration::Yambaru,
             native::Acceleration::Libinput => Acceleration::Libinput,

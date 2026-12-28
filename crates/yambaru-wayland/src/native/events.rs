@@ -9,12 +9,13 @@ use input::event::keyboard::{KeyState, KeyboardEvent, KeyboardEventTrait};
 use input::event::pointer::{
     Axis as InputAxis, ButtonState, PointerEvent, PointerEventTrait, PointerScrollEvent,
 };
+use input::event::switch::SwitchEvent;
 use smithay::backend::input::{Axis, AxisRelativeDirection, AxisSource};
 use smithay::input::pointer::AxisFrame;
 
 use super::devices::Nodes;
 use super::seat::{Control, Motion as Source, Seat};
-use super::{Connection, Event, Gesture, Phase};
+use super::{Connection, Event, Gesture, Phase, Pointer};
 
 impl Connection {
     pub fn translate(
@@ -31,38 +32,44 @@ impl Connection {
                 id,
                 e.time_usec(),
                 (e.dx_unaccelerated(), e.dy_unaccelerated()),
-                match self.pad.as_mut() {
-                    Some(pad) => pad.filter.as_mut().map_or(Source::Fallback, Source::Pad),
-                    None => Source::Mouse,
+                match &mut self.pointer {
+                    Pointer::Pad(pad) => pad.filter.as_mut().map_or(Source::Fallback, Source::Pad),
+                    _ => Source::Mouse,
                 },
                 || (e.dx(), e.dy()),
             )),
-            InputEvent::Pointer(Button(e)) => self.binding.button(
+            InputEvent::Pointer(Button(e)) => self.binding.control(
                 nodes,
                 seat,
-                e.button(),
+                Control::Button(e.button()),
                 e.button_state() == ButtonState::Pressed,
                 e.time_usec(),
             ),
-            InputEvent::Keyboard(KeyboardEvent::Key(e)) => seat.control(
-                id,
+            InputEvent::Keyboard(KeyboardEvent::Key(e)) => self.binding.control(
+                nodes,
+                seat,
                 Control::Key(e.key()),
                 e.key_state() == KeyState::Pressed,
                 e.time_usec(),
             ),
+            InputEvent::Switch(SwitchEvent::Toggle(e)) => {
+                self.switches.toggle(e.switch()?, e.switch_state());
+                None
+            }
             // Libinput emits legacy Axis events alongside Scroll*. Consume only
             // the latter so high-resolution wheels never get counted twice.
             InputEvent::Pointer(ScrollFinger(e)) => {
-                Some(self.scroll(&e, AxisSource::Finger, |_| None))
+                Some(seat.axis(id, self.scroll(&e, AxisSource::Finger, |_| None)))
             }
             InputEvent::Pointer(ScrollContinuous(e)) => {
-                Some(self.scroll(&e, AxisSource::Continuous, |_| None))
+                Some(seat.axis(id, self.scroll(&e, AxisSource::Continuous, |_| None)))
             }
-            InputEvent::Pointer(ScrollWheel(e)) => {
-                Some(self.scroll(&e, AxisSource::Wheel, |axis| {
+            InputEvent::Pointer(ScrollWheel(e)) => Some(seat.axis(
+                id,
+                self.scroll(&e, AxisSource::Wheel, |axis| {
                     Some(e.scroll_value_v120(axis).round() as i32)
-                }))
-            }
+                }),
+            )),
             InputEvent::Gesture(e) => {
                 let time = e.time();
                 let fingers = e.finger_count() as u32;
@@ -81,7 +88,7 @@ impl Connection {
         event: &(impl PointerScrollEvent + PointerEventTrait),
         source: AxisSource,
         v120: impl Fn(InputAxis) -> Option<i32>,
-    ) -> Event {
+    ) -> AxisFrame {
         let mut frame = AxisFrame::new(event.time()).source(source);
         let inverted = self.device.config_scroll_natural_scroll_enabled();
         for (input, axis) in [
@@ -104,7 +111,7 @@ impl Connection {
                 }
             }
         }
-        Event::Axis(frame)
+        frame
     }
 }
 

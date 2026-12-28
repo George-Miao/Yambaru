@@ -1,0 +1,266 @@
+//! One logical keyboard per seat. Preparation owns no live XKB or Wayland
+//! objects.
+
+mod bindings;
+mod map;
+mod policy;
+
+#[cfg(test)]
+mod tests;
+
+use std::io;
+use std::sync::Arc;
+
+use self::bindings::Plan;
+pub(super) use self::bindings::{Gate, Release, Route, Scope};
+pub(super) use self::policy::{Masks, Policy};
+
+const F12: u32 = 88;
+const ESC: u32 = 1;
+const SUPER: Modifiers = Modifiers {
+    logo: true,
+    ctrl: false,
+    alt: false,
+    shift: false,
+};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Profile {
+    pub rules: Option<String>,
+    pub model: Option<String>,
+    pub layouts: Vec<String>,
+    pub variants: Vec<String>,
+    pub options: Vec<String>,
+    pub memory: Memory,
+    pub repeat_delay_ms: u32,
+    pub repeat_rate_hz: u32,
+    pub caps_lock: Option<bool>,
+    pub num_lock: Option<bool>,
+
+    /// Omission retains the workspace shortcuts. An empty list clears them.
+    pub bindings: Option<Vec<Binding>>,
+}
+
+impl Default for Profile {
+    fn default() -> Self {
+        Self {
+            rules: None,
+            model: None,
+            layouts: Vec::new(),
+            variants: Vec::new(),
+            options: Vec::new(),
+            memory: Memory::Global,
+            repeat_delay_ms: 400,
+            repeat_rate_hz: 25,
+            caps_lock: None,
+            num_lock: None,
+            bindings: None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Memory {
+    #[default]
+    Global,
+
+    PerWindow,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Binding {
+    pub key: Key,
+    pub modifiers: Modifiers,
+    pub action: Action,
+    pub trigger: Trigger,
+    pub cooldown_ms: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Key {
+    /// Physical Linux evdev code, before the XKB offset.
+    Code(u32),
+
+    /// XKB keysym at level zero in the active layout.
+    Symbol(String),
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Modifiers {
+    pub ctrl: bool,
+    pub alt: bool,
+    pub shift: bool,
+    pub logo: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Action {
+    Overview,
+    FocusLeft,
+    FocusRight,
+    FocusUp,
+    FocusDown,
+    NextLayout,
+    ToggleLayout,
+    PreviousWorkspace,
+    NextWorkspace,
+    Close,
+    Lock,
+    StopSharing,
+    Quit,
+    Spawn(Arc<[String]>),
+}
+
+/// A committed shortcut whose effect belongs to the session host.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Request {
+    Spawn(Arc<[String]>),
+    Quit,
+}
+
+/// Validate an executable and its literal arguments, without shell parsing.
+pub fn validate_command(argv: &[String]) -> io::Result<()> {
+    if argv.first().is_none_or(|program| program.trim().is_empty()) {
+        return Err(invalid("command needs a nonblank program"));
+    }
+    if argv.iter().any(|arg| arg.contains('\0')) {
+        return Err(invalid("command arguments cannot contain NUL"));
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Trigger {
+    #[default]
+    Press,
+
+    Release,
+    Repeat,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Status<'a> {
+    pub group: u32,
+    pub name: &'a str,
+    pub memory: Memory,
+    pub repeat_delay_ms: u32,
+    pub repeat_rate_hz: u32,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Locks {
+    caps: Option<bool>,
+    num: Option<bool>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Repeat {
+    delay: u32,
+    rate: u32,
+}
+
+/// A complete, validated publication. Only owned values cross the parser
+/// thread.
+#[derive(Debug)]
+pub struct Prepared {
+    text: String,
+    names: Vec<String>,
+    bindings: Plan,
+    memory: Memory,
+    locks: Locks,
+    repeat: Repeat,
+}
+
+impl Prepared {
+    /// A protective stop shortcut must be usable in every effective layout
+    /// before a desktop can enable sharing.
+    pub fn can_stop_sharing(&self) -> bool {
+        self.bindings.can_stop_sharing
+    }
+}
+
+impl Profile {
+    /// Defaults for an explicit desktop session. A configured list replaces
+    /// all bindings, including the common workspace shortcuts.
+    pub fn desktop() -> Self {
+        let bindings = workspace_bindings()
+            .chain([
+                shortcut(28, Action::Spawn(Arc::from([String::from("foot")]))),
+                shortcut(16, Action::Close),
+                shortcut(38, Action::Lock),
+                shifted(31, Action::StopSharing),
+                shifted(16, Action::Quit),
+                shortcut(57, Action::ToggleLayout),
+                shortcut(104, Action::PreviousWorkspace),
+                shortcut(109, Action::NextWorkspace),
+            ])
+            .collect();
+        Self {
+            bindings: Some(bindings),
+            ..Self::default()
+        }
+    }
+
+    /// Compile and validate the exact text Smithay will install, including all
+    /// physical and symbolic shortcuts in every effective layout.
+    pub fn prepare(self) -> io::Result<Prepared> {
+        if !(1..=5000).contains(&self.repeat_delay_ms) || self.repeat_rate_hz > 100 {
+            return Err(invalid("keyboard repeat delay or rate out of range"));
+        }
+        let (text, map) = map::compile(&self)?;
+        let names = map::names(&map)?;
+        let commands = self
+            .bindings
+            .unwrap_or_else(|| workspace_bindings().collect());
+        let bindings = Plan::compile(&map, commands)?;
+        Ok(Prepared {
+            text,
+            names,
+            bindings,
+            memory: self.memory,
+            locks: Locks {
+                caps: self.caps_lock,
+                num: self.num_lock,
+            },
+            repeat: Repeat {
+                delay: self.repeat_delay_ms,
+                rate: self.repeat_rate_hz,
+            },
+        })
+    }
+}
+
+fn workspace_bindings() -> impl Iterator<Item = Binding> {
+    [
+        shortcut(24, Action::Overview),
+        shortcut(105, Action::FocusLeft),
+        shortcut(106, Action::FocusRight),
+        shortcut(103, Action::FocusUp),
+        shortcut(108, Action::FocusDown),
+    ]
+    .into_iter()
+}
+
+fn shortcut(code: u32, action: Action) -> Binding {
+    Binding {
+        key: Key::Code(code),
+        modifiers: SUPER,
+        action,
+        trigger: Trigger::Press,
+        cooldown_ms: 0,
+    }
+}
+
+fn shifted(code: u32, action: Action) -> Binding {
+    Binding {
+        modifiers: Modifiers {
+            shift: true,
+            ..SUPER
+        },
+        ..shortcut(code, action)
+    }
+}
+
+fn invalid(reason: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, reason)
+}

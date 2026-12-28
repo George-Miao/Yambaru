@@ -12,6 +12,7 @@ use yambaru_harness::XdgClient;
 use self::source::Source;
 use self::transfer::{MIME, Transfer};
 use self::wire::{Inbox, Message};
+use crate::gesture::Gesture;
 use crate::input::{Batch, Input};
 use crate::trace::{Client, Event, Trace};
 
@@ -33,11 +34,12 @@ impl Drag {
         client: Client,
         xdg: &mut XdgClient,
         input: &mut Input,
+        gestures: bool,
         trace: &mut Trace,
     ) -> io::Result<(Self, Batch)> {
         let mut queue = xdg.connection().new_event_queue();
         let qh = queue.handle();
-        xdg.connection().display().get_registry(&qh, ());
+        xdg.connection().display().get_registry(&qh, gestures);
         let batch = input.handle(xdg.roundtrip()?, trace)?;
         let mut inbox = Inbox::default();
         queue
@@ -51,6 +53,17 @@ impl Drag {
             .seat()
             .ok_or_else(|| io::Error::other("missing wl_seat"))?;
         let device = manager.get_data_device(seat, &qh, ());
+        if gestures {
+            let gestures = inbox
+                .gestures
+                .take()
+                .ok_or_else(|| io::Error::other("missing zwp_pointer_gestures_v1"))?;
+            let pointer = xdg
+                .pointer()
+                .ok_or_else(|| io::Error::other("missing wl_pointer"))?;
+            gestures.get_swipe_gesture(pointer, &qh, ());
+            gestures.get_pinch_gesture(pointer, &qh, ());
+        }
         let target = Target {
             client,
             mime: None,
@@ -118,6 +131,14 @@ impl Drag {
             .map_err(io::Error::other)?;
         for message in self.inbox.events.drain(..) {
             match message {
+                Message::Swipe(event) => trace.emit(
+                    self.target.client,
+                    Event::Gesture(Gesture::swipe(xdg.surface(), event)?),
+                )?,
+                Message::Pinch(event) => trace.emit(
+                    self.target.client,
+                    Event::Gesture(Gesture::pinch(xdg.surface(), event)?),
+                )?,
                 Message::Device(event) => self.target.device(xdg, event, trace)?,
                 Message::Offer(offer, event) => self.target.offer(offer, event, trace)?,
                 Message::Source(source, event) => {

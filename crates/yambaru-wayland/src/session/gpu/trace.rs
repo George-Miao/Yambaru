@@ -8,7 +8,7 @@ use rustix::time::{ClockId, clock_gettime};
 use yambaru_render::{Frame, Target};
 
 use super::super::TestInput;
-use super::{Pipeline, Session, Stamp};
+use super::{Capture, Pipeline, Session, Stamp};
 
 const WINDOW: usize = 1024;
 
@@ -125,19 +125,26 @@ impl Session {
         self.gpu_frame(id).map(|frame| frame.target)
     }
 
+    /// A cohort can start or finish only after all scheduled display work
+    /// drains and the controller consumes any outstanding capture.
+    pub fn metrics_ready(&self) -> bool {
+        !self.state.dirty
+            && self.gpu.as_ref().is_some_and(|gpu| {
+                !gpu.heads.is_empty()
+                    && gpu.retiring.is_empty()
+                    && matches!(gpu.capture, Capture::Idle)
+                    && gpu.feed.is_none()
+                    && gpu.heads.iter().all(|head| head.queue.is_idle())
+            })
+    }
+
     /// Start a measurement cohort only between frames on every head. This
     /// neither acknowledges a pending submission nor forgets the last flip.
     pub fn reset_metrics(&mut self) -> bool {
-        let Some(gpu) = self.gpu.as_mut() else {
-            return false;
-        };
-        if gpu.heads.is_empty()
-            || self.state.dirty
-            || !gpu.retiring.is_empty()
-            || gpu.heads.iter().any(|head| !head.queue.is_idle())
-        {
+        if !self.metrics_ready() {
             return false;
         }
+        let gpu = self.gpu.as_mut().expect("idle GPU cohort");
         for head in &mut gpu.heads {
             // Keep the warm storage and all scheduling/flip state.
             let trace = &mut head.trace;

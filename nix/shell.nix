@@ -35,6 +35,10 @@ pkgs.devshell.mkShell {
 
   env = [
     {
+      name = "YAMBARU_LABEL_ATLAS";
+      value = "${deps.labelAtlas}";
+    }
+    {
       name = "YAMBARU_TEST_FONTS";
       value = "${deps.testFonts}";
     }

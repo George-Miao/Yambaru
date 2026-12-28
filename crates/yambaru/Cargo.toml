@@ -19,11 +19,12 @@ input.workspace = true
 libc.workspace = true
 nix = { version = "0.29", features = ["signal"] }
 png = "0.18"
-rustix = { workspace = true, features = ["event", "fs", "net", "process"] }
+rustix = { workspace = true, features = ["event", "fs", "net", "process", "rand", "system"] }
 serde.workspace = true
 toml = { version = "1", default-features = false, features = ["parse", "serde", "std"] }
 udev.workspace = true
 wayland-client.workspace = true
+yambaru-core.workspace = true
 yambaru-ipc.workspace = true
 yambaru-kms.workspace = true
 yambaru-render.workspace = true

@@ -18,7 +18,7 @@ use compio::time::timeout;
 use futures_util::future::{Either, select};
 use futures_util::{StreamExt, TryStreamExt, stream};
 
-use self::inbox::Inbox;
+use self::inbox::{Answer, Inbox};
 use crate::endpoint::{Endpoint, peer, socket_path};
 use crate::native::Report;
 use crate::protocol::{Incoming, incoming, send};
@@ -64,7 +64,7 @@ impl Server {
     /// Drive I/O and reduction locally. No client can outlive this future.
     /// Shutdown takes priority over the inbox, including when it is full.
     pub async fn run(self, shutdown: impl Future<Output = ()>) -> io::Result<()> {
-        self.drive(shutdown, None).await
+        self.drive(shutdown, None, None).await
     }
 
     /// Drive a native session. Sample current state synchronously on this
@@ -78,13 +78,31 @@ impl Server {
         shutdown: impl Future<Output = ()>,
         sample: impl Fn() -> Report,
     ) -> io::Result<()> {
-        self.drive(shutdown, Some(&sample)).await
+        self.drive(shutdown, Some(&sample), None).await
+    }
+
+    /// As [`Self::run_native`], with desktop protection. On each validated
+    /// request, `lock` must enter protection and publish redactions before
+    /// returning true, without waiting for presentation. Wake the display
+    /// on its next poll. While [`Handle::lock_pending`], reconcile coverage
+    /// before polling IPC again. Call [`Handle::revoke_lock_receipts`] on
+    /// lost proof, [`Handle::lock_covered`] on current coverage, and
+    /// [`Handle::interrupt_lock`] if the interval ended. Returning false
+    /// denies the request without a receipt.
+    pub async fn run_desktop(
+        self,
+        shutdown: impl Future<Output = ()>,
+        sample: impl Fn() -> Report,
+        lock: impl Fn() -> bool,
+    ) -> io::Result<()> {
+        self.drive(shutdown, Some(&sample), Some(&lock)).await
     }
 
     async fn drive(
         self,
         shutdown: impl Future<Output = ()>,
         sample: Option<&dyn Fn() -> Report>,
+        lock: Option<&dyn Fn() -> bool>,
     ) -> io::Result<()> {
         let mut shutdown = pin!(shutdown);
         let stop = CancelToken::new();
@@ -97,7 +115,7 @@ impl Server {
             if let Poll::Ready(result) = clients.as_mut().poll(cx) {
                 return Poll::Ready(Some(result));
             }
-            if inbox.dispatch(TURN, sample) {
+            if inbox.dispatch(TURN, sample, lock) {
                 cx.waker().wake_by_ref();
             }
             Poll::Pending
@@ -156,7 +174,7 @@ impl Server {
                     Incoming::Request(request) => Reply::error(request.id, Failure::Busy),
                     Incoming::Unsupported(id) => Reply::error(id, Failure::UnsupportedVersion),
                 };
-                send(&stream, &reply).await?;
+                self.write(&stream, &reply).await?;
             }
             return Ok(());
         };
@@ -175,9 +193,29 @@ impl Server {
                         pid: cred.pid.as_raw_pid() as u32,
                         request_id: request.id,
                     };
+                    let response = inbox.request(request, source, Some(&stream));
+                    if matches!(request.command, Command::Lock | Command::Reload) {
+                        // Each owns its connection. A disconnect withdraws a
+                        // reload, but never reverses an admitted lock.
+                        let mut reader = &stream;
+                        let Either::Left((answer, _)) =
+                            select(pin!(response), pin!(reader.read_u8())).await
+                        else {
+                            return Ok(());
+                        };
+                        return self.write_answer(&stream, request.id, answer).await;
+                    }
+                    let Answer::Ready(mut reply) = response.await else {
+                        unreachable!("only a lock request can await presentation");
+                    };
+                    // A redaction may have landed between inbox settlement
+                    // and this writer's turn. Start from the current state.
+                    if matches!(reply.result, Outcome::Desktop(_)) {
+                        reply.result = self.handle.desktop_outcome(request.expected_revision);
+                    }
                     (
-                        inbox.request(request, source).await,
-                        request.command == Command::Subscribe,
+                        reply,
+                        matches!(request.command, Command::Subscribe | Command::WatchDesktop),
                     )
                 }
                 Incoming::Unsupported(id) => {
@@ -185,15 +223,15 @@ impl Server {
                     (Reply::error(id, Failure::UnsupportedVersion), false)
                 }
             };
-            timeout(DEADLINE, send(&stream, &reply))
-                .await
-                .map_err(|_| io::ErrorKind::TimedOut)??;
-            if subscribe && let Outcome::Snapshot(state) = &reply.result {
+            self.write(&stream, &reply).await?;
+            if subscribe && let Some(cursor) = Cursor::new(&reply.result) {
+                let id = reply.id;
+                drop(reply);
                 // Watch for EOF even while no changes are being published.
                 let mut reader = &stream;
                 let peer_closed = pin!(reader.read_u8());
                 let cancelled = pin!(stop.clone().wait());
-                let events = self.publish(&stream, reply.id, state.revision, turn);
+                let events = self.publish(&stream, id, cursor, turn);
                 let ended = select(cancelled, peer_closed);
                 return match select(ended, pin!(events)).await {
                     Either::Left(_) => Ok(()),
@@ -215,14 +253,83 @@ impl Server {
         &self,
         stream: &UnixStream,
         id: u64,
-        mut revision: u64,
+        mut cursor: Cursor,
         turn: &Turn,
     ) -> io::Result<()> {
         loop {
-            let (next, event) = self.handle.next(revision).await;
-            turn.permit().await;
-            send(stream, &Reply::new(id, event)).await?;
-            revision = next;
+            match cursor {
+                Cursor::Policy(revision) => {
+                    let (next, event) = self.handle.next(revision).await;
+                    turn.permit().await;
+                    send(stream, &Reply::new(id, event)).await?;
+                    cursor = Cursor::Policy(next);
+                }
+                Cursor::Desktop(revision) => {
+                    self.handle.desktop_changed(revision).await;
+                    turn.permit().await;
+                    // Fetch only after admission to this turn, so lag never
+                    // queues a stale model or needs a separate resync.
+                    let reply = Reply::new(id, self.handle.desktop_outcome(None));
+                    self.write(stream, &reply).await?;
+                    let Some(next) = Cursor::new(&reply.result) else {
+                        return Ok(());
+                    };
+                    cursor = next;
+                }
+            }
+        }
+    }
+
+    async fn write_answer(&self, stream: &UnixStream, id: u64, answer: Answer) -> io::Result<()> {
+        let ticket = match answer {
+            Answer::Ready(reply) => return self.write(stream, &reply).await,
+            Answer::Covered(ticket) => ticket,
+        };
+        let Some(remaining) = ticket.remaining() else {
+            return self
+                .write(stream, &Reply::error(id, Failure::Cancelled))
+                .await;
+        };
+        let epoch = self.handle.snapshot().epoch;
+        let reply = Reply::new(id, Outcome::Locked { epoch });
+        let mut write = pin!(
+            self.handle
+                .while_visible(stream, &reply, send(stream, &reply))
+        );
+        // Keep the ticket through publication. If the original deadline or
+        // revocation wins, drop the guarded write without appending a reply.
+        let deliver = poll_fn(|cx| {
+            if ticket.remaining().is_none() {
+                return Poll::Ready(Err(io::ErrorKind::ConnectionAborted.into()));
+            }
+            write.as_mut().poll(cx)
+        });
+        timeout(remaining, deliver)
+            .await
+            .map_err(|_| io::ErrorKind::TimedOut)?
+    }
+
+    async fn write(&self, stream: &UnixStream, reply: &Reply) -> io::Result<()> {
+        let write = self
+            .handle
+            .while_visible(stream, reply, send(stream, reply));
+        timeout(DEADLINE, write)
+            .await
+            .map_err(|_| io::ErrorKind::TimedOut)?
+    }
+}
+
+enum Cursor {
+    Policy(u64),
+    Desktop(u64),
+}
+
+impl Cursor {
+    fn new(outcome: &Outcome) -> Option<Self> {
+        match outcome {
+            Outcome::Snapshot(state) => Some(Self::Policy(state.revision)),
+            Outcome::Desktop(snapshot) => Some(Self::Desktop(snapshot.revision)),
+            _ => None,
         }
     }
 }

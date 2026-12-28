@@ -11,8 +11,8 @@ use compio::time::timeout;
 use futures_channel::oneshot;
 use serde_json::Value;
 use yambaru_ipc::native::{
-    Acceleration, Encoding, Format, Output, Pad, Report, ResolutionSource, Seat, Signal,
-    SignalFailure, SignalPolicy,
+    Acceleration, Encoding, Format, Keyboard, LayoutMemory, Mouse, Output, Pad, Report,
+    ResolutionSource, Seat, Setting, Signal, SignalFailure, SignalPolicy, Switches,
 };
 use yambaru_ipc::{Server, Stats};
 
@@ -100,6 +100,44 @@ fn cli_reports_remote_results_and_flushes_live_subscription_lines() {
 }
 
 #[test]
+fn reload_rejects_operands_before_contacting_an_unsupported_session() {
+    let dir = tempfile::Builder::new()
+        .permissions(Permissions::from_mode(0o700))
+        .tempdir()
+        .unwrap();
+    let socket = dir.path().join("session");
+    let (stop, server) = start(&socket, None);
+    let reload = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_yam"))
+            .arg("reload")
+            .args(args)
+            .env("YAMBARU_SOCKET", &socket)
+            .output()
+            .unwrap()
+    };
+
+    for args in [&["other.toml"][..], &["--config", "other.toml"]] {
+        let output = reload(args);
+        assert_eq!(output.status.code(), Some(2));
+        assert!(output.stdout.is_empty());
+    }
+    let output = reload(&[]);
+    stop.send(()).unwrap();
+    let stats = server.join().unwrap();
+    assert_eq!(stats.admitted, 1);
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+        serde_json::json!({"version":1, "id":1, "type":"error", "error":"unavailable"})
+    );
+    assert!(
+        str::from_utf8(&output.stderr)
+            .unwrap()
+            .contains("Reload unavailable")
+    );
+}
+
+#[test]
 fn snapshot_exposes_the_current_native_sample_at_the_top_level() {
     let dir = tempfile::Builder::new()
         .permissions(Permissions::from_mode(0o700))
@@ -108,6 +146,7 @@ fn snapshot_exposes_the_current_native_sample_at_the_top_level() {
     let socket = dir.path().join("yambaru.sock");
     let report = Report {
         active: true,
+        lock: None,
         outputs: vec![Output {
             generation: 2,
             driver: "vkms".into(),
@@ -128,6 +167,7 @@ fn snapshot_exposes_the_current_native_sample_at_the_top_level() {
                 errno: Some(22),
             },
             presented_frame: Some(9),
+            workspace: None,
         }],
         pads: vec![Pad {
             id: 3,
@@ -143,7 +183,44 @@ fn snapshot_exposes_the_current_native_sample_at_the_top_level() {
             resolution_x: Some(32),
             resolution_source: ResolutionSource::Override,
             fallback_reason: None,
+            disable_while_typing: Some(Setting {
+                requested: None,
+                effective: Some(true),
+            }),
+            natural_scroll: Some(Setting {
+                requested: Some(false),
+                effective: Some(false),
+            }),
+            left_handed: Some(Setting {
+                requested: Some(true),
+                effective: None,
+            }),
         }],
+        keyboard: Some(Keyboard {
+            group: 1,
+            layout: "German".into(),
+            memory: LayoutMemory::PerWindow,
+            repeat_delay_ms: 450,
+            repeat_rate_hz: 0,
+            sources: Some(0),
+            settled: Some(true),
+        }),
+        switches: Some(Switches {
+            lid_closed: Some(false),
+            tablet_mode: None,
+        }),
+        mice: Some(vec![Mouse {
+            id: 4,
+            name: "USB mouse".into(),
+            natural_scroll: Setting {
+                requested: None,
+                effective: Some(false),
+            },
+            left_handed: Setting {
+                requested: Some(true),
+                effective: Some(true),
+            },
+        }]),
         seat: Seat {
             focus: Some(77),
             presses: 1,
@@ -165,11 +242,13 @@ fn snapshot_exposes_the_current_native_sample_at_the_top_level() {
     let snapshot: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(snapshot["type"], "snapshot");
     let native = &snapshot["native"];
+    assert!(native.get("lock").is_none());
     assert!(native.get("output").is_none());
     let outputs = native["outputs"].as_array().unwrap();
     assert_eq!(outputs.len(), 1);
     assert_eq!(outputs[0]["generation"], 2);
     assert_eq!(outputs[0]["presented_frame"], 9);
+    assert!(outputs[0].get("workspace").is_none());
     assert_eq!(
         outputs[0]["signal"],
         serde_json::json!({
@@ -189,6 +268,43 @@ fn snapshot_exposes_the_current_native_sample_at_the_top_level() {
     assert_eq!(pad["acceleration"], "yambaru");
     assert_eq!(pad["resolution_x"], 32);
     assert_eq!(pad["resolution_source"], "override");
+    assert_eq!(
+        pad["disable_while_typing"],
+        serde_json::json!({"requested": null, "effective": true})
+    );
+    assert_eq!(
+        pad["natural_scroll"],
+        serde_json::json!({"requested": false, "effective": false})
+    );
+    assert_eq!(
+        pad["left_handed"],
+        serde_json::json!({"requested": true, "effective": null})
+    );
+    assert_eq!(
+        native["keyboard"],
+        serde_json::json!({
+            "group": 1,
+            "layout": "German",
+            "memory": "per-window",
+            "repeat_delay_ms": 450,
+            "repeat_rate_hz": 0,
+            "sources": 0,
+            "settled": true,
+        })
+    );
+    assert_eq!(
+        native["switches"],
+        serde_json::json!({"lid_closed": false, "tablet_mode": null})
+    );
+    assert_eq!(
+        native["mice"],
+        serde_json::json!([{
+            "id": 4,
+            "name": "USB mouse",
+            "natural_scroll": {"requested": null, "effective": false},
+            "left_handed": {"requested": true, "effective": true},
+        }])
+    );
     assert_eq!(native["seat"]["focus"], 77);
     assert_eq!(native["seat"]["first_motion_after_press_us"], 13_557);
 }

@@ -17,8 +17,18 @@ use nix::sys::signalfd::{SfdFlags, SignalFd};
 use yambaru::{Backend, Driver};
 
 #[derive(Parser)]
-#[command(group(ArgGroup::new("mode").required(true).args(["probe", "headless", "nested", "native"])))]
+#[command(group(ArgGroup::new("mode").required(true).args(["probe", "headless", "nested", "native", "check_config"])))]
 struct Args {
+    /// Validate SDR desktop startup settings and includes without starting a
+    /// session.
+    #[arg(
+        long,
+        value_name = "PATH",
+        conflicts_with_all = ["kms_stdin", "desktop", "drm_driver", "config", "export_sdr", "socket", "driver"]
+    )]
+    #[cfg_attr(feature = "test-input", arg(conflicts_with = "input_method_fd"))]
+    check_config: Option<PathBuf>,
+
     /// Report native capabilities without starting a session.
     #[arg(long)]
     probe: bool,
@@ -39,6 +49,10 @@ struct Args {
     #[arg(long)]
     native: bool,
 
+    /// Run the native SDR workspace desktop with application shortcuts.
+    #[arg(long, conflicts_with_all = ["probe", "headless", "nested"])]
+    desktop: bool,
+
     /// Restrict native DRM selection to this kernel driver.
     #[arg(
         long,
@@ -47,9 +61,19 @@ struct Args {
     )]
     drm_driver: Option<String>,
 
-    /// Native output, scene and touchpad settings in TOML.
+    /// Native output, scene and input settings in TOML.
     #[arg(long, conflicts_with_all = ["probe", "headless", "nested"], value_name = "PATH")]
     config: Option<PathBuf>,
+
+    /// Inherited private input-method socket for the VKMS workspace guest.
+    #[cfg(feature = "test-input")]
+    #[arg(
+        long,
+        conflicts_with_all = ["probe", "headless", "nested", "desktop"],
+        value_name = "N",
+        value_parser = clap::value_parser!(i32).range(3..)
+    )]
+    input_method_fd: Option<i32>,
 
     /// Arm one private SDR PNG export per SIGUSR1 for this native connector.
     #[arg(
@@ -71,7 +95,13 @@ struct Args {
 
 fn main() -> ExitCode {
     let args = Args::parse();
-    if args.probe {
+    if let Some(path) = args.check_config.as_deref() {
+        if let Err(error) = native::check(path) {
+            eprintln!("yambaru: desktop config: {error}");
+            return ExitCode::FAILURE;
+        }
+        println!("SDR desktop settings checked");
+    } else if args.probe {
         probe(args.kms_stdin);
     } else if let Err(error) = start(args) {
         eprintln!("yambaru: {error}");
@@ -81,6 +111,19 @@ fn main() -> ExitCode {
 }
 
 fn start(args: Args) -> io::Result<()> {
+    // Claim any explicitly inherited socket before opening descriptors or
+    // starting workers. Nested and headless sessions never use a native target.
+    let target = args
+        .native
+        .then(|| {
+            native::target(
+                args.drm_driver.as_deref(),
+                args.desktop,
+                #[cfg(feature = "test-input")]
+                args.input_method_fd,
+            )
+        })
+        .transpose()?;
     // Block before starting the runtime so all workers inherit the mask.
     // Keep signals blocked through settlement, until process exit.
     let mut mask = SigSet::empty();
@@ -90,7 +133,10 @@ fn start(args: Args) -> io::Result<()> {
     // Also block USR1 when unarmed. It must never act as a shutdown signal.
     mask.add(SIGUSR1);
     mask.thread_block()?;
-    let config = args.config.map(native::Source::new).transpose()?;
+    let config = args
+        .config
+        .map(|path| native::Source::new(path, args.desktop))
+        .transpose()?;
     let runtime = args.driver.runtime()?;
     let driver = if runtime.driver_type().is_iouring() {
         "io-uring"
@@ -99,10 +145,10 @@ fn start(args: Args) -> io::Result<()> {
     };
     let ready = || println!("WAYLAND_DISPLAY={} driver={driver}", args.socket);
     let shutdown = async { PollFd::new(fd)?.read_ready().await };
-    if args.native {
+    if let Some(target) = target {
         return runtime.block_on(native::run(
             &args.socket,
-            args.drm_driver.as_deref(),
+            target,
             config,
             args.export_sdr,
             ready,
@@ -115,6 +161,103 @@ fn start(args: Args) -> io::Result<()> {
         Backend::Headless
     };
     runtime.block_on(yambaru::run(backend, &args.socket, ready, shutdown))
+}
+
+#[cfg(feature = "test-input")]
+mod provider {
+    use std::io;
+    use std::os::fd::{FromRawFd, OwnedFd, RawFd};
+    use std::os::unix::net::UnixStream;
+
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
+    use rustix::io::{FdFlags, fcntl_setfd};
+    use rustix::net::{AddressFamily, SocketType, sockopt};
+
+    // The launcher hands over just this descriptor at exec. F_GETFD must
+    // precede ownership: a stale argument is not a valid BorrowedFd.
+    pub(super) fn inherit(raw: RawFd) -> io::Result<UnixStream> {
+        // SAFETY: F_GETFD takes no pointer argument and accepts an invalid fd.
+        let flags = unsafe { libc::fcntl(raw, libc::F_GETFD) };
+        if flags < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if flags & libc::FD_CLOEXEC != 0 {
+            return Err(io::Error::other("expected an inherited descriptor"));
+        }
+        // SAFETY: Called once before any runtime, thread or other descriptor
+        // acquisition. The launcher transferred this open, non-stdio fd, and
+        // nothing else in the process owns it.
+        let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+        fcntl_setfd(&fd, FdFlags::CLOEXEC)?;
+        if sockopt::socket_domain(&fd)? != AddressFamily::UNIX
+            || sockopt::socket_type(&fd)? != SocketType::STREAM
+        {
+            return Err(io::Error::other("expected a Unix stream"));
+        }
+        let socket = UnixStream::from(fd);
+        if !socket.local_addr()?.is_unnamed() || !socket.peer_addr()?.is_unnamed() {
+            return Err(io::Error::other("expected a private socket pair"));
+        }
+        // Pending Wayland requests are fine. Even with unread bytes a dead
+        // peer must not count as an admitted provider.
+        let mut fds = [PollFd::new(&socket, PollFlags::RDHUP)];
+        if poll(&mut fds, Some(&Timespec::default()))? != 0 {
+            return Err(io::Error::other("peer closed"));
+        }
+        Ok(socket)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use std::io::{Read, Write};
+        use std::os::fd::IntoRawFd;
+        use std::os::unix::net::{UnixDatagram, UnixListener};
+
+        use rustix::io::fcntl_getfd;
+
+        use super::*;
+
+        fn handoff(socket: impl Into<OwnedFd>) -> io::Result<UnixStream> {
+            let fd = socket.into();
+            fcntl_setfd(&fd, FdFlags::empty()).unwrap();
+            inherit(fd.into_raw_fd())
+        }
+
+        #[test]
+        fn provider_preserves_buffered_requests_and_cannot_leak_across_exec() {
+            let (server, mut peer) = UnixStream::pair().unwrap();
+            peer.write_all(b"request").unwrap();
+            let mut admitted = handoff(server).unwrap();
+            assert!(fcntl_getfd(&admitted).unwrap().contains(FdFlags::CLOEXEC));
+            let mut request = [0; 7];
+            admitted.read_exact(&mut request).unwrap();
+            assert_eq!(&request, b"request");
+            drop(admitted);
+            assert_eq!(peer.read(&mut request).unwrap(), 0);
+        }
+
+        #[test]
+        fn provider_rejects_dead_peers_even_with_buffered_requests() {
+            let (server, mut peer) = UnixStream::pair().unwrap();
+            peer.write_all(b"request").unwrap();
+            drop(peer);
+            assert_eq!(handoff(server).unwrap_err().to_string(), "peer closed");
+        }
+
+        #[test]
+        fn provider_rejects_wrong_kind_and_named_connections() {
+            let (socket, _peer) = UnixDatagram::pair().unwrap();
+            assert!(handoff(socket).is_err());
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("public.sock");
+            let listener = UnixListener::bind(&path).unwrap();
+            let client = UnixStream::connect(&path).unwrap();
+            let (server, _) = listener.accept().unwrap();
+            assert!(handoff(server).is_err());
+            assert!(handoff(client).is_err());
+            assert!(handoff(listener).is_err());
+        }
+    }
 }
 
 const PAD: &str = "touchpad.native_drag+resolution";
@@ -181,6 +324,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn offline_check_excludes_every_session_and_probe_option_in_either_order() {
+        let check = ["--check-config", "desktop.toml"];
+        for option in [
+            "--probe",
+            "--kms-stdin",
+            "--headless",
+            "--nested",
+            "--native",
+            "--desktop",
+            "--drm-driver=vkms",
+            "--config=other.toml",
+            "--export-sdr=DP-1",
+            "--input-method-fd=3",
+            "--socket=yambaru-0",
+            "--driver=auto",
+        ] {
+            for args in [[option, check[0], check[1]], [check[0], check[1], option]] {
+                assert!(
+                    Args::try_parse_from(["yambaru"].into_iter().chain(args)).is_err(),
+                    "{args:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn probe_descriptor_is_not_a_session_option() {
         for mode in ["--headless", "--nested", "--native"] {
             let result = Args::try_parse_from(["yambaru", mode, "--kms-stdin"]);
@@ -197,6 +366,52 @@ mod tests {
             for mode in ["--probe", "--headless", "--nested"] {
                 assert!(Args::try_parse_from(["yambaru", mode, option, "x"]).is_err());
             }
+        }
+    }
+
+    #[test]
+    fn desktop_requires_native_and_excludes_private_providers() {
+        let args = Args::try_parse_from([
+            "yambaru",
+            "--native",
+            "--desktop",
+            "--socket",
+            "desk",
+            "--drm-driver",
+            "vkms",
+            "--config",
+            "desk.toml",
+        ])
+        .unwrap();
+        assert!(args.desktop);
+        assert_eq!(args.socket, "desk");
+        assert_eq!(args.drm_driver.as_deref(), Some("vkms"));
+        assert_eq!(args.config, Some(PathBuf::from("desk.toml")));
+
+        assert!(Args::try_parse_from(["yambaru", "--desktop"]).is_err());
+        for mode in ["--probe", "--headless", "--nested"] {
+            assert!(Args::try_parse_from(["yambaru", mode, "--desktop"]).is_err());
+        }
+        assert!(
+            Args::try_parse_from(["yambaru", "--native", "--desktop", "--input-method-fd", "3",])
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn provider_requires_the_explicit_test_build_and_native_mode() {
+        for mode in ["--probe", "--headless", "--nested", "--native"] {
+            let result = Args::try_parse_from(["yambaru", mode, "--input-method-fd", "3"]);
+            assert_eq!(
+                result.is_ok(),
+                cfg!(feature = "test-input") && mode == "--native",
+                "{mode}"
+            );
+        }
+        for fd in ["0", "1", "2", "-1"] {
+            assert!(
+                Args::try_parse_from(["yambaru", "--native", "--input-method-fd", fd]).is_err()
+            );
         }
     }
 

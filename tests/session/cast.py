@@ -1,0 +1,874 @@
+"""Real per-request monitor consent in the offline, single-VKMS login guest."""
+
+from configparser import ConfigParser
+from contextlib import ExitStack, contextmanager, redirect_stdout
+import json
+import os
+from pathlib import Path
+import resource
+from select import select
+import signal
+from subprocess import DEVNULL, PIPE, Popen, run
+import sys
+from time import monotonic
+
+from evdev import ecodes as e
+
+from desktop import KEYS, PID, chord, desktop
+from lock import inventory, native, press, wait_for
+from login import CONFIG, INSTALLED, check_environment, publish_pid
+from native import devices, key
+from pad import open_pad
+from session import DISPLAY, LOG, RUNTIME, diagnostic, pilot, start, vkms_port
+
+
+ROOT = RUNTIME / "cast-test"
+ADVANCE = ROOT / "advance"
+RECOLOR = ROOT / "recolor"
+BUS = f"unix:path={RUNTIME}/bus"
+BACKEND = "org.freedesktop.impl.portal.desktop.yambaru"
+PORTAL = "org.freedesktop.portal.Desktop"
+PATH = "/org/freedesktop/portal/desktop"
+CAST = "org.freedesktop.portal.ScreenCast"
+# RGB, independent of which terminal maps first in the master-stack layout.
+PRIVATE = (255, 0, 255)
+REVEALED = (255, 0, 128)
+PUBLIC = ((255, 255, 255), (255, 128, 0), (0, 255, 0), (0, 0, 255), (0, 255, 255), (255, 255, 0))
+BACKGROUND = (13, 18, 23)
+GST_EOS = 42
+PUBLIC_MISMATCH = 43
+FRAME_EXPIRED = 44
+# Only fixed categories cross the process boundary, never GError/debug strings.
+GST_ERROR = 64
+GST_SINK = 65
+GST_SOURCE = 66
+GST_RESOURCE = 67
+GST_FORMAT = 68
+GST_FLOW = 69
+GST_DISCONNECTED = 70
+HAS_CAPS = 8
+OWNER_CHANGED = 16
+RESUME_EXPIRED = 96
+PLAYING = 1
+PAUSED = 2
+PENDING = 3
+CLOSED = 4
+FRONTEND_CHANGED = 8
+
+
+def require_guest():
+    if not (__debug__ and Path(__file__).resolve().is_relative_to("/nix/store") and
+            (INSTALLED / "cast-guest").samefile(__file__) and
+            "yambaru.cast-test=1" in Path("/proc/cmdline").read_text().split() and
+            Path("/run/start-yambaru").is_fifo() and
+            (RUNTIME / "tty-session").stat().st_uid == 1000 and vkms_port().is_file() and
+            not any(Path("/sys/class/net").glob("*/device"))):
+        raise SystemExit("requires the disposable cast guest")
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+
+
+def login(connector):
+    assert os.getuid() == 1000 and os.ttyname(0) == "/dev/tty1"
+    entry = ConfigParser(interpolation=None)
+    entry.read(INSTALLED / "yambaru.desktop")
+    command = entry["Desktop Entry"]["Exec"]
+    assert Path(command).is_absolute()
+    settings = (RUNTIME / "output.toml").read_text()
+    assert connector in settings
+    # Set the default before mapping, including cells exposed by chooser reflow.
+    clients = [["foot", f"--app-id=cast-{name}", f"--override=colors-dark.background={bytes(rgb).hex()}",
+                "--", sys.executable, __file__, "--tile", name]
+               for name, rgb in (("public", PUBLIC[0]), ("private", PRIVATE))]
+    profile = ROOT / CONFIG
+    profile.parent.mkdir(parents=True)
+    settings += f'''
+[scene]
+private_apps = ["cast-private"]
+[scene.window]
+inactive_dim = 0
+motion.reduced = true
+[desktop]
+screencast = true
+autostart = {json.dumps(clients)}
+'''
+    profile.write_text(settings)
+    # The installed portal-enabled package must accept this exact profile offline.
+    run(["/run/current-system/sw/bin/yambaru", "--check-config", profile], env={},
+        stdin=DEVNULL, stdout=DEVNULL, stderr=DEVNULL, timeout=10, check=True)
+    profile.with_suffix(".original").write_text(settings)
+    profile.with_suffix(".swapped").write_text(
+        settings.replace('private_apps = ["cast-private"]', 'private_apps = ["cast-public"]'))
+    # Both rejected updates propose the original set, first while the opposite
+    # set is active and again when only the startup-only setting would change.
+    disabled = settings.replace("screencast = true", "screencast = false")
+    profile.with_suffix(".mixed").write_text(disabled)
+    profile.with_suffix(".off").write_text(disabled)
+    # Leave the login locked at teardown. No password, PAM helper or unlock.
+    publish_pid(os.getpid())
+    os.execve(command, [command], dict(os.environ, XDG_CONFIG_HOME=str(ROOT),
+                                      DBUS_SESSION_BUS_ADDRESS=BUS))
+
+
+def tile(name):
+    assert os.getuid() == 1000 and os.ttyname(0).startswith("/dev/pts/")
+    assert os.environ["WAYLAND_DISPLAY"] == DISPLAY and "WAYLAND_SOCKET" not in os.environ
+
+    def fill(rgb):
+        # Change the default too, not just the cells in the current grid.
+        os.write(1, f"\033[?25l\033]11;#{bytes(rgb).hex()}\033\\\033[49m\033[2J".encode())
+
+    if name == "private":
+        fill(PRIVATE)
+        os.mkfifo(RECOLOR, 0o600)
+        with RECOLOR.open("rb", buffering=0) as updates:
+            assert updates.read(1) == b"+"
+            fill(REVEALED)
+    else:
+        fill(PUBLIC[0])
+        os.mkfifo(ADVANCE, 0o600)
+        with ADVANCE.open("rb", buffering=0) as updates:
+            for color in PUBLIC[1:]:
+                assert updates.read(1) == b"+"
+                fill(color)
+            assert updates.read(1) == b"+"
+            fill((255, 0, 0))
+            (ROOT / "changed-under-cover").touch()
+    signal.pause()
+
+
+def query(bus, method, name):
+    return bus.call_sync("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus",
+                         method, GLib.Variant("(s)", (name,)), None,
+                         Gio.DBusCallFlags.NO_AUTO_START, 3000, None).unpack()[0]
+
+
+def owner(bus, name):
+    try:
+        return query(bus, "GetNameOwner", name)
+    except GLib.Error as error:
+        if Gio.DBusError.get_remote_error(error) == "org.freedesktop.DBus.Error.NameHasNoOwner":
+            return None
+        raise
+
+
+def launched(bus, name):
+    # Do not trigger service activation. Both the private broker and the
+    # official frontend must already belong to the installed desktop login.
+    unique = wait_for(lambda: owner(bus, name))
+    process = Path("/proc") / str(query(bus, "GetConnectionUnixProcessID", unique))
+    assert process.stat().st_uid == 1000
+    assert (process / "exe").readlink().is_relative_to("/nix/store")
+    assert f"PPid:\t{PID.read_text()}" in (process / "status").read_text().splitlines()
+    return unique
+
+
+def reload_profile(suffix, *, reject=False):
+    daemon = os.pidfd_open(int(PID.read_text()))
+    try:
+        offset = LOG.stat().st_size
+        profile = ROOT / CONFIG
+        profile.with_suffix(suffix).replace(profile)
+        signal.pidfd_send_signal(daemon, signal.SIGHUP)
+        diagnostic(offset, "changing desktop.screencast requires restart" if reject
+                   else "yambaru: config reload accepted")
+    finally:
+        os.close(daemon)
+
+
+@contextmanager
+def listen(bus, interface, name, path):
+    loop = GLib.MainLoop()
+    replies = []
+
+    def response(connection, sender, path, interface, signal, values, *unused):
+        replies.append(values)
+        loop.quit()
+
+    def receive(*, poll=False):
+        if poll:
+            # Dispatch queued signals only. Absence here is not proof of liveness.
+            loop.get_context().iteration(False)
+            return bool(replies)
+        # The other signal's loop may already have dispatched this one.
+        if not replies:
+            timeout = GLib.timeout_source_new(8000)
+            timeout.set_callback(lambda *_: loop.quit())
+            timeout.attach(loop.get_context())
+            try:
+                loop.run()
+            finally:
+                timeout.destroy()
+        assert len(replies) == 1
+        return replies[0].unpack()
+
+    subscription = bus.signal_subscribe(PORTAL, interface, name, path, None,
+                                        Gio.DBusSignalFlags.NONE, response)
+    try:
+        yield receive
+    finally:
+        bus.signal_unsubscribe(subscription)
+
+
+def request(bus, method, token, signature, *args, dispatched=None, **options):
+    # Subscribe to this exact request before calling: even a synchronous denial
+    # can reply before the caller receives its request object path.
+    sender = bus.get_unique_name()[1:].replace(".", "_")
+    path = f"{PATH}/request/{sender}/{token}"
+    with listen(bus, "org.freedesktop.portal.Request", "Response", path) as receive:
+        options["handle_token"] = GLib.Variant("s", token)
+        payload = GLib.Variant(f"({signature}a{{sv}})", (*args, options))
+        reply = bus.call_sync(PORTAL, PATH, CAST, method, payload, None,
+                              Gio.DBusCallFlags.NO_AUTO_START, 8000, None)
+        assert reply.unpack() == (path,)
+        if dispatched:
+            dispatched()
+        return receive()
+
+
+def remote(bus, session):
+    response, fds = bus.call_with_unix_fd_list_sync(
+        PORTAL, PATH, CAST, "OpenPipeWireRemote", GLib.Variant("(oa{sv})", (session, {})),
+        GLib.VariantType.new("(h)"), Gio.DBusCallFlags.NO_AUTO_START, 5000, None, None)
+    return fds.get(response.unpack()[0])
+
+
+def denied(bus, session):
+    try:
+        fd = remote(bus, session)
+    except GLib.Error as error:
+        assert Gio.DBusError.get_remote_error(error) == "org.freedesktop.DBus.Error.AccessDenied"
+    else:
+        os.close(fd)
+        raise AssertionError("unauthorized session yielded a remote")
+    print("denied", flush=True)
+
+
+def choose(bus, attempt, *, interrupt=False):
+    code, result = request(bus, "CreateSession", f"create_{attempt}", "",
+                           session_handle_token=GLib.Variant("s", f"session_{attempt}"))
+    assert code == 0
+    session = result["session_handle"]
+
+    def swap_while_open():
+        # Wait for the keyboard driver to confirm the monitor is selected, but
+        # not yet approved. Only the ordinary pilot owns and reloads the file.
+        assert input() == "reload"
+        reload_profile(".swapped")
+        print("swapped", flush=True)
+
+    def select_sources():
+        print("prompt", flush=True)
+        return request(bus, "SelectSources", f"select_{attempt}", "o", session,
+                       dispatched=swap_while_open if interrupt else None,
+                       types=GLib.Variant("u", 1), cursor_mode=GLib.Variant("u", 1),
+                       multiple=GLib.Variant("b", False))
+
+    if attempt == 0 or interrupt:
+        # The public portal replies before it closes the cancelled session.
+        # A merely unstarted session can also lack streams; require closure.
+        with listen(bus, "org.freedesktop.portal.Session", "Closed", session) as closed:
+            code, result = select_sources()
+            print("select-returned", flush=True)
+            # The broker can explicitly cancel before exit (1), or disappear
+            # before replying, which the frontend reports as unavailable (2).
+            if interrupt and code == 2:
+                assert not result
+            else:
+                assert code == 1 and not result
+            print("interrupted" if interrupt else "cancelled", flush=True)
+            closed()
+        print("closed", flush=True)
+        denied(bus, session)
+        assert input() == "dismissed"
+        return
+    code, result = select_sources()
+    assert code == 0
+    print("selected", flush=True)
+    assert input() == "dismissed"
+    return session
+
+
+def start_monitor(bus, session, attempt):
+    code, result = request(bus, "Start", f"start_{attempt}", "os", session, "")
+    print("start-reply", flush=True)
+    assert code == 0
+    print("authorized", flush=True)
+    assert "restore_token" not in result
+    print("transient", flush=True)
+    (node, properties), = result["streams"]
+    print("single-stream", flush=True)
+    assert properties["source_type"] == 1
+    print("monitor", flush=True)
+    return node
+
+
+def media_error(message, sink):
+    if message.src == sink:
+        return GST_SINK
+    if not isinstance(message.src, Gst.Element) or (
+            message.src.get_factory() != Gst.ElementFactory.find("pipewiresrc")):
+        return GST_ERROR
+    details = message.get_structure()
+    if details is None or not details.has_field("gerror"):
+        return GST_SOURCE
+    try:
+        error = details.get_value("gerror")
+    except TypeError:  # GI cannot unbox this field.
+        return GST_SOURCE
+    if not isinstance(error, GLib.Error):
+        return GST_SOURCE
+    if error.matches(Gst.ResourceError.quark(), Gst.ResourceError.NOT_FOUND):
+        return GST_DISCONNECTED
+    if error.matches(Gst.ResourceError.quark(), Gst.ResourceError.FAILED):
+        return GST_RESOURCE
+    if error.matches(Gst.StreamError.quark(), Gst.StreamError.FORMAT):
+        return GST_FORMAT
+    if error.matches(Gst.StreamError.quark(), Gst.StreamError.FAILED):
+        return GST_FLOW
+    return GST_SOURCE
+
+
+class FrameTimeout(TimeoutError):
+    pass
+
+
+class Stream:
+    def __init__(self, resources, bus, session, node, backend, *, report_disconnect=False):
+        # No default PipeWire connection. Keep the original consumer running
+        # through the next approval to catch reconnection or node ID reuse.
+        fd = remote(bus, session)
+        resources.callback(os.close, fd)
+        print("remote", flush=True)
+        disconnect = " on-disconnect=error" if report_disconnect else ""
+        pipeline = Gst.parse_launch(
+            f"pipewiresrc fd={fd} path={node}{disconnect} ! video/x-raw,format=BGRx,width=1280,height=720 "
+            "! appsink name=frames sync=false max-buffers=2 drop=false enable-last-sample=false")
+        resources.callback(pipeline.set_state, Gst.State.NULL)
+        self.pipeline = pipeline
+        self.sink = pipeline.get_by_name("frames")
+        self.bus = pipeline.get_bus()
+        self.control = bus
+        self.backend = backend
+        self.mask = None
+        print("pipeline", flush=True)
+        assert pipeline.set_state(Gst.State.PLAYING) != Gst.StateChangeReturn.FAILURE
+        print("play-requested", flush=True)
+
+    def require_state(self, state):
+        result, current, pending = self.pipeline.get_state(5 * Gst.SECOND)
+        assert result in (Gst.StateChangeReturn.SUCCESS, Gst.StateChangeReturn.NO_PREROLL)
+        assert current == state and pending == Gst.State.VOID_PENDING
+
+    def sample(self, timeout=0, *, announce=False):
+        sample = self.sink.emit("try-pull-sample", timeout)
+        if sample is None:
+            return None
+        if announce:
+            print("sample", flush=True)
+            caps = sample.get_caps()
+            assert caps.is_fixed() and caps.get_size() == 1
+            video = caps.get_structure(0)
+            assert video.get_name() == "video/x-raw" and video.get_string("format") == "BGRx"
+            assert video.get_int("width") == (True, 1280) and video.get_int("height") == (True, 720)
+            print("negotiated", flush=True)
+        data = sample.get_buffer()
+        assert data.get_size() == 1280 * 720 * 4
+        if announce:
+            print("sized", flush=True)
+        # Interior of both columns, away from decorations, cursor and labels.
+        return tuple(bytes(data.extract_dup(4 * (1280 * y + x), 3))[::-1]
+                     for x in (320, 960) for y in (240, 480))
+
+    def expect(self, color, previous=None):
+        # Announce only the first delivery, never each pending frame while
+        # waiting for the new color. No media, caps or error messages leave here.
+        announce = True
+
+        def matches():
+            nonlocal announce
+            message = self.bus.pop_filtered(Gst.MessageType.ERROR | Gst.MessageType.EOS)
+            if message is not None:
+                if message.type == Gst.MessageType.EOS:
+                    raise SystemExit(GST_EOS)
+                failure = media_error(message, self.sink)
+                if self.sink.get_static_pad("sink").has_current_caps():
+                    failure |= HAS_CAPS
+                if owner(self.control, BACKEND) != self.backend:
+                    failure |= OWNER_CHANGED
+                raise SystemExit(failure)
+            pixels = self.sample(100 * Gst.MSECOND, announce=announce)
+            if not pixels:
+                return False
+            left, right = pixels[:2], pixels[2:]
+            assert left[0] == left[1] and right[0] == right[1]
+            if announce:
+                print("paired", flush=True)
+            # Determine the mapping once. Every sample, including one still
+            # carrying the last public color, must have the same dark mask.
+            public = 0 if max(left[0]) == 255 else 2
+            other = pixels[2 - public]
+            assert all(abs(a - b) <= 1 for a, b in zip(other, BACKGROUND, strict=True))
+            mask = public, other
+            assert self.mask is None or self.mask == mask
+            self.mask = mask
+            if announce:
+                print("masked", flush=True)
+                announce = False
+            if previous and pixels[public] == bytes(previous):
+                return False
+            if pixels[public] != bytes(color):
+                raise SystemExit(PUBLIC_MISMATCH)
+            print("public", flush=True)
+            return True
+
+        try:
+            wait_for(matches)
+        except TimeoutError as error:
+            raise FrameTimeout from error
+
+    def revoked(self, queued=None):
+        # The two non-dropping appsink slots can predate the stop chord. Never
+        # allow another colored sample once that queue has been drained.
+        for index in range(3):
+            pixels = self.sample()
+            if pixels is None:
+                return
+            if not any(any(pixel) for pixel in pixels):
+                queued = None
+                continue
+            assert queued is not None and index < 2
+            public, mask = self.mask
+            assert pixels[public:public + 2] == (bytes(queued),) * 2
+            assert pixels[2 - public:4 - public] == (mask,) * 2
+
+
+def under_cover(bus, paint):
+    # A lost PipeWire link need not post EOS. Observe the name through the
+    # first backoff interval while the non-dropping sinks retain any delivery.
+    changes = []
+    subscription = bus.signal_subscribe(
+        "org.freedesktop.DBus", "org.freedesktop.DBus", "NameOwnerChanged",
+        "/org/freedesktop/DBus", BACKEND, Gio.DBusSignalFlags.NONE, lambda *_: changes.append(True))
+    try:
+        assert owner(bus, BACKEND) is None
+        paint.write(b"+")
+        wait_for((ROOT / "changed-under-cover").exists)
+        loop = GLib.MainLoop()
+        GLib.timeout_add(1000, loop.quit)
+        loop.run()
+        assert not changes and owner(bus, BACKEND) is None
+    finally:
+        bus.signal_unsubscribe(subscription)
+
+
+def detach(bus, backend, frontend, paint):
+    session = choose(bus, 1)
+    with listen(bus, "org.freedesktop.portal.Session", "Closed", session) as closed, ExitStack() as resources:
+        node = start_monitor(bus, session, 1)
+        stream = Stream(resources, bus, session, node, backend)
+        stream.expect(PUBLIC[0])
+        stream.require_state(Gst.State.PLAYING)
+        assert stream.pipeline.set_state(Gst.State.PAUSED) != Gst.StateChangeReturn.FAILURE
+        stream.require_state(Gst.State.PAUSED)
+        print("paused", flush=True)
+
+        # The session belongs to the original sender even while paused.
+        # A fresh connection must be denied before it obtains a remote.
+        flags = Gio.DBusConnectionFlags.AUTHENTICATION_CLIENT | Gio.DBusConnectionFlags.MESSAGE_BUS_CONNECTION
+        other = Gio.DBusConnection.new_for_address_sync(BUS, flags, None, None)
+        try:
+            assert other.get_unique_name() and other.get_unique_name() != bus.get_unique_name()
+            denied(other, session)
+        finally:
+            other.close_sync(None)
+        stream.require_state(Gst.State.PAUSED)
+
+        # This color did not exist before resumption. Queued pre-pause frames
+        # cannot satisfy the second witness on the original pipeline.
+        assert stream.pipeline.set_state(Gst.State.PLAYING) != Gst.StateChangeReturn.FAILURE
+        paint.write(b"+")
+        print("updated", flush=True)
+        try:
+            stream.expect(PUBLIC[1], previous=PUBLIC[0])
+        except FrameTimeout:
+            # Only inspect state once the existing delivery deadline has expired.
+            result, current, pending = stream.pipeline.get_state(0)
+            failure = RESUME_EXPIRED
+            if result == Gst.StateChangeReturn.ASYNC:
+                failure |= PENDING
+            elif result != Gst.StateChangeReturn.FAILURE and pending == Gst.State.VOID_PENDING:
+                if current == Gst.State.PLAYING:
+                    failure |= PLAYING
+                elif current == Gst.State.PAUSED:
+                    failure |= PAUSED
+            if closed(poll=True):
+                failure |= CLOSED
+            if owner(bus, PORTAL) != frontend:
+                failure |= FRONTEND_CHANGED
+            if owner(bus, BACKEND) != backend:
+                failure |= OWNER_CHANGED
+            raise SystemExit(failure) from None
+        stream.require_state(Gst.State.PLAYING)
+        print("resumed", flush=True)
+        assert owner(bus, BACKEND) == backend and owner(bus, PORTAL) == frontend
+        print("owners", flush=True)
+
+        # NULL destroys pipewiresrc's stream, not our caller or original fd.
+        # Require the portal to retire the grant without a Session.Close call.
+        assert stream.pipeline.set_state(Gst.State.NULL) == Gst.StateChangeReturn.SUCCESS
+        stream.require_state(Gst.State.NULL)
+        print("detached", flush=True)
+        closed()
+        print("closed", flush=True)
+        denied(bus, session)
+        assert owner(bus, BACKEND) == backend and owner(bus, PORTAL) == frontend
+        print("owners", flush=True)
+        return stream.mask[0]
+
+
+def replacement(bus, backend, frontend):
+    wait_for(lambda: owner(bus, BACKEND) != backend)
+    current = launched(bus, BACKEND)
+    assert current != backend and owner(bus, PORTAL) == frontend
+    print("replaced", flush=True)
+    return current
+
+
+def privacy(resources, bus, backend, frontend, original):
+    choose(bus, "pending", interrupt=True)
+    backend = replacement(bus, backend, frontend)
+
+    # A fresh grant must show the opposite tile without remapping either root.
+    session = choose(bus, "privacy")
+    node = start_monitor(bus, session, "privacy")
+    stream = Stream(resources, bus, session, node, backend, report_disconnect=True)
+    stream.expect(PRIVATE)
+    assert stream.mask[0] != original
+    reload_profile(".mixed", reject=True)
+    print("reload-rejected", flush=True)
+    with RECOLOR.open("wb", buffering=0) as paint:
+        paint.write(b"+")
+    print("updated", flush=True)
+    stream.expect(REVEALED, previous=PRIVATE)
+    assert owner(bus, BACKEND) == backend and owner(bus, PORTAL) == frontend
+    print("owners", flush=True)
+
+    # Restore the original set while this same receiver is still consuming.
+    # Require a real link withdrawal, not just a period with no new samples.
+    reload_profile(".original")
+    print("restored", flush=True)
+    backend = replacement(bus, backend, frontend)
+    message = stream.bus.timed_pop_filtered(8 * Gst.SECOND, Gst.MessageType.ERROR)
+    assert message is not None
+    assert media_error(message, stream.sink) in (GST_DISCONNECTED, GST_RESOURCE)
+    stream.revoked(REVEALED)
+    print("disconnected", flush=True)
+    return backend, stream
+
+
+def consume():
+    assert os.getuid() == os.geteuid() == 1000 and os.environ["DBUS_SESSION_BUS_ADDRESS"] == BUS
+    signal.alarm(70)
+    bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+    backend = launched(bus, BACKEND)
+    frontend = launched(bus, PORTAL)
+    source_types = bus.call_sync(PORTAL, PATH, "org.freedesktop.DBus.Properties", "Get",
+                                 GLib.Variant("(ss)", (CAST, "AvailableSourceTypes")), None,
+                                 Gio.DBusCallFlags.NO_AUTO_START, 8000, None)
+    assert source_types.unpack() == (1,)
+    choose(bus, 0)
+    with ExitStack() as resources, ADVANCE.open("wb", buffering=0) as paint:
+        original = detach(bus, backend, frontend, paint)
+        backend, retired = privacy(resources, bus, backend, frontend, original)
+        paint.write(b"+")
+        previous = None
+        for attempt, action in ((2, "stop"), (3, "lock")):
+            session = choose(bus, attempt)
+            node = start_monitor(bus, session, attempt)
+            stream = Stream(resources, bus, session, node, backend)
+            first, second = PUBLIC[2 * attempt - 2:2 * attempt]
+            stream.expect(first)
+            assert stream.mask[0] == original
+            retired.revoked()
+            if previous:
+                previous.revoked()
+                print("retired", flush=True)
+            else:
+                reload_profile(".off", reject=True)
+                print("reload-rejected", flush=True)
+            paint.write(b"+")
+            print("updated", flush=True)
+            stream.expect(second, previous=first)
+            assert owner(bus, BACKEND) == backend and owner(bus, PORTAL) == frontend
+            print("owners", flush=True)
+            retired.revoked()
+            if previous:
+                previous.revoked()
+            print("live", flush=True)
+            assert input() == action
+            wait_for(lambda: owner(bus, BACKEND) != backend)
+            print("withdrawn", flush=True)
+            stream.revoked(second)
+            print("drained", flush=True)
+            if action == "stop":
+                paint.write(b"+")
+                replacement = launched(bus, BACKEND)
+                assert replacement != backend
+                backend = replacement
+                previous = stream
+                print("replaced", flush=True)
+            else:
+                assert input() == "covered"
+                under_cover(bus, paint)
+                print("absent", flush=True)
+                stream.revoked()
+                previous.revoked()
+                retired.revoked()
+                print("quiet", flush=True)
+
+
+def shown(count):
+    state = inventory()["state"]
+    head, = state["outputs"]
+    view = head["displayed"]
+    if not view or view["overview"] or view["layout"] != "master-stack":
+        return None
+    workspace, = [w for w in head["workspaces"] if w["key"] == view["workspace"]]
+    placements = workspace["placements"]
+    if len(placements) == count and all(p["displayed"] and p["controller"] for p in placements):
+        focused = [p["window"] for p in placements if p["focused"]]
+        if focused:
+            assert len(focused) == 1 and state["keyboard"] == head["key"]
+            return [p["window"] for p in placements], focused[0]
+
+
+def locked(before):
+    # This login ends under cover with two tiles still running, not a PAM
+    # round trip. Confirm the physical cover and keep its revision as a fence.
+    state = native()
+    if state.get("lock") != "ready":
+        return None
+    head, = state["outputs"]
+    assert state.get("keyboard") is None
+    assert head["presented_frame"] is None and head.get("workspace") is None
+    event = inventory()
+    assert event["epoch"] == before["epoch"] and event["revision"] > before["revision"]
+    assert event["state"] == {"outputs": [], "keyboard": None}
+    return event["revision"]
+
+
+def workflow(keyboard, consumer, tiles):
+    # Separate call sites let the guest report the first failed contract by
+    # traceback coordinates alone. No error/status payload is logged.
+    def fail_media(kind):
+        assert kind != GST_SINK
+        assert kind != GST_SOURCE
+        assert kind != GST_RESOURCE
+        assert kind != GST_FORMAT
+        assert kind != GST_FLOW
+        assert kind != GST_DISCONNECTED
+        raise AssertionError("pipeline error")
+
+    def fail_delivery(status):
+        if status & HAS_CAPS:
+            fail_media(status ^ HAS_CAPS)
+        fail_media(status)
+
+    def fail_resume(status):
+        assert status != PLAYING
+        assert status != PAUSED
+        assert status != PENDING
+        raise AssertionError("no settled playback state at delivery deadline")
+
+    def fail_session(status):
+        if status & CLOSED:
+            fail_resume(status ^ CLOSED)
+        fail_resume(status)
+
+    def fail_frontend(status):
+        if status & FRONTEND_CHANGED:
+            fail_session(status ^ FRONTEND_CHANGED)
+        fail_session(status)
+
+    def expect(event):
+        # Read only this token. Adjacent flushes can arrive together, and
+        # readiness of a pipe does not guarantee a complete line.
+        deadline = monotonic() + 12
+        expected = event + b"\n"
+        offset = 0
+        while offset < len(expected):
+            remaining = deadline - monotonic()
+            assert remaining > 0 and select([consumer.stdout], [], [], remaining)[0]
+            chunk = os.read(consumer.stdout.fileno(), len(expected) - offset)
+            if not chunk:
+                status = consumer.wait(timeout=2)
+                assert status != GST_EOS
+                assert status != PUBLIC_MISMATCH
+                assert status != FRAME_EXPIRED
+                if GST_ERROR <= status < GST_ERROR + 32:
+                    if status & OWNER_CHANGED:
+                        fail_delivery(status ^ OWNER_CHANGED)
+                    fail_delivery(status)
+                if RESUME_EXPIRED <= status < RESUME_EXPIRED + 32:
+                    reason = status - RESUME_EXPIRED
+                    if reason & OWNER_CHANGED:
+                        fail_frontend(reason ^ OWNER_CHANGED)
+                    fail_frontend(reason)
+                raise AssertionError("consumer exited before checkpoint")
+            assert expected.startswith(chunk, offset)
+            offset += len(chunk)
+
+    def frame():
+        expect(b"sample")
+        expect(b"negotiated")
+        expect(b"sized")
+        expect(b"paired")
+        expect(b"masked")
+        expect(b"public")
+
+    def first_frame():
+        expect(b"start-reply")
+        expect(b"authorized")
+        expect(b"transient")
+        expect(b"single-stream")
+        expect(b"monitor")
+        expect(b"remote")
+        expect(b"pipeline")
+        expect(b"play-requested")
+        frame()
+
+    def live(checkpoint):
+        first_frame()
+        expect(checkpoint)
+        expect(b"updated")
+        frame()
+        expect(b"owners")
+        expect(b"live")
+
+    def alt(code):
+        key(keyboard, e.KEY_LEFTALT, True)
+        press(keyboard, code)
+        key(keyboard, e.KEY_LEFTALT, False)
+
+    def prompt():
+        view = shown(3)
+        return view if view and view[1] not in tiles else None
+
+    prompts = []
+
+    def choose_monitor(*, cancel=False, interrupt=False):
+        expect(b"prompt")
+        windows, chooser = wait_for(prompt)
+        assert all(tile in windows for tile in tiles) and chooser not in tiles + prompts
+        prompts.append(chooser)
+        frame = desktop(None, focused=True)
+        # Select the sole listed monitor. Selection alone is not approval.
+        alt(e.KEY_1)
+        desktop(frame, focused=True)
+        assert shown(3) == (windows, chooser)
+        if cancel or interrupt:
+            if interrupt:
+                consumer.stdin.write(b"reload\n")
+                expect(b"swapped")
+            else:
+                press(keyboard, e.KEY_ESC)
+            expect(b"select-returned")
+            expect(b"interrupted" if interrupt else b"cancelled")
+            expect(b"closed")
+            expect(b"denied")
+        else:
+            alt(e.KEY_S)
+            expect(b"selected")
+        assert wait_for(lambda: shown(2))[0] == tiles
+        consumer.stdin.write(b"dismissed\n")
+
+    choose_monitor(cancel=True)
+    choose_monitor()
+    first_frame()
+    expect(b"paused")
+    expect(b"denied")
+    expect(b"updated")
+    frame()
+    expect(b"resumed")
+    expect(b"owners")
+    expect(b"detached")
+    expect(b"closed")
+    expect(b"denied")
+    expect(b"owners")
+
+    choose_monitor(interrupt=True)
+    expect(b"replaced")
+    choose_monitor()
+    first_frame()
+    expect(b"reload-rejected")
+    expect(b"updated")
+    frame()
+    expect(b"owners")
+    expect(b"restored")
+    expect(b"replaced")
+    expect(b"disconnected")
+
+    choose_monitor()
+    live(b"reload-rejected")
+    chord(keyboard, e.KEY_LEFTSHIFT, e.KEY_S)
+    consumer.stdin.write(b"stop\n")
+    expect(b"withdrawn")
+    expect(b"drained")
+    expect(b"replaced")
+
+    choose_monitor()
+    live(b"retired")
+    before = inventory()
+    chord(keyboard, e.KEY_L)
+    consumer.stdin.write(b"lock\n")
+    expect(b"withdrawn")
+    expect(b"drained")
+    revision = wait_for(lambda: locked(before))
+    consumer.stdin.write(b"covered\n")
+    expect(b"absent")
+    expect(b"quiet")
+    assert consumer.wait(timeout=10) == 0
+    assert locked(before) == revision
+
+
+def main(keyboard):
+    wait_for((RUNTIME / "bus").is_socket)
+    start(export=False)
+    check_environment()
+    frame = desktop(None, focused=True, ready=lambda: ADVANCE.is_fifo() and RECOLOR.is_fifo())
+    chord(keyboard, e.KEY_SPACE)
+    desktop(frame, focused=True)
+    tiles, _ = wait_for(lambda: shown(2))
+    options = pilot()
+    options["env"].update(DBUS_SESSION_BUS_ADDRESS=BUS, PYTHONPATH=os.environ["PYTHONPATH"])
+    with Popen([INSTALLED / "cast-python", __file__, "--consumer"], stdin=PIPE, stdout=PIPE,
+               stderr=DEVNULL, bufsize=0, **options) as consumer:
+        try:
+            workflow(keyboard, consumer, tiles)
+        finally:
+            if consumer.poll() is None:
+                consumer.kill()
+
+
+if __name__ == "__main__":
+    require_guest()
+    args = sys.argv[1:]
+    if len(args) == 2 and args[0] == "--login":
+        login(args[1])
+    elif len(args) == 2 and args[0] == "--tile" and args[1] in ("public", "private"):
+        tile(args[1])
+    elif args == ["--consumer"]:
+        import gi
+        gi.require_version("Gst", "1.0")
+        from gi.repository import Gio, GLib, Gst
+        Gst.init(None)
+        try:
+            consume()
+        except FrameTimeout:
+            raise SystemExit(FRAME_EXPIRED) from None
+    elif not args and os.getuid() == os.geteuid() == 0:
+        with devices(keys=KEYS) as (keyboard, _), open_pad(), redirect_stdout(None):
+            main(keyboard)
+        print("cast: cancelled; live redaction, stop, fresh approval, lock and revocation")
+    else:
+        raise SystemExit("invalid cast guest invocation")

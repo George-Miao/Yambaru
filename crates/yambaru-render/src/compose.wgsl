@@ -39,6 +39,13 @@ fn fragment(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
     return color_decode(pixel, draw.selector, draw.white) * draw.opacity;
 }
 
+// Already linear. Both frame retention and local backdrop copies preserve
+// signed channels and alpha without an extra color transform or blend.
+@fragment
+fn retain(@builtin(position) position: vec4f) -> @location(0) vec4f {
+    return textureLoad(source, vec2i(position.xy + draw.destination.xy), 0);
+}
+
 // Premultiplied working light already includes the black background. Resolve
 // once into a UNORM attachment: no second transfer on the attachment write.
 @fragment

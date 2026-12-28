@@ -1,6 +1,7 @@
 use std::io;
 
 use serde::Serialize;
+use wayland_client::protocol::wl_pointer::{Axis, AxisRelativeDirection, AxisSource};
 use yambaru_harness::ClientEvent;
 
 use crate::trace::{Client, Event, Trace};
@@ -33,6 +34,7 @@ pub struct Batch {
 
 pub struct Input {
     client: Client,
+    devices: bool,
     pub mode: Mode,
     pub framed: bool,
     pub focused: bool,
@@ -44,9 +46,10 @@ pub struct Input {
 }
 
 impl Input {
-    pub fn new(client: Client) -> Self {
+    pub fn new(client: Client, devices: bool) -> Self {
         Self {
             client,
+            devices,
             mode: Mode::Observe,
             framed: false,
             focused: false,
@@ -158,6 +161,12 @@ impl Input {
                     }
                     continue;
                 }
+                _ if self.devices => {
+                    let Some(record) = device(event) else {
+                        continue;
+                    };
+                    record
+                }
                 _ => continue,
             };
             trace.emit(self.client, record)?;
@@ -183,6 +192,76 @@ impl Input {
             Mode::Drag => Some(Request::Drag(serial)),
             Mode::StaleDrag => Some(Request::Drag(stale()?)),
         })
+    }
+}
+
+fn device(event: ClientEvent) -> Option<Event<'static>> {
+    Some(match event {
+        ClientEvent::Keymap => Event::Keymap,
+        ClientEvent::EnterKey(key) => Event::EnterKey { key },
+        ClientEvent::RepeatInfo { rate, delay } => Event::RepeatInfo { rate, delay },
+        ClientEvent::Modifiers {
+            serial,
+            depressed,
+            latched,
+            locked,
+            group,
+        } => Event::Modifiers {
+            serial,
+            depressed,
+            latched,
+            locked,
+            group,
+        },
+        ClientEvent::AxisSource(source) => Event::AxisSource {
+            source: match source {
+                AxisSource::Wheel => "wheel",
+                AxisSource::Finger => "finger",
+                AxisSource::Continuous => "continuous",
+                AxisSource::WheelTilt => "wheel_tilt",
+                _ => return None,
+            },
+        },
+        ClientEvent::AxisRelativeDirection { axis, direction } => Event::AxisRelativeDirection {
+            axis: axis_name(axis)?,
+            direction: match direction {
+                AxisRelativeDirection::Identical => "identical",
+                AxisRelativeDirection::Inverted => "inverted",
+                _ => return None,
+            },
+        },
+        ClientEvent::AxisValue120 { axis, value120 } => Event::AxisValue120 {
+            axis: axis_name(axis)?,
+            value120,
+        },
+        ClientEvent::VerticalAxis { time, value } => Event::Axis {
+            axis: "vertical",
+            time,
+            value,
+        },
+        ClientEvent::HorizontalAxis { time, value } => Event::Axis {
+            axis: "horizontal",
+            time,
+            value,
+        },
+        ClientEvent::VerticalStop(time) => Event::AxisStop {
+            axis: "vertical",
+            time,
+        },
+        ClientEvent::HorizontalStop(time) => Event::AxisStop {
+            axis: "horizontal",
+            time,
+        },
+        ClientEvent::AxisFrame => Event::AxisFrame,
+        _ => return None,
+    })
+}
+
+fn axis_name(axis: Axis) -> Option<&'static str> {
+    match axis {
+        Axis::VerticalScroll => Some("vertical"),
+        Axis::HorizontalScroll => Some("horizontal"),
+        _ => None,
     }
 }
 

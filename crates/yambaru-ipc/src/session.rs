@@ -1,10 +1,24 @@
+mod desktop;
+mod lock;
+mod reload;
+
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::rc::Rc;
 
+use compio::net::UnixStream;
 use local_event::Event;
 
+pub(crate) use self::lock::Ticket;
+pub(crate) use self::reload::Receipt;
+pub use self::reload::Reload;
 use crate::{Change, Command, Failure, Outcome, Reply, Request, Snapshot, Source};
+
+pub(crate) enum Decision {
+    Ready(Reply),
+    Waiting(Ticket),
+    Reload(Receipt),
+}
 
 /// Counts authenticated requests accepted into the inbox. Settlement is the
 /// final decision, not delivery over a socket that may already have closed.
@@ -28,7 +42,10 @@ struct Session {
     stats: Cell<Stats>,
     closed: Cell<bool>,
     changed: Event,
-    // All cursors share this one bounded history, not a copy per reader.
+    desktop: desktop::Feed,
+    cover: RefCell<Option<Rc<lock::Cover>>>,
+    reload: RefCell<reload::Worker>,
+    // All policy cursors share this one bounded history, not a copy per reader.
     history: RefCell<VecDeque<Change>>,
     limit: usize,
 }
@@ -44,6 +61,9 @@ impl Handle {
             stats: Cell::default(),
             closed: Cell::new(false),
             changed: Event::new(),
+            desktop: desktop::Feed::new(),
+            cover: RefCell::default(),
+            reload: RefCell::default(),
             history: RefCell::new(VecDeque::with_capacity(limit)),
             limit,
         }))
@@ -65,34 +85,69 @@ impl Handle {
 
     pub(crate) fn close(&self) {
         self.0.closed.set(true);
+        self.0.desktop.clear();
+        self.interrupt_lock();
+        self.0.reload.borrow().cancel();
     }
 
     /// Dispatch a test-action key press synchronously, on the same revision
     /// timeline as remote actions. Late input after shutdown has no effect.
     pub fn binding(&self) {
-        self.reduce(Request::new(0, Command::TestAction), Source::Binding);
+        self.reduce(
+            Request::new(0, Command::TestAction),
+            Source::Binding,
+            None,
+            None,
+        );
     }
 
-    pub(crate) fn reduce(&self, request: Request, source: Source) -> Reply {
+    pub(crate) fn reduce(
+        &self,
+        request: Request,
+        source: Source,
+        lock: Option<&dyn Fn() -> bool>,
+        peer: Option<UnixStream>,
+    ) -> Decision {
         let current = self.snapshot();
-        let reject = |error| Reply::error(request.id, error);
+        let reject = |error| Decision::Ready(Reply::error(request.id, error));
         if self.0.closed.get() {
             return reject(Failure::Cancelled);
         }
         if request.epoch.is_some_and(|epoch| epoch != current.epoch) {
             return reject(Failure::StaleEpoch);
         }
-        if request
-            .expected_revision
-            .is_some_and(|rev| rev != current.revision)
-        {
-            return reject(Failure::StaleRevision);
-        }
         let result = match request.command {
+            Command::Desktop | Command::WatchDesktop => {
+                self.desktop_outcome(request.expected_revision)
+            }
+            _ if request
+                .expected_revision
+                .is_some_and(|rev| rev != current.revision) =>
+            {
+                return reject(Failure::StaleRevision);
+            }
             Command::Version => Outcome::Version {
                 server: env!("CARGO_PKG_VERSION").to_owned(),
             },
             Command::Snapshot | Command::Subscribe => Outcome::Snapshot(current),
+            Command::Lock => {
+                let Some(admit) = lock else {
+                    return reject(Failure::Unavailable);
+                };
+                if !admit() {
+                    return reject(Failure::Cancelled);
+                }
+                return self.wait_for_cover();
+            }
+            Command::Reload => {
+                let Some(peer) = peer else {
+                    return reject(Failure::Unavailable);
+                };
+                return match self.reload(peer) {
+                    Ok(receipt) => Decision::Reload(receipt),
+                    Err(error) => reject(error),
+                };
+            }
             Command::TestAction => {
                 let Some(revision) = current.revision.checked_add(1) else {
                     return reject(Failure::Exhausted);
@@ -114,7 +169,7 @@ impl Handle {
                 Outcome::Applied(change)
             }
         };
-        Reply::new(request.id, result)
+        Decision::Ready(Reply::new(request.id, result))
     }
 
     pub(crate) async fn next(&self, revision: u64) -> (u64, Outcome) {

@@ -1,0 +1,457 @@
+//! One plan per real submission. Only a matching flip promotes the sampled
+//! pose, immutable source copies and the renderer's prior working image.
+
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+
+use smithay::reexports::pixman::Region32;
+use yambaru_color::Target as Destination;
+use yambaru_render::{
+    Damage, Draw, Error, Format, Frame, History, Layout, Plan, Renderer, Target, Texture, Window,
+    WindowScene,
+};
+
+use super::{Head, Image, Opacity, Pixels, Sample, Scene, State, opaque_region, panel, union_rect};
+use crate::session::cast;
+use crate::session::workspaces::Hud;
+
+mod damage;
+mod layers;
+mod privacy;
+
+use layers::{Body, Fill};
+pub(in crate::session::gpu) use privacy::Evidence;
+
+#[derive(Default)]
+pub(in crate::session::gpu) struct Workspace {
+    shown: Option<Receipt>,
+    presented: Duration,
+    pending: Option<Receipt>,
+    tick: Option<Instant>,
+    barrier: Option<Instant>,
+    waiting: bool,
+}
+
+impl Workspace {
+    pub fn request(&mut self, barrier: Option<Instant>) {
+        self.barrier = barrier;
+        self.waiting = true;
+    }
+
+    pub fn waiting(&self) -> bool {
+        self.waiting
+    }
+
+    pub fn admitted(&mut self) {
+        self.barrier = None;
+        self.waiting = false;
+    }
+
+    pub fn deadline(&self, queued: Option<Instant>, due: bool) -> Option<Instant> {
+        // The configure cohort may gate a new plan, never a fence, KMS
+        // retry or flip already in progress.
+        let next = match (queued, self.barrier) {
+            (Some(at), Some(barrier)) if due => Some(at.max(barrier)),
+            _ => queued,
+        };
+        next.into_iter().chain(self.tick).min()
+    }
+
+    pub fn blocked(&self, now: Instant) -> bool {
+        self.barrier.is_some_and(|at| at > now)
+    }
+
+    pub fn tick(&mut self, now: Instant) -> bool {
+        self.tick.take_if(|at| *at <= now).is_some()
+    }
+
+    pub fn reject(&mut self) {
+        self.pending = None;
+    }
+
+    pub fn invalidate(&mut self) {
+        for receipt in self.shown.iter_mut().chain(&mut self.pending) {
+            receipt.current = false;
+            receipt.history = None;
+        }
+    }
+
+    pub fn confirm(&mut self, next: Option<Instant>, presented: Duration) {
+        self.shown = self.pending.take();
+        self.presented = presented;
+        self.tick = next;
+    }
+
+    #[cfg(feature = "test-input")]
+    pub fn repaint(&self) -> Option<[i32; 4]> {
+        Some(self.shown.as_ref()?.repaint)
+    }
+}
+
+struct Upload {
+    hud: Hud,
+    texture: Texture,
+}
+
+struct Receipt {
+    scene: Scene,
+    // Shell textures live only through the display submission. Keep only
+    // the exact ordering, commit and destination for the next damage pass.
+    shell: Image,
+    below: usize,
+    windows: Vec<Window>,
+    bodies: Vec<Body>,
+    fills: Vec<Fill>,
+    hud: Option<Rc<Upload>>,
+    foreground: usize,
+    cursor: usize,
+    passive: bool,
+    indicator: Option<(cast::Frame, Rc<Texture>)>,
+    clock: Option<f32>,
+    history: Option<History>,
+    current: bool,
+    #[cfg(feature = "test-input")]
+    repaint: [i32; 4],
+}
+
+enum Content<'a> {
+    Display(&'a Scene),
+    Capture(&'a [bool]),
+    Cast(&'a [bool], bool),
+}
+
+struct Pass<'a> {
+    target: Target,
+    deadline: Instant,
+    destination: Destination,
+    cursor: &'a Texture,
+}
+
+impl Head {
+    pub(super) fn compose_workspace(
+        &mut self,
+        state: &mut State,
+        target: Target,
+        deadline: Instant,
+        cursor: &Texture,
+        clock: Option<f32>,
+    ) -> Result<(), Error> {
+        let start = Instant::now();
+        let mut queued = std::mem::take(&mut state.head(self.id).queued);
+        state.stage_workspace(self.id, &mut queued);
+        queued.lock = Some(state.lock_frame(self.id));
+        queued.cast = state.cast_frame(self.id);
+        let mut scene = self.scene(false);
+        let mut shell = self.scene(true);
+        let workspace = self.workspace.as_mut().unwrap();
+        let previous = workspace.shown.as_ref();
+        let origin = state
+            .space
+            .output_geometry(&self.output)
+            .unwrap()
+            .loc
+            .to_f64();
+        if !state.locked() {
+            shell.members = scene.members.take();
+            shell.shell(state, self.id, origin, &mut queued);
+            scene.members = shell.members.take();
+        }
+        let plan = queued.workspace.as_deref_mut().unwrap();
+        let passive = plan.passive();
+        if passive {
+            // Navigation previews do not enter surfaces or change output
+            // preferences. Retain the canonical membership through the flip.
+            scene.members = None;
+        }
+        let indicator = if let Some(frame) = queued.cast {
+            let red = match previous.and_then(|p| p.indicator.as_ref()) {
+                Some((_, red)) => red.clone(),
+                None => Rc::new(state.buffers.renderer().upload(
+                    Layout {
+                        size: [1, 1],
+                        stride: 4,
+                        offset: 0,
+                        format: Format::Xrgb8888,
+                    },
+                    &[0x1f, 0, 0xff, 0xff],
+                )?),
+            };
+            Some((frame, red))
+        } else {
+            None
+        };
+        let mut next = Receipt {
+            scene,
+            shell: Image::default(),
+            below: shell.overlays,
+            windows: Vec::new(),
+            bodies: Vec::new(),
+            fills: Vec::new(),
+            hud: None,
+            foreground: 0,
+            cursor: 0,
+            passive,
+            indicator,
+            clock,
+            history: None,
+            current: true,
+            #[cfg(feature = "test-input")]
+            repaint: [0; 4],
+        };
+        next.layers(state, origin, plan, &mut queued.layers, previous)?;
+        plan.retain_exits(|lifetime| next.bodies.iter().any(|body| body.lifetime == lifetime));
+        plan.accepted(&queued.layers);
+        if let Some(hud) = state.workspace_hud(self.id, &self.output, plan)? {
+            next.hud = Some(match previous.and_then(|p| p.hud.as_ref()) {
+                Some(prior) if prior.hud == hud => prior.clone(),
+                _ => {
+                    let layout = Layout {
+                        size: hud.size,
+                        stride: hud.stride,
+                        offset: 0,
+                        format: Format::Argb8888,
+                    };
+                    let texture = state.buffers.renderer().upload(layout, hud.pixels())?;
+                    Rc::new(Upload { hud, texture })
+                }
+            });
+        }
+        next.foreground = next.scene.samples.len();
+        if !passive {
+            queued.pace_layers(self.id, state.control());
+        }
+        next.cursor = Self::overlays(state, &mut next.scene, &mut queued, origin, true);
+        if next
+            .scene
+            .samples
+            .iter()
+            .chain(&shell.samples)
+            .any(|sample| !sample.texture.is_owned())
+        {
+            // All client images must have left producer ownership before
+            // publication. Never turn an import/lease into a close snapshot.
+            return Err(Error::InvalidDmaBuf);
+        }
+        let plan = queued.workspace.as_ref().unwrap();
+        // Each indicator epoch needs its own real, full presentation, even
+        // when a new grant would paint exactly the same edge as the last.
+        let prior = previous
+            .filter(|p| p.current && p.indicator.as_ref().map(|(frame, _)| *frame) == queued.cast);
+        let rect = prior.and_then(|old| next.damage(old, plan.damage(), &shell.image));
+        if prior.is_some() && rect.is_none() && !plan.needs_receipt(state) {
+            self.queue.failed(target);
+            queued.discard();
+            state.head(self.id).queued = queued;
+            return Ok(());
+        }
+        // A control-only transition still needs a real receipt. Reuse a
+        // compatible working image without acquiring any invisible draw;
+        // absent history or an invalidated target instead requires a rebuild.
+        let damage = prior
+            .and_then(|p| p.history.as_ref())
+            .map(|previous| Damage {
+                previous,
+                rect: rect.unwrap_or([0; 4]),
+            });
+        let bands = (!shell.samples.is_empty()).then_some((&mut shell, next.foreground));
+        let opaque_fills = next
+            .fills
+            .iter()
+            .filter(|fill| fill.color[3] == 255)
+            .map(|fill| fill.rect);
+        let feedback =
+            next.scene
+                .visible_feedback(&next.windows, bands, opaque_fills, queued.cast.is_some());
+        let pass = Pass {
+            target,
+            deadline,
+            destination: self.destination,
+            cursor,
+        };
+        let frame = next.render(
+            state.buffers.renderer(),
+            pass,
+            damage,
+            Content::Display(&shell),
+        )?;
+        next.shell = shell.image;
+        next.history = frame.history();
+        #[cfg(feature = "test-input")]
+        {
+            next.repaint = frame.repaint();
+            self.trace.started(start);
+        }
+        self.queue.submit(frame, feedback)?;
+        self.next = start + self.refresh;
+        if let Some(members) = next.scene.members.take() {
+            self.members.queued = members;
+        } else {
+            self.members.retain_shown();
+        }
+        // No feedback ticket, input region or protocol object can escape
+        // into the retained composition. The queue owns submitted tickets.
+        for sample in &mut next.scene.samples {
+            sample.feedback = None;
+            sample.opaque = Opacity::Unknown;
+        }
+        workspace.pending = Some(next);
+        workspace.tick = None;
+        queued.rendering = Some(target);
+        state.head(self.id).queued = queued;
+        state.submit_workspace(self.id);
+        Ok(())
+    }
+}
+
+impl Receipt {
+    fn render(
+        &self,
+        renderer: &mut Renderer,
+        pass: Pass<'_>,
+        damage: Option<Damage<'_>>,
+        content: Content<'_>,
+    ) -> Result<Frame, Error> {
+        let scene = &self.scene;
+        let (shell, denied, cast) = match content {
+            Content::Display(shell) => (Some(shell), None, None),
+            Content::Capture(mask) => (None, Some(mask), None),
+            Content::Cast(mask, cursor) => (None, Some(mask), Some(cursor)),
+        };
+        let count = shell.map_or(0, |s| s.samples.len());
+        let mut draws = Vec::with_capacity(scene.samples.len() + self.fills.len() + count + 3);
+        if let Some(shell) = shell {
+            for i in 0..shell.overlays {
+                draws.push(shell.draw(i, pass.cursor, false));
+            }
+        }
+        if cast.is_none() {
+            for fill in &self.fills {
+                draws.push(fill.draw());
+            }
+        }
+        // A portal receives neither the navigation stack nor the trailing
+        // ghost, drag icon or arbitrary HUD. Cursor is separately negotiated.
+        let limit = match cast {
+            Some(_) if self.passive => 0,
+            Some(_) => scene.overlays,
+            None => scene.samples.len(),
+        };
+        let offset = draws.len();
+        for index in 0..=limit {
+            if index == self.foreground
+                && let Some(shell) = shell
+            {
+                if let Some(upload) = &self.hud {
+                    draws.push(Draw {
+                        overlay: true,
+                        ..Draw::new(&upload.texture, upload.hud.origin)
+                    });
+                }
+                for i in shell.overlays..shell.samples.len() {
+                    draws.push(shell.draw(i, pass.cursor, false));
+                }
+            }
+            if index < limit {
+                draws.push(scene.draw(index, pass.cursor, denied.is_some_and(|mask| mask[index])));
+            }
+        }
+        if let Some(true) = cast {
+            for index in self.cursor..scene.samples.len() {
+                if !denied.unwrap()[index] {
+                    draws.push(scene.draw(index, pass.cursor, false));
+                }
+            }
+        }
+        if cast != Some(false) {
+            scene.crosshair(&mut draws, pass.cursor);
+        }
+        let size = [scene.clip.size.w as u32, scene.clip.size.h as u32];
+        if shell.is_some()
+            && let Some((_, red)) = &self.indicator
+        {
+            cast::indicator(size, |[x, y, w, h], rgb| {
+                let color = if rgb == 0xffffff {
+                    pass.cursor
+                } else {
+                    red.as_ref()
+                };
+                draws.push(Draw {
+                    size: [w, h],
+                    overlay: true,
+                    ..Draw::new(color, [x as i32, y as i32])
+                });
+            });
+        }
+        let plan = Plan {
+            target: pass.target,
+            deadline: pass.deadline,
+            size,
+            draws: &draws,
+            cursor: None,
+            readback: false,
+        };
+        let windows = if cast.is_some() {
+            &self.windows[..self.windows.partition_point(|window| window.first < limit)]
+        } else {
+            &self.windows[..]
+        };
+        let mut shifted;
+        let windows =
+            if offset != 0 || cast.is_some() && windows.iter().any(|w| w.animation.is_some()) {
+                shifted = windows.to_vec();
+                for window in &mut shifted {
+                    window.first += offset;
+                    if cast.is_some() {
+                        window.animation = None;
+                    }
+                }
+                &shifted[..]
+            } else {
+                windows
+            };
+        let scene = WindowScene {
+            panel: self
+                .clock
+                .filter(|_| cast.is_none())
+                .map(|time| panel(size, time)),
+            windows,
+            damage,
+        };
+        renderer.windows(plan, pass.destination, 0, scene)
+    }
+}
+
+// A translucent group cannot occlude feedback from the stack underneath it.
+// Use the rectangular interior only: an antialiased corner never establishes
+// opaque coverage, even if the submitted buffer is XRGB.
+pub(super) fn occlude(
+    covered: Region32,
+    window: &Window,
+    sample: &Sample,
+    rect: Pixels,
+) -> Region32 {
+    if window.opacity < 1. || window.style.opacity != 255 {
+        return covered;
+    }
+    let [l, t, r, b] = window.bounds;
+    let radius = f32::from(window.style.radius) * window.scale;
+    let mut interior = Region32::default();
+    for [x, y, right, bottom] in [
+        [l + radius, t, r - radius, b],
+        [l, t + radius, r, b - radius],
+    ] {
+        let x = x.ceil() as i32;
+        let y = y.ceil() as i32;
+        let right = right.floor() as i32;
+        let bottom = bottom.floor() as i32;
+        if x < right && y < bottom {
+            interior = interior.union_rect(x, y, right.abs_diff(x), bottom.abs_diff(y));
+        }
+    }
+    let opaque = match &sample.opaque {
+        Opacity::Full => union_rect(&Region32::default(), rect),
+        Opacity::Region(region, size) => opaque_region(region, *size, rect),
+        Opacity::Unknown => return covered,
+    };
+    covered.union(&opaque.intersect(&interior))
+}

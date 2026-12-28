@@ -27,11 +27,11 @@ class Pad:
         self.tracking = 0
         self.x = 820
 
-    def frame(self, count, dx=0, y=1100):
+    def frame(self, count, dx=0, y=1100, *, spacing=340):
         # Only the trailing contacts lift. Recontact always gets new IDs.
         x = self.x + dx
         if not (0 <= count <= len(TOOLS) and Y.min <= y <= Y.max
-                and X.min <= x <= X.max - 340 * (count - 1)):
+                and X.min <= x <= X.max - spacing * (count - 1)):
             raise ValueError((count, x, y))
         write = self.device.write
         write(e.EV_KEY, e.BTN_TOUCH, int(count > 0))
@@ -43,7 +43,7 @@ class Pad:
             if slot >= self.contacts:
                 self.tracking += 1
                 write(e.EV_ABS, e.ABS_MT_TRACKING_ID, self.tracking)
-            write(e.EV_ABS, e.ABS_MT_POSITION_X, x + slot * 340)
+            write(e.EV_ABS, e.ABS_MT_POSITION_X, x + slot * spacing)
             write(e.EV_ABS, e.ABS_MT_POSITION_Y, y)
         if count != self.contacts:
             if self.contacts:

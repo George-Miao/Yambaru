@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 pub use gpu::Export;
 #[cfg(feature = "test-input")]
 pub use gpu::FrameMetrics;
-pub use graphics::{GraphicsConfig, OutputConfig};
+pub use graphics::{GraphicsConfig, OutputConfig, WindowConfig};
 use host::Nested;
 pub use native::{NativeOutput, NativeStatus};
 use render::{Head, VirtualOutput};
@@ -17,37 +17,53 @@ use smithay::desktop::{PopupGrab, PopupManager, Space, Window};
 use smithay::input::keyboard::{KeyboardHandle, SerializedMods};
 use smithay::input::pointer::{CursorImageStatus, PointerHandle};
 use smithay::input::{Seat, SeatState};
+use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::reexports::wayland_server::{DisplayHandle, ListeningSocket};
 use smithay::utils::{Logical, Point};
 use smithay::wayland::compositor::CompositorState;
 use smithay::wayland::fractional_scale::FractionalScaleManagerState;
+use smithay::wayland::keyboard_shortcuts_inhibit::KeyboardShortcutsInhibitState;
 use smithay::wayland::output::OutputManagerState;
 use smithay::wayland::pointer_constraints::PointerConstraintsState;
 use smithay::wayland::relative_pointer::RelativePointerManagerState;
-use smithay::wayland::selection::data_device::DataDeviceState;
 use smithay::wayland::shell::xdg::XdgShellState;
+use smithay::wayland::shell::xdg::decoration::XdgDecorationState;
 use smithay::wayland::shm::ShmState;
 use smithay::wayland::viewporter::ViewporterState;
+pub use workspaces::{
+    Background, InitialPlacement, PlacementEffect, PlacementOutput, PlacementRules,
+    PlacementWorkspace, SceneProfile, WorkspaceMode, WorkspaceStatus,
+};
 
 use crate::Trackpad;
 
 mod buffer;
+mod cast;
 mod color;
 mod configure;
+mod decoration;
 #[cfg(feature = "test-input")]
 mod fixture;
 mod gpu;
 mod graphics;
 mod host;
+mod idle;
+mod ime;
 mod input;
+pub mod keyboard;
+mod layer;
+mod lock;
 mod native;
 mod presentation;
+mod projected;
 mod render;
 mod scene;
+mod selection;
 mod server;
 mod shell;
 mod subsurface;
 mod transfer;
+mod workspaces;
 
 #[cfg(test)]
 mod tests;
@@ -123,6 +139,9 @@ pub struct Session {
     next_frame: Instant,
     synchronous: bool,
     delayed_callbacks: bool,
+
+    #[cfg(feature = "test-input")]
+    fixture_primary: Option<fixture::Primary>,
 }
 
 struct State {
@@ -131,14 +150,23 @@ struct State {
     shell: XdgShellState,
     objects: configure::ShellObjects,
     shm: ShmState,
-    clipboard: DataDeviceState,
+    selections: selection::Selections,
+    idle: idle::Idle,
+    layer: layer::Layers,
+    lock: lock::Lock,
+    cast: cast::Cast,
     seats: SeatState<Self>,
     seat: Seat<Self>,
     keyboard: KeyboardHandle<Self>,
+    keys: input::Keys,
+    shortcuts: Option<KeyboardShortcutsInhibitState>,
+    ime: Option<ime::Ime>,
     pointer: PointerHandle<Self>,
+    scroll: input::Scroll,
     pointer_origin: Option<Point<f64, Logical>>,
     pointer_inside: bool,
     keyboard_active: bool,
+    disconnected_focus: Option<WlSurface>,
     host_modifiers: Option<SerializedMods>,
     cursor: CursorImageStatus,
     pad: Trackpad,
@@ -150,12 +178,16 @@ struct State {
     popup_grab: Option<PopupGrab<Self>>,
     space: Space<Window>,
     windows: Vec<(Window, Point<i32, Logical>)>,
+    workspaces: Option<Box<workspaces::Workspaces>>,
     heads: Vec<Head>,
+    retired: render::Retired,
     popups: PopupManager,
     popup_order: u64,
     layers: Vec<scene::Layer>,
     buffers: buffer::Buffers,
     graphics: GraphicsConfig,
+    privacy_revision: u64,
+    window_hook: Option<yambaru_render::effects::WindowProgram>,
     #[cfg(feature = "test-input")]
     effect_time: Option<u32>,
     committed: bool,
@@ -179,13 +211,11 @@ impl Session {
         let state = &mut session.state;
         session.outputs = match target {
             Target::Nested => {
+                state.keys.host = true;
                 session.nested = Some(Box::new(Nested::connect(state)?));
                 Vec::new()
             }
-            Target::Headless => vec![
-                state.virtual_output(0, 0, 1.0, 640, 480)?,
-                state.virtual_output(1, 640, 1.5, 960, 720)?,
-            ],
+            Target::Headless => vec![state.headless_output(0)?, state.headless_output(1)?],
             Target::Virtual { width, height } => {
                 let output = state.virtual_output(0, 0, 1.0, width, height)?;
                 state
@@ -216,7 +246,17 @@ impl Session {
             next_frame: Instant::now(),
             synchronous: false,
             delayed_callbacks: false,
+            #[cfg(feature = "test-input")]
+            fixture_primary: None,
         })
+    }
+
+    /// Install a validated seat profile. Held routes keep their original
+    /// actions. A nested seat always follows its host's keymap instead.
+    pub fn install_keyboard(&mut self, profile: keyboard::Prepared) {
+        if self.nested.is_none() {
+            self.state.install_keyboard(profile);
+        }
     }
 
     /// Wait for file descriptor readiness. Cancelling this wait leaves queued
@@ -242,8 +282,15 @@ impl Session {
         )
     }
 
-    /// Earliest pending frame. Idle outputs have no periodic wakeup.
+    /// Earliest frame, seat action, idle timeout, output retirement or cast.
+    /// Retired globals still expire under lock and without active heads.
     pub fn deadline(&self) -> Option<Instant> {
+        let timers = self
+            .desktop_deadline()
+            .into_iter()
+            .chain(self.state.idle_deadline())
+            .chain(self.state.retired.deadline())
+            .chain(self.state.cast_deadline());
         if let Some(gpu) = &self.gpu {
             // KMS rejection can require an SDR repaint after this turn's
             // schedules were built, without leaving an outstanding flip.
@@ -254,10 +301,70 @@ impl Session {
                 .deadline()
                 .into_iter()
                 .chain(self.state.buffers.deadline())
+                .chain(timers)
                 .min();
         }
-        ((self.state.dirty || self.delayed_callbacks) && !self.outputs.is_empty())
-            .then_some(self.next_frame)
+        self.paint_deadline().into_iter().chain(timers).min()
+    }
+
+    fn desktop_deadline(&self) -> Option<Instant> {
+        if self.state.locked() {
+            return None;
+        }
+        self.state
+            .keyboard_deadline()
+            .into_iter()
+            .chain(self.state.release_deadline().filter(|_| {
+                self.native
+                    .as_deref()
+                    .and_then(native::Native::drained_input)
+                    .is_some()
+            }))
+            .chain(
+                self.state
+                    .drag_deadline()
+                    .filter(|_| !self.state.heads.is_empty()),
+            )
+            .chain(self.state.background_deadline())
+            .min()
+    }
+
+    fn paint_deadline(&self) -> Option<Instant> {
+        if let Some(native) = &self.native
+            && self.state.workspaces.is_some()
+        {
+            return native.workspace_deadline(&self.state);
+        }
+        if self.outputs.is_empty() {
+            return None;
+        }
+        if self.state.covering() {
+            return self.layout_deadline();
+        }
+        self.layout_deadline()
+            .into_iter()
+            .chain(
+                self.outputs
+                    .iter()
+                    .filter_map(|head| self.state.virtual_deadline(head.id)),
+            )
+            .min()
+    }
+
+    fn layout_deadline(&self) -> Option<Instant> {
+        if !self.state.dirty && (!self.delayed_callbacks || self.state.locked()) {
+            return None;
+        }
+        let ready = if self.state.scene_manual() {
+            self.state.started
+        } else {
+            self.next_frame
+        };
+        Some(
+            self.state
+                .workspace_barrier()
+                .map_or(ready, |cap| ready.max(cap)),
+        )
     }
 
     /// Process protocol requests and present due frames without blocking.
@@ -267,6 +374,10 @@ impl Session {
             native.dispatch(&mut self.state, &mut self.gpu)?;
         }
         self.server.dispatch(&mut self.state)?;
+        self.state.sync_cast();
+        if !self.state.locked() {
+            self.dispatch_desktop();
+        }
         if let Some(gpu) = &mut self.gpu {
             for surface in self.state.buffers.dispatch()? {
                 self.state.applied(&surface);
@@ -276,23 +387,34 @@ impl Session {
             native.paint(&mut self.state, &mut self.renderer)?;
         }
         if self.gpu.is_some() || self.native.is_some() {
-            self.server.display.flush_clients()?;
-            return Ok(true);
+            return self.finish_dispatch();
         }
         if let Some(nested) = &mut self.nested
             && !nested.dispatch(&mut self.state)?
         {
             return Ok(false);
         }
-        if self.state.dirty {
+        if self.state.workspaces.is_some() {
+            self.state.prepare_workspaces()?;
+        } else if self.state.dirty {
             self.state.refresh();
             if let Some(nested) = &mut self.nested {
                 self.state.dirty = !nested.present(&mut self.state, &mut self.renderer)?;
             }
         }
+        let deadline = self.paint_deadline();
         let now = Instant::now();
-        let due = self.deadline().is_some_and(|time| time <= now);
-        if self.state.dirty && (due || self.synchronous) {
+        let due = deadline.is_some_and(|time| time <= now);
+        if due && self.state.workspaces.is_some() {
+            // Applying focus on a confirmed frame may dirty a later activation
+            // configure. Never consume that change as part of the old frame.
+            let all = self.layout_deadline().is_some_and(|at| at <= now);
+            if all {
+                self.state.dirty = false;
+                self.next_frame = now + REFRESH;
+            }
+            self.present_workspace_heads(all, now)?;
+        } else if self.state.dirty && (due || self.synchronous) {
             self.state.publish();
             for output in &mut self.outputs {
                 self.state
@@ -302,14 +424,62 @@ impl Session {
             self.delayed_callbacks =
                 !due && (self.state.has_callbacks() || self.state.icon_callbacks());
         }
-        if due {
+        if due && self.state.workspaces.is_none() {
             for output in &self.outputs {
                 self.state.frame(&output.head);
             }
             self.delayed_callbacks = false;
             self.next_frame = now + REFRESH;
         }
-        self.server.display.flush_clients()?;
+        self.finish_dispatch()
+    }
+
+    fn dispatch_desktop(&mut self) {
+        self.state.sync_layer_input();
+        if !self.state.layer_focused() {
+            self.state.restore_disconnected_focus();
+        }
+        self.state.sync_seat();
+        let now = Instant::now();
+        self.state.tick_drag(now);
+        if self.state.release_deadline().is_some_and(|due| due <= now)
+            && let Some(input) = self
+                .native
+                .as_deref()
+                .and_then(native::Native::drained_input)
+        {
+            self.state
+                .settle_releases(now, false, |release| input.live(release));
+        }
+        if self
+            .state
+            .keyboard_deadline()
+            .is_some_and(|deadline| deadline <= now)
+        {
+            self.state.tick_keyboard(now);
+        }
+    }
+
+    fn finish_dispatch(&mut self) -> io::Result<bool> {
+        // Resolve the entire topology and presentation batch before sampling
+        // inhibitors. An expiring lock must precede any background callbacks.
+        self.state.sync_lock();
+        let now = Instant::now();
+        self.state.retired.expire(&self.state.display, now);
+        if self.state.dispatch_idle(now) {
+            self.state.request_lock();
+        }
+        if let Some(native) = &mut self.native {
+            native.reset_lock_input(&mut self.state);
+        }
+        // A flip can finish before a stop or an idle lock in the same turn.
+        // Deliver only after those decisions, even when no repaint was due.
+        self.state.sync_cast();
+        self.dispatch_cast()?;
+        if !self.state.locked() {
+            self.state.pace_background();
+        }
+        self.server.flush(&mut self.state)?;
         Ok(true)
     }
 
@@ -331,7 +501,10 @@ impl Session {
             TestInput::Relative(dx, dy, time_us) => state.relative((dx, dy), (dx, dy), time_us),
             TestInput::Button(code, down, time) => state.button(code, down, time),
             TestInput::CancelButton(code, time) => state.cancel_button(code, time),
-            TestInput::Key(code, down, time) => state.key(code, down, time),
+            TestInput::Key(code, down, time) if self.nested.is_some() => {
+                state.key(code, down, time)
+            }
+            TestInput::Key(code, down, time) => state.native_key(0, code, down, time, false, None),
             TestInput::Pad { time_us, dx, dy } => {
                 let delta = state.pad.motion(time_us, dx, dy);
                 state.relative(delta, (dx, dy), time_us);
@@ -380,20 +553,30 @@ impl State {
         FractionalScaleManagerState::new::<Self>(&display);
         ViewporterState::new::<Self>(&display);
         OutputManagerState::new_with_xdg_output::<Self>(&display);
-        Ok(Self {
+        XdgDecorationState::new::<Self>(&display);
+        let mut state = Self {
             compositor: CompositorState::new_v6::<Self>(&display),
             shell: XdgShellState::new_with_capabilities::<Self>(&display, []),
             objects: configure::ShellObjects::default(),
             shm: ShmState::new::<Self>(&display, []),
-            clipboard: DataDeviceState::new::<Self>(&display),
+            selections: selection::Selections::new(&display),
+            idle: idle::Idle::default(),
+            layer: layer::Layers::new(&display),
+            lock: lock::Lock::new(&display),
+            cast: cast::Cast::default(),
             display,
             seats,
             seat,
             keyboard,
+            keys: input::Keys::default(),
+            shortcuts: None,
+            ime: None,
             pointer,
+            scroll: input::Scroll::default(),
             pointer_origin: None,
             pointer_inside: true,
             keyboard_active: true,
+            disconnected_focus: None,
             host_modifiers: None,
             cursor: CursorImageStatus::default_named(),
             pad: Trackpad::new(40.0).expect("valid virtual pad resolution"),
@@ -405,18 +588,36 @@ impl State {
             popup_grab: None,
             space: Space::default(),
             windows: Vec::new(),
+            workspaces: None,
             heads: Vec::new(),
+            retired: render::Retired::default(),
             popups: PopupManager::default(),
             popup_order: 0,
             layers: Vec::new(),
             buffers: buffer::Buffers::default(),
             graphics: GraphicsConfig::default(),
+            privacy_revision: 0,
+            window_hook: None,
             #[cfg(feature = "test-input")]
             effect_time: None,
             committed: false,
             dirty: true,
             started: Instant::now(),
-        })
+        };
+        state.init_keyboard();
+        Ok(state)
+    }
+
+    // Focus callbacks can run under the keyboard lock. Reconcile the text
+    // target first, after the complete seat or protocol transition unwinds.
+    fn sync_seat(&mut self) {
+        if self.locked() {
+            return;
+        }
+        self.sync_ime();
+        self.sync_selection_focus();
+        self.sync_ime_output();
+        self.sync_keyboard();
     }
 
     fn time(&self) -> u32 {

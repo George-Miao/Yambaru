@@ -2,16 +2,31 @@ use std::collections::BTreeMap;
 use std::io;
 
 use yambaru_color::Target;
+use yambaru_core::geometry::Scale;
 use yambaru_kms::SignalPolicy;
-use yambaru_render::effects::Program;
+use yambaru_render::effects::{Program, WindowProgram};
 
-use super::{Session, State};
+use super::{Background, SceneProfile, Session, State};
 
 /// Display policy is selected once per connector generation, never per window.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct OutputConfig {
     pub mode: SignalPolicy,
     pub white_nits: u16,
+    /// Physical pixels per logical pixel. Only the desktop permits a value
+    /// other than 1×.
+    pub scale: Scale,
+}
+
+impl OutputConfig {
+    /// Construct a desktop output scale in 1/120 increments, from 1× to 3×.
+    pub fn scale_120(units: u32) -> io::Result<Scale> {
+        Scale::new(units)
+            .filter(|_| (120..=360).contains(&units))
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, "output scale must be 1 to 3")
+            })
+    }
 }
 
 impl Default for OutputConfig {
@@ -19,6 +34,7 @@ impl Default for OutputConfig {
         Self {
             mode: SignalPolicy::Sdr,
             white_nits: Target::SDR.white(),
+            scale: Scale::new(120).unwrap(),
         }
     }
 }
@@ -30,11 +46,105 @@ pub struct GraphicsConfig {
     pub effect: Option<Program>,
 }
 
+impl GraphicsConfig {
+    /// Prepare exact, case-sensitive app ID hints for desktop set comparison.
+    /// Profiles do this off the session thread; direct callers may supply an
+    /// unordered list. Neither duplicates nor order affect capture permission.
+    pub fn normalize_desktop_privacy(&mut self) -> io::Result<()> {
+        let apps = &mut self.private_apps;
+        if apps.iter().any(|id| id.is_empty() || id.trim() != id) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "expected exact protected app IDs",
+            ));
+        }
+        if !apps.is_sorted_by(|a, b| a < b) {
+            apps.sort_unstable();
+            apps.dedup();
+        }
+        Ok(())
+    }
+}
+
+/// The hook is compiled off the session thread, alongside the panel program.
+#[derive(Debug)]
+pub struct WindowConfig {
+    pub profile: SceneProfile,
+    pub hook: Option<WindowProgram>,
+    pub background: Background,
+}
+
+enum Windows {
+    Keep,
+    Replace(Option<WindowConfig>),
+}
+
 impl Session {
+    /// Permission interval for asynchronous exports. Compare at publication
+    /// alongside `lock_revision`: restoring an earlier set is a new interval.
+    pub fn privacy_revision(&self) -> u64 {
+        self.state.privacy_revision
+    }
+
     /// Install before the first native dispatch. A new display policy requires
     /// a new session, even when all outputs are temporarily unplugged.
     pub fn configure_graphics(&mut self, config: GraphicsConfig) -> io::Result<()> {
+        self.install_graphics(config, Windows::Keep)
+    }
+
+    /// Apply one validated graphics transaction. Removing the profile disables
+    /// styling and motion, without changing the running compositor's backend.
+    pub fn configure_scene(
+        &mut self,
+        graphics: GraphicsConfig,
+        windows: Option<WindowConfig>,
+    ) -> io::Result<()> {
+        if let Some(config) = &windows {
+            config.profile.validate()?;
+            if self.state.workspaces.is_none() {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "window scenes require a workspace session",
+                ));
+            }
+            if self.gpu.is_none() && config.hook.is_some() {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "window hooks require Vulkan",
+                ));
+            }
+        }
+        self.install_graphics(graphics, Windows::Replace(windows))
+    }
+
+    fn install_graphics(&mut self, mut config: GraphicsConfig, windows: Windows) -> io::Result<()> {
+        let hook = match &windows {
+            Windows::Keep => self.state.window_hook.as_ref(),
+            Windows::Replace(next) => next.as_ref().and_then(|config| config.hook.as_ref()),
+        };
+        // The first output may arrive after configuration. Desktop policy
+        // must be valid on either renderer and remain the same on reload.
+        let desktop = self.state.desktop();
+        if desktop && (config.effect.is_some() || hook.is_some()) {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "the native desktop does not support shader hooks",
+            ));
+        }
         for output in config.outputs.values() {
+            OutputConfig::scale_120(output.scale.units())?;
+            if !desktop && output.scale.units() != 120 {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "output scaling requires the native desktop",
+                ));
+            }
+            if desktop && output.mode != SignalPolicy::Sdr {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "the native desktop requires SDR outputs",
+                ));
+            }
             Target::capture(output.white_nits)
                 .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
         }
@@ -46,20 +156,48 @@ impl Session {
                 "output policy cannot change during a native session",
             ));
         }
-        if let Some(gpu) = &mut self.gpu {
-            if let Some(program) = &config.effect {
-                self.state
-                    .buffers
-                    .renderer()
-                    .install(program)
-                    .map_err(io::Error::other)?;
-            }
-            // A failed validation or pipeline creation above leaves both the
-            // old display graph and the active permission snapshot intact.
+        if desktop {
+            config.normalize_desktop_privacy()?;
+        } else if self.gpu.is_some() {
+            // Desktop hooks are always disabled. Reinstalling the bundled
+            // shaders would retire valid history even on an unchanged reload.
+            self.state
+                .buffers
+                .renderer()
+                .install_effects(config.effect.as_ref(), hook)
+                .map_err(io::Error::other)?;
+        }
+
+        // No fallible work remains. Fence even a chooser with no grant yet,
+        // before installing any part of the new scene.
+        let privacy_changed = self.state.graphics.private_apps != config.private_apps;
+        if privacy_changed {
+            self.state.stop_sharing();
+            self.state.privacy_revision += 1;
+        }
+        if (!desktop || privacy_changed)
+            && let Some(gpu) = &mut self.gpu
+        {
             gpu.revoke(None);
-            if self.state.graphics.effect.is_some() || config.effect.is_some() {
+            if self.state.workspaces.is_some()
+                || self.state.graphics.effect.is_some()
+                || config.effect.is_some()
+            {
+                // Invalidate both shown and in-flight receipts. A late flip
+                // can settle its resources, not authorize the next export.
                 gpu.invalidate(&mut self.state);
             }
+        }
+        if let Windows::Replace(next) = windows
+            && self.state.workspaces.is_some()
+        {
+            self.state
+                .install_workspace_scene(next.as_ref().map(|config| config.profile));
+            let (hook, background) = next
+                .map(|config| (config.hook, config.background))
+                .unwrap_or_default();
+            self.state.window_hook = hook;
+            self.state.install_background(background);
         }
         self.state.graphics = config;
         Ok(())

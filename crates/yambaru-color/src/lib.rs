@@ -3,6 +3,7 @@
 //! sRGB inputs scale with the destination's diffuse white.
 
 mod source;
+pub mod style;
 mod target;
 
 pub use source::{Alpha, Color, Encoding, Intent};

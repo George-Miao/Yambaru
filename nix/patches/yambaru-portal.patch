@@ -1,0 +1,2177 @@
+--- a/meson.build
++++ b/meson.build
+@@ -50,15 +50,12 @@
+ xdpw_files = files(
+ 	'src/core/main.c',
+ 	'src/core/logger.c',
+-	'src/core/config.c',
+ 	'src/core/request.c',
+ 	'src/core/session.c',
+ 	'src/core/string_util.c',
+ 	'src/core/timer.c',
+ 	'src/core/timespec_util.c',
+-	'src/screenshot/screenshot.c',
+ 	'src/screencast/screencast.c',
+-	'src/screencast/chooser.c',
+ 	'src/screencast/screencast_common.c',
+ 	'src/screencast/ext_image_copy.c',
+ 	'src/screencast/wlr_screencast.c',
+--- a/include/xdpw.h
++++ b/include/xdpw.h
+@@ -30,8 +30,15 @@
+ 	struct xdpw_timer *next_timer;
+ };
+ 
++#define MAX_MONITORS 16
++
+ struct xdpw_request {
+ 	sd_bus_slot *slot;
++	sd_bus_message *call;
++	pid_t child;
++	int pidfd, result;
++	uint32_t monitors[MAX_MONITORS];
++	size_t count;
+ };
+ 
+ struct xdpw_session {
+@@ -39,6 +46,9 @@
+ 	sd_bus_slot *slot;
+ 	char *session_handle;
+ 	bool closed;
++	struct xdpw_request request;
++	sd_bus_track *peer;
++	struct xdpw_timer *expiry;
+ 	struct xdpw_screencast_session_data screencast_data;
+ };
+ 
+@@ -61,10 +71,14 @@
+ int xdpw_screenshot_init(struct xdpw_state *state);
+ int xdpw_screencast_init(struct xdpw_state *state);
+ 
+-struct xdpw_request *xdpw_request_create(sd_bus *bus, const char *object_path);
+-void xdpw_request_destroy(struct xdpw_request *req);
++int xdpw_request_begin(struct xdpw_session *sess, sd_bus_message *call, const char *path);
++void xdpw_request_finish(struct xdpw_request *req);
++int xdpw_choose(struct xdpw_request *req, struct wl_list *outputs);
++struct xdpw_wlr_output *xdpw_choice(struct xdpw_request *req, struct wl_list *outputs);
++int xdpw_dispatch_session(struct xdpw_state *state, int ready_fd);
++struct xdpw_session *xdpw_current_session(struct xdpw_state *state);
+ 
+-struct xdpw_session *xdpw_session_create(struct xdpw_state *state, sd_bus *bus, char *object_path);
++struct xdpw_session *xdpw_session_create(struct xdpw_state *state, sd_bus *bus, const char *object_path);
+ void xdpw_session_destroy(struct xdpw_session *req);
+ 
+ struct xdpw_timer *xdpw_add_timer(struct xdpw_state *state,
+--- a/include/screencast_common.h
++++ b/include/screencast_common.h
+@@ -16,7 +16,6 @@
+ // this backend is loaded and supplies pipewire-serial in the stream
+ // dict.
+ #define XDP_CAST_PROTO_VER 6
+-#define XDP_CAST_DATA_VER 1
+ 
+ enum cursor_modes {
+   HIDDEN = 1,
+@@ -113,6 +112,7 @@
+ 	// pipewire
+ 	struct pw_context *pwr_context;
+ 	struct pw_core *core;
++	bool exclusive_supported;
+ 
+ 	// wlroots
+ 	struct wl_list output_list;
+@@ -150,11 +150,6 @@
+ 	struct xdpw_toplevel *toplevel;
+ };
+ 
+-struct xdpw_screencast_restore_data {
+-	uint32_t version;
+-	const char *output_name;
+-};
+-
+ struct xdpw_format_modifier_pair {
+ 	uint32_t fourcc;
+ 	uint64_t modifier;
+@@ -201,9 +196,25 @@
+ 	uint32_t seq;
+ 	uint32_t node_id;
+ 	uint64_t pipewire_serial;
+-	bool pwr_stream_state;
++	struct pw_registry *registry;
++	struct spa_hook registry_listener;
++	struct pw_node *source;
++	struct spa_hook source_listener;
++	struct pw_port *port;
++	struct spa_hook port_listener;
++	uint32_t port_id;
++	bool exclusive;
++	bool port_checked;
++	struct pw_link *consumer;
++	struct spa_hook consumer_listener;
++	uint32_t consumer_id;
++	bool published;
++	bool link_active;
++	bool running;
++	bool ended;
+ 	uint32_t framerate;
+ 	struct xdpw_timer *process_retry;
++	struct xdpw_timer *capture_timer;
+ 
+ 	// wlroots
+ 	union {
+@@ -225,7 +236,6 @@
+ struct xdpw_screencast_session_data {
+ 	struct xdpw_screencast_instance *screencast_instance;
+ 	uint32_t cursor_mode;
+-	uint32_t persist_mode;
+ };
+ 
+ struct xdpw_wlr_output {
+@@ -265,8 +275,5 @@
+ 
+ int xdpw_bpp_from_drm_fourcc(uint32_t format);
+ 
+-enum xdpw_chooser_types get_chooser_type(const char *chooser_type);
+-const char *chooser_type_str(enum xdpw_chooser_types chooser_type);
+-
+ struct xdpw_frame_damage merge_damage(struct xdpw_frame_damage *damage1, struct xdpw_frame_damage *damage2);
+ #endif /* SCREENCAST_COMMON_H */
+--- a/src/core/main.c
++++ b/src/core/main.c
+@@ -1,8 +1,11 @@
+ #include <errno.h>
+ #include <stdlib.h>
++#include <string.h>
+ #include <stdio.h>
+ #include <sys/timerfd.h>
+-#include <getopt.h>
++#include <fcntl.h>
++#include <limits.h>
++#include <signal.h>
+ #include <poll.h>
+ #include <pipewire/pipewire.h>
+ #include <spa/utils/result.h>
+@@ -16,24 +19,35 @@
+ 	EVENT_LOOP_WAYLAND,
+ 	EVENT_LOOP_PIPEWIRE,
+ 	EVENT_LOOP_TIMER,
++	EVENT_LOOP_CHOOSER,
+ };
+ 
+-static const char service_name[] = "org.freedesktop.impl.portal.desktop.wlr";
+-
+-static int xdpw_usage(FILE *stream, int rc) {
+-	static const char *usage =
+-		"Usage: xdg-desktop-portal-wlr [options]\n"
+-		"\n"
+-		"    -l, --loglevel=<loglevel>        Select log level (default is ERROR).\n"
+-		"                                     QUIET, ERROR, WARN, INFO, DEBUG, TRACE\n"
+-		"    -c, --config=<config file>	      Select config file.\n"
+-		"                                     (default is $XDG_CONFIG_HOME/xdg-desktop-portal-wlr/config)\n"
+-		"    -r, --replace                    Replace a running instance.\n"
+-		"    -h, --help                       Get help (this text).\n"
+-		"\n";
+-
+-	fprintf(stream, "%s", usage);
+-	return rc;
++static const char service_name[] = "org.freedesktop.impl.portal.desktop.yambaru";
++static const char frontend[] = "org.freedesktop.portal.Desktop";
++
++// A backend name is discoverable on the user bus. Never trust caller-supplied
++// app IDs, paths or tokens as authority to operate on a session or request.
++static int check_sender(sd_bus_message *m, void *data, sd_bus_error *error) {
++	if (!sd_bus_message_is_method_call(m, NULL, NULL)) {
++		return 0;
++	}
++	const char *iface = sd_bus_message_get_interface(m);
++	static const char prefix[] = "org.freedesktop.impl.portal.";
++	if (iface && strncmp(iface, prefix, sizeof(prefix) - 1) != 0) {
++		return 0;
++	}
++	sd_bus_creds *creds = NULL;
++	const char *owner, *sender = sd_bus_message_get_sender(m);
++	bool allowed = sender && sd_bus_get_name_creds(sd_bus_message_get_bus(m), frontend,
++		SD_BUS_CREDS_UNIQUE_NAME, &creds) >= 0 &&
++		sd_bus_creds_get_unique_name(creds, &owner) >= 0 && strcmp(owner, sender) == 0;
++	sd_bus_creds_unref(creds);
++	return allowed ? 0 : -EACCES;
++}
++
++static int frontend_changed(sd_bus_message *m, void *data, sd_bus_error *error) {
++	xdpw_session_destroy(xdpw_current_session(data));
++	return 0;
+ }
+ 
+ static int handle_name_lost(sd_bus_message *m, void *userdata, sd_bus_error *ret_error) {
+@@ -43,46 +57,24 @@
+ }
+ 
+ int main(int argc, char *argv[]) {
+-	struct xdpw_config config = {0};
+-	char *configfile = NULL;
+-	enum LOGLEVEL loglevel = DEFAULT_LOGLEVEL;
+-	bool replace = false;
+-
+-	static const char *shortopts = "l:o:c:f:rh";
+-	static const struct option longopts[] = {
+-		{ "loglevel", required_argument, NULL, 'l' },
+-		{ "config", required_argument, NULL, 'c' },
+-		{ "replace", no_argument, NULL, 'r' },
+-		{ "help", no_argument, NULL, 'h' },
+-		{ NULL, 0, NULL, 0 }
+-	};
+-
+-	while (1) {
+-		int c = getopt_long(argc, argv, shortopts, longopts, NULL);
+-		if (c < 0) {
+-			break;
+-		}
+-
+-		switch (c) {
+-		case 'l':
+-			loglevel = get_loglevel(optarg);
+-			break;
+-		case 'c':
+-			configfile = strdup(optarg);
+-			break;
+-		case 'r':
+-			replace = true;
+-			break;
+-		case 'h':
+-			return xdpw_usage(stdout, EXIT_SUCCESS);
+-		default:
+-			return xdpw_usage(stderr, EXIT_FAILURE);
+-		}
+-	}
+-
+-	init_logger(stderr, loglevel);
+-	init_config(&configfile, &config);
+-	print_config(DEBUG, &config);
++	struct xdpw_config config = { .screencast_conf.max_fps = 15 };
++	init_logger(stderr, QUIET);
++	const char *socket = getenv("WAYLAND_SOCKET");
++	if (argc != 1 || !socket || !*socket || socket[strspn(socket, "0123456789")] ||
++			!getenv("WAYLAND_DISPLAY") || !getenv("XDG_RUNTIME_DIR")) {
++		return EXIT_FAILURE;
++	}
++	long fd = strtol(socket, NULL, 10);
++	if (fd < 3 || fd > INT_MAX || fcntl(fd, F_SETFD, FD_CLOEXEC) < 0 ||
++			fcntl(STDOUT_FILENO, F_SETFD, FD_CLOEXEC) < 0 ||
++			unsetenv("WAYLAND_SOCKET") < 0 || signal(SIGCHLD, SIG_DFL) == SIG_ERR) {
++		return EXIT_FAILURE;
++	}
++	sigset_t empty;
++	sigemptyset(&empty);
++	if (sigprocmask(SIG_SETMASK, &empty, NULL) < 0) {
++		return EXIT_FAILURE;
++	}
+ 
+ 	int ret = 0;
+ 
+@@ -94,7 +86,7 @@
+ 	}
+ 	logprint(DEBUG, "dbus: connected");
+ 
+-	struct wl_display *wl_display = wl_display_connect(NULL);
++	struct wl_display *wl_display = wl_display_connect_to_fd((int)fd);
+ 	if (!wl_display) {
+ 		logprint(ERROR, "wayland: failed to connect to display");
+ 		sd_bus_unref(bus);
+@@ -112,6 +104,7 @@
+ 	}
+ 	logprint(DEBUG, "pipewire: pw_loop created");
+ 
++	pw_loop_enter(pw_loop);
+ 	struct xdpw_state state = {
+ 		.bus = bus,
+ 		.wl_display = wl_display,
+@@ -125,9 +118,11 @@
+ 
+ 	wl_list_init(&state.xdpw_sessions);
+ 
+-	ret = xdpw_screenshot_init(&state);
+-	if (ret < 0) {
+-		logprint(ERROR, "xdpw: failed to initialize screenshot");
++	if (sd_bus_add_filter(bus, NULL, check_sender, NULL) < 0 ||
++			sd_bus_add_match(bus, NULL, "sender='org.freedesktop.DBus',type='signal',"
++			"interface='org.freedesktop.DBus',member='NameOwnerChanged',"
++			"path='/org/freedesktop/DBus',arg0='org.freedesktop.portal.Desktop'",
++			frontend_changed, &state) < 0) {
+ 		goto error;
+ 	}
+ 
+@@ -137,13 +132,8 @@
+ 		goto error;
+ 	}
+ 
+-	uint64_t flags = SD_BUS_NAME_ALLOW_REPLACEMENT;
+-	if (replace) {
+-		flags |= SD_BUS_NAME_REPLACE_EXISTING;
+-	}
+-
+-	ret = sd_bus_request_name(bus, service_name, flags);
+-	if (ret < 0) {
++	ret = sd_bus_request_name(bus, service_name, 0);
++	if (ret <= 0) {
+ 		logprint(ERROR, "dbus: failed to acquire service name: %s", strerror(-ret));
+ 		goto error;
+ 	}
+@@ -184,13 +174,22 @@
+ 			.fd = pw_loop_get_fd(state.pw_loop),
+ 			.events = POLLIN,
+ 		},
++		[EVENT_LOOP_CHOOSER] = { .fd = -1, .events = POLLIN },
+ 		[EVENT_LOOP_TIMER] = {
+-			.fd = timerfd_create(CLOCK_MONOTONIC, TFD_CLOEXEC),
++			.fd = timerfd_create(CLOCK_MONOTONIC, TFD_CLOEXEC | TFD_NONBLOCK),
+ 			.events = POLLIN,
+ 		}
+ 	};
+ 
+ 	state.timer_poll_fd = pollfds[EVENT_LOOP_TIMER].fd;
++	// The parent starts the ordinary frontend only for this name owner.
++	// Consume its readiness channel before servicing any request.
++	int nullfd = open("/dev/null", O_WRONLY | O_CLOEXEC);
++	if (state.timer_poll_fd < 0 || nullfd < 0 || write(STDOUT_FILENO, "1", 1) != 1 ||
++			dup2(nullfd, STDOUT_FILENO) < 0) {
++		goto error;
++	}
++	close(nullfd);
+ 
+ 	while (1) {
+ 		// sd-bus requires that we update FD/events/timeout every time we poll
+@@ -216,17 +215,20 @@
+ 		// timeout, i.e. poll forever.
+ 		int msec_timeout = usec_timeout == UINT64_MAX ? -1 : (int)((usec_timeout + 999) / 1000);
+ 
++		struct xdpw_session *current = xdpw_current_session(&state);
++		pollfds[EVENT_LOOP_CHOOSER].fd = current && current->request.child > 0 ?
++			current->request.pidfd : -1;
+ 		ret = poll(pollfds, sizeof(pollfds) / sizeof(pollfds[0]), msec_timeout);
+ 		if (ret < 0) {
+ 			logprint(ERROR, "poll failed: %s", strerror(errno));
+ 			goto error;
+ 		}
+ 
+-		if (pollfds[EVENT_LOOP_DBUS].revents & POLLHUP) {
++		if (pollfds[EVENT_LOOP_DBUS].revents & (POLLHUP | POLLERR | POLLNVAL)) {
+ 			logprint(INFO, "event-loop: disconnected from dbus");
+ 			break;
+ 		}
+-		if (pollfds[EVENT_LOOP_WAYLAND].revents & POLLHUP) {
++		if (pollfds[EVENT_LOOP_WAYLAND].revents & (POLLHUP | POLLERR | POLLNVAL)) {
+ 			logprint(INFO, "event-loop: disconnected from wayland");
+ 			break;
+ 		}
+@@ -248,20 +250,21 @@
+ 			}
+ 		}
+ 
++		// Apply link removal and pause before a simultaneous frame-ready event.
++		if (pollfds[EVENT_LOOP_PIPEWIRE].revents & POLLIN) {
++			logprint(TRACE, "event-loop: got pipewire event");
++			ret = pw_loop_iterate(state.pw_loop, 0);
++			if (ret < 0) {
++				logprint(ERROR, "pw_loop_iterate failed: %s", spa_strerror(ret));
++				goto error;
++			}
++		}
++
+ 		if (pollfds[EVENT_LOOP_WAYLAND].revents & POLLIN) {
+ 			logprint(TRACE, "event-loop: got wayland event");
+ 			ret = wl_display_dispatch(state.wl_display);
+ 			if (ret < 0) {
+ 				logprint(ERROR, "wl_display_dispatch failed: %s", strerror(errno));
+-				goto error;
+-			}
+-		}
+-
+-		if (pollfds[EVENT_LOOP_PIPEWIRE].revents & POLLIN) {
+-			logprint(TRACE, "event-loop: got pipewire event");
+-			ret = pw_loop_iterate(state.pw_loop, 0);
+-			if (ret < 0) {
+-				logprint(ERROR, "pw_loop_iterate failed: %s", spa_strerror(ret));
+ 				goto error;
+ 			}
+ 		}
+@@ -272,13 +275,13 @@
+ 			int timer_fd = pollfds[EVENT_LOOP_TIMER].fd;
+ 			uint64_t expirations;
+ 			ssize_t n = read(timer_fd, &expirations, sizeof(expirations));
+-			if (n < 0) {
++			if (n < 0 && errno != EAGAIN) {
+ 				logprint(ERROR, "failed to read from timer FD\n");
+ 				goto error;
+ 			}
+ 
+ 			struct xdpw_timer *timer = state.next_timer;
+-			if (timer != NULL) {
++			if (n > 0 && timer != NULL) {
+ 				xdpw_event_loop_timer_func_t func = timer->func;
+ 				void *user_data = timer->user_data;
+ 				xdpw_destroy_timer(timer);
+@@ -292,13 +295,16 @@
+ 			wl_display_flush(state.wl_display);
+ 		} while (ret > 0);
+ 
++		int ready = pollfds[EVENT_LOOP_CHOOSER].revents ? pollfds[EVENT_LOOP_CHOOSER].fd : -1;
++		if (xdpw_dispatch_session(&state, ready) < 0) {
++			goto error;
++		}
++		wl_display_flush(state.wl_display);
+ 		sd_bus_flush(state.bus);
+ 	}
+ 
+-	// TODO: cleanup
+-	finish_config(&config);
+-	free(configfile);
+-
++	xdpw_session_destroy(xdpw_current_session(&state));
++	sd_bus_flush(bus);
+ 	return EXIT_SUCCESS;
+ 
+ error:
+--- a/src/core/request.c
++++ b/src/core/request.c
+@@ -1,34 +1,21 @@
++#ifndef _GNU_SOURCE
++#define _GNU_SOURCE
++#endif
+ #include <errno.h>
++#include <fcntl.h>
++#include <signal.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
++#include <sys/pidfd.h>
++#include <sys/prctl.h>
++#include <sys/wait.h>
++#include <unistd.h>
+ #include "xdpw.h"
+-#include "logger.h"
+ 
+-static const char interface_name[] = "org.freedesktop.impl.portal.Request";
+-
+-static int method_close(sd_bus_message *msg, void *data,
+-		sd_bus_error *ret_error) {
+-	struct xdpw_request *req = data;
+-	int ret = 0;
+-	logprint(INFO, "dbus: request closed");
+-
+-	sd_bus_message *reply = NULL;
+-	ret = sd_bus_message_new_method_return(msg, &reply);
+-	if (ret < 0) {
+-		return ret;
+-	}
+-
+-	ret = sd_bus_send(NULL, reply, NULL);
+-	if (ret < 0) {
+-		return ret;
+-	}
+-
+-	sd_bus_message_unref(reply);
+-
+-	xdpw_request_destroy(req);
+-
+-	return 1;
++static int method_close(sd_bus_message *msg, void *data, sd_bus_error *error) {
++	xdpw_session_destroy(data);
++	return sd_bus_reply_method_return(msg, "");
+ }
+ 
+ static const sd_bus_vtable request_vtable[] = {
+@@ -37,24 +24,113 @@
+ 	SD_BUS_VTABLE_END
+ };
+ 
+-struct xdpw_request *xdpw_request_create(sd_bus *bus, const char *object_path) {
+-	struct xdpw_request *req = calloc(1, sizeof(struct xdpw_request));
++int xdpw_request_begin(struct xdpw_session *sess, sd_bus_message *call, const char *path) {
++	struct xdpw_request *req = &sess->request;
++	int ret = sd_bus_add_object_vtable(sd_bus_message_get_bus(call), &req->slot, path,
++		"org.freedesktop.impl.portal.Request", request_vtable, sess);
++	if (ret < 0) {
++		return ret;
++	}
++	req->call = sd_bus_message_ref(call);
++	return 0;
++}
+ 
+-	if (sd_bus_add_object_vtable(bus, &req->slot, object_path, interface_name,
+-			request_vtable, NULL) < 0) {
+-		free(req);
+-		logprint(ERROR, "dbus: sd_bus_add_object_vtable failed: %s",
+-			strerror(-errno));
++static void stop_child(pid_t child) {
++	kill(child, SIGKILL);
++	while (waitpid(child, NULL, 0) < 0 && errno == EINTR) {}
++}
++
++void xdpw_request_finish(struct xdpw_request *req) {
++	if (req->child > 0) {
++		stop_child(req->child);
++		close(req->result);
++		close(req->pidfd);
++	}
++	sd_bus_slot_unref(req->slot);
++	sd_bus_message_unref(req->call);
++	*req = (struct xdpw_request){0};
++}
++
++int xdpw_choose(struct xdpw_request *req, struct wl_list *outputs) {
++	char *argv[MAX_MONITORS + 2] = { "@chooser@" };
++	struct xdpw_wlr_output *out;
++	wl_list_for_each(out, outputs, link) {
++		const char *allowed = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.:-";
++		if (req->count == MAX_MONITORS || !out->name || !*out->name ||
++				out->name[strspn(out->name, allowed)] || strlen(out->name) > 63) {
++			return -EINVAL;
++		}
++		for (size_t i = 0; i < req->count; ++i) {
++			if (!strcmp(argv[i + 1], out->name)) {
++				return -EINVAL;
++			}
++		}
++		req->monitors[req->count++] = out->id;
++		argv[req->count] = out->name;
++	}
++	if (!req->count) {
++		return -ENODEV;
++	}
++
++	char display[256], runtime[1024];
++	int d = snprintf(display, sizeof(display), "WAYLAND_DISPLAY=%s", getenv("WAYLAND_DISPLAY"));
++	int r = snprintf(runtime, sizeof(runtime), "XDG_RUNTIME_DIR=%s", getenv("XDG_RUNTIME_DIR"));
++	if (d <= (int)strlen("WAYLAND_DISPLAY=") || d >= (int)sizeof(display) ||
++			r <= (int)strlen("XDG_RUNTIME_DIR=") || r >= (int)sizeof(runtime)) {
++		return -EINVAL;
++	}
++	char *env[] = {display, runtime, "GDK_BACKEND=wayland", "LANG=C.UTF-8", "HOME=/var/empty",
++		"GSETTINGS_BACKEND=memory", "GIO_USE_VFS=local", "NO_AT_BRIDGE=1", NULL};
++	int result[2];
++	if (pipe2(result, O_NONBLOCK | O_CLOEXEC) < 0) {
++		return -errno;
++	}
++	pid_t parent = getpid();
++	pid_t child = fork();
++	if (child == 0) {
++		// No shell, no private display, no inherited bus, media or login descriptors.
++		if (prctl(PR_SET_PDEATHSIG, SIGKILL) == 0 && getppid() == parent &&
++				dup2(result[1], STDOUT_FILENO) >= 0 && close_range(3, ~0U, 0) == 0) {
++			execve(argv[0], argv, env);
++		}
++		_exit(127);
++	}
++	close(result[1]);
++	if (child <= 0 || (req->pidfd = pidfd_open(child, 0)) < 0) {
++		if (child > 0) {
++			stop_child(child);
++		}
++		close(result[0]);
++		return -EIO;
++	}
++	req->result = result[0];
++	req->child = child;
++	return 0;
++}
++
++struct xdpw_wlr_output *xdpw_choice(struct xdpw_request *req, struct wl_list *outputs) {
++	int status;
++	pid_t done;
++	do {
++		done = waitpid(req->child, &status, WNOHANG);
++	} while (done < 0 && errno == EINTR);
++	if (done == 0) {
++		return NULL; // Canceled and superseded during this poll turn.
++	}
++	unsigned char index[2];
++	ssize_t size = read(req->result, index, sizeof(index));
++	close(req->result);
++	close(req->pidfd);
++	req->child = 0;
++	if (done < 0 || !WIFEXITED(status) || WEXITSTATUS(status) ||
++			size != 1 || index[0] >= req->count) {
+ 		return NULL;
+ 	}
+-
+-	return req;
++	struct xdpw_wlr_output *out;
++	wl_list_for_each(out, outputs, link) {
++		if (out->id == req->monitors[index[0]]) {
++			return out;
++		}
++	}
++	return NULL;
+ }
+-
+-void xdpw_request_destroy(struct xdpw_request *req) {
+-	if (req == NULL) {
+-		return;
+-	}
+-	sd_bus_slot_unref(req->slot);
+-	free(req);
+-}
+--- a/src/core/session.c
++++ b/src/core/session.c
+@@ -11,27 +11,10 @@
+ 
+ static int method_close(sd_bus_message *msg, void *data,
+ 		sd_bus_error *ret_error) {
+-	int ret = 0;
+ 	struct xdpw_session *sess = data;
+-	logprint(INFO, "dbus: session closed");
+-
+-	sd_bus_message *reply = NULL;
+-	ret = sd_bus_message_new_method_return(msg, &reply);
+-	if (ret < 0) {
+-		return ret;
+-	}
+-
+-	ret = sd_bus_send(NULL, reply, NULL);
+-	if (ret < 0) {
+-		return ret;
+-	}
+-
+-	sd_bus_message_unref(reply);
+-
+ 	sess->closed = true;
+ 	xdpw_session_destroy(sess);
+-
+-	return 1;
++	return sd_bus_reply_method_return(msg, "");
+ }
+ 
+ static const sd_bus_vtable session_vtable[] = {
+@@ -40,19 +23,59 @@
+ 	SD_BUS_VTABLE_END
+ };
+ 
+-struct xdpw_session *xdpw_session_create(struct xdpw_state *state, sd_bus *bus, char *object_path) {
+-	struct xdpw_session *sess = calloc(1, sizeof(struct xdpw_session));
++struct xdpw_session *xdpw_current_session(struct xdpw_state *state) {
++	struct xdpw_session *sess;
++	return wl_list_empty(&state->xdpw_sessions) ? NULL :
++		wl_container_of(state->xdpw_sessions.next, sess, link);
++}
+ 
+-	sess->session_handle = object_path;
++static int peer_gone(sd_bus_track *track, void *data) {
++	xdpw_session_destroy(data);
++	return 0;
++}
+ 
+-	if (sd_bus_add_object_vtable(bus, &sess->slot, object_path, interface_name,
+-			session_vtable, sess) < 0) {
+-		free(sess);
+-		logprint(ERROR, "dbus: sd_bus_add_object_vtable failed: %s",
+-			strerror(-errno));
++static void expired(void *data) {
++	struct xdpw_session *sess = data;
++	sess->expiry = NULL;
++	xdpw_session_destroy(sess);
++}
++
++struct xdpw_session *xdpw_session_create(struct xdpw_state *state, sd_bus *bus, const char *object_path) {
++	// The authenticated frontend constructs /session/SENDER/TOKEN from the
++	// application's unique bus name. Watch that peer even while choosing.
++	static const char prefix[] = "/org/freedesktop/portal/desktop/session/";
++	if (strncmp(object_path, prefix, sizeof(prefix) - 1)) {
+ 		return NULL;
+ 	}
++	const char *start = object_path + sizeof(prefix) - 1;
++	size_t len = strcspn(start, "/");
++	char sender[256] = ":";
++	if (len == 0 || len > sizeof(sender) - 2 || !start[len]) {
++		return NULL;
++	}
++	memcpy(sender + 1, start, len);
++	for (size_t i = 1; i <= len; ++i) {
++		if (sender[i] == '_') {
++			sender[i] = '.';
++		}
++	}
+ 
++	struct xdpw_session *sess = calloc(1, sizeof(*sess));
++	if (!sess) {
++		return NULL;
++	}
++	if (!(sess->session_handle = strdup(object_path)) ||
++			sd_bus_track_new(bus, &sess->peer, peer_gone, sess) < 0 ||
++			sd_bus_track_add_name(sess->peer, sender) <= 0 ||
++			sd_bus_add_object_vtable(bus, &sess->slot, object_path, interface_name,
++				session_vtable, sess) < 0 ||
++			!(sess->expiry = xdpw_add_timer(state, 120ULL * 1000000000, expired, sess))) {
++		sd_bus_slot_unref(sess->slot);
++		sd_bus_track_unref(sess->peer);
++		free(sess->session_handle);
++		free(sess);
++		return NULL;
++	}
+ 	wl_list_insert(&state->xdpw_sessions, &sess->link);
+ 	return sess;
+ }
+@@ -63,6 +86,12 @@
+ 		return;
+ 	}
+ 
++	xdpw_destroy_timer(sess->expiry);
++	sd_bus_track_unref(sess->peer);
++	if (sess->request.call) {
++		sd_bus_reply_method_return(sess->request.call, "ua{sv}", PORTAL_RESPONSE_CANCELLED, 0);
++		xdpw_request_finish(&sess->request);
++	}
+ 	if (!sess->closed) {
+ 		sd_bus_emit_signal(sd_bus_slot_get_bus(sess->slot), sess->session_handle,
+ 			"org.freedesktop.impl.portal.Session", "Closed", "");
+--- a/src/screencast/screencast.c
++++ b/src/screencast/screencast.c
+@@ -18,45 +18,8 @@
+ static const char object_path[] = "/org/freedesktop/portal/desktop";
+ static const char interface_name[] = "org.freedesktop.impl.portal.ScreenCast";
+ 
+-void exec_with_shell(char *command) {
+-	pid_t pid1 = fork();
+-	if (pid1 < 0) {
+-		perror("fork");
+-		return;
+-	} else if (pid1 == 0) {
+-		pid_t pid2 = fork();
+-		if (pid2 < 0) {
+-			perror("fork");
+-		} else if (pid2 == 0) {
+-			char *const argv[] = {
+-				"sh",
+-				"-c",
+-				command,
+-				NULL,
+-			};
+-			execvp("sh", argv);
+-			perror("execvp");
+-			_exit(127);
+-		}
+-		_exit(0);
+-	}
+-	int stat;
+-	if (waitpid(pid1, &stat, 0) < 0) {
+-		perror("waitpid");
+-	}
+-}
+-
+ void xdpw_screencast_instance_init(struct xdpw_screencast_context *ctx,
+ 		struct xdpw_screencast_instance *cast, struct xdpw_screencast_target *target) {
+-
+-	// only run exec_before if there's no other instance running that already ran it
+-	if (wl_list_empty(&ctx->screencast_instances)) {
+-		char *exec_before = ctx->state->config->screencast_conf.exec_before;
+-		if (exec_before) {
+-			logprint(INFO, "xdpw: executing %s before screencast", exec_before);
+-			exec_with_shell(exec_before);
+-		}
+-	}
+ 
+ 	xdpw_buffer_constraints_init(&cast->current_constraints);
+ 	xdpw_buffer_constraints_init(&cast->pending_constraints);
+@@ -77,7 +40,7 @@
+ 	cast->framerate = cast->max_framerate;
+ 	cast->refcount = 1;
+ 	cast->node_id = SPA_ID_INVALID;
+-	cast->avoid_dmabufs = false;
++	cast->avoid_dmabufs = true;
+ 	wl_array_init(&cast->current_frame.damage);
+ 	wl_list_init(&cast->buffer_list);
+ 	logprint(INFO, "xdpw: screencast instance %p has %d references", cast, cast->refcount);
+@@ -93,6 +56,9 @@
+ 			xdpw_destroy_timer(timer);
+ 		}
+ 	}
++	cast->process_retry = NULL;
++	cast->capture_timer = NULL;
++	cast->ended = true;
+ 	struct xdpw_session *sess, *stmp;
+ 	wl_list_for_each_safe(sess, stmp, &cast->ctx->state->xdpw_sessions, link) {
+ 		if (sess->screencast_data.screencast_instance == cast) {
+@@ -109,15 +75,6 @@
+ 	assert(cast->refcount == 0); // Fails assert if called by screencast_finish
+ 	logprint(DEBUG, "xdpw: destroying cast instance");
+ 
+-	// make sure this is the last running instance that is being destroyed
+-	if (wl_list_length(&cast->link) == 1) {
+-		char *exec_after = cast->ctx->state->config->screencast_conf.exec_after;
+-		if (exec_after) {
+-			logprint(INFO, "xdpw: executing %s after screencast", exec_after);
+-			exec_with_shell(exec_after);
+-		}
+-	}
+-
+ 	free(cast->target);
+ 	wl_list_remove(&cast->link);
+ 	xdpw_pwr_stream_destroy(cast);
+@@ -129,484 +86,112 @@
+ 	free(cast);
+ }
+ 
+-bool setup_target(struct xdpw_screencast_context *ctx, struct xdpw_session *sess, struct xdpw_screencast_restore_data *data, uint32_t type_mask) {
+-	bool target_initialized = false;
+-
+-	type_mask &= ctx->state->screencast_source_types;
+-	if (type_mask == 0) {
+-		logprint(ERROR, "wlroots: No supported targets specified");
+-		return false;
+-	}
+-
+-	if (type_mask & MONITOR) {
+-		struct xdpw_wlr_output *output;
+-		wl_list_for_each(output, &ctx->output_list, link) {
+-			logprint(INFO, "wlroots: capturable output: %i %s",
+-				output->id, output->name);
+-		}
+-	}
+-	if (type_mask & WINDOW) {
+-		struct xdpw_toplevel *toplevel;
+-		wl_list_for_each(toplevel, &ctx->toplevels, link) {
+-			logprint(INFO, "wlroots: capturable toplevel: %s app_id: %s title: %s",
+-				toplevel->identifier, toplevel->app_id, toplevel->title);
+-		}
+-	}
+-
+-	struct xdpw_screencast_target *target = calloc(1, sizeof(struct xdpw_screencast_target));
+-	if (!target) {
+-		logprint(ERROR, "wlroots: unable to allocate target");
+-		return false;
+-	}
+-	target->with_cursor = sess->screencast_data.cursor_mode == EMBEDDED;
+-	if (data) {
+-		target_initialized = xdpw_wlr_target_from_data(ctx, target, data);
+-	}
+-	if (!target_initialized) {
+-		target_initialized = xdpw_wlr_target_chooser(ctx, target, type_mask);
+-		//TODO: Chooser option to confirm the persist mode
+-		const char *env_persist_str = getenv("XDPW_PERSIST_MODE");
+-		if (env_persist_str) {
+-			if (strcmp(env_persist_str, "transient") == 0) {
+-				sess->screencast_data.persist_mode = sess->screencast_data.persist_mode > PERSIST_TRANSIENT
+-					? PERSIST_TRANSIENT : sess->screencast_data.persist_mode;
+-			} else if (strcmp(env_persist_str, "permanent") == 0) {
+-				sess->screencast_data.persist_mode = sess->screencast_data.persist_mode > PERSIST_PERMANENT
+-					? PERSIST_PERMANENT : sess->screencast_data.persist_mode;
+-			} else {
+-				sess->screencast_data.persist_mode = PERSIST_NONE;
+-			}
+-
+-		} else {
+-			sess->screencast_data.persist_mode = PERSIST_NONE;
+-		}
+-	}
+-	if (!target_initialized) {
+-		logprint(ERROR, "wlroots: no output found");
+-		free(target);
+-		return false;
+-	}
+-	assert(target->output || target->toplevel);
+-
+-	// Disable screencast sharing to avoid sharing between dmabuf and shm capable clients
+-	/*
+-	struct xdpw_screencast_instance *cast, *tmp_c;
+-	wl_list_for_each_reverse_safe(cast, tmp_c, &ctx->screencast_instances, link) {
+-		logprint(INFO, "xdpw: existing screencast instance: %d %s cursor",
+-			cast->target->output->id,
+-			cast->target->with_cursor ? "with" : "without");
+-
+-		if (cast->target->output->id == target->output->id && cast->target->with_cursor == target->with_cursor) {
+-			if (cast->refcount == 0) {
+-				logprint(DEBUG,
+-					"xdpw: matching cast instance found, "
+-					"but is already scheduled for destruction, skipping");
+-			}
+-			else {
+-				sess->screencast_data.screencast_instance = cast;
+-				++cast->refcount;
+-			}
+-			logprint(INFO, "xdpw: screencast instance %p now has %d references",
+-				cast, cast->refcount);
+-		}
+-	}
+-	*/
+-
+-	if (!sess->screencast_data.screencast_instance) {
+-		sess->screencast_data.screencast_instance = calloc(1, sizeof(struct xdpw_screencast_instance));
+-		xdpw_screencast_instance_init(ctx, sess->screencast_data.screencast_instance, target);
+-	}
+-
+-	switch (sess->screencast_data.screencast_instance->target->type) {
+-	case MONITOR:
+-		logprint(INFO, "wlroots: output: %s", sess->screencast_data.screencast_instance->target->output->name);
+-		break;
+-	case WINDOW:
+-		logprint(INFO, "wlroots: toplevel: %s", sess->screencast_data.screencast_instance->target->toplevel->title);
+-		break;
+-	}
+-
+-	return true;
+-
+-}
+-
+-static int start_screencast(struct xdpw_screencast_instance *cast) {
+-	int ret;
+-	ret = xdpw_wlr_session_init(cast);
+-	if (ret < 0) {
+-		return ret;
+-	}
+-
+-	xdpw_pwr_stream_create(cast);
+-
+-	cast->initialized = true;
+-	return 0;
+-}
+-
+ static int method_screencast_create_session(sd_bus_message *msg, void *data,
+ 		sd_bus_error *ret_error) {
+ 	struct xdpw_state *state = data;
+-
+-	int ret = 0;
+-
+-	logprint(INFO, "dbus: create session method invoked");
+-
+-	char *request_handle, *session_handle, *app_id;
+-	ret = sd_bus_message_read(msg, "oos", &request_handle, &session_handle, &app_id);
+-	if (ret < 0) {
+-		return ret;
+-	}
+-
+-	ret = sd_bus_message_enter_container(msg, 'a', "{sv}");
+-	if (ret < 0) {
+-		return ret;
+-	}
+-
+-	logprint(INFO, "dbus: request_handle: %s", request_handle);
+-	logprint(INFO, "dbus: session_handle: %s", session_handle);
+-	logprint(INFO, "dbus: app_id: %s", app_id);
+-
+-	char *key;
+-	int innerRet = 0;
+-	while ((ret = sd_bus_message_enter_container(msg, 'e', "sv")) > 0) {
+-		innerRet = sd_bus_message_read(msg, "s", &key);
+-		if (innerRet < 0) {
+-			return innerRet;
+-		}
+-
+-		if (strcmp(key, "session_handle_token") == 0) {
+-			char *token;
+-			sd_bus_message_read(msg, "v", "s", &token);
+-			logprint(INFO, "dbus: option token: %s", token);
+-		} else {
+-			logprint(WARN, "dbus: unknown option: %s", key);
+-			sd_bus_message_skip(msg, "v");
+-		}
+-
+-		innerRet = sd_bus_message_exit_container(msg);
+-		if (innerRet < 0) {
+-			return innerRet;
+-		}
+-	}
+-	if (ret < 0) {
+-		return ret;
+-	}
+-
+-	ret = sd_bus_message_exit_container(msg);
+-	if (ret < 0) {
+-		return ret;
+-	}
+-
+-	struct xdpw_request *req =
+-		xdpw_request_create(sd_bus_message_get_bus(msg), request_handle);
+-	if (req == NULL) {
+-		return -ENOMEM;
+-	}
+-
+-	struct xdpw_session *sess =
+-		xdpw_session_create(state, sd_bus_message_get_bus(msg), strdup(session_handle));
+-	if (sess == NULL) {
+-		return -ENOMEM;
+-	}
+-
+-	sd_bus_message *reply = NULL;
+-	ret = sd_bus_message_new_method_return(msg, &reply);
+-	if (ret < 0) {
+-		return ret;
+-	}
+-	ret = sd_bus_message_append(reply, "ua{sv}", PORTAL_RESPONSE_SUCCESS, 0);
+-	if (ret < 0) {
+-		return ret;
+-	}
+-	ret = sd_bus_send(NULL, reply, NULL);
+-	if (ret < 0) {
+-		return ret;
+-	}
+-
+-	sd_bus_message_unref(reply);
+-	return 1;
++	const char *request, *path;
++	if (sd_bus_message_read(msg, "oo", &request, &path) <= 0) {
++		return -EINVAL;
++	}
++	if (xdpw_current_session(state)) {
++		return -EBUSY;
++	}
++	struct xdpw_session *sess = xdpw_session_create(state, state->bus, path);
++	if (!sess) {
++		return -EIO;
++	}
++	int ret = sd_bus_reply_method_return(msg, "ua{sv}", PORTAL_RESPONSE_SUCCESS, 0);
++	if (ret < 0) {
++		xdpw_session_destroy(sess);
++	}
++	return ret;
++}
++
++static struct xdpw_session *session_for(struct xdpw_state *state, sd_bus_message *msg,
++		const char **request) {
++	struct xdpw_session *sess = xdpw_current_session(state);
++	const char *path;
++	if (!sess || sess->request.call || sd_bus_message_read(msg, "oo", request, &path) <= 0 ||
++			strcmp(sess->session_handle, path)) {
++		return NULL;
++	}
++	return sess;
+ }
+ 
+ static int method_screencast_select_sources(sd_bus_message *msg, void *data,
+ 		sd_bus_error *ret_error) {
+ 	struct xdpw_state *state = data;
+-	struct xdpw_screencast_context *ctx = &state->screencast;
+-
+-	int ret = 0;
+-	struct xdpw_session *sess, *iter, *tmp_s;
+-	sd_bus_message *reply = NULL;
+-
+-	logprint(INFO, "dbus: select sources method invoked");
+-
+-	char *request_handle, *session_handle, *app_id;
+-	ret = sd_bus_message_read(msg, "oos", &request_handle, &session_handle, &app_id);
+-	if (ret < 0) {
+-		return ret;
+-	}
+-	ret = sd_bus_message_enter_container(msg, 'a', "{sv}");
+-	if (ret < 0) {
+-		return ret;
+-	}
+-
+-	logprint(INFO, "dbus: request_handle: %s", request_handle);
+-	logprint(INFO, "dbus: session_handle: %s", session_handle);
+-	logprint(INFO, "dbus: app_id: %s", app_id);
+-
+-	sess = NULL;
+-	wl_list_for_each_reverse_safe(iter, tmp_s, &state->xdpw_sessions, link) {
+-		if (strcmp(iter->session_handle, session_handle) == 0) {
+-				logprint(DEBUG, "dbus: select sources: found matching session %s", iter->session_handle);
+-				sess = iter;
+-				break;
+-		}
+-	}
+-	if (!sess) {
+-		logprint(WARN, "dbus: select sources: no matching session %s found", session_handle);
+-		return sd_bus_error_setf(ret_error, SD_BUS_ERROR_INVALID_ARGS,
+-			"Unknown session %s", session_handle);
+-	}
+-
+-	// default to embedded cursor mode if not specified
+-	sess->screencast_data.cursor_mode = EMBEDDED;
+-	// default to no persist if not specified
+-	sess->screencast_data.persist_mode = PERSIST_NONE;
+-
+-	char *key;
+-	int innerRet = 0;
+-	uint32_t type_mask = MONITOR;
+-	struct xdpw_screencast_restore_data restore_data = {0};
++	const char *request;
++	struct xdpw_session *sess = session_for(state, msg, &request);
++	if (!sess || sess->screencast_data.screencast_instance ||
++			sd_bus_message_skip(msg, "s") < 0 ||
++			sd_bus_message_enter_container(msg, 'a', "{sv}") <= 0) {
++		return -EINVAL;
++	}
++	uint32_t types = MONITOR, cursor = HIDDEN;
++	int ret;
+ 	while ((ret = sd_bus_message_enter_container(msg, 'e', "sv")) > 0) {
+-		innerRet = sd_bus_message_read(msg, "s", &key);
+-		if (innerRet < 0) {
+-			return innerRet;
+-		}
+-
+-		if (strcmp(key, "multiple") == 0) {
+-			int multiple;
+-			sd_bus_message_read(msg, "v", "b", &multiple);
+-			logprint(INFO, "dbus: option multiple: %d", multiple);
+-		} else if (strcmp(key, "types") == 0) {
+-			sd_bus_message_read(msg, "v", "u", &type_mask);
+-			if (!(type_mask & (MONITOR | WINDOW))) {
+-				logprint(INFO, "dbus: non-monitor non-window cast requested, not replying");
+-				return -1;
+-			}
+-			logprint(INFO, "dbus: option types: %x", type_mask);
+-		} else if (strcmp(key, "cursor_mode") == 0) {
+-			sd_bus_message_read(msg, "v", "u", &sess->screencast_data.cursor_mode);
+-			if (sess->screencast_data.cursor_mode & METADATA) {
+-				logprint(ERROR, "dbus: unsupported cursor mode requested, cancelling");
+-				goto error;
+-			}
+-			logprint(INFO, "dbus: option cursor_mode:%x", sess->screencast_data.cursor_mode);
+-		} else if (strcmp(key, "restore_data") == 0) {
+-			logprint(INFO, "dbus: restore data available");
+-			char *portal_vendor;
+-			innerRet = sd_bus_message_enter_container(msg, 'v', "(suv)");
+-			if (innerRet < 0) {
+-				logprint(ERROR, "dbus: error entering variant");
+-				return innerRet;
+-			}
+-			innerRet = sd_bus_message_enter_container(msg, 'r', "suv");
+-			if (innerRet < 0) {
+-				logprint(ERROR, "dbus: error entering struct");
+-				return innerRet;
+-			}
+-			sd_bus_message_read(msg, "s", &portal_vendor);
+-			if (strcmp(portal_vendor, "wlroots") != 0) {
+-				logprint(INFO, "dbus: skipping restore_data from another vendor (%s)", portal_vendor);
+-				sd_bus_message_skip(msg, "uv");
+-				continue;
+-			}
+-			sd_bus_message_read(msg, "u", &restore_data.version);
+-			if (restore_data.version == 1) {
+-				innerRet = sd_bus_message_enter_container(msg, 'v', "a{sv}");
+-				if (innerRet < 0) {
+-					return innerRet;
+-				}
+-				innerRet = sd_bus_message_enter_container(msg, 'a', "{sv}");
+-				if (innerRet < 0) {
+-					return innerRet;
+-				}
+-				logprint(INFO, "dbus: restoring session from data");
+-				int rdRet;
+-				char *rdKey;
+-				while ((innerRet = sd_bus_message_enter_container(msg, 'e', "sv")) > 0) {
+-					rdRet = sd_bus_message_read(msg, "s", &rdKey);
+-					if (rdRet < 0) {
+-						return rdRet;
+-					}
+-					if (strcmp(rdKey, "output_name") == 0) {
+-						sd_bus_message_read(msg, "v", "s", &restore_data.output_name);
+-						logprint(INFO, "dbus: option restore_data.output_name: %s", restore_data.output_name);
+-					} else {
+-						logprint(WARN, "dbus: unknown option %s", rdKey);
+-						sd_bus_message_skip(msg, "v");
+-					}
+-					innerRet = sd_bus_message_exit_container(msg); // dictionary
+-					if (innerRet < 0) {
+-						return innerRet;
+-					}
+-				}
+-				if (innerRet < 0) {
+-					return innerRet;
+-				}
+-				innerRet = sd_bus_message_exit_container(msg); //array
+-				if (innerRet < 0) {
+-					return innerRet;
+-				}
+-				innerRet = sd_bus_message_exit_container(msg); //variant
+-				if (innerRet < 0) {
+-					return innerRet;
+-				}
+-			} else {
+-				sd_bus_message_skip(msg, "v");
+-				logprint(ERROR, "Unknown restore_data version: %u", restore_data.version);
+-			}
+-			innerRet = sd_bus_message_exit_container(msg); // struct
+-			if (innerRet < 0) {
+-				return innerRet;
+-			}
+-			innerRet = sd_bus_message_exit_container(msg); // variant
+-			if (innerRet < 0) {
+-				return innerRet;
+-			}
+-		} else if (strcmp(key, "persist_mode") == 0) {
+-			sd_bus_message_read(msg, "v", "u", &sess->screencast_data.persist_mode);
+-			logprint(INFO, "dbus: option persist_mode:%u", sess->screencast_data.persist_mode);
++		const char *key;
++		if (sd_bus_message_read(msg, "s", &key) <= 0) {
++			return -EINVAL;
++		}
++		if (!strcmp(key, "types")) {
++			ret = sd_bus_message_read(msg, "v", "u", &types);
++		} else if (!strcmp(key, "cursor_mode")) {
++			ret = sd_bus_message_read(msg, "v", "u", &cursor);
+ 		} else {
+-			logprint(WARN, "dbus: unknown option %s", key);
+-			sd_bus_message_skip(msg, "v");
+-		}
+-
+-		innerRet = sd_bus_message_exit_container(msg);
+-		if (ret < 0) {
+-			return ret;
+-		}
+-	}
+-	if (ret < 0) {
+-		return ret;
+-	}
+-	ret = sd_bus_message_exit_container(msg);
+-	if (ret < 0) {
+-		return ret;
+-	}
+-
+-	bool selection_canceled = !setup_target(ctx, sess, restore_data.version > 0 ? &restore_data : NULL, type_mask);
+-
+-	ret = sd_bus_message_new_method_return(msg, &reply);
+-	if (ret < 0) {
+-		return ret;
+-	}
+-	if (selection_canceled) {
+-		ret = sd_bus_message_append(reply, "ua{sv}", PORTAL_RESPONSE_CANCELLED, 0);
+-	} else {
+-		ret = sd_bus_message_append(reply, "ua{sv}", PORTAL_RESPONSE_SUCCESS, 0);
+-	}
+-	if (ret < 0) {
+-		return ret;
+-	}
+-	ret = sd_bus_send(NULL, reply, NULL);
+-	if (ret < 0) {
+-		return ret;
+-	}
+-	sd_bus_message_unref(reply);
+-	return 1;
+-
+-error:
+-	if (sess) {
++			// Including restore_data and persist_mode: no authority survives a request.
++			ret = sd_bus_message_skip(msg, "v");
++		}
++		if (ret < 0 || sd_bus_message_exit_container(msg) < 0) {
++			return -EINVAL;
++		}
++	}
++	if (ret < 0 || sd_bus_message_exit_container(msg) < 0 || !(types & MONITOR) ||
++			(cursor != HIDDEN && cursor != EMBEDDED)) {
++		return -EINVAL;
++	}
++	sess->screencast_data.cursor_mode = cursor;
++	ret = xdpw_request_begin(sess, msg, request);
++	if (ret < 0) {
++		return ret;
++	}
++	if (xdpw_choose(&sess->request, &state->screencast.output_list) < 0) {
+ 		xdpw_session_destroy(sess);
+ 	}
+-
+-	ret = sd_bus_message_new_method_return(msg, &reply);
+-	if (ret < 0) {
+-		return ret;
+-	}
+-	ret = sd_bus_message_append(reply, "ua{sv}", PORTAL_RESPONSE_CANCELLED, 0);
+-	if (ret < 0) {
+-		return ret;
+-	}
+-	ret = sd_bus_send(NULL, reply, NULL);
+-	if (ret < 0) {
+-		return ret;
+-	}
+-	sd_bus_message_unref(reply);
+ 	return 1;
+ }
+ 
+ static int method_screencast_start(sd_bus_message *msg, void *data,
+ 		sd_bus_error *ret_error) {
+ 	struct xdpw_state *state = data;
+-
+-	int ret = 0;
+-
+-	logprint(INFO, "dbus: start method invoked");
+-
+-	char *request_handle, *session_handle, *app_id, *parent_window;
+-	ret = sd_bus_message_read(msg, "ooss", &request_handle, &session_handle, &app_id, &parent_window);
+-	if (ret < 0) {
+-		return ret;
+-	}
+-	ret = sd_bus_message_enter_container(msg, 'a', "{sv}");
+-	if (ret < 0) {
+-		return ret;
+-	}
+-
+-	logprint(INFO, "dbus: request_handle: %s", request_handle);
+-	logprint(INFO, "dbus: session_handle: %s", session_handle);
+-	logprint(INFO, "dbus: app_id: %s", app_id);
+-	logprint(INFO, "dbus: parent_window: %s", parent_window);
+-
+-	char *key;
+-	int innerRet = 0;
+-	while ((ret = sd_bus_message_enter_container(msg, 'e', "sv")) > 0) {
+-		innerRet = sd_bus_message_read(msg, "s", &key);
+-		if (innerRet < 0) {
+-			return innerRet;
+-		}
+-		logprint(WARN, "dbus: unknown option: %s", key);
+-		sd_bus_message_skip(msg, "v");
+-		innerRet = sd_bus_message_exit_container(msg);
+-		if (innerRet < 0) {
+-			return innerRet;
+-		}
+-	}
+-	if (ret < 0) {
+-		return ret;
+-	}
+-	ret = sd_bus_message_exit_container(msg);
+-	if (ret < 0) {
+-		return ret;
+-	}
+-
+-	struct xdpw_screencast_instance *cast = NULL;
+-	struct xdpw_session *sess, *tmp_s;
+-	wl_list_for_each_reverse_safe(sess, tmp_s, &state->xdpw_sessions, link) {
+-		if (strcmp(sess->session_handle, session_handle) == 0) {
+-				logprint(DEBUG, "dbus: start: found matching session %s", sess->session_handle);
+-				cast = sess->screencast_data.screencast_instance;
+-				break;
+-		}
+-	}
+-	if (!cast) {
+-		return -1;
+-	}
+-
+-	if (!cast->initialized) {
+-		ret = start_screencast(cast);
+-	}
+-	if (ret < 0) {
+-		return ret;
+-	}
+-
+-	while (cast->node_id == SPA_ID_INVALID) {
+-		int ret = pw_loop_iterate(state->pw_loop, 0);
+-		if (ret < 0) {
+-			logprint(ERROR, "pipewire_loop_iterate failed: %s", spa_strerror(ret));
+-			return ret;
+-		}
+-	}
+-
++	const char *request;
++	struct xdpw_session *sess = session_for(state, msg, &request);
++	struct xdpw_screencast_instance *cast = sess ? sess->screencast_data.screencast_instance : NULL;
++	if (!cast || cast->initialized) {
++		return -EINVAL;
++	}
++	int ret = xdpw_request_begin(sess, msg, request);
++	if (ret < 0) {
++		return ret;
++	}
++	// The initial Wayland roundtrip can dispatch stopped or output removal,
++	// both of which destroy the session (including this pending Start).
++	ret = xdpw_wlr_session_init(cast);
++	if (!xdpw_current_session(state)) {
++		return 1;
++	}
++	if (ret < 0 || !cast->current_constraints.shm_formats.size) {
++		xdpw_session_destroy(sess);
++		return 1;
++	}
++	cast->initialized = true;
++	xdpw_pwr_stream_create(cast);
++	return 1;
++}
++
++static int reply_start(sd_bus_message *msg, struct xdpw_screencast_instance *cast) {
++	int ret;
+ 	sd_bus_message *reply = NULL;
+ 	ret = sd_bus_message_new_method_return(msg, &reply);
+ 	if (ret < 0) {
+@@ -666,13 +251,6 @@
+ 	if (ret < 0) {
+ 		return ret;
+ 	}
+-	if (cast->target->output && cast->target->output->name) {
+-		ret = sd_bus_message_append(reply, "{sv}",
+-			"mapping_id", "s", cast->target->output->name);
+-		if (ret < 0) {
+-			return ret;
+-		}
+-	}
+ 	if (cast->pipewire_serial != 0) {
+ 		ret = sd_bus_message_append(reply, "{sv}",
+ 			"pipewire-serial", "t", cast->pipewire_serial);
+@@ -701,22 +279,10 @@
+ 		return ret;
+ 	}
+ 	ret = sd_bus_message_append(reply, "{sv}",
+-		"persist_mode", "u", sess->screencast_data.persist_mode);
+-	if (ret < 0) {
+-		return ret;
+-	}
+-	if (sess->screencast_data.persist_mode != PERSIST_NONE && cast->target->output) {
+-		struct xdpw_screencast_restore_data restore_data;
+-		restore_data.output_name = cast->target->output->name;
+-		ret = sd_bus_message_append(reply, "{sv}",
+-			"restore_data", "(suv)",
+-			"wlroots", XDP_CAST_DATA_VER,
+-			"a{sv}", 1, "output_name", "s", restore_data.output_name);
+-		if (ret < 0) {
+-			return ret;
+-		}
+-	}
+-
++		"persist_mode", "u", PERSIST_NONE);
++	if (ret < 0) {
++		return ret;
++	}
+ 	ret = sd_bus_message_close_container(reply);
+ 	if (ret < 0) {
+ 		return ret;
+@@ -729,6 +295,60 @@
+ 	sd_bus_message_unref(reply);
+ 
+ 	return 1;
++}
++
++// Complete asynchronous methods after processing cancellation, output loss
++// and stream state changes. No nested bus loop or busy wait for a node ID.
++int xdpw_dispatch_session(struct xdpw_state *state, int ready_fd) {
++	struct xdpw_session *sess = xdpw_current_session(state);
++	if (!sess) {
++		return 0;
++	}
++	struct xdpw_request *req = &sess->request;
++	struct xdpw_screencast_instance *cast = sess->screencast_data.screencast_instance;
++	if (req->child > 0 && ready_fd == req->pidfd) {
++		struct xdpw_wlr_output *out = xdpw_choice(req, &state->screencast.output_list);
++		if (req->child > 0) {
++			return 0;
++		}
++		if (!out) {
++			// Cancellation is the SelectSources response, not a second Closed event.
++			sess->closed = true;
++			xdpw_session_destroy(sess);
++			return 0;
++		}
++		struct xdpw_screencast_target *target = calloc(1, sizeof(*target));
++		cast = calloc(1, sizeof(*cast));
++		if (!cast || !target) {
++			free(cast);
++			free(target);
++			xdpw_session_destroy(sess);
++			return 0;
++		}
++		target->type = MONITOR;
++		target->output = out;
++		target->with_cursor = sess->screencast_data.cursor_mode == EMBEDDED;
++		xdpw_screencast_instance_init(&state->screencast, cast, target);
++		sess->screencast_data.screencast_instance = cast;
++		int ret = sd_bus_reply_method_return(req->call, "ua{sv}", PORTAL_RESPONSE_SUCCESS, 0);
++		xdpw_request_finish(req);
++		return ret;
++	}
++	if (cast && cast->ended) {
++		xdpw_session_destroy(sess);
++		return 0;
++	}
++	if (cast && cast->running && sess->expiry) {
++		xdpw_destroy_timer(sess->expiry);
++		sess->expiry = NULL;
++	}
++	if (cast && req->call && cast->exclusive && cast->port_checked) {
++		int ret = reply_start(req->call, cast);
++		cast->published = ret > 0;
++		xdpw_request_finish(req);
++		return ret;
++	}
++	return 0;
+ }
+ 
+ static const sd_bus_vtable screencast_vtable[] = {
+--- a/src/screencast/ext_image_copy.c
++++ b/src/screencast/ext_image_copy.c
+@@ -133,7 +133,6 @@
+ 
+ 	if (xdpw_buffer_constraints_move(&cast->current_constraints, &cast->pending_constraints)) {
+ 		logprint(DEBUG, "ext: buffer constraints changed");
+-		xdpw_gbm_device_update(cast);
+ 		pwr_update_stream_param(cast);
+ 		return;
+ 	}
+@@ -175,13 +174,6 @@
+ 
+ 	logprint(TRACE, "ext: damage: %"PRId32",%"PRId32"x%"PRId32",%"PRId32, x, y, width, height);
+ 
+-	// Our damage tracking
+-	struct xdpw_buffer *buffer;
+-	wl_list_for_each(buffer, &cast->buffer_list, link) {
+-		struct xdpw_frame_damage *damage = wl_array_add(&buffer->damage, sizeof(*damage));
+-		*damage = (struct xdpw_frame_damage){ .x = x, .y = y, .width = width, .height = height };
+-	}
+-
+ 	struct xdpw_frame_damage *damage = wl_array_add(&cast->current_frame.damage, sizeof(*damage));
+ 	*damage = (struct xdpw_frame_damage){ .x = x, .y = y, .width = width, .height = height };
+ }
+@@ -207,13 +199,11 @@
+ 		cast->ext_session.frame = NULL;
+ 	}
+ 
+-	struct xdpw_buffer *buffer = cast->current_frame.xdpw_buffer;
++	if (!cast->running || cast->ended) {
++		return;
++	}
+ 	cast->current_frame.completed = true;
+ 	xdpw_pwr_enqueue_buffer(cast);
+-	if (buffer) {
+-		// Clear damage for the buffer that was just submitted
+-		buffer->damage.size = 0;
+-	}
+ 	cast->current_frame.damage.size = 0;
+ 	pw_stream_trigger_process(cast->stream);
+ }
+@@ -235,7 +225,7 @@
+ 		return;
+ 	case EXT_IMAGE_COPY_CAPTURE_FRAME_V1_FAILURE_REASON_BUFFER_CONSTRAINTS:
+ 		logprint(ERROR, "ext: frame capture failed: buffer constraint mismatch");
+-		xdpw_pwr_enqueue_buffer(cast);
++		xdpw_screencast_instance_destroy(cast);
+ 		return;
+ 	case EXT_IMAGE_COPY_CAPTURE_FRAME_V1_FAILURE_REASON_STOPPED:
+ 		logprint(INFO, "ext: frame capture failed: capture session stopped");
+@@ -281,6 +271,7 @@
+ 	cast->ext_session.capture_session = ext_image_copy_capture_manager_v1_create_session(
+ 			cast->ctx->ext_image_copy_capture_manager, source,
+ 			cast->target->with_cursor ? EXT_IMAGE_COPY_CAPTURE_MANAGER_V1_OPTIONS_PAINT_CURSORS : 0);
++	ext_image_capture_source_v1_destroy(source);
+ 	ext_image_copy_capture_session_v1_add_listener(cast->ext_session.capture_session,
+ 			&ext_session_listener, cast);
+ 	logprint(TRACE, "ext: session callbacks registered");
+@@ -301,11 +292,9 @@
+ 
+ 	ext_image_copy_capture_frame_v1_attach_buffer(cast->ext_session.frame,
+ 			cast->current_frame.xdpw_buffer->buffer);
+-	struct xdpw_frame_damage *damage;
+-	wl_array_for_each(damage, &cast->current_frame.xdpw_buffer->damage) {
+-		ext_image_copy_capture_frame_v1_damage_buffer(
+-				cast->ext_session.frame, damage->x, damage->y, damage->width, damage->height);
+-	}
++	// A slow consumer must not accumulate an unbounded damage list.
++	ext_image_copy_capture_frame_v1_damage_buffer(cast->ext_session.frame, 0, 0,
++		cast->current_constraints.width, cast->current_constraints.height);
+ 	ext_image_copy_capture_frame_v1_capture(cast->ext_session.frame);
+ 
+ 	logprint(TRACE, "ext: frame callbacks registered");
+--- a/src/screencast/wlr_screencast.c
++++ b/src/screencast/wlr_screencast.c
+@@ -37,20 +37,30 @@
+ }
+ 
+ static void wlr_frame_capture_timer(void *data) {
+-	wlr_frame_capture_start((struct xdpw_screencast_instance *)data);
++	struct xdpw_screencast_instance *cast = data;
++	cast->capture_timer = NULL;
++	if (cast->running && !cast->ended) {
++		wlr_frame_capture_start(cast);
++	}
+ }
+ 
+ void xdpw_wlr_frame_capture(struct xdpw_screencast_instance *cast) {
+ 	uint64_t delay_ns = fps_limit_measure_end(&cast->fps_limit, cast->framerate);
+ 	if (delay_ns > 0) {
+ 		logprint(TRACE, "pipewire: scheduling capture in %"PRIu64" ms", delay_ns / (1000 * 1000));
+-		xdpw_add_timer(cast->ctx->state, delay_ns, wlr_frame_capture_timer, cast);
++		cast->capture_timer = xdpw_add_timer(cast->ctx->state, delay_ns,
++			wlr_frame_capture_timer, cast);
++		if (!cast->capture_timer) {
++			cast->ended = true;
++		}
+ 	} else {
+ 		wlr_frame_capture_start(cast);
+ 	}
+ }
+ 
+ void xdpw_wlr_frame_cancel(struct xdpw_screencast_instance *cast) {
++	xdpw_destroy_timer(cast->capture_timer);
++	cast->capture_timer = NULL;
+ 	if (cast->ctx->ext_image_copy_capture_manager
+ 			&& cast->ctx->ext_output_image_capture_source_manager) {
+ 		xdpw_ext_ic_frame_cancel(cast);
+@@ -160,16 +170,6 @@
+ 	.description = xdg_output_handle_description,
+ };
+ 
+-struct xdpw_wlr_output *xdpw_wlr_output_find_by_name(struct wl_list *output_list, const char *name) {
+-	struct xdpw_wlr_output *output, *tmp;
+-	wl_list_for_each_safe(output, tmp, output_list, link) {
+-		if (strcmp(output->name, name) == 0) {
+-			return output;
+-		}
+-	}
+-	return NULL;
+-}
+-
+ static struct xdpw_wlr_output *xdpw_wlr_output_find(struct xdpw_screencast_context *ctx,
+ 		struct wl_output *out, uint32_t id) {
+ 	struct xdpw_wlr_output *output, *tmp;
+@@ -179,19 +179,6 @@
+ 		}
+ 	}
+ 	return NULL;
+-}
+-
+-bool xdpw_wlr_target_from_data(struct xdpw_screencast_context *ctx, struct xdpw_screencast_target *target,
+-		struct xdpw_screencast_restore_data *data) {
+-	struct xdpw_wlr_output *out = NULL;
+-	out = xdpw_wlr_output_find_by_name(&ctx->output_list, data->output_name);
+-
+-	if (!out) {
+-		return false;
+-	}
+-	target->type = MONITOR;
+-	target->output = out;
+-	return true;
+ }
+ 
+ static void wlr_remove_output(struct xdpw_wlr_output *out) {
+@@ -455,6 +442,15 @@
+ 		uint32_t id, const char *interface, uint32_t ver) {
+ 	struct xdpw_screencast_context *ctx = data;
+ 
++	// This socket is exclusively for ext output capture into wl_shm.
++	if (strcmp(interface, wl_output_interface.name) &&
++			strcmp(interface, wl_shm_interface.name) &&
++			strcmp(interface, zxdg_output_manager_v1_interface.name) &&
++			strcmp(interface, ext_output_image_capture_source_manager_v1_interface.name) &&
++			strcmp(interface, ext_image_copy_capture_manager_v1_interface.name)) {
++		return;
++	}
++
+ 	logprint(TRACE, "wlroots: interface to register %s  (Version: %u)",interface, ver);
+ 	if (!strcmp(interface, wl_output_interface.name)) {
+ 		struct xdpw_wlr_output *output = calloc(1, sizeof(*output));
+@@ -627,7 +623,8 @@
+ 		logprint(DEBUG, "wayland: xdg_output listeners run");
+ 	}
+ 
+-	return 0;
++	// wl_output.name is delivered after the initial registry roundtrip.
++	return wl_display_roundtrip(state->wl_display) < 0 ? -1 : 0;
+ }
+ 
+ void xdpw_wlr_screencopy_finish(struct xdpw_screencast_context *ctx) {
+--- a/src/screencast/pipewire_screencast.c
++++ b/src/screencast/pipewire_screencast.c
+@@ -1,8 +1,14 @@
++#ifndef _GNU_SOURCE
++#define _GNU_SOURCE
++#endif
+ #include "pipewire_screencast.h"
+ 
+ #include <pipewire/pipewire.h>
+ #include <spa/buffer/meta.h>
+ #include <spa/utils/result.h>
++#include <spa/utils/string.h>
++#include <stdio.h>
++#include <string.h>
+ #include <spa/param/props.h>
+ #include <spa/param/format-utils.h>
+ #include <spa/param/video/format-utils.h>
+@@ -30,7 +36,7 @@
+ 
+ 	spa_pod_builder_push_object(b, &f[0], SPA_TYPE_OBJECT_ParamBuffers, SPA_PARAM_Buffers);
+ 	spa_pod_builder_add(b, SPA_PARAM_BUFFERS_buffers,
+-			SPA_POD_CHOICE_RANGE_Int(XDPW_PWR_BUFFERS, XDPW_PWR_BUFFERS_MIN, 32), 0);
++			SPA_POD_CHOICE_RANGE_Int(XDPW_PWR_BUFFERS, XDPW_PWR_BUFFERS_MIN, 4), 0);
+ 	spa_pod_builder_add(b, SPA_PARAM_BUFFERS_blocks, SPA_POD_Int(blocks), 0);
+ 	if (size > 0) {
+ 		spa_pod_builder_add(b, SPA_PARAM_BUFFERS_size, SPA_POD_Int(size), 0);
+@@ -182,9 +188,9 @@
+ 		}
+ 	}
+ 
+-	uint32_t *format;
++	struct xdpw_shm_format *format;
+ 	wl_array_for_each(format, &cast->current_constraints.shm_formats) {
+-		enum spa_video_format pw_format = xdpw_format_pw_from_drm_fourcc(*format);
++		enum spa_video_format pw_format = xdpw_format_pw_from_drm_fourcc(format->fourcc);
+ 		if (pw_format != SPA_VIDEO_FORMAT_UNKNOWN) {
+ 			add_pod(params, build_format(builder, pw_format,
+ 						cast->current_constraints.width, cast->current_constraints.height,
+@@ -376,32 +382,179 @@
+ 	cast->process_retry = NULL;
+ }
+ 
++// Either notification may arrive first. Wake the driver once when both the
++// selected output link and the stream are active, even after an early process.
++static void pwr_update_flow(struct xdpw_screencast_instance *cast) {
++	bool running = !cast->ended && cast->link_active &&
++		pw_stream_get_state(cast->stream, NULL) == PW_STREAM_STATE_STREAMING;
++	if (cast->running == running) {
++		return;
++	}
++	cast->running = running;
++	if (running) {
++		if (pw_stream_trigger_process(cast->stream) < 0) {
++			cast->ended = true;
++		}
++		return;
++	}
++
++	// Corking a linked consumer is not a disconnect. Drop pending work and
++	// unissued content; only a new process callback can start another copy.
++	pwr_disarm_process_retry(cast);
++	xdpw_wlr_frame_cancel(cast);
++	struct xdpw_frame *frame = &cast->current_frame;
++	frame->damage.size = 0;
++	if (frame->pw_buffer) {
++		if (pw_stream_return_buffer(cast->stream, frame->pw_buffer) < 0) {
++			cast->ended = true;
++		}
++		frame->pw_buffer = NULL;
++		frame->xdpw_buffer = NULL;
++	}
++	if (!cast->ended && pw_stream_flush(cast->stream, false) < 0) {
++		cast->ended = true;
++	}
++}
++
++// The registry omits both exclusive properties. Check the server's full
++// node and port info before Start, and retire on any conflicting update.
++static void pwr_node_info(void *data, const struct pw_node_info *info) {
++	struct xdpw_screencast_instance *cast = data;
++	if (info->change_mask & PW_NODE_CHANGE_MASK_PROPS) {
++		cast->exclusive = info->props &&
++			spa_atob(spa_dict_lookup(info->props, PW_KEY_NODE_EXCLUSIVE));
++	}
++	if (info->id != cast->node_id || info->n_output_ports != 1 ||
++			info->state == PW_NODE_STATE_ERROR || !cast->exclusive) {
++		cast->ended = true;
++		pwr_update_flow(cast);
++	}
++}
++
++static const struct pw_node_events node_events = {
++	.version = PW_VERSION_NODE_EVENTS,
++	.info = pwr_node_info,
++};
++
++static void pwr_port_info(void *data, const struct pw_port_info *info) {
++	struct xdpw_screencast_instance *cast = data;
++	if (info->change_mask & PW_PORT_CHANGE_MASK_PROPS) {
++		// Without a port override the server inherits node.exclusive.
++		const char *value = info->props ? spa_dict_lookup(info->props, PW_KEY_PORT_EXCLUSIVE) : NULL;
++		cast->port_checked = info->props && (!value || spa_atob(value));
++	}
++	if (info->id != cast->port_id || info->direction != PW_DIRECTION_OUTPUT || !cast->port_checked) {
++		cast->ended = true;
++		pwr_update_flow(cast);
++	}
++}
++
++static const struct pw_port_events port_events = {
++	.version = PW_VERSION_PORT_EVENTS,
++	.info = pwr_port_info,
++};
++
++static void pwr_link_info(void *data, const struct pw_link_info *info) {
++	struct xdpw_screencast_instance *cast = data;
++	if (info->id != cast->consumer_id || info->output_node_id != cast->node_id ||
++			info->output_port_id != cast->port_id ||
++			info->state == PW_LINK_STATE_ERROR || info->state == PW_LINK_STATE_UNLINKED) {
++		cast->ended = true;
++	}
++	cast->link_active = info->state == PW_LINK_STATE_ACTIVE;
++	pwr_update_flow(cast);
++}
++
++static const struct pw_link_events link_events = {
++	.version = PW_VERSION_LINK_EVENTS,
++	.info = pwr_link_info,
++};
++
++static void pwr_global(void *data, uint32_t id, uint32_t permissions,
++		const char *type, uint32_t version, const struct spa_dict *props) {
++	struct xdpw_screencast_instance *cast = data;
++	if (cast->ended || cast->node_id == SPA_ID_INVALID) {
++		return;
++	}
++	if (id == cast->node_id) {
++		if (!cast->ctx->exclusive_supported || cast->source ||
++				strcmp(type, PW_TYPE_INTERFACE_Node) != 0 || version < PW_VERSION_NODE) {
++			cast->ended = true;
++			pwr_update_flow(cast);
++			return;
++		}
++		cast->source = pw_registry_bind(cast->registry, id, type, PW_VERSION_NODE, 0);
++		if (!cast->source || pw_node_add_listener(cast->source,
++				&cast->source_listener, &node_events, cast) < 0) {
++			cast->ended = true;
++		}
++		return;
++	}
++	bool port = strcmp(type, PW_TYPE_INTERFACE_Port) == 0;
++	if (!props || (!port && strcmp(type, PW_TYPE_INTERFACE_Link) != 0)) {
++		return;
++	}
++	const char *value = spa_dict_lookup(props, port ? PW_KEY_NODE_ID : PW_KEY_LINK_OUTPUT_NODE);
++	uint32_t output;
++	if (!value || !spa_atou32(value, &output, 10) || output != cast->node_id) {
++		return;
++	}
++	if (port) {
++		if (cast->port || version < PW_VERSION_PORT) {
++			cast->ended = true;
++			pwr_update_flow(cast);
++			return;
++		}
++		cast->port_id = id;
++		cast->port = pw_registry_bind(cast->registry, id, type, PW_VERSION_PORT, 0);
++		if (!cast->port || pw_port_add_listener(cast->port,
++				&cast->port_listener, &port_events, cast) < 0) {
++			cast->ended = true;
++		}
++		return;
++	}
++
++	// The portal grants access to the node. Pin the first outgoing link, not
++	// an app label or a reusable node number, for this one approval only.
++	if (!cast->published || cast->consumer || version < PW_VERSION_LINK) {
++		cast->ended = true;
++		pwr_update_flow(cast);
++		return;
++	}
++	cast->consumer_id = id;
++	cast->consumer = pw_registry_bind(cast->registry, id, type, PW_VERSION_LINK, 0);
++	if (!cast->consumer || pw_link_add_listener(cast->consumer,
++			&cast->consumer_listener, &link_events, cast) < 0) {
++		cast->ended = true;
++	}
++}
++
++static void pwr_global_remove(void *data, uint32_t id) {
++	struct xdpw_screencast_instance *cast = data;
++	if (id == cast->node_id || (cast->port && id == cast->port_id) ||
++			(cast->consumer && id == cast->consumer_id)) {
++		cast->ended = true;
++		pwr_update_flow(cast);
++	}
++}
++
++static const struct pw_registry_events registry_events = {
++	.version = PW_VERSION_REGISTRY_EVENTS,
++	.global = pwr_global,
++	.global_remove = pwr_global_remove,
++};
++
+ static void pwr_handle_stream_state_changed(void *data,
+ 		enum pw_stream_state old, enum pw_stream_state state, const char *error) {
+ 	struct xdpw_screencast_instance *cast = data;
+-	cast->node_id = pw_stream_get_node_id(cast->stream);
++	uint32_t node = pw_stream_get_node_id(cast->stream);
++	if (state == PW_STREAM_STATE_ERROR || state == PW_STREAM_STATE_UNCONNECTED ||
++			(cast->published && node != cast->node_id)) {
++		cast->ended = true;
++	}
++	cast->node_id = node;
+ 	cast->pipewire_serial = read_object_serial(cast->stream);
+-
+-	logprint(INFO, "pipewire: stream state changed to \"%s\"",
+-		pw_stream_state_as_string(state));
+-	logprint(INFO, "pipewire: node id is %d, object.serial is %" PRIu64,
+-		(int)cast->node_id, cast->pipewire_serial);
+-
+-	switch (state) {
+-	case PW_STREAM_STATE_STREAMING:
+-		cast->pwr_stream_state = true;
+-		pw_stream_trigger_process(cast->stream);
+-		break;
+-	case PW_STREAM_STATE_PAUSED:
+-		if (old == PW_STREAM_STATE_STREAMING && cast->current_frame.pw_buffer) {
+-			xdpw_pwr_enqueue_buffer(cast);
+-		}
+-		// fall through
+-	default:
+-		cast->pwr_stream_state = false;
+-		pwr_disarm_process_retry(cast);
+-		break;
+-	}
++	pwr_update_flow(cast);
+ }
+ 
+ static void pwr_handle_stream_param_changed(void *data, uint32_t id,
+@@ -430,8 +583,18 @@
+ 		cast->framerate = 0;
+ 	}
+ 
++	if (!cast->framerate || cast->framerate > cast->max_framerate) {
++		cast->framerate = cast->max_framerate;
++	}
++
+ 	const struct spa_pod_prop *prop_modifier;
+ 	if ((prop_modifier = spa_pod_find_prop(param, NULL, SPA_FORMAT_VIDEO_modifier)) != NULL) {
++		if (cast->avoid_dmabufs) {
++			cast->ended = true;
++			spa_pod_dynamic_builder_clean(&builder);
++			wl_array_release(&params);
++			return;
++		}
+ 		cast->buffer_type = DMABUF;
+ 		data_type = 1<<SPA_DATA_DmaBuf;
+ 		uint32_t fourcc = xdpw_format_drm_fourcc_from_pw_format(cast->pwr_format.format);
+@@ -554,18 +645,13 @@
+ 	d = buffer->buffer->datas;
+ 
+ 	// Select buffer type from negotiation result
+-	if ((d[0].type & (1u << SPA_DATA_MemFd)) > 0) {
+-		assert(cast->buffer_type == WL_SHM);
++	if ((d[0].type & (1u << SPA_DATA_MemFd)) > 0 && cast->buffer_type == WL_SHM) {
+ 		t = SPA_DATA_MemFd;
+ #ifdef SPA_DATA_FLAG_MAPPABLE
+ 		flags = flags | SPA_DATA_FLAG_MAPPABLE;
+ #endif
+-	} else if ((d[0].type & (1u << SPA_DATA_DmaBuf)) > 0) {
+-		assert(cast->buffer_type == DMABUF);
+-		t = SPA_DATA_DmaBuf;
+ 	} else {
+-		logprint(ERROR, "pipewire: unsupported buffer type");
+-		xdpw_screencast_instance_destroy(cast);
++		cast->ended = true;
+ 		return;
+ 	}
+ 
+@@ -573,8 +731,7 @@
+ 
+ 	struct xdpw_buffer *xdpw_buffer = xdpw_buffer_create(cast, cast->buffer_type);
+ 	if (xdpw_buffer == NULL) {
+-		logprint(ERROR, "pipewire: failed to create xdpw buffer");
+-		xdpw_screencast_instance_destroy(cast);
++		cast->ended = true;
+ 		return;
+ 	}
+ 	wl_list_insert(&cast->buffer_list, &xdpw_buffer->link);
+@@ -650,6 +807,9 @@
+ static void pwr_process_retry(void *data) {
+ 	struct xdpw_screencast_instance *cast = data;
+ 	cast->process_retry = NULL; // timer destroyed in event loop
++	if (!cast->running || cast->ended) {
++		return;
++	}
+ 	pwr_arm_process_retry(cast);
+ 	pw_stream_trigger_process(cast->stream);
+ }
+@@ -659,7 +819,7 @@
+ 
+ 	logprint(TRACE, "pipewire: on process event handle");
+ 
+-	if (!cast->pwr_stream_state) {
++	if (!cast->running || cast->ended) {
+ 		logprint(INFO, "pipewire: not streaming");
+ 		return;
+ 	}
+@@ -690,41 +850,48 @@
+ 
+ void xdpw_pwr_stream_create(struct xdpw_screencast_instance *cast) {
+ 	struct xdpw_screencast_context *ctx = cast->ctx;
+-	struct xdpw_state *state = ctx->state;
+-
+-	pw_loop_enter(state->pw_loop);
+-
+-	uint8_t buffer[2 * 1024];
+-	struct spa_pod_dynamic_builder builder;;
+-	spa_pod_dynamic_builder_init(&builder, buffer, sizeof(buffer), 2048);
+-
+-	struct wl_array params;
+-	wl_array_init(&params);
+ 
+ 	char name[] = "xdpw-stream-XXXXXX";
+ 	randname(name + strlen(name) - 6);
+ 	cast->stream = pw_stream_new(ctx->core, name,
+ 		pw_properties_new(
+ 			PW_KEY_MEDIA_CLASS, "Video/Source",
++			PW_KEY_NODE_EXCLUSIVE, "true",
+ 			NULL));
+ 
+ 	if (!cast->stream) {
+ 		logprint(ERROR, "pipewire: failed to create stream");
+ 		abort();
+ 	}
+-	cast->pwr_stream_state = false;
++	cast->registry = pw_core_get_registry(ctx->core, PW_VERSION_REGISTRY, 0);
++	if (!cast->registry || pw_registry_add_listener(cast->registry,
++			&cast->registry_listener, &registry_events, cast) < 0) {
++		cast->ended = true;
++		return;
++	}
++
++	uint8_t buffer[2 * 1024];
++	struct spa_pod_dynamic_builder builder;;
++	spa_pod_dynamic_builder_init(&builder, buffer, sizeof(buffer), 2048);
++
++	struct wl_array params;
++	wl_array_init(&params);
+ 
+ 	build_formats(&builder.b, cast, &params);
+ 
+ 	pw_stream_add_listener(cast->stream, &cast->stream_listener,
+ 		&pwr_stream_events, cast);
+ 
+-	pw_stream_connect(cast->stream,
++	int ret = pw_stream_connect(cast->stream,
+ 		PW_DIRECTION_OUTPUT,
+ 		PW_ID_ANY,
+ 		(PW_STREAM_FLAG_ALLOC_BUFFERS |
++			PW_STREAM_FLAG_EXCLUSIVE |
+ 			PW_STREAM_FLAG_DRIVER),
+ 		params.data, params.size / sizeof(struct spa_pod *));
++	if (ret < 0) {
++		cast->ended = true;
++	}
+ 
+ 	spa_pod_dynamic_builder_clean(&builder);
+ 	wl_array_release(&params);
+@@ -735,23 +902,46 @@
+ 		return;
+ 	}
+ 
+-	logprint(DEBUG, "pipewire: destroying stream");
++	if (cast->consumer) {
++		pw_proxy_destroy((struct pw_proxy *)cast->consumer);
++	}
++	if (cast->port) {
++		pw_proxy_destroy((struct pw_proxy *)cast->port);
++	}
++	if (cast->source) {
++		pw_proxy_destroy((struct pw_proxy *)cast->source);
++	}
++	if (cast->registry) {
++		pw_proxy_destroy((struct pw_proxy *)cast->registry);
++	}
++	cast->running = false;
+ 	pw_stream_flush(cast->stream, false);
+ 	pw_stream_disconnect(cast->stream);
+ 	pw_stream_destroy(cast->stream);
+ 	cast->stream = NULL;
+ }
+ 
++static void on_core_info(void *data, const struct pw_core_info *info) {
++	struct xdpw_state *state = data;
++	unsigned major, minor, micro;
++	char suffix;
++	// Older servers accepted node.exclusive without enforcing it.
++	state->screencast.exclusive_supported = info->version &&
++		sscanf(info->version, "%9u.%9u.%9u%c", &major, &minor, &micro, &suffix) == 3 &&
++		(major > 1 || (major == 1 && minor >= 6));
++}
++
+ static void on_core_error(void *data, uint32_t id, int seq, int res, const char* message) {
+ 	// If our pipewire connection drops then we won't be able to actually
+ 	// do a screencast.  Exit the process so someone restarts us and the
+ 	// new xdpw can reconnect to pipewire.
+ 	logprint(ERROR, "pipewire: fatal error event from core");
+ 	exit(1);
+ }
+ 
+ static const struct pw_core_events core_events = {
+ 	PW_VERSION_CORE_EVENTS,
++	.info = on_core_info,
+ 	.error = on_core_error,
+ };
+ 
+--- a/src/screencast/screencast_common.c
++++ b/src/screencast/screencast_common.c
+@@ -1,3 +1,6 @@
++#ifndef _GNU_SOURCE
++#define _GNU_SOURCE
++#endif
+ #include "xdpw.h"
+ #include "screencast_common.h"
+ #include <assert.h>
+@@ -68,22 +71,7 @@
+ }
+ 
+ static int anonymous_shm_open(void) {
+-	char name[] = "/xdpw-shm-XXXXXX";
+-	int retries = 100;
+-
+-	do {
+-		randname(name + strlen(name) - 6);
+-
+-		--retries;
+-		// shm_open guarantees that O_CLOEXEC is set
+-		int fd = shm_open(name, O_RDWR | O_CREAT | O_EXCL, S_IRUSR | S_IWUSR);
+-		if (fd >= 0) {
+-			shm_unlink(name);
+-			return fd;
+-		}
+-	} while (retries > 0 && errno == EEXIST);
+-
+-	return -1;
++	return memfd_create("yambaru-portal", MFD_CLOEXEC | MFD_ALLOW_SEALING);
+ }
+ 
+ static struct wl_buffer *import_wl_shm_buffer(struct xdpw_screencast_instance *cast, int fd,
+@@ -144,7 +132,8 @@
+ 			return NULL;
+ 		}
+ 
+-		if (ftruncate(buffer->fd[0], buffer->size[0]) < 0) {
++		if (ftruncate(buffer->fd[0], buffer->size[0]) < 0 ||
++				fcntl(buffer->fd[0], F_ADD_SEALS, F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL) < 0) {
+ 			logprint(ERROR, "xdpw: unable to truncate filedescriptor");
+ 			xdpw_buffer_destroy(buffer);
+ 			return NULL;
+@@ -403,35 +392,6 @@
+ 	}
+ }
+ 
+-enum xdpw_chooser_types get_chooser_type(const char *chooser_type) {
+-	if (!chooser_type || strcmp(chooser_type, "default") == 0) {
+-		return XDPW_CHOOSER_DEFAULT;
+-	} else if (strcmp(chooser_type, "none") == 0) {
+-		return XDPW_CHOOSER_NONE;
+-	} else if (strcmp(chooser_type, "simple") == 0) {
+-		return XDPW_CHOOSER_SIMPLE;
+-	} else if (strcmp(chooser_type, "dmenu") == 0) {
+-		return XDPW_CHOOSER_DMENU;
+-	}
+-	fprintf(stderr, "Could not understand chooser type %s\n", chooser_type);
+-	exit(1);
+-}
+-
+-const char *chooser_type_str(enum xdpw_chooser_types chooser_type) {
+-	switch (chooser_type) {
+-	case XDPW_CHOOSER_DEFAULT:
+-		return "default";
+-	case XDPW_CHOOSER_NONE:
+-		return "none";
+-	case XDPW_CHOOSER_SIMPLE:
+-		return "simple";
+-	case XDPW_CHOOSER_DMENU:
+-		return "dmenu";
+-	}
+-	fprintf(stderr, "Could not find chooser type %d\n", chooser_type);
+-	abort();
+-}
+-
+ struct xdpw_frame_damage merge_damage(struct xdpw_frame_damage *damage1, struct xdpw_frame_damage *damage2) {
+ 	struct xdpw_frame_damage damage;
+ 	uint32_t x0, y0;
+--- a/src/screencast/wlr_screencopy.c
++++ b/src/screencast/wlr_screencopy.c
+@@ -241,7 +241,7 @@
+ 
+ void xdpw_wlr_sc_frame_capture(struct xdpw_screencast_instance *cast) {
+ 	logprint(TRACE, "wlroots: start screencopy");
+-	if (cast->initialized && !cast->pwr_stream_state) {
++	if (cast->initialized && !cast->running) {
+ 		return;
+ 	}
+ 
+--- a/include/wlr_screencast.h
++++ b/include/wlr_screencast.h
+@@ -18,12 +18,6 @@
+ int xdpw_wlr_screencopy_init(struct xdpw_state *state);
+ void xdpw_wlr_screencopy_finish(struct xdpw_screencast_context *ctx);
+ 
+-struct xdpw_wlr_output *xdpw_wlr_output_find_by_name(struct wl_list *output_list, const char *name);
+-
+-bool xdpw_wlr_target_chooser(struct xdpw_screencast_context *ctx, struct xdpw_screencast_target *target, uint32_t type_mask);
+-bool xdpw_wlr_target_from_data(struct xdpw_screencast_context *ctx, struct xdpw_screencast_target *target,
+-		struct xdpw_screencast_restore_data *data);
+-
+ void xdpw_wlr_frame_capture(struct xdpw_screencast_instance *cast);
+ void xdpw_wlr_frame_cancel(struct xdpw_screencast_instance *cast);
+ int xdpw_wlr_session_init(struct xdpw_screencast_instance *cast);

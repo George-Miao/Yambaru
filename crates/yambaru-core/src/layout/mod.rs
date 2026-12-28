@@ -1,0 +1,492 @@
+//! One layout per workspace. Insert and remove membership changes in both
+//! orders; change `visible` instead when a placement is merely suppressed.
+//! Solving never changes membership, remembered sizes or the inactive order.
+
+mod plan;
+mod resize;
+mod solve;
+
+use std::collections::BTreeMap;
+use std::num::{NonZeroU32, NonZeroUsize};
+
+pub use plan::{Direction, Layer, Plan, Slot, Target};
+pub use resize::Resize;
+pub use solve::CoordinateOverflow;
+
+use crate::WindowId;
+use crate::geometry::{Rect, Size};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Mode {
+    #[default]
+    Scroll,
+
+    Master,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Center {
+    Always,
+
+    #[default]
+    Overflow,
+
+    Never,
+}
+
+/// A proper fraction. Integer division leaves any odd unit to the trailing
+/// side.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Ratio {
+    numerator: u32,
+    denominator: u32,
+}
+
+impl Ratio {
+    pub fn new(numerator: u32, denominator: u32) -> Option<Self> {
+        (0 < numerator && numerator < denominator).then_some(Self {
+            numerator,
+            denominator,
+        })
+    }
+
+    fn of(self, length: u32) -> u32 {
+        (u64::from(length) * u64::from(self.numerator) / u64::from(self.denominator)) as u32
+    }
+}
+
+impl Default for Ratio {
+    fn default() -> Self {
+        Self {
+            numerator: 1,
+            denominator: 2,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Width {
+    Logical(NonZeroU32),
+    Fraction(Ratio),
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Insets {
+    pub left: u32,
+    pub right: u32,
+    pub top: u32,
+    pub bottom: u32,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Gaps {
+    pub inner: u32,
+    pub outer: u32,
+
+    /// Override the outer gap for one tiled window, independently of floats.
+    pub single: Option<u32>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Limits {
+    min: Size,
+    max: Size,
+}
+
+impl Limits {
+    pub fn new(min: Size, max: Size) -> Option<Self> {
+        (min.width() <= max.width() && min.height() <= max.height()).then_some(Self { min, max })
+    }
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            min: Size::new(1, 1).unwrap(),
+            max: Size::new(i32::MAX as u32, i32::MAX as u32).unwrap(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Placement {
+    pub limits: Limits,
+    pub visible: bool,
+
+    /// Remember the requested offset from the work area's top left, not its
+    /// clamped projection on a particular monitor. None restores the tile.
+    pub floating: Option<Rect>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Expansion {
+    Maximized,
+    Fullscreen,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Preset {
+    width: Width,
+    fit: bool,
+}
+
+impl Default for Preset {
+    fn default() -> Self {
+        Self {
+            width: Width::Fraction(Ratio::default()),
+            fit: false,
+        }
+    }
+}
+
+#[derive(Debug)]
+struct Tile {
+    placement: Placement,
+    preset: Preset,
+}
+
+#[derive(Debug)]
+struct Column {
+    rows: Vec<WindowId>,
+    preset: Preset,
+}
+
+#[derive(Debug, Default)]
+struct Strip {
+    columns: Vec<Column>,
+    focus: Option<WindowId>,
+
+    /// A surviving window and its column's leading edge relative to the view.
+    anchor: Option<(WindowId, i64)>,
+
+    /// Last solved viewport, independent of the anchor's identity. Only a
+    /// drop may relocate that anchor *and* request a specific preview pan.
+    offset: i64,
+
+    pan: Option<i64>,
+
+    /// Manual sizing may pin the opposite edge beyond ordinary centering.
+    pinned: bool,
+
+    /// Queued drop visibility; consumed only by a successful strip solve.
+    reveal: Option<WindowId>,
+}
+
+impl Strip {
+    fn panned(&self, delta: i32) -> Option<i64> {
+        if delta == 0 {
+            self.pan
+        } else {
+            Some(self.pan.unwrap_or(0).saturating_add(delta.into()))
+        }
+    }
+
+    fn column(&self, id: WindowId) -> Option<usize> {
+        self.columns.iter().position(|c| c.rows.contains(&id))
+    }
+
+    fn detach(&mut self, id: WindowId) -> usize {
+        let index = self
+            .column(id)
+            .expect("every placement belongs to a column");
+        let column = &mut self.columns[index];
+        column.rows.retain(|&row| row != id);
+        if column.rows.is_empty() {
+            self.columns.remove(index);
+        }
+        index
+    }
+}
+
+#[derive(Debug)]
+pub struct Layout {
+    pub mode: Mode,
+    pub reserved: Insets,
+    pub gaps: Gaps,
+    pub center: Center,
+    pub center_lone: bool,
+    pub masters: NonZeroUsize,
+    pub ratio: Ratio,
+    tiles: BTreeMap<WindowId, Tile>,
+    strip: Strip,
+    master: Vec<WindowId>,
+    master_focus: Option<WindowId>,
+    raised: Option<WindowId>,
+    expansion: Option<(WindowId, Expansion)>,
+}
+
+impl Default for Layout {
+    fn default() -> Self {
+        Self {
+            mode: Mode::Scroll,
+            reserved: Insets::default(),
+            gaps: Gaps::default(),
+            center: Center::default(),
+            center_lone: false,
+            masters: NonZeroUsize::MIN,
+            ratio: Ratio::default(),
+            tiles: BTreeMap::new(),
+            strip: Strip::default(),
+            master: Vec::new(),
+            master_focus: None,
+            raised: None,
+            expansion: None,
+        }
+    }
+}
+
+impl Layout {
+    /// Insert once beside each layout's own focus, or append if none is set.
+    pub fn insert(&mut self, id: WindowId, limits: Limits) -> bool {
+        let std::collections::btree_map::Entry::Vacant(entry) = self.tiles.entry(id) else {
+            return false;
+        };
+        let preset = Preset::default();
+        entry.insert(Tile {
+            placement: Placement {
+                limits,
+                visible: true,
+                floating: None,
+            },
+            preset,
+        });
+        let index = self
+            .strip
+            .focus
+            .and_then(|focus| self.strip.column(focus))
+            .map_or(self.strip.columns.len(), |i| i + 1);
+        self.strip.columns.insert(
+            index,
+            Column {
+                rows: vec![id],
+                preset,
+            },
+        );
+        let index = self
+            .master
+            .iter()
+            .position(|&w| Some(w) == self.master_focus)
+            .map_or(self.master.len(), |i| i + 1);
+        self.master.insert(index, id);
+        true
+    }
+
+    fn tiled(&self, id: WindowId) -> bool {
+        let p = &self.tiles[&id].placement;
+        p.visible && p.floating.is_none()
+    }
+
+    /// Prefer the same column, then the next visible column, then the previous.
+    fn successor(&self, index: usize, tiled: impl Fn(WindowId) -> bool) -> Option<WindowId> {
+        let (before, after) = self.strip.columns.split_at(index);
+        after
+            .iter()
+            .chain(before.iter().rev())
+            .flat_map(|column| column.rows.iter().copied())
+            .find(|&id| tiled(id))
+    }
+
+    /// Retire missing placements through the same succession rules as a close.
+    pub(crate) fn retain(&mut self, mut keep: impl FnMut(WindowId) -> bool) {
+        let removed: Vec<_> = self.tiles.keys().copied().filter(|&id| !keep(id)).collect();
+        for id in removed {
+            self.remove(id);
+        }
+    }
+
+    pub fn remove(&mut self, id: WindowId) -> bool {
+        if self.tiles.remove(&id).is_none() {
+            return false;
+        }
+        let index = self.strip.detach(id);
+        if self.strip.columns.is_empty() {
+            self.strip.pan = None;
+            self.strip.offset = 0;
+            self.strip.pinned = false;
+        }
+        if self.strip.reveal == Some(id) {
+            self.strip.reveal = None;
+        }
+        if self.raised == Some(id) {
+            self.raised = None;
+        }
+        let focused = self.strip.focus == Some(id);
+        let anchored = self.strip.anchor.filter(|&(anchor, _)| anchor == id);
+        if focused || anchored.is_some() {
+            let successor = self.successor(index, |id| self.tiled(id));
+            if focused {
+                self.strip.focus = successor;
+            }
+            if let Some((_, x)) = anchored {
+                self.strip.anchor = successor.map(|w| (w, x));
+            }
+        }
+        let index = self.master.iter().position(|&w| w == id).unwrap();
+        self.master.remove(index);
+        if self.master_focus == Some(id) {
+            self.master_focus = self.master.get(index).or(self.master.last()).copied();
+        }
+        if self.expansion.is_some_and(|(w, _)| w == id) {
+            self.expansion = None;
+        }
+        true
+    }
+
+    pub fn placement_mut(&mut self, id: WindowId) -> Option<&mut Placement> {
+        Some(&mut self.tiles.get_mut(&id)?.placement)
+    }
+
+    /// Focus a tile in the active layout, ending manual panning. Raising a
+    /// float keeps the current view and tiled insertion point untouched.
+    pub fn focus(&mut self, id: WindowId) -> bool {
+        let Some(tile) = self.tiles.get(&id).filter(|t| t.placement.visible) else {
+            return false;
+        };
+        if tile.placement.floating.is_some() {
+            self.raised = Some(id);
+            return true;
+        }
+        match self.mode {
+            Mode::Scroll => {
+                self.strip.focus = Some(id);
+                self.strip.pan = None;
+                self.strip.pinned = false;
+                self.strip.reveal = None;
+            }
+            Mode::Master => self.master_focus = Some(id),
+        }
+        true
+    }
+
+    pub fn placement(&self, id: WindowId) -> Option<&Placement> {
+        self.tiles.get(&id).map(|tile| &tile.placement)
+    }
+
+    /// Work area for output-relative floating requests. A fully reserved or
+    /// unrepresentable origin offers no placement.
+    pub fn work(&self, output: Rect) -> Option<Rect> {
+        self.reserved.apply(output).ok()?
+    }
+
+    /// Positive logical deltas reveal the right side of the strip.
+    pub fn pan(&mut self, delta: i32) {
+        if self.mode == Mode::Scroll {
+            self.strip.pan = self.strip.panned(delta);
+        }
+    }
+
+    /// After a confirmed drop, keep the last displayed pan and move only as
+    /// far as necessary to reveal the relocated column in its new order.
+    pub fn reveal(&mut self, window: WindowId, delta: i32) {
+        if self.mode == Mode::Scroll && self.tiles.contains_key(&window) && self.tiled(window) {
+            self.strip.pan = Some(self.strip.panned(delta).unwrap_or_default());
+            self.strip.reveal = Some(window);
+        }
+    }
+
+    /// Resize the group and remember the preset for this member on expulsion.
+    pub fn set_width(&mut self, id: WindowId, width: Width) -> bool {
+        let Some(index) = self.strip.column(id) else {
+            return false;
+        };
+        let preset = Preset { width, fit: false };
+        self.strip.columns[index].preset = preset;
+        self.tiles.get_mut(&id).unwrap().preset = preset;
+        true
+    }
+
+    pub fn toggle_fit(&mut self, id: WindowId) -> bool {
+        let Some(index) = self.strip.column(id) else {
+            return false;
+        };
+        let column = &mut self.strip.columns[index];
+        column.preset.fit = !column.preset.fit;
+        if column.rows.len() == 1 {
+            self.tiles.get_mut(&id).unwrap().preset = column.preset;
+        }
+        true
+    }
+
+    /// Current request, retained while its placement is suppressed and
+    /// cleared when the placement is removed.
+    pub fn expansion(&self) -> Option<(WindowId, Expansion)> {
+        self.expansion
+    }
+
+    /// Expansion overlays either order without changing its scroll or float
+    /// state.
+    pub fn expand(&mut self, request: Option<(WindowId, Expansion)>) -> bool {
+        if request.is_some_and(|(w, _)| !self.tiles.contains_key(&w)) {
+            return false;
+        }
+        self.expansion = request;
+        true
+    }
+
+    /// Move an existing placement without changing home or the other layout.
+    /// Left/right expel to a new column; up/down insert into a vertical split.
+    pub fn place(&mut self, id: WindowId, target: Target) -> bool {
+        let Some(tile) = self.tiles.get(&id) else {
+            return false;
+        };
+        if id == target.window || !self.tiles.contains_key(&target.window) {
+            return false;
+        }
+        let after = usize::from(matches!(
+            target.direction,
+            Direction::Right | Direction::Down
+        ));
+        match self.mode {
+            Mode::Scroll => {
+                self.strip.detach(id);
+                let index = self.strip.column(target.window).unwrap();
+                if matches!(target.direction, Direction::Left | Direction::Right) {
+                    self.strip.columns.insert(
+                        index + after,
+                        Column {
+                            rows: vec![id],
+                            preset: tile.preset,
+                        },
+                    );
+                } else {
+                    let rows = &mut self.strip.columns[index].rows;
+                    let index = rows.iter().position(|&w| w == target.window).unwrap();
+                    rows.insert(index + after, id);
+                }
+            }
+            Mode::Master => {
+                self.master.retain(|&w| w != id);
+                let index = self
+                    .master
+                    .iter()
+                    .position(|&w| w == target.window)
+                    .unwrap();
+                self.master.insert(index + after, id);
+            }
+        }
+        true
+    }
+
+    /// Exchange whole columns in the strip or individual master-stack entries.
+    pub fn swap_groups(&mut self, a: WindowId, b: WindowId) -> bool {
+        match self.mode {
+            Mode::Scroll => {
+                let (Some(a), Some(b)) = (self.strip.column(a), self.strip.column(b)) else {
+                    return false;
+                };
+                self.strip.columns.swap(a, b);
+            }
+            Mode::Master => {
+                let index = |w| self.master.iter().position(|&id| id == w);
+                let (Some(a), Some(b)) = (index(a), index(b)) else {
+                    return false;
+                };
+                self.master.swap(a, b);
+            }
+        }
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests;

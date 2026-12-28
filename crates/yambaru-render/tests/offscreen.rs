@@ -1,3 +1,5 @@
+mod windows;
+
 use std::thread;
 use std::time::{Duration, Instant};
 

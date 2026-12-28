@@ -56,13 +56,16 @@ pub(super) fn set_acknowledged(surface: &WlSurface, value: bool) {
     });
 }
 
+pub(super) fn has_xdg_surface(surface: &WlSurface) -> bool {
+    with_states(surface, |data| {
+        data.data_map
+            .get::<RefCell<Initial>>()
+            .is_some_and(|initial| initial.borrow().surface.is_alive())
+    })
+}
+
 fn validate(base: &XdgWmBase, surface: &WlSurface) -> bool {
     let (assigned, attached) = with_states(surface, |data| {
-        let assigned = data.role.is_some()
-            || data
-                .data_map
-                .get::<RefCell<Initial>>()
-                .is_some_and(|initial| initial.borrow().surface.is_alive());
         let attached = matches!(
             data.cached_state
                 .get::<SurfaceAttributes>()
@@ -70,9 +73,9 @@ fn validate(base: &XdgWmBase, surface: &WlSurface) -> bool {
                 .buffer,
             Some(BufferAssignment::NewBuffer(_))
         );
-        (assigned, attached)
+        (data.role.is_some(), attached)
     });
-    if assigned {
+    if assigned || has_xdg_surface(surface) {
         base.post_error(xdg_wm_base::Error::Role, "surface already assigned");
     } else if attached || buffer::attached(surface) {
         base.post_error(
@@ -156,7 +159,14 @@ impl Dispatch<WlSurface, SurfaceUserData> for State {
         init: &mut DataInit<'_, Self>,
     ) {
         if matches!(request, wl_surface::Request::Commit) {
+            if !state.lock_commit(surface) || !state.layer_commit(surface) {
+                return;
+            }
             return super::subsurface::commit(state, client, surface, display, init, true);
+        }
+        if matches!(request, wl_surface::Request::Destroy) {
+            // Send leave while this client's surface is still a live resource.
+            state.lock_destroyed(surface);
         }
         if matches!(
             request,
@@ -165,6 +175,12 @@ impl Dispatch<WlSurface, SurfaceUserData> for State {
                 ..
             }
         ) {
+            if !state.layer_attach(surface) {
+                return;
+            }
+            if super::decoration::reject_attach(surface, client, display) {
+                return;
+            }
             let unconfigured = with_states(surface, |data| {
                 let initial = data.data_map.get::<RefCell<Initial>>()?.borrow();
                 if initial.acknowledged {

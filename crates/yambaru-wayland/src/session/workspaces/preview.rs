@@ -1,0 +1,377 @@
+//! Navigation consumes committed pixels, never a presentation plan. These
+//! layers live only until composition; they cannot grant control, callbacks,
+//! output membership or a hit on the underlying client.
+
+use smithay::backend::renderer::Color32F;
+use smithay::utils::{Logical, Point};
+use yambaru_core::control::{Target, View};
+use yambaru_core::geometry::{Point as Origin, Rect, Size};
+use yambaru_core::navigation::Preview;
+use yambaru_core::presented::Fit;
+use yambaru_core::{OutputId, WorkspaceId, drag, scene};
+
+use super::super::State;
+use super::super::projected::Projection;
+use super::super::scene::Layer;
+use super::Workspaces;
+use super::motion::Picture;
+
+#[derive(Default)]
+pub(super) struct Pass {
+    pub(super) layers: Vec<Layer>,
+    pub(super) fits: Vec<(WorkspaceId, Fit)>,
+    pub(super) fills: Vec<(Rect, Color32F)>,
+    pub(super) pan: Option<drag::Pan>,
+    pub(super) views: Vec<View>,
+}
+
+impl Pass {
+    pub(super) fn track(&self, picture: &mut Picture) {
+        for view in &self.views {
+            let mut slot = view.slot;
+            if let Some((_, fit)) = self
+                .fits
+                .iter()
+                .find(|(workspace, _)| *workspace == view.target.placement.workspace)
+            {
+                let (left, top) = fit.map(slot.origin.x.into(), slot.origin.y.into());
+                let (right, bottom) = fit.map(slot.right() as f64, slot.bottom() as f64);
+                let Some(size) =
+                    Size::new((right - left).round() as u32, (bottom - top).round() as u32)
+                else {
+                    continue;
+                };
+                slot = Rect {
+                    origin: Origin {
+                        x: left.round() as i32,
+                        y: top.round() as i32,
+                    },
+                    size,
+                };
+            }
+            picture.track(view.target, slot);
+        }
+    }
+}
+
+struct Card {
+    workspace: WorkspaceId,
+    frame: Rect,
+    content: Rect,
+}
+
+// Keep the selected workspace centered even at either end of the list. Each
+// card occupies 90% of its row, reserving a gutter around the highlight.
+fn cards(
+    area: Rect,
+    previous: Option<WorkspaceId>,
+    selected: WorkspaceId,
+    next: Option<WorkspaceId>,
+) -> Option<impl Iterator<Item = Card>> {
+    let width = area.size.width();
+    let height = area.size.height();
+    i32::try_from(area.right() - 1).ok()?;
+    i32::try_from(area.bottom() - 1).ok()?;
+    let subtotal = |v: u32| (u64::from(v) * 3 / 10) as u32;
+    let size = Size::new(subtotal(width), subtotal(height))?;
+    let border = (height / 120).clamp(1, 4);
+    let outer = Size::new(size.width() + 2 * border, size.height() + 2 * border)?;
+    if outer.width() > width || outer.height() > height / 3 {
+        return None;
+    }
+    Some(
+        [previous, Some(selected), next]
+            .into_iter()
+            .enumerate()
+            .filter_map(move |(row, id)| {
+                let workspace = id?;
+                let center = (2 * row as i64 + 1) * i64::from(height) / 6;
+                let x = area.origin.x + ((width - size.width()) / 2) as i32;
+                let y = area.origin.y + (center - i64::from(size.height() / 2)) as i32;
+                let origin = Origin {
+                    x: x - border as i32,
+                    y: y - border as i32,
+                };
+                Some(Card {
+                    workspace,
+                    frame: Rect {
+                        origin,
+                        size: outer,
+                    },
+                    content: Rect {
+                        origin: Origin { x, y },
+                        size,
+                    },
+                })
+            }),
+    )
+}
+
+impl Pass {
+    fn card(&mut self, card: Card, selected: bool, empty: bool) {
+        let border = if selected {
+            Color32F::new(0.22, 0.90, 0.76, 1.)
+        } else {
+            Color32F::new(0.28, 0.35, 0.43, 1.)
+        };
+        self.fills.push((card.frame, border));
+        let area = card.content;
+        self.fills.push((area, Color32F::new(0.10, 0.14, 0.19, 1.)));
+        if empty {
+            let extent = area.size.width().min(area.size.height());
+            let arm = (extent / 5).max(1);
+            let stroke = (arm / 6).max(1);
+            for (w, h) in [(arm, stroke), (stroke, arm)] {
+                let origin = Origin {
+                    x: area.origin.x + ((area.size.width() - w) / 2) as i32,
+                    y: area.origin.y + ((area.size.height() - h) / 2) as i32,
+                };
+                let size = Size::new(w, h).unwrap();
+                self.fills
+                    .push((Rect { origin, size }, Color32F::new(0.67, 0.77, 0.85, 1.)));
+            }
+        }
+    }
+}
+
+impl Workspaces {
+    pub(super) fn preview_pass(&self, head: usize) -> Option<Pass> {
+        let &(output, spec) = self.heads.get(&head)?;
+        let area = spec.area;
+        let mut pass = Pass::default();
+        match self.navigation.preview()? {
+            Preview::Pan {
+                output: id,
+                workspace,
+                delta,
+            } if id == output => {
+                self.collect_preview(&mut pass, output, spec, workspace, Some(delta))?;
+            }
+            Preview::Switch {
+                output: id,
+                origin,
+                destination,
+                dy,
+            } if id == output => {
+                let height = area.size.height() as i32;
+                let delta = dy.clamp(-height, height);
+                let adjacent = delta - delta.signum() * height;
+                for (workspace, offset) in [(origin, delta), (destination, adjacent)] {
+                    if offset.unsigned_abs() == area.size.height() {
+                        continue;
+                    }
+                    let mut slot = area;
+                    slot.origin.y = slot.origin.y.checked_add(offset)?;
+                    pass.fits.push((workspace, Fit::new(area, slot, area)?));
+                    self.collect_preview(&mut pass, output, spec, workspace, None)?;
+                }
+            }
+            Preview::Overview {
+                output: id,
+                previous,
+                selected,
+                next,
+                ..
+            } if id == output => {
+                for card in cards(area, previous, selected, next)? {
+                    let workspace = card.workspace;
+                    let fit = Fit::new(area, card.content, card.content)?;
+                    pass.fits.push((workspace, fit));
+                    let start = pass.layers.len();
+                    self.collect_preview(&mut pass, output, spec, workspace, None)?;
+                    pass.card(card, workspace == selected, pass.layers.len() == start);
+                }
+            }
+            _ => return None,
+        }
+        Some(pass)
+    }
+
+    fn collect_preview(
+        &self,
+        pass: &mut Pass,
+        output: OutputId,
+        spec: scene::Output,
+        workspace: WorkspaceId,
+        pan: Option<i32>,
+    ) -> Option<()> {
+        let views = self
+            .scene
+            .preview(output, workspace, spec, pan, |id| {
+                self.clients[&self.members[&id]].state()
+            })
+            .ok()??;
+        for view in views.iter().rev() {
+            self.collect_passive(&mut pass.layers, view.target, view.slot, view.clip)?;
+        }
+        pass.views.extend(views);
+        Some(())
+    }
+
+    pub(super) fn collect_passive(
+        &self,
+        layers: &mut Vec<Layer>,
+        target: Target,
+        slot: Rect,
+        clip: Rect,
+    ) -> Option<()> {
+        let client = self
+            .clients
+            .get(self.members.get(&target.placement.window)?)?;
+        let geometry = client.surface()?.committed()?.geometry;
+        let fit = Fit::rounded(
+            geometry,
+            slot,
+            clip,
+            self.profile.map_or(0, |p| p.style.radius.into()),
+        )?;
+        State::collect_window(
+            layers,
+            &client.window,
+            (geometry.origin.x, geometry.origin.y).into(),
+            Some(Projection {
+                target,
+                fit,
+                popup: false,
+            }),
+            false,
+        );
+        Some(())
+    }
+}
+
+impl State {
+    pub(super) fn drag_pass(&self, id: usize) -> Option<Pass> {
+        let lab = self.workspaces.as_ref()?;
+        let (head, spec) = lab.heads[&id];
+        let pan = self.drag_preview()?.pan.filter(|p| p.output() == head)?;
+        let mut pass = Pass {
+            pan: Some(pan),
+            ..Pass::default()
+        };
+        lab.collect_preview(&mut pass, head, spec, pan.workspace(), Some(pan.delta()))?;
+        Some(pass)
+    }
+
+    pub(in crate::session) fn card_at(&self, global: Point<f64, Logical>) -> Option<WorkspaceId> {
+        let lab = self.workspaces.as_ref()?;
+        let intent = lab.navigation.preview()?;
+        let Preview::Overview {
+            output,
+            previous,
+            selected,
+            next,
+            ..
+        } = intent
+        else {
+            return None;
+        };
+        if lab.displayed(output)? != intent {
+            return None;
+        }
+        let (_, spec) = lab.heads.values().find(|(id, _)| *id == output)?;
+        let point = Origin {
+            x: global.x.floor() as i32,
+            y: global.y.floor() as i32,
+        };
+        cards(spec.area, previous, selected, next)?
+            .find(|card| card.frame.contains(point))
+            .map(|card| card.workspace)
+    }
+}
+
+#[cfg(all(test, feature = "test-input"))]
+#[test]
+fn cropped_commit_survives_passive_switch_and_overview_without_output_bleed() {
+    use std::io::Write;
+    use std::time::Instant;
+
+    use wayland_client::protocol::wl_output::Transform;
+    use wayland_server::ListeningSocket;
+    use yambaru_core::layout::Mode;
+    use yambaru_core::navigation::Kind;
+
+    use crate::session::projected::tests::bind_viewporter;
+    use crate::session::tests::attach;
+    use crate::session::{Session, Target};
+
+    for (head, scale) in [(0, 1.), (1, 1.5)] {
+        let dir = tempfile::tempdir().unwrap();
+        let listener = ListeningSocket::bind_absolute(dir.path().join("display")).unwrap();
+        let mut session = Session::new(listener, Target::Headless, || {}).unwrap();
+        session.state.enable_workspaces().unwrap();
+        for output in &session.outputs {
+            session
+                .state
+                .connect_workspace(output.id, &output.head, &output.head.name())
+                .unwrap();
+        }
+        session.workspace_open_on(head).unwrap();
+        let output = session.workspace_output(head).unwrap();
+        let current = session
+            .workspace_scene()
+            .unwrap()
+            .desktop()
+            .active(output)
+            .unwrap();
+        session.workspace_layout(current, Mode::Master).unwrap();
+
+        let mut file = tempfile::tempfile().unwrap();
+        let pixels: [_; 64 * 64] = std::array::from_fn(|i| {
+            (0x6f_0000 | (((i / 64) as u32) << 8) | (i % 64) as u32).to_ne_bytes()
+        });
+        file.write_all(pixels.as_flattened()).unwrap();
+        let (conn, _queue, _client, surface) = attach(&mut session, &file);
+        let (viewport, ..) = bind_viewporter(&mut session, &conn, &surface);
+        surface.set_buffer_transform(Transform::_90);
+        viewport.set_source(8.25, 12.25, 32., 32.);
+        viewport.set_destination(64, 64);
+        surface.commit();
+        conn.flush().unwrap();
+        session.next_frame = Instant::now();
+        session.dispatch().unwrap();
+        let lab = session.state.workspaces.as_mut().unwrap();
+        let tail = lab.scene.desktop().list(output).unwrap()[1];
+        let owner = lab.scene.views(output).next().unwrap().target;
+        let pixel = |session: &Session, x: f64, y: f64| {
+            session
+                .workspace_pixel(head, (x * scale) as usize, (y * scale) as usize)
+                .unwrap()
+        };
+        let next = (640. * head as f64 + 320., 400.).into();
+        let other = session.workspace_pixel(1 - head, 320, 240).unwrap();
+        let lab = session.state.workspaces.as_mut().unwrap();
+        assert!(lab.navigation.overview(lab.scene.desktop(), output, true));
+        assert_eq!(session.state.card_at(next), None);
+        session.present_workspaces().unwrap();
+        assert_eq!(session.state.card_at(next), Some(tail));
+        // 480x480 aspect fit becomes 144x144 without re-solving the layout.
+        assert_eq!(pixel(&session, 320., 222.), [0x6f, 39, 24]);
+        let empty = pixel(&session, 320., 400.);
+        assert_ne!(empty, pixel(&session, 270., 400.));
+        assert_ne!(pixel(&session, 222., 240.), pixel(&session, 222., 400.));
+        let lab = session.state.workspaces.as_mut().unwrap();
+        lab.navigation.browse(lab.scene.desktop(), 48.);
+        assert_eq!(session.state.card_at(next), None);
+        session.present_workspaces().unwrap();
+        assert_eq!(pixel(&session, 320., 62.), [0x6f, 39, 24]);
+        assert_eq!(pixel(&session, 320., 240.), empty);
+        assert_eq!(session.state.card_at(next), None);
+
+        let lab = session.state.workspaces.as_mut().unwrap();
+        lab.navigation.cancel();
+        let sequence = lab
+            .navigation
+            .begin(lab.scene.desktop(), output, 1, Kind::Swipe, true)
+            .unwrap();
+        lab.navigation
+            .swipe(lab.scene.desktop(), sequence, 0., -240.);
+        session.present_workspaces().unwrap();
+        assert_eq!(pixel(&session, 320., 120.), [0x6f, 39, 36]);
+        assert_eq!(pixel(&session, 320., 360.), other);
+        assert_eq!(session.workspace_pixel(1 - head, 320, 240), Some(other));
+        let scene = session.workspace_scene().unwrap();
+        assert_eq!(scene.desktop().active(output), Some(current));
+        assert_eq!(scene.control().owner(owner.placement.window), Some(owner));
+    }
+}

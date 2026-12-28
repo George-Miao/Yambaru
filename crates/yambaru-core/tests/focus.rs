@@ -1,0 +1,399 @@
+use std::num::NonZeroU32;
+use std::time::Duration;
+
+use yambaru_core::control::{Change, Click, ColorKey, Grab, Role, Target, Transfer};
+use yambaru_core::geometry::{Point, Rect, Scale, Size};
+use yambaru_core::layout::{self, Center, Direction, Width};
+use yambaru_core::presented::{Hit, Surface};
+use yambaru_core::scene::{Client, Neighbor, Output, Reveal, Scene};
+use yambaru_core::{OutputId, Placement, SavedOutput, Subscription, WindowId, WorkspaceId};
+
+fn head(output: OutputId) -> Output {
+    let dock = output.slot() != 0;
+    Output {
+        area: Rect {
+            origin: Point {
+                x: if dock { 800 } else { 0 },
+                y: 0,
+            },
+            size: Size::new(800, 400).unwrap(),
+        },
+        scale: Scale::new(if dock { 180 } else { 120 }).unwrap(),
+        color: ColorKey(1),
+    }
+}
+
+fn connect(scene: &mut Scene, name: &str) -> (OutputId, WorkspaceId) {
+    let output = scene
+        .desktop_mut()
+        .connect(SavedOutput::new(name, None))
+        .unwrap();
+    (output, scene.desktop().active(output).unwrap())
+}
+
+fn mapped(_: WindowId) -> Client {
+    Client {
+        geometry: Some(Rect {
+            origin: Point { x: 0, y: 0 },
+            size: Size::new(400, 400).unwrap(),
+        }),
+        ..Client::default()
+    }
+}
+
+fn strip<const N: usize>() -> (Scene, [Target; N]) {
+    let mut scene = Scene::new(1);
+    let (output, workspace) = connect(&mut scene, "panel");
+    let slots = std::array::from_fn(|_| Target {
+        output,
+        placement: Placement {
+            window: scene.desktop_mut().open(workspace).unwrap(),
+            workspace,
+        },
+    });
+    scene.layout_mut(workspace).unwrap().center = Center::Never;
+    scene.focus(slots[0].placement).unwrap();
+    scene.solve(head, mapped).unwrap();
+    (scene, slots)
+}
+
+fn neighbor(scene: &Scene, owner: Target, direction: Direction) -> Option<Neighbor> {
+    let anchor = scene.control().lifetime(owner).unwrap();
+    scene
+        .neighbor(anchor, direction, head(owner.output), |_| true)
+        .unwrap()
+}
+
+#[test]
+fn arrows_start_at_the_confirmed_owner_not_the_remembered_layout_focus() {
+    let (mut scene, [a, b, c]) = strip();
+    let layout = scene.layout_mut(a.placement.workspace).unwrap();
+    assert!(layout.place(
+        c.placement.window,
+        layout::Target {
+            window: b.placement.window,
+            direction: Direction::Down
+        }
+    ));
+    scene.focus(c.placement).unwrap();
+    scene.solve(head, mapped).unwrap();
+    assert_eq!(
+        neighbor(&scene, b, Direction::Down),
+        Some(Neighbor::Visible(c))
+    );
+    assert_eq!(
+        neighbor(&scene, c, Direction::Up),
+        Some(Neighbor::Visible(b))
+    );
+    assert_eq!(
+        neighbor(&scene, c, Direction::Left),
+        Some(Neighbor::Visible(a))
+    );
+    assert_eq!(neighbor(&scene, b, Direction::Up), None);
+    assert_eq!(neighbor(&scene, a, Direction::Left), None);
+    assert_eq!(
+        scene.desktop().focused(a.placement.workspace),
+        Some(c.placement.window)
+    );
+}
+
+#[test]
+fn provisional_and_hidden_clients_do_not_mask_an_offscreen_committed_neighbor() {
+    let (mut scene, [a, pending, hidden, last]) = strip();
+    scene.desktop_mut().hide(hidden.placement).unwrap();
+    let clients = |window| {
+        if window == pending.placement.window {
+            Client::default()
+        } else {
+            mapped(window)
+        }
+    };
+    scene.solve(head, clients).unwrap();
+    let token = scene.control().lifetime(a).unwrap();
+    assert_eq!(scene.control().view(last), None);
+    let request = scene
+        .neighbor(token, Direction::Right, head(a.output), |id| {
+            clients(id).geometry.is_some()
+        })
+        .unwrap();
+    let Some(Neighbor::Reveal(request)) = request else {
+        panic!("expected offscreen column");
+    };
+    assert!(scene.reveal(&request));
+    assert_eq!(scene.control_mut().keyboard(last), Transfer::Rejected);
+    scene.solve(head, clients).unwrap();
+    assert_eq!(scene.revealed(request), Some(last));
+    assert_eq!(
+        scene.desktop().focused(a.placement.workspace),
+        Some(a.placement.window)
+    );
+    assert_eq!(scene.control_mut().keyboard(last), Transfer::Applied);
+    assert_eq!(scene.control().view(last).unwrap().slot.origin.x, 400);
+    assert_eq!(neighbor(&scene, last, Direction::Right), None);
+    assert_eq!(
+        scene
+            .neighbor(token, Direction::Right, head(a.output), |_| true)
+            .unwrap(),
+        None
+    );
+}
+
+fn shared() -> (Scene, Target, Target, Target) {
+    let (mut scene, [origin]) = strip();
+    let (output, workspace) = connect(&mut scene, "dock");
+    let window = scene.desktop_mut().open(workspace).unwrap();
+    let home = Target {
+        placement: Placement { window, workspace },
+        output,
+    };
+    let workspace = origin.placement.workspace;
+    scene
+        .desktop_mut()
+        .subscribe(workspace, "docs", Subscription::Saved)
+        .unwrap();
+    scene.desktop_mut().share(window, "docs").unwrap();
+    let preview = Target {
+        placement: Placement { window, workspace },
+        output: origin.output,
+    };
+    scene.solve(head, mapped).unwrap();
+    (scene, origin, home, preview)
+}
+
+#[test]
+fn a_neighbor_on_the_keyboard_head_is_a_direct_transfer_not_a_preview_click() {
+    let (mut scene, origin, home, preview) = shared();
+    let window = home.placement.window;
+    let mut surface = Surface::new(window, Duration::from_millis(100));
+    let configure = surface
+        .sync(scene.control(), 1, Duration::ZERO)
+        .unwrap()
+        .unwrap();
+    assert_eq!(configure.feedback.scale.units(), 180);
+    surface.ack(window, configure.serial).unwrap();
+    surface
+        .commit(window, 1, mapped(window).geometry.unwrap())
+        .unwrap();
+    let frame = surface.plan(scene.control(), preview).unwrap();
+    assert!(surface.submit(scene.control(), &frame));
+    assert!(surface.present(frame));
+    assert_eq!(
+        surface.hit(scene.control(), preview, 500., 200.),
+        Some(Hit::Preview)
+    );
+    assert_eq!(neighbor(&scene, preview, Direction::Left), None);
+    assert_eq!(
+        neighbor(&scene, origin, Direction::Right),
+        Some(Neighbor::Visible(preview))
+    );
+    assert_eq!(scene.control_mut().keyboard(preview), Transfer::Applied);
+    assert_eq!(scene.control().feedback(window).unwrap().scale.units(), 120);
+    assert_eq!(scene.desktop().home(window), Some(home.placement.workspace));
+    assert_eq!(scene.control_mut().press(preview, 0x110), Click::Forward);
+    assert_eq!(
+        neighbor(&scene, preview, Direction::Left),
+        Some(Neighbor::Visible(origin))
+    );
+}
+
+#[test]
+fn each_grab_defers_even_an_existing_owner_and_only_the_anchor_withdraws_it() {
+    let (mut scene, [a, b]) = strip();
+    for kind in [Grab::Pointer, Grab::Drag, Grab::Modal] {
+        let id = scene.control_mut().begin_grab(a, kind).unwrap();
+        assert_eq!(scene.begin_pan(a.output), None);
+        assert_eq!(neighbor(&scene, b, Direction::Left), None);
+        assert_eq!(
+            neighbor(&scene, a, Direction::Right),
+            Some(Neighbor::Visible(b))
+        );
+        assert_eq!(scene.control_mut().keyboard(b), Transfer::Deferred);
+        scene.solve(head, mapped).unwrap();
+        assert_eq!(scene.control().pending(), Some(b));
+        assert_eq!(scene.control_mut().keyboard(a), Transfer::Applied);
+        assert_eq!(scene.control().pending(), None);
+        assert_eq!(scene.control_mut().keyboard(b), Transfer::Deferred);
+        assert_eq!(scene.control_mut().end_grab(id), Some(Transfer::Applied));
+        assert_eq!(scene.control_mut().end_grab(id), None);
+        assert_eq!(scene.control().grab(), None);
+    }
+}
+
+#[test]
+fn losing_the_displaced_owner_withdraws_a_deferred_transfer() {
+    let (mut scene, a, home, preview) = shared();
+    let id = scene.control_mut().begin_grab(a, Grab::Modal).unwrap();
+    assert_eq!(scene.control_mut().keyboard(preview), Transfer::Deferred);
+    scene.desktop_mut().disconnect(home.output).unwrap();
+    scene.solve(head, mapped).unwrap();
+    assert_eq!(scene.control().role(preview), Some(Role::Owner));
+    assert_eq!(scene.control().pending(), None);
+    assert_eq!(scene.control_mut().end_grab(id), None);
+}
+
+fn clipped() -> (Scene, Target, Target, Reveal) {
+    let (mut scene, a, _, preview) = shared();
+    scene.layout_mut(a.placement.workspace).unwrap().set_width(
+        a.placement.window,
+        Width::Logical(NonZeroU32::new(800).unwrap()),
+    );
+    scene.solve(head, mapped).unwrap();
+    let Some(Neighbor::Reveal(request)) = neighbor(&scene, a, Direction::Right) else {
+        panic!("expected clipped shared neighbor");
+    };
+    (scene, a, preview, request)
+}
+
+#[test]
+fn reveal_cannot_move_a_grab_or_follow_a_rejoined_destination() {
+    let (mut scene, a, preview, request) = clipped();
+    let grab = scene.control_mut().begin_grab(a, Grab::Pointer).unwrap();
+    assert!(!scene.reveal(&request));
+    assert_eq!(neighbor(&scene, a, Direction::Right), None);
+    scene.control_mut().end_grab(grab);
+    assert!(!scene.reveal(&request));
+    let Some(Neighbor::Reveal(request)) = neighbor(&scene, a, Direction::Right) else {
+        panic!("expected clipped shared neighbor after release");
+    };
+    assert!(scene.reveal(&request));
+    let window = preview.placement.window;
+    scene.desktop_mut().unshare(window, "docs").unwrap();
+    scene.desktop_mut().share(window, "docs").unwrap();
+    scene
+        .layout_mut(preview.placement.workspace)
+        .unwrap()
+        .focus(window);
+    scene.solve(head, mapped).unwrap();
+    assert_eq!(scene.control().role(preview), Some(Role::Preview));
+    assert_eq!(scene.revealed(request), None);
+}
+
+#[test]
+fn an_explicit_dock_transfer_but_not_automatic_fallback_supersedes_a_reveal() {
+    for explicit in [false, true] {
+        let (mut scene, [a, b]) = strip();
+        let (output, workspace) = connect(&mut scene, "dock");
+        let window = a.placement.window;
+        let dock = Target {
+            output,
+            placement: Placement { workspace, window },
+        };
+        scene
+            .desktop_mut()
+            .subscribe(workspace, "mail", Subscription::Saved)
+            .unwrap();
+        scene.desktop_mut().share(window, "mail").unwrap();
+        for slot in [a, b] {
+            scene
+                .layout_mut(slot.placement.workspace)
+                .unwrap()
+                .set_width(
+                    slot.placement.window,
+                    Width::Logical(NonZeroU32::new(800).unwrap()),
+                );
+        }
+        scene.solve(head, mapped).unwrap();
+        let Some(Neighbor::Reveal(request)) = neighbor(&scene, a, Direction::Right) else {
+            panic!("expected clipped neighbor");
+        };
+        assert_eq!(scene.control().role(dock), Some(Role::Preview));
+        assert!(scene.reveal(&request));
+        if explicit {
+            assert_eq!(scene.control_mut().keyboard(dock), Transfer::Applied);
+        }
+        connect(&mut scene, "unrelated");
+        scene.solve(head, mapped).unwrap();
+        assert_eq!(scene.control().role(a), None);
+        assert_eq!(scene.control().role(dock), Some(Role::Owner));
+        assert_eq!(scene.revealed(request.clone()), (!explicit).then_some(b));
+        assert_eq!(scene.revealed(request), None);
+    }
+}
+
+#[test]
+fn losing_the_origin_buffer_before_culling_permanently_revokes_the_reveal() {
+    let (mut scene, a, preview, request) = clipped();
+    assert!(scene.reveal(&request));
+    scene
+        .solve(head, |window| {
+            if window == a.placement.window {
+                Client::default()
+            } else {
+                mapped(window)
+            }
+        })
+        .unwrap();
+    assert_eq!(scene.control().role(preview), Some(Role::Preview));
+    scene.solve(head, mapped).unwrap();
+    assert_eq!(scene.revealed(request), None);
+}
+
+#[test]
+fn a_reconnected_head_cannot_inherit_a_keyboard_origin_or_a_reveal() {
+    let (mut scene, a, _, request) = clipped();
+    let token = scene.control().lifetime(a).unwrap();
+    scene.desktop_mut().disconnect(a.output).unwrap();
+    let (fresh, _) = connect(&mut scene, "panel");
+    scene
+        .desktop_mut()
+        .activate(fresh, a.placement.workspace)
+        .unwrap();
+    scene.solve(head, mapped).unwrap();
+    assert_ne!(a.output, fresh);
+    assert_eq!(
+        scene.control().role(Target { output: fresh, ..a }),
+        Some(Role::Owner)
+    );
+    assert_eq!(
+        scene
+            .neighbor(token, Direction::Right, head(fresh), |_| true)
+            .unwrap(),
+        None
+    );
+    assert!(!scene.reveal(&request));
+}
+
+#[test]
+fn empty_background_pan_owns_the_same_seat_until_cancellation_or_release() {
+    let (mut scene, [a]) = strip();
+    let (dock, empty) = connect(&mut scene, "dock");
+    let id = scene.begin_pan(dock).unwrap();
+    scene.control_mut().consume(0x112);
+    assert_eq!(id.kind(), Grab::Pan);
+    assert_eq!(id.target(), None);
+    assert_eq!((id.output(), id.workspace()), (dock, empty));
+    assert_eq!(scene.control_mut().keyboard(a), Transfer::Rejected);
+    assert_eq!(scene.control_mut().begin_grab(a, Grab::Drag), None);
+    scene.solve(head, mapped).unwrap();
+    assert_eq!(scene.control().grab(), Some(id));
+    scene.desktop_mut().disconnect(dock).unwrap();
+    assert!(
+        scene
+            .solve(head, mapped)
+            .unwrap()
+            .contains(&Change::Cancelled(id))
+    );
+    assert_eq!(scene.control_mut().release(0x112), Click::Consume);
+    let next = scene.begin_pan(a.output).unwrap();
+    assert_eq!(scene.control_mut().end_grab(id), None);
+    assert_eq!(scene.control().grab(), Some(next));
+    let tail = *scene.desktop().list(a.output).unwrap().last().unwrap();
+    scene.desktop_mut().activate(a.output, tail).unwrap();
+    assert!(
+        scene
+            .solve(head, mapped)
+            .unwrap()
+            .contains(&Change::Cancelled(next))
+    );
+    let last = scene.begin_pan(a.output).unwrap();
+    scene.desktop_mut().set_sleeping(true);
+    assert_eq!(
+        scene.solve(head, mapped).unwrap(),
+        [Change::Cancelled(last)]
+    );
+    assert_eq!(scene.begin_pan(a.output), None);
+    scene.desktop_mut().set_sleeping(false);
+    let awake = scene.begin_pan(a.output).unwrap();
+    assert_eq!(scene.control_mut().end_grab(awake), None);
+    assert_eq!(scene.control().grab(), None);
+}

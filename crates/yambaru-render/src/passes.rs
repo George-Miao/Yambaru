@@ -1,15 +1,26 @@
+use std::ops::Range;
+
 use ash::vk;
 use yambaru_color::{Kind, Target};
 
 use crate::effects::{self, Panel};
 use crate::scene::{Destination, clip};
-use crate::{Draw, Error, Plan};
+use crate::window::{edges, intersect};
+use crate::{Damage, Draw, Error, Plan, Window, WindowScene};
 
 /// Privacy is resolved once, before inspecting, retaining or recording any
 /// source. A redacted placement has geometry but no texture or metadata.
 pub(crate) enum Layer<'a> {
-    Black(Option<vk::Rect2D>),
-    Sample(Draw<'a>),
+    Black(vk::Rect2D),
+    Sample(Draw<'a>, vk::Rect2D),
+}
+
+/// A contiguous visible run. Admission and recording traverse the same
+/// rectangles so a skipped layer never enters ownership or fence tracking.
+pub(crate) struct Run {
+    range: Range<usize>,
+    pub rect: vk::Rect2D,
+    pub window: Option<Window>,
 }
 
 pub(crate) struct Glass {
@@ -22,6 +33,9 @@ pub(crate) struct Scene<'a> {
     pub plan: Plan<'a>,
     pub dest: Option<Destination>,
     pub glass: Option<Glass>,
+    pub windows: &'a [Window],
+    pub damage: Option<Damage<'a>>,
+    pub repaint: vk::Rect2D,
     denied: Vec<bool>,
 }
 
@@ -31,15 +45,75 @@ impl<'a> Scene<'a> {
         dest: Option<Destination>,
         panel: Option<Panel>,
     ) -> Result<Self, Error> {
+        Self::windows(
+            plan,
+            dest,
+            WindowScene {
+                panel,
+                ..Default::default()
+            },
+        )
+    }
+
+    pub fn windows(
+        plan: Plan<'a>,
+        dest: Option<Destination>,
+        scene: WindowScene<'a>,
+    ) -> Result<Self, Error> {
+        let WindowScene {
+            panel,
+            windows,
+            damage,
+        } = scene;
         let target = dest.map_or(Target::SDR, |d| d.target);
-        let denied = if target.kind() == Kind::Capture {
+        let capture = target.kind() == Kind::Capture;
+        let mut end = 0;
+        let mut force = Vec::new();
+        for &w in windows {
+            if w.first < end || w.count == 0 {
+                return Err(Error::InvalidLayout);
+            }
+            end = w
+                .first
+                .checked_add(w.count)
+                .filter(|&n| n <= plan.draws.len())
+                .ok_or(Error::InvalidLayout)?;
+            w.validate()?;
+            if capture && w.closing() {
+                force.resize(plan.draws.len(), false);
+                force[w.first..end].fill(true);
+            }
+        }
+        let mut denied = if !force.is_empty() {
+            effects::redactions_with(plan.draws, plan.cursor, &force)
+        } else if capture {
             effects::redactions(plan.draws, plan.cursor)
         } else {
             Vec::new()
         };
+        if capture {
+            for &w in windows {
+                let members = &mut denied[w.first..w.first + w.count];
+                if !w.direct() && members.contains(&true) {
+                    members.fill(true);
+                }
+            }
+        }
+        // Public draw geometry must be well formed even when clipped or
+        // transparent. Only sampled layers need device and lease admission.
+        // A redaction is geometry alone: never inspect its source metadata.
+        for (index, draw) in plan.draws.iter().chain(plan.cursor.as_ref()).enumerate() {
+            if denied.get(index) != Some(&true) {
+                draw.validate()?;
+            }
+        }
         let glass = if let Some(panel) = panel {
             let split = plan.draws.iter().take_while(|d| !d.overlay).count();
-            if plan.draws[split..].iter().any(|d| !d.overlay) {
+            if plan.draws[split..].iter().any(|d| !d.overlay)
+                || windows
+                    .iter()
+                    .any(|w| w.first < split && w.first + w.count > split)
+            {
                 return Err(Error::InvalidLayout);
             }
             let constants = panel
@@ -57,27 +131,120 @@ impl<'a> Scene<'a> {
             plan,
             dest,
             glass,
+            windows,
+            damage,
+            repaint: vk::Rect2D::default().extent(vk::Extent2D {
+                width: plan.size[0],
+                height: plan.size[1],
+            }),
             denied,
         })
+    }
+
+    /// Repaint every tap used by the current glass panel. Retained pixels
+    /// already contain the previous overlays and must never feed the blur.
+    pub fn retain(&mut self, compatible: bool) {
+        let Some(damage) = self.damage.take().filter(|_| compatible) else {
+            return;
+        };
+        let Some(rect) = intersect(self.repaint, damage.rect) else {
+            // The prior image already includes glass, overlays and cursor.
+            // Keep it as the sole input to this resolve, without reapplying
+            // any of those effects or issuing zero-area attachment clears.
+            self.damage = Some(damage);
+            self.repaint = vk::Rect2D::default();
+            self.glass = None;
+            self.windows = &[];
+            return;
+        };
+        let mut dirty = edges(rect);
+        if let Some(glass) = &self.glass {
+            // At half resolution the three-tap kernel spans one previous
+            // and next 2x2 block: up to three full-resolution pixels away.
+            let [x, y, r, b] = edges(glass.rect);
+            dirty[0] = dirty[0].min(x - 3);
+            dirty[1] = dirty[1].min(y - 3);
+            dirty[2] = dirty[2].max(r.saturating_add(3));
+            dirty[3] = dirty[3].max(b.saturating_add(3));
+        }
+        let area = intersect(self.repaint, dirty).expect("nonempty damage");
+        if area != self.repaint {
+            self.damage = Some(damage);
+            self.repaint = area;
+        }
+    }
+
+    pub fn blocked(&self, w: Window) -> bool {
+        !w.direct() && self.denied.get(w.first) == Some(&true)
+    }
+
+    pub fn scratch(&self, backdrop: bool) -> ([u32; 2], bool) {
+        let mut size = [0; 2];
+        let mut behind = false;
+        for &w in self.windows {
+            if !w.direct()
+                && !self.blocked(w)
+                && let Some(r) = w.area(self.repaint, false)
+            {
+                size[0] = size[0].max(r.extent.width);
+                size[1] = size[1].max(r.extent.height);
+                behind |= backdrop && w.animation.is_some();
+            }
+        }
+        (size, behind)
     }
 
     pub fn capture(&self) -> bool {
         self.dest.is_some_and(|d| d.target.kind() == Kind::Capture)
     }
 
-    pub fn layers(&self) -> impl Iterator<Item = Layer<'a>> {
-        let plan = self.plan;
-        plan.draws
+    pub fn len(&self) -> usize {
+        self.plan.draws.len() + usize::from(self.plan.cursor.is_some())
+    }
+
+    /// `span` may split ordinary draws at the panel, never a window.
+    pub fn runs(&self, span: Range<usize>) -> impl Iterator<Item = Run> {
+        let mut next = span.start;
+        let end = span.end;
+        let start = self.windows.partition_point(|w| w.first < next);
+        self.windows[start..]
             .iter()
             .copied()
-            .chain(plan.cursor)
-            .enumerate()
-            .map(move |(index, draw)| {
-                if self.denied.get(index) == Some(&true) {
-                    Layer::Black(clip(draw.origin, draw.size, plan.size))
-                } else {
-                    Layer::Sample(draw)
-                }
+            .take_while(move |w| w.first < end)
+            .map(Some)
+            .chain([None])
+            .flat_map(move |window| {
+                let stop = window.map_or(end, |w| w.first);
+                let gap = (next < stop && self.repaint.extent.width != 0).then_some(Run {
+                    range: next..stop,
+                    rect: self.repaint,
+                    window: None,
+                });
+                let group = window.and_then(|w| {
+                    next = w.first + w.count;
+                    let rect = w.area(self.repaint, self.blocked(w))?;
+                    Some(Run {
+                        range: w.first..next,
+                        rect,
+                        window: Some(w),
+                    })
+                });
+                [gap, group].into_iter().flatten()
             })
+    }
+
+    pub fn layers(&self, run: &Run) -> impl Iterator<Item = Layer<'a>> {
+        let plan = self.plan;
+        let bounds = edges(run.rect);
+        run.range.clone().filter_map(move |index| {
+            let draw = plan.draws.get(index).copied().or(plan.cursor)?;
+            if self.denied.get(index) == Some(&true) {
+                let rect = clip(draw.origin, draw.size, plan.size)?;
+                Some(Layer::Black(intersect(rect, bounds)?))
+            } else {
+                let rect = draw.clip(plan.size)?;
+                Some(Layer::Sample(draw, intersect(rect, bounds)?))
+            }
+        })
     }
 }

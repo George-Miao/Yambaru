@@ -1,0 +1,515 @@
+//! Seat ownership for the opt-in workspace session. Navigation only proposes a
+//! preview; release or explicit confirmation is the sole layout edit.
+
+use smithay::backend::input::AxisSource;
+use smithay::input::pointer::AxisFrame;
+use yambaru_core::drag::Kind as Drag;
+use yambaru_core::layout::{Direction, Mode};
+use yambaru_core::navigation::{Action, Kind, Preview};
+use yambaru_core::{OutputId, WorkspaceId};
+
+use super::State;
+use crate::native::{Gesture, Owner, Phase};
+use crate::session::keyboard::{Action as Shortcut, Gate, Request, Scope};
+
+const KEY_ESC: u32 = 1;
+const KEY_ENTER: u32 = 28;
+const BTN_LEFT: u32 = 0x110;
+
+#[derive(Default)]
+pub(super) struct Input {
+    gestures: Vec<(u64, Gesture)>,
+}
+
+impl State {
+    // A hot-unplug is not a seat reset. Keep consumed edges, Smithay
+    // modifiers and captures on other heads intact through their releases.
+    pub(in crate::session) fn retire_workspace_input(&mut self, head: usize) {
+        let output = self.workspaces.as_ref().expect("workspace output").heads[&head].0;
+        self.drag_unplugged(output);
+        if self.heads.len() == 1 {
+            self.workspaces.as_mut().unwrap().input.gestures.clear();
+            self.finish_scroll(self.time());
+            self.scroll.streams.retire_navigation();
+        }
+        if self
+            .focused_target()
+            .is_some_and(|target| target.output == output)
+        {
+            self.trigger = None;
+        }
+        if let Some(id) = self.transfer.grab
+            && id.output() == output
+        {
+            // Disarm before refocus or another event can use the old serial.
+            self.lost_grab(id);
+        } else if self.dragging()
+            && self.transfer.hover.is_some()
+            && self.pointer_output() == Some(output)
+        {
+            // Revoke the destination's offer before the cursor is clamped
+            // onto a survivor. The remaining releases only drain the grab.
+            self.cancel_transfer(self.time());
+        }
+    }
+
+    pub(in crate::session) fn captured(&self) -> bool {
+        self.grabbed() || self.other_capture()
+    }
+
+    fn other_capture(&self) -> bool {
+        self.layer_grabbed()
+            || self.layer_exclusive()
+            || self.keyboard.is_grabbed()
+            || self.pointer_constrained()
+            || self
+                .popup_grab
+                .as_ref()
+                .is_some_and(|grab| !grab.has_ended())
+    }
+
+    pub(super) fn shell_ready(&self) -> bool {
+        !self.locked()
+            && self.workspaces.as_ref().is_some_and(|lab| {
+                !lab.displayed.is_empty()
+                    && !self.navigation_blocked()
+                    && self.keyboard_active
+                    && !self.captured()
+                    && !self.workspace_modal()
+                    && lab.input.gestures.is_empty()
+                    && !self.scroll.streams.owned()
+                    && lab.scene.control().grab().is_none()
+                    && !lab.scene.control().has_consumed()
+            })
+    }
+
+    fn navigation_output(&self) -> Option<OutputId> {
+        if !self.shell_ready() {
+            return None;
+        }
+        self.pointer_output()
+            .or_else(|| Some(self.focused_target()?.output))
+    }
+
+    pub(super) fn pointer_output(&self) -> Option<OutputId> {
+        let lab = self.workspaces.as_ref()?;
+        if self.pointer_inside
+            && let Some(output) = self
+                .space
+                .output_under(self.pointer.current_location())
+                .next()
+            && let Some(head) = self.heads.iter().find(|head| head.output == *output)
+        {
+            return lab.heads.get(&head.id).map(|&(id, _)| id);
+        }
+        None
+    }
+
+    pub(in crate::session) fn reconcile_navigation(&mut self) {
+        if !self
+            .workspaces
+            .as_ref()
+            .is_some_and(|lab| lab.navigation.active())
+        {
+            return;
+        }
+        // An implicit press above the preview keeps its own release but
+        // must not cancel navigation. It still blocks starting a new one.
+        if (self.grabbed() && !self.holding_above_layer())
+            || self.other_capture()
+            || self.workspace_modal()
+            || !self.keyboard_active
+        {
+            self.cancel_navigation();
+            return;
+        }
+        let lab = self.workspaces.as_mut().unwrap();
+        lab.navigation.reconcile(lab.scene.desktop());
+        if !lab.navigation.active() {
+            self.navigation_changed();
+        }
+    }
+
+    pub(in crate::session) fn cancel_navigation(&mut self) {
+        if let Some(lab) = &mut self.workspaces
+            && lab.navigation.active()
+        {
+            lab.navigation.cancel();
+            self.navigation_changed();
+        }
+    }
+
+    pub(in crate::session) fn reset_navigation_input(&mut self) {
+        if let Some(lab) = &mut self.workspaces {
+            lab.input = Input::default();
+            self.cancel_navigation();
+        }
+    }
+
+    fn navigation_changed(&mut self) {
+        self.suppress_shortcuts();
+        self.invalidate_activation();
+        self.trigger = None;
+        self.dirty = true;
+        self.refocus();
+    }
+
+    pub(super) fn settle(&mut self, action: Option<Action>) {
+        let lab = self.workspaces.as_mut().expect("workspace navigation");
+        match action {
+            Some(Action::Pan {
+                workspace, delta, ..
+            }) => {
+                if let Some(layout) = lab.scene.layout_mut(workspace) {
+                    layout.pan(delta);
+                }
+            }
+            Some(Action::Activate { output, workspace }) => {
+                lab.scene
+                    .desktop_mut()
+                    .activate(output, workspace)
+                    .expect("reconciled workspace");
+                self.schedule_workspace_focus(workspace);
+            }
+            None => {}
+        }
+        self.navigation_changed();
+    }
+
+    fn confirm(&mut self, card: Option<WorkspaceId>) {
+        let lab = self.workspaces.as_mut().expect("workspace navigation");
+        let action = lab.navigation.confirm(lab.scene.desktop(), card);
+        self.settle(action);
+    }
+
+    pub(in crate::session) fn navigation_gesture(
+        &mut self,
+        device: u64,
+        gesture: Gesture,
+        phase: Phase,
+    ) {
+        let kind = match gesture {
+            Gesture::Swipe => Kind::Swipe,
+            Gesture::Pinch => Kind::Pinch,
+            Gesture::Hold => return,
+        };
+        if phase == Phase::Begin {
+            let Some(output) = self.navigation_output() else {
+                return;
+            };
+            let lab = self.workspaces.as_mut().unwrap();
+            if lab
+                .navigation
+                .begin(lab.scene.desktop(), output, device, kind, true)
+                .is_some()
+            {
+                self.navigation_changed();
+            }
+            return;
+        }
+        let Some(lab) = &mut self.workspaces else {
+            return;
+        };
+        let Some(seq) = lab.navigation.sequence() else {
+            return;
+        };
+        if seq.device() != device || seq.kind() != kind {
+            return;
+        }
+        let desktop = lab.scene.desktop();
+        match phase {
+            Phase::Begin => unreachable!(),
+            Phase::Update { delta, scale, .. } => {
+                let before = lab.navigation.preview();
+                match kind {
+                    Kind::Swipe => lab.navigation.swipe(desktop, seq, delta.0, delta.1),
+                    Kind::Pinch => lab.navigation.pinch(desktop, seq, scale),
+                }
+                let preview = lab.navigation.preview();
+                if let Some(Preview::Pan { workspace, .. }) = preview
+                    && !lab
+                        .scene
+                        .layout(workspace)
+                        .is_some_and(|layout| layout.mode == Mode::Scroll)
+                {
+                    lab.navigation.cancel();
+                }
+                if !lab.navigation.active() || before != preview {
+                    self.navigation_changed();
+                }
+            }
+            Phase::End { cancelled } => {
+                let action = lab.navigation.end(desktop, seq, cancelled);
+                self.settle(action);
+            }
+        }
+    }
+
+    // A suppressed client sequence must not resume halfway through when an
+    // overview closes. Native routing fixes device and owner at begin.
+    pub(in crate::session) fn forward_gesture(
+        &mut self,
+        device: u64,
+        kind: Gesture,
+        phase: Phase,
+    ) -> bool {
+        let Some(lab) = &mut self.workspaces else {
+            return true;
+        };
+        let gestures = &mut lab.input.gestures;
+        let id = (device, kind);
+        match phase {
+            Phase::Begin if !gestures.contains(&id) => {
+                if lab.displayed.is_empty() || self.navigation_blocked() || self.drag_active() {
+                    return false;
+                }
+                self.suppress_shortcuts();
+                self.workspaces.as_mut().unwrap().input.gestures.push(id);
+                true
+            }
+            Phase::Begin => false,
+            Phase::Update { .. } => gestures.contains(&id),
+            Phase::End { .. } => {
+                let Some(index) = gestures.iter().position(|pair| *pair == id) else {
+                    return false;
+                };
+                gestures.swap_remove(index);
+                true
+            }
+        }
+    }
+
+    pub(in crate::session) fn navigation_axis(&mut self, device: u64, axis: &AxisFrame) -> bool {
+        if axis.source == Some(AxisSource::Wheel)
+            && matches!(self.drag_kind(), Some(Drag::Move | Drag::Share))
+        {
+            let (x, y) = axis.axis;
+            let delta = if y != 0. { y } else { x };
+            if delta != 0. && self.scroll_shelf(delta) {
+                return true;
+            }
+        }
+        let blocked = self.navigation_blocked() || self.drag_active();
+        if axis.source != Some(AxisSource::Finger) {
+            return blocked;
+        }
+        let route = if self
+            .workspaces
+            .as_ref()
+            .is_some_and(|lab| lab.displayed.is_empty())
+        {
+            None
+        } else if blocked {
+            Some(Owner::Navigation)
+        } else {
+            Some(Owner::Client)
+        };
+        match self.finger_route(device, axis, route) {
+            Some(Owner::Client) => return false,
+            None => return true,
+            Some(Owner::Navigation) => {}
+        }
+        let lab = self.workspaces.as_mut().expect("workspace navigation");
+        let before = lab.navigation.preview();
+        if matches!(before, Some(Preview::Overview { .. })) {
+            lab.navigation.browse(lab.scene.desktop(), axis.axis.1);
+            if before != lab.navigation.preview() {
+                self.navigation_changed();
+            }
+        }
+        true
+    }
+
+    pub(in crate::session) fn keyboard_gate(&self, inhibited: bool) -> Gate {
+        if !self.keyboard_active || self.locked() {
+            return Gate::Block;
+        }
+        if self.layer_exclusive() || (self.layer_grabbed() && self.layer_focused()) {
+            // Preserve the compositor's emergency lock chord even when the
+            // displayed shell owns every other keyboard command.
+            return if self.desktop() {
+                Gate::InhibitedDesktop
+            } else {
+                Gate::Inhibited
+            };
+        }
+        if self.drag_active()
+            || self
+                .workspaces
+                .as_ref()
+                .is_some_and(|lab| lab.displayed.is_empty())
+            || self.navigation_blocked()
+            || self.workspace_keyboard_blocked()
+        {
+            if self.desktop() {
+                Gate::BlockedDesktop
+            } else {
+                Gate::Block
+            }
+        } else if inhibited {
+            if self.desktop() {
+                Gate::InhibitedDesktop
+            } else {
+                Gate::Inhibited
+            }
+        } else if self.workspaces.is_none() {
+            if self.captured() {
+                Gate::Guarded(Scope::Plain)
+            } else {
+                Gate::Open(Scope::Plain)
+            }
+        } else {
+            let scope = if self.desktop() {
+                Scope::Desktop
+            } else {
+                Scope::Workspace
+            };
+            if self.shell_ready() {
+                Gate::Open(scope)
+            } else {
+                Gate::Guarded(scope)
+            }
+        }
+    }
+
+    // Only the first down of a blocked pair can cancel or confirm a preview.
+    pub(in crate::session) fn navigation_key(&mut self, code: u32) {
+        if self.drag_active() {
+            if code == KEY_ESC {
+                self.cancel_drag();
+            }
+        } else if self
+            .workspaces
+            .as_ref()
+            .is_some_and(|lab| lab.navigation.active())
+        {
+            match code {
+                KEY_ESC => self.cancel_navigation(),
+                KEY_ENTER => self.confirm(None),
+                _ => {}
+            }
+        }
+    }
+
+    // A keyboard command follows the presented owner, not a pointer parked
+    // on another head. The empty tail and an untouched seat have no owner.
+    fn shortcut_output(&self) -> Option<OutputId> {
+        let lab = self.workspaces.as_ref()?;
+        self.focused_target()
+            .map(|target| target.output)
+            .or(lab.keyboard_output)
+            .or_else(|| self.pointer_output())
+            .or_else(|| lab.displayed.keys().next().copied())
+            .filter(|id| lab.displayed.contains_key(id))
+    }
+
+    fn step_workspace(&mut self, step: isize) {
+        let Some(output) = self.shortcut_output() else {
+            return;
+        };
+        let desktop = self.workspaces.as_ref().unwrap().scene.desktop();
+        let list = desktop.list(output).expect("presented output");
+        let active = desktop.active(output).expect("active workspace");
+        let Some(&workspace) = list
+            .iter()
+            .position(|&id| id == active)
+            .and_then(|i| i.checked_add_signed(step))
+            .and_then(|i| list.get(i))
+        else {
+            return;
+        };
+        self.settle(Some(Action::Activate { output, workspace }));
+    }
+
+    pub(in crate::session) fn shortcut(&mut self, action: Shortcut) {
+        if !matches!(
+            action,
+            Shortcut::NextLayout | Shortcut::Overview | Shortcut::StopSharing
+        ) {
+            self.invalidate_activation();
+            self.trigger = None;
+        }
+        match action {
+            Shortcut::Overview => {
+                let output = if self.desktop() {
+                    self.shortcut_output()
+                } else {
+                    self.navigation_output()
+                };
+                if let Some(output) = output {
+                    let lab = self.workspaces.as_mut().unwrap();
+                    if lab.navigation.overview(lab.scene.desktop(), output, true) {
+                        self.navigation_changed();
+                    }
+                }
+            }
+            Shortcut::NextLayout => {
+                self.keyboard
+                    .clone()
+                    .with_xkb_state(self, |mut ctx| ctx.cycle_next_layout());
+                self.ime_modifiers(self.keyboard.modifier_state());
+            }
+            Shortcut::FocusUp => self.focus_direction(Direction::Up),
+            Shortcut::FocusLeft => self.focus_direction(Direction::Left),
+            Shortcut::FocusRight => self.focus_direction(Direction::Right),
+            Shortcut::FocusDown => self.focus_direction(Direction::Down),
+            Shortcut::Close => self.close_focused(),
+            Shortcut::Lock => {
+                self.request_lock();
+            }
+            Shortcut::StopSharing => self.stop_sharing(),
+            Shortcut::Quit => {
+                if self.shortcut_output().is_some() {
+                    self.keys.request(Request::Quit);
+                }
+            }
+            Shortcut::Spawn(argv) => {
+                if self.shortcut_output().is_some() {
+                    self.keys.request(Request::Spawn(argv));
+                }
+            }
+            Shortcut::ToggleLayout => {
+                if let Some(output) = self.shortcut_output() {
+                    let lab = self.workspaces.as_mut().unwrap();
+                    let workspace = lab.displayed[&output].workspace;
+                    let layout = lab.scene.layout_mut(workspace).expect("active workspace");
+                    layout.mode = match layout.mode {
+                        Mode::Scroll => Mode::Master,
+                        Mode::Master => Mode::Scroll,
+                    };
+                    self.dirty = true;
+                }
+            }
+            Shortcut::PreviousWorkspace => self.step_workspace(-1),
+            Shortcut::NextWorkspace => self.step_workspace(1),
+        }
+    }
+
+    pub(in crate::session) fn navigation_press(&mut self, code: u32) -> bool {
+        // A dark seat has no background to click. Consume both edges but
+        // preserve the pending keyboard handoff to the next visible head.
+        let Some(lab) = &self.workspaces else {
+            return false;
+        };
+        if self.drag_active()
+            || self.grabbed()
+            || self.keyboard.is_grabbed()
+            || (!lab.displayed.is_empty()
+                && (!self.navigation_blocked() || self.layer_over_navigation()))
+        {
+            return false;
+        }
+        let control = self.control_mut().expect("workspace navigation");
+        if !control.consumed(code) {
+            control.consume(code);
+            self.trigger = None;
+            if code == BTN_LEFT
+                && self.pointer_inside
+                && let Some(card) = self.card_at(self.pointer.current_location())
+            {
+                self.confirm(Some(card));
+            }
+        }
+        true
+    }
+}

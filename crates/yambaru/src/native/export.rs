@@ -18,14 +18,56 @@ use yambaru_wayland::{Export, Session};
 pub(super) struct Sink {
     signal: PollFd<SignalFd>,
     connector: String,
+    permission: Option<Permission>,
     state: State,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Permission {
+    lock: u64,
+    privacy: u64,
+}
+
+impl Permission {
+    fn current(session: &Session) -> Option<Self> {
+        (!session.locked()).then(|| Self {
+            lock: session.lock_revision(),
+            privacy: session.privacy_revision(),
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Lease {
+    generation: u64,
+    permission: Permission,
+}
+
+impl Lease {
+    fn current(session: &Session, connector: &str) -> io::Result<Self> {
+        Ok(Self {
+            permission: Permission::current(session).ok_or(io::ErrorKind::PermissionDenied)?,
+            generation: session.export_generation(connector)?,
+        })
+    }
+
+    fn check(self, live: io::Result<Self>) -> io::Result<()> {
+        let live = live?;
+        if self.permission != live.permission {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        if self.generation != live.generation {
+            return Err(io::Error::other("connector replaced during export"));
+        }
+        Ok(())
+    }
 }
 
 enum State {
     Idle,
-    Rendering(u64),
+    Rendering(Lease),
     Encoding {
-        generation: u64,
+        lease: Lease,
         revoked: Option<io::Error>,
         task: JoinHandle<io::Result<Image>>,
     },
@@ -61,21 +103,42 @@ pub(super) async fn wait(sink: &mut Option<Sink>) -> io::Result<Event> {
 }
 
 impl Sink {
-    pub(super) fn new(connector: String) -> io::Result<Self> {
+    pub(super) fn new(connector: String, session: &Session) -> io::Result<Self> {
+        Self::open(connector, Permission::current(session))
+    }
+
+    fn open(connector: String, permission: Option<Permission>) -> io::Result<Self> {
         let mut mask = SigSet::empty();
         mask.add(SIGUSR1);
         let fd = SignalFd::with_flags(&mask, SfdFlags::SFD_NONBLOCK | SfdFlags::SFD_CLOEXEC)?;
         Ok(Self {
             signal: PollFd::new(fd)?,
             connector,
+            permission,
             state: State::Idle,
         })
     }
 
+    fn ingress(&mut self, permission: Option<Permission>, event: Option<Event>) -> Option<Event> {
+        if self.permission == permission {
+            return event;
+        }
+        // Neither a pre-read USR1 nor a coalesced signal can authorize a
+        // request across unlock or a privacy change, even a complete cycle.
+        // Keep rejecting requests until draining succeeds, but always retire
+        // an encoder completion against its original lease.
+        match self.signal.read_signal() {
+            Ok(_) => self.permission = permission,
+            Err(error) => eprintln!("yambaru: SDR export failed: {error}"),
+        }
+        event.filter(|event| !matches!(event, Event::Request))
+    }
+
     pub(super) fn dispatch(&mut self, session: &mut Session, event: Option<Event>) {
+        let event = self.ingress(Permission::current(session), event);
         let result = match self.state {
             State::Encoding { .. } => {
-                self.encoding(session.export_generation(&self.connector), event)
+                self.encoding(Lease::current(session, &self.connector), event)
             }
             State::Idle | State::Rendering(_) => self.advance(session, event),
         };
@@ -86,11 +149,11 @@ impl Sink {
 
     fn advance(&mut self, session: &mut Session, event: Option<Event>) -> io::Result<()> {
         let busy = matches!(event, Some(Event::Request)) && !matches!(self.state, State::Idle);
-        if let State::Rendering(generation) = self.state
+        if let State::Rendering(lease) = self.state
             && let Some(result) = session.take_export()
         {
             let frame = match result.and_then(|frame| {
-                check(generation, session.export_generation(&self.connector))?;
+                lease.check(Lease::current(session, &self.connector))?;
                 Ok(frame)
             }) {
                 Ok(frame) => frame,
@@ -100,7 +163,7 @@ impl Sink {
                 }
             };
             self.state = State::Encoding {
-                generation,
+                lease,
                 revoked: None,
                 task: spawn_blocking(move || {
                     let dir = env::var_os("XDG_RUNTIME_DIR")
@@ -113,28 +176,23 @@ impl Sink {
             None => (),
             Some(Event::Request) if busy => return Err(io::Error::other("export in progress")),
             Some(Event::Request) => {
-                let generation = session.export_generation(&self.connector)?;
+                let lease = Lease::current(session, &self.connector)?;
                 session.request_export(&self.connector)?;
-                self.state = State::Rendering(generation);
+                self.state = State::Rendering(lease);
             }
             Some(Event::Encoded(_)) => unreachable!("only an active encoder can finish"),
         }
         Ok(())
     }
 
-    fn encoding(&mut self, live: io::Result<u64>, event: Option<Event>) -> io::Result<()> {
-        let State::Encoding {
-            generation,
-            revoked,
-            ..
-        } = &mut self.state
-        else {
+    fn encoding(&mut self, live: io::Result<Lease>, event: Option<Event>) -> io::Result<()> {
+        let State::Encoding { lease, revoked, .. } = &mut self.state else {
             unreachable!("no active encoder");
         };
         // Observe every dispatch, not just completion. A head can lose its
         // confirmed signal and recover without changing generation.
         if revoked.is_none() {
-            *revoked = check(*generation, live).err();
+            *revoked = lease.check(live).err();
         }
         let result = match event {
             None => return Ok(()),
@@ -159,13 +217,6 @@ impl Sink {
         }
         Ok(())
     }
-}
-
-fn check(generation: u64, live: io::Result<u64>) -> io::Result<()> {
-    if generation != live? {
-        return Err(io::Error::other("connector replaced during export"));
-    }
-    Ok(())
 }
 
 /// The worker can only produce an unnamed inode. A completed PNG is linked
@@ -259,8 +310,28 @@ mod tests {
         blocked.add(SIGUSR1);
         blocked.thread_block().unwrap();
         yambaru::Driver::Polling.runtime().unwrap().block_on(async {
-            let mut sink = Some(Sink::new("Virtual-1".into()).unwrap());
-            for revoked in [true, false] {
+            let initial = Permission {
+                lock: 0,
+                privacy: 0,
+            };
+            let unlocked = Permission { lock: 2, ..initial };
+            let restored = Permission {
+                privacy: 2,
+                ..unlocked
+            };
+            let mut sink = Some(Sink::open("Virtual-1".into(), Some(initial)).unwrap());
+            for (revoked, permission, failure) in [
+                (true, initial, Some(io::ErrorKind::NotFound)),
+                // A lock cycle or privacy A -> B -> A between dispatches
+                // invalidates the completed PNG on the same connector.
+                (false, unlocked, Some(io::ErrorKind::PermissionDenied)),
+                (false, restored, Some(io::ErrorKind::PermissionDenied)),
+                (false, restored, None),
+            ] {
+                let lease = Lease {
+                    generation: 7,
+                    permission: sink.as_ref().unwrap().permission.unwrap(),
+                };
                 let path = dir.path().to_owned();
                 let task = spawn_blocking(move || {
                     Image::encode(
@@ -273,7 +344,7 @@ mod tests {
                     )
                 });
                 sink.as_mut().unwrap().state = State::Encoding {
-                    generation: 7,
+                    lease,
                     revoked: None,
                     task,
                 };
@@ -286,10 +357,18 @@ mod tests {
                         .unwrap();
                 }
                 nix::sys::signal::raise(SIGUSR1).unwrap();
-                let result = sink.encoding(Ok(7), Some(event));
+                let event = sink.ingress(Some(permission), Some(event));
+                let result = sink.encoding(
+                    Ok(Lease {
+                        permission,
+                        ..lease
+                    }),
+                    event,
+                );
+                assert!(matches!(sink.state, State::Idle));
                 assert!(sink.signal.read_signal().unwrap().is_none());
-                if revoked {
-                    assert_eq!(result.unwrap_err().kind(), io::ErrorKind::NotFound);
+                if let Some(failure) = failure {
+                    assert_eq!(result.unwrap_err().kind(), failure);
                     assert!(fs::read_dir(dir.path()).unwrap().next().is_none());
                 } else {
                     result.unwrap();
@@ -303,6 +382,25 @@ mod tests {
                     fs::remove_file(path).unwrap();
                 }
             }
+
+            // A request already read by the event loop and one still in
+            // signalfd both predate this policy. Only a new signal may pass.
+            let next = Some(Permission {
+                privacy: 3,
+                ..restored
+            });
+            nix::sys::signal::raise(SIGUSR1).unwrap();
+            let request = wait(&mut sink).await.unwrap();
+            nix::sys::signal::raise(SIGUSR1).unwrap();
+            let active = sink.as_mut().unwrap();
+            assert!(active.ingress(next, Some(request)).is_none());
+            assert!(active.signal.read_signal().unwrap().is_none());
+            nix::sys::signal::raise(SIGUSR1).unwrap();
+            let request = wait(&mut sink).await.unwrap();
+            assert!(matches!(
+                sink.as_mut().unwrap().ingress(next, Some(request)),
+                Some(Event::Request)
+            ));
         });
         mask.thread_set_mask().unwrap();
     }

@@ -14,13 +14,15 @@ input = { workspace = true, features = ["udev"] }
 libc.workspace = true
 memmap2.workspace = true
 rustix = { workspace = true, features = ["fs", "net", "process", "time"] }
-smithay = { version = "0.7.1", default-features = false, features = ["desktop", "renderer_pixman", "wayland_frontend"] }
+smithay = { workspace = true, features = ["desktop", "renderer_pixman", "wayland_frontend"] }
 wayland-client.workspace = true
 wayland-protocols = { workspace = true, features = ["server"] }
 wayland-server = { version = "0.31.14", features = ["system"] }
 yambaru-color.workspace = true
+yambaru-core.workspace = true
 yambaru-kms.workspace = true
 yambaru-render.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+wayland-protocols-wlr.workspace = true

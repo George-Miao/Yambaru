@@ -1,0 +1,219 @@
+"""Exercise the installed SDR desktop on pilot's real PAM login in the guest."""
+
+import json
+import os
+from pathlib import Path
+import re
+from subprocess import Popen, run
+import sys
+
+from evdev import ecodes as e
+
+from devices import KEYBOARD
+from native import devices, idle, key
+from navigation import exercise, identity
+from pad import open_pad
+from session import (
+    DISPLAY, LOG, RUNTIME, clients, diagnostic, lifecycle, presented,
+    reload_profile, single_head, snapshot, start,
+)
+
+
+KEYS = {e.EV_KEY: [*KEYBOARD[e.EV_KEY], e.KEY_LEFTMETA, e.KEY_F12]}
+FORBIDDEN = ["touch", str(RUNTIME / "forbidden")]
+LAUNCHES = RUNTIME / "launches"
+PID = RUNTIME / "yambaru.pid"
+
+
+def terminal(name):
+    # Trace only the disposable client. The public seat snapshot deliberately
+    # omits application identities, and the launcher detaches standard IO.
+    return ["sh", "-ec", '''
+        cd "$XDG_RUNTIME_DIR"
+        echo "$1 $$" >> launches
+        test "$WAYLAND_DISPLAY" = yambaru-0
+        test "$XDG_SESSION_TYPE" = wayland
+        test -z "${DISPLAY+x}${WAYLAND_SOCKET+x}"
+        export WAYLAND_DEBUG=client
+        exec foot --app-id="$1" 2>"$1.trace"
+    ''', "terminal", name]
+
+
+def startup(command):
+    return "\n[desktop]\nautostart = " + json.dumps([command]) + "\n"
+
+
+def binding(code, command):
+    return f'''
+[[keyboard.bindings]]
+code = {code}
+modifiers = ["super"]
+action = "spawn"
+command = {json.dumps(command)}
+'''
+
+
+def released():
+    assert not (RUNTIME / DISPLAY).exists() and not (RUNTIME / "yambaru.sock").exists()
+    assert not (RUNTIME / "forbidden").exists()
+
+
+def login(command):
+    assert os.getuid() == 1000 and os.ttyname(0) == "/dev/tty1"
+    base = RUNTIME / "output.toml"
+    config = RUNTIME / "pads.toml"
+    config.write_text(base.read_text() + startup(FORBIDDEN))
+    rejected = run(command, capture_output=True, text=True, timeout=5)
+    print(rejected.stderr)
+    assert rejected.returncode > 0 and "[desktop] requires --desktop" in rejected.stderr
+    released()
+
+    # The same startup list survives every reload. Never re-run it on HUP,
+    # connector replacement or return from a different virtual terminal.
+    with base.open("a") as stream:
+        stream.write(startup(terminal("startup")))
+    config.write_text(base.read_text())
+    env = dict(os.environ, WAYLAND_DISPLAY="stale", DISPLAY=":99")
+    with Popen([*command, "--desktop"], env=env) as daemon:
+        PID.write_text(str(daemon.pid))
+        status = daemon.wait(timeout=100)
+    assert status == 0, status
+    released()
+    launches = LAUNCHES.read_text().splitlines()
+    assert [line.split()[0] for line in launches] == ["startup", "bound"], launches
+    print("desktop: clean exit", launches)
+
+
+def chord(keyboard, *codes):
+    keys = (e.KEY_LEFTMETA, *codes)
+    for code in keys:
+        key(keyboard, code, True)
+    for code in reversed(keys):
+        key(keyboard, code, False)
+
+
+def framed(name):
+    path = RUNTIME / f"{name}.trace"
+    if not path.exists():
+        return False
+    trace = path.read_text()
+    if f'.set_app_id("{name}")' not in trace:
+        return False
+    # Match a callback requested by the keyboard-focused surface, not an
+    # unrelated registry roundtrip, a cursor commit or an XDG configure.
+    enter = re.search(r"wl_keyboard[@#]\d+\.enter\(\d+, (wl_surface[@#]\d+),", trace)
+    if not enter:
+        return False
+    surface = enter[1]
+    for frame in re.finditer(rf"{surface}\.frame\(new id (wl_callback[@#]\d+)\)", trace):
+        if f"{frame[1]}.done(" in trace[frame.end():]:
+            return True
+    return False
+
+
+def idle_head(after, *, focused, ready=lambda: True, retired=()):
+    def settled(native):
+        if not presented(native, after):
+            return False
+        workspace = single_head(native)["workspace"]
+        seat = native["seat"]
+        return (workspace["mode"] == "idle" and identity(workspace) not in retired and
+                (seat["focus"] is not None) == focused and not seat["keys_down"] and ready())
+
+    state = snapshot(settled)
+    idle(state["seat"])
+    head = single_head(state)
+    assert head["signal"]["requested"] == "sdr"
+    return head
+
+
+def desktop(after, *, focused, ready=lambda: True):
+    return idle_head(after, focused=focused, ready=ready)["presented_frame"]
+
+
+def empty_tail(last, *others, ready=lambda: True):
+    # Losing focus can precede the flip that replaces a pruned workspace.
+    # Until its replacement presents, navigation still owns incoming keys.
+    retired = {identity(head["workspace"]) for head in (last, *others)}
+    head = idle_head(last["presented_frame"], focused=False, ready=ready, retired=retired)
+    return head["presented_frame"]
+
+
+def close_terminal(keyboard, name, after=None):
+    head = idle_head(after, focused=True, ready=lambda: framed(name))
+    line, = [row for row in LAUNCHES.read_text().splitlines() if row.startswith(name + " ")]
+    process = Path("/proc") / line.split()[1]
+    assert process.stat().st_uid == 1000
+    print("presented foot", line, head["presented_frame"])
+    chord(keyboard, e.KEY_Q)
+    closed = diagnostic(0, ".close()", RUNTIME / f"{name}.trace")
+    assert "xdg_toplevel" in closed, closed
+    print(closed)
+    return empty_tail(head, ready=lambda: not process.exists())
+
+
+def shortcuts(keyboard, frame):
+    # A replaced default and the fixture's F12 must both reach an ordinary
+    # focused application. Wait for actual key edges, not a quiet interval.
+    reload_profile("[keyboard]\nbindings = []\n")
+    with clients(devices=True) as pair:
+        assert not any(event["available"] for event in pair.all("input_method_manager"))
+        head = idle_head(frame, focused=True)
+        chord(keyboard, e.KEY_ENTER)
+        for down in (True, False):
+            pair.wait("key", client="B", key=e.KEY_ENTER, pressed=down)
+        for down in (True, False):
+            key(keyboard, e.KEY_F12, down)
+            pair.wait("key", client="B", key=e.KEY_F12, pressed=down)
+    empty_tail(head)
+
+    # The invalid second command must not publish the first one. A failed
+    # exec on a separate binding must leave the accepted launch operational.
+    reload_profile(binding(e.KEY_F, terminal("bound")) + binding(e.KEY_G, ["/missing"]))
+    reload_profile(binding(e.KEY_F, FORBIDDEN) + binding(e.KEY_G, []), valid=False)
+    offset = LOG.stat().st_size
+    chord(keyboard, e.KEY_G)
+    print(diagnostic(offset, "yambaru: launch failed:"))
+    frame = desktop(None, focused=False)
+    chord(keyboard, e.KEY_F)
+    desktop(frame, focused=True, ready=lambda: framed("bound"))
+    reload_profile("")
+    return close_terminal(keyboard, "bound")
+
+
+def quit_with_terminal(keyboard, frame):
+    # No guest-installed foot, wrapper, explicit command or fixture env here.
+    chord(keyboard, e.KEY_ENTER)
+    shown = desktop(frame, focused=True)
+    children = (Path("/proc") / PID.read_text() / "task").glob("*/children")
+    child, = [pid for path in children for pid in path.read_text().split()]
+    process = Path("/proc") / child
+    assert process.stat().st_uid == 1000 and "foot" in (process / "exe").readlink().name
+    # A printable key must produce another flip while the terminal owns
+    # focus. Leave the partial line unsubmitted and the client still live.
+    for down in (True, False):
+        key(keyboard, e.KEY_A, down)
+    typed = desktop(shown, focused=True)
+    assert process.exists()
+    print("default foot focused", child, shown, typed)
+    offset = LOG.stat().st_size
+    chord(keyboard, e.KEY_LEFTSHIFT, e.KEY_Q)
+    print(diagnostic(offset, "desktop: clean exit"))
+
+
+def main():
+    with devices(keys=KEYS) as (keyboard, mouse), open_pad() as pad:
+        start(export=False)
+        close_terminal(keyboard, "startup")
+        lifecycle()
+        origin = idle_head(None, focused=False)
+        destination = exercise(keyboard, mouse, pad, origin["presented_frame"])
+        blank = empty_tail(destination, origin)
+        quit_with_terminal(keyboard, shortcuts(keyboard, blank))
+
+
+if __name__ == "__main__":
+    if sys.argv[1:2] == ["--login"]:
+        login(sys.argv[2:])
+    else:
+        main()

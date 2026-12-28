@@ -1,0 +1,935 @@
+//! Opt-in workspace policy. Space keeps role stacking; only the core scene
+//! assigns output membership, controllers and layout in this session.
+
+use std::collections::BTreeMap;
+use std::io;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
+
+use smithay::desktop::Window;
+use smithay::reexports::wayland_server::DisplayHandle;
+use smithay::utils::{Logical, Rectangle};
+use smithay::wayland::shell::xdg::dialog::XdgDialogState;
+use yambaru_core::control::{Change, ColorKey, Control, GrabId, Lifetime, Target, Transfer};
+use yambaru_core::geometry::{Point, Rect, Scale, Size};
+use yambaru_core::layout::Mode;
+use yambaru_core::navigation::{Navigation, Preview};
+use yambaru_core::presented::Surface;
+use yambaru_core::scene::{Output, Reveal, Scene};
+use yambaru_core::{OutputId, Placement, SavedOutput, Subscription, WindowId, WorkspaceId};
+
+pub use self::background::Background;
+use self::client::Client;
+pub(super) use self::hud::Hud;
+pub use self::motion::SceneProfile;
+pub(super) use self::motion::Visual;
+use self::paint::Targets;
+pub(super) use self::paint::WorkspaceFrame;
+pub use self::rules::{
+    InitialPlacement, PlacementEffect, PlacementOutput, PlacementRules, PlacementWorkspace,
+};
+use super::shell::key;
+use super::{KeyboardShortcutsInhibitState, Session, State, ime};
+
+mod activation;
+mod background;
+mod client;
+mod focus;
+mod hud;
+mod indicators;
+mod interaction;
+mod labels;
+mod motion;
+mod navigation;
+mod paint;
+mod preview;
+mod rules;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WorkspaceMode {
+    Idle,
+    Pan,
+    Switch,
+    Overview,
+}
+
+/// Evidence from the last confirmed scanout, never the current gesture intent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WorkspaceStatus {
+    pub slot: u32,
+    pub generation: u32,
+    pub switches: u64,
+    pub mode: WorkspaceMode,
+    pub offset: i32,
+}
+
+struct Displayed {
+    picture: motion::Picture,
+    focus_revision: u64,
+    targets: Targets,
+    workspace: WorkspaceId,
+    switches: u64,
+    preview: Option<Preview>,
+}
+
+static NEXT_EPOCH: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Policy {
+    Lab,
+    Desktop,
+}
+
+pub(super) struct Workspaces {
+    policy: Policy,
+    pub(super) scene: Scene,
+    _dialogs: XdgDialogState,
+    activation: activation::Activation,
+    labels: labels::Labels,
+    profile: Option<SceneProfile>,
+    background: background::Budget,
+    rules: PlacementRules,
+    canvases: BTreeMap<OutputId, super::projected::Canvas>,
+    #[cfg(feature = "test-input")]
+    manual: Option<std::time::Duration>,
+    #[cfg(feature = "test-input")]
+    callback_clock: background::VirtualClock,
+    ghost: Option<smithay::reexports::pixman::Image<'static, 'static>>,
+    interaction: interaction::Interaction,
+    pages: BTreeMap<OutputId, (GrabId, usize)>,
+    reveal: Option<Reveal>,
+    follow: Option<Target>,
+    navigation: Navigation,
+    input: navigation::Input,
+    displayed: BTreeMap<OutputId, Displayed>,
+    methods: Vec<paint::ShownMethod>,
+    pending_focus: Option<Focus>,
+    focus_revision: u64,
+    keyboard_output: Option<OutputId>,
+    cap: Option<Instant>,
+    waiting: Vec<WindowId>,
+    pub(super) heads: BTreeMap<usize, (OutputId, Output)>,
+    open_on: usize,
+    // Role identities survive parent changes. Membership IDs do not.
+    clients: BTreeMap<u64, Client>,
+    members: BTreeMap<WindowId, u64>,
+    // Maximization to restore when the owner leaves fullscreen.
+    restore: BTreeMap<WorkspaceId, WindowId>,
+    #[cfg(feature = "test-input")]
+    frame: u64,
+}
+
+enum Focus {
+    Workspace(OutputId, WorkspaceId),
+    // Only automatic close recovery follows a second prune before receipt.
+    Pruned(OutputId, WorkspaceId),
+    Window(Window),
+    Target(Lifetime),
+    Survivor(Option<WindowId>),
+}
+
+fn valid_selector(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 255
+        && value.trim() == value
+        && !value.contains(char::is_control)
+}
+
+fn invalid(message: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, message)
+}
+
+fn rect(bounds: Rectangle<i32, Logical>) -> Rect {
+    Rect {
+        origin: Point {
+            x: bounds.loc.x,
+            y: bounds.loc.y,
+        },
+        size: Size::new(bounds.size.w as u32, bounds.size.h as u32)
+            .expect("positive mapped extent"),
+    }
+}
+
+impl Workspaces {
+    fn new(display: &DisplayHandle, policy: Policy) -> io::Result<Self> {
+        Ok(Self {
+            policy,
+            labels: labels::Labels::new()?,
+            profile: None,
+            background: background::Budget::default(),
+            rules: PlacementRules::default(),
+            canvases: BTreeMap::new(),
+            #[cfg(feature = "test-input")]
+            manual: None,
+            #[cfg(feature = "test-input")]
+            callback_clock: background::VirtualClock::Scene,
+            ghost: None,
+            _dialogs: XdgDialogState::new::<State>(display),
+            activation: activation::Activation::new(display),
+            interaction: interaction::Interaction::default(),
+            pages: BTreeMap::new(),
+            reveal: None,
+            follow: None,
+            scene: Scene::new(NEXT_EPOCH.fetch_add(1, Ordering::Relaxed)),
+            navigation: Navigation::default(),
+            input: navigation::Input::default(),
+            displayed: BTreeMap::new(),
+            methods: Vec::new(),
+            pending_focus: None,
+            focus_revision: 0,
+            keyboard_output: None,
+            cap: None,
+            waiting: Vec::new(),
+            heads: BTreeMap::new(),
+            open_on: 0,
+            clients: BTreeMap::new(),
+            members: BTreeMap::new(),
+            restore: BTreeMap::new(),
+            #[cfg(feature = "test-input")]
+            frame: 0,
+        })
+    }
+
+    fn displayed_targets(&self, output: OutputId) -> Option<&Targets> {
+        Some(&self.displayed.get(&output)?.targets)
+    }
+
+    fn urgent(&self, id: WindowId) -> bool {
+        self.members
+            .get(&id)
+            .is_some_and(|member| self.clients[member].urgent)
+    }
+
+    fn displayed(&self, output: OutputId) -> Option<Preview> {
+        self.displayed.get(&output)?.preview
+    }
+
+    fn connect(&mut self, head: usize, connector: &str, output: Output) -> io::Result<OutputId> {
+        let saved = SavedOutput::new(connector, None);
+        let id = self
+            .scene
+            .desktop_mut()
+            .connect(saved)
+            .map_err(io::Error::other)?;
+        self.heads.insert(head, (id, output));
+        Ok(id)
+    }
+
+    pub(super) fn discard_canvas(&mut self, head: usize) {
+        self.canvases.remove(&self.heads[&head].0);
+    }
+
+    pub(super) fn disconnect(&mut self, head: usize) {
+        let (id, _) = self.heads.remove(&head).expect("registered head");
+        self.displayed.remove(&id);
+        self.canvases.remove(&id);
+        self.methods.retain(|shown| shown.head != head);
+        self.pages.remove(&id);
+        if self.keyboard_output == Some(id) {
+            self.keyboard_output = None;
+        }
+        if matches!(self.pending_focus, Some(Focus::Workspace(output, _) | Focus::Pruned(output, _)) if output == id)
+        {
+            self.pending_focus = None;
+        }
+        if self.heads.is_empty() {
+            self.cap = None;
+            self.background.pause();
+        }
+        self.scene
+            .desktop_mut()
+            .disconnect(id)
+            .expect("connected output");
+        self.navigation.reconcile(self.scene.desktop());
+        for client in self.clients.values_mut() {
+            if let Some(surface) = client.surface_mut() {
+                surface.retire(id);
+            }
+        }
+    }
+
+    pub(super) fn keyboard_disconnected(&mut self) {
+        self.focus_revision += 1;
+        self.keyboard_output = None;
+        self.pending_focus.get_or_insert(Focus::Survivor(None));
+    }
+
+    pub(super) fn family(&self, window: &Window) -> Option<WindowId> {
+        self.clients.get(&key(window))?.family()
+    }
+}
+
+impl Session {
+    /// Start the two-output workspace lab without changing ordinary headless,
+    /// nested or native session policy. Apply actions before dispatching.
+    pub fn bind_workspaces(socket: &str, binding: impl FnMut() + 'static) -> io::Result<Self> {
+        let mut session = Self::bind(socket, super::Target::Headless, binding)?;
+        session.state.enable_workspaces()?;
+        session.state.enable_idle();
+        session.connect_headless()
+    }
+
+    /// Exercise normal desktop policy on virtual outputs without lab IME
+    /// admission.
+    #[cfg(feature = "test-input")]
+    pub fn bind_desktop_headless(
+        socket: &str,
+        binding: impl FnMut() + 'static,
+    ) -> io::Result<Self> {
+        let mut session = Self::bind(socket, super::Target::Headless, binding)?;
+        session.state.enable_desktop()?;
+        session.connect_headless()
+    }
+
+    fn connect_headless(mut self) -> io::Result<Self> {
+        for output in &self.outputs {
+            self.state
+                .connect_workspace(output.id, &output.head, &output.head.name())?;
+        }
+        Ok(self)
+    }
+
+    pub fn workspace_scene(&self) -> Option<&Scene> {
+        Some(&self.state.workspaces.as_ref()?.scene)
+    }
+
+    pub fn workspace_urgent(&self, window: WindowId) -> bool {
+        self.state
+            .workspaces
+            .as_ref()
+            .is_some_and(|lab| lab.urgent(window))
+    }
+
+    pub fn workspace_status(&self, head: usize) -> Option<WorkspaceStatus> {
+        self.state.workspace_status(head)
+    }
+
+    pub fn workspace_output(&self, head: usize) -> Option<OutputId> {
+        Some(self.state.workspaces.as_ref()?.heads.get(&head)?.0)
+    }
+
+    pub fn workspace_surface(&self, window: WindowId) -> Option<&Surface> {
+        let lab = self.state.workspaces.as_ref()?;
+        lab.clients.get(lab.members.get(&window)?)?.surface()
+    }
+
+    fn edit_workspaces(&mut self) -> io::Result<&mut Workspaces> {
+        let lab = self
+            .state
+            .workspaces
+            .as_deref_mut()
+            .ok_or_else(|| invalid("not a workspace session"))?;
+        self.state.dirty = true;
+        Ok(lab)
+    }
+
+    pub fn workspace_share(&mut self, window: WindowId, tag: &str) -> io::Result<()> {
+        self.edit_workspaces()?
+            .scene
+            .desktop_mut()
+            .share(window, tag)
+            .map_err(io::Error::other)
+    }
+
+    pub fn workspace_unshare(&mut self, window: WindowId, tag: &str) -> io::Result<()> {
+        self.edit_workspaces()?
+            .scene
+            .desktop_mut()
+            .unshare(window, tag)
+            .map_err(io::Error::other)
+    }
+
+    pub fn workspace_subscribe(
+        &mut self,
+        workspace: WorkspaceId,
+        tag: &str,
+        mode: Subscription,
+    ) -> io::Result<()> {
+        self.edit_workspaces()?
+            .scene
+            .desktop_mut()
+            .subscribe(workspace, tag, mode)
+            .map_err(io::Error::other)
+    }
+
+    pub fn workspace_unsubscribe(&mut self, workspace: WorkspaceId, tag: &str) -> io::Result<()> {
+        self.edit_workspaces()?
+            .scene
+            .desktop_mut()
+            .unsubscribe(workspace, tag)
+            .map_err(io::Error::other)
+    }
+
+    pub fn workspace_layout(&mut self, workspace: WorkspaceId, mode: Mode) -> io::Result<()> {
+        self.edit_workspaces()?
+            .scene
+            .layout_mut(workspace)
+            .ok_or_else(|| invalid("unknown workspace"))?
+            .mode = mode;
+        Ok(())
+    }
+
+    pub fn workspace_pan(&mut self, workspace: WorkspaceId, dx: i32) -> io::Result<()> {
+        self.edit_workspaces()?
+            .scene
+            .layout_mut(workspace)
+            .ok_or_else(|| invalid("unknown workspace"))?
+            .pan(dx);
+        Ok(())
+    }
+
+    pub fn workspace_move_home(
+        &mut self,
+        window: WindowId,
+        workspace: WorkspaceId,
+    ) -> io::Result<()> {
+        self.edit_workspaces()?
+            .scene
+            .desktop_mut()
+            .move_home(window, workspace)
+            .map_err(io::Error::other)
+    }
+
+    pub fn workspace_hide(&mut self, placement: Placement) -> io::Result<()> {
+        self.edit_workspaces()?
+            .scene
+            .desktop_mut()
+            .hide(placement)
+            .map_err(io::Error::other)
+    }
+
+    pub fn workspace_unhide(&mut self, placement: Placement) -> io::Result<()> {
+        self.edit_workspaces()?
+            .scene
+            .desktop_mut()
+            .unhide(placement)
+            .map_err(io::Error::other)
+    }
+
+    /// Float only this placement. Offsets are relative to its work area;
+    /// `None` restores its saved slot in the active tiling layout.
+    pub fn workspace_float(
+        &mut self,
+        placement: Placement,
+        bounds: Option<Rect>,
+    ) -> io::Result<()> {
+        let tile = self
+            .edit_workspaces()?
+            .scene
+            .layout_mut(placement.workspace)
+            .and_then(|layout| layout.placement_mut(placement.window))
+            .ok_or_else(|| invalid("unknown workspace placement"))?;
+        tile.floating = bounds;
+        Ok(())
+    }
+
+    pub fn workspace_activate(&mut self, workspace: WorkspaceId) -> io::Result<()> {
+        let desktop = self.edit_workspaces()?.scene.desktop_mut();
+        let output = desktop
+            .output(workspace)
+            .ok_or_else(|| invalid("workspace has no output"))?;
+        desktop
+            .activate(output, workspace)
+            .map_err(io::Error::other)?;
+        self.state.schedule_workspace_focus(workspace);
+        Ok(())
+    }
+
+    pub fn workspace_open_on(&mut self, head: usize) -> io::Result<()> {
+        self.workspace_output(head)
+            .ok_or_else(|| invalid("unknown virtual head"))?;
+        self.edit_workspaces()?.open_on = head;
+        Ok(())
+    }
+
+    pub fn workspace_focus(&mut self, target: Target) -> io::Result<Transfer> {
+        if self.state.locked() || self.state.layer_focused() {
+            return Ok(Transfer::Rejected);
+        }
+        self.edit_workspaces()?;
+        if self.state.navigation_blocked() {
+            return Ok(Transfer::Rejected);
+        }
+        Ok(self.state.take_control(target))
+    }
+
+    pub fn workspace_replug(&mut self, head: usize) -> io::Result<OutputId> {
+        if self.native.is_some() {
+            return Err(invalid("native heads are managed by the display"));
+        }
+        if self.edit_workspaces()?.heads.contains_key(&head) {
+            return Err(invalid("virtual head already connected"));
+        }
+        #[cfg(feature = "test-input")]
+        if self.gpu.is_some() {
+            self.add_render_workspace(head)?;
+            return Ok(self.workspace_output(head).expect("registered head"));
+        }
+        let output = self.state.headless_output(head)?;
+        let logical = self.state.logical_output(&output.head);
+        let id = self
+            .edit_workspaces()?
+            .connect(head, &output.head.name(), logical)?;
+        self.outputs.push(output);
+        Ok(id)
+    }
+}
+
+impl State {
+    pub(super) fn enable_workspaces(&mut self) -> io::Result<()> {
+        self.enable_render_workspaces()?;
+        self.ime = Some(ime::Ime::new(&self.display));
+        Ok(())
+    }
+
+    pub(super) fn enable_render_workspaces(&mut self) -> io::Result<()> {
+        self.start_workspaces(Policy::Lab)
+    }
+
+    // Native desktop policy is independent of the renderer and never grants
+    // the lab's input-method admission, even in builds with fixture support.
+    pub(super) fn enable_desktop(&mut self) -> io::Result<()> {
+        self.start_workspaces(Policy::Desktop)?;
+        self.enable_idle();
+        Ok(())
+    }
+
+    pub(super) fn desktop(&self) -> bool {
+        self.workspaces
+            .as_ref()
+            .is_some_and(|lab| lab.policy == Policy::Desktop)
+    }
+
+    fn start_workspaces(&mut self, policy: Policy) -> io::Result<()> {
+        self.workspaces = Some(Box::new(Workspaces::new(&self.display, policy)?));
+        self.shortcuts = Some(KeyboardShortcutsInhibitState::new::<State>(&self.display));
+        Ok(())
+    }
+
+    pub(super) fn connect_workspace(
+        &mut self,
+        id: usize,
+        output: &smithay::output::Output,
+        connector: &str,
+    ) -> io::Result<()> {
+        let logical = self.logical_output(output);
+        let lab = self.workspaces.as_mut().expect("workspace session");
+        lab.connect(id, connector, logical)?;
+        self.dirty = true;
+        Ok(())
+    }
+
+    pub(super) fn workspace_barrier(&self) -> Option<Instant> {
+        if self.covering() {
+            return None;
+        }
+        let lab = self.workspaces.as_ref()?;
+        lab.cap.filter(|_| !lab.waiting.is_empty())
+    }
+
+    // The configure cohort has one immutable upper bound. A head sampling
+    // unrelated, already-confirmed motion need not wait for that cohort.
+    pub(super) fn workspace_barrier_for(&self, head: usize) -> Option<Instant> {
+        let cap = self.workspace_barrier()?;
+        let lab = self.workspaces.as_ref()?;
+        let output = lab.heads.get(&head)?.0;
+        let blocked = lab.profile.is_none()
+            || lab
+                .scene
+                .views(output)
+                .any(|view| lab.waiting.contains(&view.target.placement.window))
+            || lab.displayed.get(&output).is_some_and(|shown| {
+                shown
+                    .picture
+                    .visuals
+                    .iter()
+                    .any(|v| !v.closing && lab.waiting.contains(&v.target.placement.window))
+            });
+        blocked.then_some(cap)
+    }
+
+    pub(super) fn workspace_admitted(&mut self) {
+        self.workspaces.as_mut().expect("workspace session").cap = None;
+    }
+
+    pub(super) fn workspace_status(&self, head: usize) -> Option<WorkspaceStatus> {
+        let lab = self.workspaces.as_ref()?;
+        let shown = lab.displayed.get(&lab.heads.get(&head)?.0)?;
+        let (mode, offset) = match shown.preview {
+            None => (WorkspaceMode::Idle, 0),
+            Some(Preview::Pan { delta, .. }) => (WorkspaceMode::Pan, delta),
+            Some(Preview::Switch { dy, .. }) => (WorkspaceMode::Switch, dy),
+            Some(Preview::Overview { .. }) => (WorkspaceMode::Overview, 0),
+        };
+        Some(WorkspaceStatus {
+            slot: shown.workspace.slot(),
+            generation: shown.workspace.generation(),
+            switches: shown.switches,
+            mode,
+            offset,
+        })
+    }
+
+    fn logical_output(&self, output: &smithay::output::Output) -> Output {
+        let bounds = self.space.output_geometry(output).expect("mapped head");
+        let units = (output.current_scale().fractional_scale() * 120.).round() as u32;
+        Output {
+            area: rect(bounds),
+            scale: Scale::new(units).expect("positive head scale"),
+            // Workspace geometry uses a common SDR color preference.
+            color: ColorKey(1),
+        }
+    }
+
+    pub(super) fn control(&self) -> Option<&Control> {
+        Some(self.workspaces.as_ref()?.scene.control())
+    }
+
+    pub(super) fn control_mut(&mut self) -> Option<&mut Control> {
+        Some(self.workspaces.as_mut()?.scene.control_mut())
+    }
+
+    pub(super) fn focused_target(&self) -> Option<Target> {
+        let lab = self.workspaces.as_ref()?;
+        lab.scene.control().owner(lab.family(self.focused()?)?)
+    }
+
+    pub(super) fn navigation_blocked(&self) -> bool {
+        let Some(lab) = &self.workspaces else {
+            return false;
+        };
+        lab.navigation.active()
+            || lab.displayed.iter().any(|(&output, shown)| {
+                shown.preview.is_some()
+                    || shown.targets.is_passive()
+                    || lab.scene.desktop().active(output) != Some(shown.workspace)
+            })
+            || self.heads.iter().any(|head| {
+                head.queued
+                    .workspace
+                    .as_ref()
+                    .is_some_and(|plan| plan.passive())
+            })
+    }
+
+    pub(super) fn visible_owner(&self, window: &Window) -> Option<OutputId> {
+        let lab = self.workspaces.as_ref()?;
+        let target = lab.scene.control().owner(lab.family(window)?)?;
+        let shown = lab.displayed.get(&target.output)?;
+        if shown.preview.is_some()
+            || shown.targets.is_passive()
+            || shown.workspace != target.placement.workspace
+            || lab.scene.desktop().active(target.output) != Some(shown.workspace)
+            || !lab.scene.desktop().is_visible(target.placement)
+        {
+            return None;
+        }
+        self.layers
+            .iter()
+            .any(|layer| {
+                layer.window == *window
+                    && layer.current(self)
+                    && layer
+                        .projection
+                        .is_some_and(|projection| projection.target == target)
+            })
+            .then_some(target.output)
+    }
+
+    // The keyboard seat keeps its old resource until a replacement frame
+    // actually presents. Do not send new presses to a retired placement.
+    pub(super) fn workspace_keyboard_blocked(&self) -> bool {
+        self.workspaces.as_ref().is_some_and(|lab| {
+            matches!(lab.pending_focus, Some(Focus::Survivor(_)))
+                || self.focused().is_some_and(|window| {
+                    self.visible_owner(window).is_none() || !self.modal_allows(window)
+                })
+        })
+    }
+
+    // Shell mapping precedes the controller solve and sometimes even the
+    // first connector. Do not send keyboard.enter for speculative content.
+    pub(super) fn defer_workspace_focus(&mut self, window: Option<&Window>) -> bool {
+        let output = window.and_then(|window| self.visible_owner(window));
+        let defer = window.is_some() && (self.navigation_blocked() || output.is_none());
+        let lab = self.workspaces.as_mut().expect("workspace session");
+        // A map on another output must not steal a confirmed navigation
+        // destination between the switch request and its first scanout.
+        if defer
+            && matches!(
+                lab.pending_focus,
+                Some(Focus::Workspace(..) | Focus::Pruned(..))
+            )
+        {
+            return true;
+        }
+        lab.focus_revision += 1;
+        lab.reveal = None;
+        lab.follow = None;
+        lab.pending_focus = window.filter(|_| defer).cloned().map(Focus::Window);
+        if !defer {
+            lab.keyboard_output = output;
+        }
+        defer
+    }
+
+    pub(super) fn retire_workspace_focus(&mut self, head: usize) {
+        let lab = self.workspaces.as_ref().expect("workspace session");
+        let output = lab.heads[&head].0;
+        if lab.keyboard_output != Some(output) {
+            return;
+        }
+        let Some(window) = self.focused() else { return };
+        let family = lab.family(window);
+        let pending = self.workspaces.as_mut().unwrap().pending_focus.take();
+        self.focus(None);
+        self.workspaces.as_mut().unwrap().pending_focus = match pending {
+            None => Some(Focus::Survivor(family)),
+            Some(Focus::Workspace(id, _)) if id == output => Some(Focus::Survivor(family)),
+            Some(Focus::Target(lifetime)) if lifetime.target().output == output => {
+                Some(Focus::Survivor(family))
+            }
+            request => request,
+        };
+    }
+
+    pub(super) fn schedule_workspace_focus(&mut self, workspace: WorkspaceId) {
+        let lab = self.workspaces.as_mut().expect("workspace session");
+        lab.focus_revision += 1;
+        lab.reveal = None;
+        lab.follow = None;
+        lab.pending_focus = lab
+            .scene
+            .desktop()
+            .output(workspace)
+            .map(|output| Focus::Workspace(output, workspace));
+    }
+
+    fn restore_workspace_focus(&mut self, output: Option<OutputId>) {
+        let next = self
+            .space
+            .elements()
+            .rev()
+            .find(|window| {
+                self.modal_allows(window)
+                    && self
+                        .visible_owner(window)
+                        .is_some_and(|id| output.is_none_or(|output| id == output))
+            })
+            .cloned();
+        if next.as_ref() != self.focused() {
+            self.focus(next.as_ref());
+        }
+    }
+
+    pub(super) fn focus_workspace(&mut self) {
+        if !self.navigation_blocked() {
+            self.restore_workspace_focus(None);
+        }
+    }
+
+    fn confirm_workspace_focus(&mut self, output: OutputId, revision: u64) {
+        if !self.keyboard_active
+            || self.navigation_blocked()
+            || self.popup_grab.is_some()
+            || self
+                .control()
+                .is_some_and(|control| control.grab().is_some())
+        {
+            return;
+        }
+        let lab = self.workspaces.as_ref().unwrap();
+        if lab.focus_revision != revision {
+            return;
+        }
+        match &lab.pending_focus {
+            Some(Focus::Window(window)) => {
+                let window = self.modal_for(window).unwrap_or(window);
+                if self.visible_owner(window) == Some(output) {
+                    let window = window.clone();
+                    self.focus(Some(&window));
+                }
+            }
+            Some(Focus::Target(lifetime)) => {
+                let target = lifetime.target();
+                if lab.scene.control().lifetime(target) != Some(*lifetime)
+                    || lab.scene.control().owner(target.placement.window) != Some(target)
+                {
+                    self.workspaces.as_mut().unwrap().pending_focus = None;
+                } else if target.output == output {
+                    self.focus_target(target, None);
+                }
+            }
+            Some(Focus::Workspace(id, workspace) | Focus::Pruned(id, workspace)) => {
+                if *id == output && lab.scene.desktop().active(output) == Some(*workspace) {
+                    self.workspaces.as_mut().unwrap().pending_focus = None;
+                    self.restore_workspace_focus(Some(output));
+                    // An empty tail has no focused client. Keep its confirmed
+                    // head for the next keyboard command even if the pointer
+                    // is on another output.
+                    self.workspaces.as_mut().unwrap().keyboard_output = Some(output);
+                }
+            }
+            Some(Focus::Survivor(family)) => {
+                let owner = family.and_then(|window| lab.scene.control().owner(window));
+                if owner.is_none_or(|target| target.output == output) {
+                    self.workspaces.as_mut().unwrap().pending_focus = None;
+                    self.restore_workspace_focus(Some(output));
+                }
+            }
+            None => {
+                let Some(window) = self.focused() else {
+                    // A deliberate background click must not refocus a client.
+                    return;
+                };
+                if let Some(owner) = self.visible_owner(window) {
+                    if owner == output
+                        && let Some(modal) = self.modal_for(window)
+                        && modal != window
+                        && self.visible_owner(modal) == Some(owner)
+                    {
+                        let modal = modal.clone();
+                        self.focus(Some(&modal));
+                    } else {
+                        self.workspaces.as_mut().unwrap().keyboard_output = Some(owner);
+                    }
+                    return;
+                }
+                // Only the old owner's replacement can retire focus. If the
+                // head was unplugged, use the first surviving presentation.
+                if lab
+                    .keyboard_output
+                    .is_some_and(|id| id != output && lab.displayed.contains_key(&id))
+                {
+                    return;
+                }
+                if self
+                    .focused_target()
+                    .is_some_and(|target| target.output != output)
+                {
+                    return;
+                }
+                self.restore_workspace_focus(Some(output));
+            }
+        }
+    }
+
+    pub(super) fn prepare_workspaces(&mut self) -> io::Result<()> {
+        if !self.locked() {
+            self.sync_grab();
+        }
+        // Never repopulate a revoked scene while painting a cover. The first
+        // authenticated desktop repaint solves against current clients.
+        if self.dirty && !self.covering() {
+            self.update_workspaces()?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn update_workspaces(&mut self) -> io::Result<()> {
+        self.refresh();
+        self.workspaces
+            .as_mut()
+            .expect("workspace session")
+            .membership()?;
+        self.reserve_layers();
+        self.reconcile_navigation();
+        let lab = self.workspaces.as_deref_mut().unwrap();
+        let changes = lab
+            .scene
+            .solve(
+                |output| {
+                    lab.heads
+                        .values()
+                        .find(|(id, _)| *id == output)
+                        .expect("live head")
+                        .1
+                },
+                |window| lab.clients[&lab.members[&window]].state(),
+                // An unrepresentable layout publishes an empty scene. Continue to
+                // retire grabs, feedback and presentations, not the Wayland server.
+            )
+            .unwrap_or_else(|error| error.changes);
+        for change in changes {
+            // Enter/leave track successful draws of individual surfaces, not
+            // the earlier, window-level visibility proposals from solve.
+            if let Change::Cancelled(id) = change {
+                self.lost_grab(id);
+            }
+        }
+        self.reconcile_drag();
+        self.resolve_focus();
+        self.sync_seat();
+        self.workspaces.as_mut().unwrap().configure(self.started)
+    }
+}
+
+#[cfg(all(test, feature = "test-input"))]
+#[test]
+fn idle_cover_preempts_an_unanswered_layout_without_ticking() {
+    use std::io::Write;
+    use std::time::Duration;
+
+    use smithay::reexports::wayland_server::ListeningSocket;
+
+    let dir = tempfile::tempdir().unwrap();
+    let listener = ListeningSocket::bind_absolute(dir.path().join("idle-cover")).unwrap();
+    let mut session = Session::new(
+        listener,
+        super::Target::Virtual {
+            width: 96,
+            height: 64,
+        },
+        || {},
+    )
+    .unwrap();
+    session.state.enable_desktop().unwrap();
+    session
+        .state
+        .connect_workspace(0, &session.outputs[0].head, "Virtual-1")
+        .unwrap();
+    session.workspace_time(Duration::ZERO).unwrap();
+    let mut file = tempfile::tempfile().unwrap();
+    file.write_all(&[0x5a; 16384]).unwrap();
+    let _client = super::tests::attach(&mut session, &file);
+    session.present_workspaces().unwrap();
+    let output = session.workspace_output(0).unwrap();
+    let target = session
+        .workspace_scene()
+        .unwrap()
+        .views(output)
+        .next()
+        .unwrap()
+        .target;
+    let [left, top, right, bottom] = session
+        .workspace_surface(target.placement.window)
+        .unwrap()
+        .displayed(output)
+        .unwrap()
+        .fit()
+        .clip();
+    let x = ((left + right) / 2.) as usize;
+    let y = ((top + bottom) / 2.) as usize;
+    assert_eq!(session.workspace_pixel(0, x, y), Some([0x5a; 3]));
+
+    // Keep the client alive without answering its new size request.
+    session
+        .workspace_layout(target.placement.workspace, Mode::Master)
+        .unwrap();
+    session.state.update_workspaces().unwrap();
+    let cap = session.state.workspace_barrier().unwrap();
+    assert_eq!(session.deadline(), Some(cap));
+
+    let delay = Duration::from_secs(1);
+    session.set_idle_lock(Some(delay)).unwrap();
+    let due = session.state.started;
+    session.state.activity(due - delay);
+    assert_eq!(session.deadline(), Some(due));
+    session.finish_dispatch().unwrap();
+    assert!(session.locked());
+    assert!(session.deadline().unwrap() < cap);
+    session.dispatch().unwrap();
+    assert_eq!(session.workspace_pixel(0, x, y), Some([0; 3]));
+    assert_eq!(session.workspace_focus(target).unwrap(), Transfer::Rejected);
+    assert_eq!(session.deadline(), None);
+}

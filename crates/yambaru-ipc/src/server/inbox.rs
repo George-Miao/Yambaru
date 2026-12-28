@@ -1,10 +1,18 @@
 use std::cell::RefCell;
 use std::collections::VecDeque;
+use std::rc::Weak;
 
+use compio::net::UnixStream;
 use futures_channel::oneshot;
 
 use crate::native::Report;
+use crate::session::{Decision, Receipt, Ticket};
 use crate::{Command, Failure, Handle, Outcome, Reply, Request, Source};
+
+pub(super) enum Answer {
+    Ready(Reply),
+    Covered(Ticket),
+}
 
 pub(super) struct Inbox<'a> {
     handle: &'a Handle,
@@ -21,33 +29,79 @@ impl<'a> Inbox<'a> {
         }
     }
 
-    pub async fn request(&self, request: Request, source: Source) -> Reply {
+    pub async fn request(
+        &self,
+        request: Request,
+        source: Source,
+        peer: Option<&UnixStream>,
+    ) -> Answer {
         if self.queue.borrow().len() == self.limit {
-            return Reply::error(request.id, Failure::Busy);
+            return Answer::Ready(Reply::error(request.id, Failure::Busy));
         }
         // Reserve a reply before admission. Each peer awaits this decision
         // before reading another frame, bounding both ingress and egress.
         let (tx, rx) = oneshot::channel();
         self.queue.borrow_mut().push_back(Pending {
-            handle: self.handle,
             request,
             source,
-            reply: Some(tx),
+            peer: peer.filter(|_| request.command == Command::Reload).cloned(),
+            reply: tx,
+            reservation: Reservation {
+                handle: self.handle,
+                cancelled: true,
+            },
         });
         self.handle.account(|stats| stats.admitted += 1);
-        rx.await
-            .expect("every pending request resolves or cancels on drop")
+        let reply = match rx.await {
+            Ok(Reserved::Ready { reply, visibility }) => {
+                // Either display dispatch or a later lock in the same turn
+                // can invalidate this report before the writer runs.
+                if visibility.is_some_and(|generation| generation.strong_count() == 0) {
+                    Reply::error(request.id, Failure::Cancelled)
+                } else {
+                    reply
+                }
+            }
+            Ok(Reserved::Waiting(ticket, mut reservation)) => {
+                if ticket.confirmed().await {
+                    reservation.cancelled = false;
+                    return Answer::Covered(ticket);
+                }
+                Reply::error(request.id, Failure::Cancelled)
+            }
+            Ok(Reserved::Reload(receipt, mut reservation)) => {
+                let result = receipt.wait().await;
+                reservation.cancelled = result == Err(Failure::Cancelled);
+                match result {
+                    Ok(()) => Reply::new(
+                        request.id,
+                        Outcome::Reloaded {
+                            epoch: self.handle.snapshot().epoch,
+                        },
+                    ),
+                    Err(error) => Reply::error(request.id, error),
+                }
+            }
+            Err(_) => Reply::error(request.id, Failure::Cancelled),
+        };
+        Answer::Ready(reply)
     }
 
     // Return true only if another turn is needed, without waiting for I/O.
-    pub fn dispatch(&self, limit: usize, sample: Option<&dyn Fn() -> Report>) -> bool {
+    pub fn dispatch(
+        &self,
+        limit: usize,
+        sample: Option<&dyn Fn() -> Report>,
+        lock: Option<&dyn Fn() -> bool>,
+    ) -> bool {
+        let mut wake = false;
         for _ in 0..limit {
             let Some(pending) = self.queue.borrow_mut().pop_front() else {
-                return false;
+                return wake;
             };
-            pending.resolve(sample);
+            wake |= pending.resolve(sample, lock);
         }
-        !self.queue.borrow().is_empty()
+        wake || !self.queue.borrow().is_empty()
     }
 
     pub fn cancel(&self) {
@@ -55,49 +109,89 @@ impl<'a> Inbox<'a> {
     }
 }
 
+// Ready decisions settle in dispatch; pending work retains the reservation
+// until the client gets a final decision or disconnects.
+enum Reserved<'a> {
+    Ready {
+        reply: Reply,
+        visibility: Option<Weak<()>>,
+    },
+    Waiting(Ticket, Reservation<'a>),
+    Reload(Receipt, Reservation<'a>),
+}
+
 struct Pending<'a> {
-    handle: &'a Handle,
     request: Request,
     source: Source,
-    reply: Option<oneshot::Sender<Reply>>,
+    peer: Option<UnixStream>,
+    reply: oneshot::Sender<Reserved<'a>>,
+    reservation: Reservation<'a>,
 }
 
 impl Pending<'_> {
-    fn resolve(mut self, sample: Option<&dyn Fn() -> Report>) {
-        if self
-            .reply
-            .as_ref()
-            .is_some_and(oneshot::Sender::is_canceled)
-        {
-            return;
+    fn resolve(
+        mut self,
+        sample: Option<&dyn Fn() -> Report>,
+        lock: Option<&dyn Fn() -> bool>,
+    ) -> bool {
+        // A complete, admitted lock request survives the caller even when the
+        // peer disconnected between queuing it and this dispatch.
+        if self.request.command != Command::Lock && self.reply.is_canceled() {
+            return false;
         }
-        let mut reply = self.handle.reduce(self.request, self.source);
-        if self.request.command == Command::Snapshot
-            && matches!(reply.result, Outcome::Snapshot(_))
-            && let Some(sample) = sample
-        {
-            let report = sample();
-            if report.fits() {
-                reply.native = Some(Box::new(report));
-            } else {
-                reply = Reply::error(self.request.id, Failure::Exhausted);
+        let decision = self
+            .reservation
+            .handle
+            .reduce(self.request, self.source, lock, self.peer);
+        let reserved = match decision {
+            Decision::Ready(mut reply) => {
+                let mut visibility = None;
+                if self.request.command == Command::Snapshot
+                    && matches!(reply.result, Outcome::Snapshot(_))
+                    && let Some(sample) = sample
+                {
+                    let report = sample();
+                    if report.fits() {
+                        if report.lock.is_none() {
+                            visibility = Some(self.reservation.handle.native_generation(&report));
+                        }
+                        reply.native = Some(Box::new(report));
+                    } else {
+                        reply = Reply::error(self.request.id, Failure::Exhausted);
+                    }
+                }
+                self.reservation.cancelled = matches!(
+                    reply.result,
+                    Outcome::Error {
+                        error: Failure::Cancelled
+                    }
+                );
+                Reserved::Ready { reply, visibility }
             }
-        }
-        let _ = self.reply.take().expect("one reserved reply").send(reply);
+            Decision::Waiting(ticket) => Reserved::Waiting(ticket, self.reservation),
+            Decision::Reload(receipt) => Reserved::Reload(receipt, self.reservation),
+        };
+        let wake = matches!(reserved, Reserved::Waiting(..));
+        let _ = self.reply.send(reserved);
+        wake
     }
 }
 
-impl Drop for Pending<'_> {
+// Follows a request through the inbox and any subsequent completion wait.
+// Shutdown, disconnect and timeout each drop the same reservation exactly once.
+struct Reservation<'a> {
+    handle: &'a Handle,
+    cancelled: bool,
+}
+
+impl Drop for Reservation<'_> {
     fn drop(&mut self) {
         self.handle.account(|stats| {
             stats.settled += 1;
-            if self.reply.is_some() {
+            if self.cancelled {
                 stats.cancelled += 1;
             }
         });
-        if let Some(tx) = self.reply.take() {
-            let _ = tx.send(Reply::error(self.request.id, Failure::Cancelled));
-        }
     }
 }
 
@@ -115,25 +209,32 @@ mod tests {
         compio::runtime::Runtime::new().unwrap().block_on(async {
             let handle = Handle::new(1, 1);
             let inbox = Inbox::new(&handle, 1);
-            let request = |id| {
-                inbox.request(
-                    Request::new(id, Command::TestAction),
-                    Source::Ipc {
-                        pid: std::process::id(),
-                        request_id: id,
-                    },
-                )
+            let request = async |id| {
+                let Answer::Ready(reply) = inbox
+                    .request(
+                        Request::new(id, Command::TestAction),
+                        Source::Ipc {
+                            pid: std::process::id(),
+                            request_id: id,
+                        },
+                        None,
+                    )
+                    .await
+                else {
+                    panic!("test action returned a lock receipt");
+                };
+                reply
             };
             {
                 let mut lost = pin!(request(1));
                 assert!(poll!(lost.as_mut()).is_pending());
                 assert_eq!(request(2).await, Reply::error(2, Failure::Busy));
             }
-            inbox.dispatch(1, None);
+            inbox.dispatch(1, None, None);
             assert_eq!(handle.snapshot().revision, 0);
             let mut live = pin!(request(3));
             assert!(poll!(live.as_mut()).is_pending());
-            inbox.dispatch(1, None);
+            inbox.dispatch(1, None, None);
             let reply = live.await;
             assert_eq!(reply.id, 3);
             assert!(matches!(reply.result, Outcome::Applied(change) if change.state.revision == 1));

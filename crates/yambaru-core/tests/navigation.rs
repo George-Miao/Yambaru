@@ -1,0 +1,318 @@
+use yambaru_core::control::{Click, Control};
+use yambaru_core::navigation::{Action, Kind, Navigation, Preview, Sequence};
+use yambaru_core::{Desktop, OutputId, SavedOutput, WorkspaceId};
+
+// Three named workspaces followed by a real, unconsumed tail.
+fn strip() -> (Desktop, OutputId, [WorkspaceId; 4]) {
+    let mut desktop = Desktop::new(1);
+    let output = desktop.connect(SavedOutput::new("panel", None)).unwrap();
+    for name in ["mail", "work", "docs"] {
+        let tail = *desktop.list(output).unwrap().last().unwrap();
+        desktop.rename(tail, Some(name)).unwrap();
+    }
+    let ids: [_; 4] = desktop.list(output).unwrap().try_into().unwrap();
+    desktop.activate(output, ids[1]).unwrap();
+    (desktop, output, ids)
+}
+
+fn start(nav: &mut Navigation, desktop: &Desktop, output: OutputId) -> Sequence {
+    nav.begin(desktop, output, 4, Kind::Swipe, true).unwrap()
+}
+
+#[test]
+fn diagonal_lock_retains_fractional_motion_and_never_commits_on_cancel() {
+    let (d, output, [_, workspace, _, _]) = strip();
+    let mut nav = Navigation::default();
+    let seq = start(&mut nav, &d, output);
+    nav.swipe(&d, seq, -11.75, 0.);
+    assert_eq!(nav.preview(), None);
+    nav.swipe(&d, seq, -0.25, -12.);
+    assert_eq!(nav.preview(), None);
+    nav.swipe(&d, seq, -0.5, 0.);
+    nav.swipe(&d, seq, -124.5, -300.);
+    assert_eq!(
+        nav.preview(),
+        Some(Preview::Pan {
+            output,
+            workspace,
+            delta: 137
+        })
+    );
+    assert_eq!(nav.end(&d, seq, true), None);
+    assert_eq!(nav.preview(), None);
+    assert_eq!(nav.end(&d, seq, false), None);
+    assert_eq!(d.active(output), Some(workspace));
+
+    let seq = start(&mut nav, &d, output);
+    nav.swipe(&d, seq, -20., 1.);
+    nav.swipe(&d, seq, 38., -260.);
+    assert_eq!(
+        nav.end(&d, seq, false),
+        Some(Action::Pan {
+            output,
+            workspace,
+            delta: -18
+        })
+    );
+    assert_eq!(nav.end(&d, seq, false), None);
+}
+
+#[test]
+fn a_reversal_can_cross_the_origin_but_release_moves_at_most_one_neighbor() {
+    let (mut d, output, [previous, origin, next, _]) = strip();
+    let mut nav = Navigation::default();
+    let seq = start(&mut nav, &d, output);
+    nav.swipe(&d, seq, 1., -120.);
+    assert_eq!(
+        nav.preview(),
+        Some(Preview::Switch {
+            output,
+            origin,
+            destination: next,
+            dy: -120
+        })
+    );
+    nav.swipe(&d, seq, 700., 120.);
+    assert_eq!(nav.preview(), None);
+    nav.swipe(&d, seq, 0., 96.);
+    assert_eq!(
+        nav.preview(),
+        Some(Preview::Switch {
+            output,
+            origin,
+            destination: previous,
+            dy: 96
+        })
+    );
+    assert_eq!(
+        nav.end(&d, seq, false),
+        Some(Action::Activate {
+            output,
+            workspace: previous
+        })
+    );
+    assert_eq!(d.active(output), Some(origin));
+
+    d.activate(output, previous).unwrap();
+    let seq = start(&mut nav, &d, output);
+    nav.swipe(&d, seq, 0., 300.);
+    assert_eq!(nav.preview(), None);
+    nav.swipe(&d, seq, 0., -2000.);
+    assert_eq!(
+        nav.end(&d, seq, false),
+        Some(Action::Activate {
+            output,
+            workspace: origin
+        })
+    );
+    let seq = start(&mut nav, &d, output);
+    nav.swipe(&d, seq, 0., -95.99);
+    assert_eq!(nav.end(&d, seq, false), None);
+    let seq = start(&mut nav, &d, output);
+    nav.swipe(&d, seq, 0., -96.);
+    nav.swipe(&d, seq, 0., 220.);
+    assert_eq!(nav.end(&d, seq, false), None);
+}
+
+#[test]
+fn compositor_button_chords_block_entry_until_the_last_release() {
+    let (d, output, _) = strip();
+    let mut control = Control::default();
+    let mut nav = Navigation::default();
+    control.consume(0x110);
+    control.consume(0x5ff);
+    assert_eq!(control.release(0x110), Click::Consume);
+    assert_eq!(control.release(0x111), Click::Forward);
+    assert_eq!(
+        nav.begin(&d, output, 4, Kind::Swipe, !control.has_consumed()),
+        None
+    );
+    assert!(!nav.overview(&d, output, !control.has_consumed()));
+    assert_eq!(control.release(0x5ff), Click::Consume);
+    assert!(nav.overview(&d, output, !control.has_consumed()));
+}
+
+#[test]
+fn capture_and_foreign_sequences_cannot_steal_a_live_decision() {
+    let (mut d, output, [_, workspace, _, _]) = strip();
+    let other = d.connect(SavedOutput::new("dock", None)).unwrap();
+    let mut nav = Navigation::default();
+    assert_eq!(nav.begin(&d, output, 4, Kind::Swipe, false), None);
+    assert!(!nav.overview(&d, output, false));
+    let late = start(&mut nav, &d, output);
+    nav.remove_device(4);
+    assert_eq!(nav.sequence(), None);
+    let seq = start(&mut nav, &d, output);
+    assert_eq!(nav.begin(&d, other, 2, Kind::Swipe, true), None);
+    assert_eq!(nav.begin(&d, output, 4, Kind::Pinch, true), None);
+    assert!(!nav.overview(&d, output, true));
+    nav.swipe(&d, late, 0., 140.);
+    nav.pinch(&d, seq, 0.4);
+    nav.remove_device(2);
+    assert_eq!(nav.end(&d, late, true), None);
+    assert_eq!(nav.sequence(), Some(seq));
+    nav.swipe(&d, seq, -20., 0.);
+    assert_eq!(
+        nav.end(&d, seq, false),
+        Some(Action::Pan {
+            output,
+            workspace,
+            delta: 20
+        })
+    );
+}
+
+#[test]
+fn output_generation_origin_and_neighbor_changes_invalidate_the_gesture() {
+    let (mut d, output, [a, b, c, _]) = strip();
+    let mut nav = Navigation::default();
+    let seq = start(&mut nav, &d, output);
+    nav.swipe(&d, seq, 0., -160.);
+    d.move_before(c, b).unwrap();
+    assert_eq!(nav.end(&d, seq, false), None);
+    assert_eq!(nav.preview(), None);
+    let seq = start(&mut nav, &d, output);
+    nav.swipe(&d, seq, -90., 0.);
+    d.activate(output, a).unwrap();
+    nav.reconcile(&d);
+    d.activate(output, b).unwrap();
+    assert_eq!(nav.end(&d, seq, false), None);
+
+    let seq = start(&mut nav, &d, output);
+    nav.swipe(&d, seq, 0., 200.);
+    d.disconnect(output).unwrap();
+    let fresh = d.connect(SavedOutput::new("panel", None)).unwrap();
+    assert_ne!(output, fresh);
+    assert_eq!(d.active(fresh), Some(b));
+    assert_eq!(nav.end(&d, seq, false), None);
+    assert_eq!(nav.begin(&d, output, 4, Kind::Swipe, true), None);
+    assert!(!nav.active());
+}
+
+#[test]
+fn pinch_is_reversible_and_uses_the_keyboard_selection_path() {
+    let (d, output, [previous, origin, next, tail]) = strip();
+    let mut nav = Navigation::default();
+    for (scale, cancelled) in [(0.9, false), (0.55, true)] {
+        let seq = nav.begin(&d, output, 7, Kind::Pinch, true).unwrap();
+        nav.pinch(&d, seq, 0.5);
+        nav.pinch(&d, seq, scale);
+        assert_eq!(nav.end(&d, seq, cancelled), None);
+        assert!(!nav.active());
+    }
+    let seq = nav.begin(&d, output, 7, Kind::Pinch, true).unwrap();
+    nav.pinch(&d, seq, 0.8);
+    assert_eq!(nav.end(&d, seq, false), None);
+    assert_eq!(nav.sequence(), None);
+    assert_eq!(
+        nav.preview(),
+        Some(Preview::Overview {
+            output,
+            origin,
+            previous: Some(previous),
+            selected: origin,
+            next: Some(next)
+        })
+    );
+    assert_eq!(nav.confirm(&d, Some(tail)), None);
+    nav.browse(&d, 17.5);
+    nav.browse(&d, 30.5);
+    assert_eq!(
+        nav.preview(),
+        Some(Preview::Overview {
+            output,
+            origin,
+            previous: Some(origin),
+            selected: next,
+            next: Some(tail)
+        })
+    );
+    nav.remove_device(7);
+    assert_eq!(nav.confirm(&d, None), None);
+    assert_eq!(d.active(output), Some(origin));
+
+    assert!(nav.overview(&d, output, true));
+    nav.browse(&d, 180.);
+    assert_eq!(
+        nav.preview(),
+        Some(Preview::Overview {
+            output,
+            origin,
+            previous: Some(next),
+            selected: tail,
+            next: None
+        })
+    );
+    nav.browse(&d, -48.);
+    assert_eq!(
+        nav.confirm(&d, None),
+        Some(Action::Activate {
+            output,
+            workspace: next
+        })
+    );
+    assert_eq!(nav.confirm(&d, None), None);
+    assert!(nav.overview(&d, output, true));
+    nav.browse(&d, 48.);
+    assert_eq!(
+        nav.confirm(&d, Some(tail)),
+        Some(Action::Activate {
+            output,
+            workspace: tail
+        })
+    );
+    assert_eq!(d.active(output), Some(origin));
+}
+
+#[test]
+fn escape_and_retired_overview_cards_never_activate_replacements() {
+    let (mut d, output, [_, origin, next, tail]) = strip();
+    let mut nav = Navigation::default();
+    assert!(nav.overview(&d, output, true));
+    nav.browse(&d, 48.);
+    nav.cancel();
+    assert_eq!(nav.confirm(&d, Some(next)), None);
+    assert_eq!(d.active(output), Some(origin));
+
+    // Change the *browsed* neighborhood without changing the origin's.
+    assert!(nav.overview(&d, output, true));
+    nav.browse(&d, 96.);
+    d.rename(tail, Some("new")).unwrap();
+    assert_eq!(nav.confirm(&d, Some(tail)), None);
+    assert!(!nav.active());
+    assert!(nav.overview(&d, output, true));
+    nav.browse(&d, 96.);
+    d.rename(tail, None).unwrap();
+    let replacement = *d.list(output).unwrap().last().unwrap();
+    d.rename(replacement, Some("replacement")).unwrap();
+    assert_eq!(nav.confirm(&d, None), None);
+    assert!(!nav.active());
+    assert_eq!(d.active(output), Some(origin));
+}
+
+#[test]
+fn extreme_displacement_saturates_and_invalid_input_cannot_publish() {
+    let (d, output, [_, workspace, _, _]) = strip();
+    let mut nav = Navigation::default();
+    let seq = start(&mut nav, &d, output);
+    nav.swipe(&d, seq, -f64::MAX, 0.);
+    nav.swipe(&d, seq, -f64::MAX, 0.);
+    assert_eq!(
+        nav.preview(),
+        Some(Preview::Pan {
+            output,
+            workspace,
+            delta: i32::MAX
+        })
+    );
+    nav.swipe(&d, seq, 0., f64::NAN);
+    assert_eq!(nav.end(&d, seq, false), None);
+    let seq = nav.begin(&d, output, 4, Kind::Pinch, true).unwrap();
+    nav.pinch(&d, seq, f64::NEG_INFINITY);
+    assert_eq!(nav.end(&d, seq, false), None);
+    assert!(!nav.active());
+    assert!(nav.overview(&d, output, true));
+    nav.browse(&d, f64::MAX);
+    nav.browse(&d, f64::INFINITY);
+    assert_eq!(nav.confirm(&d, None), None);
+}
