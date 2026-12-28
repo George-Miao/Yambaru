@@ -1,12 +1,57 @@
 # Changelog
 
+> Reviewed preview: `impl/framework-pair-verified` (`1ad7f4f`). The code on `main` is older. For matching instructions, use `git show impl/framework-pair-verified:README.md`.
+
 Changes are grouped by [delivery stage](docs/TODO.md) and use the same item IDs as the checklist. Open items and pending exit checks stay in the checklist.
 
 ## [S10](docs/TODO.md#s10) - Performance and gaming
 
 ### Unreleased
 
-- **S10.1** Added a single-thread baseline to `cargo xtask verify S03`. It reports input, CPU preparation, Vulkan recording and submission, GPU time and missed deadlines per output, separately from the stalled-output test.
+- **S10.1** `cargo xtask verify S03` reports per-output input, CPU and GPU timings and missed deadlines. The wire guest now also measures scrolling, SDR capture and a slow subscriber on virtual 120 Hz PQ and 60 Hz SDR outputs. In the window scene lab, set background callback limits by app ID at 1 to 30 fps. Unlisted hidden windows stay paused. A callback does not count as a presentation.
+
+## [S09](docs/TODO.md#s09) - Compatibility and sharing
+
+### Unreleased
+
+- **S09.1** Set `desktop.xwayland = true` to run X11 applications alongside Wayland clients. The bridge starts on demand. The setting is off by default and changes require a restart. X11 clients share one X server and are not isolated from each other.
+- **S09.2** Share one monitor over PipeWire at up to 15 fps in SDR. A red border marks the monitor before video starts. Newly opened windows can appear in the stream. A paused stream can resume. To end sharing or cancel a prompt, press Super+Shift+S by default. Locking, leaving the seat or changing displays also cancels sharing.
+  Changing which applications are protected cancels the prompt or stream. A new share requires fresh approval. This cannot recall frames already delivered.
+
+## [S07](docs/TODO.md#s07) - Desktop session
+
+### Unreleased
+
+- **S07.1** Set startup programs and keyboard shortcuts in a desktop profile. Commands run without a shell. An explicit binding list replaces the defaults. Profiles can include other files and set a per-output scale from 1 to 3 in steps of 1/120. Scale changes require a restart. Reloading keeps the previous settings on error and never reruns startup programs.
+  Use `yambaru --check-config PATH` with the intended login package. It checks your desktop profile, includes and build support for X11 and monitor sharing without starting a session or running configured programs.
+  Set `desktop.rules` to open an application on a selected monitor, on a fresh workspace or in a floating window. Changing the rules affects new windows only. `yam snapshot` can show the initial placement of the focused window without exposing its application ID or title.
+  Reload `scene.private_apps` on the SDR desktop to protect open windows or clear the list with `[]`. Rejected changes keep the previous protection. A change to the set cancels pending SDR exports.
+- **S07.2** Choose the optional Wayland login or run `yambaru --native --desktop` for an SDR session. The NixOS module adds a login entry without changing the default. The Home Manager module can generate `yambaru/config.toml`. Super+Return starts foot, Super+Q asks the focused window to close and Super+Shift+Q exits. Plain `--native` is unchanged.
+  Use `yam desktop --watch` to follow outputs, workspaces, tags, placements and focus without window titles or application IDs. `yam waybar` streams JSON for the keyboard output or a connector chosen with `--output`. Locking clears the desktop view and hides input and workspace details in `yam snapshot`.
+  Set `desktop.ipc_reload = true` at startup to allow same-user clients with access to the session socket to run `yam reload`. A rejection keeps the previous settings. A `cancelled` result, timeout or lost reply leaves the outcome unknown. `SIGHUP` does not require this option.
+  The optional ScreenCast portal requires both `programs.yambaru.portals.enable` in NixOS and `desktop.screencast` in the login profile. Both are off by default. Each stream supports one receiver at a time and requires PipeWire 1.6 or newer.
+- **S07.3** Start trusted panels and notification daemons with `desktop.shell`. Only these clients get layer-shell access. Panels above the overview remain clickable. Use `desktop.autostart` for ordinary apps. Wayland applications can exchange clipboard and primary selections, negotiate client-side window decorations and inhibit automatic locking while visible.
+- **S07.4** Super+L requests a session lock. Set `desktop.idle_lock_seconds` to enable automatic locking. The NixOS module configures swaylock PAM. Input and capture stay blocked if the locker exits, and the session retries. After a display reconnects, unlocking restores typing to the same window if it is still visible and in control. Check PAM before use. Locking on suspend is not automatic.
+  `yam lock` exits successfully only after the active desktop confirms an opaque cover on every display. An optional swayidle hook can request this before sleep. Check that logind granted the delay inhibitor. The system can still suspend if the hook fails or the delay expires.
+
+## [S06](docs/TODO.md#s06) - Navigation, input and animation
+
+### Unreleased
+
+- **S06.1** Four-finger swipes now follow the finger along one axis. Move horizontally to pan or vertically to switch one workspace on release. An inward four-finger pinch or Super+O opens live previews. Browse with two fingers, confirm with Enter or a click, or cancel with Escape. The navigation checks run headless and in a Linux VM without changing the installed desktop.
+- **S06.2** On the SDR desktop, Super+arrows focus a neighbor or reveal an offscreen column. Super+drag moves, resizes or pans with the primary, secondary or middle button. Add Shift before a primary drag to share a window with the displayed tag instead of moving its home. Escape cancels. Labels distinguish the controlling window from its previews and show requests for attention. A new modal dialog now waits for an open popup to close before taking focus.
+- **S06.3** Choose a global or per-window keyboard layout, repeat settings and shortcut cooldowns. Super+Escape restores shortcuts until focus changes. Native release shortcuts recheck the keyboard and focus before acting, without delaying key releases to applications. The private input method keeps its popups with the active editor. The devices guest exercises typing suppression, natural scrolling, handedness and lid and tablet switches. `yam snapshot` reports keyboard sources, pending release status and effective device settings. An unavailable setting is distinct from `false`. Older snapshots remain readable.
+- **S06.4** In the window scene lab, clicks follow the window you see, including its rounded corners. Set focus rings, shadows, opacity and dimming. Adjust transition timings or use reduced motion. Dragging still follows your fingers directly. A window hook can change colors as windows open, resize and close. A rejected reload keeps the previous effect, keyboard repeat rate and background callback limits together.
+
+## [S05](docs/TODO.md#s05) - Window membership and placement
+
+### Unreleased
+
+- **S05.1** On the SDR desktop, Super+Page Up and Super+Page Down switch workspaces. If closing the focused window removes its workspace, the next eligible window gets keyboard focus only after it appears on screen. Matching tags share a window across workspaces without duplicating it or moving its home. `cargo xtask workspaces` exercises the same policy without taking a native seat.
+  Applications can finish processing a recent display announcement after unplug, even while the session is locked. Reconnecting the display creates a new output.
+- **S05.2** Only one placement controls client size and scale. Click a preview to take control without sending the click to the application. Transfers wait for an active grab to finish.
+- **S05.3** Super+Space switches between scrolling columns and master-stack. Each layout remembers its own ordering and sizes. Floating, maximizing and fullscreen preserve the layout to restore on return.
+- **S05.4** The last committed image stays fitted while the client resizes. Pointer coordinates follow the displayed image, including after a scale or rotation change without a new buffer. Popups stay with the controlling placement.
 
 ## [S04](docs/TODO.md#s04) - HDR, effects and SDR capture
 
@@ -28,7 +73,9 @@ Changes are grouped by [delivery stage](docs/TODO.md) and use the same item IDs 
 
 ### Unreleased
 
-- **S02.1** Added `yambaru --native` for SDR output through libseat and DRM. `yam snapshot` reports the active connector, mode and last completed flip. Verified 2880x1920 at 120 Hz on the Framework Laptop 13 Pro with Intel `xe`. The optional Linux [native smoke test](README.md#optional-native-smoke-test-linux) discovers the display and driver and returns to the desktop after each trial. Arm it from a console login or authorize one temporary service. Repeated runs and stopping need no sudo. A concurrent trial still gets `busy`, but the next trial can start as soon as the last result arrives. The NixOS guest check covers display-only machines, repeated trials and caller disconnects without switching the host desktop.
+- **S02.1** Added `yambaru --native` for SDR output through libseat and DRM. `yam snapshot` reports the active connector, mode and last completed flip. The optional Linux native smoke test discovers the display and driver. After arming, use `run` once or `verify` for two trials with a desktop return after each. A failed first trial cancels the pair. Timeouts now distinguish a missing or stale flip, missing client focus and a pending tap setting, including whether the pad has applied it. Controllers predating `verify` refuse it without switching VTs. The runner stays armed without an idle timeout. Running and stopping need no sudo. On the Framework Laptop 13 Pro with Intel `xe`, an initial tap-off timeout was followed by two successful pairs at 2880x1920, 120 Hz. All four trials returned to niri without another login. The NixOS guest checks both touchpad and display-only operation, concurrent requests and caller disconnects.
+  Select `arm --desktop` to check a focused workspace as well as scanout. Use `desktop-verify` to require desktop evidence in both trials. Basic and older runners refuse it without switching VTs. Plain `verify` still works in either mode.
+  On the Framework Laptop 13 Pro, both desktop trials with `--require-pad` kept `foot` focused across tap-setting reloads and returned to the original niri login. This verifies the temporary test profile, not physical gestures.
 - **S02.2** Added native three-finger drag, pointer selection, serial-checked window moves and file URI transfers between clients. Set tap and drag independently in `--config PATH`. Send SIGHUP to reload. Changes wait for the current grab to finish. On the Framework, native drag stayed enabled as tapping switched off and back on. `arm --require-pad` now accepts a pad that appears after the first flip but before the startup deadline. If no pad appears, the trial fails with that flag and reports a skipped touchpad check without it.
 - **S02.3** Added a VM comparison against stock libinput for fast starts, lift and recontact. On an internal pad with tapping enabled, the patched library presses the left button and delivers any pending motion in the decision frame. Four-finger gestures remain separate.
 - **S02.4** Pointing and three-finger dragging now use the same per-pad acceleration. `yam snapshot` reports the effective speed, X-axis resolution and calibration source. The Framework's internal pad supplied 24 units/mm. An explicit resolution overrides the device value; unavailable calibration falls back to libinput.
