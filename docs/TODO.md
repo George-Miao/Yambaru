@@ -1,9 +1,5 @@
 # Yambaru delivery checklist
 
-> Reviewed preview: `impl/framework-pair-verified` (`1ad7f4f`). The code on `main` is older. For matching instructions, use `git show impl/framework-pair-verified:README.md`.
-
-**In progress:** S06.2, S06.3 and S07.1 - move the focused window between workspaces by keyboard and add shortcuts without replacing the defaults. Not yet verified.
-
 The local `docs/HANDOFF.md` defines the requirements and test fixtures. The [changelog](../CHANGELOG.md) records what landed under the same item IDs. Check an item after review, integration and its checks. Keep the stage exit open until its evidence is available, including any required hardware runs.
 
 ## S00
@@ -46,7 +42,7 @@ On the Framework Laptop 13 Pro, the packaged nested session on niri 26.04 displa
 
 With motion pending, the patched library sent the press and movement in the same input frame that started a stock swipe. On fresh contact, libinput reset motion history and movement began on the next eligible sample. Tap-off and external-pad controls matched stock. The guest did not test a physical drop or four-finger navigation.
 
-The optional native smoke test repeats the display and profile checks on Linux in a spare login. On the Framework, use `arm --desktop --require-pad` for the workspace trial, then `yambaru-native-smoke desktop-verify` from the original desktop. A basic or older runner refuses this request without switching VTs. Only the operator can select desktop mode when arming. Machines without a pad can omit `--require-pad`.
+The [optional native smoke test](../README.md#optional-native-smoke-test-linux) repeats the display and profile checks on Linux in a spare login. On the Framework, use `arm --desktop --require-pad` for the workspace trial, then `yambaru-native-smoke desktop-verify` from the original desktop. A basic or older runner refuses this request without switching VTs. Only the operator can select desktop mode when arming. Machines without a pad can omit `--require-pad`.
 
 For basic scanout, use `arm --require-pad`. In either mode, `run` requests one trial and `verify` requests two without requiring desktop mode. Trials run without sudo after arming. Each has a 45-second limit. A successful pair returns to the original desktop twice and leaves the same runner armed. There is no idle timeout.
 
@@ -93,7 +89,7 @@ On Linux 7.3.9, five client presentation receipts matched real flips on two 1280
 - [x] **S04.1** Latch color, intent, alpha and damage with each buffer. Blend premultiplied linear BT.2020 with 203-nit SDR white.
 - [x] **S04.2** Exclude private content before blur, effects and caching. Validate WGSL and map each output and SDR capture separately.
 - [ ] **S04.3** On the Radeon RX 6900 XT, confirm an actual PQ flip and measure the active link independently. Require RGB at 10 or more bits per component, BT.2020, ST 2084 and type 1 metadata. Force a failed transition and verify a fresh SDR frame with restored connector settings.
-- [ ] **Exit** Pass the [S02 physical pad checks](#s02) on the Framework and the mixed display procedure. Start with one PQ display, then add SDR output and SDR capture. Require editor white stable within one output code, distinct highlights below peak and clean fallback and recovery after reconnect.
+- [ ] **Exit** Pass the [S02 physical pad checks](#s02) on the Framework and the [mixed display procedure](../README.md#physical-hdr-and-mixed-displays-pending). Start with one PQ display, then add SDR output and SDR capture. Require editor white stable within one output code, distinct highlights below peak and clean fallback and recovery after reconnect.
 
 `nix develop -c cargo xtask verify S04` and `nix flake check -L` passed. The independent CPU reference encoded 0, 100, 203, 400 and 1,000 nits as PQ10 codes 0, 520, 594, 668 and 769. Lavapipe preserved input codes 0 through 769 within one code. Before mapping, its half-opaque SDR white over black was within 0.1 nit of 101.5 nits.
 
@@ -103,7 +99,7 @@ The complete atomic request passed simulated TEST_ONLY and commit checks. Inject
 
 ## S05
 
-**Window membership and placement** | Available in the opt-in SDR desktop. [Gate A](#s04) remains open. | Policy
+**Window membership and placement** | Available in the opt-in [SDR desktop](../README.md#sdr-desktop-quickstart). [Gate A](#s04) remains open. | Policy
 
 - [x] **S05.1** Combine homes and tags without duplicates. Preserve placements, empty tails and output affinity across hotplug.
 - [x] **S05.2** Assign one visible controller, fit previews and defer transfers during grabs.
@@ -135,11 +131,11 @@ The keyboard checks switch between US and German layouts, reload with AltGr latc
 
 `nix build -L .#checks.x86_64-linux.yambaru-navigation-vm` uses a virtual touchpad and confirmed VKMS frames. Canceling a swipe kept the original workspace. Lifting after a second swipe switched once. A three-finger drag transferred one file URI without another switch. Both client pairs received two-finger pinches, but not the four-finger gestures or Escape used to close overview. These are guest results, not [physical touchpad qualification](#s02).
 
-`nix build -L .#checks.x86_64-linux.yambaru-devices-vm` checks input settings on Linux. With typing suppression enabled, typing on the internal keyboard stopped touchpad motion. Typing on USB did not. The guest verified button reversal, wheel direction across reload, lid and tablet changes, and external input during tablet mode. Switching tablet mode off restored the internal keyboard and touchpad. Removing the active switch instead restored the pad. In that case the guest verified the keyboard after reconnecting it, not automatic keyboard recovery.
+`nix build -L .#checks.x86_64-linux.yambaru-devices-vm` checks [input settings](../README.md#input-settings-in-the-devices-guest) on Linux. With typing suppression enabled, typing on the internal keyboard stopped touchpad motion. Typing on USB did not. The guest verified button reversal, wheel direction across reload, lid and tablet changes, and external input during tablet mode. Switching tablet mode off restored the internal keyboard and touchpad. Removing the active switch instead restored the pad. In that case the guest verified the keyboard after reconnecting it, not automatic keyboard recovery.
 
 With one or two keyboards holding the same shortcut, unplugging its original keyboard canceled the action and balanced the keys sent to the client. A normal release switched layouts while idle and before a following key in the same report. The check waits for `yam snapshot` to show fewer keyboard sources and `settled: true`, then checks the client's event order. This tests disconnects visible by the time the shortcut runs. Linux can report a key release before reporting removal.
 
-The window scene lab uses the last displayed frame for clicks, even during a resize. A click through a rounded corner reached the window underneath. Menus stayed usable beyond their parent. A client that delayed a resize on one output did not stall animation on the other. The waiting output resumed on a new buffer or fitted the old one at its deadline.
+The [window scene lab](../README.md#window-scene-lab) uses the last displayed frame for clicks, even during a resize. A click through a rounded corner reached the window underneath. Menus stayed usable beyond their parent. A client that delayed a resize on one output did not stall animation on the other. The waiting output resumed on a new buffer or fitted the old one at its deadline.
 
 `nix build -L .#checks.x86_64-linux.yambaru-color` checks the scene on software Vulkan with SDR and PQ targets. It compares partial updates around moving windows and a blurred panel with a full redraw. The tests check that effects see only the permitted backdrop and that a rejected frame cannot move the input region.
 
@@ -155,39 +151,39 @@ The window scene lab uses the last displayed frame for clicks, even during a res
 - [ ] **S07.4** Authorize privileged protocols and keep all outputs covered through hotplug and locker failure.
 - [ ] **Exit** Exercise login, rollback, reload under grab, slow subscribers, lock and recovery, hotplug and resume. Run the native demo.
 
-**S07.1** The desktop profile accepts startup programs and configurable shortcuts as literal argument lists. The private Wayland checks cover close requests, inhibited shortcuts, switching layouts, launching on an empty workspace and reloading during a held key. A release keeps its original command but loses permission to run if its input source is revoked.
+**S07.1** The [desktop profile](../README.md#sdr-desktop-quickstart) accepts startup programs and configurable shortcuts as literal argument lists. The private Wayland checks cover close requests, inhibited shortcuts, switching layouts, launching on an empty workspace and reloading during a held key. A release keeps its original command but loses permission to run if its input source is revoked.
 
-Profiles can include other files. Later files override earlier files and local settings take precedence. Invalid changes, include cycles and changes to output scale reject the entire reload. The session checks exercise a 150% display and rollback after a broken include.
+Profiles can [include other files](../README.md#optional-wayland-login). Later files override earlier files and local settings take precedence. Invalid changes, include cycles and changes to output scale reject the entire reload. The session checks exercise a 150% display and rollback after a broken include.
 
-Before trying a login, check the desktop settings with `yambaru --check-config PATH` from the package you plan to use. The standard Nix package supports X11 but rejects monitor sharing. A build without XWayland support rejects `desktop.xwayland = true`. The check reads the profile and its includes without opening a display or running startup commands. `yambaru-session` checks a generated Home Manager profile before and after a missing include becomes available. A valid startup profile can still contain changes that require a restart.
+Before trying a login, [check the desktop settings](../README.md#check-desktop-settings) with `yambaru --check-config PATH` from the package you plan to use. The standard Nix package supports X11 but rejects monitor sharing. A build without XWayland support rejects `desktop.xwayland = true`. The check reads the profile and its includes without opening a display or running startup commands. `yambaru-session` checks a generated Home Manager profile before and after a missing include becomes available. A valid startup profile can still contain changes that require a restart.
 
-A desktop started with a profile can opt in to `yam reload` with `desktop.ipc_reload = true`. The session guest checks that the command is unavailable without a profile or opt-in, that a valid include updates the very next settings snapshot and that a bad include or a startup-only change leaves the last working settings in place. A `cancelled` result does not confirm rollback. `SIGHUP` works independently.
+A desktop started with a profile can opt in to [`yam reload`](../README.md#reload-desktop-settings) with `desktop.ipc_reload = true`. The session guest checks that the command is unavailable without a profile or opt-in, that a valid include updates the very next settings snapshot and that a bad include or a startup-only change leaves the last working settings in place. A `cancelled` result does not confirm rollback. `SIGHUP` works independently.
 
-Initial window placement matches the exact application ID when an independent window first maps. A rule can choose a display, request a fresh workspace or start the window floating. Existing windows stay where the user put them. The session guest checks that an accepted reload applies to the next window and a rejected update keeps the last working rules.
+[Initial window placement](../README.md#initial-window-placement) matches the exact application ID when an independent window first maps. A rule can choose a display, request a fresh workspace or start the window floating. Existing windows stay where the user put them. The session guest checks that an accepted reload applies to the next window and a rejected update keeps the last working rules.
 
-The SDR desktop can reload protected application IDs for windows that are already open. A rejected update keeps the old protection. The session guest checks that `yam snapshot` omits the focused window's initial placement while it is protected and shows it again after `private_apps = []`.
+The SDR desktop can reload [protected application IDs](../README.md#output-color-and-protected-windows) for windows that are already open. A rejected update keeps the old protection. The session guest checks that `yam snapshot` omits the focused window's initial placement while it is protected and shows it again after `private_apps = []`.
 
 **S07.2** `nix build -L .#checks.x86_64-linux.yambaru-desktop-vm` exercises the normal package on VKMS as a regular user. It checks that a startup terminal opens once across VT changes and hotplug, a rejected reload keeps the working shortcut, and a failed launch doesn't prevent the next one. It also exercises navigation, three-finger drag and clean exit with a live terminal.
 
 `yambaru-session` checks the opt-in NixOS entry and typed user settings. `yambaru-session-vm` starts the installed entry as a regular user with and without a profile. Neither check activates Home Manager or changes the Framework login.
 
-The NixOS monitor sharing option selects a separate package and a ScreenCast backend for Yambaru. It requires D-Bus, desktop portals, WirePlumber and a PipeWire server running version 1.6 or later. The session profile must opt in separately and keep a stop shortcut available in every keyboard layout.
+The NixOS [monitor sharing option](../README.md#optional-monitor-sharing) selects a separate package and a ScreenCast backend for Yambaru. It requires D-Bus, desktop portals, WirePlumber and a PipeWire server running version 1.6 or later. The session profile must opt in separately and keep a stop shortcut available in every keyboard layout.
 
-Desktop status separates the ordered workspace list from what each output actually displayed. `yam desktop --watch` sends complete snapshots, so a slow reader can skip intermediate revisions. `yam waybar` formats the confirmed view for a custom module.
+[Desktop status](../README.md#desktop-status-and-waybar) separates the ordered workspace list from what each output actually displayed. `yam desktop --watch` sends complete snapshots, so a slow reader can skip intermediate revisions. `yam waybar` formats the confirmed view for a custom module.
 
 **S07.3** `nix develop -c cargo xtask desktop` exercises clipboard and primary selection between Wayland clients, loss of focus, and negotiation of client-side decorations. These checks do not grant background access to selections.
 
 `yambaru-apps-vm` opens a local page in Firefox and checks the exact UTF-8 text pasted into foot on another workspace. After foot closes, Firefox must regain keyboard focus on its original workspace. Both status feeds follow the switch back and the removal of each workspace as its last window closes.
 
-Trusted panels and notifications are opt-in. `cargo xtask layer` checks reserved space, popup grabs, keyboard handoff and lock isolation. A click on a panel must not select an overview card underneath it. A menu dismissed while locked must not reappear on unlock. `yambaru-shell-vm` runs Waybar and mako, changes the layout, dismisses a notification by clicking it and checks that foot regains its space when the panel closes.
+[Trusted panels and notifications](../README.md#trusted-panels-and-notifications) are opt-in. `cargo xtask layer` checks reserved space, popup grabs, keyboard handoff and lock isolation. A click on a panel must not select an overview card underneath it. A menu dismissed while locked must not reappear on unlock. `yambaru-shell-vm` runs Waybar and mako, changes the layout, dismisses a notification by clicking it and checks that foot regains its space when the panel closes.
 
 `cargo xtask idle` exercises idle notification and inhibition. An inhibitor must belong to visible content to postpone the optional idle lock.
 
-**S07.4** The session lock needs a working swaylock PAM service. `cargo xtask lock` checks private locker admission, opaque coverage and input isolation. An ordinary application must stay connected when it processes a display announcement after a quick unplug and replug under lock. While locked, only a confirmed lock surface can receive keys. A black screen is not evidence that authentication is ready. While locked, both live status feeds must clear. Recovery must show the current workspace, not the view cached before locking. After a display reconnects, unlock and type without clicking. The same window must receive the input if it is still in control. Closing it while locked must not send keys to its neighbor.
+**S07.4** The [session lock](../README.md#session-lock) needs a working swaylock PAM service. `cargo xtask lock` checks private locker admission, opaque coverage and input isolation. An ordinary application must stay connected when it processes a display announcement after a quick unplug and replug under lock. While locked, only a confirmed lock surface can receive keys. A black screen is not evidence that authentication is ready. While locked, both live status feeds must clear. Recovery must show the current workspace, not the view cached before locking. After a display reconnects, unlock and type without clicking. The same window must receive the input if it is still in control. Closing it while locked must not send keys to its neighbor.
 
 `yambaru-lock-vm` exercises manual and idle locking, loss and return of a display, locker replacement and authenticated unlock in a disposable login. Check lock coverage and recovery on the physical Framework before relying on it. Do not assume suspend triggers locking.
 
-`yam lock` waits for an opaque cover on every current display. Before relying on the optional hook, check that logind granted swayidle a sleep delay inhibitor. `yambaru-sleep-vm` checks this grant, a logind lock request and a second command while locked. It does not put the machine to sleep. A failed hook or an expired delay can leave a laptop unlocked on resume.
+[`yam lock`](../README.md#lock-command-and-optional-sleep-hook) waits for an opaque cover on every current display. Before relying on the optional hook, check that logind granted swayidle a sleep delay inhibitor. `yambaru-sleep-vm` checks this grant, a logind lock request and a second command while locked. It does not put the machine to sleep. A failed hook or an expired delay can leave a laptop unlocked on resume.
 
 ## S08
 
@@ -207,9 +203,9 @@ Trusted panels and notifications are opt-in. `cargo xtask layer` checks reserved
 - [ ] **S09.3** Authorize virtual devices and shortcuts separately, restrict targets and release held inputs on loss of access.
 - [ ] **Exit** Test XWayland association, mixed scales and restart, then share, switch and revoke a tagged window through OBS or a browser.
 
-**S09.1** The optional X11 bridge starts on demand for ordinary desktop applications. `yambaru-x11-vm` exercises native and X11 applications at 150%, selection transfer and bridge restart in a disposable login. This does not qualify mixed-scale displays, both association orders, menus or drag and drop.
+**S09.1** The [optional X11 bridge](../README.md#optional-x11-applications) starts on demand for ordinary desktop applications. `yambaru-x11-vm` exercises native and X11 applications at 150%, selection transfer and bridge restart in a disposable login. This does not qualify mixed-scale displays, both association orders, menus or drag and drop.
 
-**S09.2** Monitor sharing requires approval for each new stream. `cargo xtask cast` checks client isolation and protected content. `yambaru-cast-vm` exercises cancellation, approval, PipeWire video, pause and resume on the same connection, disconnect, manual stop and locking in a disposable login.
+**S09.2** [Monitor sharing](../README.md#optional-monitor-sharing) requires approval for each new stream. `cargo xtask cast` checks client isolation and protected content. `yambaru-cast-vm` exercises cancellation, approval, PipeWire video, pause and resume on the same connection, disconnect, manual stop and locking in a disposable login.
 
 Changing which applications are protected cancels both pending prompts and active streams. Check that the next share needs fresh approval and uses the new policy. Reordering the same IDs or repeating them must not interrupt a stream. Window selection, switching sources within a stream and the tagged-window demo remain open.
 
@@ -241,7 +237,7 @@ Each measured frame had a GPU sample. Times are p50/p99 in microseconds. Misses 
 
 Keep rendering on the session thread. The misses include software rendering and validation overhead. They do not establish that CPU rendering or driver stalls delayed input. Repeat on the same physical setup before deciding whether to trial a render thread. Neither the refresh rates nor PQ output here qualify a physical display.
 
-**Background callbacks.** Hidden windows stay paused unless the window scene lab lists their exact app ID at 1 to 30 fps. In the VKMS guest a rejected 31 fps reload retained 5 fps (201 and 201 ms between callbacks). A valid reload applied 2 fps (502 and 503 ms). Both runs kept the same callback clock across hide and reveal. The hidden commits received no presentation feedback claiming they were on screen. The last commit was presented on return.
+**Background callbacks.** Hidden windows stay paused unless the [window scene lab](../README.md#hidden-window-callbacks) lists their exact app ID at 1 to 30 fps. In the VKMS guest a rejected 31 fps reload retained 5 fps (201 and 201 ms between callbacks). A valid reload applied 2 fps (502 and 503 ms). Both runs kept the same callback clock across hide and reveal. The hidden commits received no presentation feedback claiming they were on screen. The last commit was presented on return.
 
 ## S11
 

@@ -6,6 +6,486 @@ libinput. Automated checks use VKMS. The optional native smoke test uses a
 physical display.
 See [milestones](docs/TODO.md) and the [changelog](CHANGELOG.md).
 
+## SDR desktop quickstart
+
+**Keep niri as your normal session.** Try Yambaru from a spare active
+text login, not inside another desktop. This test leaves a shell behind
+the compositor. Do not rely on it as a [locked login](#session-lock).
+Save your work and keep a second login open for recovery, for example over
+SSH. Don't rely on a VT shortcut to get out. Physical gestures and HDR
+are not qualified for this desktop.
+
+Launching programs from the desktop, including via autostart and keyboard
+shortcuts, requires Linux 5.11 or later or a kernel with `CLOSE_RANGE_CLOEXEC`
+support.
+
+From the checkout on [x86_64 Linux with Nix](#build-and-check), run as
+your normal user with libseat access, a connected DRM display and a private
+`XDG_RUNTIME_DIR` (mode `0700`):
+
+```sh
+nix build .#yambaru
+./result/bin/yambaru --native --desktop --socket yambaru-0
+```
+
+The package provides foot and workspace labels. Nothing launches by default.
+Press **Super + Return** to open a terminal. **Super + Q** asks the focused
+window to close; **Super + Shift + Q** exits the compositor. If necessary,
+use `ps -u "$USER" -o pid,tty,args` from your second login to identify this
+exact command and tty, then `kill -TERM PID` with its numeric process ID.
+
+- **Super + Page Up / Page Down** goes to the previous or next workspace
+  on the active output. Open a terminal on the empty last workspace to
+  create another. [Initial window placement](#initial-window-placement)
+  can choose a workspace for an app automatically.
+- **Super + Space** switches between scrolling columns and master-stack.
+  **Super + arrow** focuses a neighbor. **Super + O** opens the overview.
+  See [workspace controls](#workspace-lab-controls) for drag and resize.
+
+To start foot once when the display is ready, save this as `desktop.toml`
+and append `--config desktop.toml` to the launch command. Use only a
+configuration you trust: it can run programs as your user. The keyboard
+example changes **Super + Return** to launch on release and keeps the exit
+shortcut. **Explicit bindings replace all defaults**, including navigation
+and **Super + L**.
+Omit both binding tables to keep the defaults, or set `bindings = []` under
+`[keyboard]` to clear them.
+
+```toml
+version = 1
+
+[desktop]
+autostart = [["foot"]]
+
+[[keyboard.bindings]]
+code = 28
+modifiers = ["super"]
+trigger = "release"
+action = "spawn"
+command = ["foot"]
+
+[[keyboard.bindings]]
+code = 16
+modifiers = ["super", "shift"]
+action = "quit"
+```
+
+Each command is a program and literal arguments, not a shell command.
+To reload, replace the file and send `kill -HUP PID`. An invalid update
+leaves the old settings in place. A held key keeps its original release
+action across reload. Autostart changes take effect on the next launch.
+For confirmation, [enable `yam reload`](#reload-desktop-settings) at startup.
+
+`--desktop` requires `--native` and uses SDR only. It accepts [window style,
+motion and hidden callbacks](#window-scene-lab), not `auto` or `hdr` output
+modes, `scene.effect` or window hooks. The test input method and virtual
+input controls are not part of the desktop. Plain
+[`--native`](#native-input-and-display) still starts the basic session
+without desktop shortcuts or autostart.
+
+### Check desktop settings
+
+Before trying a login, check the `desktop.toml` example above from the
+checkout after `nix build .#yambaru`:
+
+```sh
+./result/bin/yambaru --check-config desktop.toml
+```
+
+`yambaru --check-config PATH` checks version 1 SDR desktop startup settings
+offline. Give one explicit path and no other options. It resolves relative
+includes from the file that lists them, without searching for a default
+profile, accessing a session or launching configured commands.
+
+Check your profile with the same `yambaru` binary you use at login.
+[X11](#optional-x11-applications) requires a fixed `xwayland-satellite`
+path built into the binary, as in the shipped Nix package.
+[Monitor sharing](#optional-monitor-sharing) requires the optional
+portal-enabled build. The check neither probes installed tool or daemon
+paths nor starts those programs.
+
+Success prints `SDR desktop settings checked` and exits 0. A file or
+settings error exits 1; incorrect usage exits 2. Success does not verify
+hardware, PAM or program availability, or mean that a running session
+can reload startup-only settings.
+
+### Reload desktop settings
+
+`yam reload` is off by default. **Any same-user client with access to
+the IPC socket can trigger it once enabled**, including sandboxed status
+readers or clients from another login. Callers cannot supply a file,
+settings or commands.
+
+For example, add `ipc_reload = true` under `[desktop]` in the trusted
+`config.toml` from [Optional Wayland login](#optional-wayland-login).
+Append `--config config.toml` to the quickstart launch command. Then change
+`repeat_rate_hz` in `base.toml` from 31 to 37. From the checkout in the
+active, unlocked desktop, run:
+
+```sh
+./result/bin/yam reload
+./result/bin/yam snapshot
+```
+
+- Exit 0 and JSON type `reloaded` confirm the session accepted the update
+  from its startup file and includes. Input and display changes can take
+  effect later. With no keys held, check `native.keyboard.repeat_rate_hz`.
+- Exit 1 with `"error":"rejected"` means the previous settings remain.
+  Changing `ipc_reload` itself requires a restart. Busy or unavailable
+  means the request could not proceed.
+- Exit 1 with `"error":"cancelled"`, a timeout or a lost reply leaves the
+  outcome **unconfirmed**. The settings may already have taken effect.
+  `yam` allows five seconds in total and never retries or sends SIGHUP.
+  SIGHUP still works independently of this opt-in.
+
+## Initial window placement
+
+Try this standalone `--desktop` profile to start foot on a preferred
+output. From the checkout in the running Yambaru login, run
+`./result/bin/yam snapshot` and replace `Virtual-1` with a listed connector.
+Use `yam snapshot` only if the matching package is on `PATH`.
+
+```toml
+version = 1
+
+[desktop]
+autostart = [["foot", "--app-id=placed"]]
+
+[[desktop.rules]]
+app_id = "placed"
+output = "Virtual-1"
+```
+
+Match up to 64 distinct, case-sensitive app IDs. These are client-supplied
+strings, not authenticated identities. Give each rule at least one effect:
+
+- `output` selects an exact connector's displayed workspace. If unavailable,
+  ordinary output selection applies, with no retry on reconnect.
+- `workspace = "new"` uses that output's last empty workspace, reusing an
+  empty current workspace. Without `output`, use the ordinary output.
+- `floating = true` opens the window floating within the work area.
+
+Yambaru checks each independent window once, when its first buffer takes
+effect, not at initial configure. A missing or unmatched ID keeps ordinary
+placement. Changing the ID or title never retries the match. Dialogs and
+popups follow their parent. An accepted SIGHUP changes only future matches.
+Rules default to off. A list replaces inherited rules; `rules = []` under
+`[desktop]` clears them. Home Manager uses the same fields in
+`settings.desktop.rules`.
+
+Yambaru can follow a new workspace only on the same active output while
+focus is still current and no lock, grab, modal or other interaction blocks
+navigation. Otherwise the displayed workspace stays put; navigate there
+yourself.
+
+Run `./result/bin/yam snapshot` in the same login to check the result.
+Only for a confirmed, focused, matched ordinary window on the active seat
+can it show `native.seat.initial_placement`: `output` (`default`,
+`matched` or `unavailable`), `workspace` (`current`, `reused_empty` or
+`new`) and `floating` (boolean). It omits protected windows and selector
+identities. This records initial placement, not a successful switch or the
+current layout.
+
+## Optional Wayland login
+
+Keep niri as the default and follow the [desktop safety and recovery
+advice](#sdr-desktop-quickstart). The optional
+`yambaru-session` package contains `share/wayland-sessions/yambaru.desktop`
+and its launcher, `bin/yambaru-session`. Selecting **Yambaru** starts
+`yambaru --native --desktop` as the login user. Building it with
+`nix build .#yambaru-session` does not register a session.
+
+With this flake available as `inputs.yambaru`:
+
+- **NixOS:** import `inputs.yambaru.nixosModules.yambaru` and set
+  `programs.yambaru.enable = true;` to add the entry to an existing display
+  manager and configure PAM for swaylock. This does not change the default
+  session or enable automatic login.
+- **Home Manager:** import `inputs.yambaru.homeManagerModules.yambaru` and
+  set `wayland.windowManager.yambaru.enable = true;`. This adds the packages
+  for your user, not a system login entry. Under the same option prefix, set
+  `package = null;` to use the system installation. `settings` generates
+  `yambaru/config.toml`; leave it unset to manage the file yourself.
+
+The launcher looks for `yambaru/config.toml` under an absolute
+`$XDG_CONFIG_HOME`, otherwise under `$HOME/.config`. It uses **one** path:
+a missing file starts with defaults, while an unreadable or invalid file
+stops startup. [Check desktop settings](#check-desktop-settings) before
+logging in. The direct tty command above reads a file only with `--config`.
+**Only send SIGHUP if the session started with a config file.** Otherwise
+restart to pick up a new file.
+
+For example, put these two files side by side. In `config.toml`, replace
+`Virtual-1` with the exact connector name from `yam snapshot`:
+
+```toml
+version = 1
+include = ["base.toml"]
+
+[outputs."Virtual-1"]
+mode = "sdr"
+scale = 1.5
+
+[keyboard]
+repeat_delay_ms = 325
+```
+
+In `base.toml`:
+
+```toml
+version = 1
+
+[keyboard]
+repeat_rate_hz = 31
+```
+
+Only `--desktop` accepts `scale`. It defaults to 1 and ranges from 1 to 3
+in steps of 1/120. Changing output settings, including scale, on reload
+rejects the entire update. Restart the session instead.
+
+Each file needs `version = 1`. Include paths are absolute or relative to
+the file that lists them, without shell or wildcard expansion. Tables merge
+recursively in list order, then the including file takes precedence. Later
+arrays replace earlier ones, including bindings. A table cannot replace a
+non-table or vice versa. The limits are 64 KiB per regular file, 256 KiB
+total, eight levels including the root and 32 file visits including repeats.
+Missing includes, cycles, invalid settings or files changed during loading
+reject the whole update. A rejected reload keeps the previous settings.
+
+## Optional X11 applications
+
+X11 support is off by default. For rootless X11 windows alongside Wayland
+apps, set `xwayland = true` under `[desktop]` in a version 1
+[login profile](#optional-wayland-login). Set it to `false` to override
+an included setting. Restart the session to change this option; changing
+it on reload rejects the whole update.
+
+The Nix package supplies `xwayland-satellite` and Xwayland. The system
+must already provide `/tmp/.X11-unix` owned by `root:root` with mode
+`1777`. Yambaru also needs access to its own `/proc/self/fd` via procfs
+to create the X11 socket in that directory. Without this access or a free
+local display, X11-enabled startup fails rather than placing the socket
+elsewhere.
+
+Launch X11 apps through `autostart`, a `spawn` shortcut or a terminal
+started that way. Only ordinary commands inherit the session's X display
+and authorization, not `shell` clients or the locker. Yambaru does not
+update systemd or D-Bus activation environments. **X11 clients share one
+X server and are not isolated from each other.**
+
+The bridge starts on demand while the desktop is active and unlocked.
+If it exits, new connections can restart it, but existing X11 apps may
+need relaunching. For source builds, set `YAMBARU_XWAYLAND_SATELLITE`
+at compile time to the absolute path of a trusted executable that can
+find Xwayland. Use a build with the standalone logger even with `-listenfd`,
+not the integrated syslog logger. There is no runtime `PATH` fallback for
+the bridge.
+
+## Session lock
+
+**Manual and idle locking require Linux 5.11 or later or a kernel with
+`CLOSE_RANGE_CLOEXEC` support.** Without it, Yambaru can cover the displays
+but every attempt to start swaylock fails. If no compatible locker can
+start, you may have to end the session and lose unsaved work.
+
+**Before using manual or idle locking**, make sure the login account can
+authenticate through the system's `swaylock` PAM service. The Nix package
+provides a pinned swaylock, but neither building it nor enabling Home
+Manager sets up PAM. The [NixOS module](#optional-wayland-login) does.
+A source build without a fixed `YAMBARU_LOCKER` path at compile time looks
+for swaylock in `/run/current-system/sw/bin`, then `/usr/bin` if missing.
+It never searches `PATH`.
+
+Use a trusted login that ends when the compositor exits, not one that
+returns to an open shell. Physical suspend, VT switching and everyday DRM
+use still need hardware testing. Yambaru does not lock on suspend by default.
+
+- On `--native --desktop`, **Super + L** locks on press, even when an app
+  inhibits shortcuts. Holding the keys does not repeat the request. With
+  custom bindings, add a `[[keyboard.bindings]]` entry with `code = 38`,
+  `modifiers = ["super"]` and `action = "lock"`. Use no command, release
+  trigger or cooldown.
+- Automatic locking is off by default. For five minutes of inactivity, set
+  `idle_lock_seconds = 300` under `[desktop]`. Use an integer from 1 to
+  86400, or omit the setting to disable it. Changes apply on a successful
+  reload. A visible app's idle inhibitor can postpone automatic locking.
+
+Yambaru blocks application input and waits for every connected display to
+show an opaque cover before acknowledging the lock. Only swaylock on its
+private connection can unlock. If it fails to start or exits unexpectedly,
+the desktop stays covered and Yambaru retries with increasing delays.
+A black screen alone does **not** mean the locker is ready. After swaylock
+authenticates and requests unlock, input returns only after the desktop
+has been redrawn. Release keys held across the transition before using them
+again.
+
+### Lock command and optional sleep hook
+
+From the same `--native --desktop` login, `yam lock` requests the same
+protection as **Super + L** over the [session socket](#run-a-session).
+It exits 0 only after printing a matching JSON reply with `"type":"locked"`
+and the session `epoch`. This confirms an opaque cover on every current
+display with the seat active, not a ready password prompt or successful
+authentication. Repeating the request does not restart the locker.
+There is no `yam` unlock command.
+
+The compositor waits up to four seconds for coverage; the command allows
+five seconds overall. A nonzero exit means coverage was not confirmed.
+Failure or disconnection does not undo a lock already requested.
+
+To handle logind's lock requests and request a lock before sleep, use
+swayidle with logind support. With `swayidle`, `sh` and `yam` on a trusted
+login `PATH`, add this entry to the ordinary `[desktop]` autostart list,
+not `shell`. Keep any other entries in the same list.
+
+```toml
+autostart = [
+  ["swayidle", "-C", "/dev/null", "-w",
+   "before-sleep", "yam lock", "lock", "yam lock"],
+]
+```
+
+This starts on the next login without loading other swayidle settings.
+Check that swayidle is associated with the intended logind session and
+that `yam` targets that login's socket. Swayidle runs the two fixed hook
+commands through `sh`; it has no unlock hook here.
+
+Logind must allow your login to take a sleep delay inhibitor. On minimal
+NixOS this may require `security.polkit.enable = true;`. Starting swayidle
+is not confirmation. Before relying on the hook, verify that
+`systemd-inhibit --list` shows your swayidle process with `WHAT` set to
+`sleep` and `MODE` set to `delay`.
+
+**Logind's sleep delay is finite.** With `-w`, swayidle 1.9.1 waits for
+the command to exit, not for success or authentication. It releases the
+delay inhibitor even on failure. If the hook fails or the delay expires,
+sleep can proceed without protection. Do not rely on this hook alone for
+a locked screen on resume.
+
+## Optional monitor sharing
+
+Sharing is off by default. Use a fresh [Yambaru login](#optional-wayland-login)
+on Linux 5.11 or later with pidfd support. A competing desktop portal on
+the session bus can prevent sharing. Yambaru does not replace it or change
+the bus activation environment.
+
+Sharing requires a PipeWire server version 1.6 or newer. Each stream
+allows only one attached receiver at a time, even while paused. If the
+server cannot confirm exclusive access, sharing is unavailable.
+
+1. In the NixOS module, set `programs.yambaru.enable = true;` and
+   `programs.yambaru.portals.enable = true;`. This selects the portal
+   build for Yambaru only. It requires `xdg.portal.enable`,
+   `services.dbus.enable`, `services.pipewire.enable` and
+   `services.pipewire.wireplumber.enable` to be enabled separately.
+2. Set `screencast = true` under `[desktop]` in your version 1 profile.
+   With Home Manager, use `package = null;` and
+   `settings.desktop.screencast = true;` under `wayland.windowManager.yambaru`.
+   The stock package rejects this opt-in. Restart to change it.
+3. If replacing the default shortcuts, include a `[[keyboard.bindings]]`
+   entry with `code = 31`, `modifiers = ["super", "shift"]` and
+   `action = "stop-sharing"`. Every layout needs a reachable stop key
+   that acts on press without a command or cooldown.
+
+When an app requests XDG ScreenCast, choose a connector in **Share a
+monitor** and press **Share**. Nothing is preselected. **Escape** cancels.
+A red border appears on the selected monitor before the first frame is
+sent. The stop key (default **Super + Shift + S**) cancels a prompt or
+stops the stream even if an app inhibits shortcuts.
+Locking, leaving the active seat or changing displays, modes or scale also
+cancels pending and active requests.
+
+**Pausing in the app is not Stop Sharing.** The same connected stream can
+resume without asking again. Use the Stop Sharing shortcut to end it.
+Reconnecting after the stream ends requires fresh approval.
+
+One monitor streams over PipeWire at up to 15 fps in SDR. **New windows
+can appear in the stream.** Only ordinary top-level windows without a
+parent and their permitted content are eligible. The cursor appears only
+if requested and permitted. The stream excludes
+[private apps](#output-color-and-protected-windows), transient windows,
+popups, shell panels and notifications, input methods, drag icons, workspace
+strips, previews, indicators and the lock screen. This cannot hide content
+drawn inside a shared window. App IDs are not proof of identity. There is
+no window selection or remote control.
+
+## Desktop status and Waybar
+
+In a `--native --desktop` session, use `yam desktop` for one JSON snapshot
+or `yam desktop --watch` for the current snapshot followed by changes.
+After `nix build .#yambaru`, run `./result/bin/yam desktop` or `./result/bin/yam desktop --watch` from the checkout unless `yam` is on `PATH`.
+Each line with `"type":"desktop"` replaces the entire `state`, even if
+`revision` skips ahead. Revisions are separate from `yam subscribe`.
+Discard state and keys on error, disconnect or a new `epoch`.
+
+`yam desktop` reports no outputs while locked or inactive. Under lock,
+`yam snapshot` still lists outputs but hides workspace and live input
+details. `native.lock` is `covering` or, once all displays are covered and
+the locker has keyboard focus, `ready`. Neither a black screen nor `ready`
+confirms PAM authentication. If locking cancels a snapshot or interrupts
+its transfer, discard stale and partial data and request a fresh snapshot.
+
+On each entry in `state.outputs`,
+`displayed` gives the confirmed workspace, layout and overview, or `null`
+before presentation. The ordered `workspaces` list, subscriptions and tags
+describe policy, not visibility. A placement's `displayed`, `controller` and
+`focused` flags distinguish a visible copy from the one receiving input.
+The stream omits window titles and application IDs.
+
+### Trusted panels and notifications
+
+No panel or notification daemon starts by default. For Waybar and mako,
+make `waybar`, `mako` and `yam` available on the login's trusted `PATH`.
+Here is a minimal [login profile](#optional-wayland-login). In an existing
+profile, add just the `shell` line under `[desktop]`.
+
+```toml
+version = 1
+
+[desktop]
+shell = [["waybar"], ["mako"]]
+```
+
+Use `autostart` for ordinary apps such as foot. Only `shell` gives each
+program a private Wayland connection for layer-shell. **Trust the program
+and its configuration**: it can draw over windows, reserve space and
+request keyboard focus. Run it directly, without forwarding its private
+socket to helpers. Public connections never get this access. Shell clients
+cannot lock the session or capture the screen through this permission.
+The [session lock](#session-lock) hides them and blocks their input.
+
+`shell` takes up to eight literal argument lists, without variable or `~`
+expansion. Prefer absolute executable paths. `autostart` and `shell` run
+once when the desktop is ready. Programs are not restarted on exit or
+reload. List changes apply next login; `shell = []` clears an included list.
+
+Mako needs the same session bus as the apps sending notifications. The
+login passes through `DBUS_SESSION_BUS_ADDRESS`; Yambaru does not start a
+bus, change services or replace an existing notification daemon.
+
+For a minimal Waybar configuration, use `waybar/config` under your XDG
+config directory. The custom module runs `yam waybar`, which reads the
+[same session socket](#run-a-session):
+
+```json
+{
+  "modules-left": ["custom/yambaru"],
+  "custom/yambaru": {
+    "exec": "yam waybar",
+    "return-type": "json"
+  }
+}
+```
+
+Leave out `interval`: the command emits changes without polling. It shows
+the keyboard output's one-based workspace number and layout, with placement
+count, urgency and tags in the tooltip when available. With default bindings,
+**Super + Space** changes the layout and **Super + Page Up / Page Down**
+switches workspaces. To pin a connector,
+use e.g. `yam waybar --output eDP-1`. A missing, ambiguous or not yet
+displayed output clears the module. Disconnect clears it and ends the
+command; restart it to reconnect.
+
 ## Build and check
 
 Use x86_64 Linux with Nix and the `nix-command` and `flakes` experimental
@@ -13,11 +493,59 @@ features enabled. Run these commands from the checkout root. No global Rust or
 libinput installation is needed.
 
 ```sh
-nix develop -c cargo xtask verify S04
+nix develop -c cargo xtask verify S05
 nix build
 ./result/bin/yambaru --probe
 nix flake check -L
 ```
+
+Run the opt-in desktop and input checks separately:
+
+```sh
+nix develop -c cargo xtask navigation
+nix develop -c cargo xtask desktop
+nix develop -c cargo xtask layer
+nix develop -c cargo xtask cast
+nix build -L .#checks.x86_64-linux.yambaru-session
+nix build -L .#checks.x86_64-linux.yambaru-session-vm
+nix build -L .#checks.x86_64-linux.yambaru-apps-vm
+nix build -L .#checks.x86_64-linux.yambaru-lock-vm
+nix build -L .#checks.x86_64-linux.yambaru-sleep-vm
+nix build -L .#checks.x86_64-linux.yambaru-shell-vm
+nix build -L .#checks.x86_64-linux.yambaru-x11-vm
+nix build -L .#checks.x86_64-linux.yambaru-cast-vm
+nix build -L .#checks.x86_64-linux.yambaru-navigation-vm
+nix build -L .#checks.x86_64-linux.yambaru-devices-vm
+nix build -L .#checks.x86_64-linux.yambaru-desktop-vm
+```
+
+`navigation` runs headless XDG clients, including tests for per-window
+keyboard layouts, repeat, shortcut inhibition and text composition. The
+`desktop` check covers clipboard, primary selection and client-side window
+decorations. Use `layer` for headless shell access and work area checks.
+`yambaru-session` checks module options and the session entry;
+`yambaru-session-vm` runs that entry with and without a profile. Use
+`yambaru-apps-vm` to test copying from Firefox to foot across workspaces
+and compare the two status streams, not the panel. Use `yambaru-lock-vm`
+for manual and idle locking, output reconnection, locker restart and PAM
+unlock in a disposable guest. `yambaru-sleep-vm` checks logind's sleep
+delay inhibitor, session lock requests and direct `yam lock` receipts,
+not suspend, wake or authentication. Use `yambaru-shell-vm` to exercise Waybar
+layout updates, panel space and dismissing a mako notification. Use
+`yambaru-x11-vm` for rootless X11 applications alongside native Wayland
+clients. Use `cast` for headless capture permissions and `yambaru-cast-vm`
+for portal approval, PipeWire delivery and revocation. VM checks need KVM.
+The navigation guest exercises four-finger switching
+and three-finger drag. The devices guest checks held keys across reload and
+unplug, pointer settings, typing suppression, and lid and tablet switches.
+The desktop guest runs the normal package with `--native --desktop`.
+All use VKMS and virtual input devices, not the host seat. Only the private
+lab socket gives the test input method access to the focused editor.
+
+`verify S05` runs S04, then checks workspace policy and a private headless
+session with XDG clients. Run just these checks without KVM using
+`nix develop -c cargo xtask workspaces`. These software checks do not
+start a native desktop or test hardware.
 
 `verify S04` runs S03, compares the Vulkan color path against a CPU reference,
 exercises tagged Wayland surfaces and checks protected SDR exports. The VKMS
@@ -35,8 +563,9 @@ run `nix develop -c cargo xtask verify S01` for the non-VM checks.
 a host probe and two identical runs of `tests/traces/pad.trace`). It also runs
 two headless clients with seat input and IPC traffic, two foot terminals under
 a private Weston Pixman host, and the supported WLCS cases. Run just those
-fixtures with `nix develop -c cargo xtask headless` or build the sandboxed
-`nix build -L .#checks.x86_64-linux.yambaru-headless` check.
+fixtures with `nix develop -c cargo xtask headless`. The sandboxed check
+`nix build -L .#checks.x86_64-linux.yambaru-headless` also runs `workspaces`
+and `navigation`.
 
 The package checks its loaded libinput path without the development environment.
 Only Yambaru, the shell and tests use the temporary [three-finger drag change](https://github.com/George-Miao/nix-config/blob/main/unit/sys/niri/macbook-touchpad.patch#L1-L15).
@@ -65,10 +594,195 @@ To test the native smoke runner without switching the host VT, run:
 nix build -L .#checks.x86_64-linux.yambaru-native-smoke
 ```
 
-This guest arms the runner once in a second PAM login for the same user.
-It runs two trials with a virtual touchpad and VKMS, checks that logind
-returns to the original Wayland session after each trial, then stops the
-runner. Virtual scanout does not prove physical display or touchpad behavior.
+The guest exercises both the ordinary and
+[desktop trials](#optional-native-smoke-test-linux) with VKMS and a
+virtual touchpad. It checks that `verify` returns to the
+same Wayland login after each trial. This does not qualify a physical
+display or touchpad.
+
+### Workspace lab controls
+
+The [SDR desktop](#sdr-desktop-quickstart) and the private
+[navigation checks](#build-and-check) share these controls.
+
+`CONTROL` marks the view that accepts input for a window. `VIEW` marks a
+passive view of the same window. An amber `!` signals that a window wants
+attention.
+
+- **Super + O** opens the overview. **Enter** or a click confirms the
+  selection. **Escape** cancels.
+- **Super + arrow** focuses the neighboring window, scrolling it into view
+  if needed.
+- **Super + primary drag** moves a window. Drop it on another workspace's
+  badge to change its home.
+- **Shift + Super + primary drag** shares a window without changing its
+  home. Drop it on a tag the destination workspace subscribes to.
+- **Super + secondary drag** resizes from the nearest adjustable edge or
+  divider.
+- **Super + middle drag** pans the scrolling strip.
+
+During Move or Share, use the wheel over the destination shelf to page
+through extra workspaces or tags. The drag badge names the operation.
+A red border and `NO` prefix mark an invalid target. Release the button
+that started the drag to apply a valid preview, or press **Escape** to cancel.
+
+If the focused app inhibits shortcuts, **Super + Escape** with no other
+modifiers restores them until keyboard focus changes.
+
+### Window scene lab
+
+Run `nix develop -c cargo xtask navigation` for headless window motion and
+input. The [color checks](#color-qualification) cover software Vulkan:
+`yambaru-color` runs pixel comparisons and Wayland clients; `yambaru-export`
+checks hook reloads against SDR exports in a VKMS guest. These are software
+checks, not physical display tests.
+
+On the [SDR desktop](#sdr-desktop-quickstart), use `--config FILE` without
+any lab variables. The following options are **only** for `test-input`
+guests running `yambaru --native --drm-driver vkms --config FILE`. Choose
+one in the guest:
+
+- `YAMBARU_WORKSPACES_VKMS=1` uses Pixman for style and motion, without hooks.
+- `YAMBARU_RENDER_VKMS=1` with `[scene.window]` at startup selects Vulkan
+  workspaces and permits a [window hook](#window-hook). Without the table
+  it starts the original renderer; a reload cannot switch it to workspaces.
+
+This version 1 example shows the defaults for an enabled profile:
+
+```toml
+version = 1
+
+[scene.window]
+radius = 12
+ring = 2
+shadow = 12
+# hook = "/absolute/path/to/window.wgsl"
+
+[scene.window.motion]
+reduced = false
+open_ms = 160
+move_ms = 180
+resize_ms = 200
+close_ms = 140
+settle_ms = 280
+```
+
+`radius`, `ring` width and `shadow` reach are whole logical pixels (0 to
+255). Other `[scene.window]` amounts are in 255ths: `opacity` defaults to
+255 (1 to 255); `inactive_dim`, `preview_dim`, `backdrop_dim` and
+`shadow_alpha` default to 36, 64, 0 and 96 respectively (0 to 255).
+Rings distinguish active, inactive, urgent and preview windows. Input
+follows the displayed window, not its destination, shadow or clipped corners.
+A closing image cannot take input.
+
+Durations are whole milliseconds from 0 to 2000. Zero skips that transition.
+Direct drags track the pointer; `settle_ms` controls the return or landing.
+`reduced = true` skips all transitions but still checks the duration limits.
+
+Replace the config or guest hook and send `kill -HUP "$pid"` to the daemon.
+Omitted fields take defaults. Removing `[scene.window]` and its subtables
+clears the profile without leaving workspaces. Keep the [output settings
+and protected IDs](#output-color-and-protected-windows) unchanged in the
+lab. A rejected reload keeps the previous shader, style and input settings
+together.
+
+#### Hidden window callbacks
+
+By default hidden windows get no background frame callbacks. To let a game
+keep ticking offscreen, add this table to the desktop or guest profile:
+
+```toml
+[scene.window.background_fps]
+"org.example.Game" = 5
+```
+
+Quote the exact, case-sensitive XDG app ID. Use up to 64 IDs, each 1 to 255
+UTF-8 bytes without control characters or surrounding whitespace. Rates must
+be integers from 1 to 30. A successful reload replaces all rules; omit the
+table or leave it empty to disable them. Zero rejects the whole reload.
+
+Here each mapped, independent game window can receive pending frame callbacks
+once every 200 ms while fully hidden, with no catch-up after delays. Views
+on multiple workspaces share one timer. Visible windows, swipe and overview
+previews, popups and transient dialogs do not get these extra callbacks.
+They pause when no output is active. A callback neither presents a frame
+nor changes the display refresh rate.
+
+#### Window hook
+
+This guest-only `hook` is separate from `scene.effect`. Use an absolute
+path to a regular UTF-8 WGSL file of at most 16 KiB with one function.
+For example, fade in the color of opening windows:
+
+```wgsl
+fn window(pixel: vec4f, uv: vec2f, event: u32, progress: f32, seconds: f32,
+          extent: vec2f, scale: f32, white: f32) -> vec3f {
+    return pixel.rgb * select(1.0, progress, event == 1u);
+}
+```
+
+Events are open `1`, resize `2` and close `3`, with linear progress from 0
+to 1 and elapsed seconds. At rest, during moves and while settling, event
+`0` (stable) uses progress 1 and seconds 0. It does not request redraws.
+`uv` is normalized within the window, `extent` its unclipped logical size
+and `scale` the number of physical pixels per logical pixel.
+
+The hook sees one premultiplied linear BT.2020 pixel. Return premultiplied
+RGB only; alpha and clipping remain with Yambaru. RGB and reference `white`
+use 100-nit units. An optional second argument `backdrop: vec4f` before
+`uv` supplies the permitted layers behind that same pixel. No other samples
+or extra drawing are allowed. Use straight-line scalar and vector math
+(up to 256 Naga expressions), without branches, loops, derivatives, globals
+or helper functions.
+
+The hook applies to a window and its subsurfaces, not separate popups,
+drag previews, overview thumbnails or labels. A [one-shot SDR export](#one-shot-sdr-export)
+rechecks permission for the last displayed scene. It omits the lab controls
+and hides private content, previews and closing images before sampling.
+
+### Input settings in the devices guest
+
+The guest tests this keyboard section in its version 1 configuration.
+Releasing **F** (evdev code 33) switches layouts instead of typing a letter.
+This test binding replaces the default overview and focus shortcuts.
+
+```toml
+[keyboard]
+layouts = ["us", "de"]
+repeat_delay_ms = 350
+repeat_rate_hz = 31
+[[keyboard.bindings]]
+code = 33
+trigger = "release"
+action = "next-layout"
+```
+
+Layout memory defaults to `global`. With `memory = "per-window"` under
+`[keyboard]`, each window remembers its layout. The guest also checks
+`natural_scroll` and `left_handed` for mice and `disable_while_typing`
+and `natural_scroll` for touchpads. In `yam snapshot`, an `effective`
+value of `null` means unavailable, not `false`.
+
+### Workspace lab labels
+
+The Nix package, development shell and test guests supply a pinned glyph
+atlas. For `--desktop` or workspace tests on Linux without Nix, use a C
+compiler, `pkg-config`, FreeType development headers and
+DejaVu Sans Mono 2.37. Set `font` to the path of `DejaVuSansMono.ttf`:
+
+```sh
+mkdir -p target
+cc -std=c11 nix/label-atlas.c -o target/label-atlas $(pkg-config --cflags --libs freetype2)
+target/label-atlas "$font" > target/yambaru-labels
+export YAMBARU_LABEL_ATLAS="$PWD/target/yambaru-labels"
+cargo xtask navigation
+```
+
+Keep the file, which includes the font license, available when starting a
+workspace session. If Cargo built the library without `YAMBARU_LABEL_ATLAS`,
+set it before starting the desktop or lab. A missing or invalid atlas
+prevents either from starting. For the default desktop shortcut, make sure
+`foot` is on `PATH`.
 
 ## Run a session
 
@@ -109,7 +823,8 @@ are not replaced.
 
 ## Native input and display
 
-This is a test session, not an installable desktop. Only `--native` takes
+The instructions below use the basic `--native` session, not the
+[SDR desktop](#sdr-desktop-quickstart). Only `--native` takes
 control of a seat. Use a spare active tty as an unprivileged user with
 libseat access (the guest uses logind), a connected DRM display and a private
 `XDG_RUNTIME_DIR`. Do not take over a seat running an existing desktop.
@@ -189,11 +904,21 @@ a confirmed flip, not a pending submission. Check `fallback_reason` and
 setting do not measure the link. `link_bpc` stays null without independent
 evidence. If SDR restoration fails, do not treat the head as usable.
 
-`private_apps` matches exact Wayland app IDs, not window titles. Protected
-windows and their transients are excluded from the export and its effect
-inputs. IDs are client supplied, not authenticated identities. Output rules
-and protected IDs are startup settings. Retain them when reloading touchpad
-or effect settings; restart the session to change them.
+`private_apps` matches exact, case-sensitive Wayland app IDs, not window
+titles. Clients supply these IDs; they are not proof of identity. Protected
+windows and their transients are excluded from exports and their effect
+inputs.
+
+Only `--native --desktop` can reload `private_apps` with SIGHUP. In the
+example above, use just `[scene]` and `private_apps` for the SDR desktop.
+Set `private_apps = []` to clear protection by app ID. Output settings
+still require a restart, as do protected ID changes outside desktop mode.
+
+Changing the set of IDs stops [monitor sharing](#optional-monitor-sharing)
+and cancels pending share requests and PNG exports. Sharing again requires
+fresh approval. Yambaru cannot recall frames or files already delivered.
+Reordering IDs or repeating them does not interrupt a stream. A rejected
+reload leaves the previous policy and sharing approvals intact.
 
 To try an animated panel over the middle of each output, set `scene.effect`
 to the absolute path of [panel.wgsl](crates/yambaru-render/src/effects/panel.wgsl)
@@ -260,17 +985,27 @@ The runner discovers that desktop, the spare login's VT, DRM driver and
 display. While armed, other processes under your account can request a switch
 through `$XDG_RUNTIME_DIR/yambaru-native-smoke.sock`. A locked, missing or
 changed desktop blocks a trial. The runner never unlocks it or changes idle
-policy. There is no idle timeout. Rebuilding does not update the running
-Nix controller: use `stop`, then manually `arm` the new build.
+policy. **There is no idle timeout.** Rebuilding or using a newer client
+does not change an armed runner. **Do not probe an existing runner with
+a trial command.** To change builds or modes, the operator at the machine
+should deliberately `stop` the idle runner, wait for it to exit and arm
+the approved build again.
+
+Choose the trial **at `arm` time**:
+
+- `arm` tests plain `yambaru --native`, as before.
+- `arm --desktop` tests `yambaru --native --desktop`. Each trial uses a
+  temporary home, private runtime and fresh profile with no keyboard
+  bindings, startup apps, shell clients or idle lock. It starts only the
+  compositor and a foot test window, not your configured login.
+- Add `--require-pad` to either form to fail if no touchpad is found. For
+  the Framework desktop trial use `arm --desktop --require-pad`.
+- Reserve `--vkms` for the guest. Selecting virtual scanout does not
+  isolate VT switches from the host.
 
 **Without sudo**, log in on a spare VT as the same user. From the checkout
-root choose one of these commands. `exec` replaces the spare login shell.
-The runner returns you to your desktop. Add `--require-pad` after `arm` on
-the Framework or whenever a missing touchpad should fail the test.
-
-The guest uses `arm --require-pad --vkms` to select a single virtual output
-instead of physical scanout. Both flags are accepted only by `arm`, not by
-`run` or `stop`. `--vkms` alone does not isolate VT switches from the host.
+root choose one of these commands, appending the chosen flags after `arm`.
+`exec` replaces the spare login shell. The runner returns you to your desktop.
 
 ```sh
 # From source: Python 3.11+, yambaru, yam, foot, coreutils and systemd's
@@ -280,14 +1015,16 @@ exec python3 -I -B tests/host/runner.py arm
 
 ```sh
 # Alternatively, with Nix on x86_64 Linux:
-nix build .#native-smoke && exec ./result/bin/yambaru-native-smoke arm
+out=$(nix build --print-out-paths .#native-smoke) &&
+  printf 'Store path: %s\n' "$out" &&
+  exec "$out/bin/yambaru-native-smoke" arm
 ```
 
-**From the desktop instead**, you can authorize one transient login with
-the immutable Nix build. Use only the trusted, system-owned `systemd-run`
-at its absolute path. Replace `tty8` with an unused VT. This starts the test
-as your user, not root. The timeout only bounds login startup. This example
-requires a touchpad; omit `--require-pad` for machines without one.
+**From the desktop instead**, you can authorize one transient login for
+the Framework desktop trial. Use the approved checkout and only the trusted,
+system-owned `systemd-run` at its absolute path. Replace `tty8` with an
+unused VT. This starts the test as your user, not root. The timeout only
+bounds login startup. On machines without a pad, omit only `--require-pad`.
 
 ```sh
 if [ -x /usr/bin/systemd-run ]; then
@@ -302,21 +1039,74 @@ fi
     -p PAMName=login --setenv=XDG_SESSION_TYPE=tty -p NoNewPrivileges=yes \
     -p TTYPath=/dev/tty8 -p TTYReset=yes -p StandardInput=tty \
     -p StandardOutput=journal -p StandardError=journal -p TimeoutStartSec=10s \
-    "$out/bin/yambaru-native-smoke" arm --require-pad
+    "$out/bin/yambaru-native-smoke" arm --desktop --require-pad
 ```
 
-Request one trial from your desktop as the same user, without sudo:
+Back on your active, unlocked desktop, **without sudo**, choose one
+operation as the same user. Use the same source checkout or immutable Nix
+build, not `./result`. If you armed from a spare VT, set `out` in this
+shell to the exact store path printed there. Only `arm` accepts flags.
+
+**For a desktop pair**, use only `desktop-verify`:
+
+```sh
+"${out:?Set out to the approved store path}/bin/yambaru-native-smoke" desktop-verify
+# Or from source: python3 -I -B tests/host/runner.py desktop-verify
+```
+
+This requests two trials, not a mode change or status check. An idle
+plain runner refuses with `desktop-verify requires arm --desktop`; an
+older runner that lacks the command reports `invalid request`. Both fail
+before switching VTs. There is no fallback. A busy runner cannot start
+another trial.
+
+**For either armed mode**, `run` requests one trial and `verify` requests
+two. Neither checks the mode. Do not substitute `verify` for a refused
+desktop pair.
 
 ```sh
 python3 -I -B tests/host/runner.py run
-# Or for the Nix build: ./result/bin/yambaru-native-smoke run
+# Or with Nix: "$out/bin/yambaru-native-smoke" run
 ```
 
-Each trial has a 45-second limit, including cleanup and return to your desktop.
+```sh
+python3 -I -B tests/host/runner.py verify
+# Or with Nix: "$out/bin/yambaru-native-smoke" verify
+```
+
+Both pair commands switch away from and back to your desktop **twice**
+on success, without another login. The second trial starts only after the
+first succeeds and the original desktop is active and unlocked again.
+Only a successful pair prints both reports (`Trial 1/2` and `Trial 2/2`)
+followed by `PASS two trials; desktop restored after each.` The runner
+stays armed.
+
+`desktop-verify` requires the exact line below once in **each** report.
+A missing or duplicate line in the first trial prevents the second:
+
+```text
+PASS desktop: workspace and focused foot presented across reloads.
+```
+
+The desktop trial compares `yam desktop` with `yam snapshot`. It checks
+five advancing SDR XR24 frames, an initially empty workspace and then one
+visible foot window with keyboard focus on that same workspace and output.
+Changes to keyboard repeat confirm both reloads even without a
+touchpad. The pair summary alone does not identify the trial mode.
+`desktop-verify` does not prove which release ran, that a pad was required
+or present, or that the display was physical. Runners predating `verify`
+reject it without switching VTs.
+
+Each trial has its own 45-second limit, including cleanup and desktop return.
 It checks SDR page flips, a focused foot client and, when a touchpad is
 detected, effective tap settings across on/off/on `SIGHUP` reloads. A missing
-pad is reported as skipped unless required. This does not test gestures.
-Use `stop` instead of `run` to disarm. If needed, switch back with Ctrl+Alt
+pad is reported as skipped unless required. The trial does not inject input
+or test gestures. Physical desktop validation still requires a trial on
+the target machine, separate from the
+[manual pad checks](#physical-qualification-pending).
+If a check times out, the report lists what was still pending, for example
+`waiting for client focus` or `effective tap setting not yet applied`.
+Use `stop` to disarm. If needed, switch back with Ctrl+Alt
 and the function key for the original VT (for example, Ctrl+Alt+F2 for tty2).
 For the transient login see `journalctl -u yambaru-native-smoke`.
 
@@ -379,6 +1169,16 @@ p50/p99 times in microseconds for input delay, CPU preparation, recording,
 submission and GPU execution. These measurements include software Vulkan and
 validation overhead. They are not physical input-to-display latency, and the
 check does not enforce a timing budget.
+
+The same `yambaru-wire` check runs `mixed_load` on two independently paced
+virtual outputs: 640x480 at 120 Hz (100% scale, HDR10/PQ) and 960x720 at
+60 Hz (150% scale, SDR). After four warmups it measures 100 synthetic input
+rounds per output while scrolling, taking SDR captures of the HDR scene and
+letting a slow IPC subscriber fall behind. Look for `mixed synthetic` in the
+build log for each output's counts and timings, and `mixed workload` for
+scrolls, captures, snapshots and deltas. The subscriber must recover with
+a newer snapshot and receive the next change. These are Lavapipe measurements,
+not physical refresh rates, HDR signaling or a required 2:1 frame ratio.
 
 DMA-BUF clients can use implicit synchronization or supply an explicit
 `sync_file` acquire fence through `zwp_linux_explicit_synchronization_v1`
