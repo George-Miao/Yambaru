@@ -3,6 +3,7 @@
 
 use smithay::backend::input::AxisSource;
 use smithay::input::pointer::AxisFrame;
+use yambaru_core::control::{Lifetime, Role};
 use yambaru_core::drag::Kind as Drag;
 use yambaru_core::layout::{Direction, Mode};
 use yambaru_core::navigation::{Action, Kind, Preview};
@@ -11,6 +12,8 @@ use yambaru_core::{OutputId, WorkspaceId};
 use super::State;
 use crate::native::{Gesture, Owner, Phase};
 use crate::session::keyboard::{Action as Shortcut, Gate, Request, Scope};
+use crate::session::scene::mapped_under;
+use crate::session::shell::top;
 
 const KEY_ESC: u32 = 1;
 const KEY_ENTER: u32 = 28;
@@ -403,29 +406,67 @@ impl State {
             .filter(|id| lab.displayed.contains_key(id))
     }
 
+    fn adjacent_workspace(&self, output: OutputId, step: isize) -> Option<WorkspaceId> {
+        let desktop = self.workspaces.as_ref()?.scene.desktop();
+        let list = desktop.list(output)?;
+        let active = desktop.active(output)?;
+        let index = list.iter().position(|&id| id == active)?;
+        list.get(index.checked_add_signed(step)?).copied()
+    }
+
     fn step_workspace(&mut self, step: isize) {
-        let Some(output) = self.shortcut_output() else {
-            return;
-        };
-        let desktop = self.workspaces.as_ref().unwrap().scene.desktop();
-        let list = desktop.list(output).expect("presented output");
-        let active = desktop.active(output).expect("active workspace");
-        let Some(&workspace) = list
-            .iter()
-            .position(|&id| id == active)
-            .and_then(|i| i.checked_add_signed(step))
-            .and_then(|i| list.get(i))
-        else {
-            return;
-        };
-        self.settle(Some(Action::Activate { output, workspace }));
+        if let Some(output) = self.shortcut_output()
+            && let Some(workspace) = self.adjacent_workspace(output, step)
+        {
+            self.settle(Some(Action::Activate { output, workspace }));
+        }
+    }
+
+    // Only the actual keyboard resource can authorize a move. A popup can
+    // resolve to its parent and a promoted preview can still be on screen.
+    fn move_source(&self) -> Option<Lifetime> {
+        let lab = self.workspaces.as_ref()?;
+        if self.popup_grab.is_some()
+            || lab.pending_focus.is_some()
+            || lab.reveal.is_some()
+            || lab.follow.is_some()
+        {
+            return None;
+        }
+        let surface = self.keyboard.current_focus()?;
+        let root = top(self.focused()?).wl_surface();
+        if &surface != root || !mapped_under(&surface, root) {
+            return None;
+        }
+        let from = self.activation_source(&surface)?;
+        let target = from.target();
+        (lab.keyboard_output == Some(target.output)
+            && lab.displayed_role(target) == Some(Role::Owner))
+        .then_some(from)
+    }
+
+    fn move_focused(&mut self, step: isize) {
+        if let Some(from) = self.move_source()
+            && let Some(workspace) = self.adjacent_workspace(from.target().output, step)
+            && let Some(placement) = self
+                .workspaces
+                .as_mut()
+                .unwrap()
+                .scene
+                .move_home(from, workspace)
+        {
+            self.follow_workspace_move(placement);
+            self.navigation_changed();
+        }
     }
 
     pub(in crate::session) fn shortcut(&mut self, action: Shortcut) {
-        if !matches!(
-            action,
-            Shortcut::NextLayout | Shortcut::Overview | Shortcut::StopSharing
-        ) {
+        if !action.moves_window()
+            && !matches!(
+                action,
+                Shortcut::NextLayout | Shortcut::Overview | Shortcut::StopSharing
+            )
+        {
             self.invalidate_activation();
             self.trigger = None;
         }
@@ -482,6 +523,8 @@ impl State {
             }
             Shortcut::PreviousWorkspace => self.step_workspace(-1),
             Shortcut::NextWorkspace => self.step_workspace(1),
+            Shortcut::MoveToPreviousWorkspace => self.move_focused(-1),
+            Shortcut::MoveToNextWorkspace => self.move_focused(1),
         }
     }
 

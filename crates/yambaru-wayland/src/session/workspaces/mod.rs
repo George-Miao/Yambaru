@@ -757,7 +757,18 @@ impl State {
                 {
                     self.workspaces.as_mut().unwrap().pending_focus = None;
                 } else if target.output == output {
-                    self.focus_target(target, None);
+                    // A move keeps the original keyboard resource until this
+                    // flip. Any intervening focus change cancels the request.
+                    // Prefer that same live member over a non-modal sibling;
+                    // focus_target still resolves the current modal leaf.
+                    let requested = self
+                        .focused()
+                        .filter(|window| {
+                            lab.family(window) == Some(target.placement.window)
+                                && self.visible_owner(window) == Some(output)
+                        })
+                        .cloned();
+                    self.focus_target(target, requested);
                 }
             }
             Some(Focus::Workspace(id, workspace) | Focus::Pruned(id, workspace)) => {

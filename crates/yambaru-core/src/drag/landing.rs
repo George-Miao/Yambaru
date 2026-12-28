@@ -67,7 +67,7 @@ impl Landing {
             workspace: space.id,
         };
         let joined = scene.desktop().joined(placement);
-        if !scene.desktop().allows(placement) {
+        if !scene.desktop().allows(placement) || (kind == Kind::Move && scene.covered(placement)) {
             return None;
         }
         let local = space.id == origin.workspace;
@@ -136,7 +136,7 @@ impl Landing {
             && self.anchor.is_none_or(|tile| tile.current(scene))
             && match &self.change {
                 Change::Share { key, explicit } => subscribed(scene, self.space, key, *explicit),
-                _ => true,
+                _ => !scene.covered(self.placement),
             }
     }
 

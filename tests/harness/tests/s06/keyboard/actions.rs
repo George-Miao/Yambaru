@@ -1,10 +1,17 @@
+use std::path::Path;
+use std::process::Command;
+
+use yambaru::TestInput::Button;
+use yambaru_harness::Surface;
+use yambaru_wayland::Session;
 use yambaru_wayland::keyboard::Request;
 
 use super::{
     A, Action, Binding, Client, Event, GREEN, Input, Key, Match, Modifiers, Motion, Profile, RED,
-    SHIFT, SUPER, Server, Trigger, editor, install, keys, pair, pixel, run, send, tap, window,
+    SHIFT, SUPER, Server, Trigger, click, editor, install, keys, pair, pixel, run, send, tap, text,
+    window,
 };
-use crate::{BLUE, reset};
+use crate::{BLUE, BTN_LEFT, head, isolated, reset, server, status};
 
 const Q: u32 = 16;
 const ENTER: u32 = 28;
@@ -123,6 +130,295 @@ fn empty_tail_can_launch_and_return_on_the_keyboard_output() {
             );
             server.call(|s| assert_eq!(pixel(s, 0, 160, 240), RED));
             assert_eq!(request(server), None);
+        },
+    );
+}
+
+fn desktop(name: &str, test: fn(&Path, &Server)) {
+    isolated(
+        name,
+        |_, exe| Command::new(exe),
+        |runtime| {
+            server::run_with(runtime, Session::bind_desktop_headless, |server| {
+                install(server, Profile::desktop());
+                test(runtime, server);
+            });
+        },
+    );
+}
+
+#[test]
+#[ignore = "requires the opt-in headless desktop session"]
+fn move_follows_the_keyboard_owner_to_the_tail_and_back() {
+    desktop(
+        "keyboard::actions::move_follows_the_keyboard_owner_to_the_tail_and_back",
+        |runtime, server| {
+            let mut left = window(runtime, server, 0, "Left", RED);
+            let mut peer = window(runtime, server, 0, "Middle", BLUE);
+            let mut app = editor(runtime, server, GREEN);
+            peer.expect(Event::KeyboardFocus(false));
+            reset(&mut left);
+            reset(&mut peer);
+            let (source, tail) = server.call(|s| {
+                let target = s.workspace_keyboard().unwrap().1.unwrap();
+                let pages = s
+                    .workspace_scene()
+                    .unwrap()
+                    .desktop()
+                    .list(target.output)
+                    .unwrap();
+                (target, pages[1])
+            });
+            let home = source.placement.workspace;
+            let id = source.placement.window;
+            server.refresh(move |s| s.workspace_share(id, "docs").unwrap());
+            server.input(Motion(300., 240., 1));
+            server.input(Motion(100., 240., 2));
+            peer.expect(Event::PointerFocus(Some(Surface::Toplevel)));
+
+            let mut follow = |code, reverse, destination, time| {
+                let before = status(server, 0);
+                server.input(Key(SUPER, true, time));
+                server.input(Key(SHIFT, true, time + 1));
+                server.refresh(move |s| {
+                    s.input(Key(code, true, time + 2));
+                    // Neither the old owner nor the future placement can
+                    // authorize another move or a client key in this batch.
+                    s.input(Key(reverse, true, time + 3));
+                    s.input(Key(A, true, time + 4));
+                });
+                let mut target = source;
+                target.placement.workspace = destination;
+                server.call(move |s| {
+                    let d = s.workspace_scene().unwrap().desktop();
+                    assert_eq!(d.home(id), Some(destination));
+                    assert!(d.tags(id).eq(["docs"]));
+                    assert_eq!(head(s, 0), (target.output, destination));
+                    assert_eq!(s.workspace_keyboard(), Some((target.output, Some(target))));
+                });
+                // A second down after presentation cannot advance another
+                // page. Releasing both modifiers first must not leak an up.
+                server.input(Key(code, true, time + 5));
+                server.input(Key(SHIFT, false, time + 6));
+                server.input(Key(SUPER, false, time + 7));
+                server.input(Key(code, false, time + 8));
+                server.input(Key(reverse, false, time + 9));
+                server.input(Key(A, false, time + 10));
+                keys(
+                    &mut app,
+                    &[
+                        (SUPER, true, time),
+                        (SHIFT, true, time + 1),
+                        (SHIFT, false, time + 6),
+                        (SUPER, false, time + 7),
+                    ],
+                );
+                assert_eq!(status(server, 0).switches, before.switches + 1);
+                tap(server, A, time + 11);
+                pair(&mut app, A, time + 11);
+                text(&app, A, "a");
+                assert_eq!(app.client.keyboard_focus(), Some(Surface::Toplevel));
+                assert!(
+                    !app.pending
+                        .iter()
+                        .any(|e| matches!(e, Event::EnterKey(PAGE_UP | PAGE_DOWN | A)))
+                );
+            };
+            follow(PAGE_DOWN, PAGE_UP, tail, 3);
+            peer.take("peer stayed behind", |e| matches!(e, Event::LeftOutput(_)));
+            let empty = server.call(move |s| {
+                let d = s.workspace_scene().unwrap().desktop();
+                let pages = d.list(source.output).unwrap();
+                assert_eq!(&pages[..2], &[home, tail]);
+                assert_eq!(pages.len(), 3);
+                assert_eq!(d.members(pages[2]).next(), None);
+                assert!(d.members(tail).eq([id]));
+                assert_eq!(pixel(s, 0, 200, 120), GREEN);
+                pages[2]
+            });
+
+            // Pin the old strip at its left edge. A third column inserted
+            // after the two residents needs a reveal before it can own input.
+            server.refresh(move |s| s.workspace_pan(home, -1000).unwrap());
+            server.input(Motion(800., 240., 16));
+            follow(PAGE_UP, PAGE_DOWN, home, 17);
+            server.call(move |s| {
+                let d = s.workspace_scene().unwrap().desktop();
+                assert_eq!(d.list(source.output).unwrap(), &[home, empty]);
+                assert_eq!(pixel(s, 0, 400, 120), GREEN);
+            });
+            for client in [&mut left, &mut peer] {
+                keys(client, &[]);
+                assert!(
+                    !client
+                        .pending
+                        .iter()
+                        .any(|e| matches!(e, Event::KeyboardFocus(_) | Event::EnterKey(_)))
+                );
+            }
+        },
+    );
+}
+
+#[test]
+#[ignore = "requires the opt-in headless desktop session"]
+fn move_keeps_the_focused_parent_until_a_dialog_becomes_modal() {
+    desktop(
+        "keyboard::actions::move_keeps_the_focused_parent_until_a_dialog_becomes_modal",
+        |runtime, server| {
+            let mut app = editor(runtime, server, RED);
+            let child = app.client.show_dialog(None, false, (80, 80), BLUE).unwrap();
+            app.expect(Event::Frame(child));
+            click(server, 60., 1);
+            reset(&mut app);
+            assert_eq!(app.client.keyboard_focus(), Some(Surface::Toplevel));
+            let start = status(server, 0);
+            server.input(Key(SUPER, true, 4));
+            server.input(Key(SHIFT, true, 5));
+            server.refresh(|s| s.input(Key(PAGE_DOWN, true, 6)));
+            server.input(Key(PAGE_DOWN, false, 7));
+            server.input(Key(SHIFT, false, 8));
+            server.input(Key(SUPER, false, 9));
+            let moved = status(server, 0);
+            assert_eq!(moved.switches, start.switches + 1);
+            keys(
+                &mut app,
+                &[
+                    (SUPER, true, 4),
+                    (SHIFT, true, 5),
+                    (SHIFT, false, 8),
+                    (SUPER, false, 9),
+                ],
+            );
+            tap(server, A, 10);
+            pair(&mut app, A, 10);
+            assert_eq!(app.client.keyboard_focus(), Some(Surface::Toplevel));
+            assert!(
+                !app.pending
+                    .iter()
+                    .any(|e| matches!(e, Event::KeyboardFocus(_)))
+            );
+
+            app.client.set_modal(child).unwrap();
+            app.expect(Event::KeyboardFocus(true));
+            assert_eq!(app.client.keyboard_focus(), Some(Surface::Dialog(child)));
+            server.input(Key(SUPER, true, 12));
+            server.input(Key(SHIFT, true, 13));
+            tap(server, PAGE_DOWN, 14);
+            server.input(Key(SHIFT, false, 16));
+            server.input(Key(SUPER, false, 17));
+            keys(
+                &mut app,
+                &[
+                    (SUPER, true, 12),
+                    (SHIFT, true, 13),
+                    (SHIFT, false, 16),
+                    (SUPER, false, 17),
+                ],
+            );
+            assert_eq!(status(server, 0), moved);
+            tap(server, A, 18);
+            pair(&mut app, A, 18);
+            assert_eq!(app.client.keyboard_focus(), Some(Surface::Dialog(child)));
+        },
+    );
+}
+
+#[test]
+#[ignore = "requires the opt-in headless desktop session"]
+fn move_respects_boundaries_inhibition_grabs_and_clear_focus() {
+    desktop(
+        "keyboard::actions::move_respects_boundaries_inhibition_grabs_and_clear_focus",
+        |runtime, server| {
+            let mut app = editor(runtime, server, GREEN);
+            let start = status(server, 0);
+            let source = server.call(|s| s.workspace_keyboard().unwrap().1.unwrap());
+            let unchanged = |app: &mut Client, focused: bool| {
+                app.sync();
+                assert_eq!(status(server, 0), start);
+                server.call(move |s| {
+                    let d = s.workspace_scene().unwrap().desktop();
+                    assert_eq!(
+                        d.home(source.placement.window),
+                        Some(source.placement.workspace)
+                    );
+                    assert_eq!(
+                        s.workspace_keyboard().and_then(|(_, t)| t),
+                        focused.then_some(source)
+                    );
+                });
+                assert_eq!(
+                    app.client.keyboard_focus(),
+                    focused.then_some(Surface::Toplevel)
+                );
+                assert!(
+                    !app.pending
+                        .iter()
+                        .any(|e| matches!(e, Event::KeyboardFocus(_) | Event::EnterKey(_)))
+                );
+            };
+            server.input(Motion(160., 240., 1));
+            app.client.inhibit_shortcuts().unwrap();
+            app.expect(Event::ShortcutsInhibited(true));
+            server.input(Key(SUPER, true, 2));
+            server.input(Key(SHIFT, true, 3));
+            server.input(Key(PAGE_DOWN, true, 4));
+            app.client.release_shortcuts().unwrap();
+            app.sync();
+            server.input(Key(PAGE_DOWN, false, 5));
+            // The first page has no predecessor. Do not wrap into the tail.
+            tap(server, PAGE_UP, 6);
+            server.input(Key(SHIFT, false, 8));
+            server.input(Key(SUPER, false, 9));
+            keys(
+                &mut app,
+                &[
+                    (SUPER, true, 2),
+                    (SHIFT, true, 3),
+                    (PAGE_DOWN, true, 4),
+                    (PAGE_DOWN, false, 5),
+                    (SHIFT, false, 8),
+                    (SUPER, false, 9),
+                ],
+            );
+            unchanged(&mut app, true);
+
+            server.input(Button(BTN_LEFT, true, 10));
+            app.left_button(true, 10);
+            server.input(Key(SUPER, true, 11));
+            server.input(Key(SHIFT, true, 12));
+            server.input(Key(PAGE_DOWN, true, 13));
+            server.input(Button(BTN_LEFT, false, 14));
+            app.left_button(false, 14);
+            server.input(Key(PAGE_DOWN, false, 15));
+            server.input(Key(SHIFT, false, 16));
+            server.input(Key(SUPER, false, 17));
+            keys(
+                &mut app,
+                &[
+                    (SUPER, true, 11),
+                    (SHIFT, true, 12),
+                    (SHIFT, false, 16),
+                    (SUPER, false, 17),
+                ],
+            );
+            tap(server, A, 18);
+            pair(&mut app, A, 18);
+            unchanged(&mut app, true);
+
+            // A background click clears authority. Hovering the old owner
+            // does not restore it, even though it remains on screen.
+            click(server, 530., 20);
+            app.expect(Event::KeyboardFocus(false));
+            server.input(Motion(160., 240., 23));
+            server.input(Key(SUPER, true, 24));
+            server.input(Key(SHIFT, true, 25));
+            tap(server, PAGE_DOWN, 26);
+            server.input(Key(SHIFT, false, 28));
+            server.input(Key(SUPER, false, 29));
+            tap(server, A, 30);
+            keys(&mut app, &[]);
+            unchanged(&mut app, false);
         },
     );
 }

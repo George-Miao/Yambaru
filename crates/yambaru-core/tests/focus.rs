@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use yambaru_core::control::{Change, Click, ColorKey, Grab, Role, Target, Transfer};
 use yambaru_core::geometry::{Point, Rect, Scale, Size};
-use yambaru_core::layout::{self, Center, Direction, Width};
+use yambaru_core::layout::{self, Center, Direction, Expansion, Width};
 use yambaru_core::presented::{Hit, Surface};
 use yambaru_core::scene::{Client, Neighbor, Output, Reveal, Scene};
 use yambaru_core::{OutputId, Placement, SavedOutput, Subscription, WindowId, WorkspaceId};
@@ -158,6 +158,105 @@ fn shared() -> (Scene, Target, Target, Target) {
     };
     scene.solve(head, mapped).unwrap();
     (scene, origin, home, preview)
+}
+
+#[test]
+fn moving_home_rejects_a_preview_grab_and_rejoined_source() {
+    let (mut scene, origin, home, preview) = shared();
+    let window = home.placement.window;
+    let tail = *scene.desktop().list(origin.output).unwrap().last().unwrap();
+    let from = scene.control().lifetime(preview).unwrap();
+    assert_eq!(scene.move_home(from, tail), None);
+    assert_eq!(scene.control_mut().keyboard(preview), Transfer::Applied);
+    let grab = scene
+        .control_mut()
+        .begin_grab(preview, Grab::Pointer)
+        .unwrap();
+    assert_eq!(scene.move_home(from, tail), None);
+    scene.control_mut().end_grab(grab);
+
+    // Rejoining before the next solve leaves the same target in Control.
+    scene.desktop_mut().unshare(window, "docs").unwrap();
+    scene.desktop_mut().share(window, "docs").unwrap();
+    assert_eq!(scene.move_home(from, tail), None);
+    assert_eq!(scene.desktop().home(window), Some(home.placement.workspace));
+    assert_eq!(
+        scene.desktop().list(origin.output).unwrap().last(),
+        Some(&tail)
+    );
+}
+
+#[test]
+fn moving_home_waits_until_the_expanded_resident_is_hidden() {
+    let (mut scene, [source, _]) = strip();
+    let from = scene.control().lifetime(source).unwrap();
+    let window = source.placement.window;
+    let workspace = *scene.desktop().list(source.output).unwrap().last().unwrap();
+    let resident = scene.desktop_mut().open(workspace).unwrap();
+    for kind in [Expansion::Fullscreen, Expansion::Maximized] {
+        let expansion = Some((resident, kind));
+        assert!(scene.layout_mut(workspace).unwrap().expand(expansion));
+        assert_eq!(scene.move_home(from, workspace), None);
+        assert_eq!(
+            scene.desktop().home(window),
+            Some(source.placement.workspace)
+        );
+        assert_eq!(scene.layout(workspace).unwrap().expansion(), expansion);
+    }
+
+    scene.desktop_mut().set_minimized(resident, true).unwrap();
+    let placement = scene.move_home(from, workspace).unwrap();
+    scene
+        .desktop_mut()
+        .activate(source.output, workspace)
+        .unwrap();
+    scene.solve(head, mapped).unwrap();
+    assert_eq!(scene.control().owner(window).unwrap().placement, placement);
+}
+
+#[test]
+fn moving_home_respects_local_hides_and_reveals_the_existing_tagged_column() {
+    let (mut scene, [source, _]) = strip();
+    let window = source.placement.window;
+    let output = source.output;
+    let workspace = *scene.desktop().list(output).unwrap().last().unwrap();
+    let destination = Placement { window, workspace };
+    let first = scene.desktop_mut().open(workspace).unwrap();
+    scene
+        .desktop_mut()
+        .subscribe(workspace, "docs", Subscription::Saved)
+        .unwrap();
+    scene.desktop_mut().share(window, "docs").unwrap();
+    scene.desktop_mut().hide(destination).unwrap();
+    scene.desktop_mut().unshare(window, "docs").unwrap();
+    let from = scene.control().lifetime(source).unwrap();
+    assert_eq!(scene.move_home(from, workspace), None);
+    assert_eq!(
+        scene.desktop().home(window),
+        Some(source.placement.workspace)
+    );
+
+    scene.desktop_mut().unhide(destination).unwrap();
+    scene.desktop_mut().share(window, "docs").unwrap();
+    let layout = scene.layout_mut(workspace).unwrap();
+    layout.center = Center::Never;
+    layout.set_width(first, Width::Logical(NonZeroU32::new(800).unwrap()));
+    layout.pan(0);
+    assert_eq!(scene.move_home(from, workspace), Some(destination));
+    assert_eq!(scene.desktop().home(window), Some(workspace));
+    assert!(scene.desktop().tags(window).eq(["docs"]));
+    assert_eq!(
+        scene.desktop().active(output),
+        Some(source.placement.workspace)
+    );
+    let target = Target {
+        output,
+        placement: destination,
+    };
+    assert_eq!(scene.control_mut().keyboard(target), Transfer::Rejected);
+    scene.desktop_mut().activate(output, workspace).unwrap();
+    scene.solve(head, mapped).unwrap();
+    assert_eq!(scene.control().owner(window), Some(target));
 }
 
 #[test]

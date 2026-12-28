@@ -31,6 +31,48 @@ impl Reveal {
 }
 
 impl Scene {
+    // A maximized or fullscreen resident excludes every other slot. Match
+    // sync_members: an expansion cannot survive leaving and rejoining.
+    pub(crate) fn covered(&self, placement: Placement) -> bool {
+        let workspace = placement.workspace;
+        let Some(state) = self.layouts.get(&workspace) else {
+            return false;
+        };
+        let Some((window, _)) = state.layout.expansion() else {
+            return false;
+        };
+        let resident = Placement { window, workspace };
+        resident != placement
+            && self
+                .desktop
+                .joined(resident)
+                .is_some_and(|joined| joined <= state.last_join)
+            && self.desktop.allows(resident)
+    }
+
+    /// Relocate the presented keyboard owner's home on its controlling head.
+    /// Like a drop, this reveals a clipped column but does not switch the
+    /// workspace or grant input. The caller follows the placement after solve.
+    pub fn move_home(&mut self, from: Lifetime, workspace: WorkspaceId) -> Option<Placement> {
+        let origin = from.target();
+        let window = origin.placement.window;
+        let placement = Placement { window, workspace };
+        if !self.anchored(from)
+            || self.control.grab().is_some()
+            || self.desktop.output(workspace) != Some(origin.output)
+            || workspace == origin.placement.workspace
+            || !self.desktop.allows(placement)
+            || self.covered(placement)
+        {
+            return None;
+        }
+        self.desktop.move_home(window, workspace).ok()?;
+        self.layout_mut(workspace)
+            .expect("destination contains the moved window")
+            .reveal(window, 0);
+        Some(placement)
+    }
+
     /// Start from the keyboard owner's **presented** lifetime. Supply current
     /// committed mapping, including offscreen clients, not just visible views.
     pub fn neighbor(

@@ -125,6 +125,8 @@ The headless checks compare displayed pixels and pointer coordinates after panni
 
 The placement checks compare drag guides with the final window size and position. Only the initiating button completes a drop. Escape cancels the drag, including edge scrolling. A move changes home. A Share drop adds the displayed tag without moving home. The checks cover narrow tag lists, client size limits and unplug during a focus change.
 
+**S06.2** Super+Shift+Page Up or Page Down moves the focused window's home to the adjacent workspace on its output and follows it. The order does not wrap. Tags stay attached. Keyboard and drag moves leave the window in place if another maximized or fullscreen window would hide it. Headless clients check key delivery after moving to a new workspace and back, including when a non-modal dialog is open.
+
 The same private clients verify that a popup keeps input when a modal dialog opens. Closing the popup or clicking outside transfers focus directly to the dialog without sending the dismissal click to another window. A live application can request attention without taking focus. A request from a withdrawn window does neither.
 
 The keyboard checks switch between US and German layouts, reload with AltGr latched and recover inhibited shortcuts with Super+Escape. Private clients compose Japanese text. Input method popups move to the controlling output above the workspace labels, then disappear on blur. A late frame cannot restore a detached popup. Edits for the previous editor never reach the new one.

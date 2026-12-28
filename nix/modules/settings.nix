@@ -127,6 +127,8 @@ let
         "toggle-layout"
         "previous-workspace"
         "next-workspace"
+        "move-to-previous-workspace"
+        "move-to-next-workspace"
         "lock"
         "stop-sharing"
         "close"
@@ -207,6 +209,13 @@ let
       ])
       || (b.trigger or "press" == "press" && b.cooldown_ms or 0 == 0)
     ) "Yambaru ${b.action} bindings require a key press and no cooldown.";
+    assert lib.assertMsg (
+      b.trigger or "press" == "press"
+      || !(lib.elem b.action [
+        "move-to-previous-workspace"
+        "move-to-next-workspace"
+      ])
+    ) "Yambaru ${b.action} bindings require a key press.";
     assert lib.assertMsg (
       b.trigger or "press" != "repeat"
       || !(lib.elem b.action [

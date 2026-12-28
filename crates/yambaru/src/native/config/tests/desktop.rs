@@ -45,6 +45,8 @@ fn native_rejects_desktop_commands_but_keeps_layout_switching() {
         "'toggle-layout'",
         "'previous-workspace'",
         "'next-workspace'",
+        "'move-to-previous-workspace'",
+        "'move-to-next-workspace'",
     ] {
         let text = format!("version=1\n[[keyboard.bindings]]\ncode=33\naction={action}");
         let error = parse(text.as_bytes(), Policy::Native).err().unwrap();

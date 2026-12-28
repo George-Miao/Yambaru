@@ -104,6 +104,8 @@ pub enum Action {
     ToggleLayout,
     PreviousWorkspace,
     NextWorkspace,
+    MoveToPreviousWorkspace,
+    MoveToNextWorkspace,
     Close,
     Lock,
     StopSharing,
@@ -193,6 +195,8 @@ impl Profile {
                 shortcut(57, Action::ToggleLayout),
                 shortcut(104, Action::PreviousWorkspace),
                 shortcut(109, Action::NextWorkspace),
+                shifted(104, Action::MoveToPreviousWorkspace),
+                shifted(109, Action::MoveToNextWorkspace),
             ])
             .collect();
         Self {

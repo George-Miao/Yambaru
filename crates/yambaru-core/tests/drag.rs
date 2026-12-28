@@ -4,7 +4,7 @@ use std::time::Duration;
 use yambaru_core::control::{ColorKey, Grab, GrabId, Transfer, View};
 use yambaru_core::drag::{Action, Drag, Head, Hit, Indicator, Kind, Sample, Tile};
 use yambaru_core::geometry::{Point, Rect, Scale, Size};
-use yambaru_core::layout::{Center, Limits, Mode, Width};
+use yambaru_core::layout::{Center, Expansion, Limits, Mode, Width};
 use yambaru_core::presented::{Fit, Surface};
 use yambaru_core::scene::{Client, Output, Scene};
 use yambaru_core::{OutputId, Placement, SavedOutput, Subscription, WindowId, WorkspaceId};
@@ -666,6 +666,42 @@ fn eligible_source_rejoining_the_same_reference_does_not_revive_a_grab() {
         None
     );
     assert_eq!(scene.desktop().home(w), Some(a.space));
+}
+
+#[test]
+fn expanding_a_resident_cancels_a_move_but_still_allows_sharing() {
+    let (mut scene, a, b, w) = setup();
+    let resident = scene.desktop_mut().open(b.space).unwrap();
+    scene
+        .desktop_mut()
+        .subscribe(b.space, "team", Subscription::Saved)
+        .unwrap();
+    solve(&mut scene, a, b);
+    let head = b.stamp(&scene);
+    let item = Indicator::new(&scene, b.id, b.space, rect(80, 30, 50, 50), None).unwrap();
+    let point = |ms| sample(&head, Hit::Indicator(&item), 100., ms);
+    let mut drag = start(&mut scene, a, w, Kind::Move);
+    assert!(drag.update(&scene, point(1)).unwrap().valid);
+    scene
+        .layout_mut(b.space)
+        .unwrap()
+        .expand(Some((resident, Expansion::Fullscreen)));
+    assert!(!drag.current(&scene));
+    assert_eq!(drag.finish(&mut scene, point(2)), None);
+    let id = scene.control().grab().unwrap();
+    scene.control_mut().end_grab(id);
+
+    for (kind, expected) in [
+        (Kind::Move, None),
+        (Kind::Share, Some(Action::Shared(b.placement(w)))),
+    ] {
+        let drag = start(&mut scene, a, w, kind);
+        let id = scene.control().grab().unwrap();
+        assert_eq!(drag.finish(&mut scene, point(3)), expected);
+        scene.control_mut().end_grab(id);
+        assert_eq!(scene.desktop().home(w), Some(a.space));
+    }
+    assert!(scene.desktop().tags(w).eq(["team"]));
 }
 
 #[test]

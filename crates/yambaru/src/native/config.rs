@@ -532,6 +532,8 @@ enum Command {
     ToggleLayout,
     PreviousWorkspace,
     NextWorkspace,
+    MoveToPreviousWorkspace,
+    MoveToNextWorkspace,
 }
 
 impl Command {
@@ -558,6 +560,8 @@ impl Command {
             Self::ToggleLayout => Action::ToggleLayout,
             Self::PreviousWorkspace => Action::PreviousWorkspace,
             Self::NextWorkspace => Action::NextWorkspace,
+            Self::MoveToPreviousWorkspace => Action::MoveToPreviousWorkspace,
+            Self::MoveToNextWorkspace => Action::MoveToNextWorkspace,
         })
     }
 }

@@ -453,6 +453,19 @@ fn desktop_chords_own_one_pair_but_not_f12_or_inhibited_input() {
         (DESKTOP, 16, true, Route::Fire(Action::Quit)),
         (DESKTOP, 31, true, Route::Fire(Action::StopSharing)),
         (DESKTOP, 31, false, Route::Forward),
+        (
+            DESKTOP,
+            104,
+            true,
+            Route::Fire(Action::MoveToPreviousWorkspace),
+        ),
+        (DESKTOP, 109, true, Route::Fire(Action::MoveToNextWorkspace)),
+        (DESKTOP, 104, false, Route::Fire(Action::PreviousWorkspace)),
+        (DESKTOP, 109, false, Route::Fire(Action::NextWorkspace)),
+        (OPEN, 104, true, Route::Forward),
+        (guarded, 109, true, Route::Consume),
+        (Gate::InhibitedDesktop, 104, true, Route::Forward),
+        (Gate::BlockedDesktop, 109, true, Route::Consume),
         (OPEN, 31, true, Route::Forward),
         (guarded, 16, true, Route::Consume),
         (Gate::Inhibited, 16, true, Route::Forward),
@@ -472,6 +485,36 @@ fn desktop_chords_own_one_pair_but_not_f12_or_inhibited_input() {
             Route::Consume
         };
         assert_eq!(keys.release(1, code, false, Gate::Block, now), up);
+    }
+}
+
+#[test]
+fn workspace_moves_only_fire_on_a_fresh_press_after_cooldown() {
+    for action in [Action::MoveToPreviousWorkspace, Action::MoveToNextWorkspace] {
+        let config = |trigger| {
+            profile(vec![Binding {
+                action: action.clone(),
+                cooldown_ms: 100,
+                ..shortcut(Key::Code(30), trigger)
+            }])
+        };
+        assert!(config(Trigger::Repeat).prepare().is_err());
+        assert!(config(Trigger::Release).prepare().is_err());
+        let mut keys = keys(config(Trigger::Press));
+        let start = Instant::now();
+        for (ms, fire) in [(0, true), (99, false), (100, true)] {
+            let now = start + Duration::from_millis(ms);
+            let expected = if fire {
+                Route::Fire(action.clone())
+            } else {
+                Route::Consume
+            };
+            assert_eq!(
+                keys.press(1, 30, DESKTOP, ModifiersState::default(), None, now),
+                expected
+            );
+            assert_eq!(keys.release(1, 30, false, DESKTOP, now), Route::Consume);
+        }
     }
 }
 

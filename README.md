@@ -38,6 +38,16 @@ exact command and tty, then `kill -TERM PID` with its numeric process ID.
   on the active output. Open a terminal on the empty last workspace to
   create another. [Initial window placement](#initial-window-placement)
   can choose a workspace for an app automatically.
+- **Super + Shift + Page Up / Page Down** moves the keyboard-focused
+  window's home to the previous or next workspace on its controlling
+  output, preserving its tags. The desktop follows the window and focuses
+  it when shown, regardless of pointer position.
+  `move-to-previous-workspace` and `move-to-next-workspace` act
+  once on press, never on release or repeat. They do nothing without an
+  eligible window or neighbor and never wrap. A maximized or fullscreen
+  window on the destination blocks the move rather than hiding your window.
+  You can move to the empty last workspace. Empty workspaces are pruned
+  as usual, so moving back may not return you to the same workspace.
 - **Super + Space** switches between scrolling columns and master-stack.
   **Super + arrow** focuses a neighbor. **Super + O** opens the overview.
   See [workspace controls](#workspace-lab-controls) for drag and resize.
