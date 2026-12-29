@@ -356,6 +356,70 @@ fn silent_right_configure_cannot_starve_left_motion_receipt() {
     assert_eq!(f.session.state.workspace_barrier(), None);
 }
 
+#[cfg(feature = "test-input")]
+#[test]
+fn returning_to_an_animated_workspace_waits_for_visible_input_layers() {
+    use std::time::Duration;
+
+    use self::Report::{Enter, Leave};
+    use crate::{SceneProfile, Timing};
+
+    let (mut f, target) = displayed();
+    let mut keys = f.conn.new_event_queue();
+    f.conn.display().get_registry(&keys.handle(), ());
+    let mut focus = Focus::default();
+    let mut sync = |f: &mut Fixture| {
+        assert_eq!(f.done(), []);
+        keys.dispatch_pending(&mut focus).unwrap();
+        std::mem::take(&mut focus.0)
+    };
+    assert_eq!(sync(&mut f), []);
+    assert_eq!(sync(&mut f), [Enter]);
+    let home = target.placement.workspace;
+    let pages = f
+        .session
+        .workspace_scene()
+        .unwrap()
+        .desktop()
+        .list(target.output)
+        .unwrap();
+    let away = *pages.last().unwrap();
+    let activate = |f: &mut Fixture, page| {
+        f.session.workspace_activate(page).unwrap();
+        f.session.state.update_workspaces().unwrap();
+        f.session.present_workspaces().unwrap();
+    };
+    f.session.workspace_time(Duration::ZERO).unwrap();
+    f.session
+        .set_workspace_scene(SceneProfile {
+            timing: Timing::new(200, 0, 0, 0, 0).unwrap(),
+            ..SceneProfile::default()
+        })
+        .unwrap();
+    activate(&mut f, away);
+    assert_eq!(sync(&mut f), [Leave]);
+    activate(&mut f, home);
+    assert_eq!(sync(&mut f), []);
+    assert!(f.session.workspace_scene_active(HEAD).unwrap());
+    f.session.workspace_time(ms(50)).unwrap();
+    f.submit(1, 1);
+    assert!(f.session.state.discard_scanout(1, 1));
+    assert_eq!(sync(&mut f), []);
+    f.session.present_workspaces().unwrap();
+    assert_eq!(sync(&mut f), [Enter]);
+
+    // A fresh activation supersedes the unfulfilled request, even if
+    // the clock advances far enough for the previous fade to finish.
+    activate(&mut f, away);
+    assert_eq!(sync(&mut f), [Leave]);
+    activate(&mut f, home);
+    activate(&mut f, away);
+    f.session.workspace_time(ms(300)).unwrap();
+    f.session.present_workspaces().unwrap();
+    assert_eq!(sync(&mut f), []);
+    assert_eq!(f.session.state.focus_id(), None);
+}
+
 #[test]
 fn partial_disconnect_revokes_only_the_shown_keyboard_owner() {
     use wl_keyboard::KeyState::{Pressed, Released};

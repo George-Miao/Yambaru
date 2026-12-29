@@ -285,6 +285,8 @@ Super+Shift+Space switches the focused window between floating and tiled. Its pl
 
 `nix develop -c cargo xtask navigation` runs real Wayland clients on private 100% and 150% outputs. The checks follow displayed pixels and input through axis lock, cancellation, overview, focus changes and unplug. A live preview can display a new buffer without taking control or receiving a frame callback.
 
+**S06.1** Returning from the empty workspace in the installed guest now restores the original client’s keyboard focus with opening animations enabled. A real `wl_keyboard` observer received no enter on a fully transparent frame or a refused flip. The first visible presentation restored focus exactly once. Switching away before that presentation cancelled the return.
+
 The placement checks compare drag guides with the final window size and position. Only the initiating button completes a drop. Escape cancels the drag, including edge scrolling. A move changes home. A Share drop adds the displayed tag without moving home. The checks cover narrow tag lists, client size limits and unplug during a focus change.
 
 **S06.2** Super+Shift+Page Up or Page Down moves the focused window's home to the adjacent workspace on its output and follows it. The order does not wrap. Tags stay attached. Keyboard and drag moves leave the window in place if another maximized or fullscreen window would hide it. Headless clients check key delivery after moving to a new workspace and back, including when a non-modal dialog is open.

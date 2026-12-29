@@ -214,6 +214,7 @@ pub(in crate::session) struct WorkspaceFrame {
     workspace: WorkspaceId,
     pub(super) preview: Option<Preview>,
     focus_revision: u64,
+    opening_owner: bool,
     pub(super) targets: Targets,
     picture: Picture,
     pass: Pass,
@@ -691,6 +692,7 @@ impl State {
             }
             let menus = owner && grabbed != Some(member);
             if transparent {
+                plan.opening_owner |= owner;
                 // An opening tree gets no input, callbacks or shelf tile on
                 // the blank receipt. Its mapped menus have their own pixels.
                 if menus {
@@ -740,6 +742,7 @@ impl State {
             workspace,
             preview,
             focus_revision: lab.focus_revision,
+            opening_owner: false,
             picture: Picture::new(self.scene_time(), lab.profile.is_some()),
             pass: Pass::default(),
             ghost: Vec::new(),
@@ -979,6 +982,7 @@ impl State {
         let fullscreen = plan.fullscreen();
         let output = plan.output;
         let revision = plan.focus_revision;
+        let opening_owner = plan.opening_owner;
         let lab = self.workspaces.as_mut().unwrap();
         #[cfg(feature = "test-input")]
         if !self.native {
@@ -1039,7 +1043,12 @@ impl State {
         }
         if publish && !outgoing && !self.locked() && !self.layer_focused() {
             self.confirm_dialog(output);
-            self.confirm_workspace_focus(output, revision);
+            // The first opening sample has no client layer. It is not an
+            // empty workspace: leave focus pending for the first visible
+            // flip, subject to the same focus revision as any other flip.
+            if !opening_owner {
+                self.confirm_workspace_focus(output, revision);
+            }
             // A second head can flip before the dialog clears here. Ask
             // for a new focus receipt now that the barrier is gone.
             if cleared_dialog && self.workspaces.as_ref().unwrap().pending_focus.is_some() {
