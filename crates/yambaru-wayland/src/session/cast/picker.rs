@@ -153,7 +153,7 @@ impl Picker {
         mark
     }
 
-    fn confirmed(&self, state: &State) -> Option<(OutputId, Source, Mark)> {
+    fn shown(&self, state: &State) -> Option<(OutputId, Mark)> {
         if !self.current(state) {
             return None;
         }
@@ -162,6 +162,11 @@ impl Picker {
         if shown.revision != self.revision || shown.cursor != self.cursor {
             return None;
         }
+        Some((output, shown))
+    }
+
+    fn confirmed(&self, state: &State) -> Option<(OutputId, Source, Mark)> {
+        let (output, shown) = self.shown(state)?;
         Some((output, state.capture_source(output)?, shown))
     }
 }
@@ -169,6 +174,11 @@ impl Picker {
 impl State {
     pub(in crate::session) fn picking(&self) -> bool {
         self.cast.picker.is_some()
+    }
+
+    pub(in crate::session) fn shown_picker(&self) -> Option<OutputId> {
+        let (output, _) = self.cast.picker.as_ref()?.shown(self)?;
+        Some(output)
     }
 
     pub(in crate::session) fn start_picker(&mut self, fallback: OutputId) {

@@ -640,6 +640,40 @@ example has a 720x1280 logical desktop and produces upright 1080x1920
 screenshots. `yam snapshot` reports the physical timing and `rotation`
 separately. Changing rotation requires a new login.
 
+## Screen-reader feedback
+
+To hear workspace and keyboard focus changes, enable announcements in the
+[login profile](#optional-wayland-login):
+
+```toml
+version = 1
+
+[desktop]
+screen_reader = true
+```
+
+This setting is off by default. Home Manager accepts the same option under
+`wayland.windowManager.yambaru.settings.desktop`. Set it to `false` to
+turn off an included setting. Changing it requires a new login.
+
+Use an AT-SPI screen reader such as Orca on the same session bus. On NixOS,
+set `services.gnome.at-spi2-core.enable = true;` if the accessibility bus
+is not already enabled. Yambaru sends announcements to the reader. It does
+not start a reader or change the system's accessibility settings.
+
+Display and window numbers identify them within the login. Workspace
+numbers follow the order on that display. The overview and Alt-Tab report
+the confirmed selection. Shortcut help, keyboard modes and the screenshot
+picker announce their controls. Messages use numbers and fixed phrases,
+not window titles, app IDs, key presses, search text or custom labels.
+Other listeners on the accessibility bus can hear those messages too.
+Locking or leaving the session stops further announcements.
+
+The Nix package includes the windowless AT-SPI bridge. For a source build,
+compile `nix/announce.c` with the flags from `nix/announce.nix` and set
+`YAMBARU_ATSPI` to the trusted executable's absolute path when building
+Yambaru. There is no runtime `PATH` lookup.
+
 ## Optional clipboard manager
 
 By default, apps need keyboard focus to read or replace the clipboard
@@ -1016,6 +1050,7 @@ nix build -L .#checks.x86_64-linux.yambaru-apps-vm
 nix build -L .#checks.x86_64-linux.yambaru-lock-vm
 nix build -L .#checks.x86_64-linux.yambaru-sleep-vm
 nix build -L .#checks.x86_64-linux.yambaru-shell-vm
+nix build -L .#checks.x86_64-linux.yambaru-accessibility-vm
 nix build -L .#checks.x86_64-linux.yambaru-x11-vm
 nix build -L .#checks.x86_64-linux.yambaru-cast-vm
 nix build -L .#checks.x86_64-linux.yambaru-navigation-vm
@@ -1036,7 +1071,9 @@ for manual and idle locking, output reconnection, locker restart and PAM
 unlock in a disposable guest. `yambaru-sleep-vm` checks logind's sleep
 delay inhibitor, session lock requests and direct `yam lock` receipts,
 not suspend, wake or authentication. Use `yambaru-shell-vm` to exercise Waybar
-layout updates, panel space and dismissing a mako notification. Use
+layout updates, panel space and dismissing a mako notification.
+`yambaru-accessibility-vm` listens for desktop announcements over a real
+AT-SPI bus without requiring audio or a physical display. Use
 `yambaru-x11-vm` for rootless X11 applications alongside native Wayland
 clients. Use `cast` for headless capture permissions and `yambaru-cast-vm`
 for portal approval, PipeWire delivery and revocation. VM checks need KVM.

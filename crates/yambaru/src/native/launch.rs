@@ -1,5 +1,6 @@
 mod locker;
 mod portal;
+mod reader;
 mod shell;
 #[cfg(test)]
 mod tests;
@@ -23,6 +24,7 @@ pub(super) use locker::Locker;
 use nix::sys::signal::{SaFlags, SigAction, SigHandler, SigSet, Signal, sigaction};
 use nix::unistd::setsid;
 pub(super) use portal::Portal;
+pub(super) use reader::Reader;
 use rustix::io::{FdFlags, fcntl_setfd};
 use rustix::process::{
     Pid, PidfdFlags, getegid, geteuid, getgid, getuid, pidfd_open, pidfd_send_signal,

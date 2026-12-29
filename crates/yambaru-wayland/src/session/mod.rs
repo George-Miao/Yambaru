@@ -33,9 +33,9 @@ use smithay::wayland::shm::ShmState;
 use smithay::wayland::viewporter::ViewporterState;
 pub use transfer::GrabOwner;
 pub use workspaces::{
-    AppearanceRules, Background, InitialPlacement, OverviewCorners, PlacementEffect,
-    PlacementOutput, PlacementRules, PlacementWorkspace, SceneProfile, WorkspaceMode,
-    WorkspaceStatus,
+    Announcement, AppearanceRules, Background, Feedback, InitialPlacement, OverviewCorners,
+    PlacementEffect, PlacementOutput, PlacementRules, PlacementWorkspace, SceneProfile,
+    WorkspaceMode, WorkspaceStatus,
 };
 
 use crate::Trackpad;

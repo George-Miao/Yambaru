@@ -58,6 +58,14 @@ fn append(row: &mut String, field: &str, limit: usize) {
 }
 
 impl Recent {
+    pub(super) fn selection(&self) -> Option<(WindowId, usize, usize)> {
+        if !matches!(self.stage, Stage::Browsing) {
+            return None;
+        }
+        let selected = self.choices[self.selected].target().placement.window;
+        Some((selected, self.selected + 1, self.choices.len()))
+    }
+
     pub(super) fn current(&self, lab: &Workspaces) -> bool {
         self.choices
             .iter()

@@ -2,6 +2,7 @@
 let
   inherit (pkgs) lib;
   manifest = builtins.fromTOML (builtins.readFile ../crates/yambaru/Cargo.toml);
+  announce = import ./announce.nix { inherit pkgs; };
   # With -listenfd, upstream sends private display details to syslog.
   # Keep this child's logs on stderr under the launcher's control.
   satellite = pkgs.xwayland-satellite.overrideAttrs (old: {
@@ -63,6 +64,7 @@ let
     portal:
     let
       programs = {
+        YAMBARU_ATSPI = "${announce}/libexec/yambaru-announce";
         YAMBARU_LOCKER = "${pkgs.swaylock}/bin/swaylock";
         YAMBARU_XWAYLAND_SATELLITE = "${satellite}/bin/xwayland-satellite";
       }

@@ -20,6 +20,7 @@ use crate::session::tests::attach_window;
 use crate::{GrabOwner, GraphicsConfig, OutputConfig, SceneProfile, SignalPolicy, WindowConfig};
 
 mod corners;
+mod feedback;
 mod help;
 mod modes;
 mod picker;

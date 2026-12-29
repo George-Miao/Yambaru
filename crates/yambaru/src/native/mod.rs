@@ -87,6 +87,9 @@ pub(super) fn check(path: &Path) -> io::Result<()> {
     if let Some(window) = &config.window {
         Target::Desktop(None).admit(window)?;
     }
+    if config.screen_reader {
+        launch::Reader::check_support()?;
+    }
     if config.screencast {
         launch::Portal::check_support()?;
     }
@@ -218,6 +221,9 @@ pub(super) async fn run(
         launch::check_user()?;
     }
     let ipc_reload = config.ipc_reload;
+    let screen_reader = config.screen_reader;
+    let mut reader = screen_reader.then(launch::Reader::new).transpose()?;
+    let speech = reader.as_ref().map(launch::Reader::handle);
     let screencast = config.screencast;
     let mut portal = (desktop && screencast)
         .then(|| launch::Portal::new(socket))
@@ -287,6 +293,11 @@ pub(super) async fn run(
             if config.clipboard_manager != clipboard_manager {
                 return Err(io::Error::other(
                     "changing desktop.clipboard_manager requires restart",
+                ));
+            }
+            if config.screen_reader != screen_reader {
+                return Err(io::Error::other(
+                    "changing desktop.screen_reader requires restart",
                 ));
             }
             if config.screencast != screencast {
@@ -376,6 +387,9 @@ pub(super) async fn run(
                 let session = session.borrow();
                 if desktop {
                     report::publish(&publisher, &session);
+                }
+                if let Some(reader) = &mut reader {
+                    reader.sync(session.feedback());
                 }
                 // Confirmation wakes waiters; it need not finish their writes.
                 // Keep checking the interval until the last handoff. A new
@@ -473,6 +487,13 @@ pub(super) async fn run(
                 bridge.wait().await?;
                 Ok(None)
             };
+            let announcements = async {
+                let Some(reader) = &mut reader else {
+                    return pending().await;
+                };
+                reader.wait().await;
+                Ok(None)
+            };
             let image = async { export.wait().await.map(Some) };
             // Keep the same read across other wakes. Once ready, carry its
             // result through next's fairness yield to the next dispatch.
@@ -481,7 +502,8 @@ pub(super) async fn run(
                 loading.set(prepare());
                 Ok(None)
             };
-            let wake = or(supervisor, or(broker, or(admission, or(satellite, image))));
+            let services = or(broker, or(admission, or(satellite, image)));
+            let wake = or(supervisor, or(announcements, services));
             event = next(ready, deadline, or(settings, wake))
                 .await?
                 .transpose()?
@@ -501,6 +523,9 @@ pub(super) async fn run(
             let interval = session.lock_interval();
             let previous = requested.replace(interval);
             if session.lock_revision() != revision {
+                if let Some(speech) = &speech {
+                    speech.revoke();
+                }
                 publisher.revoke_native();
                 // A repeat can reap a dead locker before the next dispatch.
                 if previous == interval {
@@ -517,6 +542,9 @@ pub(super) async fn run(
     } else {
         server.run_native(stop, sample).await
     };
+    if let Some(speech) = speech {
+        speech.revoke();
+    }
     // All snapshot and hot-reload callbacks are gone. Revoke capture before
     // draining GPU and scanout uses, even on a failed display or IPC turn.
     let drained = {
@@ -542,7 +570,11 @@ pub(super) async fn run(
         Some(bridge) => bridge.settle().await,
         None => Ok(()),
     };
-    result.and(settled).and(drained).and(retired)
+    let closed = match reader {
+        Some(reader) => reader.settle().await,
+        None => Ok(()),
+    };
+    result.and(settled).and(drained).and(retired).and(closed)
 }
 
 fn bind(

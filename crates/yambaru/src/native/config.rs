@@ -34,6 +34,7 @@ pub(super) struct ProfileSet {
     pub lock_display_off: Option<Duration>,
     pub xwayland: bool,
     pub screencast: bool,
+    pub screen_reader: bool,
     pub ipc_reload: bool,
     // Changing this grant on reload requires a fresh login.
     pub clipboard_manager: Option<Arc<[String]>>,
@@ -179,6 +180,9 @@ struct Desktop {
     xwayland: bool,
     #[serde(default)]
     screencast: bool,
+
+    #[serde(default)]
+    screen_reader: bool,
 
     #[serde(default)]
     ipc_reload: bool,
@@ -969,6 +973,7 @@ fn resolve(file: File, policy: Policy, stage: &mut &'static str) -> io::Result<P
         lock_display_off,
         xwayland: settings.xwayland,
         screencast: settings.screencast,
+        screen_reader: settings.screen_reader,
         ipc_reload: settings.ipc_reload,
         clipboard_manager,
         autostart,
@@ -996,6 +1001,7 @@ mod tests {
     mod placement;
     mod privacy;
     mod profile;
+    mod screen_reader;
     mod shell;
     mod xwayland;
 

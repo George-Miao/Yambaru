@@ -163,6 +163,12 @@ let
       Disabled by default. Set false to override an included profile.
       Changes require a new login. SIGHUP works independently.
     '';
+    screen_reader = optional types.bool ''
+      Announce workspace, focus, switcher and dialog changes to screen readers
+      through AT-SPI. Requires system AT-SPI services and a running screen reader.
+      Disabled by default. Set false to override an included profile.
+      Changes require a new login.
+    '';
     screencast = optional types.bool ''
       Allow requests to share one monitor after confirmation. Disabled by
       default. Changes require a new login. Use a portal-enabled system

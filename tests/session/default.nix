@@ -286,6 +286,7 @@ let
   };
 
   x11Profile = file { desktop.xwayland = true; };
+  readerProfile = file { desktop.screen_reader = true; };
   stopBinding = overrides: {
     keyboard.bindings = [
       (
@@ -873,6 +874,21 @@ let
       exec ${python}/bin/python "$@"
     '';
 
+  listener =
+    pkgs.runCommandCC "yambaru-listen"
+      {
+        nativeBuildInputs = [ pkgs.pkg-config ];
+        buildInputs = [
+          pkgs.at-spi2-core
+          pkgs.glib
+        ];
+      }
+      ''
+        mkdir -p "$out/bin"
+        $CC -std=c11 -Wall -Wextra -Werror ${./listen.c} \
+          $(pkg-config --cflags --libs atspi-2 glib-2.0 gobject-2.0) -o "$out/bin/yambaru-listen"
+      '';
+
   entry = "share/wayland-sessions/yambaru.desktop";
   offline = {
     vlans = [ ];
@@ -1135,6 +1151,7 @@ in
     assert rejected { desktop.ipc_reload = "true"; };
     assert rejected { desktop.ipc_reload = 1; };
     assert rejected { desktop.xwayland = "true"; };
+    assert rejected { desktop.screen_reader = "true"; };
     assert rejected { desktop.screencast = "true"; };
     assert !(rejected { desktop.screencast = true; });
     assert rejected {
@@ -1460,6 +1477,7 @@ in
       assert "shell" not in profile["desktop"]
       assert "clipboard_manager" not in profile["desktop"]
       assert "xwayland" not in profile["desktop"]
+      assert "screen_reader" not in profile["desktop"]
       assert "screencast" not in profile["desktop"]
       assert "rules" not in profile["desktop"]
       placement = tomllib.loads(Path("${placement}").read_text())
@@ -1497,6 +1515,7 @@ in
       disabled = tomllib.loads(Path("${disableCast}").read_text())
       assert disabled["include"] == ["sharing.toml"] and disabled["desktop"]["screencast"] is False
       assert tomllib.loads(Path("${x11Profile}").read_text())["desktop"]["xwayland"] is True
+      assert tomllib.loads(Path("${readerProfile}").read_text())["desktop"]["screen_reader"] is True
       panels = tomllib.loads(Path("${shellProfile}").read_text())["desktop"]
       assert panels["shell"] == [["waybar", "-c", f"panel {i}", ""] for i in range(8)]
       assert panels["autostart"] == [["foot"]] * 32
@@ -1796,6 +1815,22 @@ in
           pkgs.mako
           pkgs.libnotify
         ];
+        virtualisation = offline;
+      };
+
+  yambaru-accessibility-vm =
+    sessionVm
+      {
+        sessionName = "yambaru-accessibility-vm";
+        sessionTest = ./accessibility.py;
+        sessionLog = false;
+      }
+      {
+        services.dbus.enable = true;
+        services.gnome.at-spi2-core.enable = true;
+        boot.kernelParams = [ "yambaru.accessibility-test=1" ];
+        environment.etc."session-test/accessibility-guest".source = ./accessibility.py;
+        environment.systemPackages = [ listener ];
         virtualisation = offline;
       };
 

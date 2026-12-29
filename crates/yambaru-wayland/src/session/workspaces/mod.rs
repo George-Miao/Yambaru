@@ -21,6 +21,7 @@ use yambaru_core::{OutputId, Placement, SavedOutput, Subscription, WindowId, Wor
 pub use self::background::Background;
 use self::client::Client;
 pub use self::corners::OverviewCorners;
+pub use self::feedback::{Announcement, Feedback};
 pub(super) use self::hud::Hud;
 pub use self::motion::SceneProfile;
 pub(super) use self::motion::Visual;
@@ -41,6 +42,7 @@ mod client;
 mod commands;
 mod corners;
 mod dialog;
+mod feedback;
 mod focus;
 mod hud;
 mod indicators;
