@@ -276,7 +276,29 @@ def layouts(keyboard, head):
             press(keyboard, e.KEY_A)
             wait_for(lambda: PROBE.read_text() == "received")
             print("shell: foot received ordinary input under Waybar")
-    return frame
+    return frame, previous, surface
+
+
+def top_strip(mouse, zone):
+    # Move from the client into the top strip, staying inside the bar's
+    # horizontal span. Do not move again until the new frame has presented.
+    state = seat()
+    for dx, dy in ((4000, 4000), (-12, -4000), (0, 12)):
+        if dx:
+            mouse.write(e.EV_REL, e.REL_X, dx)
+        mouse.write(e.EV_REL, e.REL_Y, dy)
+        mouse.syn()
+        state = seat(lambda s: s["motions"] > state["motions"])
+    assert 0 < state["pointer"][1] < zone
+    return state["pointer"]
+
+
+def toggle_fullscreen(keyboard, frame, height):
+    # Require a new configure, ack, matching attachment and frame callback
+    # from foot. A cursor update or the earlier layout switch is not enough.
+    offset = FOOT.stat().st_size
+    chord(keyboard, e.KEY_F)
+    return desktop(frame, focused=True, ready=lambda: resized(offset, height))
 
 
 def bus(*argv):
@@ -364,11 +386,26 @@ def main():
         start(export=False)
         check_environment()
         head = single_head(snapshot())
-        frame = layouts(keyboard, head)
+        frame, zone, panel = layouts(keyboard, head)
+        bar, foot = running(BAR), running(FOOT)
         focused = seat()["focus"]
+        enter = rf"wl_pointer[@#]\d+\.enter\(\d+, {panel},".encode()
+        offset = BAR.stat().st_size
+        point = top_strip(mouse, zone)
+        trace_event(BAR, enter, offset)
+        offset = FOOT.stat().st_size
+        frame = toggle_fullscreen(keyboard, frame, head["height"])
+        trace_event(FOOT, rf"wl_pointer[@#]\d+\.enter\(\d+, {foot_surface()},".encode(), offset)
+        assert seat()["pointer"] == point and seat()["focus"] == focused
         frame = notify(mouse, head, frame)
         assert seat()["focus"] == focused
-        bar, foot = running(BAR), running(FOOT)
+        point = top_strip(mouse, zone)
+        offset = BAR.stat().st_size
+        frame = toggle_fullscreen(keyboard, frame, head["height"] - zone)
+        trace_event(BAR, enter, offset)
+        assert running(BAR) == bar and running(FOOT) == foot
+        assert seat()["pointer"] == point and seat()["focus"] == focused
+        print("shell: fullscreen retained notifications and restored Waybar space")
         offset = FOOT.stat().st_size
         options = pilot()
         options["env"]["PYTHONPATH"] = os.environ["PYTHONPATH"]

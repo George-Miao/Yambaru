@@ -92,6 +92,7 @@ impl State {
         &self,
         id: usize,
         band: Band,
+        fullscreen: bool,
     ) -> impl DoubleEndedIterator<Item = &Rc<Surface>> {
         let visible = !self.locked();
         band.layers().into_iter().flat_map(move |layer| {
@@ -102,7 +103,12 @@ impl State {
                 .filter(move |role| {
                     visible
                         && role.target.head() == Some(id)
-                        && role.current.is_some_and(|settings| settings.layer == layer)
+                        && role.current.is_some_and(|settings| {
+                            settings.layer == layer
+                                && (!fullscreen
+                                    || layer != Layer::Top
+                                    || settings.keyboard == KeyboardInteractivity::Exclusive)
+                        })
                 })
                 .flat_map(|role| role.tree.iter())
         })

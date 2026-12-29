@@ -151,17 +151,12 @@ impl Head {
             .unwrap()
             .loc
             .to_f64();
-        if !state.locked() {
-            shell.members = scene.members.take();
-            shell.shell(state, self.id, origin, &mut queued);
-            scene.members = shell.members.take();
-        }
         let plan = queued.workspace.as_deref_mut().unwrap();
         let passive = plan.passive();
         if passive {
             // Navigation previews do not enter surfaces or change output
             // preferences. Retain the canonical membership through the flip.
-            scene.members = None;
+            shell.members = scene.members.take();
         }
         let indicator = if let Some(frame) = queued.cast {
             let red = match previous.and_then(|p| p.indicator.as_ref()) {
@@ -183,7 +178,7 @@ impl Head {
         let mut next = Receipt {
             scene,
             shell: Image::default(),
-            below: shell.overlays,
+            below: 0,
             windows: Vec::new(),
             bodies: Vec::new(),
             fills: Vec::new(),
@@ -215,6 +210,17 @@ impl Head {
                     Rc::new(Upload { hud, texture })
                 }
             });
+        }
+        // Only an accepted owner sample can hide ordinary top panels.
+        if !state.locked() {
+            if !passive {
+                shell.members = next.scene.members.take();
+            }
+            shell.shell(state, self.id, origin, &mut queued);
+            next.below = shell.overlays;
+            if !passive {
+                next.scene.members = shell.members.take();
+            }
         }
         next.foreground = next.scene.samples.len();
         if !passive {

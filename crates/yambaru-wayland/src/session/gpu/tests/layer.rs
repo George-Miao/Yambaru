@@ -11,11 +11,15 @@ use wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_shell_v1::{
 use wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_surface_v1::{
     Anchor, Event, ZwlrLayerSurfaceV1,
 };
+use wayland_server::ListeningSocket;
 use yambaru_color::Kind;
 use yambaru_core::geometry::{Point, Rect, Size};
 use yambaru_render::effects::Program;
 
 use super::{Client, Session, TestInput, attach, export, pixel, sync, wait, workspace};
+use crate::keyboard::Profile;
+use crate::session::Target;
+use crate::session::tests::receive;
 use crate::{GraphicsConfig, WorkspaceMode};
 
 pub(super) type Shell = ZwlrLayerShellV1;
@@ -103,6 +107,10 @@ impl Peer {
     }
 
     fn map(&self, panel: &Panel, bgra: [u8; 4], id: u32) {
+        self.paint(panel, bgra, Some(id));
+    }
+
+    fn paint(&self, panel: &Panel, bgra: [u8; 4], feedback: Option<u32>) {
         let qh = self.queue.handle();
         let [w, h] = panel.size.map(|v| v as i32);
         let mut file = tempfile::tempfile().unwrap();
@@ -117,12 +125,14 @@ impl Peer {
         let surface = &panel.surface;
         surface.attach(Some(&buffer), 0, 0);
         surface.damage(0, 0, w, h);
-        surface.frame(&qh, id);
-        self.client
-            .presentation
-            .as_ref()
-            .unwrap()
-            .feedback(surface, &qh, id);
+        if let Some(id) = feedback {
+            surface.frame(&qh, id);
+            self.client
+                .presentation
+                .as_ref()
+                .unwrap()
+                .feedback(surface, &qh, id);
+        }
         surface.commit();
         buffer.destroy();
         pool.destroy();
@@ -227,6 +237,132 @@ fn shell_bands_occlude_in_display_order_but_never_reach_capture_or_its_blur() {
         shell.sync(session);
         assert!(shell.client.feedback.contains(&(2, Some(4))));
         assert!(capture(session).await == before);
+    });
+}
+
+#[test]
+fn entirely_clipped_fullscreen_tree_leaves_the_panel_visible_on_pixman() {
+    let dir = tempfile::tempdir().unwrap();
+    let listener = ListeningSocket::bind_absolute(dir.path().join("panel")).unwrap();
+    let mut session = Session::new(
+        listener,
+        Target::Virtual {
+            width: 640,
+            height: 480,
+        },
+        || {},
+    )
+    .unwrap();
+    session.state.enable_desktop().unwrap();
+    session
+        .state
+        .connect_workspace(0, &session.outputs[0].head, "Virtual-1")
+        .unwrap();
+    session.workspace_time(Duration::ZERO).unwrap();
+    let mut file = tempfile::tempfile().unwrap();
+    file.write_all(&[173; 16384]).unwrap();
+    let (conn, queue, app, root) = attach(&mut session, &file);
+    session.present_workspaces().unwrap();
+    let mut shell = Peer::new(&mut session);
+    let panel = shell.panel(Layer::Top, [640, 40]);
+    shell.sync(&mut session);
+    shell.paint(&panel, RED, None);
+    shell.sync(&mut session);
+    app.toplevel.as_ref().unwrap().set_fullscreen(None);
+    conn.flush().unwrap();
+    session.dispatch().unwrap();
+    session.present_workspaces().unwrap();
+    assert_eq!(session.workspace_pixel(0, 96, 15), Some([173; 3]));
+    app.crop_to_gap(&queue.handle(), &root, &file);
+    conn.flush().unwrap();
+    session.dispatch().unwrap();
+    session.present_workspaces().unwrap();
+    assert_eq!(session.workspace_pixel(0, 96, 15), Some([255, 0, 0]));
+}
+
+#[test]
+#[ignore = "requires isolated Lavapipe"]
+fn fullscreen_restores_the_latest_panel_only_on_a_confirmed_flip() {
+    workspace::render_desktop(async |session| {
+        session.install_keyboard(Profile::desktop().prepare().unwrap());
+        session.input(TestInput::Motion(580., 410., 1));
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(&[173; 16384]).unwrap();
+        let (conn, mut queue, mut app, root) = attach(session, &file);
+        workspace::settle(session).await;
+        let top = app.toplevel.as_ref().unwrap();
+        let mut shell = Peer::new(session);
+        let panel = shell.panel(Layer::Top, [640, 40]);
+        let notice = shell.panel(Layer::Overlay, [40, 40]);
+        shell.sync(session);
+        notice.role.set_margin(0, 0, 0, 200);
+        shell.map(&panel, RED, 1);
+        shell.map(&notice, GREEN, 2);
+        shell.conn.flush().unwrap();
+        let normal = wait(session, 0).await;
+        assert_primary(pixel(session, 0, 96, 15), RED);
+        assert!(session.flip(normal, Duration::from_millis(20), 1));
+        shell.sync(session);
+
+        // Leave the resize unanswered. The retained square buffer fits
+        // x=80..560. Both the panel and the idle badges must be gone.
+        top.set_fullscreen(None);
+        conn.flush().unwrap();
+        let full = wait(session, 0).await;
+        for x in [96, 546] {
+            assert_primary(pixel(session, 0, x, 15), [173, 173, 173, 255]);
+        }
+        assert_primary(pixel(session, 0, 220, 15), GREEN);
+        assert!(session.flip(full, Duration::from_millis(100), 2));
+
+        // Changing a hidden panel does not present it. Force a fresh
+        // visible frame via the overlay, then reject the first restore.
+        shell.map(&panel, BLUE, 3);
+        shell.map(&notice, RED, 4);
+        shell.conn.flush().unwrap();
+        let update = wait(session, 0).await;
+        assert_primary(pixel(session, 0, 220, 15), RED);
+        assert_primary(pixel(session, 0, 96, 15), [173, 173, 173, 255]);
+        assert!(session.flip(update, Duration::from_millis(120), 3));
+        assert_eq!(shell.sync(session), [(4, 120)]);
+        top.unset_fullscreen();
+        conn.flush().unwrap();
+        let failed = wait(session, 0).await;
+        assert_primary(pixel(session, 0, 96, 15), BLUE);
+        assert!(session.fail(failed));
+        assert!(shell.sync(session).is_empty());
+        assert!(!shell.client.feedback.iter().any(|&(id, _)| id == 3));
+        let restored = wait(session, 0).await;
+        assert_primary(pixel(session, 0, 96, 15), BLUE);
+        assert!(session.flip(restored, Duration::from_millis(220), 4));
+        assert_eq!(shell.sync(session), [(3, 220)]);
+        assert!(shell.client.feedback.contains(&(3, Some(4))));
+
+        // The restored receipt must authorize a fresh desktop shortcut,
+        // not just another request from the toplevel.
+        app.seat.as_ref().unwrap().get_keyboard(&queue.handle(), ());
+        conn.flush().unwrap();
+        session.dispatch().unwrap();
+        receive(&mut queue, &mut app);
+        assert_eq!(app.focused.as_ref(), Some(&root));
+        assert_eq!(app.fullscreen, Some(false));
+        for (i, (code, pressed)) in [(125, true), (33, true), (33, false), (125, false)]
+            .into_iter()
+            .enumerate()
+        {
+            session.input(TestInput::Key(code, pressed, 230 + i as u32));
+        }
+        let full = wait(session, 0).await;
+        receive(&mut queue, &mut app);
+        assert_eq!(app.fullscreen, Some(true));
+        assert_primary(pixel(session, 0, 96, 15), [173, 173, 173, 255]);
+        assert!(session.flip(full, Duration::from_millis(260), 5));
+
+        app.crop_to_gap(&queue.handle(), &root, &file);
+        conn.flush().unwrap();
+        let clipped = wait(session, 0).await;
+        assert_primary(pixel(session, 0, 96, 15), BLUE);
+        assert!(session.flip(clipped, Duration::from_millis(280), 6));
     });
 }
 

@@ -14,8 +14,10 @@ use wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_surface_v1::{
     Anchor, Error, KeyboardInteractivity,
 };
 use yambaru::TestInput::{Button, Key, Motion, RemoveOutput};
+use yambaru_core::Subscription;
 use yambaru_core::layout::Mode;
 use yambaru_harness::ClientEvent as Event;
+use yambaru_wayland::keyboard::Profile;
 use yambaru_wayland::{Session, WorkspaceMode};
 
 mod client;
@@ -29,6 +31,9 @@ const GREEN: [u8; 3] = [0, 255, 0];
 const BLUE: [u8; 3] = [0, 0, 255];
 const YELLOW: [u8; 3] = [255, 255, 0];
 const F1: u32 = 59;
+const SUPER: u32 = 125;
+const O: u32 = 24;
+const ESC: u32 = 1;
 
 fn run(name: &str, test: fn(&Path, &Server)) {
     isolated(
@@ -310,6 +315,230 @@ fn composition(runtime: &Path, server: &Server) {
     });
 }
 
+fn expanded(app: &mut Client, height: i32) {
+    app.configure(640, height);
+    assert_eq!(app.client.fullscreen_configured(), height == 480);
+    assert_eq!(app.client.maximized(), height == 448);
+    assert!(app.client.ack_configure());
+    let id = app.client.commit_acked(640, height, BLUE).unwrap();
+    app.expect(Event::Frame(id));
+}
+
+#[test]
+#[ignore = "requires the opt-in headless workspace session"]
+fn fullscreen_hides_only_the_controlling_heads_panel_tree() {
+    run(
+        "fullscreen_hides_only_the_controlling_heads_panel_tree",
+        fullscreen,
+    );
+}
+
+fn fullscreen(runtime: &Path, server: &Server) {
+    let (mut app, output) = window(runtime, server, 1, BLUE);
+    server.call(|s| {
+        let (_, preview) = head(s, 0);
+        let id = s
+            .workspace_scene()
+            .unwrap()
+            .desktop()
+            .windows()
+            .next()
+            .unwrap();
+        s.workspace_subscribe(preview, "docs", Subscription::Saved)
+            .unwrap();
+        s.workspace_share(id, "docs").unwrap();
+    });
+    let preview = app.output();
+    assert_ne!(preview, output);
+    let mut other = Shell::new(server, Some(preview), Layer::Top);
+    panel(&mut other);
+    other.show();
+    let mut bar = Shell::new(server, Some(output), Layer::Top);
+    panel(&mut bar);
+    let child = bar.child();
+    bar.show();
+    resize(&mut app, 448);
+    let mut toast = notice(server, output);
+
+    app.client.maximize(true).unwrap();
+    expanded(&mut app, 448);
+    let panels = |s: &mut Session| {
+        assert_eq!(pixel(s, 0, 180, 20), GREEN);
+        assert_eq!(pixel(s, 1, 540, 30), GREEN);
+        assert_eq!(pixel(s, 1, 390, 54), YELLOW);
+        assert_eq!(pixel(s, 1, 168, 135), RED);
+    };
+    server.call(panels);
+    click(server, 900., 48., 1);
+    bar.buttons(&pair(BTN_LEFT, 2));
+    assert_eq!(bar.pointer(), Some((&child, 20., 32.)));
+
+    // A fullscreen hint naming the tagged preview cannot move control.
+    // The panel and its overhanging child both leave the 150% head.
+    app.client.fullscreen(Some(preview)).unwrap();
+    expanded(&mut app, 480);
+    bar.sync();
+    assert!(bar.pointer().is_none());
+    bar.reset_activity();
+    bar.submit();
+    bar.sync();
+    click(server, 1000., 20., 4);
+    app.left_button(true, 5);
+    app.left_button(false, 6);
+    click(server, 900., 48., 7);
+    app.left_button(true, 8);
+    app.left_button(false, 9);
+    click(server, 752., 90., 10);
+    toast.buttons(&pair(BTN_LEFT, 11));
+    click(server, 240., 20., 13);
+    other.buttons(&pair(BTN_LEFT, 14));
+    bar.hidden();
+    server.call(|s| {
+        assert_eq!(pixel(s, 0, 180, 20), GREEN);
+        assert_eq!(pixel(s, 1, 540, 30), BLUE);
+        assert_eq!(pixel(s, 1, 390, 54), BLUE);
+        assert_eq!(pixel(s, 1, 168, 135), RED);
+    });
+
+    // The original reservation, callback and subsurface survive the
+    // fullscreen round trip without reattaching either panel buffer.
+    app.client.fullscreen(None).unwrap();
+    expanded(&mut app, 448);
+    bar.presented();
+    server.call(panels);
+    click(server, 900., 48., 16);
+    bar.buttons(&pair(BTN_LEFT, 17));
+    assert_eq!(bar.pointer(), Some((&child, 20., 32.)));
+
+    // Transfer control to the tagged copy. The old workspace retains its
+    // fullscreen slot, but it now displays a preview, not the owner.
+    app.client.fullscreen(Some(output)).unwrap();
+    expanded(&mut app, 480);
+    bar.submit();
+    bar.sync();
+    click(server, 160., 240., 19);
+    app.expect(Event::PreferredScale(120));
+    resize(&mut app, 448);
+    assert!(!app.client.fullscreen_configured());
+    bar.presented();
+    server.call(panels);
+    click(server, 1000., 20., 22);
+    bar.buttons(&pair(BTN_LEFT, 23));
+}
+
+#[test]
+#[ignore = "requires the opt-in headless workspace session"]
+fn fullscreen_retires_panel_grabs_and_old_popup_serials() {
+    run(
+        "fullscreen_retires_panel_grabs_and_old_popup_serials",
+        |runtime, server| {
+            let (mut app, output) = window(runtime, server, 0, BLUE);
+            let mut menu = notice(server, output);
+            menu.role.set_layer(Layer::Top);
+            menu.show();
+            click(server, 112., 40., 1);
+            menu.buttons(&pair(BTN_LEFT, 2));
+            app.client.fullscreen(Some(output)).unwrap();
+            expanded(&mut app, 480);
+            app.client.fullscreen(None).unwrap();
+            resize(&mut app, 480);
+            // No intervening key or click replaced this serial. A new display
+            // of the same mapped surface must not bring its old grant back.
+            let denied = menu.denied_popup();
+            menu.dismiss(denied);
+
+            click(server, 112., 40., 4);
+            menu.buttons(&pair(BTN_LEFT, 5));
+            let popup = menu.popup();
+            server.call(|s| assert_eq!(pixel(s, 0, 128, 112), YELLOW));
+            app.client.fullscreen(Some(output)).unwrap();
+            expanded(&mut app, 480);
+            menu.popup_done();
+            click(server, 128., 112., 7);
+            app.left_button(true, 8);
+            app.left_button(false, 9);
+            menu.buttons(&[]);
+            app.client.fullscreen(None).unwrap();
+            resize(&mut app, 480);
+            server.call(|s| assert_eq!(pixel(s, 0, 112, 120), BLUE));
+            menu.dismiss(popup);
+
+            // A panel press still held when its tree disappears cannot move
+            // to the window, nor may it block the next real click.
+            server.input(Motion(112., 40., 10));
+            server.input(Button(BTN_LEFT, true, 11));
+            menu.buttons(&[(BTN_LEFT, true, 11)]);
+            app.client.fullscreen(Some(output)).unwrap();
+            expanded(&mut app, 480);
+            server.input(Button(BTN_LEFT, false, 12));
+            click(server, 112., 40., 13);
+            app.left_button(true, 14);
+            app.left_button(false, 15);
+            menu.buttons(&[]);
+        },
+    );
+}
+
+#[test]
+#[ignore = "requires the opt-in headless desktop session"]
+fn fullscreen_preserves_exclusive_shell_and_passive_overview_panels() {
+    isolated(
+        "fullscreen_preserves_exclusive_shell_and_passive_overview_panels",
+        |_, exe| Command::new(exe),
+        |runtime| {
+            server::run_with(runtime, Session::bind_desktop_headless, |server| {
+                let profile = Profile::desktop().prepare().unwrap();
+                server.call(move |s| s.install_keyboard(profile));
+                let (mut app, output) = window(runtime, server, 0, BLUE);
+                app.client.fullscreen(Some(output)).unwrap();
+                expanded(&mut app, 480);
+                let mut menu = notice(server, output);
+                menu.role.set_layer(Layer::Top);
+                menu.role
+                    .set_keyboard_interactivity(KeyboardInteractivity::Exclusive);
+                menu.show();
+                app.expect(Event::KeyboardFocus(false));
+                server.call(|s| assert_eq!(pixel(s, 0, 112, 40), RED));
+                tap(server, 1);
+                menu.keys(&pair(F1, 1));
+                menu.role
+                    .set_keyboard_interactivity(KeyboardInteractivity::OnDemand);
+                menu.submit();
+                menu.sync();
+                app.expect(Event::KeyboardFocus(true));
+                menu.keys(&[]);
+                server.call(|s| assert_eq!(pixel(s, 0, 112, 40), BLUE));
+
+                server.input(Motion(192., 192., 3));
+                server.input(Key(SUPER, true, 4));
+                server.refresh(|s| s.input(Key(O, true, 5)));
+                server.input(Key(O, false, 6));
+                server.input(Key(SUPER, false, 7));
+                menu.presented();
+                server.call(|s| {
+                    assert_eq!(s.workspace_status(0).unwrap().mode, WorkspaceMode::Overview);
+                    assert_eq!(pixel(s, 0, 112, 40), RED);
+                });
+                server.refresh(|s| s.input(Key(ESC, true, 8)));
+                server.input(Key(ESC, false, 9));
+                server.call(|s| {
+                    assert_eq!(s.workspace_status(0).unwrap().mode, WorkspaceMode::Idle);
+                    assert_eq!(pixel(s, 0, 112, 40), BLUE);
+                });
+                menu.keys(&[]);
+                server.input(Key(SUPER, true, 10));
+                server.input(Key(33, true, 11));
+                server.input(Key(33, false, 12));
+                server.input(Key(SUPER, false, 13));
+                resize(&mut app, 480);
+                assert!(!app.client.fullscreen_configured());
+                server.call(|s| assert_eq!(pixel(s, 0, 112, 40), RED));
+                menu.keys(&[]);
+            })
+        },
+    );
+}
+
 #[test]
 #[ignore = "requires the opt-in headless workspace session"]
 fn keyboard_follows_committed_intent_and_real_clicks() {
@@ -393,8 +622,6 @@ fn above_layer_click_preserves_overview() {
 }
 
 fn overview(runtime: &Path, server: &Server) {
-    const SUPER: u32 = 125;
-    const O: u32 = 24;
     const BTN_RIGHT: u32 = 0x111;
     let (mut left, primary) = window(runtime, server, 0, GREEN);
     let mut panel = notice(server, primary);

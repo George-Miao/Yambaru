@@ -308,6 +308,47 @@ impl State {
         true
     }
 
+    // Fullscreen removes the tree from the presentation, not the mapping.
+    // A grab or a popup serial must not survive that gap, even if the same
+    // panel buffer returns. Use the confirmed shell, not the next layout.
+    pub(in crate::session) fn retire_hidden_panels(&mut self, id: usize) {
+        let hidden = |state: &Self, root: &WlSurface| {
+            state
+                .layer
+                .roles
+                .iter()
+                .any(|role| role.root == *root && role.target.head() == Some(id))
+                && !state
+                    .heads
+                    .iter()
+                    .any(|head| head.shell.iter().any(|item| item.root == *root))
+        };
+        if self
+            .trigger
+            .as_ref()
+            .and_then(|trigger| trigger.layer_root())
+            .is_some_and(|root| hidden(self, root))
+        {
+            self.trigger = None;
+        }
+        if let Some(press) = self.pressed_layer()
+            && hidden(self, &press.root)
+        {
+            let surface = press.surface.clone();
+            self.release_layer();
+            self.retire_press(&surface);
+        }
+        if self
+            .layer
+            .input
+            .menu
+            .as_ref()
+            .is_some_and(|menu| hidden(self, &menu.root))
+        {
+            self.dismiss_menu();
+        }
+    }
+
     pub(in crate::session) fn retire_layers(&mut self) {
         self.prune_layers();
         self.layer.input.retired = true;

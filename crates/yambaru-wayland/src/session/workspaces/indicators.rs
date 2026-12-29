@@ -129,6 +129,10 @@ impl State {
         canvas: Canvas<'_>,
         targets: &mut Targets,
     ) -> io::Result<Option<Hud>> {
+        let kind = self.drag_kind();
+        if targets.fullscreen && kind.is_none() {
+            return Ok(None);
+        }
         let lab = self.workspaces.as_deref().expect("workspace session");
         let (head, spec) = lab.heads[&id];
         let pointer = self.pointer.current_location().to_i32_floor::<i32>();
@@ -138,7 +142,7 @@ impl State {
             spec,
             canvas,
             font: lab.labels.font(output.current_scale().fractional_scale()),
-            kind: self.drag_kind(),
+            kind,
             preview: self.drag_preview(),
             idle: None,
             status: None,
@@ -148,8 +152,14 @@ impl State {
             },
         };
         foreground.feedback()?;
-        foreground.destinations(targets)?;
-        foreground.roles(targets)?;
+        // A resize on a different head must not bring back idle labels
+        // here. Move and share still need their visible drop targets.
+        if !targets.fullscreen || matches!(kind, Some(Kind::Move | Kind::Share)) {
+            foreground.destinations(targets)?;
+        }
+        if !targets.fullscreen {
+            foreground.roles(targets)?;
+        }
         foreground.canvas.finish(foreground.font)
     }
 }

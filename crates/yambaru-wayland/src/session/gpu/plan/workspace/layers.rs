@@ -145,7 +145,12 @@ impl Scene {
         origin: Location,
         queued: &mut Queued,
     ) {
-        for placement in state.layer_surfaces(id, band) {
+        let fullscreen = queued
+            .workspace
+            .as_ref()
+            .expect("staged workspace")
+            .fullscreen();
+        for placement in state.layer_surfaces(id, band, fullscreen) {
             let surface = &placement.surface;
             let location = placement.bounds.loc.to_f64() - origin;
             with_states(surface, |data| {

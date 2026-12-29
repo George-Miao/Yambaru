@@ -117,9 +117,14 @@ fn exercise(runtime: &Path, server: &Server) {
         });
     };
 
+    // Both modes have identical dimensions without a panel. Only
+    // fullscreen should uncover the pixels beneath both corner labels.
+    let labels = || server.call(|s| [pixel(s, 0, 15, 15), pixel(s, 0, 630, 15)]);
     app.client.maximize(true).unwrap();
     accept(&mut app, 640, 480, ModeState::Maximized);
     expanded();
+    let marked = labels();
+    assert!(marked.into_iter().all(|pixel| pixel != RED));
     app.client.maximize(false).unwrap();
     accept(&mut app, 320, 480, ModeState::Normal);
     restored();
@@ -148,6 +153,7 @@ fn exercise(runtime: &Path, server: &Server) {
     app.client.fullscreen(Some(dock_name)).unwrap();
     accept(&mut app, 640, 480, ModeState::Fullscreen);
     expanded();
+    assert_eq!(labels(), [RED; 2]);
     app.client.maximize(true).unwrap();
     app.sync();
     assert!(app.client.fullscreen_configured());
@@ -157,6 +163,7 @@ fn exercise(runtime: &Path, server: &Server) {
     app.client.fullscreen(None).unwrap();
     accept(&mut app, 640, 480, ModeState::Maximized);
     expanded();
+    assert_eq!(labels(), marked);
     app.client.maximize(false).unwrap();
     accept(&mut app, 240, 180, ModeState::Normal);
     floated();

@@ -348,13 +348,19 @@ impl Shell {
         popup
     }
 
+    pub(super) fn popup_done(&mut self) {
+        self.wire.wait("popup_done", |e| e.popup_done);
+    }
+
     pub(super) fn dismiss(&mut self, popup: Popup) {
-        self.wire
-            .wait("popup_done after outside click", |e| e.popup_done);
+        self.popup_done();
         popup.role.destroy();
         popup.xdg.destroy();
         popup.surface.destroy();
         self.show();
+        self.wire.events.popup_done = false;
+        self.wire.events.popup_configured = false;
+        self.wire.events.popup_geometry = false;
     }
 
     pub(super) fn submit(&self) {

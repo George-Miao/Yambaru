@@ -184,8 +184,15 @@ impl Queued {
         }
     }
 
-    pub(super) fn painted_panels(&mut self, samples: &[Option<super::projected::Sample>]) {
-        let mut drawn = samples.iter();
+    pub(super) fn painted_panels(
+        &mut self,
+        above: &[Option<super::projected::Sample>],
+        below: &[Option<super::projected::Sample>],
+    ) {
+        // The software path imports the backdrop first. Publish the same
+        // front-to-back input and callback order as the GPU.
+        self.shell.rotate_left(below.len());
+        let mut drawn = above.iter().chain(below);
         self.shell.retain(|item| {
             if drawn.next().unwrap().is_none() {
                 return false;

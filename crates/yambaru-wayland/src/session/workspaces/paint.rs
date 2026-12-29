@@ -14,7 +14,7 @@ use smithay::wayland::fractional_scale::with_fractional_scale;
 use yambaru_color::style::Role as Accent;
 use yambaru_core::control::{Role, Target, View};
 use yambaru_core::geometry::{PixelRect, Point as Position, Rect, Size};
-use yambaru_core::layout::Mode;
+use yambaru_core::layout::{Expansion, Mode};
 use yambaru_core::motion::Timing;
 use yambaru_core::navigation::Preview;
 use yambaru_core::presented::{Fit, Submission};
@@ -22,6 +22,7 @@ use yambaru_core::scene::Scene;
 use yambaru_core::{OutputId, WindowId, WorkspaceId, drag};
 
 use super::super::ime::Popup;
+use super::super::layer::Band;
 use super::super::projected::{self, Projection};
 use super::super::scene::{self, Layer, Queued};
 use super::super::shell::{key, top};
@@ -42,6 +43,7 @@ mod status;
 pub(super) struct Targets {
     head: Option<drag::Head>,
     layout: Option<Mode>,
+    pub(super) fullscreen: bool,
     pub(super) tiles: Vec<(View, Fit, Option<drag::Tile>)>,
     pub(super) indicators: Vec<(Rect, drag::Indicator)>,
     pub(super) shelf: Option<Shelf>,
@@ -83,6 +85,9 @@ impl Targets {
                     .is_some_and(|p| !p.popup && p.target == view.target)
             })
         });
+        // Fullscreen is a one-slot layout. An entirely clipped tree,
+        // including one with only popup pixels, cannot cover the shell.
+        self.fullscreen &= !self.tiles.is_empty();
         for layer in layers
             .iter()
             .filter(|l| l.projection.is_some_and(|p| p.popup))
@@ -318,6 +323,10 @@ impl WorkspaceFrame {
         self.preview.is_some() || self.targets.is_passive()
     }
 
+    pub(in crate::session) fn fullscreen(&self) -> bool {
+        self.targets.fullscreen
+    }
+
     pub(in crate::session) fn accepted(&mut self, layers: &[Layer]) {
         self.targets.accepted(layers);
     }
@@ -371,6 +380,7 @@ impl WorkspaceFrame {
             || old.is_passive() != new.is_passive()
             || old.head != new.head
             || old.layout != new.layout
+            || old.fullscreen != new.fullscreen
             || old.tiles != new.tiles
             || old.indicators != new.indicators
             || old.obstructions != new.obstructions
@@ -521,6 +531,10 @@ impl State {
         let output = plan.output;
         let spec = lab.heads.values().find(|(id, _)| *id == output).unwrap().1;
         let control = lab.scene.control();
+        let expansion = lab
+            .scene
+            .layout(plan.workspace)
+            .and_then(|layout| layout.expansion());
         for view in lab.scene.views(output).rev() {
             let target = view.target;
             let id = target.placement.window;
@@ -551,6 +565,15 @@ impl State {
             let fit = frame.fit();
             let owner = control.role(target) == Some(Role::Owner);
             let transparent = pose.as_ref().is_some_and(|pose| pose.sample.opacity == 0.);
+            // An expansion can outlive control. Only a mapped owner in
+            // this ordinary frame can cover the output's stationary UI.
+            if owner
+                && !transparent
+                && target.placement.workspace == plan.workspace
+                && expansion == Some((id, Expansion::Fullscreen))
+            {
+                plan.targets.fullscreen = true;
+            }
             if let Some(pose) = pose {
                 let role = if !owner {
                     Accent::Preview
@@ -705,8 +728,12 @@ impl State {
     ) -> io::Result<()> {
         let mut plan = self.prepare_workspace(id, queued);
         let mut cast = self.begin_cast(id, &queued.layers, plan.passive());
-        let (mut panels, split) = self.sample_panels(id, head, renderer, image, queued)?;
-        let (above, below) = panels.split_at_mut(split);
+        let mut below = queued.sample_panels(
+            self.layer_surfaces(id, Band::Below, false),
+            head,
+            renderer,
+            image,
+        )?;
         let lab = self.workspaces.as_mut().unwrap();
         if plan.passive() {
             projected::compose(
@@ -718,7 +745,7 @@ impl State {
                     &plan.pass.fits,
                     &plan.pass.fills,
                     lab.profile.map(|p| p.style),
-                    below,
+                    &mut below,
                     None,
                 ),
             )?;
@@ -732,7 +759,7 @@ impl State {
                 visuals: &visuals,
                 style: profile.style,
                 damage: plan.damage(),
-                backdrop: below,
+                backdrop: &mut below,
                 cast: cast.as_mut(),
             };
             let live = lab.canvases.entry(plan.output).or_default().draw(
@@ -749,7 +776,7 @@ impl State {
                 head,
                 image,
                 &mut queued.layers,
-                below,
+                &mut below,
                 cast.as_mut(),
             )?;
         }
@@ -774,8 +801,20 @@ impl State {
                 }
             }
         }
-        projected::front(renderer, head, image, above, self.scene_profile().is_some())?;
-        queued.painted_panels(&panels);
+        let mut above = queued.sample_panels(
+            self.layer_surfaces(id, Band::Above, plan.fullscreen()),
+            head,
+            renderer,
+            image,
+        )?;
+        projected::front(
+            renderer,
+            head,
+            image,
+            &mut above,
+            self.scene_profile().is_some(),
+        )?;
+        queued.painted_panels(&above, &below);
         let overlays = self.finish_layers(renderer, head, image, None)?;
         if !plan.passive() {
             queued.overlays(self, &overlays);
@@ -844,6 +883,7 @@ impl State {
         let mut plan = queued.workspace.take().expect("submitted frame");
         let methods = mem::take(&mut plan.methods);
         let publish = !plan.passive();
+        let fullscreen = plan.fullscreen();
         let output = plan.output;
         let revision = plan.focus_revision;
         let lab = self.workspaces.as_mut().unwrap();
@@ -876,6 +916,9 @@ impl State {
             self.head(id).queued = queued;
         }
         if shell_changed && !self.locked() {
+            if fullscreen {
+                self.retire_hidden_panels(id);
+            }
             self.sync_layer_input();
         }
         if publish && !outgoing && !self.locked() && !self.layer_focused() {

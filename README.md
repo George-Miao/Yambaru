@@ -497,6 +497,12 @@ socket to helpers. Public connections never get this access. Shell clients
 cannot lock the session or capture the screen through this permission.
 The [session lock](#session-lock) hides them and blocks their input.
 
+Maximized windows leave room for panels. Fullscreen hides ordinary
+top-layer panels and idle workspace labels on that display only.
+Overlays such as notifications and panels with exclusive keyboard access
+stay above fullscreen. Leaving fullscreen restores the panel and its
+reserved space without restarting it.
+
 `shell` takes up to eight literal argument lists, without variable or `~`
 expansion. Prefer absolute executable paths. `autostart` and `shell` run
 once when the desktop is ready. Programs are not restarted on exit or

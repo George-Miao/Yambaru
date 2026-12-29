@@ -53,6 +53,10 @@ impl Trigger {
             && self.owner.same_client_as(&root.id())
     }
 
+    pub(super) fn layer_root(&self) -> Option<&WlSurface> {
+        self.layer.as_ref().map(|item| &item.root)
+    }
+
     pub(super) fn permits_layer(&self, state: &State, root: &WlSurface, serial: Serial) -> bool {
         (serial == self.press || self.release == Some(serial))
             && self

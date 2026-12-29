@@ -114,8 +114,9 @@ in
         validated ${tests}/yambaru_wayland --ignored --exact \
           session::gpu::tests::workspace::unanswered_resize_gates_only_the_affected_head \
           session::gpu::tests::workspace::passive_receipts_follow_only_visible_or_authority_changes \
+          session::gpu::tests::layer::fullscreen_restores_the_latest_panel_only_on_a_confirmed_flip \
           session::gpu::tests::export::workspace_export_and_damage_follow_only_the_confirmed_generation
-        grep -Fq 'test result: ok. 3 passed; 0 failed; 0 ignored;' results
+        grep -Fq 'test result: ok. 4 passed; 0 failed; 0 ignored;' results
         touch "$out"
       '';
   yambaru-export = import ./export.nix {

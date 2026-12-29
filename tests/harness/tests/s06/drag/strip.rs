@@ -118,6 +118,31 @@ fn commit(app: &mut Client, width: i32, height: i32) {
     app.expect(Event::Frame(id));
 }
 
+#[test]
+#[ignore = "requires the opt-in headless workspace session"]
+fn resizing_on_another_output_keeps_fullscreen_clear() {
+    run(
+        "drag::strip::resizing_on_another_output_keeps_fullscreen_clear",
+        |runtime, server| {
+            let mut full = window(runtime, server, 0, "Full", RED);
+            full.client.shell().1.set_fullscreen(None);
+            full.sync();
+            commit(&mut full, 640, 480);
+            assert!(full.client.fullscreen_configured());
+            let mut app = window(runtime, server, 1, "Resize", GREEN);
+            press(server, RIGHT, 954., 240., 1);
+            hover(server, 994., 240., 5);
+            server.call(|s| {
+                assert_eq!(pixel(s, 1, 536, 210), GUIDE);
+                assert_eq!(pixel(s, 0, 15, 15), RED);
+                assert_eq!(pixel(s, 0, 630, 15), RED);
+            });
+            release(server, RIGHT, 6);
+            commit(&mut app, 360, 480);
+        },
+    );
+}
+
 fn resize(runtime: &Path, server: &Server) {
     let mut app = window(runtime, server, 1, "Resize", RED);
     // The requested 460-pixel column fits the output, but exceeds the

@@ -43,57 +43,50 @@ impl State {
             }
         }
     }
+}
 
-    // Import front to back, matching the GPU receipt order. The split keeps
-    // the desktop between the bands without ever creating a fake Window.
-    pub(in crate::session) fn sample_panels(
-        &self,
-        id: usize,
+impl Queued {
+    // Import each band front to back. The upper band has to wait until
+    // the compositor knows which application surfaces were drawn.
+    pub(in crate::session) fn sample_panels<'a>(
+        &mut self,
+        items: impl Iterator<Item = &'a Rc<Surface>>,
         output: &Output,
         renderer: &mut PixmanRenderer,
         image: &Image<'static, 'static>,
-        queued: &mut Queued,
-    ) -> io::Result<(Vec<Option<Sample>>, usize)> {
+    ) -> io::Result<Vec<Option<Sample>>> {
         let mut samples = Vec::new();
-        if self.locked() || self.layer.roles.is_empty() {
-            return Ok((samples, 0));
+        let mut items = items.peekable();
+        if items.peek().is_none() {
+            return Ok(samples);
         }
         let screen = Rectangle::<f64, Physical>::from_size(
             (image.width() as f64, image.height() as f64).into(),
         );
         let scale = output.current_scale().fractional_scale();
         let origin = output.current_location().to_f64();
-        let mut split = 0;
-        for band in [Band::Above, Band::Below] {
-            for item in self.layer_surfaces(id, band) {
-                let start = item.bounds.loc.to_f64();
-                let end = start + item.bounds.size.to_f64().to_point();
-                let full = Rectangle::from_extremities(
-                    projected::pixel(start, origin, scale),
-                    projected::pixel(end, origin, scale),
-                );
-                let Some(visible) = screen.intersection(full).filter(|area| !area.is_empty())
-                else {
-                    continue;
-                };
-                let raster = Raster {
-                    full,
-                    visible: visible.to_i32_round(),
-                };
-                if let Some(sample) = projected::sample(renderer, &item.surface, raster)? {
-                    queued.shell.push(Rc::clone(item));
-                    samples.push(Some(sample));
-                }
-            }
-            if band == Band::Above {
-                split = samples.len();
+        for item in items {
+            let start = item.bounds.loc.to_f64();
+            let end = start + item.bounds.size.to_f64().to_point();
+            let full = Rectangle::from_extremities(
+                projected::pixel(start, origin, scale),
+                projected::pixel(end, origin, scale),
+            );
+            let Some(visible) = screen.intersection(full).filter(|area| !area.is_empty()) else {
+                continue;
+            };
+            let raster = Raster {
+                full,
+                visible: visible.to_i32_round(),
+            };
+            if let Some(sample) = projected::sample(renderer, &item.surface, raster)? {
+                self.shell.push(Rc::clone(item));
+                samples.push(Some(sample));
             }
         }
-        Ok((samples, split))
+        Ok(samples)
     }
-}
 
-impl Queued {
     pub(in crate::session) fn shell_current(&self, state: &State) -> bool {
         self.shell.iter().all(|item| item.current(state))
     }

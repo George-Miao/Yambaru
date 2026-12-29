@@ -11,7 +11,7 @@ use compio::time::timeout;
 use smithay::reexports::wayland_server::ListeningSocket;
 use wayland_client::protocol::{
     wl_buffer, wl_compositor, wl_keyboard, wl_pointer, wl_registry, wl_seat, wl_shm, wl_shm_pool,
-    wl_surface,
+    wl_subcompositor, wl_subsurface, wl_surface,
 };
 use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum, delegate_noop};
 use wayland_protocols::xdg::dialog::v1::client::{xdg_dialog_v1, xdg_wm_dialog_v1};
@@ -91,7 +91,12 @@ pub(super) struct Client {
     shell: Option<xdg_wm_base::XdgWmBase>,
     pub(super) toplevel: Option<xdg_toplevel::XdgToplevel>,
     dialogs: Option<xdg_wm_dialog_v1::XdgWmDialogV1>,
-    seat: Option<wl_seat::WlSeat>,
+    pub(super) seat: Option<wl_seat::WlSeat>,
+    pub(super) focused: Option<wl_surface::WlSurface>,
+    pub(super) fullscreen: Option<bool>,
+    proposed_fullscreen: Option<bool>,
+    xdg: Option<xdg_surface::XdgSurface>,
+    subcompositor: Option<wl_subcompositor::WlSubcompositor>,
     keys: Vec<(u32, wl_keyboard::KeyState)>,
     buttons: Vec<(u32, wl_pointer::ButtonState)>,
     shm: Option<wl_shm::WlShm>,
@@ -113,6 +118,7 @@ impl Dispatch<wl_registry::WlRegistry, ()> for Client {
         {
             match interface.as_str() {
                 "wl_compositor" => state.compositor = Some(reg.bind(name, 2, qh, ())),
+                "wl_subcompositor" => state.subcompositor = Some(reg.bind(name, 1, qh, ())),
                 "wl_seat" => state.seat = Some(reg.bind(name, 1, qh, ())),
                 "xdg_wm_base" => state.shell = Some(reg.bind(name, 1, qh, ())),
                 "xdg_wm_dialog_v1" => state.dialogs = Some(reg.bind(name, 1, qh, ())),
@@ -123,9 +129,29 @@ impl Dispatch<wl_registry::WlRegistry, ()> for Client {
     }
 }
 
+impl Dispatch<xdg_toplevel::XdgToplevel, ()> for Client {
+    fn event(
+        state: &mut Self,
+        top: &xdg_toplevel::XdgToplevel,
+        event: xdg_toplevel::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if state.toplevel.as_ref() == Some(top)
+            && let xdg_toplevel::Event::Configure { states, .. } = event
+        {
+            let (states, trailing) = states.as_chunks::<4>();
+            assert!(trailing.is_empty(), "malformed xdg_toplevel state array");
+            let fullscreen = (xdg_toplevel::State::Fullscreen as u32).to_ne_bytes();
+            state.proposed_fullscreen = Some(states.contains(&fullscreen));
+        }
+    }
+}
+
 impl Dispatch<xdg_surface::XdgSurface, ()> for Client {
     fn event(
-        _: &mut Self,
+        state: &mut Self,
         surface: &xdg_surface::XdgSurface,
         event: xdg_surface::Event,
         _: &(),
@@ -133,6 +159,9 @@ impl Dispatch<xdg_surface::XdgSurface, ()> for Client {
         _: &QueueHandle<Self>,
     ) {
         if let xdg_surface::Event::Configure { serial } = event {
+            if state.xdg.as_ref() == Some(surface) {
+                state.fullscreen = state.proposed_fullscreen;
+            }
             surface.ack_configure(serial);
         }
     }
@@ -159,7 +188,8 @@ delegate_noop!(Client: ignore wl_surface::WlSurface);
 delegate_noop!(Client: ignore wl_shm::WlShm);
 delegate_noop!(Client: ignore wl_shm_pool::WlShmPool);
 delegate_noop!(Client: ignore xdg_wm_base::XdgWmBase);
-delegate_noop!(Client: ignore xdg_toplevel::XdgToplevel);
+delegate_noop!(Client: ignore wl_subcompositor::WlSubcompositor);
+delegate_noop!(Client: ignore wl_subsurface::WlSubsurface);
 delegate_noop!(Client: ignore xdg_wm_dialog_v1::XdgWmDialogV1);
 delegate_noop!(Client: ignore xdg_dialog_v1::XdgDialogV1);
 delegate_noop!(Client: ignore wl_seat::WlSeat);
@@ -173,13 +203,17 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for Client {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        if let wl_keyboard::Event::Key {
-            key,
-            state: WEnum::Value(state),
-            ..
-        } = event
-        {
-            client.keys.push((key, state));
+        match event {
+            wl_keyboard::Event::Enter { surface, .. } => client.focused = Some(surface),
+            wl_keyboard::Event::Leave { .. } => client.focused = None,
+            wl_keyboard::Event::Key {
+                key,
+                state: WEnum::Value(state),
+                ..
+            } => {
+                client.keys.push((key, state));
+            }
+            _ => {}
         }
     }
 }
@@ -226,6 +260,30 @@ impl Client {
         (surface, hint)
     }
 
+    // Both 64px buffers lie outside the declared window, but the whole
+    // geometry lies inside the bounding box of the synchronized tree.
+    #[cfg(feature = "test-input")]
+    pub(super) fn crop_to_gap(
+        &self,
+        qh: &QueueHandle<Self>,
+        root: &wl_surface::WlSurface,
+        file: &File,
+    ) {
+        let child = self.compositor.as_ref().unwrap().create_surface(qh, ());
+        let sub = self
+            .subcompositor
+            .as_ref()
+            .unwrap()
+            .get_subsurface(&child, root, qh, ());
+        sub.set_position(192, 0);
+        self.attach_buffer(qh, &child, file);
+        self.xdg
+            .as_ref()
+            .unwrap()
+            .set_window_geometry(96, 0, 64, 64);
+        root.commit();
+    }
+
     pub(super) fn attach_buffer(
         &self,
         qh: &QueueHandle<Self>,
@@ -244,7 +302,7 @@ impl Client {
     }
 }
 
-fn receive(queue: &mut EventQueue<Client>, client: &mut Client) {
+pub(super) fn receive(queue: &mut EventQueue<Client>, client: &mut Client) {
     queue.prepare_read().unwrap().read().unwrap();
     queue.dispatch_pending(client).unwrap();
 }
@@ -286,6 +344,7 @@ pub(super) fn configure_window(
         .unwrap()
         .get_xdg_surface(&surface, &qh, ());
     client.toplevel = Some(xdg.get_toplevel(&qh, ()));
+    client.xdg = Some(xdg);
     surface.commit();
     conn.flush().unwrap();
     session.dispatch().unwrap();
