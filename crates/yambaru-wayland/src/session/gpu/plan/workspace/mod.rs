@@ -266,7 +266,13 @@ impl Head {
         let prior = previous
             .filter(|p| p.current && p.indicator.as_ref().map(|(frame, _)| *frame) == queued.cast);
         let rect = prior.and_then(|old| next.damage(old, plan.damage(), &shell.image));
-        if prior.is_some() && rect.is_none() && !plan.needs_receipt(state) {
+        // A new commit may carry callbacks, feedback or input regions even
+        // if it kept the old texture. It still needs a real presentation.
+        if rect.is_none()
+            && prior.is_some_and(|old| old.scene.image.surfaces == next.scene.image.surfaces)
+            && !plan.needs_receipt(state)
+            && !queued.needs_surface_receipt(state, self.id, passive)
+        {
             self.queue.failed(target);
             queued.discard();
             state.head(self.id).queued = queued;

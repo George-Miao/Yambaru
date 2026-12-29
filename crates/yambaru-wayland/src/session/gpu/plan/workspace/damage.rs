@@ -164,8 +164,16 @@ impl Receipt {
             };
             let sample = &current.samples[i];
             let last = &old.samples[i];
-            if pixels == before && sample.source == last.source {
-                if commit == previous {
+            if pixels == before
+                && sample.source == last.source
+                && sample.format == last.format
+                && sample.transform == last.transform
+                && sample.color == last.color
+                && sample.private == last.private
+            {
+                // A frame callback or input update can advance the Wayland
+                // commit without replacing the detached, immutable texture.
+                if commit == previous || Rc::ptr_eq(&sample.texture, &last.texture) {
                     continue;
                 }
                 if let Some(patch) = sample.patch
@@ -174,11 +182,7 @@ impl Receipt {
                             serial: previous.serial + 1,
                             ..previous
                         })
-                    && sample.format == last.format
                     && sample.texture.size() == last.texture.size()
-                    && sample.transform == last.transform
-                    && sample.color == last.color
-                    && sample.private == last.private
                 {
                     damage.add(patch);
                     continue;

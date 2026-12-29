@@ -388,23 +388,26 @@ impl Picture {
                 self.transient.push(rect);
             }
         }
-        // A subsurface can change or detach without another XDG root commit.
-        // Retain the affected tree's extent for both sides of that transition.
-        for visual in &self.visuals {
-            if layers
-                .iter()
-                .filter(|l| {
-                    l.projection
-                        .is_some_and(|p| p.target == visual.target && !p.popup)
-                })
-                .nth(1)
-                .is_some()
-                && let Some(bounds) =
-                    visual
-                        .fit
-                        .damage(area, head.scale, Some(visual.style.shadow.into()))
-            {
-                self.transient.push(bounds);
+        // Software has only the root commit. A child can change or detach
+        // independently, so invalidate both extents there. The GPU compares
+        // each sampled child with the one on the confirmed frame instead.
+        if invalidation == Invalidation::Window {
+            for visual in &self.visuals {
+                if layers
+                    .iter()
+                    .filter(|l| {
+                        l.projection
+                            .is_some_and(|p| p.target == visual.target && !p.popup)
+                    })
+                    .nth(1)
+                    .is_some()
+                    && let Some(bounds) =
+                        visual
+                            .fit
+                            .damage(area, head.scale, Some(visual.style.shadow.into()))
+                {
+                    self.transient.push(bounds);
+                }
             }
         }
         let Some(prev) = prior.filter(|p| p.styled) else {

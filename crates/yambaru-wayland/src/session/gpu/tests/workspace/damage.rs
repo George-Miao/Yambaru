@@ -5,7 +5,7 @@ use wayland_client::protocol::wl_output::Transform;
 use wayland_client::protocol::wl_shm;
 use yambaru_color::Kind;
 
-use super::{Session, TestInput, Tile, plain_tiles, render_desktop, wait};
+use super::{Client, Session, TestInput, Tile, plain_tiles, render_desktop, sync, wait};
 use crate::session::projected::tests::bind_viewporter;
 
 struct Canvas {
@@ -46,6 +46,154 @@ impl Canvas {
         assert!(session.flip(target, session.state.started.elapsed(), target.frame));
         (area, pixels)
     }
+}
+
+#[test]
+#[ignore = "requires isolated Lavapipe"]
+fn a_static_child_does_not_force_a_repaint_or_swallow_its_parents_callbacks() {
+    render_desktop(async |session| {
+        let mut canvas = Canvas::new(session).await;
+        let (_, bare) = canvas.show(session).await;
+        let mut client = Client::default();
+        let mut queue = canvas.tile.conn.new_event_queue();
+        let qh = queue.handle();
+        let conn = &canvas.tile.conn;
+        let root = &canvas.tile.root;
+        conn.display().get_registry(&qh, ());
+        sync(session, conn, &mut queue, &mut client);
+        let child = client.compositor.as_ref().unwrap().create_surface(&qh, ());
+        let _role = client
+            .sub
+            .as_ref()
+            .unwrap()
+            .get_subsurface(&child, root, &qh, ());
+        let viewport = client
+            .viewporter
+            .as_ref()
+            .unwrap()
+            .get_viewport(&child, &qh, ());
+        viewport.set_destination(32, 32);
+        let show = async |session: &mut Session, pixels: &[[u8; 4]; 64 * 64]| {
+            let mut file = tempfile::tempfile().unwrap();
+            file.write_all(pixels.as_flattened()).unwrap();
+            let buffer = canvas.tile.app.buffer(&canvas.tile.queue.handle(), &file);
+            child.attach(Some(&buffer), 0, 0);
+            child.commit();
+            root.commit();
+            conn.flush().unwrap();
+            let target = wait(session, 0).await;
+            let area = session.gpu_frame(0).unwrap().repaint();
+            let pixels = session.resolved(0, Kind::Sdr).unwrap().1.to_vec();
+            assert!(session.flip(target, session.state.started.elapsed(), target.frame));
+            (area, pixels)
+        };
+        canvas.pixels.fill([85; 4]);
+        child.damage_buffer(0, 0, 64, 64);
+        let (_, mapped) = show(session, &canvas.pixels).await;
+        assert!(mapped != bare);
+
+        // Terminals can request another callback without attaching content.
+        root.frame(&qh, 7);
+        client.presentation.as_ref().unwrap().feedback(root, &qh, 4);
+        root.commit();
+        conn.flush().unwrap();
+        let target = wait(session, 0).await;
+        assert_eq!(session.gpu_frame(0).unwrap().repaint(), [0; 4]);
+        assert!(session.resolved(0, Kind::Sdr).unwrap().1 == mapped);
+        assert!(sync(session, conn, &mut queue, &mut client).is_empty());
+        assert!(client.feedback.is_empty());
+        let at = session.state.started.elapsed();
+        assert!(session.flip(target, at, target.frame));
+        assert_eq!(
+            sync(session, conn, &mut queue, &mut client),
+            [(7, at.as_millis() as u32)]
+        );
+        assert_eq!(client.feedback, [(4, Some(target.frame as u32))]);
+
+        for row in &mut canvas.pixels.as_chunks_mut::<64>().0[17..21] {
+            row[11..14].fill([214; 4]);
+        }
+        child.damage_buffer(11, 17, 3, 4);
+        let ([x, y, r, b], partial) = show(session, &canvas.pixels).await;
+        assert!(partial != mapped && (r - x) * (b - y) < 64 * 64);
+        child.damage_buffer(0, 0, 64, 64);
+        let (_, reference) = show(session, &canvas.pixels).await;
+        assert!(partial == reference);
+
+        child.attach(None, 0, 0);
+        child.commit();
+        root.commit();
+        conn.flush().unwrap();
+        let target = wait(session, 0).await;
+        assert!(session.resolved(0, Kind::Sdr).unwrap().1 == bare);
+        assert!(session.flip(target, session.state.started.elapsed(), target.frame));
+    });
+}
+
+#[test]
+#[ignore = "requires isolated Lavapipe"]
+fn a_clipped_parent_can_move_a_child_without_moving_either_pixel_edge() {
+    use wayland_client::Proxy;
+    use wayland_server::Resource;
+
+    render_desktop(async |session| {
+        let canvas = Canvas::new(session).await;
+        let mut client = Client::default();
+        let mut queue = canvas.tile.conn.new_event_queue();
+        let qh = queue.handle();
+        let conn = &canvas.tile.conn;
+        let root = &canvas.tile.root;
+        conn.display().get_registry(&qh, ());
+        sync(session, conn, &mut queue, &mut client);
+        let compositor = client.compositor.unwrap();
+        let sub = client.sub.unwrap();
+        let view = client.viewporter.unwrap();
+        let main = view.get_viewport(root, &qh, ());
+        main.set_destination(4096, 4096);
+        let parent = compositor.create_surface(&qh, ());
+        let child = compositor.create_surface(&qh, ());
+        let owner = sub.get_subsurface(&parent, root, &qh, ());
+        let front = sub.get_subsurface(&child, &parent, &qh, ());
+        let tiny = view.get_viewport(&parent, &qh, ());
+        tiny.set_destination(1, 1);
+        front.set_position(128, 128);
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(&[212; 16384]).unwrap();
+        for surface in [&child, &parent] {
+            canvas
+                .tile
+                .app
+                .attach_buffer(&canvas.tile.queue.handle(), surface, &file);
+        }
+        root.commit();
+        conn.flush().unwrap();
+        let target = wait(session, 0).await;
+        assert!(session.flip(target, session.state.started.elapsed(), target.frame));
+        let point = session
+            .state
+            .layers
+            .iter()
+            .find(|l| l.surface.id().protocol_id() == child.id().protocol_id())
+            .unwrap()
+            .global((16., 16.).into());
+        let local = |session: &Session| {
+            let layer = session.state.layer_at(point).unwrap();
+            assert_eq!(layer.surface.id().protocol_id(), child.id().protocol_id());
+            layer.local(point).x
+        };
+        let old = local(session);
+        // The intermediate parent covers no pixels. Only its commit serial
+        // changes; the visible leaf moves by less than a tenth of a pixel.
+        owner.set_desync();
+        front.set_position(129, 128);
+        parent.commit();
+        conn.flush().unwrap();
+        let current = wait(session, 0).await;
+        assert_eq!(session.gpu_frame(0).unwrap().repaint(), [0; 4]);
+        assert_eq!(local(session), old);
+        assert!(session.flip(current, session.state.started.elapsed(), current.frame));
+        assert!((local(session) - (old - 1.)).abs() < 1e-6);
+    });
 }
 
 #[test]

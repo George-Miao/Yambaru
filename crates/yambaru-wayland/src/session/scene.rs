@@ -131,6 +131,29 @@ pub(super) struct Queued {
 }
 
 impl Queued {
+    // Called only after the GPU compared visible surface commits (including
+    // their input regions). A clipped ancestor may still move a child by
+    // less than one output pixel. Publish its new local coordinates on a
+    // real flip, just as for a callback whose new attachment failed.
+    pub fn needs_surface_receipt(&self, state: &State, id: usize, passive: bool) -> bool {
+        if !self.callbacks.is_empty() {
+            return true;
+        }
+        if passive {
+            return false;
+        }
+        fn hit(layer: &Layer) -> impl PartialEq + '_ {
+            (
+                &layer.surface,
+                layer.bounds,
+                layer.lifetime,
+                layer.projection.map(|p| (p.target, p.fit, p.popup)),
+            )
+        }
+        let shown = state.layers.iter().filter(|layer| layer.output == Some(id));
+        self.layers.iter().map(hit).ne(shown.map(hit))
+    }
+
     pub fn discard(&mut self) {
         self.layers.clear();
         self.shell.clear();
