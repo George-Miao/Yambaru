@@ -26,6 +26,7 @@ from session import (
 )
 
 
+BUS = f"unix:path={RUNTIME}/bus"
 SETTINGS = RUNTIME / "lock-settings"
 PROFILE = SETTINGS / CONFIG
 IDLE = PROFILE.with_suffix(".idle")
@@ -62,10 +63,12 @@ modifiers = ["super", "shift"]
 action = "toggle-presentation"
 '''
     settings += startup(["foot", "--app-id=probe", "--", sys.executable, __file__, "--reader"])
+    settings += "screen_reader = true\n"
     PROFILE.parent.mkdir(parents=True)
     PROFILE.write_text(settings)
     IDLE.write_text(settings + "idle_lock_seconds = 3\nlock_display_off_seconds = 6\n")
-    launch([entry["Desktop Entry"]["Exec"]], dict(os.environ, XDG_CONFIG_HOME=str(SETTINGS)))
+    launch([entry["Desktop Entry"]["Exec"]], dict(
+        os.environ, XDG_CONFIG_HOME=str(SETTINGS), DBUS_SESSION_BUS_ADDRESS=BUS))
 
 
 def reader():
@@ -170,6 +173,19 @@ def stream(*args):
         try:
             yield Stream(process)
             assert process.wait(timeout=5) == 0
+        finally:
+            if process.poll() is None:
+                process.kill()
+
+
+@contextmanager
+def provider():
+    options = pilot()
+    del options["env"]["WAYLAND_DISPLAY"]
+    options["env"]["DBUS_SESSION_BUS_ADDRESS"] = BUS
+    with Popen(["yambaru-listen"], stdin=DEVNULL, stdout=PIPE, stderr=DEVNULL, **options) as process:
+        try:
+            yield Stream(process)
         finally:
             if process.poll() is None:
                 process.kill()
@@ -474,13 +490,14 @@ def authenticate(keyboard, password, status, *, wake=False):
     DENIED.rmdir()
 
 
-def exercise(keyboard, pad, status):
+def exercise(keyboard, pad, status, feedback):
     # Establish a public gesture before typing suppression can take effect.
     spread(pad)
     wait_for(lambda: native()["seat"].get("last_gesture") == {
         "kind": "pinch", "fingers": 2, "route": "client", "state": "ended",
     })
     status.shown(probe(keyboard, e.KEY_A, "ready", "before"))
+    assert feedback.read(monotonic() + 8) is True
 
     def presenting():
         event = inventory()
@@ -496,13 +513,16 @@ def exercise(keyboard, pad, status):
         check=True, timeout=5)
     chord(keyboard, e.KEY_L)
     status.hide()
+    assert feedback.read(monotonic() + 8) is False
     replug(status)
     locked_vt_roundtrip(status)
+    feedback.quiet()
     authenticate(keyboard, password, status)
 
     visible = probe(keyboard, e.KEY_B, "before", "manual")
     assert "last_gesture" not in native()["seat"]
     status.shown(visible)
+    assert feedback.read(monotonic() + 8) is True
     print("lock: manual lock ended presentation on both status feeds")
     offset = LOG.stat().st_size
     daemon = os.pidfd_open(int(PID.read_text()))
@@ -523,13 +543,17 @@ def exercise(keyboard, pad, status):
     status.quiet_until(not_before)
     observed = status.hide()
     assert observed >= not_before
+    assert feedback.read(monotonic() + 8) is False
     diagnostic(offset, "yambaru: config reload accepted")
     replace_locker(keyboard, status)
     replug(status, asleep=True)
     assert crtc_active()
     print("lock: unplug during standby restored a fresh covered output")
+    feedback.quiet()
     authenticate(keyboard, password, status, wake=True)
     status.shown(probe(keyboard, e.KEY_C, "manual", "idle"))
+    assert feedback.read(monotonic() + 8) is True
+    print("lock: AT-SPI provider retired and returned across manual and idle locks")
     print("lock: PAM restored input to the same application after manual and idle lock")
     offset = LOG.stat().st_size
     chord(keyboard, e.KEY_LEFTSHIFT, e.KEY_Q)
@@ -546,7 +570,7 @@ if __name__ == "__main__":
         with devices(keys=KEYS) as (keyboard, _), open_pad() as pad:
             start(export=False, rotation=270)
             check_environment()
-            with stream("desktop", "--watch") as watch, stream("waybar") as bar:
-                exercise(keyboard, pad, Status(watch, bar))
+            with stream("desktop", "--watch") as watch, stream("waybar") as bar, provider() as feedback:
+                exercise(keyboard, pad, Status(watch, bar), feedback)
     else:
         raise SystemExit("invalid lock guest invocation")

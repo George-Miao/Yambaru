@@ -1068,7 +1068,8 @@ for headless shell access and work area checks.
 `yambaru-apps-vm` to test copying from Firefox to foot across workspaces
 and compare the two status streams, not the panel. Use `yambaru-lock-vm`
 for manual and idle locking, output reconnection, locker restart and PAM
-unlock in a disposable guest. `yambaru-sleep-vm` checks logind's sleep
+unlock in a disposable guest. Its AT-SPI observer checks that locking removes
+the provider and unlocking restores it. `yambaru-sleep-vm` checks logind's sleep
 delay inhibitor, session lock requests and direct `yam lock` receipts,
 not suspend, wake or authentication. Use `yambaru-shell-vm` to exercise Waybar
 layout updates, panel space and dismissing a mako notification.

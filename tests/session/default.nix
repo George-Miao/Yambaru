@@ -889,6 +889,12 @@ let
           $(pkg-config --cflags --libs atspi-2 glib-2.0 gobject-2.0) -o "$out/bin/yambaru-listen"
       '';
 
+  announcementBus = {
+    services.dbus.enable = true;
+    services.gnome.at-spi2-core.enable = true;
+    environment.systemPackages = [ listener ];
+  };
+
   entry = "share/wayland-sessions/yambaru.desktop";
   offline = {
     vlans = [ ];
@@ -1756,6 +1762,7 @@ in
           '';
         in
         {
+          imports = [ announcementBus ];
           boot.kernelParams = [ "yambaru.lock-test=1" ];
           environment.etc."session-test/lock-guest".source = ./lock.py;
           virtualisation = offline;
@@ -1826,11 +1833,9 @@ in
         sessionLog = false;
       }
       {
-        services.dbus.enable = true;
-        services.gnome.at-spi2-core.enable = true;
+        imports = [ announcementBus ];
         boot.kernelParams = [ "yambaru.accessibility-test=1" ];
         environment.etc."session-test/accessibility-guest".source = ./accessibility.py;
-        environment.systemPackages = [ listener ];
         virtualisation = offline;
       };
 

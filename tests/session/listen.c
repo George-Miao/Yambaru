@@ -11,27 +11,47 @@
 
 static const char event_type[] = "object:announcement";
 
-static AtspiAccessible *application(void) {
+static AtspiAccessible *application(AtspiAccessible *desktop, AtspiAccessible *current) {
+    int count = atspi_accessible_get_child_count(desktop, NULL);
+    if (count < 0)
+        exit(1);
+    for (int i = 0; i < count; i++) {
+        AtspiAccessible *root = atspi_accessible_get_child_at_index(desktop, i, NULL);
+        if (!root)
+            continue;
+        if (root == current)
+            return root;
+        char *name = atspi_accessible_get_name(root, NULL);
+        gboolean match = g_strcmp0(name, "Yambaru") == 0;
+        g_free(name);
+        if (match && atspi_accessible_get_role(root, NULL) == ATSPI_ROLE_APPLICATION)
+            return root;
+        g_object_unref(root);
+    }
+    return NULL;
+}
+
+// libatspi tracks desktop ChildrenChanged. In the lock guest observe only
+// registration, never subscribe to speech while authentication is active.
+static AtspiAccessible *discover(gboolean presence) {
     AtspiAccessible *desktop = atspi_get_desktop(0);
     if (!desktop)
         exit(1);
+    AtspiAccessible *current = NULL;
     for (;;) {
-        int count = atspi_accessible_get_child_count(desktop, NULL);
-        for (int i = 0; i < count; i++) {
-            AtspiAccessible *root = atspi_accessible_get_child_at_index(desktop, i, NULL);
-            if (!root)
-                continue;
-            char *name = atspi_accessible_get_name(root, NULL);
-            gboolean match = g_strcmp0(name, "Yambaru") == 0;
-            g_free(name);
-            if (match && atspi_accessible_get_role(root, NULL) == ATSPI_ROLE_APPLICATION) {
-                g_object_unref(desktop);
-                return root;
-            }
-            g_object_unref(root);
+        AtspiAccessible *next = application(desktop, current);
+        if (next && !presence) {
+            g_object_unref(desktop);
+            return next;
         }
-        // libatspi subscribes to ChildrenChanged at initialization. The driver
-        // bounds discovery and registration with its READY deadline.
+        if (next != current) {
+            // Replacing an active provider without retiring the old one
+            // is not an observed absence.
+            if ((next && current) || puts(next ? "true" : "false") == EOF || fflush(stdout))
+                exit(1);
+        }
+        g_clear_object(&current);
+        current = next;
         g_main_context_iteration(NULL, TRUE);
     }
 }
@@ -62,13 +82,14 @@ static gboolean stop(void *unused) {
 
 int main(void) {
     struct stat out;
-    if (getuid() != 1000 || access("/etc/session-test/accessibility-guest", F_OK) ||
+    gboolean presence = access("/etc/session-test/lock-guest", F_OK) == 0;
+    if (getuid() != 1000 || (!presence && access("/etc/session-test/accessibility-guest", F_OK)) ||
         fstat(STDOUT_FILENO, &out) || !S_ISFIFO(out.st_mode))
         return 1;
-    alarm(60);
+    alarm(presence ? 180 : 60);
     if (atspi_init() != 0)
         return 1;
-    AtspiAccessible *root = application();
+    AtspiAccessible *root = discover(presence);
     AtspiEventListener *listener = atspi_event_listener_new(announcement, root, NULL);
     if (!atspi_event_listener_register(listener, event_type, NULL))
         return 1;
