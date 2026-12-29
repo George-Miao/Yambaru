@@ -130,17 +130,17 @@ The initial target is a windowed HDR10 client beside an SDR editor on one HDR mo
 
 The compositor should be able to explain its decisions. The input inspector reports the requested and effective drag mode, the last gesture classification and the grab owner. The window inspector lists home, included tags, winning rule, placement IDs and the last configured and committed sizes. The output inspector reports the render format, color space, pending modeset, measured presentation intervals and reason for compositing. Keep typed text and client pixels out of ordinary traces.
 
-## 7. Delivery gates
+## 7. Validation by subsystem
 
-| Gate | Deliverable | Evidence required |
+| Area | Coverage | Evidence required |
 |---|---|---|
-| A · Prove the backend | Native seat and an end-to-end Vulkan/KMS color experiment | Real text selection and file drag. One tagged PQ client and one SDR client. A custom effect on the HDR scene. Correct SDR readback. Deliberately fail one HDR switch and recover. |
-| B · First usable session | Dynamic workspaces, tags, independent placements, scroller, master–stack, Waybar, overview, input methods, session lock, SDR capture | Execute the opening workflow. Repeat on one and two outputs. Exercise a stalled client, monitor disconnect, lock and resume. |
-| C · Daily use | Rules, scratchpads, tab groups, extra layouts, X11 bridge, sharing, effects and measured fast paths | Capture an HDR desktop into an SDR stream. Verify no protected pixels in blur or previews. Compare direct scanout against composition and inspect frame timing. |
-| D · Extended compatibility | Specialized layouts, multi-GPU, calibration, virtual displays, optional shell features | Enable each feature after its own hardware or interaction tests. Preserve earlier behavior with replay tests. |
+| Input and graphics | Native seat and an end-to-end Vulkan/KMS color experiment | Real text selection and file drag. One tagged PQ client and one SDR client. A custom effect on the HDR scene. Correct SDR readback. Deliberately fail one HDR switch and recover. |
+| Desktop session | Dynamic workspaces, tags, independent placements, scroller, master–stack, Waybar, overview, input methods, session lock, SDR capture | Execute the opening workflow. Repeat on one and two outputs. Exercise a stalled client, monitor disconnect, lock and resume. |
+| Workflow and sharing | Rules, scratchpads, tab groups, extra layouts, X11 bridge, sharing, effects and measured fast paths | Capture an HDR desktop into an SDR stream. Verify no protected pixels in blur or previews. Compare direct scanout against composition and inspect frame timing. |
+| Device support and compatibility | Specialized layouts, multi-GPU, calibration, virtual displays, optional shell features | Enable each feature after its own hardware or interaction tests. Preserve earlier behavior with replay tests. |
 
 **Test strategy.** Use generated event sequences for tag membership, focus, delayed commits, client destruction and hotplug. Assert unique ownership, one placement per pair, one active target per window at most, a reachable focus and exactly one release of each outstanding buffer-use obligation. Compare GPU test patches to a CPU reference. Check sRGB white at 203 nits, a 1,000-nit PQ patch, zero alpha and a 50% white-over-black blend at 101.5 nits before output mapping. Keep HDR metadata, actual panel behavior and screenshot pixel checks as distinct tests.
 
 Use the Framework touchpad for the input matrix and the Radeon desktop with a verified HDR display for the color matrix. Record driver, display, mode, effective format, fallback reason and observed results. Record the laptop panel’s reported capability before running HDR tests.
 
-**First milestone decision.** If either native pointer behavior or mixed HDR composition fails gate A, resolve that integration boundary before expanding layout coverage. The companion feature plan assigns all 155 comparison rows to a first delivery gate or an explicit exclusion.
+Keep native pointer behavior and mixed HDR composition independently testable. The [delivery map](../TODO.md#delivery-map) records prerequisites and remaining work.

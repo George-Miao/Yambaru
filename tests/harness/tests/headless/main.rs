@@ -5,15 +5,15 @@ use rustix::io::Errno;
 use support::{DISPLAY, IPC, Input, TIMEOUT, isolated, session};
 use yambaru::{Backend, Driver};
 
+mod clients;
 mod foot;
-mod headless;
 mod ipc;
 
 #[path = "../support/mod.rs"]
 mod support;
 
 #[test]
-#[ignore = "requires the pinned shell and YAM_BIN; run cargo xtask verify S01"]
+#[ignore = "requires the pinned shell and YAM_BIN; run cargo xtask headless"]
 fn two_clients() {
     isolated(
         "two_clients",
@@ -22,7 +22,7 @@ fn two_clients() {
             let run = |driver| {
                 session(runtime, driver, Backend::Headless, |input| {
                     let subscription = ipc::exercise(input);
-                    headless::run(runtime, input, &subscription);
+                    clients::run(runtime, input, &subscription);
                     subscription
                 })
                 .finish();
@@ -47,7 +47,7 @@ fn two_clients() {
 }
 
 #[test]
-#[ignore = "requires Weston, foot and pinned fonts; run cargo xtask verify S01"]
+#[ignore = "requires Weston, foot and pinned fonts; run cargo xtask headless"]
 fn nested_foot() {
     isolated("nested_foot", foot::weston, |runtime| {
         assert_eq!(env::var("WAYLAND_DISPLAY").unwrap(), "parent");

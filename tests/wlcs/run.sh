@@ -14,8 +14,8 @@ unset DISPLAY WAYLAND_DISPLAY WAYLAND_SOCKET
 unset "${!GTEST_@}"
 export XDG_RUNTIME_DIR=$runtime
 
-# WLCS 1.8.1 also instantiates old shells, touch devices and window management
-# policies that aren't part of S01. Only request the headless contracts here.
+# Only request the headless contracts. WLCS 1.8.1 also instantiates legacy
+# shells, touch devices and unrelated window management policies.
 cases=(
     'SelfTest.given_second_client_when_both_create_a_surface_nothing_bad_happens'
     'WlOutputTest.*'

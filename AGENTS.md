@@ -27,7 +27,7 @@ Some paths below are reserved for future work, not required crates.
 
 ## Work and review
 
-- Lead: coordinate dependencies, paths and exit checks. Select the next eligible item using the review verdict. For example, assign S00.4 to Session in `crates/yambaru-wayland/` with independent review of slow motion and both gain transitions against the reference.
+- Lead: coordinate dependencies, paths and exit checks. Select the next eligible item using the review verdict. For example, assign trackpad acceleration to Session in `crates/yambaru-wayland/` with independent review of slow motion and both gain transitions against the reference.
 - Implement: read the relevant code and tests in the assigned checkout. Report affected paths, focused checks and remaining gaps.
 - Review: inspect the assigned changes here without editing. Check ownership, the success case, a meaningful failure case and the stage exit. Report `approve` or `changes requested` with actionable findings. Review corrections against the current files.
 - Integrate: verify the combined working files, including new files. Repeat affected checks after corrections. Temporary test inputs are disposable, never a development base. Preserve unrelated edits and commit only intended paths and hunks.
@@ -36,6 +36,7 @@ Some paths below are reserved for future work, not required crates.
 
 ## Implementation
 
+- Organize code, tests, paths, commands and CI by feature or subsystem. Keep delivery IDs and milestone groupings in `docs/TODO.md` and `CHANGELOG.md` only.
 - **Do not add extra UI unless configuration verification fails.** Keep status and diagnostics in IPC and logs. This applies to production and test sessions alike.
 - Use the pinned Nix dev shell, stable Rust and the project's nightly rustfmt with `Module` import grouping. Declare shared crates once in `[workspace.dependencies]` and inherit them with `workspace = true`; keep feature choices in the consuming crate.
 - Keep deterministic policy separate from Wayland and DRM handling. A requested layout or submitted frame is not proof of presentation. Base focus, input and capture decisions on confirmed state, including after cancellation, hotplug and lock.

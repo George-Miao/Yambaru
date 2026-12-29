@@ -146,7 +146,7 @@ fn pad_motion(client: &mut Client, input: &Input, origin: (f64, f64)) {
     client
         .pending
         .retain(|event| !matches!(event, Event::Motion { .. }));
-    // S00's independent golden displacements at 40 counts/mm. Wayland fixed
+    // Independent golden displacements at 40 counts/mm. Wayland fixed
     // arguments are signed 24.8, so compare within one representable unit.
     for (time, expected) in [
         (start, (3.433616812, -4.578155749)),

@@ -4,7 +4,7 @@ Use the [delivery map](#delivery-map) to find a stage. Each checklist has expand
 
 See [AGENTS.md](../AGENTS.md) for ownership and review, and the README for the [target demo](../README.md#target-demo), [runtime contracts](../README.md#architecture) and [test fixtures](../README.md#test-pipeline).
 
-**Desktop status.** The [workspace controls](../README.md#workspace-lab-controls) no longer cover applications with status labels. Physical frame timing, [touchpad checks](../README.md#physical-qualification-pending) and HDR signaling still need hardware evidence.
+**Paused after desktop and test infrastructure changes.** The compositor no longer draws automatic status labels. [Checks](../README.md#build-and-check) are grouped by feature. Physical frame timing, [touchpad checks](../README.md#physical-qualification-pending) and HDR signaling still need hardware evidence.
 
 ## Delivery map
 
@@ -37,7 +37,7 @@ See the [inventory index](#feature-inventory-index) for row assignments and [def
 - [x] **S00.2** Provide build, runtime and guest dependencies. Probe input, color protocols, DMA-BUF import, fences and KMS properties, reporting required shims.
 - [x] **S00.3** Wire the Rust workspace, CI and `cargo xtask` to seeded replay, a manual clock, XDG clients, simulated outputs, delayed GPU completion and a bootable VM.
 - [x] **S00.4** Apply analytic gain once per pad to timestamped raw motion. Test fractional motion, both joins, the tail, calibration and history resets.
-- [x] **Exit** `nix develop -c cargo xtask verify S00` reproduced seed 721 twice. Equivalent motion matched at two resolutions. `nix flake check -L` booted a KVM guest with VKMS and an internal 31 units/mm pad reporting native drag support.
+- [x] **Exit** The replay check reproduced seed 721 twice. Equivalent motion matched at two resolutions. `nix flake check -L` booted a KVM guest with VKMS and an internal 31 units/mm pad reporting native drag support.
 
 <details>
 <summary>S00 requirements: Create the build and contracts</summary>
@@ -50,15 +50,17 @@ See the [inventory index](#feature-inventory-index) for row assignments and [def
 
 **S00.2 - Dependencies and probes.** Supply Rust, Cargo, rustfmt, Clippy, the C toolchain, pkg-config, Wayland tools, libinput, XKB, udev, libseat, GBM, libdrm, Vulkan loader, validation layers, Mesa Lavapipe, XWayland, PipeWire, foot, libinput tools, WLCS, QEMU and guest test dependencies through the flake. Probe native drag, unaccelerated motion, axis resolution, color protocols, DMA-BUF import, fences and KMS properties. Emit capabilities and shim requirements as test output.
 
-**S00.3 - Test harness.** Integration wires the workspace, CI, `cargo xtask verify <stage>` and `cargo xtask replay <trace>`. Test infrastructure owns XDG clients, a manual clock, seeded event replay, fake connectors, delayed GPU completions and the [bootable VM](../README.md#vm-fixture-and-first-regression). Record the submitting thread ID.
+**S00.3 - Test harness.** Integration wires the workspace, CI, [feature checks](../README.md#build-and-check), `cargo xtask verify` and `cargo xtask replay <trace>`. Test infrastructure owns XDG clients, a manual clock, seeded event replay, fake connectors, delayed GPU completions and the [bootable VM](../README.md#vm-fixture-and-first-regression). Record the submitting thread ID.
 
 **S00.4 - Trackpad acceleration.** Session owns a pure Rust filter per pad. Use [the analytic MacBook gain](https://github.com/George-Miao/nix-config/blob/main/unit/sys/niri/macbook-touchpad.patch#L25-L55) from the first motion test. Estimate physical speed from unaccelerated deltas and event timestamps in µs. Apply the [speed factor and DPI normalization](https://github.com/mix-mirror/libinput/blob/1.32.0/src/filter-touchpad.c#L93-L137) once, with speed setting `0.1` by default. Preserve fractional `f64` motion with zero dead zone. Use the finite rest gain on the first event, after idle and on non-increasing timestamps. Reset history on resume, recalibration or removal.
 
-**Acceptance.** From a clean worktree, `nix develop -c cargo xtask verify S00` replays identical traces twice. Check gain near zero, at both joins and in the square-root tail against reference values. Repeat equivalent physical motion at two device resolutions. `nix flake check` boots the VM and confirms VKMS plus a recognized virtual touchpad.
+**Acceptance.** From a clean worktree, `nix develop -c cargo xtask rust` replays identical traces twice. Check gain near zero, at both joins and in the square-root tail against reference values. Repeat equivalent physical motion at two device resolutions. `nix flake check` boots the VM and confirms VKMS plus a recognized virtual touchpad.
 
 </details>
 
 Physical drag and fast-start tests belong to S02. The VM confirmed device recognition only.
+
+**S00.3** The nine private session suites ran 187 Wayland harness cases under feature names. All 108 selected WLCS cases passed with the renamed fixture patch. The input trace replayed identically twice and the six retired numbered selectors returned usage errors. The native, headless, renderer and color Nix checks evaluated; this rename did not repeat the VM runs.
 
 ## S01
 
@@ -68,7 +70,7 @@ Physical drag and fast-start tests belong to S02. The VM confirmed device recogn
 - [x] **S01.2** Add `yam version`, `snapshot`, `subscribe` and `test-action` over authenticated, bounded Unix socket IPC.
 - [x] **S01.3** Order snapshots and deltas by revision, resync gaps and settle all admitted requests on failure or shutdown.
 - [x] **S01.4** Direct Compio readiness passed on io_uring and polling, including quiet timers, heavy traffic, shutdown and descriptor cleanup. No calloop adapter was needed.
-- [x] **Exit** `cargo xtask verify S01` mapped, resized and closed two headless clients and two nested `foot` clients. With 24 IPC clients, input and timers progressed and each accepted action yielded one matching event. Separate shutdown tests confirmed that all admitted requests settled.
+- [x] **Exit** The headless checks mapped, resized and closed two headless clients and two nested `foot` clients. With 24 IPC clients, input and timers progressed and each accepted action yielded one matching event. Separate shutdown tests confirmed that all admitted requests settled.
 
 <details>
 <summary>S01 requirements: Run a Wayland client and IPC on Compio</summary>
@@ -118,7 +120,7 @@ On the Framework Laptop 13 Pro, the packaged nested session on niri 26.04 displa
 
 </details>
 
-`cargo xtask verify S02` ran the compositor as an unprivileged tty user on Linux 6.18.68 with VKMS at 1280x720, 60 Hz and scale 1. The guest observed 72 gain applications for 72 pad motions, seven balanced presses and releases, two text selections and one URI transfer. Removing the pad during another drag canceled it without a drop. Reload deferred changes during a grab. Output replug and VT resume presented fresh frames.
+The native input guest ran the compositor as an unprivileged tty user on Linux 6.18.68 with VKMS at 1280x720, 60 Hz and scale 1. The guest observed 72 gain applications for 72 pad motions, seven balanced presses and releases, two text selections and one URI transfer. Removing the pad during another drag canceled it without a drop. Reload deferred changes during a grab. Output replug and VT resume presented fresh frames.
 
 **S02.1** Switching VTs immediately after replug could end the session while a frame was being submitted. DRM denied a page flip before libseat reported the switch. In the installed VKMS guest, three back-to-back replug and VT cycles now return to the original focused window at 1920x1080. A separate instrumented run recovered from two early revocations in 16 returns. The seat, login, desktop, lock and sleep guests passed. A missing disable still fails after one second; a renderer permission error is not a VT switch. Physical pad qualification remains open.
 
@@ -160,7 +162,7 @@ An independent guest run used `python3 -I -B tests/host/runner.py` from a read-o
 - [x] **S03.1** Match devices, validate SHM and DMA-BUF imports, compose linear RGBA16F with a cursor and submit on the session thread.
 - [x] **S03.2** Honor acquire points and retire each lease only after all readers and scanout uses finish, including failure paths.
 - [x] **S03.3** Schedule per-output deadlines, coalesce unsent work and separate flip feedback from pacing.
-- [x] **Exit** `cargo xtask verify S03` and `nix flake check -L` passed. Lavapipe completed 1,000 submissions from 250 shared DMA-BUF commits with exactly 250 final releases. Input, timers and the other output progressed during a stall. See [S10.1](#s10) for the single-thread baseline.
+- [x] **Exit** The renderer checks and `nix flake check -L` passed. Lavapipe completed 1,000 submissions from 250 shared DMA-BUF commits with exactly 250 final releases. Input, timers and the other output progressed during a stall. See [S10.1](#s10) for the single-thread baseline.
 
 <details>
 <summary>S03 requirements: Render and retire buffers correctly</summary>
@@ -211,7 +213,7 @@ On Linux 7.3.9, five client presentation receipts matched real flips on two 1280
 
 </details>
 
-`nix develop -c cargo xtask verify S04` and `nix flake check -L` passed. The independent CPU reference encoded 0, 100, 203, 400 and 1,000 nits as PQ10 codes 0, 520, 594, 668 and 769. Lavapipe preserved input codes 0 through 769 within one code. Before mapping, its half-opaque SDR white over black was within 0.1 nit of 101.5 nits.
+The color and export checks and `nix flake check -L` passed. The independent CPU reference encoded 0, 100, 203, 400 and 1,000 nits as PQ10 codes 0, 520, 594, 668 and 769. Lavapipe preserved input codes 0 through 769 within one code. Before mapping, its half-opaque SDR white over black was within 0.1 nit of 101.5 nits.
 
 With animation time and dithering fixed, changing protected pixels under blur left permitted captures byte-identical. Export left both display buffers unchanged. In the VKMS guest, `yambaru-patches` kept the editor at 244-245 in the 8-bit SDR PNG before, during and after the tagged PQ ramp. These are capture values, not panel measurements.
 
@@ -596,7 +598,7 @@ Keep rendering on the session thread. The misses include software rendering and 
 <details>
 <summary>S11 requirements: Extend only the supported paths</summary>
 
-**Needs** Gate C. **Read** Inventory D rows, [DRM leasing](https://wayland.app/protocols/drm-lease-v1) and the S10 reference measurements. Validate each capability independently.
+**Needs** Gate C. **Read** The [specialist inventory rows](#feature-inventory-index) for S11, [DRM leasing](https://wayland.app/protocols/drm-lease-v1) and the S10 reference measurements. Validate each capability independently.
 
 | Assignment | Implementation | Exit evidence |
 |---|---|---|
@@ -611,7 +613,7 @@ Keep rendering on the session thread. The misses include software rendering and 
 
 ## Deferred scope
 
-Keep L01-L15 deferred until the project owner selects one.
+L01-L15 follow the row order in [later goals](references/Wayland-Feature-Plan.md#later-goals). Keep them deferred until the project owner selects one.
 
 | Area | Later goals |
 |---|---|
@@ -620,7 +622,7 @@ Keep L01-L15 deferred until the project owner selects one.
 | Graphics and diagnostics | L07 per-app color grading, L08 hardware overlay planes, L11 relative app scaling, L12 frame inspector |
 | Extensibility and shell | L09 external Rust layout engines, L14 notification deferral while typing |
 
-**Scope.** Use the overview and switcher for navigation, and the flake for packaging. The inventory marks the extra carousel and distribution-specific package as X.
+**Scope.** Use the overview and switcher for navigation, and the flake for packaging. The extra carousel and distribution-specific package are excluded.
 
 ## Feature inventory index
 

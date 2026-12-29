@@ -1088,7 +1088,7 @@ features enabled. Run these commands from the checkout root. No global Rust or
 libinput installation is needed.
 
 ```sh
-nix develop -c cargo xtask verify S05
+nix develop -c cargo xtask verify
 nix build
 ./result/bin/yambaru --probe
 nix flake check -L
@@ -1142,30 +1142,23 @@ The desktop guest runs the normal package with `--native --desktop`.
 All use VKMS and virtual input devices, not the host seat. Only the private
 lab socket gives the test input method access to the focused editor.
 
-`verify S05` runs S04, then checks workspace policy and a private headless
-session with XDG clients. Run just these checks without KVM using
-`nix develop -c cargo xtask workspaces`. These software checks do not
-start a native desktop or test hardware.
+Run `cargo xtask verify` for the combined checks below. It includes the
+native input VM and needs a Linux KVM builder. Run `cargo xtask <command>`
+to check one area without first running unrelated suites:
 
-`verify S04` runs S03, compares the Vulkan color path against a CPU reference,
-exercises tagged Wayland surfaces and checks protected SDR exports. The VKMS
-guests check HDR fallback through replug. They cannot prove physical HDR.
+| Command | Coverage |
+|---|---|
+| `rust` | Formatting, Clippy, locked workspace tests, the host probe and two matching runs of `tests/traces/pad.trace` |
+| `headless` | Two Wayland clients, seat input, IPC, two foot terminals under a private Weston Pixman host and the supported WLCS cases |
+| `input` | Interactive moves between isolated Wayland clients, including invalid press serials |
+| `workspaces` | Workspace policy, placement and mixed-scale XDG clients |
+| `render` | Offscreen composition, delayed DMA-BUF producers and DRM flips on two virtual displays |
+| `color` | Vulkan output against a CPU reference, tagged Wayland surfaces and protected SDR export |
 
-`verify S03` runs S02 and three release-renderer checks: offscreen composition,
-Wayland clients with delayed DMA-BUF producers, and two virtual displays with
-real DRM page flips. The checks use software Vulkan inside private guests.
-
-`verify S02` runs S01, tests interactive moves between private Wayland clients
-and boots the native input guest. It needs a Linux KVM builder. Without one,
-run `nix develop -c cargo xtask verify S01` for the non-VM checks.
-
-`verify S01` includes `verify S00` (formatting, Clippy, locked workspace tests,
-a host probe and two identical runs of `tests/traces/pad.trace`). It also runs
-two headless clients with seat input and IPC traffic, two foot terminals under
-a private Weston Pixman host, and the supported WLCS cases. Run just those
-fixtures with `nix develop -c cargo xtask headless`. The sandboxed check
-`nix build -L .#checks.x86_64-linux.yambaru-headless` also runs `workspaces`
-and `navigation`.
+The first four commands need no VM. The renderer and color checks use
+software Vulkan. VKMS exercises HDR fallback across replug, not physical
+HDR signaling. For the sandboxed desktop checks use
+`nix build -L .#checks.x86_64-linux.yambaru-headless`.
 
 The package checks its loaded libinput path and keyboard reset support without
 the development environment. Only Yambaru, its development shell and tests use
@@ -1805,7 +1798,7 @@ The VKMS guest cannot qualify physical touchpad feel.
 ## Conformance scope
 
 `tests/wlcs/run.sh` lists the required cases. The development shell and
-headless check use WLCS 1.8.1 with [fixture corrections](nix/patches/wlcs-s01-fixtures.patch)
+headless check use WLCS 1.8.1 with [fixture corrections](nix/patches/wlcs-headless-fixtures.patch)
 for XDG commit ordering, sibling stacking and truncating a test buffer in
 release builds. In the comparison run, upstream WLCS passed 76 of the 108
 selected cases. The corrected runner passed all 108. This is not a full or
@@ -2030,7 +2023,7 @@ The first record sets the seed. Each following record starts with an absolute
 microsecond timestamp. `motion` takes raw unaccelerated X and Y counts; `sample`
 draws a pair from the seeded generator. `pad` and `recalibrate` use the X-axis
 resolution in counts per millimeter. Replay compares state and effects and prints
-the resulting motions. For CI failures, download the `s04-failure` artifact and
+the resulting motions. For CI failures, download the `verification-failure` artifact and
 pass the saved trace path to the same command at the recorded commit. For raw
 device failures, use the VM check instead. Its log in `target/ci/verify.log`
 includes the client events and session snapshots with revisions and frames.
@@ -2072,7 +2065,7 @@ flowchart TD
     GPU --> CAP["Permitted capture"]
 ```
 
-**Main loop.** One Compio thread owns Smithay, policy, Vulkan recording and submission, and KMS commits. Publish a revision after each validated action batch. Release state borrows before awaiting. Use local tasks for sockets and files. Observe GPU completion asynchronously. S10.1 defines the evidence required for a render thread.
+**Main loop.** One Compio thread owns Smithay, policy, Vulkan recording and submission, and KMS commits. Publish a revision after each validated action batch. Release state borrows before awaiting. Use local tasks for sockets and files. Observe GPU completion asynchronously. Require measured frame timing and queue contention before introducing a render thread.
 
 **Contracts.** Use a session epoch and generation-checked IDs. Keep policy types independent of Smithay and Vulkan.
 
@@ -2103,10 +2096,10 @@ Schedule explicit wakes for [calloop timers](https://docs.rs/calloop/latest/src/
 
 ### Integration checks
 
-Use [Build and check](#build-and-check) for the stage commands. Integration covers formatting, Clippy, locked workspace tests and stage checks, with seeded replay from S00, headless clients from S01 and the VM drag suite from S02. Run the VM on a Linux KVM builder. Expand seeds nightly.
+See [Build and check](#build-and-check) for the feature suites. CI checks the Rust workspace, replays seeded input, runs private Wayland clients and boots VKMS guests on Linux KVM. The nightly job expands the replay seeds.
 
 ```sh
-nix develop -c cargo xtask verify S02
+nix develop -c cargo xtask input
 nix build -L .#checks.x86_64-linux.yambaru-headless
 nix build -L .#checks.x86_64-linux.yambaru-vm
 nix flake check -L
@@ -2116,13 +2109,13 @@ nix flake check -L
 |---|---|---|
 | Rust replay | Manual clock, fixed seed and ordered actions. Replay timestamped unaccelerated pad deltas. | Identical state and effects on replay. Check focus, ownership and placements against an independent model. Test both sides of timing boundaries. |
 | Headless Wayland | Manual clock, private runtime directory, two [Wayland clients](https://docs.rs/wayland-client/latest/wayland_client/) with XDG and SHM, test-only input channel and virtual outputs at 100% and 150%. | Delay a configure acknowledgement, destroy a surface and unplug an output. Check both relative deltas, pointer lock, focus, geometry and buffer release. Run supported [WLCS](https://github.com/canonical/wlcs) cases. |
-| Offscreen Vulkan | Lavapipe, fixed clock, fixed dither seed and synthetic patches. | Compare color against the S04 reference within tolerance. Check privacy and buffer lifetime. |
+| Offscreen Vulkan | Lavapipe, fixed clock, fixed dither seed and synthetic patches. | Compare color against the CPU reference within tolerance. Check privacy and buffer lifetime. |
 | NixOS VM | Real seat, kernel input, udev, libinput, Wayland and DRM. | Prove input delivery, selection, cross-client drag and a completed page flip. Match observable outcomes and causal order across runs. |
-| Native qualification | Framework touchpad and a separately authorized HDR test system with HDR and SDR displays. The Radeon RX 6900 XT trial is skipped. | Verify S02 feel, S04 link depth and HDR signaling, and S10 latency on the actual devices. |
+| Native qualification | Framework touchpad and a separately authorized HDR test system with HDR and SDR displays. The Radeon RX 6900 XT trial is skipped. | Verify touchpad feel, display link depth, HDR signaling and latency on the actual devices. |
 
 ### VM fixture and first regression
 
-1. **Boot.** Define `tests/vm/default.nix` with [`pkgs.testers.runNixOSTest`](https://nix.dev/tutorials/nixos/integration-testing-using-virtual-machines.html). Pin the guest through `flake.lock`. Load [VKMS](https://docs.kernel.org/gpu/vkms.html) with `boot.kernelModules = [ "vkms" ];` and set `hardware.uinput.enable = true;`. From S02, run Yambaru as the active unprivileged tty user. Select DRM by driver name and fix the SDR mode, scale and locale.
+1. **Boot.** Define `tests/vm/default.nix` with [`pkgs.testers.runNixOSTest`](https://nix.dev/tutorials/nixos/integration-testing-using-virtual-machines.html). Pin the guest through `flake.lock`. Load [VKMS](https://docs.kernel.org/gpu/vkms.html) with `boot.kernelModules = [ "vkms" ];` and set `hardware.uinput.enable = true;`. Run Yambaru as the active unprivileged tty user. Select DRM by driver name and fix the SDR mode, scale and locale.
 
 2. **Create devices.** Give a guest helper access to [uinput](https://docs.kernel.org/input/uinput.html). Create a keyboard, mouse and [Type B touchpad](https://docs.kernel.org/input/multi-touch-protocol.html) with four or more slots, realistic axis ranges, resolutions, `BTN_TOUCH` and finger-count keys. Base the descriptor on a sanitized [libinput recording](https://wayland.freedesktop.org/libinput/doc/latest/tools.html). Assert [udev classification](https://wayland.freedesktop.org/libinput/doc/latest/device-configuration-via-udev.html) as `ID_INPUT_TOUCHPAD=1`. Set [`ID_INTEGRATION=internal`](https://github.com/mix-mirror/libinput/blob/1.32.0/src/evdev-mt-touchpad.c#L2751-L2766) on the guest test pad before libinput opens it.
 
@@ -2130,7 +2123,7 @@ nix flake check -L
 
 4. **Drive the pad.** Emit slot, tracking ID and X/Y changes, ending each frame with `SYN_REPORT`. Lift with tracking ID `-1`. Verify fine pointing, text selection and one application of gain per motion event in both pointing and drag traces. With tapping enabled, replay a fast start that stock libinput classifies as a swipe. Require a left press and the first nonzero motion from the same input frame, with zero swipe events. Drag a known file URI from A to B with three fingers, continue with two, then lift. Assert one logical press and release, one matching payload at B, unchanged workspace and an idle seat.
 
-5. **Exercise failure paths.** Check the same fast trace with tapping disabled and on an external pad against stock behavior. Test immediate three-finger recontact, 3→1 release and device removal during drag. Removal must cancel the drag, clear grabs and deliver zero drops. Recreate the pad and verify its profile. Add four-finger navigation in S06 and lock during drag in S07.
+5. **Exercise failure paths.** Check the same fast trace with tapping disabled and on an external pad against stock behavior. Test immediate three-finger recontact, 3→1 release and device removal during drag. Removal must cancel the drag, clear grabs and deliver zero drops. Recreate the pad and verify its profile. Test four-finger navigation and locking during a drag separately.
 
 ### Reproduce a failure
 

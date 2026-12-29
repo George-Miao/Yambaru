@@ -46,7 +46,7 @@ def require_guest():
 
 
 # A stock Tk entry, not an X connection probe. Check its actual contents on
-# release. Publish only milestones, never key events or clipboard contents.
+# release. Report only completed checks, never key events or clipboard contents.
 WIDGET = r'''
 if {[tk windowingsystem] ne "x11"} {exit 1}
 set name [lindex $argv 0]

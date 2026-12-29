@@ -1,11 +1,11 @@
 { pkgs }:
 let
   # Only the drag decision from George-Miao/nix-config's macbook-touchpad.patch.
-  # Retire when upstream passes the S02 fast-start regression.
+  # Retire when upstream passes the three-finger fast-start regression.
   libinput = pkgs.libinput.overrideAttrs (old: {
     patches = (old.patches or [ ]) ++ [
       ./patches/libinput-3fg-drag.patch
-      # Preserve Linux keyboard resets before device hangup (S06.3).
+      # Preserve Linux keyboard resets before device hangup.
       ./patches/libinput-key-reset.patch
     ];
   });
@@ -14,7 +14,7 @@ in
   inherit libinput;
   # Scoped to the conformance runner. Keep fixture fixes off the user's system.
   wlcs = pkgs.wlcs.overrideAttrs (old: {
-    patches = (old.patches or [ ]) ++ [ ./patches/wlcs-s01-fixtures.patch ];
+    patches = (old.patches or [ ]) ++ [ ./patches/wlcs-headless-fixtures.patch ];
   });
   lavapipe = "${pkgs.mesa}/share/vulkan/icd.d/lvp_icd.x86_64.json";
   validation = "${pkgs.vulkan-validation-layers}/share/vulkan/explicit_layer.d";

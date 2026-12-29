@@ -85,7 +85,7 @@ class Inhibitor:
             return owner
         finally:
             # Popen.__exit__ waits for the live desktop even on failure. Publish
-            # only the unmet milestone before that wait, never the exception.
+            # only the pending sleep step before that wait, never the exception.
             if owner is None:
                 (ROOT / self.pending).mkdir()
 

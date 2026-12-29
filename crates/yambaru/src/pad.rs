@@ -21,9 +21,7 @@ pub(super) fn library() {
         // NUL-terminated path.
         let path = unsafe { CStr::from_ptr(info.assume_init().dli_fname) };
         println!("libinput.path={}", path.to_string_lossy());
-        println!(
-            "libinput.fast_start=pending shim=libinput-3fg-drag until S02 gesture qualification"
-        );
+        println!("libinput.fast_start=pending shim=libinput-3fg-drag");
     } else {
         pending("libinput.path", "dladdr failed");
     }

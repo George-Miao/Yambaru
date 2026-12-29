@@ -9,7 +9,7 @@ use yambaru_harness::ClientEvent as Event;
 mod support;
 
 #[test]
-#[ignore = "requires S02 interactive moves; run cargo xtask verify S02"]
+#[ignore = "requires an isolated Wayland session; run cargo xtask input"]
 fn interactive_move() {
     isolated(
         "interactive_move",

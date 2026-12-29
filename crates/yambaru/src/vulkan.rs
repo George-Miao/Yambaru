@@ -87,8 +87,8 @@ fn inspect(instance: &Instance, device: vk::PhysicalDevice) -> Result<(), vk::Re
     Ok(())
 }
 
-// Test a concrete Wayland image layout, not just extension names. This is
-// a capability query; successful import of a client's actual FD is S03.
+// Query a concrete Wayland image layout, not just extension names. Only
+// importing the client's actual FD can confirm the buffer is usable.
 fn dmabuf(instance: &Instance, device: vk::PhysicalDevice) -> Result<bool, vk::Result> {
     let mut dma = vk::PhysicalDeviceExternalImageFormatInfo::default()
         .handle_type(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);

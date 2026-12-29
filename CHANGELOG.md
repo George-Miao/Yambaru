@@ -6,7 +6,7 @@ Changes are grouped by [delivery stage](docs/TODO.md) and use the same item IDs 
 
 ### Unreleased
 
-- **S10.1** Reduced the time spent copying Vulkan frames to the display on the Framework Laptop 13 Pro, including during pointer movement. The desktop also presented a focused terminal at 170% scale on the internal display. `cargo xtask verify S03` reports per-output input, CPU and GPU timings and missed deadlines. The wire guest now also measures scrolling, SDR capture and a slow subscriber on virtual 120 Hz PQ and 60 Hz SDR outputs. In the window scene lab, set [background callback limits](README.md#hidden-window-callbacks) by app ID at 1 to 30 fps. Unlisted hidden windows stay paused. A callback does not count as a presentation.
+- **S10.1** Reduced the time spent copying Vulkan frames to the display on the Framework Laptop 13 Pro, including during pointer movement. The desktop also presented a focused terminal at 170% scale on the internal display. `cargo xtask render` reports per-output input, CPU and GPU timings and missed deadlines. The wire guest now also measures scrolling, SDR capture and a slow subscriber on virtual 120 Hz PQ and 60 Hz SDR outputs. In the window scene lab, set [background callback limits](README.md#hidden-window-callbacks) by app ID at 1 to 30 fps. Unlisted hidden windows stay paused. A callback does not count as a presentation.
 
 ## [S09](docs/TODO.md#s09) - Compatibility and sharing
 
@@ -138,6 +138,6 @@ Changes are grouped by [delivery stage](docs/TODO.md) and use the same item IDs 
 ### 2026-12-25
 
 - **S00.1** Added a pinned Nix devshell and locked Rust workspace. `nix develop -c cargo fmt --all` uses nightly rustfmt for the Rust 2024 profile and groups imports as specified in [rustfmt.toml](rustfmt.toml). The compiler stays on stable. Shared dependency versions and paths now live in `[workspace.dependencies]`. The shell, package and tests use libinput 1.32.0 with only the three-finger drag patch. The system library is unchanged.
-- **S00.2** Added `yambaru --probe` for input calibration and drag support, Wayland color protocols, Vulkan DMA-BUF import and fences. Use `--probe --kms-stdin` with an open DRM descriptor to inspect KMS properties without opening a display device automatically.
-- **S00.3** Added `cargo xtask verify S00` and `cargo xtask replay <trace>`, seeded replay, headless XDG/SHM clients and simulated display and GPU events. CI checks the workspace and boots a NixOS guest with VKMS, a keyboard, a mouse and an internal touchpad.
+- **S00.2** Added `yambaru --probe` for input calibration and drag support, Wayland color protocols, Vulkan DMA-BUF import and fences. Use `--probe --kms-stdin` with an open DRM descriptor to inspect KMS properties without opening a display device automatically. The three-finger fast-start probe reports its status and shim without a development milestone.
+- **S00.3** Added `cargo xtask verify` and `cargo xtask replay <trace>`, seeded replay, headless XDG/SHM clients and simulated display and GPU events. Run [checks by feature](README.md#build-and-check) with `cargo xtask rust`, `headless`, `input`, `workspaces`, `navigation`, `render` or `color`. CI runs the combined checks and publishes `verification-failure` on failure.
 - **S00.4** Added per-pad acceleration for timestamped raw motion. The filter preserves fractional deltas, defaults to speed `0.1` and resets its velocity estimate after idle or recalibration.

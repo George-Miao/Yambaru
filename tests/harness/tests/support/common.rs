@@ -19,7 +19,7 @@ pub(crate) const IPC: &str = "control.sock";
 // environment. Check a completion marker as well as exit status: --exact
 // accepts zero tests.
 pub(crate) fn isolated(name: &str, launch: fn(&Path, &Path) -> Command, run: impl FnOnce(&Path)) {
-    if let Some(runtime) = env::var_os("YAMBARU_S01_RUNTIME") {
+    if let Some(runtime) = env::var_os("YAMBARU_HARNESS_RUNTIME") {
         let runtime = Path::new(&runtime);
         assert_eq!(runtime, Path::new(&env::var_os("XDG_RUNTIME_DIR").unwrap()));
         run(runtime);
@@ -33,7 +33,7 @@ pub(crate) fn isolated(name: &str, launch: fn(&Path, &Path) -> Command, run: imp
     let runtime = directory.path();
     let mut child = launch(runtime, &env::current_exe().unwrap())
         .args(["--ignored", "--exact", name, "--nocapture"])
-        .env("YAMBARU_S01_RUNTIME", runtime)
+        .env("YAMBARU_HARNESS_RUNTIME", runtime)
         .env("XDG_RUNTIME_DIR", runtime)
         .env("XDG_CONFIG_HOME", runtime)
         .env("XDG_CACHE_HOME", runtime)
