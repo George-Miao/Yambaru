@@ -23,7 +23,6 @@ use wayland_protocols::ext::session_lock::v1::server::ext_session_lock_v1::ExtSe
 use wayland_server::backend::DisconnectReason;
 use wayland_server::protocol::wl_surface::WlSurface;
 use wayland_server::{Client, DisplayHandle, Resource};
-use yambaru_kms::SignalFailure;
 
 use self::surface::Surface;
 use super::{NativeOutput, Session, State, buffer, server};
@@ -220,8 +219,7 @@ impl Lock {
             outputs.next().is_some_and(|output| {
                 output.generation == screen.id as u64
                     && output.presented_frame.is_some()
-                    && output.signal.presented.is_some()
-                    && output.signal.failure != Some(SignalFailure::Restore)
+                    && output.signal.settled
             })
         }) && outputs.next().is_none()
     }
@@ -392,9 +390,9 @@ impl State {
         }
     }
 
-    // A retained output keeps its role and buffer across standby, but the
-    // previous flip cannot grant focus or release a pending unlock on wake.
-    pub(super) fn wake_output(&mut self, id: usize) {
+    // Retain the role and buffer, but require a fresh flip to grant focus
+    // or finish unlocking after standby or a change of signal encoding.
+    pub(super) fn invalidate_lock_output(&mut self, id: usize) {
         self.dirty = true;
         if let Some(screen) = self.lock.screens.iter_mut().find(|screen| screen.id == id) {
             self.lock.generation += 1;

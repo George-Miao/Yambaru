@@ -15,7 +15,6 @@ pub(super) use config::Source;
 use futures_lite::future::or;
 use yambaru::next;
 use yambaru_ipc::{Handle, Server};
-use yambaru_kms::Encoding;
 use yambaru_wayland::keyboard::Request;
 use yambaru_wayland::{Session, WindowConfig};
 
@@ -186,9 +185,7 @@ fn presented(session: &Session) -> bool {
     status.active
         && !session.locked()
         && status.outputs().any(|output| {
-            output.presented_frame.is_some()
-                && output.workspace.is_some()
-                && output.signal.presented == Some(Encoding::Sdr)
+            output.presented_frame.is_some() && output.workspace.is_some() && output.signal.settled
         })
 }
 

@@ -1,3 +1,4 @@
+use std::io::Write;
 use std::time::Duration;
 
 use compio::runtime::Runtime;
@@ -5,13 +6,15 @@ use compio::time::{sleep_until, timeout, timeout_at};
 use smithay::backend::input::{Axis, AxisSource};
 use smithay::input::pointer::AxisFrame;
 use wayland_server::ListeningSocket;
+use yambaru_color::{Kind, Target};
+use yambaru_core::Subscription;
 use yambaru_core::layout::Mode;
 use yambaru_render::Renderer;
 
-use super::{Session, TestInput, attach, wait};
+use super::{Client, Session, TestInput, attach, pixel, sync, wait};
 use crate::native::Event;
 use crate::session::State;
-use crate::{GraphicsConfig, SceneProfile, Timing, WindowConfig, WorkspaceMode};
+use crate::{GraphicsConfig, SceneProfile, Style, Timing, WindowConfig, WorkspaceMode};
 
 pub(super) fn render(heads: usize, test: impl AsyncFnOnce(&mut Session)) {
     run(heads, State::enable_render_workspaces, test);
@@ -89,6 +92,119 @@ pub(super) async fn settle(session: &mut Session) {
             session.ready().await.unwrap();
         }
     }
+}
+
+#[test]
+#[ignore = "requires isolated Lavapipe"]
+fn desktop_shared_window_keeps_sdr_while_its_primary_switches_to_pq_and_back() {
+    run(2, State::enable_desktop, async |session| {
+        // Compare the same untagged client pixels, without preview dimming.
+        session
+            .set_workspace_scene(SceneProfile {
+                timing: Timing::REDUCED,
+                style: Style {
+                    preview_dim: 0,
+                    inactive_dim: 0,
+                    ..Style::default()
+                },
+            })
+            .unwrap();
+        session.input(TestInput::Motion(540., 410., 1));
+        let patches = |gray| {
+            let mut file = tempfile::tempfile().unwrap();
+            file.write_all(&[255; 8192]).unwrap();
+            file.write_all(&[gray; 8192]).unwrap();
+            file
+        };
+        let original = patches(173);
+        let (conn, queue, app, surface) = attach(session, &original);
+        settle(session).await;
+        let desktop = session.workspace_scene().unwrap().desktop();
+        let window = desktop.windows().next().unwrap();
+        let other = desktop
+            .active(session.workspace_output(1).unwrap())
+            .unwrap();
+        session
+            .workspace_subscribe(other, "editor", Subscription::Saved)
+            .unwrap();
+        session.workspace_share(window, "editor").unwrap();
+        settle(session).await;
+
+        let mut client = Client::default();
+        let mut events = conn.new_event_queue();
+        let qh = events.handle();
+        conn.display().get_registry(&qh, ());
+        sync(session, &conn, &mut events, &mut client);
+        let _feedback = client
+            .colors
+            .as_ref()
+            .unwrap()
+            .get_surface_feedback(&surface, &qh, ());
+        let repaint = |file: &std::fs::File| {
+            app.attach_buffer(&queue.handle(), &surface, file);
+            conn.flush().unwrap();
+        };
+        // The square client is centered in a 320x480 tile on both heads.
+        let sdr = |s: &Session, head, gray: u8| {
+            let (x, top, bottom) = if head == 0 {
+                (160, 160, 320)
+            } else {
+                (240, 240, 480)
+            };
+            // The display dither changes the last code, never the hue.
+            for (y, expected) in [(top, 255), (bottom, gray)] {
+                let [b, g, r, a] = pixel(s, head, x, y);
+                assert_eq!([g, r, a], [b, b, 255]);
+                assert!(b.abs_diff(expected) <= 1, "head {head}: {b} vs {expected}");
+            }
+        };
+        repaint(&original);
+        for head in 0..2 {
+            let frame = wait(session, head).await;
+            sdr(session, head, 173);
+            assert!(session.flip(frame, session.state.started.elapsed(), frame.frame));
+        }
+
+        session
+            .fixture_target(0, Target::hdr10(203, 1000).unwrap())
+            .unwrap();
+        let rejected = wait(session, 0).await;
+        assert!(session.fail(rejected));
+        repaint(&original);
+        let pq = wait(session, 0).await;
+        let (_, bytes) = session.resolved(0, Kind::Hdr10).unwrap();
+        let offset = (160 * 640 + 160) * 4;
+        let white = u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap());
+        for shift in [0, 10, 20] {
+            let code = (white >> shift) & 1023;
+            assert!((593..=595).contains(&code), "203-nit PQ white: {code}");
+        }
+        let right = wait(session, 1).await;
+        sdr(session, 1, 173);
+        assert!(session.flip(right, session.state.started.elapsed(), right.frame));
+        sync(session, &conn, &mut events, &mut client);
+        assert!(client.color_changes.is_empty());
+        assert!(session.flip(pq, session.state.started.elapsed(), pq.frame));
+        sync(session, &conn, &mut events, &mut client);
+        assert_eq!(client.color_changes.len(), 1);
+
+        // Reject a new PQ image. Restoring the original SDR bytes would
+        // lose the client's changed lower patch.
+        repaint(&patches(73));
+        let failed = wait(session, 0).await;
+        session.fallback(failed).unwrap();
+        let right = wait(session, 1).await;
+        sdr(session, 1, 73);
+        assert!(session.flip(right, session.state.started.elapsed(), right.frame));
+        let restored = wait(session, 0).await;
+        sdr(session, 0, 73);
+        sync(session, &conn, &mut events, &mut client);
+        assert_eq!(client.color_changes.len(), 1);
+        assert!(session.flip(restored, session.state.started.elapsed(), restored.frame));
+        sync(session, &conn, &mut events, &mut client);
+        assert_eq!(client.color_changes.len(), 2);
+        assert_ne!(client.color_changes[0], client.color_changes[1]);
+    });
 }
 
 #[test]

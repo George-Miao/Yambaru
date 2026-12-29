@@ -56,7 +56,7 @@ fn check(dir: &Path, args: &[&str], expected: i32) -> String {
         "{args:?}: {stdout} {stderr}"
     );
     match expected {
-        0 => assert!(stdout.contains("desktop"), "{stdout}"),
+        0 => assert_eq!(stdout, "Desktop settings checked\n"),
         1 => assert!(stderr.contains("desktop config"), "{stderr}"),
         _ => assert!(!stderr.is_empty()),
     }
@@ -136,7 +136,11 @@ fn startup_checks_the_merged_desktop_without_launching_clients() {
     fs::create_dir(&layers).unwrap();
     fs::write(
         dir.join("desktop.toml"),
-        "version=1\ninclude=['layers/login.toml']\noutputs.Panel.mode='sdr'",
+        r"version=1
+include=['layers/login.toml']
+outputs.Panel.mode='hdr'
+outputs.DP-1.mode='auto'
+",
     )
     .unwrap();
     fs::write(
@@ -151,12 +155,12 @@ shell=[['./client','private-argument']]
     )
     .unwrap();
     let leaf = layers.join("output.toml");
-    // No connected display is needed to validate an included timing.
+    // Validate only the merged mode and timing, without a connected display.
     for (scale, status) in [("1.5", 0), ("1.501", 1)] {
         fs::write(
             &leaf,
             format!(
-                "version=1\n[outputs.Panel]\nmode='hdr'\nscale={scale}\ntiming={{width=2256,\
+                "version=1\n[outputs.Panel]\nmode='pq'\nscale={scale}\ntiming={{width=2256,\
                  height=1504,refresh_mhz=60000}}"
             ),
         )
@@ -183,7 +187,9 @@ fn rejects_bad_files_and_unsafe_desktop_settings_without_dumping_commands() {
         "desktop.autostart=['./private-argument']",
         "desktop.shell=[['','private-argument']]",
         "desktop.unknown=true",
-        "outputs.Panel.mode='hdr'",
+        "outputs.Panel.mode='pq'",
+        "outputs.Panel.mode='hdr'\noutputs.Panel.white_nits=9091",
+        "outputs.Panel.mode='auto'\noutputs.Panel.white_nits=0",
         "outputs.Panel.timing={width=1920,height=1080,refresh_mhz=0}",
         "desktop.screencast=true\nkeyboard.bindings=[]",
     ] {

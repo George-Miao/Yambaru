@@ -141,6 +141,60 @@ fn black(session: &Session) {
 
 #[test]
 #[ignore = "requires isolated Lavapipe"]
+fn mixed_desktop_lock_needs_both_covers_and_a_fresh_cover_after_pq_loss() {
+    workspace::render_desktop(async |session| {
+        session.add_render_workspace(1).unwrap();
+        session
+            .fixture_target(0, yambaru_color::Target::hdr10(203, 1000).unwrap())
+            .unwrap();
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(&[255; 16384]).unwrap();
+        let _client = attach(session, &file);
+        workspace::settle(session).await;
+
+        assert!(session.request_lock());
+        let hdr = wait(session, 0).await;
+        let sdr = wait(session, 1).await;
+        let (_, bytes) = session.resolved(0, Kind::Hdr10).unwrap();
+        assert!(
+            frame_pixels(bytes)
+                .iter()
+                .all(|p| u32::from_le_bytes(*p) & 0x3fff_ffff == 0)
+        );
+        let (_, bytes) = session.resolved(1, Kind::Sdr).unwrap();
+        assert!(
+            bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|p| *p == [0, 0, 0, 255])
+        );
+        assert!(session.flip(sdr, Duration::from_millis(30), 2));
+        assert!(!session.lock_covered());
+        assert!(session.flip(hdr, Duration::from_millis(40), 2));
+        assert!(session.lock_covered());
+        let interval = session.lock_interval().unwrap();
+
+        session
+            .fixture_target(0, yambaru_color::Target::SDR)
+            .unwrap();
+        assert!(!session.lock_covered());
+        blocked(session);
+        let rejected = wait(session, 0).await;
+        black(session);
+        assert!(session.fail(rejected));
+        assert!(!session.lock_covered());
+        let retry = wait(session, 0).await;
+        black(session);
+        assert!(session.flip(retry, Duration::from_millis(70), 3));
+        assert!(session.lock_covered());
+        assert_eq!(session.lock_interval(), Some(interval));
+        blocked(session);
+    });
+}
+
+#[test]
+#[ignore = "requires isolated Lavapipe"]
 fn accepted_desktop_and_ready_export_cannot_cross_lock_or_replug() {
     exercise(async |session, conn, surface| {
         let mut queue = conn.new_event_queue();
@@ -311,7 +365,7 @@ fn unsent_desktop_retires_before_shm_cover_and_fresh_unlock() {
         // presented again. A failed wake frame cannot restore the keyboard.
         let interval = session.lock_interval().unwrap();
         assert!(session.locker_ready());
-        session.state.wake_output(0);
+        session.state.invalidate_lock_output(0);
         assert!(!session.lock_covered());
         assert!(!session.locker_ready());
         let wake = wait(session, 0).await;

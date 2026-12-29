@@ -120,8 +120,8 @@ fn layered_hangup_validates_the_merged_profile_before_replacing_live_settings() 
         "version=1\ninclude=['current']\nkeyboard.variants=['','']\noutputs.DP-1.white_nits=180",
     )
     .unwrap();
-    let shared = "version=1\nkeyboard.layouts=['us','de']\noutputs.DP-1.scale=1.5\nscene.\
-                  private_apps=['bank']";
+    let shared = "version=1\nkeyboard.layouts=['us','de']\noutputs.DP-1.mode='hdr'\noutputs.DP-1.\
+                  scale=1.5\nscene.private_apps=['bank']";
     fs::write(
         &base,
         format!("{shared}\ntouchpad.tap=false\nscene.window.ring=5"),
@@ -133,6 +133,7 @@ fn layered_hangup_validates_the_merged_profile_before_replacing_live_settings() 
     Driver::Polling.runtime().unwrap().block_on(async {
         let mut active = source.load().await.unwrap();
         let head = active.graphics.outputs["DP-1"];
+        assert_eq!(head.mode, SignalPolicy::Hdr);
         assert_eq!(head.scale.units(), 180);
         assert_eq!(head.white_nits, 180);
         assert!(!active.pads.default.tap);
@@ -151,6 +152,8 @@ fn layered_hangup_validates_the_merged_profile_before_replacing_live_settings() 
         for invalid in [
             "keyboard.layouts=['us']\noutputs.DP-1.scale=1.5",
             "keyboard.layouts=['us','de']\noutputs.DP-1.scale=1.501",
+            "keyboard.layouts=['us','de']\noutputs.DP-1.mode='pq'",
+            "keyboard.layouts=['us','de']\noutputs.DP-1.mode='auto'\noutputs.DP-2.white_nits=9091",
         ] {
             fs::write(
                 &base,

@@ -178,12 +178,6 @@ impl Session {
                     "output scaling requires the native desktop",
                 ));
             }
-            if desktop && output.mode != SignalPolicy::Sdr {
-                return Err(io::Error::new(
-                    io::ErrorKind::Unsupported,
-                    "the native desktop requires SDR outputs",
-                ));
-            }
             Target::capture(output.white_nits)
                 .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
         }

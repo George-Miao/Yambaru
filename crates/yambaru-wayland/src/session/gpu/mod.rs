@@ -217,6 +217,12 @@ impl Pipeline {
             return;
         }
         debug_assert!(head.queue.submitted().is_none());
+        // A retained output can change encoding without a topology event.
+        // Revoke the old indicator and cover just as on a replacement.
+        if head.presented.is_some() {
+            state.stop_sharing();
+            state.invalidate_lock_output(head.id);
+        }
         head.retry = None;
         head.image = None;
         if let Some(next) = next {

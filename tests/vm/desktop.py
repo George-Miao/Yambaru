@@ -1,4 +1,4 @@
-"""Exercise the installed SDR desktop on pilot's real PAM login in the guest."""
+"""Exercise the installed desktop on pilot's real PAM login in the guest."""
 
 import json
 import os
@@ -136,9 +136,7 @@ def idle_head(after, *, focused, ready=lambda: True, retired=()):
 
     state = snapshot(settled)
     idle(state["seat"])
-    head = single_head(state)
-    assert head["signal"]["requested"] == "sdr"
-    return head
+    return single_head(state)
 
 
 def desktop(after, *, focused, ready=lambda: True):
@@ -493,6 +491,10 @@ def clipboard_access():
 def main():
     with devices(keys=KEYS) as (keyboard, mouse), open_pad() as pad:
         start(export=False)
+        head = idle_head(None, focused=True)
+        assert head["signal"]["requested"] == "hdr"
+        assert head["signal"]["fallback_reason"] == "edid"
+        print("desktop: HDR request settled on verified SDR without an EDID")
         clipboard_access()
         screenshots(keyboard)
         close_terminal(keyboard, "startup")

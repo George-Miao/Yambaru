@@ -447,13 +447,13 @@ fn changed_privacy_retires_a_submitted_cast_before_a_fresh_grant_can_present() {
     invalid.outputs.insert(
         "Virtual-1".into(),
         OutputConfig {
-            mode: SignalPolicy::Hdr,
+            white_nits: 0,
             ..Default::default()
         },
     );
     assert_eq!(
         f.session.configure_scene(invalid, None).unwrap_err().kind(),
-        ErrorKind::Unsupported
+        ErrorKind::InvalidInput
     );
     assert!(f.session.portal_attached());
     f.session
@@ -535,11 +535,12 @@ fn rejected_desktop_graphics_preserve_the_active_scene() {
             "Disconnected".into(),
             OutputConfig {
                 mode,
+                white_nits: 9091,
                 ..Default::default()
             },
         );
         let error = f.session.configure_scene(graphics, None).unwrap_err();
-        assert_eq!(error.kind(), ErrorKind::Unsupported);
+        assert_eq!(error.kind(), ErrorKind::InvalidInput);
         assert_eq!(f.session.state.scene_profile(), Some(profile));
     }
     let graphics = GraphicsConfig {

@@ -14,7 +14,9 @@ text login, not inside another desktop. This test leaves a shell behind
 the compositor. Do not rely on it as a [locked login](#session-lock).
 Save your work and keep a second login open for recovery, for example over
 SSH. Don't rely on a VT shortcut to get out. Physical gestures are not
-yet qualified. The desktop currently supports SDR output only.
+yet qualified. Displays start in SDR by default. You can
+[request HDR per display](#output-color-and-protected-windows) at login.
+Physical HDR signaling has not been verified.
 
 Launching programs from the desktop, including via autostart and keyboard
 shortcuts, requires Linux 5.11 or later or a kernel with `CLOSE_RANGE_CLOEXEC`
@@ -166,13 +168,11 @@ For confirmation, [enable `yam reload`](#reload-desktop-settings) at startup.
 
 `--desktop` adds workspaces, shortcuts, autostart and locking to `--native`.
 It accepts [window style, motion and hidden callbacks](#window-scene-lab),
-not `scene.effect`, window hooks or test input. It currently requires
-`mode = "sdr"` on every output, which is the default.
-
-Plain [`--native`](#native-input-and-display) starts the basic session
-without those desktop features. It uses the same renderer selection and
-can [request HDR](#output-color-and-protected-windows) on capable displays.
-There is no separate HDR desktop.
+not `scene.effect`, window hooks or test input. Plain
+[`--native`](#native-input-and-display) starts the basic session without
+those desktop features. Both use the same renderer selection and output
+color settings. HDR changes how a monitor displays the scene, not which
+desktop features are available.
 
 ### Check desktop settings
 
@@ -195,7 +195,7 @@ path built into the binary, as in the shipped Nix package.
 portal-enabled build. The check neither probes installed tool or daemon
 paths nor starts those programs.
 
-Success prints `SDR desktop settings checked` and exits 0. A file or
+Success prints `Desktop settings checked` and exits 0. A file or
 settings error exits 1; incorrect usage exits 2. Success does not verify
 hardware, PAM or program availability, or mean that a running session
 can reload startup-only settings.
@@ -1151,7 +1151,9 @@ first terminal to return to its prompt.
 
 ### Output color and protected windows
 
-Optional additions to the same version 1 file:
+Use the same per-connector settings in a desktop login profile or a basic
+native session. For example, to request HDR on one monitor and keep the
+other in SDR, add this to the version 1 file:
 
 ```toml
 [outputs."DP-1"]
@@ -1174,10 +1176,23 @@ PQ onto an unsupported display. `white_nits` sets SDR reference white
 with room for highlights. Unknown or insufficient capabilities keep that
 head in SDR, independently of its neighbors.
 
+Both requests start with a verified SDR frame. Only after a complete
+modeset passes testing, commits and passes readback can the output report
+PQ. The desktop waits for a settled display before launching startup apps.
+On failure Yambaru renders a fresh SDR frame and restores the connector
+settings. Waking a locked monitor also requires a new verified cover.
+
+[Desktop screenshots](#desktop-screenshots) and [monitor sharing](#optional-monitor-sharing)
+stay in SDR on HDR displays. Each capture uses a separate render that
+excludes protected content. A change of signal cancels pending captures
+and ends sharing. Start a new share after the display settles.
+
 Read `native.outputs[].signal` in an explicit snapshot. `requested` is policy,
 `target` is the next render encoding, and `presented` and `format` describe
-a confirmed flip, not a pending submission. Check `fallback_reason` and
-`errno` after a rejected request. An `XR30` framebuffer and a `max bpc`
+a confirmed flip, not a pending submission. Wait for `settled = true`:
+the previous frame can still be visible during activation or recovery.
+Check `fallback_reason` and `errno` after a rejected request.
+An `XR30` framebuffer and a `max bpc`
 setting do not measure the link. `link_bpc` stays null without independent
 evidence. If SDR restoration fails, do not treat the head as usable.
 
@@ -1186,8 +1201,8 @@ titles. Clients supply these IDs; they are not proof of identity. Protected
 windows and their transients are excluded from exports and their effect
 inputs.
 
-Only `--native --desktop` can reload `private_apps` with SIGHUP. In the
-example above, use just `[scene]` and `private_apps` for the desktop.
+Only `--native --desktop` can reload `private_apps` with SIGHUP.
+Leave `scene.effect` commented out in a desktop profile.
 Set `private_apps = []` to clear protection by app ID. Output settings
 still require a restart, as do protected ID changes outside desktop mode.
 

@@ -19,7 +19,7 @@ use yambaru::{Backend, Driver};
 #[derive(Parser)]
 #[command(group(ArgGroup::new("mode").required(true).args(["probe", "headless", "nested", "native", "check_config"])))]
 struct Args {
-    /// Validate SDR desktop startup settings and includes without starting a
+    /// Validate desktop startup settings and includes without starting a
     /// session.
     #[arg(
         long,
@@ -49,7 +49,7 @@ struct Args {
     #[arg(long)]
     native: bool,
 
-    /// Run the native SDR workspace desktop with application shortcuts.
+    /// Run the native workspace desktop with application shortcuts.
     #[arg(long, conflicts_with_all = ["probe", "headless", "nested"])]
     desktop: bool,
 
@@ -100,7 +100,7 @@ fn main() -> ExitCode {
             eprintln!("yambaru: desktop config: {error}");
             return ExitCode::FAILURE;
         }
-        println!("SDR desktop settings checked");
+        println!("Desktop settings checked");
     } else if args.probe {
         probe(args.kms_stdin);
     } else if let Err(error) = start(args) {

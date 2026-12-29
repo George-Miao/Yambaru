@@ -10,7 +10,7 @@ let
 in
 {
   options.wayland.windowManager.yambaru = {
-    enable = lib.mkEnableOption "Yambaru's SDR Wayland desktop";
+    enable = lib.mkEnableOption "Yambaru's Wayland desktop";
     package = lib.mkOption {
       type = lib.types.nullOr lib.types.package;
       default = yambaru;

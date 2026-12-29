@@ -57,7 +57,7 @@ pkgs.runCommand "yambaru-session"
     cat > "$out/share/wayland-sessions/yambaru.desktop" <<EOF
     [Desktop Entry]
     Name=Yambaru
-    Comment=Wayland desktop (SDR)
+    Comment=Wayland desktop
     Type=Application
     Exec=$out/bin/yambaru-session
     TryExec=$out/bin/yambaru-session

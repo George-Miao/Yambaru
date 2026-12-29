@@ -199,9 +199,9 @@ impl Head {
         ticket: &cast::Ticket,
     ) -> Result<(Frame, Evidence), Error> {
         let (workspace, shown) = self.cast_source(state, ticket).ok_or(Error::Busy)?;
-        if target.generation != self.generation
-            || self.destination.kind() != yambaru_color::Kind::Sdr
-        {
+        // Recompose the confirmed samples into an independent SDR target.
+        // The display's XR30 buffer is never a source for an 8-bit readback.
+        if target.generation != self.generation {
             return Err(Error::StaleCommit);
         }
         let mut evidence = Evidence {

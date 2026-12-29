@@ -67,9 +67,9 @@ def login(connector):
     # The default path must not be ignored when present but invalid. Leave it
     # in place for the second login to prove that the XDG path takes priority.
     fallback.parent.mkdir(parents=True, exist_ok=True)
-    fallback.write_text('version = 1\n[outputs.DP-1]\nmode = "hdr"\n' + startup(FORBIDDEN))
+    fallback.write_text('version = 1\n[outputs.DP-1]\nmode = "hdr"\nwhite_nits = 0\n' + startup(FORBIDDEN))
     rejected = run(command, env=env, capture_output=True, text=True, timeout=5)
-    assert rejected.returncode > 0 and "requires SDR" in rejected.stderr, rejected
+    assert rejected.returncode > 0 and "white_nits" in rejected.stderr, rejected
     assert "WAYLAND_DISPLAY=" not in rejected.stdout
     released()
     print("session: rejected invalid fallback profile", rejected.stderr, flush=True)
@@ -251,11 +251,12 @@ def rollback(mouse):
     assert scaled_state(31) == active
 
 
-def rule_profile(rate, effect, connector, *, scale=1, refresh=60000, rotation=0):
+def rule_profile(rate, effect, connector, *, scale=1, refresh=60000, rotation=0, mode="sdr"):
     foot = ["foot", "--app-id=placed"]
     return f'''version = 1
 [outputs."{connector}"]
 timing = {{ width = 1920, height = 1080, refresh_mhz = {refresh} }}
+mode = "{mode}"
 scale = {scale}
 rotation = {rotation}
 [keyboard]
@@ -350,6 +351,8 @@ def placement(keyboard):
     clear = "\n[scene]\nprivate_apps = []\n"
     rejected = rule_profile(33, "floating = true", connector, scale=1.5)
     reason = "rejected: output policy cannot change during a native session"
+    reload_rules(rule_profile(33, "floating = true", connector, mode="hdr") + protect, reason)
+    assert shown(later, 32, after_reload=True) == second
     reload_rules(rule_profile(33, "floating = true", connector, refresh=59940) + protect, reason)
     assert shown(later, 32, after_reload=True) == second
     reload_rules(rejected + protect, reason)

@@ -244,10 +244,8 @@ command=['foot', "a\u0000b"]"#,
 }
 
 #[test]
-fn desktop_rejects_non_sdr_and_hooks_before_asset_loading() {
+fn desktop_rejects_hooks_before_asset_loading() {
     for (setting, reason) in [
-        ("[outputs.DP-1]\nmode='hdr'", "SDR"),
-        ("[outputs.DP-1]\nmode='auto'", "SDR"),
         ("[scene]\neffect='/missing'", "scene.effect"),
         ("[scene.window]\nhook='/missing'", "scene.window.hook"),
     ] {

@@ -3,6 +3,7 @@
   libinput,
   yambaru,
   desktop ? false,
+  signalPolicy ? "hdr",
   sessionModule ? null,
   sessionTest ? null,
   sessionName ? "yambaru-session-vm",
@@ -104,9 +105,7 @@ let
         exec > "$XDG_RUNTIME_DIR/yambaru.log" 2>&1
         echo $$ > "$XDG_RUNTIME_DIR/yambaru.pid"
         export LIBSEAT_BACKEND=logind WAYLAND_DISPLAY=yambaru-0
-        printf 'version = 1\n[outputs."%s"]\nmode = "${
-          if desktop then "sdr" else "hdr"
-        }"\nwhite_nits = 203\n' "$connector" \
+        printf 'version = 1\n[outputs."%s"]\nmode = "${signalPolicy}"\nwhite_nits = 203\n' "$connector" \
           > "$XDG_RUNTIME_DIR/output.toml"
         ${launch}
       fi

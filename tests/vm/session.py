@@ -110,10 +110,12 @@ def check_signal(output):
     assert signal["sdr_white_nits"] == 203, output
     assert signal["link_bpc"] is None and signal["peak_nits"] is None, output
     if output["presented_frame"] is None:
+        assert signal["settled"] is False, output
         assert signal["presented"] is None and signal["format"] is None, output
     else:
+        assert signal["settled"] is True, output
         assert signal["presented"] == "sdr" and signal["format"] == "XR24", output
-        reason = "edid" if requested_mode() == "hdr" else None
+        reason = None if requested_mode() == "sdr" else "edid"
         assert signal["fallback_reason"] == reason and signal["errno"] is None, output
 
 

@@ -41,7 +41,17 @@ let
     n: n >= 1 && n <= 3 && (builtins.floor (n * 120 + 0.5)) / 120.0 == n
   );
   output = table {
-    mode = optional (enum [ "sdr" ]) "Output signal policy. The desktop supports SDR only.";
+    mode =
+      optional
+        (enum [
+          "sdr"
+          "auto"
+          "hdr"
+        ])
+        ''
+          Output signal policy at login. Defaults to sdr. Both auto and hdr request
+          HDR with SDR fallback. Changes require a new login.
+        '';
     white_nits = optional (between 1 9090) "Reference white in nits.";
     scale = optional scale "Logical scale from 1 to 3 in steps of 1/120.";
     rotation =

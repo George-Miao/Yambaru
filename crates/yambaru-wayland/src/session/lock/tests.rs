@@ -87,6 +87,7 @@ fn parked_or_unverified_scanout_cannot_reuse_a_previous_flip() {
         scale: 1.,
         signal: SignalState {
             presented: Some(Encoding::Sdr),
+            settled: true,
             ..SignalState::default()
         },
         white_nits: 203,
@@ -95,6 +96,20 @@ fn parked_or_unverified_scanout_cannot_reuse_a_previous_flip() {
     };
     assert!(lock.scanouts([head].into_iter()));
     assert!(!lock.scanouts([head, head].into_iter()));
+    // The first SDR flip is not the end of HDR activation. Nor is a
+    // retained SDR frame proof that a failed transition has rolled back.
+    head.signal.policy = yambaru_kms::SignalPolicy::Auto;
+    head.signal.target = Encoding::Pq;
+    head.signal.settled = false;
+    assert!(!lock.scanouts([head].into_iter()));
+    head.signal.presented = Some(Encoding::Pq);
+    head.signal.settled = true;
+    assert!(lock.scanouts([head].into_iter()));
+    head.signal.target = Encoding::Sdr;
+    head.signal.presented = Some(Encoding::Sdr);
+    head.signal.settled = false;
+    head.signal.failure = Some(SignalFailure::Test);
+    assert!(!lock.scanouts([head].into_iter()));
     head.signal.failure = Some(SignalFailure::Restore);
     assert!(!lock.scanouts([head].into_iter()));
     head.signal.failure = Some(SignalFailure::Verification);
@@ -102,6 +117,7 @@ fn parked_or_unverified_scanout_cannot_reuse_a_previous_flip() {
     assert!(!lock.scanouts([head].into_iter()));
     // A verified SDR restoration may retain the HDR failure diagnostic.
     head.signal.presented = Some(Encoding::Sdr);
+    head.signal.settled = true;
     assert!(lock.scanouts([head].into_iter()));
     head.generation += 1;
     assert!(!lock.scanouts([head].into_iter()));

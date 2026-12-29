@@ -4,7 +4,7 @@ Use the [delivery map](#delivery-map) to find a stage. Each checklist has expand
 
 See [AGENTS.md](../AGENTS.md) for ownership and review, and the README for the [target demo](../README.md#target-demo), [runtime contracts](../README.md#architecture) and [test fixtures](../README.md#test-pipeline).
 
-**In progress: S04.3 and S07.3.** Integrate opt-in HDR in the desktop, including verified SDR fallback, mixed outputs, private SDR capture and lock recovery. Leave physical HDR qualification open and skip the RX 6900 XT.
+**In progress: S07.4.** Verify the installed locked session across loss and return of the active seat in a disposable guest. Keep the host session untouched. Physical HDR and Framework qualification remain open.
 
 ## Delivery map
 
@@ -311,11 +311,11 @@ The [window scene lab](../README.md#window-scene-lab) uses the last displayed fr
 
 ## S07
 
-**Gate B: installable desktop** | Opt-in preview. Output is currently limited to SDR. Keep the existing login as a fallback. | Services, Integration, Session
+**Gate B: installable desktop** | Opt-in preview. SDR by default, HDR by request per display. Keep the existing login as a fallback. | Services, Integration, Session
 
 - [x] **S07.1** Validate TOML and Nix settings, resolve includes and reload rules atomically with rollback.
 - [x] **S07.2** Package the session and CLI, status reporting, Waybar, portals, NixOS and Home Manager modules.
-- [ ] **S07.3** Provide panels, decorations, selection, restricted data control, output controls, idle handling and SDR screenshots.
+- [x] **S07.3** Provide panels, decorations, selection, restricted data control, output controls, idle handling and SDR screenshots.
 - [ ] **S07.4** Authorize privileged protocols and keep all outputs covered through hotplug and locker failure.
 - [ ] **Exit** Exercise login, rollback, reload under grab, slow subscribers, lock and recovery, hotplug and resume. Run the native demo.
 
@@ -401,6 +401,10 @@ In `yambaru-session-vm`, a rotated 1920x1080 output at 150% reported 720x1280 lo
 For a window capture, both renderers excluded a second visible app behind rounded corners and translucent pixels. Pixman also checked 150% scale, denied a protected target and cancelled a pending save when the window moved. `yambaru-desktop-vm` matched the PNG to the floating client's dimensions and pixels before and after fullscreen. `yambaru-session` checked the remapped action.
 
 The picker waits for its prompt to appear and keeps input away from apps until the prompt disappears. Pixman checked a click on the unfocused window, switching displays, reverse drags, clipping at 150%, cancelled input, lock and unplug. `yambaru-color` rejected a failed presentation and checked that the outline and instructions stayed out of the PNG pixels. `yambaru-desktop-vm` checked Escape, cursor inclusion, exact drag dimensions and delivery of the next ordinary keystroke. The installed session, lock and cast checks also passed. No physical display was used.
+
+**S07.3** Both desktop and basic sessions accept [per-output HDR](../README.md#output-color-and-protected-windows). In Lavapipe a shared window kept 203-nit white within one PQ10 code of 594 on one head and kept its SDR preview on the other. Rejected PQ work did not publish color feedback. The new SDR frame contained the client's latest paint. A protected window was visible on the display but not in the PNG or monitor share. Returning to SDR wiped the stream and required a new grant. A failed lock cover needed a new flip on that output.
+
+`yambaru-session` checked the generated profile. `yambaru-desktop-vm` honored an HDR request by reporting SDR/XR24 with `edid` on VKMS. `yambaru-session-vm` rejected a live change of policy without applying the accompanying keyboard or window rule changes. The lock and cast guests passed with `auto` and `hdr` respectively. `yambaru-color`, `yambaru-export` and `yambaru-multihead` passed. Only the software renderer exercised PQ. Physical signaling and the native demo remain open.
 
 **S07.4** The VKMS fixture checks both sides of the idle-lock deadline with an isolated runtime. If a lock becomes due during a settings reload, the lock wins and the previous privacy policy remains in force. The check also runs without a login session.
 

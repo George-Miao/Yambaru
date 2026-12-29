@@ -433,9 +433,6 @@ enum Mode {
 
 impl Output {
     fn resolve(self, desktop: bool) -> io::Result<OutputConfig> {
-        if desktop && !matches!(self.mode, Mode::Sdr) {
-            return Err(invalid("--desktop requires SDR output mode"));
-        }
         let timing = match self.timing {
             None => None,
             Some(_) if !desktop => return Err(invalid("output timing requires --desktop")),
@@ -782,7 +779,7 @@ fn resolve(file: File, policy: Policy, stage: &mut &'static str) -> io::Result<P
         config.mice.insert(name, settings.resolve(mouse));
     }
     config.validate().map_err(invalid)?;
-    *stage = "check output names, SDR mode, scale and white_nits";
+    *stage = "check output names, mode, scale and white_nits";
     let mut outputs = BTreeMap::new();
     for (connector, output) in file.outputs {
         if connector.trim().is_empty() || connector.trim() != connector {
@@ -1175,14 +1172,29 @@ mod tests {
     }
 
     #[test]
-    fn only_the_explicit_head_requests_hdr() {
-        let config = parse(b"version = 1\n[outputs.DP-1]\nmode = 'hdr'\nwhite_nits = 180\n[outputs.DP-2]\n[scene]\nprivate_apps = ['bank']", Policy::Native).unwrap();
-        assert!(config.window.is_none());
-        let heads = config.graphics.outputs;
-        assert_eq!(heads["DP-1"].mode, SignalPolicy::Hdr);
-        assert_eq!(heads["DP-1"].white_nits, 180);
-        assert_eq!(heads["DP-2"].mode, SignalPolicy::Sdr);
-        assert_eq!(config.graphics.private_apps, ["bank"]);
+    fn output_signal_requests_are_independent_and_default_to_sdr() {
+        let text = br#"
+            version = 1
+            [outputs]
+            DP-1 = { mode = "hdr", white_nits = 180 }
+            DP-2 = {}
+            DP-3.mode = "auto"
+            DP-4.mode = "sdr"
+            [scene]
+            private_apps = ["bank"]
+        "#;
+        for policy in [Policy::Native, Policy::DesktopLogin, Policy::DesktopReload] {
+            let config = parse(text, policy).unwrap();
+            assert!(config.window.is_none());
+            let heads = config.graphics.outputs;
+            assert_eq!(heads["DP-1"].mode, SignalPolicy::Hdr);
+            assert_eq!(heads["DP-1"].white_nits, 180);
+            assert_eq!(heads["DP-2"].mode, SignalPolicy::Sdr);
+            assert_eq!(heads["DP-3"].mode, SignalPolicy::Auto);
+            assert_eq!(heads["DP-3"].white_nits, 203);
+            assert_eq!(heads["DP-4"].mode, SignalPolicy::Sdr);
+            assert_eq!(config.graphics.private_apps, ["bank"]);
+        }
     }
 
     #[test]

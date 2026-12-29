@@ -141,6 +141,95 @@ fn rotated_output_preserves_portrait_cursor_and_capture_but_scans_out_landscape(
     });
 }
 
+#[test]
+#[ignore = "requires isolated Lavapipe"]
+fn hdr_desktop_rerenders_sdr_stills_and_streams_and_revokes_on_fallback() {
+    workspace::render_desktop(async |session| {
+        let policy = |private| GraphicsConfig {
+            outputs: [(
+                "Panel".to_owned(),
+                OutputConfig {
+                    mode: SignalPolicy::Hdr,
+                    ..Default::default()
+                },
+            )]
+            .into(),
+            private_apps: if private {
+                vec!["Vault".into()]
+            } else {
+                vec![]
+            },
+            ..Default::default()
+        };
+        session.configure_graphics(policy(false)).unwrap();
+        session.install_keyboard(crate::keyboard::Profile::desktop().prepare().unwrap());
+        session.input(TestInput::Motion(540., 410., 1));
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(&[255; 16384]).unwrap();
+        let (conn, _queue, client, surface) = attach(session, &file);
+        client.toplevel.as_ref().unwrap().set_app_id("Vault".into());
+        surface.commit();
+        conn.flush().unwrap();
+        position(session).await;
+        let (receipt, reference) = screenshot(session, 42).await;
+        assert!(session.finish_screenshot(receipt));
+        workspace::settle(session).await;
+        let index = 48 * 640 + 48;
+        let white = reference.bgra.as_chunks::<4>().0[index];
+        assert!(white[..3].iter().all(|v| v.abs_diff(245) <= 1));
+
+        let pq = yambaru_color::Target::hdr10(203, 1000).unwrap();
+        session.fixture_target(0, pq).unwrap();
+        let shown = wait(session, 0).await;
+        let (_, frame) = session.resolved(0, Kind::Hdr10).unwrap();
+        let code = u32::from_le_bytes(frame.as_chunks::<4>().0[index]);
+        for shift in [0, 10, 20] {
+            assert!((593..=595).contains(&((code >> shift) & 1023)));
+        }
+        assert!(session.flip(shown, STAMP, shown.frame));
+        let (receipt, hdr) = screenshot(session, 42).await;
+        assert!(session.finish_screenshot(receipt));
+        assert!(hdr.bgra == reference.bgra);
+
+        session.configure_graphics(policy(true)).unwrap();
+        workspace::settle(session).await;
+        let (receipt, masked) = screenshot(session, 42).await;
+        assert_eq!(masked.bgra.as_chunks::<4>().0[index], BLACK);
+        assert!(session.finish_screenshot(receipt));
+        let mut portal = Portal::new(session);
+        portal.start(session, 0, true);
+        portal.capture(session);
+        let indicator = wait(session, 0).await;
+        assert!(!portal.read(session));
+        let (_, frame) = session.resolved(0, Kind::Hdr10).unwrap();
+        assert_eq!(u32::from_le_bytes(frame.as_chunks::<4>().0[index]), code);
+        assert!(session.flip(indicator, STAMP, indicator.frame));
+        receive(session, &mut portal).await;
+        assert_eq!(portal.pixel(48, 48), BLACK);
+        assert!(
+            portal.pixel(540, 410)[..3]
+                .iter()
+                .all(|v| v.abs_diff(245) <= 1)
+        );
+        assert_eq!(portal.pixel(0, 240), BLACK);
+
+        // A queued request on the old signal must be wiped, not resumed
+        // against the newly rendered fallback with a stale indicator.
+        session.input(TestInput::Motion(510., 410., 20));
+        let rejected = wait(session, 0).await;
+        portal.capture(session);
+        session.fallback(rejected).unwrap();
+        assert!(!session.portal_attached());
+        assert_eq!(portal.pixel(540, 410), BLACK);
+        let restored = wait(session, 0).await;
+        assert!(pixel(session, 0, 48, 48)[0] >= 254);
+        assert!(session.flip(restored, STAMP, restored.frame));
+        let (receipt, fallback) = screenshot(session, 42).await;
+        assert!(session.finish_screenshot(receipt));
+        assert!(fallback.bgra == masked.bgra);
+    });
+}
+
 async fn position(session: &mut Session) {
     workspace::settle(session).await;
     let output = session.workspace_output(0).unwrap();
@@ -521,12 +610,13 @@ fn desktop_privacy_reload_requires_new_grants_and_fresh_permitted_flips() {
             "Disconnected".into(),
             OutputConfig {
                 mode: SignalPolicy::Hdr,
+                white_nits: 0,
                 ..OutputConfig::default()
             },
         );
         assert_eq!(
             session.configure_scene(invalid, None).unwrap_err().kind(),
-            std::io::ErrorKind::Unsupported
+            std::io::ErrorKind::InvalidInput
         );
         assert_eq!(session.privacy_revision(), restricted);
         assert!(session.take_export().unwrap().unwrap().bgra == empty);

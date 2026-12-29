@@ -140,8 +140,10 @@ let
           refresh_mhz = 60001;
         };
       };
+      DP-1.mode = "auto";
       DP-2 = {
-        mode = "sdr";
+        mode = "hdr";
+        white_nits = 180;
         scale = 121.0 / 120;
         rotation = 270;
       };
@@ -467,6 +469,7 @@ let
       sessionName,
       sessionTest,
       lock ? false,
+      signalPolicy ? "sdr",
       sessionLog ? true,
     }:
     extra:
@@ -480,6 +483,7 @@ let
         sessionTest
         lock
         sessionLog
+        signalPolicy
         ;
       desktop = true;
       sessionModule =
@@ -552,7 +556,9 @@ in
     assert systemInstall ? xdg.configFile."yambaru/config.toml";
     assert rejected { version = 2; };
     assert rejected { include = [ " " ]; };
-    assert rejected { outputs.DP-1.mode = "hdr"; };
+    assert rejected { outputs.DP-1.mode = "pq"; };
+    assert rejected { outputs.DP-1.white_nits = 0; };
+    assert rejected { outputs.DP-1.white_nits = 9091; };
     assert rejected { outputs.DP-1.scale = 1.001; };
     assert rejected { outputs.DP-1.rotation = 45; };
     assert rejected { outputs.DP-1.rotation = 90.0; };
@@ -830,8 +836,12 @@ in
       clear = tomllib.loads(Path("${clearShell}").read_text())
       assert clear["include"] == ["panels.toml"] and clear["desktop"]["shell"] == []
       assert clear["desktop"]["clipboard_manager"] == []
+      assert profile["outputs"]["Virtual-1"]["mode"] == "sdr"
       assert profile["outputs"]["Virtual-1"]["scale"] == 1.5
       assert profile["outputs"]["Virtual-1"]["timing"] == {"width": 1280, "height": 720, "refresh_mhz": 60001}
+      assert profile["outputs"]["DP-1"] == {"mode": "auto"}
+      assert profile["outputs"]["DP-2"]["mode"] == "hdr"
+      assert profile["outputs"]["DP-2"]["white_nits"] == 180
       assert abs(profile["outputs"]["DP-2"]["scale"] - 121 / 120) <= math.ulp(121 / 120)
       assert profile["outputs"]["DP-2"]["rotation"] == 270
       assert profile["keyboard"] == {"repeat_delay_ms": 325}
@@ -934,6 +944,7 @@ in
     sessionVm
       {
         sessionName = "yambaru-lock-vm";
+        signalPolicy = "auto";
         sessionTest = ./lock.py;
         lock = true;
       }
@@ -1039,6 +1050,7 @@ in
     sessionVm
       {
         sessionName = "yambaru-cast-vm";
+        signalPolicy = "hdr";
         sessionTest = ./cast.py;
         sessionLog = false;
       }

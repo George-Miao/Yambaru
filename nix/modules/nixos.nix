@@ -16,7 +16,7 @@ let
 in
 {
   options.programs.yambaru = {
-    enable = lib.mkEnableOption "the selectable Yambaru SDR Wayland session and swaylock PAM service";
+    enable = lib.mkEnableOption "the selectable Yambaru Wayland session and swaylock PAM service";
     portals.enable = lib.mkEnableOption "Yambaru's monitor sharing portal" // {
       description = ''
         Register the ScreenCast backend for Yambaru sessions only. Requires

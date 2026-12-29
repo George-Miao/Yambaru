@@ -18,7 +18,7 @@ use smithay::{
 };
 use yambaru_color::Target as Destination;
 use super::OutputConfig;
-use yambaru_kms::{Display, Encoding, Event, OutputId, SignalFailure, SignalPolicy, SignalState, TimingFallback};
+use yambaru_kms::{Display, Encoding, Event, OutputId, SignalFailure, SignalState, TimingFallback};
 use yambaru_render::{DrmNode, Frame, Renderer};
 
 use super::{GrabOwner, Session, State, WorkspaceStatus, gpu::Pipeline, keyboard, presentation::Stamp, server};
@@ -196,7 +196,7 @@ impl Session {
         Ok(session)
     }
 
-    /// Bind a native SDR desktop with workspace navigation and XDG activation.
+    /// Bind a native desktop with workspace navigation and XDG activation.
     /// The first output selects the same renderer as [`Self::bind_native`].
     /// Install the configured keyboard profile before dispatching. F12 is a
     /// client key here, not a reserved callback.
@@ -321,24 +321,18 @@ impl Native {
             .iter()
             .find(|s| s.mode.connector == connector && !s.parked())
             .ok_or(io::ErrorKind::NotFound)?;
-        if self.seat != Activation::Ready
-            || screen.presented.is_none()
-            || screen.signal.presented.is_none()
-        {
+        if self.seat != Activation::Ready || !screen.ready() {
             return Err(io::ErrorKind::WouldBlock.into());
         }
         Ok(screen.mode.id.get())
     }
 
-    // A mapped head may still be priming or parked after failed signal
-    // verification. Admit only fixed SDR with a confirmed scanout.
+    // A chooser can expose any monitor. A requested policy is not evidence
+    // that activation or fallback has reached a verified scanout.
     pub(super) fn portal_ready(&self) -> bool {
         self.seat == Activation::Ready
             && !self.screens.is_empty()
-            && self
-                .screens
-                .iter()
-                .all(|screen| screen.presented.is_some() && confirmed_sdr(&screen.signal))
+            && self.screens.iter().all(Screen::ready)
     }
 
     pub(super) fn started(&self) -> bool {
@@ -388,7 +382,7 @@ impl Native {
                     screen.signal = self.display.signal(id)?;
                     screen.presented = None;
                     screen.dirty = true;
-                    state.wake_output(id.get() as usize);
+                    state.invalidate_lock_output(id.get() as usize);
                 }
                 Event::Discarded { id, frame } => {
                     let Some(screen) = self.screens.iter_mut().find(|s| s.mode.id == id) else {
@@ -431,9 +425,17 @@ impl Native {
                         ),
                         None => state.flipped(id.get(), frame, stamp.time),
                     };
+                    // A revoked desktop receipt can still have completed a
+                    // KMS transition. Render the next cover for the actual
+                    // signal without granting access on that stale flip.
+                    let signal = self.display.signal(id)?;
                     if confirmed {
                         screen.presented = Some(frame);
-                        screen.signal = self.display.signal(id)?;
+                    } else if signal != screen.signal {
+                        screen.presented = None;
+                    }
+                    if signal != screen.signal {
+                        screen.signal = signal;
                         if let Some(pipeline) = gpu.as_mut() {
                             pipeline.retarget(state, id.get() as usize, screen.destination()?);
                         }
@@ -446,7 +448,7 @@ impl Native {
         if topology && state.workspaces.is_none() {
             state.rehome_scanouts();
         }
-        let visible = self.screens.iter().any(|screen| screen.presented.is_some());
+        let visible = self.screens.iter().any(Screen::ready);
         // A seat with no connector still owns input and tracks device changes.
         if self.seat == Activation::Enabling && (visible || self.screens.iter().all(Screen::parked))
         {
@@ -765,7 +767,7 @@ impl Native {
                 state.buffers.set_device(&state.display, None);
             }
         }
-        if self.screens.iter().any(|screen| screen.presented.is_some()) {
+        if self.screens.iter().any(Screen::ready) {
             state.remove_output(head);
             return;
         }
@@ -835,13 +837,11 @@ pub(super) enum Submission {
     Repaint(Option<Destination>),
 }
 
-fn confirmed_sdr(signal: &SignalState) -> bool {
-    signal.policy == SignalPolicy::Sdr
-        && signal.presented == Some(Encoding::Sdr)
-        && signal.failure.is_none()
-}
-
 impl Screen {
+    fn ready(&self) -> bool {
+        self.presented.is_some() && self.signal.settled
+    }
+
     fn idle(&self, state: &State) -> bool {
         !self.parked()
             && state
@@ -871,25 +871,4 @@ impl Screen {
         .map(Some)
         .map_err(io::Error::other)
     }
-}
-
-#[test]
-fn a_priming_or_failed_scanout_cannot_authorize_sharing() {
-    let mut signal = SignalState {
-        policy: SignalPolicy::Sdr,
-        ..SignalState::default()
-    };
-    assert!(!confirmed_sdr(&signal));
-    signal.presented = Some(Encoding::Sdr);
-    assert!(confirmed_sdr(&signal));
-
-    // The first verified flip of a pending HDR transition is also SDR.
-    signal.policy = SignalPolicy::Auto;
-    signal.target = Encoding::Pq;
-    assert!(!confirmed_sdr(&signal));
-
-    signal.policy = SignalPolicy::Sdr;
-    signal.target = Encoding::Sdr;
-    signal.failure = Some(SignalFailure::Restore);
-    assert!(!confirmed_sdr(&signal));
 }
