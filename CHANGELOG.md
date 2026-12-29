@@ -48,6 +48,7 @@ Changes are grouped by [delivery stage](docs/TODO.md) and use the same item IDs 
   [`yam lock`](README.md#lock-command-and-optional-sleep-hook) exits successfully only after the active desktop confirms an opaque cover on every display. An optional swayidle hook can request this before sleep. Check that logind granted the delay inhibitor. The system can still suspend if the hook fails or the delay expires.
   The idle-lock check no longer needs a logged-in desktop or opens a listener in the caller's runtime directory.
   `yam lock` can confirm an existing cover in standby. On wake, the locker receives keyboard input only after every display has shown a fresh cover.
+  The installed login test now switches VTs inside the guest while locked. It checks that the same private locker returns, both status feeds stay hidden and the original application receives input only after unlock.
 
 ## [S06](docs/TODO.md#s06) - Navigation, input and animation
 

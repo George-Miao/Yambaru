@@ -4,7 +4,7 @@ Use the [delivery map](#delivery-map) to find a stage. Each checklist has expand
 
 See [AGENTS.md](../AGENTS.md) for ownership and review, and the README for the [target demo](../README.md#target-demo), [runtime contracts](../README.md#architecture) and [test fixtures](../README.md#test-pipeline).
 
-**In progress: S07.4.** Verify the installed locked session across loss and return of the active seat in a disposable guest. Keep the host session untouched. Physical HDR and Framework qualification remain open.
+**In progress: S08.2.** Minimize and restore desktop windows with the keyboard and honor focused XDG minimize requests. Keep placement order, shared views and focus tied to confirmed frames. Gate B remains open for physical qualification.
 
 ## Delivery map
 
@@ -316,7 +316,7 @@ The [window scene lab](../README.md#window-scene-lab) uses the last displayed fr
 - [x] **S07.1** Validate TOML and Nix settings, resolve includes and reload rules atomically with rollback.
 - [x] **S07.2** Package the session and CLI, status reporting, Waybar, portals, NixOS and Home Manager modules.
 - [x] **S07.3** Provide panels, decorations, selection, restricted data control, output controls, idle handling and SDR screenshots.
-- [ ] **S07.4** Authorize privileged protocols and keep all outputs covered through hotplug and locker failure.
+- [x] **S07.4** Authorize privileged protocols and keep all outputs covered through hotplug and locker failure.
 - [ ] **Exit** Exercise login, rollback, reload under grab, slow subscribers, lock and recovery, hotplug and resume. Run the native demo.
 
 <details>
@@ -411,6 +411,8 @@ The picker waits for its prompt to appear and keeps input away from apps until t
 **S07.4** The [session lock](../README.md#session-lock) needs a working swaylock PAM service. `cargo xtask lock` checks private locker admission, opaque coverage and input isolation. An ordinary application must stay connected when it processes a display announcement after a quick unplug and replug under lock. While locked, only a confirmed lock surface can receive keys. A black screen is not evidence that authentication is ready. While locked, both live status feeds must clear. Recovery must show the current workspace, not the view cached before locking. After a display reconnects, unlock and type without clicking. The same window must receive the input if it is still in control. Closing it while locked must not send keys to its neighbor.
 
 `yambaru-lock-vm` exercises manual and idle locking, loss and return of a display, locker replacement and authenticated unlock in a disposable login. Check lock coverage and recovery on the physical Framework before relying on it. Do not assume suspend triggers locking.
+
+**S07.4** `yambaru-lock-vm` also switched away from the locked login after replug. The inactive seat reported neither outputs nor input focus. The same private locker recovered on a new, covered output generation. Neither the desktop nor Waybar stream published the protected workspace. After authentication the original application received the next key. The headless lock checks covered a grabbed popup, two displays, locker loss and replacement. These results do not qualify a physical VT switch, sleep or resume.
 
 **S07.4** `yambaru-lock-vm` unplugged a sleeping display and waited for a freshly covered replacement. A printable wake key did not enter the next successful PAM request. Both status feeds stayed redacted. `yambaru-sleep-vm` confirmed a second `yam lock` while the display was dark. The Vulkan fixture rejected a wake frame and verified that keyboard focus waited for the successful retry. These checks do not establish physical wake reliability.
 

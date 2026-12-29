@@ -328,6 +328,33 @@ def replug(status, *, asleep=False):
     print("lock: confirmed new VKMS generation", new["generation"])
 
 
+def locked_vt_roundtrip(status):
+    require_guest()
+    old = covered(status)
+    owner = locker()
+    assert owner
+
+    def inactive():
+        state = native()
+        assert state["lock"] in ("covering", "ready") and state.get("keyboard") is None
+        if state["active"]:
+            return False
+        assert not state["outputs"] and state["lock"] == "covering"
+        assert not state["pads"] and state["seat"]["focus"] is None
+        return True
+
+    run(["chvt", "2"], check=True, timeout=5)
+    wait_for(inactive)
+    assert inventory() == status.hidden and locker() == owner
+    status.quiet()
+    run(["chvt", "1"], check=True, timeout=5)
+    new = covered(status)
+    check_login()
+    assert new["connector"] == old["connector"] and new["generation"] > old["generation"]
+    assert locker() == owner and PROBE.read_text() == "before"
+    print("lock: VT return restored the private locker on a fresh covered output")
+
+
 def locker():
     # The pinned Nix launcher execs a sibling payload. Match the running
     # locker, never the short-lived wrapper during replacement.
@@ -470,6 +497,7 @@ def exercise(keyboard, pad, status):
     chord(keyboard, e.KEY_L)
     status.hide()
     replug(status)
+    locked_vt_roundtrip(status)
     authenticate(keyboard, password, status)
 
     visible = probe(keyboard, e.KEY_B, "before", "manual")
