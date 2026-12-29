@@ -225,6 +225,48 @@ def minimize(keyboard):
     print("desktop: minimized terminal survived rejected reload, hotplug and VT return")
 
 
+def scratchpad(keyboard):
+    before = idle_head(None, focused=True, ready=lambda: framed("startup"))
+    epoch, _, spaces, owner = inventory(before)
+    order = [ws["key"] for ws in spaces]
+
+    def check(stored, shown):
+        record = json.loads(check_output(["yam", "desktop"], timeout=3, **pilot()))
+        assert record["epoch"] == epoch
+        output, = record["state"]["outputs"]
+        assert [ws["key"] for ws in output["workspaces"]] == order
+        placement, = [p for ws in output["workspaces"] for p in ws["placements"]]
+        assert placement["window"] == owner and placement["home"]
+        assert placement.get("scratchpad", False) == stored
+        assert placement.get("summoned", False) == shown
+        assert not placement.get("minimized")
+        for flag in ("displayed", "controller", "focused"):
+            assert placement[flag] == (shown or not stored), flag
+
+    chord(keyboard, e.KEY_LEFTSHIFT, e.KEY_MINUS)
+    hidden = idle_head(before["presented_frame"], focused=False)
+    check(True, False)
+    offset = LOG.stat().st_size
+    no_keys = "[keyboard]\nbindings = []\n"
+    reload_profile(no_keys, valid=False)
+    diagnostic(offset, "yambaru: config reload rejected: release scratchpads")
+    chord(keyboard, e.KEY_MINUS)
+    shown = idle_head(hidden["presented_frame"], focused=True)
+    check(True, True)
+    chord(keyboard, e.KEY_H)
+    hidden = idle_head(shown["presented_frame"], focused=False)
+    check(True, False)
+    chord(keyboard, e.KEY_LEFTCTRL, e.KEY_MINUS)
+    shown = idle_head(hidden["presented_frame"], focused=True)
+    check(True, True)
+    chord(keyboard, e.KEY_LEFTSHIFT, e.KEY_MINUS)
+    idle_head(shown["presented_frame"], focused=True)
+    check(False, False)
+    reload_profile(no_keys)
+    reload_profile("")
+    print("desktop: scratchpad recovered after rejected reload and returned home")
+
+
 def close_terminal(keyboard, name, after=None):
     head = idle_head(after, focused=True, ready=lambda: framed(name))
     line, = [row for row in LAUNCHES.read_text().splitlines() if row.startswith(name + " ")]
@@ -633,6 +675,7 @@ def main():
         clipboard_access()
         screenshots(keyboard)
         minimize(keyboard)
+        scratchpad(keyboard)
         close_terminal(keyboard, "startup")
         origin = idle_head(None, focused=False)
         destination = exercise(keyboard, mouse, pad, origin)

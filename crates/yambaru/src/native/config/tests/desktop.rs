@@ -94,6 +94,23 @@ fn extra_bindings_extend_only_the_selected_desktop_shortcuts() {
         modifiers = ["super", "ctrl"]
         action = "toggle-monocle"
         cooldown_ms = 125
+
+        [[keyboard.extra_bindings]]
+        code = 13
+        modifiers = ["super", "ctrl", "shift"]
+        action = "stash"
+        cooldown_ms = 200
+
+        [[keyboard.extra_bindings]]
+        symbol = "equal"
+        modifiers = ["super"]
+        action = "toggle-scratchpad"
+
+        [[keyboard.extra_bindings]]
+        code = 13
+        modifiers = ["super", "ctrl"]
+        action = "cycle-scratchpad"
+        cooldown_ms = 100
     "#;
     let plain = Modifiers::default();
     let logo = Modifiers {
@@ -124,6 +141,9 @@ fn extra_bindings_extend_only_the_selected_desktop_shortcuts() {
         press(Key::Code(20), ctrl_shift, Action::ToggleSticky, 200),
         press(Key::Code(34), ctrl, Action::ToggleGrid, 100),
         press(Key::Code(50), ctrl, Action::ToggleMonocle, 125),
+        press(Key::Code(13), ctrl_shift, Action::Stash, 200),
+        press(symbol("equal"), logo, Action::ToggleScratchpad, 0),
+        press(Key::Code(13), ctrl, Action::CycleScratchpad, 100),
     ];
     let defaults = keyboard::Profile::desktop().bindings.unwrap();
     for (base, expected) in [("", defaults.as_slice()), ("keyboard.bindings=[]", &[][..])] {
@@ -175,6 +195,46 @@ fn minimize_requires_restore_after_combining_desktop_bindings() {
 }
 
 #[test]
+fn scratchpads_require_stash_and_toggle_after_combining_desktop_bindings() {
+    let stash = "{code=49, action='stash'}";
+    let toggle = "{code=50, action='toggle-scratchpad'}";
+    let cycle = "{code=51, action='cycle-scratchpad'}";
+    let base = "version=1\n[keyboard]\nlayouts=['us','ru']";
+    for binding in [stash, toggle, cycle] {
+        let native = format!("{base}\nbindings=[{binding}]");
+        let error = parse(native.as_bytes(), Policy::Native).err().unwrap();
+        assert!(error.to_string().contains("requires --desktop"), "{error}");
+
+        let extended = format!("{base}\nextra_bindings=[{binding}]");
+        parse(extended.as_bytes(), Policy::DesktopLogin).unwrap();
+    }
+
+    for shortcuts in [
+        format!("bindings=[{stash}, {toggle}]"),
+        format!("bindings=[{stash}]\nextra_bindings=[{toggle}]"),
+        format!("bindings=[{toggle}]\nextra_bindings=[{stash}, {cycle}]"),
+    ] {
+        let text = format!("{base}\n{shortcuts}");
+        parse(text.as_bytes(), Policy::DesktopLogin).unwrap();
+    }
+
+    for shortcuts in [
+        format!("bindings=[{stash}]"),
+        format!("bindings=[{toggle}]"),
+        format!("bindings=[]\nextra_bindings=[{cycle}]"),
+        format!("bindings=[{stash}]\nextra_bindings=[{cycle}]"),
+        format!("bindings=[{cycle}, {toggle}]"),
+        format!("bindings=[{stash}, {{symbol='h', action='toggle-scratchpad'}}]"),
+        format!("bindings=[{toggle}, {{symbol='h', action='stash'}}]"),
+    ] {
+        let text = format!("{base}\n{shortcuts}");
+        for policy in [Policy::DesktopLogin, Policy::DesktopReload] {
+            assert!(parse(text.as_bytes(), policy).is_err(), "accepted {text}");
+        }
+    }
+}
+
+#[test]
 fn extra_bindings_require_desktop_even_when_empty() {
     for extra in [
         "keyboard.extra_bindings=[]",
@@ -203,6 +263,12 @@ fn extra_bindings_cannot_shadow_a_chord_in_any_layout() {
         ("", "code=50\nmodifiers=['super','shift']"),
         ("", "code=35\nmodifiers=['super']"),
         ("", "code=35\nmodifiers=['super','shift']"),
+        ("", "code=12\nmodifiers=['super']"),
+        ("", "symbol='minus'\nmodifiers=['super']"),
+        ("", "code=12\nmodifiers=['super','shift']"),
+        ("", "symbol='minus'\nmodifiers=['shift','super']"),
+        ("", "code=12\nmodifiers=['super','ctrl']"),
+        ("", "symbol='minus'\nmodifiers=['ctrl','super']"),
         // Physical M on US produces a comma on French AZERTY.
         ("", "symbol='comma'\nmodifiers=['super']"),
         ("", "symbol='comma'\nmodifiers=['super','shift']"),
@@ -301,19 +367,27 @@ fn desktop_press_actions_reject_release_and_repeat() {
         "toggle-simulated-fullscreen",
         "minimize",
         "restore-minimized",
+        "stash",
+        "toggle-scratchpad",
+        "cycle-scratchpad",
         "screenshot",
         "screenshot-output",
         "screenshot-window",
     ] {
         for list in ["bindings", "extra_bindings"] {
-            let restore = if action == "minimize" && list == "bindings" {
-                "keyboard.extra_bindings=[{code=50, action='restore-minimized'}]"
-            } else {
-                ""
+            let extra = match (list, action) {
+                ("bindings", "minimize") => {
+                    "keyboard.extra_bindings=[{code=50, action='restore-minimized'}]"
+                }
+                ("bindings", "stash" | "toggle-scratchpad" | "cycle-scratchpad") => {
+                    "keyboard.extra_bindings=[{code=49, action='stash'}, {code=50, \
+                     action='toggle-scratchpad'}]"
+                }
+                _ => "",
             };
             for trigger in ["release", "repeat"] {
                 let binding = format!("code=33, action='{action}', trigger='{trigger}'");
-                let text = format!("version=1\n{restore}\nkeyboard.{list}=[{{{binding}}}]");
+                let text = format!("version=1\n{extra}\nkeyboard.{list}=[{{{binding}}}]");
                 let error = parse(text.as_bytes(), Policy::DesktopLogin).err().unwrap();
                 assert!(
                     error.to_string().contains("press"),

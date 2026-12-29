@@ -14,6 +14,12 @@ pub enum Neighbor {
     Reveal(Reveal),
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ScratchChange {
+    Hidden,
+    Shown(Placement),
+}
+
 /// One request across a reveal solve, not an authorization to focus whichever
 /// window happens to occupy the same column afterwards.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -49,9 +55,64 @@ impl Scene {
                 .is_some_and(|join| join <= state.last_join)
         };
         resident != placement
+            && !self.desktop.is_scratchpad(placement.window)
+            && !self.desktop.is_scratchpad(window)
             && !(state.layout.always_on_top(placement.window) && current(placement))
             && current(resident)
             && self.desktop.allows(resident)
+    }
+
+    /// Store the presented owner, or release a summoned pad to its
+    /// ordinary placements. Neither action changes the home or any tags.
+    pub fn stash(&mut self, from: Lifetime, output: Rect, committed: Size) -> bool {
+        if self.control.grab().is_some() || !self.anchored(from) {
+            return false;
+        }
+        let p = from.target().placement;
+        if self.desktop.summoned() == Some(p) {
+            self.desktop.release_scratchpad();
+            if self.desktop.is_visible(p) && !self.covered(p) {
+                self.focus(p).expect("restored local member");
+            }
+        } else {
+            let Some(bounds) = self
+                .layout(p.workspace)
+                .and_then(|l| l.float_request(p.window, output, committed))
+            else {
+                return false;
+            };
+            self.desktop.stash(p.window, bounds);
+        }
+        self.control.command();
+        true
+    }
+
+    /// A selection proposes a target, not an input grant. The caller must
+    /// resolve the placement after solve and wait for a successful flip.
+    pub fn toggle_scratchpad(
+        &mut self,
+        workspace: WorkspaceId,
+        cycle: bool,
+    ) -> Option<ScratchChange> {
+        if self.control.grab().is_some()
+            || self.desktop.sleeping()
+            || self.desktop.active(self.desktop.output(workspace)?) != Some(workspace)
+        {
+            return None;
+        }
+        let change = if !cycle
+            && self
+                .desktop
+                .summoned()
+                .is_some_and(|p| p.workspace == workspace)
+        {
+            self.desktop.dismiss();
+            ScratchChange::Hidden
+        } else {
+            ScratchChange::Shown(self.desktop.summon(workspace, cycle)?)
+        };
+        self.control.command();
+        Some(change)
     }
 
     /// Add a local reason on every workspace of this display without
@@ -61,6 +122,9 @@ impl Scene {
             return false;
         }
         let placement = from.target().placement;
+        if self.desktop.is_scratchpad(placement.window) {
+            return false;
+        }
         let bounds = if self.desktop.is_sticky(placement) {
             None
         } else {
@@ -125,6 +189,7 @@ impl Scene {
         let placement = Placement { window, workspace };
         if !self.anchored(from)
             || self.control.grab().is_some()
+            || self.desktop.is_scratchpad(window)
             || self.desktop.output(workspace) != Some(origin.output)
             || workspace == origin.placement.workspace
             || !self.desktop.allows(placement)

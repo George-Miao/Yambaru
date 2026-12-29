@@ -269,7 +269,8 @@ impl Workspaces {
             return;
         };
         let workspace = owner.placement.workspace;
-        if !self.scene.desktop().is_visible(owner.placement)
+        if self.scene.desktop().is_scratchpad(window)
+            || !self.scene.desktop().is_visible(owner.placement)
             || self.scene.desktop().output(workspace) != Some(owner.output)
         {
             return;
@@ -296,10 +297,13 @@ impl Workspaces {
     // A key changes the presented window, not a different client's pending
     // request. Only the client may change its restore state under fullscreen.
     pub(super) fn toggle_expansion(&mut self, placement: Placement, kind: Expansion) -> bool {
+        if self.scene.desktop().is_scratchpad(placement.window) {
+            return false;
+        }
         let current = self
             .scene
             .layout(placement.workspace)
-            .and_then(|layout| layout.expansion());
+            .and_then(|layout| layout.active_expansion());
         if let Some((window, state)) = current
             && (window != placement.window
                 || (state == Expansion::Fullscreen && kind == Expansion::Maximized))

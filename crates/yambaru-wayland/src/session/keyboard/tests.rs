@@ -448,6 +448,17 @@ fn desktop_chords_own_one_pair_but_not_f12_or_inhibited_input() {
     };
     let guarded = Gate::Guarded(Scope::Desktop);
     let plain = Gate::Open(Scope::Plain);
+    let mut check = |gate, code, mods, expected| {
+        assert_eq!(keys.press(1, code, gate, mods, None, now), expected);
+        assert!(!keys.accepts(1, code, true));
+        assert_eq!(keys.tick(DESKTOP, now + Duration::from_secs(5)), None);
+        let up = if expected == Route::Forward {
+            Route::Forward
+        } else {
+            Route::Consume
+        };
+        assert_eq!(keys.release(1, code, false, Gate::Block, now), up);
+    };
     for (gate, code, shift, expected) in [
         (DESKTOP, 16, false, Route::Fire(Action::Close)),
         (DESKTOP, 16, true, Route::Fire(Action::Quit)),
@@ -553,16 +564,30 @@ fn desktop_chords_own_one_pair_but_not_f12_or_inhibited_input() {
         (OPEN, 88, false, Route::Callback),
         (plain, 88, false, Route::Callback),
     ] {
-        let mods = ModifiersState { shift, ..logo };
-        assert_eq!(keys.press(1, code, gate, mods, None, now), expected);
-        assert!(!keys.accepts(1, code, true));
-        assert_eq!(keys.tick(DESKTOP, now + Duration::from_secs(5)), None);
-        let up = if expected == Route::Forward {
-            Route::Forward
-        } else {
-            Route::Consume
+        check(gate, code, ModifiersState { shift, ..logo }, expected);
+    }
+    for (shift, ctrl, action) in [
+        (true, false, Action::Stash),
+        (false, false, Action::ToggleScratchpad),
+        (false, true, Action::CycleScratchpad),
+    ] {
+        let mods = ModifiersState {
+            shift,
+            ctrl,
+            ..logo
         };
-        assert_eq!(keys.release(1, code, false, Gate::Block, now), up);
+        for (gate, expected) in [
+            (DESKTOP, Route::Fire(action)),
+            (OPEN, Route::Forward),
+            (plain, Route::Forward),
+            (guarded, Route::Consume),
+            (Gate::InhibitedDesktop, Route::Forward),
+            (Gate::BlockedDesktop, Route::Consume),
+            (Gate::Locker, Route::Forward),
+            (Gate::Block, Route::Consume),
+        ] {
+            check(gate, 12, mods, expected);
+        }
     }
 }
 
@@ -585,6 +610,9 @@ fn desktop_actions_only_fire_on_a_fresh_press_after_cooldown() {
         Action::ToggleSimulatedFullscreen,
         Action::Minimize,
         Action::RestoreMinimized,
+        Action::Stash,
+        Action::ToggleScratchpad,
+        Action::CycleScratchpad,
     ] {
         let config = |trigger| {
             let mut bindings = vec![Binding {
@@ -594,6 +622,13 @@ fn desktop_actions_only_fire_on_a_fresh_press_after_cooldown() {
             }];
             if action == Action::Minimize {
                 bindings.push(super::shifted(35, Action::RestoreMinimized));
+            }
+            if matches!(
+                action,
+                Action::Stash | Action::ToggleScratchpad | Action::CycleScratchpad
+            ) {
+                bindings.push(super::shifted(12, Action::Stash));
+                bindings.push(super::shortcut(12, Action::ToggleScratchpad));
             }
             profile(bindings)
         };
@@ -787,6 +822,75 @@ fn restore_must_survive_a_deferred_keymap_replacement() {
     assert!(!keys.can_restore_minimized());
     keys.apply(true, Masks::default());
     assert!(keys.can_restore_minimized());
+}
+
+#[test]
+fn scratchpads_require_both_recovery_chords_in_every_layout_but_not_cycle() {
+    assert!(
+        profile(vec![super::with_ctrl(12, Action::CycleScratchpad)])
+            .prepare()
+            .is_err()
+    );
+    for (required, other) in [
+        (Action::Stash, Action::ToggleScratchpad),
+        (Action::ToggleScratchpad, Action::Stash),
+    ] {
+        let recovery = |name: &str| Binding {
+            action: required.clone(),
+            modifiers: SUPER,
+            ..shortcut(Key::Symbol(name.into()), Trigger::Press)
+        };
+        let mut bindings = vec![Binding {
+            action: other,
+            ..shortcut(Key::Code(30), Trigger::Press)
+        }];
+        assert!(profile(bindings.clone()).prepare().is_err());
+        bindings.push(recovery("udiaeresis"));
+        assert!(profile(bindings.clone()).prepare().is_err());
+        bindings.push(recovery("semicolon"));
+        let mut config = profile(bindings);
+        assert!(config.clone().prepare().unwrap().can_recover_scratchpad());
+        config.options.push("altwin:alt_win".into());
+        assert!(config.prepare().is_err());
+    }
+}
+
+#[test]
+fn scratchpad_recovery_requires_both_live_and_deferred_maps() {
+    let recovery = || {
+        profile(vec![
+            super::shifted(12, Action::Stash),
+            super::shortcut(12, Action::ToggleScratchpad),
+        ])
+        .prepare()
+        .unwrap()
+    };
+    let mut keys = keys(Profile {
+        layouts: vec!["us".into()],
+        ..Profile::desktop()
+    });
+    assert!(keys.can_recover_scratchpad());
+    let now = Instant::now();
+    keys.press(1, 30, DESKTOP, Default::default(), None, now);
+    keys.install(recovery());
+    assert!(keys.can_recover_scratchpad());
+    keys.install(
+        profile(vec![super::shifted(35, Action::RestoreMinimized)])
+            .prepare()
+            .unwrap(),
+    );
+    assert!(keys.apply(true, Masks::default()).is_none());
+    assert!(keys.pending());
+    assert!(keys.can_restore_minimized());
+    assert!(!keys.can_recover_scratchpad());
+    keys.release(1, 30, false, DESKTOP, now);
+    keys.apply(true, Masks::default()).unwrap();
+
+    keys.install(recovery());
+    assert!(!keys.can_recover_scratchpad());
+    keys.apply(true, Masks::default());
+    assert!(keys.can_recover_scratchpad());
+    assert!(!keys.can_restore_minimized());
 }
 
 #[test]

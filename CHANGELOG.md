@@ -26,6 +26,7 @@ Changes are grouped by [delivery stage](docs/TODO.md) and use the same item IDs 
   [Super+Shift+F](README.md#desktop-quickstart) gives an app fullscreen state inside its tile or float, without hiding other windows or the panel. It can also bring an already fullscreen game back into its window.
   [Super+T](README.md#desktop-quickstart) pins a window above other apps on its workspace, including fullscreen apps. Press it again to return the window to its previous layer. `yam desktop` marks pinned placements and Waybar counts them.
   [Super+Shift+T](README.md#desktop-quickstart) makes a window sticky on one display. Switching workspaces keeps a copy available without changing the home or duplicating an existing shared view. `yam desktop` and Waybar report sticky placements.
+  [Super+Shift+Minus](README.md#desktop-quickstart) stashes a window or returns it to its original layout. Super+Minus shows or hides a scratchpad and Super+Ctrl+Minus cycles through the pool. `yam desktop` and Waybar distinguish stored and shown windows. Reloading cannot strand a scratchpad without recovery shortcuts.
 
 ## [S07](docs/TODO.md#s07) - Desktop session
 

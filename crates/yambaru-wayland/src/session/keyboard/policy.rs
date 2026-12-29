@@ -126,6 +126,14 @@ impl<I> Policy<I> {
                 .is_none_or(|(next, _)| next.can_restore_minimized())
     }
 
+    pub(in crate::session) fn can_recover_scratchpad(&self) -> bool {
+        self.bindings.can_recover_scratchpad
+            && self
+                .pending
+                .as_ref()
+                .is_none_or(|(next, _)| next.can_recover_scratchpad())
+    }
+
     pub(in crate::session) fn apply(&mut self, allowed: bool, masks: Masks) -> Option<Update> {
         let (next, replace) = self.pending.as_ref()?;
         let locks = Locks {

@@ -413,6 +413,7 @@ impl Layout {
         };
         let plan = &mut projection.plan;
         if let Some((window, expansion)) = self.expansion
+            && !self.summoned(window)
             && limits(window, &self.tiles[&window].placement).is_some()
         {
             let (layer, bounds) = match expansion {
@@ -427,7 +428,7 @@ impl Layout {
                     clip: Some(rect),
                 });
             }
-            self.project_pins(plan, limits, edit)?;
+            self.project_overlays(plan, limits, edit)?;
             return Ok(projection);
         }
         let Some(work) = work else {
@@ -435,7 +436,7 @@ impl Layout {
         };
         let tiled = |id| {
             let p = &self.tiles[&id].placement;
-            if p.floating.is_none() {
+            if p.floating.is_none() && !self.summoned(id) {
                 limits(id, p)
             } else {
                 None
@@ -483,6 +484,7 @@ impl Layout {
             let p = &tile.placement;
             if let Some(request) = p.floating
                 && tile.pinned_from.is_none()
+                && !self.summoned(window)
                 && let Some(limits) = limits(window, p)
             {
                 let slot = floating(window, request, limits, work, edit)?;
@@ -494,11 +496,11 @@ impl Layout {
             }
         }
         plan.slots.extend(raised);
-        self.project_pins(plan, limits, edit)?;
+        self.project_overlays(plan, limits, edit)?;
         Ok(projection)
     }
 
-    fn project_pins(
+    fn project_overlays(
         &self,
         plan: &mut Plan,
         limits: impl Fn(WindowId, &super::Placement) -> Option<Limits>,
@@ -509,11 +511,19 @@ impl Layout {
         };
         for &window in &self.pins {
             let placement = &self.tiles[&window].placement;
-            if let Some(limits) = limits(window, placement) {
+            if !self.summoned(window)
+                && let Some(limits) = limits(window, placement)
+            {
                 let request = placement.floating.expect("pin has floating bounds");
                 plan.slots
                     .push(floating(window, request, limits, work, edit)?);
             }
+        }
+        if let Some((window, request)) = self.scratchpad
+            && let Some(limits) = limits(window, &self.tiles[&window].placement)
+        {
+            plan.slots
+                .push(floating(window, request, limits, work, edit)?);
         }
         Ok(())
     }
@@ -553,11 +563,7 @@ impl Layout {
     /// Use the returned displacement, not the overshot request, for the next
     /// autoscroll tick. No plan, frame or anchor is published.
     pub fn clamp_pan(&self, output: Rect, delta: i32) -> Option<i32> {
-        if self.mode != Mode::Scroll
-            || self
-                .expansion
-                .is_some_and(|(id, _)| self.tiles[&id].placement.visible)
-        {
+        if self.mode != Mode::Scroll || self.active_expansion().is_some() {
             return None;
         }
         let tiled = |id| self.tiled(id).then(|| self.tiles[&id].placement.limits);

@@ -261,6 +261,9 @@ impl Layout {
                 self.strip.pinned = true;
             }
             Edit::Split(ratio) => self.ratio = ratio,
+            Edit::Float { window, offset } if self.summoned(window) => {
+                self.scratchpad = Some((window, offset));
+            }
             Edit::Float { window, offset } => {
                 self.placement_mut(window).unwrap().floating = Some(offset)
             }

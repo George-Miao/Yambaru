@@ -185,6 +185,9 @@ let
         "toggle-simulated-fullscreen"
         "minimize"
         "restore-minimized"
+        "stash"
+        "toggle-scratchpad"
+        "cycle-scratchpad"
         "previous-workspace"
         "next-workspace"
         "move-to-previous-workspace"
@@ -301,6 +304,9 @@ let
         "toggle-simulated-fullscreen"
         "minimize"
         "restore-minimized"
+        "stash"
+        "toggle-scratchpad"
+        "cycle-scratchpad"
         "screenshot"
         "screenshot-output"
         "screenshot-window"
@@ -328,7 +334,9 @@ let
       keys = settings.keyboard or { };
       shortcuts = (keys.bindings or [ ]) ++ (keys.extra_bindings or [ ]);
       hasAction = action: lib.any (binding: binding.action == action) shortcuts;
-      # Defaults supply both recovery shortcuts. Either list can inherit one
+      stash = hasAction "stash";
+      toggleScratchpad = hasAction "toggle-scratchpad";
+      # Defaults supply the recovery shortcuts. Either list can inherit one
       # from an include. The compositor checks reachability after merging.
       replaced = keys ? bindings && (!(settings ? include) || keys ? extra_bindings);
       layouts = keys.layouts or [ ];
@@ -367,6 +375,13 @@ let
     assert lib.assertMsg (
       !replaced || !(hasAction "minimize") || hasAction "restore-minimized"
     ) "Yambaru minimize requires a restore-minimized shortcut when replacing the default bindings.";
+    assert lib.assertMsg
+      (
+        !replaced
+        || (stash && toggleScratchpad)
+        || !(stash || toggleScratchpad || hasAction "cycle-scratchpad")
+      )
+      "Yambaru scratchpads require stash and toggle-scratchpad shortcuts when replacing the default bindings.";
     settings;
 in
 mkOption {

@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::num::NonZeroU64;
 use std::rc::Rc;
@@ -9,11 +9,13 @@ use crate::{OutputId, Placement, WindowId, WorkspaceId};
 
 mod membership;
 mod outputs;
+mod scratchpad;
 
 #[cfg(test)]
 mod tests;
 
 pub use outputs::SavedOutput;
+use scratchpad::Pad;
 
 /// A temporary view participates in matching but never keeps a destination
 /// alive.
@@ -83,6 +85,7 @@ pub struct Desktop {
     spaces: BTreeMap<WorkspaceId, Workspace>,
     tags: BTreeMap<Rc<str>, Tag>,
     sticky: BTreeMap<SavedOutput, Sticky>,
+    pool: VecDeque<WindowId>,
     outputs: BTreeMap<OutputId, Head>,
     detached: Option<Head>,
     sleeping: bool,
@@ -93,6 +96,7 @@ struct Window {
     home: WorkspaceId,
     tags: BTreeSet<Rc<str>>,
     minimized: Option<NonZeroU64>,
+    pad: Option<Pad>,
     hidden: bool,
     urgent: bool,
 }
@@ -121,8 +125,8 @@ struct Workspace {
     subscriptions: BTreeMap<Rc<str>, Subscription>,
     homes: usize,
 
-    // Home, each shared tag and the current display's sticky state contribute
-    // separate reasons. Only transitions across zero retire a placement.
+    // Home, shared tags, sticky and summoned states contribute separate
+    // reasons. Only transitions across zero retire a placement.
     reasons: BTreeMap<WindowId, Membership>,
     last_join: u64,
     order: Vec<WindowId>,
@@ -148,6 +152,7 @@ impl Desktop {
             spaces: BTreeMap::new(),
             tags: BTreeMap::new(),
             sticky: BTreeMap::new(),
+            pool: VecDeque::new(),
             outputs: BTreeMap::new(),
             detached: None,
             sleeping: false,

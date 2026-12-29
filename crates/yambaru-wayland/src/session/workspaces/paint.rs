@@ -542,7 +542,7 @@ impl State {
         let expansion = lab
             .scene
             .layout(plan.workspace)
-            .and_then(|layout| layout.expansion());
+            .and_then(|layout| layout.active_expansion());
         for view in lab.scene.views(output).rev() {
             let target = view.target;
             let id = target.placement.window;

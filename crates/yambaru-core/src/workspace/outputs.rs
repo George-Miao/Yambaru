@@ -119,7 +119,11 @@ impl Desktop {
         if space.output != Some(output) {
             return Err(Error::WrongOutput(workspace));
         }
+        let previous = head.history.last().copied();
         remember(&mut head.history, workspace);
+        if let Some(previous) = previous.filter(|&id| id != workspace) {
+            self.dismiss_on(previous);
+        }
         Ok(())
     }
 
@@ -177,6 +181,12 @@ impl Desktop {
             head.recover_focus();
             head
         };
+        if self
+            .summoned()
+            .is_some_and(|p| head.list.contains(&p.workspace))
+        {
+            self.dismiss();
+        }
         let new = self.sticky.get(&head.saved);
         for id in &head.list {
             let space = self.spaces.get_mut(id).expect("live workspace");
@@ -193,6 +203,9 @@ impl Desktop {
     /// stealing focus. The final head instead stays intact without a target.
     pub fn disconnect(&mut self, output: OutputId) -> Result<(), Error> {
         let mut lost = self.outputs.remove(&output).ok_or(Error::Output(output))?;
+        if let Some(&workspace) = lost.history.last() {
+            self.dismiss_on(workspace);
+        }
         self.output_ids.release(output);
         let old = self.sticky.get(&lost.saved);
         let Some((&survivor, host)) = self.outputs.first_key_value() else {
@@ -238,6 +251,10 @@ impl Desktop {
         if index >= target.list.len() - usize::from(source == output) {
             return Err(Error::Index(index));
         }
+        if source != output {
+            self.dismiss_on(id);
+        }
+        let target = &self.outputs[&output];
         let space = self.spaces.get_mut(&id).expect("validated workspace");
         if source != output {
             let old = self.sticky.get(&self.outputs[&source].saved);

@@ -112,6 +112,10 @@ impl Drag {
             Hit::Background if kind == Kind::Pan => None,
             _ => return None,
         };
+        if source.is_some_and(|tile| tile.scratchpad) && !matches!(kind, Kind::Move | Kind::Resize)
+        {
+            return None;
+        }
         let layout = scene.layout(origin.active.id)?;
         if kind == Kind::Pan {
             if grab.kind() != Grab::Pan || layout.mode() != Mode::Scroll {
@@ -259,11 +263,17 @@ impl Drag {
                 Some(Action::Panned(pan))
             }
             Kind::Resize => {
-                let placement = self.source?.target.placement;
-                scene
-                    .layout_mut(placement.workspace)?
-                    .resize(self.resize?, point)
-                    .then_some(Action::Resized(placement))
+                let source = self.source?;
+                let placement = source.target.placement;
+                let layout = scene.layout_mut(placement.workspace)?;
+                if !layout.resize(self.resize?, point) {
+                    return None;
+                }
+                if source.scratchpad {
+                    let (_, request) = layout.scratchpad.expect("validated scratchpad resize");
+                    scene.desktop_mut().resize_scratchpad(placement, request);
+                }
+                Some(Action::Resized(placement))
             }
             Kind::Move | Kind::Share => {
                 let source = self.source?;

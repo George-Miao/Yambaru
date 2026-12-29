@@ -79,6 +79,14 @@ exact command and tty, then `kill -TERM PID` with its numeric process ID.
   window above fullscreen apps. Repeat on any copy on this display to
   remove only the sticky copies. A disconnected display's sticky setting
   resumes when that display returns, not on a replacement display.
+- **Super + Shift + Minus** (`stash`) hides the focused window on all
+  workspaces. **Super + Minus** (`toggle-scratchpad`) shows it on the
+  keyboard workspace above pins and fullscreen windows. Press again to
+  hide it, or use **Super + Ctrl + Minus** (`cycle-scratchpad`) to switch
+  between stashed windows. Only one is shown at a time. You can move or
+  resize it independently. Switching workspaces or minimizing hides it.
+  Press **Super + Shift + Minus** on the shown window to return it to its
+  original layout and shared workspaces.
 - **Super + Shift + M** (`toggle-monocle`) shows one tiled window at a
   time. Panels and floating windows stay in place. With a tile focused,
   **Super + Left / Right** cycles through the mapped tiles and wraps at
@@ -164,8 +172,13 @@ With [Home Manager](#optional-wayland-login), set
 of the same entries. Only the desktop accepts `extra_bindings`, even an
 empty list. The move actions, `toggle-grid`, `toggle-monocle`,
 `toggle-floating`, `toggle-always-on-top`, `toggle-sticky`, `toggle-maximized`, `toggle-fullscreen`,
-`toggle-simulated-fullscreen`, `minimize` and `restore-minimized` are
-also desktop-only. They run on press, not on release or repeat.
+`toggle-simulated-fullscreen`, `minimize`, `restore-minimized`, `stash`,
+`toggle-scratchpad` and `cycle-scratchpad` are also desktop-only.
+They run on press, not on release or repeat.
+
+If you bind any scratchpad action, keep both `stash` and `toggle-scratchpad`
+reachable in every keyboard layout. Return all stashed windows to their
+original layouts before removing those shortcuts.
 
 If you bind `minimize`, keep a reachable `restore-minimized` shortcut in
 every keyboard layout. Without a restore shortcut the desktop ignores

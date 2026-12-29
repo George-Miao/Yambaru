@@ -88,6 +88,8 @@ impl<'a> Inventory<'a> {
                 .layout(workspace)
                 .is_some_and(|layout| layout.always_on_top(window)),
             sticky: desktop.is_sticky(target.placement),
+            scratchpad: desktop.is_scratchpad(window),
+            summoned: desktop.summoned() == Some(target.placement),
             displayed: role.is_some(),
             controller: role == Some(Role::Owner),
             focused: self.focus == Some(target),
@@ -155,6 +157,8 @@ impl<'a> Inventory<'a> {
                                 || old.minimized != p.minimized
                                 || old.always_on_top != p.always_on_top
                                 || old.sticky != p.sticky
+                                || old.scratchpad != p.scratchpad
+                                || old.summoned != p.summoned
                                 || old.displayed != p.displayed
                                 || old.controller != p.controller
                                 || old.focused != p.focused

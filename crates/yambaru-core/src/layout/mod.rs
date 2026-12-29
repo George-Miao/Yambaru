@@ -304,6 +304,9 @@ pub struct Layout {
     raised: Option<WindowId>,
     // Back to front, independent of which ordinary float was last raised.
     pins: Vec<WindowId>,
+    // Project a summoned window last without editing its ordinary tile,
+    // float, pin, expansion or any stored layout order.
+    pub(crate) scratchpad: Option<(WindowId, Rect)>,
     expansion: Option<(WindowId, Expansion)>,
 }
 
@@ -326,6 +329,7 @@ impl Default for Layout {
             before_monocle: Mode::Scroll,
             raised: None,
             pins: Vec::new(),
+            scratchpad: None,
             expansion: None,
         }
     }
@@ -410,9 +414,13 @@ impl Layout {
         true
     }
 
+    fn summoned(&self, id: WindowId) -> bool {
+        self.scratchpad.is_some_and(|(window, _)| window == id)
+    }
+
     fn tiled(&self, id: WindowId) -> bool {
         let p = &self.tiles[&id].placement;
-        p.visible && p.floating.is_none()
+        p.visible && p.floating.is_none() && !self.summoned(id)
     }
 
     /// Prefer the same column, then the next visible column, then the previous.
@@ -437,6 +445,9 @@ impl Layout {
         let Some(tile) = self.tiles.remove(&id) else {
             return false;
         };
+        if self.summoned(id) {
+            self.scratchpad = None;
+        }
         if tile.pinned_from.is_some() {
             self.pins.retain(|&pin| pin != id);
         }
@@ -482,6 +493,9 @@ impl Layout {
         let Some(tile) = self.tiles.get(&id).filter(|t| t.placement.visible) else {
             return false;
         };
+        if self.summoned(id) {
+            return true;
+        }
         if tile.pinned_from.is_some() {
             if self.pins.last() != Some(&id) {
                 let index = self.pins.iter().position(|&pin| pin == id).unwrap();
@@ -527,12 +541,10 @@ impl Layout {
     /// serving as the background for a pin. No geometry solve is needed.
     pub(crate) fn layer(&self, id: WindowId) -> Option<Layer> {
         let tile = self.tiles.get(&id).filter(|t| t.placement.visible)?;
-        if tile.pinned_from.is_some() {
+        if self.summoned(id) || tile.pinned_from.is_some() {
             return Some(Layer::Float);
         }
-        if let Some((resident, kind)) = self.expansion
-            && self.tiles[&resident].placement.visible
-        {
+        if let Some((resident, kind)) = self.active_expansion() {
             return (resident == id).then_some(match kind {
                 Expansion::Maximized => Layer::Maximized,
                 Expansion::Fullscreen => Layer::Fullscreen,
@@ -548,7 +560,7 @@ impl Layout {
     /// Pins can leave their layer even while a different window is
     /// fullscreen. Returning to an ordinary layer may then hide this window.
     fn can_change_layer(&self, id: WindowId) -> bool {
-        matches!(self.layer(id), Some(Layer::Tile | Layer::Float))
+        !self.summoned(id) && matches!(self.layer(id), Some(Layer::Tile | Layer::Float))
     }
 
     fn unpin(&mut self, id: WindowId) {
@@ -692,8 +704,18 @@ impl Layout {
         self.expansion
     }
 
+    /// The saved expansion is suspended while its owner is stashed or
+    /// summoned. A different resident may still cover ordinary windows.
+    pub fn active_expansion(&self) -> Option<(WindowId, Expansion)> {
+        self.expansion
+            .filter(|&(window, _)| self.tiles[&window].placement.visible && !self.summoned(window))
+    }
+
     pub fn expand(&mut self, request: Option<(WindowId, Expansion)>) -> bool {
         if let Some((window, _)) = request {
+            if self.summoned(window) {
+                return false;
+            }
             let Some(tile) = self.tiles.get_mut(&window) else {
                 return false;
             };
@@ -715,6 +737,9 @@ impl Layout {
     /// Keep the client's fullscreen state inside its normal placement. A
     /// simulation can replace this tile's expansion but not a neighbor's.
     pub fn set_simulated_fullscreen(&mut self, id: WindowId, enabled: bool) -> bool {
+        if self.summoned(id) {
+            return false;
+        }
         let Some(tile) = self.tiles.get_mut(&id) else {
             return false;
         };
@@ -728,7 +753,9 @@ impl Layout {
     /// State to advertise while this placement controls its client. Never
     /// use this answer to determine display coverage.
     pub fn client_expansion(&self, id: WindowId) -> Option<Expansion> {
-        if self.simulated_fullscreen(id) {
+        if self.summoned(id) {
+            None
+        } else if self.simulated_fullscreen(id) {
             Some(Expansion::Fullscreen)
         } else {
             self.expansion

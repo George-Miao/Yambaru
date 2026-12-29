@@ -7,7 +7,7 @@ use crate::geometry::Rect;
 use crate::{OutputId, Placement, WindowId, WorkspaceId};
 
 impl Workspace {
-    fn add(&mut self, window: WindowId) {
+    pub(super) fn add(&mut self, window: WindowId) {
         self.reasons
             .entry(window)
             .and_modify(|member| member.count += 1)
@@ -39,7 +39,7 @@ impl Workspace {
         self.focus.retain(|&id| id != window);
     }
 
-    fn remove(&mut self, window: WindowId) {
+    pub(super) fn remove(&mut self, window: WindowId) {
         if self.remove_reason(window) {
             self.forget(window);
         }
@@ -75,12 +75,17 @@ impl Workspace {
         self.focus.retain(|id| self.reasons.contains_key(id));
     }
 
-    fn hides(&self, id: WindowId, window: &Window) -> bool {
+    pub(super) fn hides(&self, id: WindowId, window: &Window) -> bool {
         window.hidden || self.hidden.contains(&id)
     }
 
-    fn allows(&self, id: WindowId, window: &Window) -> bool {
-        window.minimized.is_none() && !self.hides(id, window)
+    fn allows(&self, p: Placement, window: &Window) -> bool {
+        window.minimized.is_none()
+            && window
+                .pad
+                .as_ref()
+                .is_none_or(|pad| pad.workspace == Some(p.workspace))
+            && !self.hides(p.window, window)
     }
 }
 
@@ -209,18 +214,19 @@ impl Desktop {
         };
         self.windows
             .get(&p.window)
-            .is_some_and(|window| space.allows(p.window, window))
+            .is_some_and(|window| space.allows(p, window))
     }
 
     /// Local layout candidates, whether or not the workspace is on screen.
     pub fn eligible(&self, workspace: WorkspaceId) -> impl Iterator<Item = WindowId> + '_ {
-        self.spaces.get(&workspace).into_iter().flat_map(|space| {
-            space
-                .order
-                .iter()
-                .copied()
-                .filter(|id| space.allows(*id, &self.windows[id]))
-        })
+        self.spaces
+            .get(&workspace)
+            .into_iter()
+            .flat_map(move |space| {
+                space.order.iter().copied().filter(move |&window| {
+                    space.allows(Placement { workspace, window }, &self.windows[&window])
+                })
+            })
     }
 
     /// Candidates for presentation on active, awake outputs. A layout may
@@ -235,15 +241,14 @@ impl Desktop {
             })
     }
 
-    fn visible_space(&self, workspace: WorkspaceId) -> Option<&Workspace> {
+    pub(super) fn visible_space(&self, workspace: WorkspaceId) -> Option<&Workspace> {
         let space = self.spaces.get(&workspace)?;
         (!self.sleeping() && self.active(space.output?) == Some(workspace)).then_some(space)
     }
 
     pub fn is_visible(&self, p: Placement) -> bool {
         self.visible_space(p.workspace).is_some_and(|space| {
-            space.reasons.contains_key(&p.window)
-                && space.allows(p.window, &self.windows[&p.window])
+            space.reasons.contains_key(&p.window) && space.allows(p, &self.windows[&p.window])
         })
     }
 
@@ -257,6 +262,7 @@ impl Desktop {
                 home,
                 tags: BTreeSet::new(),
                 minimized: None,
+                pad: None,
                 hidden: false,
                 urgent: false,
             },
@@ -293,6 +299,9 @@ impl Desktop {
     pub fn close(&mut self, window: WindowId) -> Result<(), Error> {
         let closed = self.windows.remove(&window).ok_or(Error::Window(window))?;
         self.window_ids.release(window);
+        if closed.pad.is_some() {
+            self.pool.retain(|&id| id != window);
+        }
         self.sticky.retain(|_, windows| {
             windows.remove(&window);
             !windows.is_empty()
@@ -427,6 +436,7 @@ impl Desktop {
     }
 
     pub(super) fn discard(&mut self, id: WorkspaceId) {
+        self.dismiss_on(id);
         let space = self.spaces.remove(&id).expect("live workspace");
         debug_assert_eq!(space.homes, 0);
         self.space_ids.release(id);
@@ -452,6 +462,9 @@ impl Desktop {
     /// Hide only this reference, even if its membership reasons later change.
     pub fn hide(&mut self, p: Placement) -> Result<(), Error> {
         self.member(p)?.hidden.insert(p.window);
+        if self.summoned() == Some(p) {
+            self.dismiss();
+        }
         Ok(())
     }
 
@@ -463,6 +476,9 @@ impl Desktop {
 
     pub fn set_hidden(&mut self, id: WindowId, hidden: bool) -> Result<(), Error> {
         self.window(id)?.hidden = hidden;
+        if hidden && self.summoned().is_some_and(|p| p.window == id) {
+            self.dismiss();
+        }
         Ok(())
     }
 
@@ -483,6 +499,12 @@ impl Desktop {
     /// membership changes. Repeating a request does not move it up the stack.
     pub fn set_minimized(&mut self, id: WindowId, minimized: bool) -> Result<(), Error> {
         let window = self.windows.get_mut(&id).ok_or(Error::Window(id))?;
+        if let Some(pad) = &window.pad {
+            if minimized && pad.workspace.is_some() {
+                self.dismiss();
+            }
+            return Ok(());
+        }
         if !minimized {
             window.minimized = None;
         } else if window.minimized.is_none() {
@@ -513,7 +535,7 @@ impl Desktop {
             .spaces
             .get_mut(&p.workspace)
             .expect("validated workspace");
-        if !space.allows(p.window, &self.windows[&p.window]) {
+        if !space.allows(p, &self.windows[&p.window]) {
             return Err(Error::Suppressed(p));
         }
         remember(&mut space.focus, p.window);
@@ -528,6 +550,6 @@ impl Desktop {
             .rev()
             .chain(&space.order)
             .copied()
-            .find(|id| space.allows(*id, &self.windows[id]))
+            .find(|&window| space.allows(Placement { workspace, window }, &self.windows[&window]))
     }
 }

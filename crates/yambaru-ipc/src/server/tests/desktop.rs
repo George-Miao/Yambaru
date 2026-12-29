@@ -74,6 +74,8 @@ fn inventory(generation: u32) -> State {
                     minimized: false,
                     always_on_top: true,
                     sticky: false,
+                    scratchpad: false,
+                    summoned: false,
                     displayed: true,
                     controller: true,
                     focused: true,
@@ -84,16 +86,20 @@ fn inventory(generation: u32) -> State {
 }
 
 #[test]
-fn older_placements_are_neither_pinned_nor_sticky() {
+fn older_placements_default_to_ordinary_window_policy() {
     let state = inventory(1);
     let placement = &state.outputs[0].workspaces[0].placements[0];
     let mut wire = serde_json::to_value(placement).unwrap();
     assert_eq!(wire["always_on_top"], true);
     assert!(wire.get("sticky").is_none());
+    assert!(wire.get("scratchpad").is_none());
+    assert!(wire.get("summoned").is_none());
     wire.as_object_mut().unwrap().remove("always_on_top");
     let decoded: Placement = serde_json::from_value(wire).unwrap();
     assert!(!decoded.always_on_top);
     assert!(!decoded.sticky);
+    assert!(!decoded.scratchpad);
+    assert!(!decoded.summoned);
 }
 
 async fn read(client: &mut Client) -> Snapshot {
@@ -188,6 +194,33 @@ fn lag_replaces_the_whole_model_and_redaction_supersedes_pending_publications() 
         assert!(late.next().await.unwrap().is_none());
         handle.publish_desktop(inventory(102));
         assert!(handle.desktop().is_none());
+    });
+}
+
+#[test]
+fn scratchpad_policy_changes_advance_revisions_before_presentation() {
+    exercise(async |path, handle, stop| {
+        let mut state = inventory(1);
+        let placement = &mut state.outputs[0].workspaces[0].placements[0];
+        placement.displayed = false;
+        placement.controller = false;
+        placement.focused = false;
+        handle.publish_desktop(state.clone());
+        let mut events = Client::send(path, Request::new(1, Command::WatchDesktop))
+            .await
+            .unwrap();
+        let mut revision = read(&mut events).await.revision;
+        for (scratchpad, summoned) in [(true, false), (true, true), (true, false), (false, false)] {
+            let placement = &mut state.outputs[0].workspaces[0].placements[0];
+            placement.scratchpad = scratchpad;
+            placement.summoned = summoned;
+            handle.publish_desktop(state.clone());
+            let next = read(&mut events).await;
+            revision += 1;
+            assert_eq!(next.revision, revision);
+            assert_eq!(*next.state, state);
+        }
+        stop.send(()).unwrap();
     });
 }
 

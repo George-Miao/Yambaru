@@ -13,12 +13,14 @@ use wayland_protocols::ext::session_lock::v1::client::{
 };
 use wayland_server::ListeningSocket;
 use yambaru_color::Kind;
+use yambaru_core::control::Role;
 use yambaru_render::Renderer;
 use yambaru_render::effects::Program;
 
 use super::{Client, Session, TestInput, attach, export, pixel, sync, wait, workspace};
 use crate::GraphicsConfig;
 use crate::keyboard::Profile;
+use crate::session::tests::receive;
 
 #[derive(Default)]
 pub(super) struct Locker {
@@ -181,6 +183,99 @@ fn pin_survives_another_clients_fullscreen_but_never_the_lock_cover() {
         let retry = wait(session, 0).await;
         black(session);
         assert!(session.flip(retry, session.state.started.elapsed(), retry.frame));
+        assert!(session.lock_covered());
+        blocked(session);
+    });
+}
+
+#[test]
+#[ignore = "requires isolated Lavapipe"]
+fn scratchpad_needs_a_confirmed_summon_over_fullscreen_and_stays_below_lock() {
+    workspace::render_desktop(async |session| {
+        session.install_keyboard(Profile::desktop().prepare().unwrap());
+        // Sample the actual slot edges, not a ring or drop shadow.
+        session
+            .set_workspace_scene(crate::SceneProfile {
+                timing: crate::Timing::REDUCED,
+                style: crate::Style {
+                    ring: 0,
+                    shadow: 0,
+                    inactive_dim: 0,
+                    preview_dim: 0,
+                    ..Default::default()
+                },
+            })
+            .unwrap();
+        session.input(TestInput::Motion(580., 410., 1));
+        let mut white = tempfile::tempfile().unwrap();
+        white.write_all(&[255; 16384]).unwrap();
+        let (conn, mut queue, mut app, root) = attach(session, &white);
+        app.seat.as_ref().unwrap().get_keyboard(&queue.handle(), ());
+        conn.flush().unwrap();
+        workspace::settle(session).await;
+        receive(&mut queue, &mut app);
+        assert_eq!(app.focused.as_ref(), Some(&root));
+        let (head, owner) = session.workspace_keyboard().unwrap();
+        let pad = owner.unwrap();
+
+        for (i, code) in [125, 42, 12, 12, 42, 125].into_iter().enumerate() {
+            session.input(TestInput::Key(code, i < 3, 10 + i as u32));
+        }
+        let hidden = wait(session, 0).await;
+        assert!(pixel(session, 0, 160, 240)[0] < 128);
+        assert!(session.flip(hidden, session.state.started.elapsed(), hidden.frame));
+        workspace::settle(session).await;
+        receive(&mut queue, &mut app);
+        assert_eq!(app.focused, None);
+        assert_eq!(session.displayed_role(pad), None);
+
+        let mut gray = tempfile::tempfile().unwrap();
+        gray.write_all(&[173; 16384]).unwrap();
+        let (other, _queue, background, _root) = attach(session, &gray);
+        workspace::settle(session).await;
+        background.toplevel.as_ref().unwrap().set_fullscreen(None);
+        other.flush().unwrap();
+        let full = wait(session, 0).await;
+        assert!(pixel(session, 0, 320, 240)[0].abs_diff(173) <= 1);
+        assert!(session.flip(full, session.state.started.elapsed(), full.frame));
+        workspace::settle(session).await;
+
+        for (i, code) in [125, 12, 12, 125].into_iter().enumerate() {
+            session.input(TestInput::Key(code, i < 2, 20 + i as u32));
+        }
+        let mut pending = |s: &mut Session| {
+            // The retained 64x64 pad covers only the center of fullscreen.
+            for (x, expected) in [(287, 173), (288, 255), (320, 255), (351, 255), (352, 173)] {
+                let [b, g, r, a] = pixel(s, 0, x, 240);
+                assert_eq!([g, r, a], [b, b, 255]);
+                assert!(b.abs_diff(expected) <= 1, "x={x}: {b} vs {expected}");
+            }
+            conn.display().sync(&queue.handle(), ());
+            conn.flush().unwrap();
+            s.dispatch().unwrap();
+            receive(&mut queue, &mut app);
+            assert_eq!(app.focused, None);
+            assert_eq!(s.displayed_role(pad), None);
+            assert_ne!(s.workspace_keyboard(), Some((head, Some(pad))));
+        };
+        let rejected = wait(session, 0).await;
+        pending(session);
+        assert!(session.fail(rejected));
+        assert_eq!(session.displayed_role(pad), None);
+        assert_ne!(session.workspace_keyboard(), Some((head, Some(pad))));
+        let retry = wait(session, 0).await;
+        pending(session);
+        assert!(session.flip(retry, session.state.started.elapsed(), retry.frame));
+        assert_eq!(session.displayed_role(pad), Some(Role::Owner));
+        assert_eq!(session.workspace_keyboard(), Some((head, Some(pad))));
+        workspace::settle(session).await;
+        receive(&mut queue, &mut app);
+        assert_eq!(app.focused.as_ref(), Some(&root));
+
+        assert!(session.request_lock());
+        let cover = wait(session, 0).await;
+        black(session);
+        assert!(session.flip(cover, session.state.started.elapsed(), cover.frame));
         assert!(session.lock_covered());
         blocked(session);
     });

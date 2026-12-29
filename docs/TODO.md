@@ -4,7 +4,7 @@ Use the [delivery map](#delivery-map) to find a stage. Each checklist has expand
 
 See [AGENTS.md](../AGENTS.md) for ownership and review, and the README for the [target demo](../README.md#target-demo), [runtime contracts](../README.md#architecture) and [test fixtures](../README.md#test-pipeline).
 
-**In progress: S08.2.** Stash a window, summon it on the keyboard workspace and cycle through the pool without losing its original layout, tags or access to the other windows. Gate B remains open for physical qualification.
+**In progress: S08.2.** Launch a named scratchpad once per shortcut, keep it reachable and recover cleanly when the command fails or exits without mapping a window. Gate B remains open for physical qualification.
 
 ## Delivery map
 
@@ -456,7 +456,9 @@ The picker waits for its prompt to appear and keeps input away from apps until t
 
 **S08.2** [Super+T](../README.md#desktop-quickstart) pins a tile or float above ordinary and fullscreen windows on its workspace. Tests covered pin order, dragging over fullscreen, resizing, minimizing, rejoining a shared view and restoring keyboard focus when unpinning. Pixman showed the shell overlay above the pin. Vulkan showed the pin above fullscreen, then black lock covers and blocked exports even after a rejected flip. `yambaru-session` checked shortcuts, `yambaru-desktop-vm` matched the reported pin to the presented size and restored column, and `yambaru-lock-vm` restored input after manual and idle lock.
 
-**S08.2** [Super+Shift+T](../README.md#desktop-quickstart) makes a window sticky on one display. Policy tests covered overlapping tags, hidden and minimized copies, independent floating bounds, moving a workspace, hotplug with identical display names and closing while detached. Headless clients switched and typed on the empty tail, removed the sticky copy and returned to the home tile. Vulkan rejected a switch without publishing the incoming copy or its keyboard focus. `yambaru-session`, `yambaru-desktop-vm` and `yambaru-navigation-vm` passed, including an installed non-home controller and restoration of the original workspace list. Scratchpads remain open.
+**S08.2** [Super+Shift+T](../README.md#desktop-quickstart) makes a window sticky on one display. Policy tests covered overlapping tags, hidden and minimized copies, independent floating bounds, moving a workspace, hotplug with identical display names and closing while detached. Headless clients switched and typed on the empty tail, removed the sticky copy and returned to the home tile. Vulkan rejected a switch without publishing the incoming copy or its keyboard focus. `yambaru-session`, `yambaru-desktop-vm` and `yambaru-navigation-vm` passed, including an installed non-home controller and restoration of the original workspace list.
+
+**S08.2** [Super+Shift+Minus, Super+Minus and Super+Ctrl+Minus](../README.md#desktop-quickstart) store, summon and cycle scratchpads. The pool keeps original placements, tags and layouts, skips locally hidden copies and does not consume the empty tail. Tests cover switching, unplug, quick reversals, moving and resizing above fullscreen, a rejected Vulkan frame and lock coverage. `yambaru-desktop-vm` checks that the same foot window remains recoverable after a rejected reload, hides instead of minimizing and returns to its original workspace. Named launches and failure recovery remain open.
 
 ## S09
 

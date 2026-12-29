@@ -5,7 +5,7 @@ use yambaru_core::control::{Change, Click, ColorKey, Grab, Role, Target, Transfe
 use yambaru_core::geometry::{Point, Rect, Scale, Size};
 use yambaru_core::layout::{self, Center, Direction, Expansion, Width};
 use yambaru_core::presented::{Hit, Surface};
-use yambaru_core::scene::{Client, Neighbor, Output, Reveal, Scene};
+use yambaru_core::scene::{Client, Neighbor, Output, Reveal, Scene, ScratchChange};
 use yambaru_core::{OutputId, Placement, SavedOutput, Subscription, WindowId, WorkspaceId};
 
 fn head(output: OutputId) -> Output {
@@ -489,6 +489,112 @@ fn sticky_seeds_a_new_float_once_without_transferring_the_pin_or_another_display
         Some(local)
     );
     assert_eq!(scene.control().owner(window), Some(shared));
+}
+
+#[test]
+fn the_summoned_layer_suspends_its_own_fullscreen_and_survives_rapid_toggles() {
+    let (mut scene, [pad, peer]) = strip();
+    let Placement { window, workspace } = pad.placement;
+    let area = head(pad.output).area;
+    let expanded = Some((window, Expansion::Fullscreen));
+    assert!(scene.layout_mut(workspace).unwrap().expand(expanded));
+    scene.solve(head, mapped).unwrap();
+    let old = scene.control().lifetime(pad).unwrap();
+    assert!(scene.stash(old, area, area.size));
+    assert_eq!(
+        scene.toggle_scratchpad(workspace, false),
+        Some(ScratchChange::Shown(pad.placement))
+    );
+    assert_eq!(
+        scene.toggle_scratchpad(workspace, false),
+        Some(ScratchChange::Hidden)
+    );
+    scene.solve(head, mapped).unwrap();
+    assert!(scene.control().owner(window).is_none());
+    assert!(scene.control().view(peer).is_some());
+    assert!(!scene.stash(old, area, area.size));
+    assert_eq!(
+        scene.toggle_scratchpad(workspace, true),
+        Some(ScratchChange::Shown(pad.placement))
+    );
+    scene.solve(head, mapped).unwrap();
+    assert_eq!(
+        scene
+            .views(pad.output)
+            .map(|v| v.target)
+            .collect::<Vec<_>>(),
+        [peer, pad]
+    );
+    assert!(!scene.covered(peer.placement));
+    let layout = scene.layout_mut(workspace).unwrap();
+    assert_eq!(layout.active_expansion(), None);
+    assert_eq!(layout.client_expansion(window), None);
+    assert!(!layout.toggle_always_on_top(window, area, area.size));
+    assert!(!layout.toggle_floating(window, area, area.size));
+    assert!(!layout.set_simulated_fullscreen(window, true));
+    assert!(!layout.expand(Some((window, Expansion::Maximized))));
+    let life = scene.control().lifetime(pad).unwrap();
+    assert!(!scene.toggle_sticky(life, area, area.size));
+    let tail = *scene.desktop().list(pad.output).unwrap().last().unwrap();
+    assert_eq!(scene.move_home(life, tail), None);
+    assert!(scene.stash(life, area, area.size));
+    scene.solve(head, mapped).unwrap();
+    assert_eq!(
+        scene.layout(workspace).unwrap().active_expansion(),
+        expanded
+    );
+    assert_eq!(scene.control().view(pad).unwrap().slot, area);
+    assert!(scene.control().view(peer).is_none());
+}
+
+#[test]
+fn a_summoned_copy_sits_above_a_pin_without_changing_either_placement() {
+    let (mut scene, peer, home, copy) = shared();
+    let Placement { window, workspace } = copy.placement;
+    let area = head(copy.output).area;
+    assert!(scene.layout_mut(workspace).unwrap().toggle_always_on_top(
+        peer.placement.window,
+        area,
+        area.size,
+    ));
+    let from = scene.control().lifetime(home).unwrap();
+    assert!(scene.stash(from, head(home.output).area, area.size));
+    assert_eq!(
+        scene.toggle_scratchpad(workspace, false),
+        Some(ScratchChange::Shown(copy.placement))
+    );
+    scene.solve(head, mapped).unwrap();
+    assert!(scene.control().view(home).is_none());
+    assert_eq!(
+        scene
+            .views(copy.output)
+            .map(|v| v.target)
+            .collect::<Vec<_>>(),
+        [peer, copy]
+    );
+    assert_eq!(scene.control().owner(window), Some(copy));
+    let life = scene.control().lifetime(copy).unwrap();
+    assert!(scene.minimize(life));
+    assert_eq!(scene.restore_minimized(workspace), None);
+    scene.solve(head, mapped).unwrap();
+    assert!(scene.control().owner(window).is_none());
+    assert_eq!(
+        scene.toggle_scratchpad(workspace, false),
+        Some(ScratchChange::Shown(copy.placement))
+    );
+    scene.solve(head, mapped).unwrap();
+    let life = scene.control().lifetime(copy).unwrap();
+    assert!(scene.stash(life, area, area.size));
+    scene.solve(head, mapped).unwrap();
+    assert!(scene.control().view(home).is_some());
+    assert_eq!(
+        scene
+            .views(copy.output)
+            .map(|v| v.target)
+            .collect::<Vec<_>>(),
+        [copy, peer]
+    );
+    assert_eq!(scene.desktop().home(window), Some(home.placement.workspace));
 }
 
 #[test]

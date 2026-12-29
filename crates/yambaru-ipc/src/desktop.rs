@@ -109,6 +109,14 @@ pub struct Placement {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub sticky: bool,
 
+    /// Pool membership shared by all copies, including the summoned one.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub scratchpad: bool,
+
+    /// The placement selected for summoning, not proof of presentation.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub summoned: bool,
+
     pub displayed: bool,
     pub controller: bool,
     pub focused: bool,

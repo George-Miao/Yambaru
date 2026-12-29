@@ -134,6 +134,7 @@ pub struct Tile {
     pub(super) target: Target,
     pub(super) slot: Slot,
     pub(super) pinned: bool,
+    pub(super) scratchpad: bool,
     fit: Fit,
     source: Source,
 }
@@ -179,6 +180,7 @@ impl Tile {
         let tile = Self {
             target: view.target,
             pinned: layout.always_on_top(p.window),
+            scratchpad: scene.desktop().summoned() == Some(p),
             slot: Slot {
                 window: p.window,
                 layer: layout.layer(p.window)?,
@@ -209,6 +211,7 @@ impl Tile {
         };
         layout.layer(p.window) == Some(self.slot.layer)
             && layout.always_on_top(p.window) == self.pinned
+            && (scene.desktop().summoned() == Some(p)) == self.scratchpad
             && match self.source {
                 Source::Presented(life, role) => {
                     life.current(scene.desktop())

@@ -76,13 +76,17 @@ fn status(state: &State, connector: Option<&str>) -> Option<Value> {
     let mut minimized = 0;
     let mut pinned = 0;
     let mut sticky = 0;
+    let mut scratchpads = 0;
+    let mut shown = 0;
     let mut focused = false;
     let mut urgent = false;
     for placement in &workspace.placements {
         minimized += usize::from(placement.minimized);
         pinned += usize::from(placement.always_on_top);
+        scratchpads += usize::from(placement.scratchpad);
         sticky += usize::from(placement.sticky);
         if placement.displayed {
+            shown += usize::from(placement.summoned);
             count += 1;
             focused |= placement.focused;
             urgent |= placement.urgent;
@@ -97,6 +101,12 @@ fn status(state: &State, connector: Option<&str>) -> Option<Value> {
     }
     if sticky != 0 {
         write!(tooltip, " · Sticky: {sticky}").unwrap();
+    }
+    if scratchpads != 0 {
+        write!(tooltip, " · Scratchpads: {scratchpads}").unwrap();
+    }
+    if shown != 0 {
+        write!(tooltip, " · Shown: {shown}").unwrap();
     }
     if focused {
         tooltip.push_str(" · Focused");
@@ -210,6 +220,8 @@ mod tests {
                 minimized: false,
                 always_on_top: false,
                 sticky: false,
+                scratchpad: false,
+                summoned: false,
                 displayed: true,
                 controller: true,
                 focused: true,
@@ -222,6 +234,8 @@ mod tests {
                 minimized: false,
                 always_on_top: false,
                 sticky: false,
+                scratchpad: false,
+                summoned: false,
                 displayed: false,
                 controller: false,
                 focused: false,
@@ -369,6 +383,33 @@ mod tests {
         let tooltip = sticky["tooltip"].as_str().unwrap();
         assert!(tooltip.contains("Always on top: 2 · Sticky: 1"));
         assert!(!tooltip.contains("pending"));
+    }
+
+    #[test]
+    fn scratchpad_counts_are_local_and_wait_for_presentation_to_report_shown() {
+        let mut state = desktop();
+        let output = &mut state.outputs[1];
+        output.displayed.as_mut().unwrap().overview = false;
+        let placements = &mut output.workspaces[1].placements;
+        placements[1].scratchpad = true;
+        placements[1].summoned = true;
+        let pending = status(&state, None).unwrap();
+        let tooltip = pending["tooltip"].as_str().unwrap();
+        assert!(tooltip.contains("Scratchpads: 1"));
+        assert!(!tooltip.contains("Shown"));
+        assert!(!tooltip.contains("pending"));
+        assert_eq!(pending["class"], "active");
+
+        let placements = &mut state.outputs[1].workspaces[1].placements;
+        placements[1].summoned = false;
+        placements[0].scratchpad = true;
+        placements[0].summoned = true;
+        let shown = status(&state, None).unwrap();
+        let tooltip = shown["tooltip"].as_str().unwrap();
+        assert!(tooltip.contains("Scratchpads: 2 · Shown: 1"));
+        assert!(!tooltip.contains("pending"));
+        let other = status(&state, Some("DP-1")).unwrap();
+        assert!(!other["tooltip"].as_str().unwrap().contains("Scratchpads"));
     }
 
     #[test]

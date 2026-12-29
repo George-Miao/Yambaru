@@ -6,7 +6,7 @@ use yambaru_core::drag::{Action, Drag, Head, Hit, Indicator, Kind, Sample, Tile}
 use yambaru_core::geometry::{Point, Rect, Scale, Size};
 use yambaru_core::layout::{Center, Expansion, Limits, Mode, Width};
 use yambaru_core::presented::{Fit, Surface};
-use yambaru_core::scene::{Client, Output, Scene};
+use yambaru_core::scene::{Client, Output, Scene, ScratchChange};
 use yambaru_core::{OutputId, Placement, SavedOutput, Subscription, WindowId, WorkspaceId};
 
 fn rect(x: i32, y: i32, w: u32, h: u32) -> Rect {
@@ -666,6 +666,86 @@ fn eligible_source_rejoining_the_same_reference_does_not_revive_a_grab() {
         None
     );
     assert_eq!(scene.desktop().home(w), Some(a.space));
+}
+
+#[test]
+fn scratchpad_moves_and_resizes_survive_dismissal_without_editing_the_home_tile() {
+    let (mut scene, a, b, w) = setup();
+    let resident = scene.desktop_mut().open(b.space).unwrap();
+    assert!(
+        scene
+            .layout_mut(b.space)
+            .unwrap()
+            .expand(Some((resident, Expansion::Fullscreen)))
+    );
+    solve(&mut scene, a, b);
+    let original = a.view(&scene, w).slot;
+    let from = scene.control().lifetime(a.view(&scene, w).target).unwrap();
+    assert!(scene.stash(from, a.head.area, Size::new(150, 150).unwrap()));
+    let summoned = Some(ScratchChange::Shown(b.placement(w)));
+    assert_eq!(scene.toggle_scratchpad(b.space, false), summoned);
+    solve(&mut scene, a, b);
+    let head = b.stamp(&scene);
+    let full = b.tile(&scene, resident);
+    let pad = b.tile(&scene, w);
+    let id = grab(&mut scene, w);
+    assert!(
+        Drag::begin(
+            &scene,
+            id,
+            Kind::Share,
+            sample(&head, Hit::Window(&pad), 300., 0)
+        )
+        .is_none()
+    );
+    scene.control_mut().end_grab(id);
+    let drag = start(&mut scene, b, w, Kind::Move);
+    let id = scene.control().grab().unwrap();
+    assert_eq!(
+        drag.finish(&mut scene, sample(&head, Hit::Window(&full), 430., 4)),
+        Some(Action::Moved(b.placement(w)))
+    );
+    scene.control_mut().end_grab(id);
+    solve(&mut scene, a, b);
+    assert_eq!(b.view(&scene, w).slot, rect(355, -25, 150, 150));
+    let pad = b.tile(&scene, w);
+    let id = grab(&mut scene, w);
+    let drag = Drag::begin(
+        &scene,
+        id,
+        Kind::Resize,
+        sample(&head, Hit::Window(&pad), 504., 10),
+    )
+    .unwrap();
+    assert_eq!(
+        drag.finish(&mut scene, sample(&head, Hit::Window(&full), 554., 18)),
+        Some(Action::Resized(b.placement(w)))
+    );
+    scene.control_mut().end_grab(id);
+    assert_eq!(
+        scene.toggle_scratchpad(b.space, false),
+        Some(ScratchChange::Hidden)
+    );
+    solve(&mut scene, a, b);
+    assert!(!scene.desktop().is_member(b.placement(w)));
+    assert_eq!(scene.toggle_scratchpad(b.space, false), summoned);
+    solve(&mut scene, a, b);
+    let view = b.view(&scene, w);
+    assert_eq!(view.slot, rect(355, -25, 200, 150));
+    let from = scene.control().lifetime(view.target).unwrap();
+    assert!(scene.stash(from, b.head.area, view.slot.size));
+    solve(&mut scene, a, b);
+    assert_eq!(a.view(&scene, w).slot, original);
+    assert_eq!(scene.desktop().home(w), Some(a.space));
+    assert_eq!(
+        scene
+            .layout(a.space)
+            .unwrap()
+            .placement(w)
+            .unwrap()
+            .float_bounds(),
+        None
+    );
 }
 
 #[test]

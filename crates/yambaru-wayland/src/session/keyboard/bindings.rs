@@ -43,6 +43,13 @@ impl Action {
                 | Self::ToggleSimulatedFullscreen
                 | Self::Minimize
                 | Self::RestoreMinimized
+        ) || self.scratchpad()
+    }
+
+    fn scratchpad(&self) -> bool {
+        matches!(
+            self,
+            Self::Stash | Self::ToggleScratchpad | Self::CycleScratchpad
         )
     }
 
@@ -120,6 +127,7 @@ type Chord = (u32, Modifiers, u32);
 pub(super) struct Plan {
     pub(super) can_stop_sharing: bool,
     pub(super) can_restore_minimized: bool,
+    pub(super) can_recover_scratchpad: bool,
     commands: Vec<(Binding, Vec<Chord>)>,
     blocked: BTreeMap<(u32, u32), ModifiersState>,
 }
@@ -206,6 +214,7 @@ impl Plan {
         Self {
             can_stop_sharing: false,
             can_restore_minimized: false,
+            can_recover_scratchpad: false,
             commands: workspace_bindings()
                 .map(|binding| {
                     let Key::Code(code) = binding.key else {
@@ -284,8 +293,11 @@ impl Plan {
         let protective = resolved
             .iter()
             .any(|(binding, _)| binding.action.protective());
+        let scratchpad = resolved
+            .iter()
+            .any(|(binding, _)| binding.action.scratchpad());
         let binds = |action| resolved.iter().any(|(binding, _)| binding.action == action);
-        let blocked = if protective || binds(Action::RestoreMinimized) {
+        let blocked = if protective || scratchpad || binds(Action::RestoreMinimized) {
             blocked_modifiers(map)
         } else {
             BTreeMap::new()
@@ -306,9 +318,18 @@ impl Plan {
                 "minimize requires a reachable restore-minimized shortcut in every layout",
             ));
         }
+        if scratchpad
+            && !(in_every_layout(Action::Stash) && in_every_layout(Action::ToggleScratchpad))
+        {
+            return Err(invalid(
+                "scratchpads require reachable stash and toggle-scratchpad shortcuts in every \
+                 layout",
+            ));
+        }
         Ok(Self {
             can_stop_sharing: in_every_layout(Action::StopSharing),
             can_restore_minimized,
+            can_recover_scratchpad: scratchpad,
             commands: resolved,
             blocked: if protective { blocked } else { BTreeMap::new() },
         })
@@ -355,6 +376,7 @@ fn resolve(map: &xkb::Keymap, key: &Key) -> io::Result<Vec<(u32, u32)>> {
 #[derive(Default)]
 pub(super) struct Bindings {
     pub(super) can_restore_minimized: bool,
+    pub(super) can_recover_scratchpad: bool,
     commands: BTreeMap<Chord, Rc<Command>>,
     blocked: BTreeMap<(u32, u32), ModifiersState>,
 }
@@ -379,6 +401,7 @@ impl Bindings {
             }
         }
         self.can_restore_minimized = plan.can_restore_minimized;
+        self.can_recover_scratchpad = plan.can_recover_scratchpad;
         self.commands = resolved;
         self.blocked = plan.blocked;
     }

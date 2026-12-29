@@ -326,6 +326,18 @@ pub(super) async fn run(
                             "restore minimized windows before removing their restore shortcut",
                         ));
                     }
+                    if config
+                        .keyboard
+                        .as_ref()
+                        .is_some_and(|keys| !keys.can_recover_scratchpad())
+                        && session
+                            .workspace_scene()
+                            .is_some_and(|scene| scene.desktop().has_scratchpads())
+                    {
+                        return Err(io::Error::other(
+                            "release scratchpads before removing their shortcuts",
+                        ));
+                    }
                     session.configure_scene(config.graphics, config.window)?;
                     session.reload_native(config.pads)?;
                     if let Some(keyboard) = config.keyboard {

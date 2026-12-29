@@ -7,7 +7,7 @@ mod focus;
 use std::collections::BTreeMap;
 use std::fmt;
 
-pub use focus::{Neighbor, Reveal};
+pub use focus::{Neighbor, Reveal, ScratchChange};
 
 use crate::control::{Change, ColorKey, Content, Control, GrabId, Target, View};
 use crate::geometry::{Rect, Scale};
@@ -290,6 +290,7 @@ impl WorkspaceLayout {
                 .is_some_and(|joined| joined <= self.last_join)
         });
         self.last_join = desktop.last_join(workspace);
+        self.layout.scratchpad = desktop.scratchpad(workspace);
         // Eligibility is a filtered subsequence of the membership order. Keep
         // suppressed tiles in every layout order without projecting them.
         let mut eligible = desktop.eligible(workspace).peekable();

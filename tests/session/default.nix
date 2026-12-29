@@ -362,7 +362,7 @@ let
     action = "toggle-sticky";
     cooldown_ms = 200;
   };
-  tKey =
+  extraKey =
     action: key: modifiers:
     file {
       keyboard.extra_bindings = [
@@ -374,13 +374,17 @@ let
         )
       ];
     };
-  topCode = tKey alwaysOnTop.action { code = 20; };
-  topSymbol = tKey alwaysOnTop.action { symbol = "t"; };
-  stickyCode = tKey sticky.action { code = 20; };
-  stickySymbol = tKey sticky.action { symbol = "t"; };
+  topCode = extraKey alwaysOnTop.action { code = 20; };
+  topSymbol = extraKey alwaysOnTop.action { symbol = "t"; };
+  stickyCode = extraKey sticky.action { code = 20; };
+  stickySymbol = extraKey sticky.action { symbol = "t"; };
   superShift = [
     "super"
     "shift"
+  ];
+  superCtrl = [
+    "super"
+    "ctrl"
   ];
   grid = {
     code = 34;
@@ -427,6 +431,35 @@ let
     trigger = "press";
     cooldown_ms = 200;
   };
+  stash = {
+    code = 13;
+    modifiers = superShift;
+    action = "stash";
+    cooldown_ms = 200;
+  };
+  toggleScratchpad = {
+    symbol = "equal";
+    modifiers = [ "super" ];
+    action = "toggle-scratchpad";
+    trigger = "press";
+  };
+  cycleScratchpad = {
+    code = 13;
+    modifiers = superCtrl;
+    action = "cycle-scratchpad";
+    cooldown_ms = 100;
+  };
+  scratchpadBindings = [
+    stash
+    toggleScratchpad
+    cycleScratchpad
+  ];
+  minusCode = extraKey cycleScratchpad.action { code = 12; };
+  minusSymbol = extraKey stash.action { symbol = "minus"; };
+  inheritedToggle = {
+    include = [ "toggle.toml" ];
+    keyboard.bindings = [ stash ];
+  };
   presentation = {
     code = 23;
     modifiers = [
@@ -460,6 +493,9 @@ let
     monocle
     minimize
     restore
+    stash
+    toggleScratchpad
+    cycleScratchpad
     presentation
     picker
     screenshot
@@ -814,6 +850,29 @@ in
       keyboard.bindings = [ minimize ];
       keyboard.extra_bindings = [ ];
     };
+    assert lib.all (
+      binding:
+      !(rejected { keyboard.extra_bindings = [ binding ]; })
+      && rejected { keyboard.bindings = [ binding ]; }
+      && rejected {
+        keyboard.bindings = [ ];
+        keyboard.extra_bindings = [ binding ];
+      }
+    ) scratchpadBindings;
+    assert
+      !(rejected {
+        keyboard.bindings = [ stash ];
+        keyboard.extra_bindings = [ toggleScratchpad ];
+      });
+    assert rejected {
+      keyboard.bindings = [ stash ];
+      keyboard.extra_bindings = [ cycleScratchpad ];
+    };
+    assert rejected {
+      keyboard.bindings = [ cycleScratchpad ];
+      keyboard.extra_bindings = [ toggleScratchpad ];
+    };
+    assert rejected (lib.recursiveUpdate inheritedToggle { keyboard.extra_bindings = [ ]; });
     assert lib.all
       (
         trigger:
@@ -829,6 +888,16 @@ in
         && rejected { keyboard.extra_bindings = [ (alwaysOnTop // { inherit trigger; }) ]; }
         && rejected { keyboard.bindings = [ (sticky // { inherit trigger; }) ]; }
         && rejected { keyboard.extra_bindings = [ (sticky // { inherit trigger; }) ]; }
+        && lib.all (
+          binding:
+          let
+            invalid = binding // {
+              inherit trigger;
+            };
+          in
+          rejected { keyboard.extra_bindings = [ invalid ]; }
+          && rejected { keyboard.bindings = [ invalid ] ++ lib.remove binding scratchpadBindings; }
+        ) scratchpadBindings
       )
       [
         "release"
@@ -943,6 +1012,9 @@ in
           {"code": 50, "modifiers": ["super", "ctrl"], "action": "toggle-monocle", "cooldown_ms": 125},
           {"code": 49, "modifiers": ["super", "ctrl"], "action": "minimize", "cooldown_ms": 150},
           {"code": 49, "modifiers": ["super", "ctrl", "shift"], "action": "restore-minimized", "trigger": "press", "cooldown_ms": 200},
+          {"code": 13, "modifiers": ["super", "shift"], "action": "stash", "cooldown_ms": 200},
+          {"symbol": "equal", "modifiers": ["super"], "action": "toggle-scratchpad", "trigger": "press"},
+          {"code": 13, "modifiers": ["super", "ctrl"], "action": "cycle-scratchpad", "cooldown_ms": 100},
           {"code": 23, "modifiers": ["super", "shift"], "action": "toggle-presentation"},
           {"code": 99, "modifiers": ["shift"], "action": "screenshot"},
           {"code": 99, "action": "screenshot-output"},
@@ -1030,9 +1102,15 @@ in
       clear_path.symlink_to("${clearMoves}")
       for path in (moves_path, clear_path):
           run([*check, path], env={}, timeout=10, check=True)
+      toggle_path = config.with_name("toggle.toml")
+      toggle_path.symlink_to("${file { keyboard.extra_bindings = [ toggleScratchpad ]; }}")
+      stash_path = config.with_name("stash.toml")
+      stash_path.symlink_to("${file inheritedToggle}")
+      for path in (toggle_path, stash_path):
+          run([*check, path], env={}, timeout=10, check=True)
       # The offline checker deliberately reports the stage, not user input.
       # Vary only the binding list, modifier or second layout to isolate each collision.
-      for good, bad in (
+      for good, *conflicts in (
           ("${remapped}", "${file { keyboard.extra_bindings = pressActions; }}"),
           ("${file { keyboard.bindings = superG; }}", "${file { keyboard.extra_bindings = superG; }}"),
           ("${file { keyboard.extra_bindings = [ simulated ]; }}", "${
@@ -1042,6 +1120,8 @@ in
           ("${topCode alwaysOnTop.modifiers}", "${topCode [ "super" ]}"),
           ("${stickySymbol sticky.modifiers}", "${stickySymbol superShift}"),
           ("${stickyCode sticky.modifiers}", "${stickyCode superShift}"),
+          ("${minusCode [ "alt" ]}", "${minusCode [ "super" ]}", "${minusCode superShift}", "${minusCode superCtrl}"),
+          ("${minusSymbol [ "alt" ]}", "${minusSymbol [ "super" ]}", "${minusSymbol superShift}", "${minusSymbol superCtrl}"),
           ("${commaKey fullscreen "gb"}", "${commaKey fullscreen "fr"}"),
           ("${commaKey shiftedComma "gb"}", "${commaKey shiftedComma "fr"}"),
           ("${spaceKey "ctrl"}", "${spaceKey "shift"}"),
@@ -1049,9 +1129,10 @@ in
           ("${layoutKeys "gb"}", "${layoutKeys "de"}"),
       ):
           run([*check, good], env={}, timeout=10, check=True)
-          conflict = run([*check, bad], env={}, timeout=10, capture_output=True)
-          assert conflict.returncode == 1, conflict.returncode
-          assert b"check keyboard settings" in conflict.stderr, conflict.stderr
+          for bad in conflicts:
+              conflict = run([*check, bad], env={}, timeout=10, capture_output=True)
+              assert conflict.returncode == 1, (bad, conflict.returncode)
+              assert b"check keyboard settings" in conflict.stderr, conflict.stderr
       print("Desktop shortcut additions and XKB conflicts checked")
       opted_out = config.with_name("no-reload.toml")
       opted_out.symlink_to("${disableReload}")

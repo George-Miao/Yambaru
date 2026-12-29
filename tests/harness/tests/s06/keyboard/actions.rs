@@ -19,6 +19,7 @@ mod grid;
 mod minimize;
 mod monocle;
 mod pin;
+mod scratchpad;
 mod simulated;
 mod sticky;
 

@@ -52,11 +52,11 @@ impl Landing {
                 None
             }
             // An expansion is never a drop target for another tile.
-            // Its displayed pixels can back a local pinned move.
+            // Its displayed pixels can back a local overlay move.
             Hit::Window(tile)
                 if tile.covers(sample, point)
                     && (matches!(tile.slot.layer, Layer::Float | Layer::Tile)
-                        || (source.pinned
+                        || ((source.pinned || source.scratchpad)
                             && kind == Kind::Move
                             && origin.workspace == space.id)) =>
             {
@@ -81,6 +81,9 @@ impl Landing {
             return None;
         }
         let local = space.id == origin.workspace;
+        if source.scratchpad && !local {
+            return None;
+        }
         let change = if kind == Kind::Share {
             let key = key.as_ref()?;
             if !subscribed(scene, space, key, explicit) {
@@ -99,7 +102,9 @@ impl Landing {
             }
             Change::Home
         } else {
-            let floating = if joined.is_some() {
+            let floating = if source.scratchpad {
+                true
+            } else if joined.is_some() {
                 scene
                     .layout(space.id)?
                     .placement(window)?
@@ -158,6 +163,12 @@ impl Landing {
         if let Change::Share { key, .. } = self.change {
             scene.desktop_mut().share(window, &key).ok()?;
             return Some(Action::Shared(self.placement));
+        }
+        if let Change::Float(rect) = self.change
+            && scene.desktop().summoned() == Some(self.placement)
+        {
+            scene.desktop_mut().resize_scratchpad(self.placement, rect);
+            return Some(Action::Moved(self.placement));
         }
         if workspace != origin.workspace {
             scene.desktop_mut().move_home(window, workspace).ok()?;

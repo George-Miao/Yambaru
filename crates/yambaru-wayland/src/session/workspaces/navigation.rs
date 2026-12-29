@@ -7,6 +7,7 @@ use yambaru_core::control::{Lifetime, Role, Target};
 use yambaru_core::drag::Kind as Drag;
 use yambaru_core::layout::{Direction, Expansion, Mode};
 use yambaru_core::navigation::{Action, Kind, Preview};
+use yambaru_core::scene::ScratchChange;
 use yambaru_core::{OutputId, Placement, WorkspaceId};
 
 use super::State;
@@ -466,10 +467,20 @@ impl State {
     }
 
     pub(in crate::session) fn minimize_focused(&mut self) {
-        if self.keys.can_restore_minimized()
-            && let Some(from) = self.window_source()
-            && self.workspaces.as_mut().unwrap().scene.minimize(from)
+        let Some(from) = self.window_source() else {
+            return;
+        };
+        let lab = self.workspaces.as_mut().unwrap();
+        let can_restore = if lab
+            .scene
+            .desktop()
+            .is_scratchpad(from.target().placement.window)
         {
+            self.keys.can_recover_scratchpad()
+        } else {
+            self.keys.can_restore_minimized()
+        };
+        if can_restore && lab.scene.minimize(from) {
             // Preserve the confirmed keyboard head even if this was its
             // last window. Never redirect input before the replacement flip.
             self.schedule_workspace_focus(from.target().placement.workspace);
@@ -494,6 +505,33 @@ impl State {
         }
     }
 
+    fn toggle_scratchpad(&mut self, cycle: bool) {
+        let Some(output) = self.shortcut_output() else {
+            return;
+        };
+        let lab = self.workspaces.as_mut().unwrap();
+        let workspace = lab.displayed[&output].workspace;
+        let shown = lab.scene.desktop().summoned();
+        // A second press can cancel a proposed summon, but cannot
+        // supersede a pending switch or another window's focus request.
+        if lab.reveal.is_some()
+            || lab.follow.is_some_and(|target| Some(target.placement) != shown)
+            || lab.pending_focus.as_ref().is_some_and(|focus| {
+                !matches!(focus, super::Focus::Target(from) if Some(from.target().placement) == shown)
+            })
+        {
+            return;
+        }
+        match lab.scene.toggle_scratchpad(workspace, cycle) {
+            Some(ScratchChange::Hidden) => self.schedule_workspace_focus(workspace),
+            Some(ScratchChange::Shown(placement)) => {
+                lab.follow = Some(Target { output, placement });
+            }
+            None => return,
+        }
+        self.navigation_changed();
+    }
+
     fn toggle_layer(&mut self, shortcut: Shortcut) {
         let Some(from) = self.shortcut_source() else {
             return;
@@ -507,6 +545,13 @@ impl State {
             .find(|(id, _)| *id == target.output)
             .expect("presented output");
         let size = lab.clients[&lab.members[&window]].committed_size();
+        if shortcut == Shortcut::Stash {
+            if self.keys.can_recover_scratchpad() && lab.scene.stash(from, head.area, size) {
+                self.schedule_workspace_focus(workspace);
+                self.navigation_changed();
+            }
+            return;
+        }
         let changed = if shortcut == Shortcut::ToggleSticky {
             lab.scene.toggle_sticky(from, head.area, size)
         } else {
@@ -661,7 +706,10 @@ impl State {
             }
             action @ (Shortcut::ToggleFloating
             | Shortcut::ToggleAlwaysOnTop
-            | Shortcut::ToggleSticky) => self.toggle_layer(action),
+            | Shortcut::ToggleSticky
+            | Shortcut::Stash) => self.toggle_layer(action),
+            Shortcut::ToggleScratchpad => self.toggle_scratchpad(false),
+            Shortcut::CycleScratchpad => self.toggle_scratchpad(true),
             Shortcut::ToggleMaximized => self.toggle_expansion(Expansion::Maximized),
             Shortcut::ToggleFullscreen => self.toggle_expansion(Expansion::Fullscreen),
             Shortcut::ToggleSimulatedFullscreen => self.toggle_simulated_fullscreen(),

@@ -135,6 +135,56 @@ fn request(x: i32) -> Rect {
 }
 
 #[test]
+fn summoning_preserves_shared_join_order_local_hides_and_the_empty_tail() {
+    let mut d = Desktop::new(17);
+    let (head, home) = panel(&mut d, "panel");
+    let (dock, other) = panel(&mut d, "dock");
+    let a = d.open(home).unwrap();
+    let b = d.open(home).unwrap();
+    d.share(a, "mail").unwrap();
+    d.subscribe(other, "mail", Subscription::Temporary).unwrap();
+    let copy = at(a, other);
+    let joined = d.joined(copy);
+    d.hide(copy).unwrap();
+    d.stash(b, request(42));
+    d.stash(a, request(15));
+    assert_eq!(d.visible().next(), None);
+    assert_eq!(d.summon(other, false), Some(at(b, other)));
+    assert_eq!(d.visible().collect::<Vec<_>>(), [at(b, other)]);
+    assert_eq!(d.summon(other, true), None);
+    assert_eq!(d.summoned(), Some(at(b, other)));
+    d.unhide(copy).unwrap();
+    assert_eq!(d.summon(other, true), Some(copy));
+    assert_eq!(d.members(other).collect::<Vec<_>>(), [a]);
+    assert_eq!(d.joined(copy), joined);
+    assert_eq!(d.home(a), Some(home));
+    assert_eq!(d.list(dock).unwrap(), [other]);
+    d.set_minimized(a, true).unwrap();
+    assert!(!d.is_minimized(a));
+    assert_eq!(d.summoned(), None);
+    assert_eq!(d.summon(home, false), Some(at(a, home)));
+    let next = tail(&d, head);
+    d.activate(head, next).unwrap();
+    assert_eq!(d.summoned(), None);
+    assert_eq!(d.summon(next, false), Some(at(a, next)));
+    assert_eq!(d.list(head).unwrap(), [home, next]);
+    d.release_scratchpad();
+    assert_eq!(d.joined(copy), joined);
+    assert_eq!(d.visible().collect::<Vec<_>>(), [copy]);
+    assert!(d.tags(a).eq(["mail"]));
+    assert!(!d.is_member(at(a, next)));
+    assert_eq!(d.summon(other, true), Some(at(b, other)));
+    d.disconnect(dock).unwrap();
+    assert_eq!(d.summoned(), None);
+    assert_eq!(d.summon(next, false), Some(at(b, next)));
+    d.close(b).unwrap();
+    let replacement = d.open(home).unwrap();
+    assert!(!d.has_scratchpads());
+    assert!(!d.is_scratchpad(replacement));
+    assert_eq!(d.summon(next, false), None);
+}
+
+#[test]
 fn sticky_membership_does_not_consume_the_tail_or_overwrite_other_reasons() {
     let mut d = Desktop::new(29);
     let (output, home) = panel(&mut d, "left");

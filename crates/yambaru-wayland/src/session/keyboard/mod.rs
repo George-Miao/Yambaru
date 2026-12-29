@@ -112,6 +112,9 @@ pub enum Action {
     ToggleSimulatedFullscreen,
     Minimize,
     RestoreMinimized,
+    Stash,
+    ToggleScratchpad,
+    CycleScratchpad,
     PreviousWorkspace,
     NextWorkspace,
     MoveToPreviousWorkspace,
@@ -198,6 +201,12 @@ impl Prepared {
     pub fn can_restore_minimized(&self) -> bool {
         self.bindings.can_restore_minimized
     }
+
+    /// Every effective layout can summon a scratchpad and release it from the
+    /// pool.
+    pub fn can_recover_scratchpad(&self) -> bool {
+        self.bindings.can_recover_scratchpad
+    }
 }
 
 impl Profile {
@@ -212,13 +221,7 @@ impl Profile {
                 shifted(31, Action::StopSharing),
                 shortcut(25, Action::Screenshot),
                 shifted(25, Action::ScreenshotOutput),
-                Binding {
-                    modifiers: Modifiers {
-                        ctrl: true,
-                        ..SUPER
-                    },
-                    ..shortcut(25, Action::ScreenshotWindow)
-                },
+                with_ctrl(25, Action::ScreenshotWindow),
                 shifted(16, Action::Quit),
                 shortcut(57, Action::ToggleLayout),
                 shortcut(34, Action::ToggleGrid),
@@ -231,6 +234,9 @@ impl Profile {
                 shifted(33, Action::ToggleSimulatedFullscreen),
                 shortcut(35, Action::Minimize),
                 shifted(35, Action::RestoreMinimized),
+                shifted(12, Action::Stash),
+                shortcut(12, Action::ToggleScratchpad),
+                with_ctrl(12, Action::CycleScratchpad),
                 shortcut(104, Action::PreviousWorkspace),
                 shortcut(109, Action::NextWorkspace),
                 shifted(104, Action::MoveToPreviousWorkspace),
@@ -297,6 +303,16 @@ fn shifted(code: u32, action: Action) -> Binding {
     Binding {
         modifiers: Modifiers {
             shift: true,
+            ..SUPER
+        },
+        ..shortcut(code, action)
+    }
+}
+
+fn with_ctrl(code: u32, action: Action) -> Binding {
+    Binding {
+        modifiers: Modifiers {
+            ctrl: true,
             ..SUPER
         },
         ..shortcut(code, action)
