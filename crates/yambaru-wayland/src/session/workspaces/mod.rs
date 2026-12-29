@@ -48,6 +48,7 @@ mod paint;
 mod preview;
 mod protocol;
 mod rules;
+mod scratchpad;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WorkspaceMode {
@@ -94,6 +95,7 @@ pub(super) struct Workspaces {
     appearance: AppearanceRules,
     background: background::Budget,
     rules: PlacementRules,
+    launches: scratchpad::Launches,
     canvases: BTreeMap<OutputId, super::projected::Canvas>,
     #[cfg(feature = "test-input")]
     manual: Option<std::time::Duration>,
@@ -164,6 +166,7 @@ impl Workspaces {
             appearance: AppearanceRules::default(),
             background: background::Budget::default(),
             rules: PlacementRules::default(),
+            launches: scratchpad::Launches::default(),
             canvases: BTreeMap::new(),
             #[cfg(feature = "test-input")]
             manual: None,

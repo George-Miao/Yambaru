@@ -20,6 +20,7 @@ use crate::session::tests::attach_window;
 use crate::{GrabOwner, GraphicsConfig, OutputConfig, SceneProfile, SignalPolicy, WindowConfig};
 
 mod picker;
+mod scratchpad;
 
 // Use the desktop policy and a real XDG client on a local software output.
 // Only the guest binds a native seat and provides actual DRM flips.

@@ -65,6 +65,21 @@ impl Launcher {
     }
 
     pub(super) fn spawn(&self, argv: Arc<[String]>) {
+        let x11 = self.x11.clone();
+        self.launch(move |display| start(display, &argv, x11.as_ref()));
+    }
+
+    /// The session already registered the other end as an ordinary client.
+    /// Rejection or failed exec closes this end without a separate reply.
+    pub(super) fn scratchpad(&self, command: Arc<[String]>, peer: UnixStream) {
+        self.launch(move |display| {
+            let mut command = desktop(display, &command)?;
+            command.env_remove("XLOCAL");
+            transfer(command, peer)
+        });
+    }
+
+    fn launch(&self, run: impl FnOnce(&str) -> io::Result<Child> + Send + 'static) {
         let mut starting = self.starting.borrow_mut();
         starting.retain(|task| !task.is_finished());
         let mut clients = self.clients.borrow_mut();
@@ -76,10 +91,9 @@ impl Launcher {
         drop(clients);
 
         let display = self.display.clone();
-        let x11 = self.x11.clone();
         let clients = self.clients.clone();
         starting.push(spawn(async move {
-            let result = spawn_blocking(move || start(&display, &argv, x11.as_ref()))
+            let result = spawn_blocking(move || run(&display))
                 .await
                 .unwrap_or_else(|_| Err(io::Error::other("launch worker failed")));
             match result {
@@ -137,8 +151,7 @@ async fn exited(child: &mut Child, ready: Option<&PollFd<OwnedFd>>) -> io::Resul
 
 fn start(display: &str, argv: &[String], x11: Option<&ClientEnv>) -> io::Result<Child> {
     let mut command = desktop(display, argv)?;
-    // Only ordinary applications get the session's X11 credentials. Private
-    // shell peers share desktop setup but never this final overlay.
+    // Only public launches get the session's X11 credentials.
     if let Some(x11) = x11 {
         x11.apply(&mut command);
     }
@@ -213,13 +226,19 @@ fn reject(mut child: Child) -> JoinHandle<()> {
     spawn(async move { reap(child, ready.as_ref()).await })
 }
 
-/// Transfer exactly one endpoint on exec. Only the owning supervisor may
-/// grant a role to the matching server end, never to an ordinary connection.
-fn connect(mut command: Command) -> io::Result<Peer> {
+/// Only the owning supervisor may grant a role to the matching server end.
+fn connect(command: Command) -> io::Result<Peer> {
     let (socket, client) = UnixStream::pair()?;
+    let child = transfer(command, client)?;
+    Ok(Peer { child, socket })
+}
+
+// Consume the command so its hook drops the parent's copy immediately
+// after spawn, even if the client lives on after closing its connection.
+fn transfer(mut command: Command, client: UnixStream) -> io::Result<Child> {
     let fd = client.as_raw_fd();
     if fd < 3 {
-        return Err(io::Error::other("private socket overlaps standard streams"));
+        return Err(io::Error::other("Wayland socket overlaps standard streams"));
     }
     command.env("WAYLAND_SOCKET", fd.to_string());
     // SAFETY: This runs after prepare's detach hook. fcntl is
@@ -231,8 +250,7 @@ fn connect(mut command: Command) -> io::Result<Peer> {
             Ok(())
         });
     }
-    let child = command.spawn()?;
-    Ok(Peer { child, socket })
+    command.spawn()
 }
 
 fn prepare(command: &mut Command) {

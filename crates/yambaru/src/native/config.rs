@@ -604,6 +604,7 @@ struct Binding {
     modifiers: Vec<Modifier>,
 
     action: Command,
+    name: Option<String>,
     command: Option<Vec<String>>,
 
     #[serde(default = "press", with = "Edge")]
@@ -652,6 +653,7 @@ enum Command {
     Minimize,
     RestoreMinimized,
     Stash,
+    Scratchpad,
     ToggleScratchpad,
     CycleScratchpad,
     PreviousWorkspace,
@@ -661,9 +663,17 @@ enum Command {
 }
 
 impl Command {
-    fn resolve(self, desktop: bool, argv: Option<Vec<String>>) -> io::Result<Action> {
-        if argv.is_some() && !matches!(self, Self::Spawn) {
-            return Err(invalid("command is only valid for a spawn binding"));
+    fn resolve(
+        self,
+        desktop: bool,
+        name: Option<String>,
+        argv: Option<Vec<String>>,
+    ) -> io::Result<Action> {
+        if name.is_some() && !matches!(self, Self::Scratchpad) {
+            return Err(invalid("name is only valid for a scratchpad binding"));
+        }
+        if argv.is_some() && !matches!(self, Self::Spawn | Self::Scratchpad) {
+            return Err(invalid("command requires a spawn or scratchpad binding"));
         }
         Ok(match self {
             Self::Overview => Action::Overview,
@@ -697,6 +707,14 @@ impl Command {
             Self::Minimize => Action::Minimize,
             Self::RestoreMinimized => Action::RestoreMinimized,
             Self::Stash => Action::Stash,
+            Self::Scratchpad => {
+                let name = name.ok_or_else(|| invalid("scratchpad binding requires name"))?;
+                let command = argv.ok_or_else(|| invalid("scratchpad binding requires command"))?;
+                Action::Scratchpad {
+                    name: name.into(),
+                    command: command.into(),
+                }
+            }
             Self::ToggleScratchpad => Action::ToggleScratchpad,
             Self::CycleScratchpad => Action::CycleScratchpad,
             Self::PreviousWorkspace => Action::PreviousWorkspace,
@@ -742,7 +760,7 @@ impl Binding {
         Ok(keyboard::Binding {
             key,
             modifiers,
-            action: self.action.resolve(desktop, self.command)?,
+            action: self.action.resolve(desktop, self.name, self.command)?,
             trigger: self.trigger,
             cooldown_ms: self.cooldown_ms,
         })

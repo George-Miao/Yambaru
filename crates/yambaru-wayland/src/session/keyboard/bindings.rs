@@ -5,6 +5,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use smithay::input::keyboard::{ModifiersState, xkb};
+use yambaru_core::scene::valid_scratchpad_name;
 
 use super::{
     Action, Binding, ESC, F12, Key, Modifiers, Policy, SUPER, Trigger, invalid, validate_command,
@@ -49,7 +50,7 @@ impl Action {
     fn scratchpad(&self) -> bool {
         matches!(
             self,
-            Self::Stash | Self::ToggleScratchpad | Self::CycleScratchpad
+            Self::Stash | Self::ToggleScratchpad | Self::CycleScratchpad | Self::Scratchpad { .. }
         )
     }
 
@@ -69,6 +70,28 @@ impl Action {
     fn protective(&self) -> bool {
         matches!(self, Self::Lock | Self::StopSharing)
     }
+}
+
+fn validate_scratchpads(bindings: &[Binding]) -> io::Result<()> {
+    let mut commands = BTreeMap::new();
+    for binding in bindings {
+        let Action::Scratchpad { name, command } = &binding.action else {
+            continue;
+        };
+        if !valid_scratchpad_name(name) {
+            return Err(invalid(
+                "scratchpad names require 1-64 ASCII letters, digits, dots, hyphens or underscores",
+            ));
+        }
+        validate_command(command)?;
+        if commands
+            .insert(name, command)
+            .is_some_and(|old| old != command)
+        {
+            return Err(invalid("conflicting commands for the same scratchpad name"));
+        }
+    }
+    Ok(())
 }
 
 impl Gate {
@@ -229,6 +252,7 @@ impl Plan {
     }
 
     pub(super) fn compile(map: &xkb::Keymap, commands: Vec<Binding>) -> io::Result<Self> {
+        validate_scratchpads(&commands)?;
         let mut keys = BTreeSet::new();
         let mut resolved = Vec::with_capacity(commands.len());
         for binding in commands {

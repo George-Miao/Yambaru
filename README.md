@@ -194,8 +194,36 @@ A collision in any keyboard layout, including aliases or conflicts with
 protected shortcuts, rejects the entire configuration rather than overriding
 a shortcut.
 
-For example, this alternative starts foot once when the display is ready,
-launches foot on **Super + Return** release and keeps **Super + Shift + Q**
+**Named scratchpad:** add a shortcut such as **Super + N** to launch
+a terminal the first time and show or hide that same window thereafter:
+
+```toml
+[[keyboard.extra_bindings]]
+code = 49
+modifiers = ["super"]
+action = "scratchpad"
+name = "notes"
+command = ["foot", "--app-id=notes"]
+```
+
+Names are case-sensitive, with 1 to 64 ASCII letters, digits, dots,
+underscores or hyphens. Shortcuts sharing a name must use identical
+commands. Keep `stash` and `toggle-scratchpad` bound. Removing a named
+shortcut leaves the window in the pool. Closing it or returning it to
+its original layout frees the name for another launch.
+
+Use a Wayland program that opens its own window on the inherited
+`WAYLAND_SOCKET`, not a client that asks a separate server to open one.
+The first independent window on that connection becomes the scratchpad.
+This overrides initial placement rules, not privacy settings. The program
+gets no shell privileges or X11 session credentials. Repeated presses
+during startup do not start more copies. If the connection closes or no
+window maps within 30 seconds, press again to retry. Switching workspace
+or focus before the window opens leaves it stashed rather than taking
+the keyboard.
+
+**Replacing defaults:** this alternative starts foot once when the display
+is ready, launches foot on **Super + Return** release and keeps **Super + Shift + Q**
 to exit. It removes the other defaults, including navigation and **Super + L**.
 
 ```toml

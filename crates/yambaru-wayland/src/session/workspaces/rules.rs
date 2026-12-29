@@ -282,6 +282,9 @@ impl State {
     // Return true only for the ordinary map-focus path. An eligible switch
     // instead leaves restoration to the normal confirmed workspace receipt.
     pub(in crate::session) fn place_initial(&mut self, window: &Window, may_focus: bool) -> bool {
+        if self.claim_scratchpad(window, may_focus) {
+            return false;
+        }
         let lab = self.workspaces.as_ref().unwrap();
         let role = top(window);
         if lab.rules.0.is_empty()

@@ -7,7 +7,7 @@ mod focus;
 use std::collections::BTreeMap;
 use std::fmt;
 
-pub use focus::{Neighbor, Reveal, ScratchChange};
+pub use focus::{Neighbor, Reveal, ScratchChange, valid_scratchpad_name};
 
 use crate::control::{Change, ColorKey, Content, Control, GrabId, Target, View};
 use crate::geometry::{Rect, Scale};

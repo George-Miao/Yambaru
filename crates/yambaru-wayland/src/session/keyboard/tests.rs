@@ -35,6 +35,13 @@ fn profile(bindings: Vec<Binding>) -> Profile {
     }
 }
 
+fn scratchpad(name: &str, command: &[&str]) -> Action {
+    Action::Scratchpad {
+        name: name.into(),
+        command: command.iter().map(|arg| String::from(*arg)).collect(),
+    }
+}
+
 fn keys(profile: Profile) -> Keys {
     let mut keys = Keys::default();
     keys.install(profile.prepare().unwrap());
@@ -613,6 +620,7 @@ fn desktop_actions_only_fire_on_a_fresh_press_after_cooldown() {
         Action::Stash,
         Action::ToggleScratchpad,
         Action::CycleScratchpad,
+        scratchpad("notes", &["foot"]),
     ] {
         let config = |trigger| {
             let mut bindings = vec![Binding {
@@ -625,7 +633,10 @@ fn desktop_actions_only_fire_on_a_fresh_press_after_cooldown() {
             }
             if matches!(
                 action,
-                Action::Stash | Action::ToggleScratchpad | Action::CycleScratchpad
+                Action::Stash
+                    | Action::ToggleScratchpad
+                    | Action::CycleScratchpad
+                    | Action::Scratchpad { .. }
             ) {
                 bindings.push(super::shifted(12, Action::Stash));
                 bindings.push(super::shortcut(12, Action::ToggleScratchpad));
@@ -827,6 +838,11 @@ fn restore_must_survive_a_deferred_keymap_replacement() {
 #[test]
 fn scratchpads_require_both_recovery_chords_in_every_layout_but_not_cycle() {
     assert!(
+        profile(vec![super::shortcut(49, scratchpad("notes", &["foot"]))])
+            .prepare()
+            .is_err()
+    );
+    assert!(
         profile(vec![super::with_ctrl(12, Action::CycleScratchpad)])
             .prepare()
             .is_err()
@@ -853,6 +869,72 @@ fn scratchpads_require_both_recovery_chords_in_every_layout_but_not_cycle() {
         config.options.push("altwin:alt_win".into());
         assert!(config.prepare().is_err());
     }
+}
+
+#[test]
+fn named_scratchpads_require_valid_names_and_one_literal_command_per_name() {
+    let config = |action| {
+        profile(vec![
+            super::shifted(12, Action::Stash),
+            super::shortcut(12, Action::ToggleScratchpad),
+            super::shortcut(49, scratchpad("notes", &["foot", "a b"])),
+            super::shortcut(50, action),
+        ])
+    };
+    for name in ["", "a b", "a/b", "ä", &"a".repeat(65)] {
+        assert!(config(scratchpad(name, &["foot"])).prepare().is_err());
+    }
+    for command in [&[][..], &["  "], &["foot", "a\0b"]] {
+        assert!(config(scratchpad("other", command)).prepare().is_err());
+    }
+    assert!(
+        config(scratchpad("notes", &["foot", "a", "b"]))
+            .prepare()
+            .is_err()
+    );
+    for action in [
+        scratchpad("notes", &["foot", "a b"]),
+        scratchpad("Notes", &["editor"]),
+        scratchpad(&"a0_-".repeat(16), &["foot"]),
+        scratchpad(".", &["foot"]),
+    ] {
+        config(action).prepare().unwrap();
+    }
+}
+
+#[test]
+fn held_scratchpad_key_requires_a_new_desktop_press_after_rebinding() {
+    let config = |action| {
+        profile(vec![
+            super::shifted(12, Action::Stash),
+            super::shortcut(12, Action::ToggleScratchpad),
+            Binding {
+                action,
+                ..shortcut(Key::Code(49), Trigger::Press)
+            },
+        ])
+    };
+    let old = scratchpad("notes", &["foot"]);
+    let new = scratchpad("notes", &["editor"]);
+    let mut keys = keys(config(old.clone()));
+    let now = Instant::now();
+    let mods = ModifiersState::default();
+    assert_eq!(keys.press(1, 49, OPEN, mods, None, now), Route::Forward);
+    assert_eq!(keys.release(1, 49, false, OPEN, now), Route::Forward);
+    assert_eq!(
+        keys.press(1, 49, DESKTOP, mods, None, now),
+        Route::Fire(old)
+    );
+    keys.install(config(new.clone()).prepare().unwrap());
+    keys.apply(true, Masks::default());
+    assert!(!keys.accepts(1, 49, true));
+    let now = now + Duration::from_secs(5);
+    assert_eq!(keys.tick(DESKTOP, now), None);
+    assert_eq!(keys.release(1, 49, false, DESKTOP, now), Route::Consume);
+    assert_eq!(
+        keys.press(1, 49, DESKTOP, mods, None, now),
+        Route::Fire(new)
+    );
 }
 
 #[test]

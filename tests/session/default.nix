@@ -449,11 +449,39 @@ let
     action = "cycle-scratchpad";
     cooldown_ms = 100;
   };
+  notes = {
+    code = 49;
+    modifiers = [ "super" ];
+    action = "scratchpad";
+    name = "Notes_1.x-y";
+    command = [
+      "foot"
+      "--app-id=notes"
+    ];
+  };
+  alias = notes // {
+    code = 50;
+  };
+  conflict = alias // {
+    command = [ "foot" ];
+  };
   scratchpadBindings = [
     stash
     toggleScratchpad
     cycleScratchpad
+    notes
   ];
+  namedProfile = file { keyboard.extra_bindings = [ notes ]; };
+  inheritedNotes =
+    binding:
+    file {
+      include = [ "notes.toml" ];
+      keyboard.bindings = [
+        stash
+        toggleScratchpad
+        binding
+      ];
+    };
   minusCode = extraKey cycleScratchpad.action { code = 12; };
   minusSymbol = extraKey stash.action { symbol = "minus"; };
   inheritedToggle = {
@@ -873,6 +901,42 @@ in
       keyboard.extra_bindings = [ toggleScratchpad ];
     };
     assert rejected (lib.recursiveUpdate inheritedToggle { keyboard.extra_bindings = [ ]; });
+    assert lib.all (binding: rejected { keyboard.extra_bindings = [ binding ]; }) [
+      (removeAttrs notes [ "name" ])
+      (removeAttrs notes [ "command" ])
+      (notes // { name = ""; })
+      (notes // { name = "bad/name"; })
+      (notes // { name = "mémo"; })
+      (notes // { name = lib.concatStrings (lib.replicate 65 "a"); })
+      (notes // { command = [ " " ]; })
+      (notes // { action = "spawn"; })
+      (stash // { inherit (notes) name; })
+      (stash // { inherit (notes) command; })
+    ];
+    assert
+      !(rejected {
+        keyboard.bindings = scratchpadBindings;
+        keyboard.extra_bindings = [
+          alias
+          (
+            conflict
+            // {
+              code = 51;
+              name = "notes_1.x-y";
+            }
+          )
+        ];
+      });
+    assert rejected {
+      keyboard.bindings = scratchpadBindings;
+      keyboard.extra_bindings = [ conflict ];
+    };
+    assert rejected {
+      keyboard.extra_bindings = [
+        notes
+        conflict
+      ];
+    };
     assert lib.all
       (
         trigger:
@@ -1108,9 +1172,21 @@ in
       stash_path.symlink_to("${file inheritedToggle}")
       for path in (toggle_path, stash_path):
           run([*check, path], env={}, timeout=10, check=True)
+      notes_path = config.with_name("notes.toml")
+      notes_path.symlink_to("${namedProfile}")
+      assert tomllib.loads(notes_path.read_text())["keyboard"]["extra_bindings"] == [
+          {"code": 49, "modifiers": ["super"], "action": "scratchpad",
+           "name": "Notes_1.x-y", "command": ["foot", "--app-id=notes"]},
+      ]
+      run([*check, notes_path], env={}, timeout=10, check=True)
+      alias_path = config.with_name("alias.toml")
+      alias_path.symlink_to("${inheritedNotes alias}")
+      conflict_path = config.with_name("conflict.toml")
+      conflict_path.symlink_to("${inheritedNotes conflict}")
       # The offline checker deliberately reports the stage, not user input.
-      # Vary only the binding list, modifier or second layout to isolate each collision.
+      # Vary only the command, binding list, modifier or second layout to isolate each collision.
       for good, *conflicts in (
+          (alias_path, conflict_path),
           ("${remapped}", "${file { keyboard.extra_bindings = pressActions; }}"),
           ("${file { keyboard.bindings = superG; }}", "${file { keyboard.extra_bindings = superG; }}"),
           ("${file { keyboard.extra_bindings = [ simulated ]; }}", "${

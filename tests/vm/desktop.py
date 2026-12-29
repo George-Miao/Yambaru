@@ -267,6 +267,122 @@ def scratchpad(keyboard):
     print("desktop: scratchpad recovered after rejected reload and returned home")
 
 
+def named_scratchpad(keyboard):
+    before = idle_head(None, focused=True, ready=lambda: framed("startup"))
+    epoch, _, original, startup_window = inventory(before)
+    home, tail = original
+    starts = RUNTIME / "notes.starts"
+    gate = RUNTIME / "notes.gate"
+    # The same literal argv fails once, then holds the inherited connection
+    # open without mapping until the guest has delivered the other presses.
+    command = ["sh", "-ec", '''
+        cd "$XDG_RUNTIME_DIR"
+        test "$1" = 'literal $HOME *'
+        test "$WAYLAND_DISPLAY" = yambaru-0
+        test -z "${DISPLAY+x}"
+        test "$WAYLAND_SOCKET" -ge 3
+        test -S "/proc/self/fd/$WAYLAND_SOCKET"
+        echo "$$" >> notes.starts
+        if test ! -e notes.failed; then
+            touch notes.failed
+            exit 1
+        fi
+        mkfifo notes.gate
+        timeout 15 sh -ec 'read -r token < notes.gate; test "$token" = go'
+        export WAYLAND_DEBUG=client
+        exec foot --app-id=notes 2>notes.trace
+    ''', "scratchpad", "literal $HOME *"]
+    reload_profile(f'''
+[[keyboard.extra_bindings]]
+code = {e.KEY_N}
+modifiers = ["super"]
+action = "scratchpad"
+name = "notes"
+command = {json.dumps(command)}
+''')
+
+    def check(head, shown=None):
+        current, _, spaces, focused = inventory(head)
+        assert current == epoch and identity(head["workspace"]) == identity(before["workspace"])
+        if shown is None:
+            assert spaces == original and focused == startup_window
+            return
+        active, empty = spaces
+        assert active["key"] == home["key"] and empty == tail
+        placements = active["placements"]
+        assert len(placements) == 2
+        pad, = [p for p in placements if p["window"] != startup_window]
+        assert pad["home"] and pad["scratchpad"] and not pad.get("minimized")
+        assert pad.get("summoned", False) == shown
+        for flag in ("displayed", "controller", "focused"):
+            assert pad[flag] == shown, flag
+        assert focused == (pad["window"] if shown else startup_window)
+        return pad["window"]
+
+    chord(keyboard, e.KEY_N)
+    idle_head(None, focused=True, ready=(RUNTIME / "notes.failed").is_file)
+    failed, = starts.read_text().splitlines()
+    check(idle_head(None, focused=True, ready=lambda: not (Path("/proc") / failed).exists()))
+
+    def press():
+        # A still-idle snapshot alone cannot prove a chord was processed.
+        key(keyboard, e.KEY_LEFTMETA, True)
+        key(keyboard, e.KEY_N, True)
+        seat(lambda s: s["keys_down"] == 2)
+        key(keyboard, e.KEY_N, False)
+        key(keyboard, e.KEY_LEFTMETA, False)
+        idle(seat(lambda s: not s["keys_down"]))
+
+    # Reaping the process and observing the Wayland disconnect are separate.
+    deadline = monotonic() + 5
+    while not gate.is_fifo():
+        if monotonic() >= deadline:
+            raise TimeoutError("scratchpad retry after early exit")
+        press()
+    press()
+    press()
+    check(idle_head(None, focused=True))
+    first, pid = starts.read_text().splitlines()
+    assert first == failed
+    process = Path("/proc") / pid
+    assert process.stat().st_uid == 1000
+    run(["sh", "-ec", 'echo go > "$XDG_RUNTIME_DIR/notes.gate"'],
+        check=True, timeout=3, **pilot())
+    head = idle_head(before["presented_frame"], focused=True, ready=lambda: framed("notes"))
+    assert "foot" in (process / "exe").readlink().name
+    window = check(head, True)
+
+    def toggle(code, shown):
+        nonlocal head
+        # Both transitions leave a focused seat. Require a fresh enter on
+        # the expected client, not just a newer flip from a blinking cursor.
+        trace = RUNTIME / ("notes.trace" if shown else "startup.trace")
+        offset = trace.stat().st_size
+
+        def entered():
+            with trace.open("rb") as stream:
+                stream.seek(offset)
+                return re.search(rb"wl_keyboard[@#]\d+\.enter\(", stream.read())
+
+        chord(keyboard, code)
+        head = idle_head(head["presented_frame"], focused=True, ready=entered)
+        assert check(head, shown) == window and process.exists()
+
+    toggle(e.KEY_N, False)
+    reload_profile("[keyboard]\nbindings = []\n", valid=False)
+    toggle(e.KEY_N, True)
+    toggle(e.KEY_N, False)
+    toggle(e.KEY_N, True)
+    toggle(e.KEY_N, False)
+    reload_profile("")
+    toggle(e.KEY_MINUS, True)
+    chord(keyboard, e.KEY_Q)
+    assert "xdg_toplevel" in diagnostic(0, ".close()", RUNTIME / "notes.trace")
+    check(idle_head(head["presented_frame"], focused=True, ready=lambda: not process.exists()))
+    assert starts.read_text().splitlines() == [failed, pid]
+    print("desktop: named scratchpad retried, launched once and recovered via the pool")
+
+
 def close_terminal(keyboard, name, after=None):
     head = idle_head(after, focused=True, ready=lambda: framed(name))
     line, = [row for row in LAUNCHES.read_text().splitlines() if row.startswith(name + " ")]
@@ -676,6 +792,7 @@ def main():
         screenshots(keyboard)
         minimize(keyboard)
         scratchpad(keyboard)
+        named_scratchpad(keyboard)
         close_terminal(keyboard, "startup")
         origin = idle_head(None, focused=False)
         destination = exercise(keyboard, mouse, pad, origin)

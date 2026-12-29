@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use super::Desktop;
 use crate::geometry::Rect;
 use crate::{Placement, WindowId, WorkspaceId};
@@ -7,6 +9,7 @@ use crate::{Placement, WindowId, WorkspaceId};
 #[derive(Debug)]
 pub(super) struct Pad {
     pub(super) workspace: Option<WorkspaceId>,
+    name: Option<Arc<str>>,
     bounds: Rect,
 }
 
@@ -19,6 +22,17 @@ impl Desktop {
         self.windows
             .get(&id)
             .is_some_and(|window| window.pad.is_some())
+    }
+
+    /// Only a stored window owns a name. Releasing or closing it also
+    /// retires the name, even if another window reuses its slot.
+    pub fn named_scratchpad(&self, name: &str) -> Option<WindowId> {
+        self.pool.iter().copied().find(|id| {
+            self.windows[id]
+                .pad
+                .as_ref()
+                .is_some_and(|pad| pad.name.as_deref() == Some(name))
+        })
     }
 
     pub fn summoned(&self) -> Option<Placement> {
@@ -45,13 +59,20 @@ impl Desktop {
 
     pub(crate) fn stash(&mut self, id: WindowId, bounds: Rect) {
         self.dismiss();
-        let window = self.windows.get_mut(&id).expect("live keyboard owner");
+        self.store_scratchpad(id, None, bounds);
+    }
+
+    pub(crate) fn store_scratchpad(&mut self, id: WindowId, name: Option<Arc<str>>, bounds: Rect) {
+        // A late first buffer must not displace a different summoned pad.
+        let index = usize::from(self.summoned().is_some());
+        let window = self.windows.get_mut(&id).expect("live scratchpad");
         assert!(window.pad.is_none());
         window.pad = Some(Pad {
             workspace: None,
+            name,
             bounds,
         });
-        self.pool.push_front(id);
+        self.pool.insert(index, id);
     }
 
     pub(crate) fn release_scratchpad(&mut self) {
@@ -64,15 +85,17 @@ impl Desktop {
     /// Pick before dismissing. A blocked destination or cycling a single
     /// entry must not make the current pad disappear. A local hide applies
     /// even if this window last appeared here for a different reason.
-    pub(crate) fn summon(&mut self, workspace: WorkspaceId, cycle: bool) -> Option<Placement> {
+    pub(crate) fn summon(
+        &mut self,
+        workspace: WorkspaceId,
+        cycle: bool,
+        target: Option<WindowId>,
+    ) -> Option<Placement> {
         let space = self.visible_space(workspace)?;
         let skip = usize::from(cycle && self.summoned().is_some_and(|p| p.workspace == workspace));
-        let (index, &window) = self
-            .pool
-            .iter()
-            .enumerate()
-            .skip(skip)
-            .find(|&(_, &id)| !space.hides(id, &self.windows[&id]))?;
+        let (index, &window) = self.pool.iter().enumerate().skip(skip).find(|&(_, &id)| {
+            target.is_none_or(|window| window == id) && !space.hides(id, &self.windows[&id])
+        })?;
         self.dismiss();
         self.pool.rotate_left(index);
         self.windows

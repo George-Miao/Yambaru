@@ -199,8 +199,9 @@ fn scratchpads_require_stash_and_toggle_after_combining_desktop_bindings() {
     let stash = "{code=49, action='stash'}";
     let toggle = "{code=50, action='toggle-scratchpad'}";
     let cycle = "{code=51, action='cycle-scratchpad'}";
+    let named = "{code=52, action='scratchpad', name='notes', command=['foot']}";
     let base = "version=1\n[keyboard]\nlayouts=['us','ru']";
-    for binding in [stash, toggle, cycle] {
+    for binding in [stash, toggle, cycle, named] {
         let native = format!("{base}\nbindings=[{binding}]");
         let error = parse(native.as_bytes(), Policy::Native).err().unwrap();
         assert!(error.to_string().contains("requires --desktop"), "{error}");
@@ -222,6 +223,7 @@ fn scratchpads_require_stash_and_toggle_after_combining_desktop_bindings() {
         format!("bindings=[{stash}]"),
         format!("bindings=[{toggle}]"),
         format!("bindings=[]\nextra_bindings=[{cycle}]"),
+        format!("bindings=[{named}]"),
         format!("bindings=[{stash}]\nextra_bindings=[{cycle}]"),
         format!("bindings=[{cycle}, {toggle}]"),
         format!("bindings=[{stash}, {{symbol='h', action='toggle-scratchpad'}}]"),
@@ -231,6 +233,62 @@ fn scratchpads_require_stash_and_toggle_after_combining_desktop_bindings() {
         for policy in [Policy::DesktopLogin, Policy::DesktopReload] {
             assert!(parse(text.as_bytes(), policy).is_err(), "accepted {text}");
         }
+    }
+}
+
+#[test]
+fn named_scratchpad_aliases_preserve_literal_commands_across_binding_lists() {
+    let text = r#"
+        version = 1
+        [keyboard]
+        bindings = [
+            { code = 12, action = "stash" },
+            { code = 13, action = "toggle-scratchpad" },
+            { code = 49, action = "scratchpad", name = "Notes_1.x-y", command = ["foot", "", "$HOME"] },
+        ]
+        [[keyboard.extra_bindings]]
+        symbol = "n"
+        modifiers = ["super"]
+        action = "scratchpad"
+        name = "Notes_1.x-y"
+        command = ["foot", "", "$HOME"]
+    "#;
+    let file: File = toml::from_str(text).unwrap();
+    let bindings = file.keyboard.resolve(true).unwrap().bindings.unwrap();
+    assert_eq!(bindings[2].action, bindings[3].action);
+    let Action::Scratchpad { name, command } = &bindings[3].action else {
+        panic!("expected a named scratchpad");
+    };
+    assert_eq!(&**name, "Notes_1.x-y");
+    assert_eq!(&**command, ["foot", "", "$HOME"]);
+
+    let conflict = text.replacen("\"\", ", "", 1);
+    let distinct = conflict.replacen("Notes_1.x-y", "notes_1.x-y", 1);
+    for policy in [Policy::DesktopLogin, Policy::DesktopReload] {
+        parse(text.as_bytes(), policy).unwrap();
+        assert!(parse(conflict.as_bytes(), policy).is_err());
+        parse(distinct.as_bytes(), policy).unwrap();
+    }
+}
+
+#[test]
+fn named_scratchpads_require_a_name_command_and_fresh_press() {
+    for fields in [
+        "command=['foot']",
+        "name='notes'",
+        "name='bad/name'\ncommand=['foot']",
+        "name='notes'\ncommand=[]",
+        "name='notes'\ncommand=[' ']",
+        "name='notes'\ncommand=['foot']\ntrigger='release'",
+        "name='notes'\ncommand=['foot']\ntrigger='repeat'",
+    ] {
+        let text = format!(
+            "version=1\n[[keyboard.extra_bindings]]\ncode=49\naction='scratchpad'\n{fields}"
+        );
+        assert!(
+            parse(text.as_bytes(), Policy::DesktopLogin).is_err(),
+            "accepted {fields}"
+        );
     }
 }
 
@@ -408,6 +466,8 @@ fn invalid_commands_reject_the_whole_profile() {
         r#"'spawn'
 command=['foot', "a\u0000b"]"#,
         "'spawn'\ncommand=['foot']\ntrigger='repeat'",
+        "'spawn'\ncommand=['foot']\nname='notes'",
+        "'overview'\nname='notes'",
         "'close'\ntrigger='repeat'",
         "'quit'\ntrigger='repeat'",
         "'quit'\ncommand=[]",

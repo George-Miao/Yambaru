@@ -491,6 +491,150 @@ fn sticky_seeds_a_new_float_once_without_transferring_the_pin_or_another_display
     assert_eq!(scene.control().owner(window), Some(shared));
 }
 
+fn named_pad(scene: &mut Scene, output: OutputId, name: &str) -> Target {
+    let workspace = scene.desktop().active(output).unwrap();
+    let window = scene.desktop_mut().open(workspace).unwrap();
+    let area = head(output).area;
+    assert!(scene.register_scratchpad(window, name.into(), area, area.size));
+    Target {
+        output,
+        placement: Placement { window, workspace },
+    }
+}
+
+#[test]
+fn named_scratchpad_starts_hidden_and_releases_to_its_home_after_rapid_toggles() {
+    let mut scene = Scene::new(1);
+    let (output, workspace) = connect(&mut scene, "panel");
+    let pad = named_pad(&mut scene, output, "notes");
+    let window = pad.placement.window;
+    assert_eq!(scene.desktop().named_scratchpad("notes"), Some(window));
+    assert_eq!(scene.desktop().visible().next(), None);
+    assert_eq!(scene.toggle_named_scratchpad(workspace, "Notes"), None);
+    let shown = Some(ScratchChange::Shown(pad.placement));
+    assert_eq!(scene.toggle_named_scratchpad(workspace, "notes"), shown);
+    assert_eq!(
+        scene.toggle_named_scratchpad(workspace, "notes"),
+        Some(ScratchChange::Hidden)
+    );
+    scene.solve(head, mapped).unwrap();
+    assert_eq!(scene.control().view(pad), None);
+    assert_eq!(scene.toggle_scratchpad(workspace, false), shown);
+    scene.solve(head, mapped).unwrap();
+    let slot = scene.control().view(pad).unwrap().slot;
+    assert_eq!(slot.origin, Point { x: 100, y: 50 });
+    assert_eq!(slot.size, Size::new(600, 300).unwrap());
+    let from = scene.control().lifetime(pad).unwrap();
+    assert!(scene.stash(from, head(output).area, slot.size));
+    assert_eq!(scene.desktop().named_scratchpad("notes"), None);
+    assert_eq!(scene.toggle_named_scratchpad(workspace, "notes"), None);
+    assert!(!scene.desktop().has_scratchpads());
+    assert!(scene.desktop().is_visible(pad.placement));
+}
+
+#[test]
+fn late_named_scratchpads_leave_the_shown_pad_and_its_grab_alone() {
+    let mut scene = Scene::new(1);
+    let (output, workspace) = connect(&mut scene, "panel");
+    let a = named_pad(&mut scene, output, "a");
+    assert_eq!(
+        scene.toggle_named_scratchpad(workspace, "a"),
+        Some(ScratchChange::Shown(a.placement))
+    );
+    scene.focus(a.placement).unwrap();
+    scene.solve(head, mapped).unwrap();
+    let from = scene.control().lifetime(a).unwrap();
+    let grab = scene.control_mut().begin_grab(a, Grab::Pointer).unwrap();
+    let b = named_pad(&mut scene, output, "b");
+    let c = named_pad(&mut scene, output, "c");
+    assert_eq!(scene.toggle_named_scratchpad(workspace, "b"), None);
+    scene.solve(head, mapped).unwrap();
+    assert_eq!(scene.control().grab(), Some(grab));
+    assert_eq!(scene.control().lifetime(a), Some(from));
+    assert_eq!(scene.desktop().focused(workspace), Some(a.placement.window));
+    assert_eq!(scene.desktop().summoned(), Some(a.placement));
+    assert_eq!(scene.control().view(b), None);
+    assert_eq!(scene.control().view(c), None);
+    scene.control_mut().end_grab(grab);
+
+    scene.desktop_mut().hide(b.placement).unwrap();
+    assert_eq!(scene.toggle_named_scratchpad(workspace, "b"), None);
+    assert_eq!(scene.toggle_named_scratchpad(workspace, "missing"), None);
+    assert_eq!(scene.desktop().summoned(), Some(a.placement));
+    scene.desktop_mut().unhide(b.placement).unwrap();
+    assert_eq!(
+        scene.toggle_named_scratchpad(workspace, "b"),
+        Some(ScratchChange::Shown(b.placement))
+    );
+    assert!(!scene.stash(from, head(output).area, head(output).area.size));
+    scene.solve(head, mapped).unwrap();
+    assert!(scene.views(output).map(|v| v.target).eq([b]));
+    assert_eq!(
+        scene.toggle_scratchpad(workspace, true),
+        Some(ScratchChange::Shown(a.placement))
+    );
+}
+
+#[test]
+fn named_scratchpad_moves_between_active_heads_and_can_be_relaunched_after_close() {
+    let (mut scene, [peer]) = strip();
+    let output = peer.output;
+    let area = head(output).area;
+    let home = peer.placement.workspace;
+    let (dock, workspace) = connect(&mut scene, "dock");
+    let pad = named_pad(&mut scene, output, "notes");
+    let window = pad.placement.window;
+    let other = scene.desktop_mut().open(home).unwrap();
+    assert!(!scene.register_scratchpad(other, "notes".into(), area, area.size));
+    assert!(!scene.register_scratchpad(window, "mail".into(), area, area.size));
+    assert!(!scene.desktop().is_scratchpad(other));
+    let tail = *scene.desktop().list(output).unwrap().last().unwrap();
+    assert_eq!(scene.toggle_named_scratchpad(tail, "notes"), None);
+    scene.desktop_mut().set_sleeping(true);
+    assert_eq!(scene.toggle_named_scratchpad(home, "notes"), None);
+    scene.desktop_mut().set_sleeping(false);
+    assert_eq!(
+        scene.toggle_named_scratchpad(home, "notes"),
+        Some(ScratchChange::Shown(pad.placement))
+    );
+    let copy = Placement { window, workspace };
+    assert_eq!(
+        scene.toggle_named_scratchpad(workspace, "notes"),
+        Some(ScratchChange::Shown(copy))
+    );
+    assert!(!scene.desktop().is_visible(pad.placement));
+    assert_eq!(scene.desktop().list(dock).unwrap(), [workspace]);
+    scene.desktop_mut().close(window).unwrap();
+    assert_eq!(scene.desktop().named_scratchpad("notes"), None);
+    assert_eq!(scene.desktop().summoned(), None);
+    assert!(!scene.desktop().is_member(copy));
+    let retry = scene.desktop_mut().open(home).unwrap();
+    assert_eq!(retry.slot(), window.slot());
+    assert!(!scene.register_scratchpad(window, "notes".into(), area, area.size));
+    assert!(scene.register_scratchpad(retry, "notes".into(), area, area.size));
+    assert_eq!(scene.desktop().named_scratchpad("notes"), Some(retry));
+}
+
+#[test]
+fn a_named_scratchpad_survives_a_fully_reserved_work_area() {
+    let mut scene = Scene::new(1);
+    let (output, workspace) = connect(&mut scene, "panel");
+    let height = head(output).area.size.height();
+    scene.layout_mut(workspace).unwrap().reserved.top = height;
+    let pad = named_pad(&mut scene, output, "notes");
+    assert_eq!(
+        scene.toggle_named_scratchpad(workspace, "notes"),
+        Some(ScratchChange::Shown(pad.placement))
+    );
+    scene.solve(head, mapped).unwrap();
+    assert_eq!(scene.control().view(pad), None);
+    scene.layout_mut(workspace).unwrap().reserved.top = height - 40;
+    scene.solve(head, mapped).unwrap();
+    let view = scene.control().view(pad).unwrap();
+    assert_eq!(view.clip.origin.y, (height - 40) as i32);
+    assert_eq!(view.clip.size.height(), 40);
+}
+
 #[test]
 fn the_summoned_layer_suspends_its_own_fullscreen_and_survives_rapid_toggles() {
     let (mut scene, [pad, peer]) = strip();

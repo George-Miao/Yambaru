@@ -2,6 +2,7 @@ use std::time::{Duration, Instant};
 use std::{io, mem};
 
 use smithay::desktop::Window;
+use smithay::reexports::wayland_server::Resource;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::utils::Transform;
 use smithay::wayland::compositor::{send_surface_state, with_states};
@@ -9,10 +10,11 @@ use smithay::wayland::fractional_scale::with_fractional_scale;
 use smithay::wayland::shell::xdg::{SurfaceCachedState, ToplevelSurface};
 use wayland_protocols::xdg::shell::server::xdg_toplevel::State as XdgState;
 use yambaru_color::style::Style;
-use yambaru_core::control::Control;
+use yambaru_core::control::{Control, Target};
 use yambaru_core::geometry::Size;
 use yambaru_core::layout::{Expansion, Limits, Mode};
 use yambaru_core::presented::{Configures, Error, Surface};
+use yambaru_core::scene::ScratchChange;
 use yambaru_core::{OutputId, Placement, WindowId, WorkspaceId, scene};
 
 use super::super::buffer;
@@ -187,6 +189,7 @@ impl Workspaces {
 
     pub(in crate::session) fn close(&mut self, window: &Window) -> Option<WorkspaceId> {
         self.background.withdraw(key(window));
+        self.launches.take(key(window));
         self.activation.revoke(top(window).wl_surface());
         if matches!(&self.pending_focus, Some(Focus::Window(pending)) if pending == window) {
             self.pending_focus = None;
@@ -432,10 +435,23 @@ impl Workspaces {
             let top = top(&client.window);
             let parent = top.parent();
             if parent.is_some() {
+                self.launches.take(key);
                 client.initial = None;
             }
             match (&mut client.role, parent) {
                 (Role::Attached(_, history), None) => {
+                    // Disconnection can precede the destruction callback by
+                    // one dispatch. Do not open a home for a dead root.
+                    let Some(peer) = top.wl_surface().client() else {
+                        continue;
+                    };
+                    // A startup handshake is not a window. Give the client
+                    // its initial configure without consuming the empty tail
+                    // or moving the incumbent's tiled insertion point.
+                    if self.launches.pending(&peer).is_some() {
+                        client.respond |= !top.is_initial_configure_sent();
+                        continue;
+                    }
                     let desktop = self.scene.desktop_mut();
                     // An app launch does not reserve a destination. Choose
                     // from the live presentations when membership is formed.
@@ -469,11 +485,46 @@ impl Workspaces {
                         // there is a real workspace to own the membership.
                         continue;
                     };
+                    let arrival = self.launches.take(key);
+                    let origin =
+                        arrival
+                            .as_ref()
+                            .and_then(|(_, origin)| *origin)
+                            .filter(|origin| {
+                                origin.revision == self.focus_revision
+                                    && desktop.active(origin.output) == Some(origin.workspace)
+                            });
+                    let workspace = origin.map_or(workspace, |origin| origin.workspace);
                     let window = desktop.open(workspace).map_err(io::Error::other)?;
                     self.members.insert(window, key);
                     client.role =
                         Role::Member(window, mem::take(history).into_surface(window, LAYOUT_WAIT));
-                    if client.registered == self.focus_revision
+                    if let Some((name, _)) = arrival {
+                        let output = desktop.output(workspace).expect("live launch workspace");
+                        let area = self
+                            .heads
+                            .values()
+                            .find(|(id, _)| *id == output)
+                            .expect("live head")
+                            .1
+                            .area;
+                        assert!(self.scene.register_scratchpad(
+                            window,
+                            name.clone(),
+                            area,
+                            client.committed_size()
+                        ));
+                        if origin.is_some()
+                            && self.pending_focus.is_none()
+                            && self.follow.is_none()
+                            && self.reveal.is_none()
+                            && !self.navigation.active()
+                            && let Some(ScratchChange::Shown(placement)) =
+                                self.scene.toggle_named_scratchpad(workspace, &name)
+                        {
+                            self.follow = Some(Target { output, placement });
+                        }
+                    } else if client.registered == self.focus_revision
                         && self.scene.control().grab().is_none()
                         && !self.navigation.active()
                         && self.pending_focus.is_none()

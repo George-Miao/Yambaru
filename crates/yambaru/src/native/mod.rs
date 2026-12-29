@@ -330,9 +330,7 @@ pub(super) async fn run(
                         .keyboard
                         .as_ref()
                         .is_some_and(|keys| !keys.can_recover_scratchpad())
-                        && session
-                            .workspace_scene()
-                            .is_some_and(|scene| scene.desktop().has_scratchpads())
+                        && session.has_scratchpads()
                     {
                         return Err(io::Error::other(
                             "release scratchpads before removing their shortcuts",
@@ -422,6 +420,15 @@ pub(super) async fn run(
                 for request in requests {
                     match request {
                         Request::Spawn(command) => launcher.spawn(command),
+                        Request::Scratchpad { name, command } => {
+                            match session.borrow_mut().open_scratchpad(&name) {
+                                Ok(Some(peer)) => launcher.scratchpad(command, peer),
+                                Ok(None) => (),
+                                Err(error) => {
+                                    eprintln!("yambaru: scratchpad launch failed: {error}")
+                                }
+                            }
+                        }
                         Request::Quit => return Ok(()),
                     }
                 }

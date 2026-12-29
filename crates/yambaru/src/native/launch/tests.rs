@@ -1,6 +1,6 @@
 use std::fs::{self, File, Permissions};
-use std::io::Read;
-use std::os::fd::AsRawFd;
+use std::io::{Read, Write};
+use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -34,8 +34,31 @@ const CASE: [&str; 4] = [
 const CLIENT: &str = "desktop-probe";
 const LITERAL: &str = "a b; '$HOME' *";
 const COMPATIBLE: &str = "compatibility enabled";
+const SCRATCHPAD: &str = "scratchpad '$HOME'";
 const SIGNALS: [Signal; 4] = [SIGTERM, SIGINT, SIGUSR1, SIGHUP];
 const DEADLINE: Duration = Duration::from_secs(5);
+
+fn expect_eof(mut socket: UnixStream, expected: &[u8]) {
+    socket.set_nonblocking(true).unwrap();
+    let mut bytes = Vec::new();
+    socket.read_to_end(&mut bytes).unwrap();
+    assert_eq!(bytes, expected);
+}
+
+#[test]
+fn scratchpad_rejection_closes_peer_at_desktop_capacity() {
+    yambaru::Driver::Polling.runtime().unwrap().block_on(async {
+        // Fill admission without yielding to any exec worker.
+        let launcher = Launcher::new("desk-1", None);
+        let empty: Arc<[String]> = [].into();
+        for _ in 0..CAPACITY {
+            launcher.spawn(empty.clone());
+        }
+        let (socket, peer) = UnixStream::pair().unwrap();
+        launcher.scratchpad(empty, peer);
+        expect_eof(socket, &[]);
+    });
+}
 
 // Re-exec the test binary privately as both the compositor and its client.
 // Never change signal dispositions, environment or fd flags in the test runner.
@@ -74,6 +97,7 @@ fn desktop_process() {
         .env("DISPLAY", "old")
         .env("XAUTHORITY", "old")
         .env("XAUTHLOCALHOSTNAME", "old")
+        .env("XLOCAL", "old")
         .env("XDG_SESSION_TYPE", "tty")
         .env("XDG_CURRENT_DESKTOP", "old");
     if let Some(path) = env::var_os("LD_LIBRARY_PATH") {
@@ -118,6 +142,7 @@ fn compositor(dir: &Path) {
             .unwrap();
         let bridge = xwayland::fixture(base.path()).unwrap();
         exercise(dir, Some(&bridge), COMPATIBLE).await;
+        exercise(dir, Some(&bridge), SCRATCHPAD).await;
         bridge.settle().await.unwrap();
         for name in ["DISPLAY", "XAUTHORITY", "XAUTHLOCALHOSTNAME"] {
             assert!(env::var_os(name).unwrap() == "old");
@@ -134,21 +159,37 @@ async fn exercise(dir: &Path, bridge: Option<&Xwayland>, argument: &str) {
     let listener = PollFd::new(listener).unwrap();
     let launcher = Launcher::new("desk-1", bridge);
     let clients = launcher.clients.clone();
-    launcher.spawn([dir.join("missing").display().to_string()].into());
-    launcher.spawn(
-        [CLIENT]
-            .into_iter()
-            .chain(CASE)
-            .chain(["--skip", argument])
-            .map(str::to_owned)
-            .collect(),
-    );
+    let missing = [dir.join("missing").display().to_string()].into();
+    let argv = [CLIENT]
+        .into_iter()
+        .chain(CASE)
+        .chain(["--skip", argument])
+        .map(str::to_owned)
+        .collect();
+    let sockets = if argument == SCRATCHPAD {
+        let (failure, invalid) = UnixStream::pair().unwrap();
+        let (socket, peer) = UnixStream::pair().unwrap();
+        launcher.scratchpad(missing, invalid);
+        launcher.scratchpad(argv, peer);
+        Some((failure, socket))
+    } else {
+        launcher.spawn(missing);
+        launcher.spawn(argv);
+        None
+    };
     timeout(DEADLINE, async {
         // Settlement must not wait on the live client. Only after it
         // completes do we release the client and await its own reaper.
         launcher.settle().await;
         listener.read_ready().await.unwrap();
-        drop(listener.accept().unwrap());
+        let barrier = listener.accept().unwrap();
+        if let Some((failure, socket)) = sockets {
+            // The probe closed its Wayland connection before reaching the
+            // barrier. Neither the worker nor the reaper may keep it alive.
+            expect_eof(failure, &[]);
+            expect_eof(socket, SCRATCHPAD.as_bytes());
+        }
+        drop(barrier);
         for task in clients.take() {
             task.await.unwrap();
         }
@@ -173,7 +214,7 @@ fn client(dir: &Path) {
         assert!(env::var("DISPLAY").unwrap().starts_with(':'));
         assert!(Path::new(&env::var_os("XAUTHORITY").unwrap()).is_absolute());
     } else {
-        assert_eq!(argument, LITERAL);
+        assert!(argument == LITERAL || argument == SCRATCHPAD);
         assert!(env::var_os("DISPLAY").is_none());
         assert!(env::var_os("XAUTHORITY").is_none());
     }
@@ -182,19 +223,31 @@ fn client(dir: &Path) {
     assert_eq!(env::var("XDG_CURRENT_DESKTOP").unwrap(), "Yambaru");
     assert_eq!(env::var("XDG_SESSION_DESKTOP").unwrap(), "yambaru");
     assert_eq!(PathBuf::from(env::var_os("XDG_RUNTIME_DIR").unwrap()), dir);
-    for name in ["XAUTHLOCALHOSTNAME", "WAYLAND_SOCKET"] {
-        assert!(env::var_os(name).is_none());
+    assert!(env::var_os("XAUTHLOCALHOSTNAME").is_none());
+    let entries = fs::read_dir("/proc/self/fd").unwrap();
+    let mut sockets = entries.filter_map(|fd| {
+        let fd = fd.unwrap();
+        fs::read_link(fd.path())
+            .ok()?
+            .as_os_str()
+            .as_encoded_bytes()
+            .starts_with(b"socket:[")
+            .then(|| fd.file_name())
+    });
+    if argument == SCRATCHPAD {
+        assert!(env::var_os("XLOCAL").is_none());
+        let fd = env::var_os("WAYLAND_SOCKET").unwrap();
+        assert_eq!(sockets.next().as_ref(), Some(&fd));
+        let fd = fd.to_str().unwrap().parse::<i32>().unwrap();
+        assert!(fd >= 3);
+        // SAFETY: This isolated probe owns the socket inherited at exec.
+        // Its descriptor was verified open above.
+        let mut peer = unsafe { UnixStream::from_raw_fd(fd) };
+        peer.write_all(SCRATCHPAD.as_bytes()).unwrap();
+    } else {
+        assert!(env::var_os("WAYLAND_SOCKET").is_none());
     }
-    for fd in fs::read_dir("/proc/self/fd").unwrap() {
-        if let Ok(target) = fs::read_link(fd.unwrap().path()) {
-            assert!(
-                !target
-                    .as_os_str()
-                    .as_encoded_bytes()
-                    .starts_with(b"socket:[")
-            );
-        }
-    }
+    assert!(sockets.next().is_none());
     assert_eq!(getsid(None).unwrap(), getpid());
     for fd in 0..3 {
         assert_eq!(

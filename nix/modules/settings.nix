@@ -186,6 +186,7 @@ let
         "minimize"
         "restore-minimized"
         "stash"
+        "scratchpad"
         "toggle-scratchpad"
         "cycle-scratchpad"
         "previous-workspace"
@@ -203,7 +204,8 @@ let
       ];
       description = "Desktop action to perform.";
     };
-    command = optional argv "Argument vector required for spawn and forbidden otherwise.";
+    name = optional (types.strMatching "[a-zA-Z0-9._-]{1,64}") "Case-sensitive name required only for scratchpad. Bindings with the same name must use identical commands.";
+    command = optional argv "Argument vector required for spawn and scratchpad and forbidden otherwise.";
   };
   xkbName = types.strMatching "[a-zA-Z0-9_-]+";
   keyboard = table {
@@ -280,8 +282,11 @@ let
       (b ? code) != (b ? symbol)
     ) "Yambaru bindings require exactly one of code or symbol.";
     assert lib.assertMsg (
-      (b.action == "spawn") == (b ? command)
-    ) "Yambaru bindings must set command if and only if the action is spawn.";
+      (b.action == "scratchpad") == (b ? name)
+    ) "Yambaru bindings must set name if and only if the action is scratchpad.";
+    assert lib.assertMsg (
+      (b.action == "spawn" || b.action == "scratchpad") == (b ? command)
+    ) "Yambaru bindings must set command if and only if the action is spawn or scratchpad.";
     assert lib.assertMsg (lib.allUnique (b.modifiers or [ ])) "Duplicate Yambaru shortcut modifier.";
     assert lib.assertMsg (
       !(lib.elem b.action [
@@ -305,6 +310,7 @@ let
         "minimize"
         "restore-minimized"
         "stash"
+        "scratchpad"
         "toggle-scratchpad"
         "cycle-scratchpad"
         "screenshot"
@@ -335,6 +341,7 @@ let
       shortcuts = (keys.bindings or [ ]) ++ (keys.extra_bindings or [ ]);
       hasAction = action: lib.any (binding: binding.action == action) shortcuts;
       stash = hasAction "stash";
+      scratchpads = lib.groupBy (b: b.name) (lib.filter (b: b.action == "scratchpad") shortcuts);
       toggleScratchpad = hasAction "toggle-scratchpad";
       # Defaults supply the recovery shortcuts. Either list can inherit one
       # from an include. The compositor checks reachability after merging.
@@ -369,6 +376,10 @@ let
         variants == [ ] || builtins.length variants == builtins.length layouts
     ) "Yambaru keyboard variants must align with layouts.";
     assert lib.all checkBinding shortcuts;
+    assert lib.assertMsg (lib.all
+      (aliases: lib.all (b: b.command == (builtins.head aliases).command) aliases)
+      (builtins.attrValues scratchpads)
+    ) "Yambaru scratchpad bindings with the same name must use identical commands.";
     assert lib.assertMsg (
       !replaced || !(settings.desktop.screencast or false) || hasAction "stop-sharing"
     ) "Yambaru monitor sharing requires a stop-sharing shortcut when replacing the default bindings.";
@@ -379,7 +390,7 @@ let
       (
         !replaced
         || (stash && toggleScratchpad)
-        || !(stash || toggleScratchpad || hasAction "cycle-scratchpad")
+        || !(stash || toggleScratchpad || hasAction "cycle-scratchpad" || scratchpads != { })
       )
       "Yambaru scratchpads require stash and toggle-scratchpad shortcuts when replacing the default bindings.";
     settings;

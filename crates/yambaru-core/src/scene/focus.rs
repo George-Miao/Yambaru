@@ -1,8 +1,9 @@
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use super::{Client, Output, Scene};
 use crate::control::{Lifetime, Role, Target};
-use crate::geometry::{Rect, Size};
+use crate::geometry::{Point, Rect, Size};
 use crate::layout::{CoordinateOverflow, Direction};
 use crate::{Placement, WindowId, WorkspaceId};
 
@@ -12,6 +13,14 @@ use crate::{Placement, WindowId, WorkspaceId};
 pub enum Neighbor {
     Visible(Target),
     Reveal(Reveal),
+}
+
+/// A stable shortcut key, not an application identity or a path.
+pub fn valid_scratchpad_name(name: &str) -> bool {
+    (1..=64).contains(&name.len())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -87,12 +96,66 @@ impl Scene {
         true
     }
 
+    /// Store a newly opened window on its first buffer. This is not a seat
+    /// command: even a late arrival leaves the current selection and focus
+    /// alone. A separate toggle can summon it if the launch is still current.
+    pub fn register_scratchpad(
+        &mut self,
+        window: WindowId,
+        name: Arc<str>,
+        area: Rect,
+        committed: Size,
+    ) -> bool {
+        let Some(workspace) = self.desktop.home(window) else {
+            return false;
+        };
+        if !valid_scratchpad_name(&name)
+            || self.desktop.is_scratchpad(window)
+            || !self.desktop.allows(Placement { window, workspace })
+            || self.desktop.named_scratchpad(&name).is_some()
+        {
+            return false;
+        }
+        // A fully reserved output has no center yet. Hold the committed
+        // request at the work origin for the usual float clamp on projection.
+        let bounds = self
+            .layout_mut(workspace)
+            .expect("live home")
+            .float_request(window, area, committed)
+            .unwrap_or(Rect {
+                origin: Point::default(),
+                size: committed,
+            });
+        self.desktop.store_scratchpad(window, Some(name), bounds);
+        true
+    }
+
+    /// Toggle only this name. A missing or locally suppressed pad cannot
+    /// hide another one or substitute a different window from the pool.
+    pub fn toggle_named_scratchpad(
+        &mut self,
+        workspace: WorkspaceId,
+        name: &str,
+    ) -> Option<ScratchChange> {
+        let window = self.desktop.named_scratchpad(name)?;
+        self.change_scratchpad(workspace, false, Some(window))
+    }
+
     /// A selection proposes a target, not an input grant. The caller must
     /// resolve the placement after solve and wait for a successful flip.
     pub fn toggle_scratchpad(
         &mut self,
         workspace: WorkspaceId,
         cycle: bool,
+    ) -> Option<ScratchChange> {
+        self.change_scratchpad(workspace, cycle, None)
+    }
+
+    fn change_scratchpad(
+        &mut self,
+        workspace: WorkspaceId,
+        cycle: bool,
+        target: Option<WindowId>,
     ) -> Option<ScratchChange> {
         if self.control.grab().is_some()
             || self.desktop.sleeping()
@@ -101,15 +164,13 @@ impl Scene {
             return None;
         }
         let change = if !cycle
-            && self
-                .desktop
-                .summoned()
-                .is_some_and(|p| p.workspace == workspace)
-        {
+            && self.desktop.summoned().is_some_and(|p| {
+                p.workspace == workspace && target.is_none_or(|window| window == p.window)
+            }) {
             self.desktop.dismiss();
             ScratchChange::Hidden
         } else {
-            ScratchChange::Shown(self.desktop.summon(workspace, cycle)?)
+            ScratchChange::Shown(self.desktop.summon(workspace, cycle, target)?)
         };
         self.control.command();
         Some(change)

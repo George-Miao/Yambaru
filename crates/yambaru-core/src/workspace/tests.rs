@@ -149,12 +149,12 @@ fn summoning_preserves_shared_join_order_local_hides_and_the_empty_tail() {
     d.stash(b, request(42));
     d.stash(a, request(15));
     assert_eq!(d.visible().next(), None);
-    assert_eq!(d.summon(other, false), Some(at(b, other)));
+    assert_eq!(d.summon(other, false, None), Some(at(b, other)));
     assert_eq!(d.visible().collect::<Vec<_>>(), [at(b, other)]);
-    assert_eq!(d.summon(other, true), None);
+    assert_eq!(d.summon(other, true, None), None);
     assert_eq!(d.summoned(), Some(at(b, other)));
     d.unhide(copy).unwrap();
-    assert_eq!(d.summon(other, true), Some(copy));
+    assert_eq!(d.summon(other, true, None), Some(copy));
     assert_eq!(d.members(other).collect::<Vec<_>>(), [a]);
     assert_eq!(d.joined(copy), joined);
     assert_eq!(d.home(a), Some(home));
@@ -162,26 +162,26 @@ fn summoning_preserves_shared_join_order_local_hides_and_the_empty_tail() {
     d.set_minimized(a, true).unwrap();
     assert!(!d.is_minimized(a));
     assert_eq!(d.summoned(), None);
-    assert_eq!(d.summon(home, false), Some(at(a, home)));
+    assert_eq!(d.summon(home, false, None), Some(at(a, home)));
     let next = tail(&d, head);
     d.activate(head, next).unwrap();
     assert_eq!(d.summoned(), None);
-    assert_eq!(d.summon(next, false), Some(at(a, next)));
+    assert_eq!(d.summon(next, false, None), Some(at(a, next)));
     assert_eq!(d.list(head).unwrap(), [home, next]);
     d.release_scratchpad();
     assert_eq!(d.joined(copy), joined);
     assert_eq!(d.visible().collect::<Vec<_>>(), [copy]);
     assert!(d.tags(a).eq(["mail"]));
     assert!(!d.is_member(at(a, next)));
-    assert_eq!(d.summon(other, true), Some(at(b, other)));
+    assert_eq!(d.summon(other, true, None), Some(at(b, other)));
     d.disconnect(dock).unwrap();
     assert_eq!(d.summoned(), None);
-    assert_eq!(d.summon(next, false), Some(at(b, next)));
+    assert_eq!(d.summon(next, false, None), Some(at(b, next)));
     d.close(b).unwrap();
     let replacement = d.open(home).unwrap();
     assert!(!d.has_scratchpads());
     assert!(!d.is_scratchpad(replacement));
-    assert_eq!(d.summon(next, false), None);
+    assert_eq!(d.summon(next, false, None), None);
 }
 
 #[test]

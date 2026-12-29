@@ -115,6 +115,10 @@ pub enum Action {
     Stash,
     ToggleScratchpad,
     CycleScratchpad,
+    Scratchpad {
+        name: Arc<str>,
+        command: Arc<[String]>,
+    },
     PreviousWorkspace,
     NextWorkspace,
     MoveToPreviousWorkspace,
@@ -134,6 +138,10 @@ pub enum Action {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Request {
     Spawn(Arc<[String]>),
+    Scratchpad {
+        name: Arc<str>,
+        command: Arc<[String]>,
+    },
     Quit,
 }
 

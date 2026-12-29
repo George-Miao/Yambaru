@@ -505,7 +505,7 @@ impl State {
         }
     }
 
-    fn toggle_scratchpad(&mut self, cycle: bool) {
+    fn toggle_scratchpad(&mut self, action: Shortcut) {
         let Some(output) = self.shortcut_output() else {
             return;
         };
@@ -522,7 +522,20 @@ impl State {
         {
             return;
         }
-        match lab.scene.toggle_scratchpad(workspace, cycle) {
+        let change = match action {
+            Shortcut::Scratchpad { name, command } => {
+                let change = lab.scene.toggle_named_scratchpad(workspace, &name);
+                if change.is_none() && lab.scene.desktop().named_scratchpad(&name).is_none() {
+                    self.launch_scratchpad(name, command, output, workspace);
+                    return;
+                }
+                change
+            }
+            Shortcut::ToggleScratchpad => lab.scene.toggle_scratchpad(workspace, false),
+            Shortcut::CycleScratchpad => lab.scene.toggle_scratchpad(workspace, true),
+            _ => unreachable!("scratchpad action"),
+        };
+        match change {
             Some(ScratchChange::Hidden) => self.schedule_workspace_focus(workspace),
             Some(ScratchChange::Shown(placement)) => {
                 lab.follow = Some(Target { output, placement });
@@ -708,8 +721,9 @@ impl State {
             | Shortcut::ToggleAlwaysOnTop
             | Shortcut::ToggleSticky
             | Shortcut::Stash) => self.toggle_layer(action),
-            Shortcut::ToggleScratchpad => self.toggle_scratchpad(false),
-            Shortcut::CycleScratchpad => self.toggle_scratchpad(true),
+            action @ (Shortcut::ToggleScratchpad
+            | Shortcut::CycleScratchpad
+            | Shortcut::Scratchpad { .. }) => self.toggle_scratchpad(action),
             Shortcut::ToggleMaximized => self.toggle_expansion(Expansion::Maximized),
             Shortcut::ToggleFullscreen => self.toggle_expansion(Expansion::Fullscreen),
             Shortcut::ToggleSimulatedFullscreen => self.toggle_simulated_fullscreen(),
