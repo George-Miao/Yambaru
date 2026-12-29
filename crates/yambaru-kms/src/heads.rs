@@ -13,6 +13,7 @@ use crate::card::{self, Card, Nodes};
 use crate::display::Change;
 use crate::modeset::Route;
 use crate::scanout::{PresentError, Scanout};
+use crate::timing::Preferences;
 use crate::{Encoding, Event, OutputId};
 
 /// One open file description, hence one kernel event queue, across all
@@ -32,6 +33,7 @@ impl Heads {
         card: Rc<Card>,
         driver: String,
         nodes: Nodes,
+        timings: Preferences<'_>,
         events: &mut Vec<Event>,
     ) -> io::Result<Option<Self>> {
         let mut heads = Self {
@@ -43,7 +45,7 @@ impl Heads {
             driver,
             cookie: 0,
         };
-        heads.refresh(Change::Probe, events)?;
+        heads.refresh(Change::Probe, timings, events)?;
         Ok((!heads.active.is_empty()).then_some(heads))
     }
 
@@ -57,7 +59,12 @@ impl Heads {
     /// One anonymous hotplug can be attributed to a visible topology
     /// change. Multiple anonymous notifications have no reliable mapping
     /// to the final snapshot, even when a different head disappeared.
-    pub fn refresh(&mut self, change: Change, events: &mut Vec<Event>) -> io::Result<()> {
+    pub fn refresh(
+        &mut self,
+        change: Change,
+        timings: Preferences<'_>,
+        events: &mut Vec<Event>,
+    ) -> io::Result<()> {
         if self.card.detached()? {
             return Err(Errno::NODEV.into());
         }
@@ -66,7 +73,7 @@ impl Heads {
         let mut unsupported = Vec::new();
         let mut failure = None;
         for &handle in resources.connectors() {
-            match self.card.link(&self.driver, handle) {
+            match self.card.link(&self.driver, handle, timings) {
                 Ok(Some(link)) => links.push(link),
                 Ok(None) => {}
                 Err(e) if card::gone(&e) => {}
@@ -85,9 +92,16 @@ impl Heads {
             |head: &Scanout| !head.lost && links.iter().any(|link| head.link.matches(link));
         let ambiguous = change == Change::Ambiguous
             || (hotplug && self.active.len() == links.len() && self.active.iter().all(unchanged));
+        // Roll back a failed first flip only for the same monitor and
+        // candidates. A replacement gets its own attempt.
+        let mut rollback = Vec::new();
         self.active.retain(|head| {
-            if !ambiguous && unchanged(head) {
-                return true;
+            if unchanged(head) {
+                if head.needs_rollback() {
+                    rollback.push(head.link.connector.handle());
+                } else if !ambiguous {
+                    return true;
+                }
             }
             events.push(Event::Removed(head.id()));
             false
@@ -118,7 +132,8 @@ impl Heads {
                 });
                 continue;
             }
-            match Scanout::start(self.card.clone(), link, &routes) {
+            let restore = rollback.contains(&link.connector.handle());
+            match Scanout::start(self.card.clone(), link, &routes, restore) {
                 Ok(head) => {
                     events.push(Event::Added(head.output(&self.nodes)));
                     self.active.push(head);
@@ -172,12 +187,14 @@ impl Heads {
         }
     }
 
-    pub fn lost(&self) -> bool {
-        self.active.iter().any(|head| head.lost)
+    pub fn needs_probe(&self) -> bool {
+        self.active
+            .iter()
+            .any(|head| head.lost || head.needs_rollback())
     }
 
     pub fn poll_ready(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        if self.lost() {
+        if self.needs_probe() {
             return Poll::Ready(Ok(()));
         }
         // A retired CRTC can still have a completion queued on this fd

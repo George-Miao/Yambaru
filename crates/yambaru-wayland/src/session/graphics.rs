@@ -3,7 +3,7 @@ use std::io;
 
 use yambaru_color::Target;
 use yambaru_core::geometry::Scale;
-use yambaru_kms::SignalPolicy;
+use yambaru_kms::{SignalPolicy, VideoMode};
 use yambaru_render::effects::{Program, WindowProgram};
 
 use super::{AppearanceRules, Background, SceneProfile, Session, State};
@@ -12,6 +12,8 @@ use super::{AppearanceRules, Background, SceneProfile, Session, State};
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct OutputConfig {
     pub mode: SignalPolicy,
+    /// Exact advertised timing to try before the connector's normal mode.
+    pub timing: Option<VideoMode>,
     pub white_nits: u16,
     /// Physical pixels per logical pixel. Only the desktop permits a value
     /// other than 1×.
@@ -33,6 +35,7 @@ impl Default for OutputConfig {
     fn default() -> Self {
         Self {
             mode: SignalPolicy::Sdr,
+            timing: None,
             white_nits: Target::SDR.white(),
             scale: Scale::new(120).unwrap(),
         }
@@ -134,6 +137,12 @@ impl Session {
         }
         for output in config.outputs.values() {
             OutputConfig::scale_120(output.scale.units())?;
+            if !desktop && output.timing.is_some() {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "output timing requires the native desktop",
+                ));
+            }
             if !desktop && output.scale.units() != 120 {
                 return Err(io::Error::new(
                     io::ErrorKind::Unsupported,

@@ -17,7 +17,7 @@ use smithay::{
 };
 use yambaru_color::Target as Destination;
 use yambaru_core::geometry::Scale;
-use yambaru_kms::{Display, Encoding, Event, OutputId, SignalFailure, SignalPolicy, SignalState};
+use yambaru_kms::{Display, Encoding, Event, OutputId, SignalFailure, SignalPolicy, SignalState, TimingFallback};
 use yambaru_render::{DrmNode, Frame, Renderer};
 
 use super::{GrabOwner, Session, State, WorkspaceStatus, gpu::Pipeline, keyboard, presentation::Stamp, server};
@@ -38,6 +38,7 @@ pub struct NativeOutput<'a> {
     pub width: i32,
     pub height: i32,
     pub refresh_mhz: u32,
+    pub timing_fallback: Option<TimingFallback>,
     pub scale: f64,
     pub signal: SignalState,
     pub white_nits: u16,
@@ -77,6 +78,7 @@ impl NativeStatus<'_> {
             width: screen.mode.width,
             height: screen.mode.height,
             refresh_mhz: screen.mode.refresh_mhz,
+            timing_fallback: screen.mode.timing_fallback,
             scale: screen.head.current_scale().fractional_scale(),
             presented_frame: screen.presented,
             workspace: self.state.workspace_status(screen.mode.id.get() as usize),
@@ -350,7 +352,10 @@ impl Native {
     ) -> io::Result<()> {
         self.started = true;
         let mut topology = false;
-        for event in self.display.dispatch()? {
+        for event in self
+            .display
+            .dispatch(|name| state.graphics.outputs.get(name)?.timing)?
+        {
             match event {
                 Event::Enabled => self.seat = Activation::Enabling,
                 Event::Disabled => {

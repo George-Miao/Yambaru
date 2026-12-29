@@ -4,13 +4,16 @@ use std::rc::Rc;
 
 use drm::buffer::{Buffer, DrmFourcc};
 use drm::control::dumbbuffer::DumbBuffer;
-use drm::control::{Device, PageFlipEvent, crtc, framebuffer, from_u32};
+use drm::control::{Device, Mode, PageFlipEvent, crtc, framebuffer, from_u32};
 
-use crate::card::{Card, Link, Nodes, refresh};
+use crate::card::{Card, Link, Nodes};
 use crate::modeset::{Modeset, Route};
 use crate::signal::Signal;
 use crate::stamp::Counter;
-use crate::{Encoding, Event, Output, OutputId, SignalFailure, SignalPolicy, SignalState};
+use crate::timing::refresh;
+use crate::{
+    Encoding, Event, Output, OutputId, SignalFailure, SignalPolicy, SignalState, TimingFallback,
+};
 
 #[cfg(test)]
 mod transaction;
@@ -173,6 +176,8 @@ impl Flips {
 pub(super) struct Scanout {
     pub lost: bool,
     modeset: Modeset,
+    mode: Mode,
+    timing_fallback: Option<TimingFallback>,
     buffers: Buffers<Surface>,
     signal: Signal,
     flips: Flips,
@@ -181,20 +186,24 @@ pub(super) struct Scanout {
 }
 
 impl Scanout {
-    pub fn start(card: Rc<Card>, link: Link, routes: &[Route]) -> io::Result<Self> {
-        let (width, height) = link.mode.size();
-        let size = (u32::from(width), u32::from(height));
-        let mut front = Surface::new(card.clone(), size, DrmFourcc::Xrgb8888)?;
-        let back = Surface::new(card.clone(), size, DrmFourcc::Xrgb8888)?;
-        card.map_dumb_buffer(&mut front.buffer)?.fill(0);
-        let mut modeset = Err(io::Error::from(io::ErrorKind::Unsupported));
-        for &route in routes {
-            modeset = Modeset::enable(&card, route, &link, front.fb);
-            if modeset.is_ok() {
-                break;
-            }
-        }
-        let modeset = modeset?;
+    pub fn start(card: Rc<Card>, link: Link, routes: &[Route], rollback: bool) -> io::Result<Self> {
+        let ((modeset, front, back), mode, timing_fallback) =
+            link.timings.start(rollback, |mode| {
+                let (width, height) = mode.size();
+                let size = (u32::from(width), u32::from(height));
+                let mut front = Surface::new(card.clone(), size, DrmFourcc::Xrgb8888)?;
+                let back = Surface::new(card.clone(), size, DrmFourcc::Xrgb8888)?;
+                card.map_dumb_buffer(&mut front.buffer)?.fill(0);
+                let mut error = io::Error::from(io::ErrorKind::Unsupported);
+                for &route in routes {
+                    match Modeset::enable(&card, route, &link, mode, front.fb) {
+                        Ok(modeset) => return Ok((modeset, front, back)),
+                        Err(e) if card.lost(&e) => return Err(e),
+                        Err(e) => error = e,
+                    }
+                }
+                Err(error)
+            })?;
         let flips = Flips {
             id: OutputId::next(),
             crtc: modeset.route.crtc,
@@ -205,6 +214,8 @@ impl Scanout {
         Ok(Self {
             lost: false,
             modeset,
+            mode,
+            timing_fallback,
             buffers: Buffers {
                 sdr: [front, back],
                 hdr: None,
@@ -224,8 +235,13 @@ impl Scanout {
         self.modeset.route
     }
 
+    pub fn needs_rollback(&self) -> bool {
+        self.signal.state.failure == Some(SignalFailure::Restore)
+            && self.link.timings.custom(self.mode)
+    }
+
     pub fn output(&self, nodes: &Nodes) -> Output {
-        let (width, height) = self.link.mode.size();
+        let (width, height) = self.mode.size();
         Output {
             id: self.id(),
             driver: self.link.driver.clone(),
@@ -235,7 +251,8 @@ impl Scanout {
             edid: self.link.edid.clone(),
             width: width.into(),
             height: height.into(),
-            refresh_mhz: refresh(self.link.mode),
+            refresh_mhz: refresh(self.mode),
+            timing_fallback: self.timing_fallback,
         }
     }
 
@@ -284,7 +301,7 @@ impl Scanout {
         }
         let result = self.flips.submit(id, frame, |back| {
             let surface = self.buffers.back(back, encoding, |format| {
-                let (width, height) = self.link.mode.size();
+                let (width, height) = self.mode.size();
                 Surface::new(self.card.clone(), (width.into(), height.into()), format)
                     .map_err(PresentError::Device)
             })?;
@@ -304,7 +321,10 @@ impl Scanout {
             *next_cookie = cookie;
             Ok(cookie)
         });
-        submitted(&mut self.signal, result, |error| self.card.lost(error))
+        let trial = self.signal.state.presented.is_none() && self.link.timings.custom(self.mode);
+        submitted(&mut self.signal, result, trial, |error| {
+            self.card.lost(error)
+        })
     }
 
     pub fn complete(&mut self, cookie: u64, flip: PageFlipEvent) -> Option<Event> {
@@ -323,6 +343,7 @@ impl Scanout {
 fn submitted(
     signal: &mut Signal,
     result: Result<bool, PresentError>,
+    trial: bool,
     lost: impl FnOnce(&io::Error) -> bool,
 ) -> Result<bool, PresentError> {
     let (failure, error) = match result {
@@ -330,7 +351,7 @@ fn submitted(
         Err(PresentError::Device(error)) => (SignalFailure::Allocation, error),
         other => return other,
     };
-    if lost(&error) || (signal.state.target == Encoding::Sdr && !signal.transition()) {
+    if lost(&error) || (!trial && signal.state.target == Encoding::Sdr && !signal.transition()) {
         return Err(PresentError::Device(error));
     }
     signal.reject(failure, error.raw_os_error());

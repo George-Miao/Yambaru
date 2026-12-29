@@ -96,6 +96,9 @@ pub struct Output {
     pub width: i32,
     pub height: i32,
     pub refresh_mhz: u32,
+    /// Only present when an explicit startup timing fell back to the default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timing_fallback: Option<TimingFallback>,
     pub scale: f64,
     pub signal: Signal,
 
@@ -106,6 +109,14 @@ pub struct Output {
     /// Present only when the completed frame displayed a workspace.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub workspace: Option<Workspace>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum TimingFallback {
+    Unavailable,
+    Rejected,
+    Presentation,
 }
 
 /// The displayed workspace, identified by `(slot, generation)` within the

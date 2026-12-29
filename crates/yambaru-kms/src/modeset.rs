@@ -3,8 +3,8 @@ use std::io;
 use drm::buffer::DrmFourcc;
 use drm::control::atomic::AtomicModeReq;
 use drm::control::{
-    AtomicCommitFlags as Flags, Device, PlaneType, ResourceHandle, ResourceHandles, connector,
-    crtc, framebuffer, plane, property,
+    AtomicCommitFlags as Flags, Device, Mode, PlaneType, ResourceHandle, ResourceHandles,
+    connector, crtc, framebuffer, plane, property,
 };
 
 use crate::atomic::{self, Request};
@@ -265,6 +265,7 @@ impl Modeset {
         card: &Card,
         route: Route,
         link: &Link,
+        timing: Mode,
         initial: framebuffer::Handle,
     ) -> io::Result<Self> {
         let crtc = route.crtc;
@@ -273,7 +274,7 @@ impl Modeset {
         let controller = Properties::read(card, crtc)?;
         let (mut modeset, mode_index) = Self::build(
             route,
-            link.mode.size(),
+            timing.size(),
             initial,
             &connector,
             &controller,
@@ -287,7 +288,7 @@ impl Modeset {
                 other.add(&mut modeset.on, "FB_ID", 0)?;
             }
         }
-        let blob = card.create_property_blob(&link.mode)?;
+        let blob = card.create_property_blob(&timing)?;
         modeset.on.set(mode_index, blob.into());
         let result = modeset
             .on
@@ -296,6 +297,12 @@ impl Modeset {
         let _ = card.destroy_property_blob(blob.into());
         result.map_err(|(_, error)| error)?;
         modeset.on.keep_primary();
+        // Reject a mismatched route before publishing its geometry. The first
+        // composed frame must still pass independent flip-time verification.
+        if let Err(error) = modeset.verify(card, None) {
+            let _ = modeset.disable(card);
+            return Err(error);
+        }
         Ok(modeset)
     }
 

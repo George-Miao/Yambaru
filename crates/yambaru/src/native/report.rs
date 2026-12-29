@@ -5,7 +5,7 @@ use yambaru_ipc::native::{
     Acceleration, Encoding, Format, Gesture, GestureKind, GestureRoute, GestureState, GrabOwner,
     Keyboard, LayoutMemory, Lock, MAX_MICE, MAX_OUTPUTS, MAX_PADS, Mouse, Output, Pad,
     PlacementEffect, PlacementOutput, PlacementWorkspace, Report, ResolutionSource, Seat, Setting,
-    Signal, SignalFailure, SignalPolicy, Switches, Workspace, WorkspaceMode,
+    Signal, SignalFailure, SignalPolicy, Switches, TimingFallback, Workspace, WorkspaceMode,
 };
 use yambaru_kms as kms;
 use yambaru_wayland::{Session, WorkspaceMode as Mode, WorkspaceStatus, keyboard, native};
@@ -143,6 +143,11 @@ pub(super) fn sample(session: &Session) -> Report {
                 width: out.width,
                 height: out.height,
                 refresh_mhz: out.refresh_mhz,
+                timing_fallback: out.timing_fallback.map(|failure| match failure {
+                    kms::TimingFallback::Unavailable => TimingFallback::Unavailable,
+                    kms::TimingFallback::Rejected => TimingFallback::Rejected,
+                    kms::TimingFallback::Presentation => TimingFallback::Presentation,
+                }),
                 scale: out.scale,
                 presented_frame: out.presented_frame,
                 workspace: out.workspace.map(workspace),

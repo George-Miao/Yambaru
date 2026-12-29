@@ -9,7 +9,7 @@ use compio::runtime::spawn_blocking;
 use nix::sys::signal::{SIGHUP, SigSet};
 use nix::sys::signalfd::{SfdFlags, SignalFd};
 use serde::Deserialize;
-use yambaru_kms::SignalPolicy;
+use yambaru_kms::{SignalPolicy, VideoMode};
 use yambaru_render::effects::{Program, WindowProgram};
 use yambaru_wayland::keyboard::{self, Action, Key, Memory, Modifiers, Trigger};
 use yambaru_wayland::native::{Config, MouseProfile, Profile};
@@ -409,6 +409,15 @@ struct Output {
 
     white_nits: Option<u16>,
     scale: Option<f64>,
+    timing: Option<OutputTiming>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OutputTiming {
+    width: u16,
+    height: u16,
+    refresh_mhz: u32,
 }
 
 #[derive(Default, Deserialize)]
@@ -426,6 +435,15 @@ impl Output {
         if desktop && !matches!(self.mode, Mode::Sdr) {
             return Err(invalid("--desktop requires SDR output mode"));
         }
+        let timing = match self.timing {
+            None => None,
+            Some(_) if !desktop => return Err(invalid("output timing requires --desktop")),
+            Some(t) => Some(
+                VideoMode::new(t.width, t.height, t.refresh_mhz).ok_or_else(|| {
+                    invalid("expected positive output dimensions and refresh_mhz in 1..=2147483647")
+                })?,
+            ),
+        };
         let default = OutputConfig::default();
         let scale = match self.scale {
             None => default.scale,
@@ -454,6 +472,7 @@ impl Output {
         };
         Ok(OutputConfig {
             mode,
+            timing,
             white_nits,
             scale,
         })

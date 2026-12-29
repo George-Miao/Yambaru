@@ -14,8 +14,10 @@ mod scanout;
 mod seat;
 mod signal;
 mod stamp;
+mod timing;
 
 pub use display::{Display, Event, Output, OutputId};
 pub use seat::Devices;
 pub use signal::{Encoding, SignalFailure, SignalPolicy, SignalState};
 pub use stamp::FlipStamp;
+pub use timing::{TimingFallback, VideoMode};

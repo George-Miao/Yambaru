@@ -4,13 +4,14 @@ use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-use drm::control::{Device as ControlDevice, Mode, ModeFlags, ModeTypeFlags, connector};
+use drm::control::{Device as ControlDevice, connector};
 use drm::node::{self, NodeType};
 use drm::{ClientCapability, Device, DriverCapability};
 use rustix::fs::{Dev, FileType, Mode as FileMode, OFlags, fstat, major, minor, open};
 use rustix::io::Errno;
 
 use crate::heads::Heads;
+use crate::timing::{Preferences, Timings};
 use crate::{Devices, Event};
 
 pub(super) struct Card {
@@ -99,6 +100,7 @@ pub(super) fn connect(
     devices: &Devices,
     filter: Option<&str>,
     primary: Option<&Primary>,
+    timings: Preferences<'_>,
     events: &mut Vec<Event>,
 ) -> io::Result<Option<Heads>> {
     select(
@@ -107,7 +109,7 @@ pub(super) fn connect(
             .filter(|device| {
                 primary.is_none_or(|pin| pin.matches(device.syspath(), device.devnum()))
             })
-            .map(|device| Card::probe(devices, filter, device, events)),
+            .map(|device| Card::probe(devices, filter, device, timings, events)),
     )
 }
 
@@ -136,6 +138,7 @@ impl Card {
         devices: &Devices,
         filter: Option<&str>,
         device: &udev::Device,
+        timings: Preferences<'_>,
         events: &mut Vec<Event>,
     ) -> io::Result<Option<Heads>> {
         let Some(node) = device.devnode() else {
@@ -186,7 +189,7 @@ impl Card {
             primary: stat.st_rdev,
             timeline: timeline(&card)?,
         };
-        Heads::probe(card, driver, nodes, events)
+        Heads::probe(card, driver, nodes, timings, events)
     }
 
     // During unregister GETRESOURCES can still report live-looking links on
@@ -201,7 +204,12 @@ impl Card {
                 && matches!(self.detached(), Ok(true)))
     }
 
-    pub fn link(&self, driver: &str, handle: connector::Handle) -> io::Result<Option<Link>> {
+    pub fn link(
+        &self,
+        driver: &str,
+        handle: connector::Handle,
+        preferences: Preferences<'_>,
+    ) -> io::Result<Option<Link>> {
         let connector = self.get_connector(handle, true)?;
         if connector.state() != connector::State::Connected {
             return Ok(None);
@@ -216,7 +224,8 @@ impl Card {
                 }
             }
         }
-        let Some(mode) = choose_mode(driver, connector.modes()) else {
+        let request = preferences(&connector.to_string());
+        let Some(timings) = Timings::select(driver, connector.modes(), request) else {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 format!("no usable SDR timing on {driver} {connector}"),
@@ -226,7 +235,7 @@ impl Card {
             driver: driver.to_owned(),
             connector,
             edid,
-            mode,
+            timings,
         }))
     }
 }
@@ -312,7 +321,7 @@ pub(super) struct Link {
     pub driver: String,
     pub connector: connector::Info,
     pub edid: Option<Vec<u8>>,
-    pub mode: Mode,
+    pub timings: Timings,
 }
 
 impl Link {
@@ -323,36 +332,12 @@ impl Link {
             && link.connector.interface() == self.connector.interface()
             && link.connector.interface_id() == self.connector.interface_id()
             && link.edid == self.edid
-            && link.mode == self.mode
+            && link.timings == self.timings
     }
-}
-
-fn choose_mode(driver: &str, modes: &[Mode]) -> Option<Mode> {
-    let mut usable = modes.iter().copied().filter(|mode| {
-        !mode
-            .flags()
-            .intersects(ModeFlags::INTERLACE | ModeFlags::DBLSCAN)
-            && mode.vscan() <= 1
-            && refresh(*mode) != 0
-    });
-    if driver == "vkms" {
-        return usable.find(|mode| mode.size() == (1280, 720) && refresh(*mode) == 60_000);
-    }
-    usable.min_by_key(|mode| !mode.mode_type().contains(ModeTypeFlags::PREFERRED))
-}
-
-pub(super) fn refresh(mode: Mode) -> u32 {
-    let total = u64::from(mode.hsync().2) * u64::from(mode.vsync().2);
-    if total == 0 {
-        return 0;
-    }
-    ((u64::from(mode.clock()) * 1_000_000 + total / 2) / total) as u32
 }
 
 #[cfg(test)]
 mod tests {
-    use drm_ffi::drm_mode_modeinfo;
-
     use super::*;
 
     #[test]
@@ -402,36 +387,6 @@ mod tests {
             "/sys/devices/gpu/drm/renderD128",
             128
         ));
-    }
-
-    #[test]
-    fn fixed_vkms_timing_overrides_native_preference_not_driver_identity() {
-        let timing = drm_mode_modeinfo {
-            hdisplay: 1280,
-            vdisplay: 720,
-            htotal: 1650,
-            vtotal: 750,
-            clock: 74_250,
-            ..Default::default()
-        };
-        let preferred = Mode::from(drm_mode_modeinfo {
-            hdisplay: 1920,
-            vdisplay: 1080,
-            htotal: 2200,
-            vtotal: 1125,
-            clock: 148_352,
-            type_: ModeTypeFlags::PREFERRED.bits(),
-            ..Default::default()
-        });
-        let interlaced = Mode::from(drm_mode_modeinfo {
-            flags: ModeFlags::INTERLACE.bits(),
-            ..timing
-        });
-        let modes = [interlaced, Mode::from(timing), preferred];
-        assert_eq!(choose_mode("vkms", &modes), Some(Mode::from(timing)));
-        assert_eq!(choose_mode("amdgpu", &modes), Some(preferred));
-        assert_eq!(refresh(preferred), 59_940);
-        assert_eq!(choose_mode("vkms", &[preferred, interlaced]), None);
     }
 
     #[test]

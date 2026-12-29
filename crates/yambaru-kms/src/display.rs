@@ -12,7 +12,8 @@ use udev::{EventType, MonitorBuilder, MonitorSocket};
 use crate::heads::Heads;
 use crate::scanout::Scanout;
 use crate::seat::{Devices, Seat};
-use crate::{Encoding, FlipStamp, SignalPolicy, SignalState, card};
+use crate::timing::Preferences;
+use crate::{Encoding, FlipStamp, SignalPolicy, SignalState, TimingFallback, VideoMode, card};
 
 /// One live modeset. Pair the generation with the session epoch outside the
 /// process.
@@ -48,6 +49,8 @@ pub struct Output {
     pub width: i32,
     pub height: i32,
     pub refresh_mhz: u32,
+    /// An explicit request fell back to the connector's default timing.
+    pub timing_fallback: Option<TimingFallback>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -185,7 +188,7 @@ pub struct Display {
 
 impl Display {
     /// Select by exact DRM driver name, or prefer the boot GPU when
-    /// unspecified. VKMS uses the fixed 1280x720 60 Hz fixture timing.
+    /// unspecified. VKMS defaults to the 1280x720 60 Hz fixture timing.
     pub fn open(driver: Option<&str>) -> io::Result<Self> {
         let seat = Seat::open()?;
         // Start the monitor before the first enumeration, including when the
@@ -243,7 +246,11 @@ impl Display {
 
     /// Dispatch initially and on readiness. Seat loss and hotplug invalidate
     /// old presentation work before processing any queued DRM completion.
-    pub fn dispatch(&mut self) -> io::Result<Vec<Event>> {
+    /// Ask for the connector's startup policy only when probing modes.
+    pub fn dispatch(
+        &mut self,
+        timings: impl Fn(&str) -> Option<VideoMode>,
+    ) -> io::Result<Vec<Event>> {
         let mut events = Vec::new();
         match self.seat.dispatch()? {
             Some(SeatEvent::Disable) => {
@@ -299,7 +306,8 @@ impl Display {
         if !self.seat.active() {
             return Ok(events);
         }
-        let changed = change != Change::Unrelated || self.heads.as_ref().is_some_and(Heads::lost);
+        let changed =
+            change != Change::Unrelated || self.heads.as_ref().is_some_and(Heads::needs_probe);
         if changed {
             let before = events.len();
             let through = std::fs::read_to_string("/sys/kernel/uevent_seqnum")?
@@ -310,7 +318,7 @@ impl Display {
                 self.remove(&mut events);
             }
             if let Some(heads) = &mut self.heads {
-                match heads.refresh(change, &mut events) {
+                match heads.refresh(change, &timings, &mut events) {
                     Ok(()) if heads.active.is_empty() => self.heads = None,
                     Ok(()) => {}
                     Err(e) if heads.card.lost(&e) => self.remove(&mut events),
@@ -321,7 +329,7 @@ impl Display {
             // Release the old card first, then try the filtered candidates
             // once. An empty result sleeps until the next seat or DRM change.
             if self.heads.is_none() {
-                self.connect(&mut events)?;
+                self.connect(&timings, &mut events)?;
             }
             // Suppress trailing notifications for an already reconciled
             // transition. A no-op probe must not hide a queued unplug.
@@ -336,16 +344,17 @@ impl Display {
                 return Err(e);
             }
             self.remove(&mut events);
-            self.connect(&mut events)?;
+            self.connect(&timings, &mut events)?;
         }
         Ok(events)
     }
 
-    fn connect(&mut self, events: &mut Vec<Event>) -> io::Result<()> {
+    fn connect(&mut self, timings: Preferences<'_>, events: &mut Vec<Event>) -> io::Result<()> {
         self.heads = card::connect(
             &self.seat.devices,
             self.driver.as_deref(),
             self.primary.as_ref(),
+            timings,
             events,
         )?;
         Ok(())

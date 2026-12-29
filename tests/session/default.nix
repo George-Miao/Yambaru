@@ -133,6 +133,12 @@ let
       Virtual-1 = {
         mode = "sdr";
         scale = 1.5;
+        # Do not round this to VKMS's 60 Hz mode.
+        timing = {
+          width = 1280;
+          height = 720;
+          refresh_mhz = 60001;
+        };
       };
       DP-2 = {
         mode = "sdr";
@@ -546,6 +552,19 @@ in
     assert rejected { include = [ " " ]; };
     assert rejected { outputs.DP-1.mode = "hdr"; };
     assert rejected { outputs.DP-1.scale = 1.001; };
+    assert rejected {
+      outputs.DP-1.timing = {
+        width = 1280;
+        height = 720;
+      };
+    };
+    assert rejected {
+      outputs.DP-1.timing = {
+        width = 1280;
+        height = 720;
+        refresh_mhz = 0;
+      };
+    };
     assert rejected { desktop.autostart = [ [ " " ] ]; };
     assert rejected { desktop.shell = [ "waybar" ]; };
     assert rejected { desktop.shell = [ [ ] ]; };
@@ -804,6 +823,7 @@ in
       assert clear["include"] == ["panels.toml"] and clear["desktop"]["shell"] == []
       assert clear["desktop"]["clipboard_manager"] == []
       assert profile["outputs"]["Virtual-1"]["scale"] == 1.5
+      assert profile["outputs"]["Virtual-1"]["timing"] == {"width": 1280, "height": 720, "refresh_mhz": 60001}
       assert abs(profile["outputs"]["DP-2"]["scale"] - 121 / 120) <= math.ulp(121 / 120)
       assert profile["keyboard"] == {"repeat_delay_ms": 325}
       assert profile["scene"]["window"] == {"radius": 8}

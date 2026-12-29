@@ -13,7 +13,7 @@ use serde_json::Value;
 use yambaru_ipc::native::{
     Acceleration, Encoding, Format, Gesture, GestureKind, GestureRoute, GestureState, GrabOwner,
     Keyboard, LayoutMemory, Mouse, Output, Pad, Report, ResolutionSource, Seat, Setting, Signal,
-    SignalFailure, SignalPolicy, Switches,
+    SignalFailure, SignalPolicy, Switches, TimingFallback,
 };
 use yambaru_ipc::{Server, Stats};
 
@@ -155,6 +155,7 @@ fn snapshot_exposes_the_current_native_sample_at_the_top_level() {
             width: 1280,
             height: 720,
             refresh_mhz: 60_000,
+            timing_fallback: Some(TimingFallback::Presentation),
             scale: 1.0,
             signal: Signal {
                 requested: SignalPolicy::Hdr,
@@ -257,6 +258,7 @@ fn snapshot_exposes_the_current_native_sample_at_the_top_level() {
     assert_eq!(outputs.len(), 1);
     assert_eq!(outputs[0]["generation"], 2);
     assert_eq!(outputs[0]["presented_frame"], 9);
+    assert_eq!(outputs[0]["timing_fallback"], "presentation");
     assert!(outputs[0].get("workspace").is_none());
     assert_eq!(
         outputs[0]["signal"],

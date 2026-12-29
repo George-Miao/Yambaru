@@ -11,13 +11,14 @@ import sys
 from evdev import ecodes as e
 
 from desktop import (
-    FORBIDDEN, KEYS, PID, binding, chord, desktop, framed, quit_with_terminal, released, startup,
+    FORBIDDEN, KEYS, PID, binding, capture, chord, desktop, framed, quit_with_terminal, released,
+    startup,
 )
 from native import devices
 from navigation import identity
 from pad import open_pad
 from session import (
-    INSTALLED_PID, LOG, RUNTIME, check_signal, diagnostic, pilot, presented, seat, single_head,
+    INSTALLED_PID, LOG, RUNTIME, check_signal, diagnostic, lifecycle, pilot, presented, seat, single_head,
     snapshot, start,
 )
 
@@ -84,7 +85,7 @@ def login(connector):
     # Do not write through either of the generated settings links.
     config = PLACEMENT / CONFIG
     config.parent.mkdir(parents=True)
-    config.write_text(rule_profile(31, f'output = "{connector}"'))
+    config.write_text(rule_profile(31, f'output = "{connector}"', connector))
     env["XDG_CONFIG_HOME"] = str(PLACEMENT)
     with open("/run/start-yambaru") as gate:
         assert gate.readline().strip() == connector
@@ -246,9 +247,12 @@ def rollback(mouse):
     assert scaled_state(31) == active
 
 
-def rule_profile(rate, effect):
+def rule_profile(rate, effect, connector, *, scale=1, refresh=60000):
     foot = ["foot", "--app-id=placed"]
     return f'''version = 1
+[outputs."{connector}"]
+timing = {{ width = 1920, height = 1080, refresh_mhz = {refresh} }}
+scale = {scale}
 [keyboard]
 repeat_rate_hz = {rate}
 {startup(foot)}
@@ -256,6 +260,11 @@ repeat_rate_hz = {rate}
 app_id = "placed"
 {effect}
 {binding(e.KEY_ENTER, foot)}
+[[keyboard.bindings]]
+code = {e.KEY_P}
+modifiers = ["super", "shift"]
+action = "screenshot-output"
+
 [[keyboard.bindings]]
 code = {e.KEY_B}
 modifiers = ["super"]
@@ -281,7 +290,7 @@ def reload_rules(profile, expected):
 
 
 def placement(keyboard):
-    start(export=False)
+    start(export=False, timing=(1920, 1080, 60000))
     check_environment()
     first = {"output": "matched", "workspace": "current", "floating": False}
     later = {"output": "default", "workspace": "new", "floating": False}
@@ -323,7 +332,8 @@ def placement(keyboard):
     initial = shown(first, 31)
     # A valid local profile alone grants no IPC reload; HUP still works.
     request_reload("unavailable")
-    active = rule_profile(32, 'workspace = "new"')
+    connector, _ = initial["head"]
+    active = rule_profile(32, 'workspace = "new"', connector)
     reload_rules(active, "accepted")
     assert shown(first, 32, after_reload=True) == initial
     chord(keyboard, e.KEY_ENTER)
@@ -333,9 +343,10 @@ def placement(keyboard):
     # when the same transaction attempts to rescale a running output.
     protect = '\n[scene]\nprivate_apps = ["placed"]\n'
     clear = "\n[scene]\nprivate_apps = []\n"
-    connector, _ = second["head"]
-    rejected = rule_profile(33, "floating = true") + f'\n[outputs."{connector}"]\nscale = 1.5\n'
+    rejected = rule_profile(33, "floating = true", connector, scale=1.5)
     reason = "rejected: output policy cannot change during a native session"
+    reload_rules(rule_profile(33, "floating = true", connector, refresh=59940) + protect, reason)
+    assert shown(later, 32, after_reload=True) == second
     reload_rules(rejected + protect, reason)
     assert shown(later, 32, after_reload=True) == second
     chord(keyboard, e.KEY_ENTER)
@@ -362,6 +373,15 @@ def placement(keyboard):
         current = shown(effect, 32, current)
         assert current == prior
     print("session: confirmed distinct foot homes and retained placement after rejected reload")
+
+    # Both a physical disconnect and a new VT lease must negotiate the
+    # configured mode again without moving input to another terminal.
+    lifecycle()
+    desktop(None, focused=True)
+    assert seat()["focus"] == initial["root"]
+    path, _ = capture(keyboard, e.KEY_LEFTSHIFT, (1920, 1080))
+    path.unlink()
+    print("session: timing 1920x1080 survived rejected reload, hotplug and VT return")
     offset = LOG.stat().st_size
     chord(keyboard, e.KEY_F)
     print(diagnostic(offset, "desktop: clean exit"))
@@ -377,7 +397,8 @@ def main():
 
         # Reuse the login FIFO only after the first supervisor observed a clean
         # quit. The configured session must focus a terminal without a shortcut.
-        start(export=False, scale=1.5)
+        start(export=False, scale=1.5, fallback="unavailable")
+        print("session: timing at 60001 millihertz fell back to 60000 without rounding")
         check_environment()
         frame = desktop(None, focused=True, ready=lambda: framed("from-settings"))
         print("session: generated profile presented foot", frame)

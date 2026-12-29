@@ -2,7 +2,7 @@
 
 The [handoff](HANDOFF.md) defines the requirements and test fixtures. The [changelog](../CHANGELOG.md) records what landed under the same item IDs. Check an item after review, integration and its checks. Keep the stage exit open until its evidence is available, including any required hardware runs.
 
-**In progress: S07.3.** Select an advertised display timing at login, fall back safely, report the result and recheck on reconnect and VT return.
+**In progress: S07.3 and S07.4.** Power down idle displays only after lock coverage is confirmed. Keep the output identity and the lock across standby. Revalidate the display and show a fresh cover before accepting keyboard input on wake.
 
 ## S00
 
@@ -210,6 +210,8 @@ With no manager configured, `yambaru-apps-vm` waited for Firefox to confirm the 
 [Trusted panels and notifications](../README.md#trusted-panels-and-notifications) are opt-in. `cargo xtask layer` checks reserved space, popup grabs, keyboard handoff and lock isolation. A click on a panel must not select an overview card underneath it. A menu dismissed while locked must not reappear on unlock. `yambaru-shell-vm` runs Waybar and mako, changes the layout, dismisses a notification by clicking it and checks that foot regains its space when the panel closes.
 
 **S07.3** Fullscreen hides ordinary top panels and idle labels on the controlling output. Overlay notifications and panels with exclusive keyboard access remain available. The headless checks cover a resize on another output and a fullscreen window with no drawable pixels. `yambaru-color` checks that a hidden panel's new buffer is presented only after a successful restore, even if the first display update fails. In `yambaru-shell-vm`, the pointer switches from Waybar to foot in fullscreen and back to the same panel on restore. A mako notification on Overlay stays clickable.
+
+[Display timing](../README.md#display-timing) is a startup setting, not a live mode switch. In `yambaru-session-vm` the generated 60001 mHz request fell back to 60000 mHz. A 1920x1080 mode at 60 Hz survived a rejected reload, unplug and VT return. The same terminal retained focus and its output capture was 1920x1080. KMS tests covered rejected submissions, fallback failure and device loss. The native input, desktop, lock, multihead and export guests passed. Check the Framework panel separately.
 
 `cargo xtask idle` exercises idle notification and inhibition. An inhibitor must belong to visible content to postpone the optional idle lock.
 

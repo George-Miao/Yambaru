@@ -44,6 +44,20 @@ let
     mode = optional (enum [ "sdr" ]) "Output signal policy. The desktop supports SDR only.";
     white_nits = optional (between 1 9090) "Reference white in nits.";
     scale = optional scale "Logical scale from 1 to 3 in steps of 1/120.";
+    timing = optional (table {
+      width = mkOption {
+        type = between 1 65535;
+        description = "Display mode width in physical pixels.";
+      };
+      height = mkOption {
+        type = between 1 65535;
+        description = "Display mode height in physical pixels.";
+      };
+      refresh_mhz = mkOption {
+        type = between 1 2147483647;
+        description = "Exact refresh rate in millihertz.";
+      };
+    }) "Try this advertised timing at login and on reconnection. Otherwise use the default.";
   };
 
   # Nix matches bytes. Spell out multibyte controls and boundary whitespace

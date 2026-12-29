@@ -17,9 +17,12 @@ RUNTIME = Path("/run/user/1000")
 DISPLAY = "yambaru-0"
 LOG = RUNTIME / "yambaru.log"
 INSTALLED_PID = RUNTIME / "installed.pid"
-# One foreground tty session at a time. Check its scale on every head,
-# including after VKMS hotplug and VT switches.
+# One foreground tty session at a time. Check the active mode and scale
+# on every generation, including after VKMS hotplug and VT switches.
+DEFAULT_TIMING = (1280, 720, 60000)
 expected_scale = 1
+expected_timing = DEFAULT_TIMING
+expected_fallback = None
 
 
 def pilot():
@@ -148,9 +151,11 @@ def installed_ready():
             os.path.samestat(marker, (RUNTIME / "yambaru.pid").lstat()))
 
 
-def start(*, export=True, scale=1):
-    global expected_scale
+def start(*, export=True, scale=1, timing=DEFAULT_TIMING, fallback=None):
+    global expected_scale, expected_timing, expected_fallback
     expected_scale = scale
+    expected_timing = timing
+    expected_fallback = fallback
     port = vkms_port()
     assert not port.with_name("edid").read_bytes(), "expected VKMS without EDID"
     connector = port.parent.name.split("-", 1)[1]
@@ -179,8 +184,8 @@ def single_head(native):
     output, = native["outputs"]
     assert output["driver"] == "vkms" and output["scale"] == expected_scale, output
     assert output["connector"].startswith("Virtual-"), output
-    assert (output["width"], output["height"], output["refresh_mhz"]) == (
-        1280, 720, 60000), output
+    assert (output["width"], output["height"], output["refresh_mhz"]) == expected_timing, output
+    assert output.get("timing_fallback") == expected_fallback, output
     return output
 
 

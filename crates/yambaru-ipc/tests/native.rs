@@ -85,6 +85,7 @@ fn output(generation: u64) -> Output {
         width: 1280,
         height: 720,
         refresh_mhz: 60_000,
+        timing_fallback: None,
         scale: 1.0,
         signal: SDR,
         presented_frame: None,
@@ -130,6 +131,7 @@ fn explicit_queries_sample_local_state_without_publishing_motion_revisions() {
             // A pre-extension v1 sample passed through both the server and
             // client. Missing reports must stay missing, not become "off".
             let legacy = serde_json::to_value(&before.native).unwrap();
+            assert!(legacy["outputs"][0].get("timing_fallback").is_none());
             for key in ["initial_placement", "grab_owner", "last_gesture"] {
                 assert!(legacy["seat"].get(key).is_none());
             }

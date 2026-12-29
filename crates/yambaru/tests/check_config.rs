@@ -151,11 +151,14 @@ shell=[['./client','private-argument']]
     )
     .unwrap();
     let leaf = layers.join("output.toml");
-    // The root replaces the mode, but must not discard the included scale.
+    // No connected display is needed to validate an included timing.
     for (scale, status) in [("1.5", 0), ("1.501", 1)] {
         fs::write(
             &leaf,
-            format!("version=1\n[outputs.Panel]\nmode='hdr'\nscale={scale}"),
+            format!(
+                "version=1\n[outputs.Panel]\nmode='hdr'\nscale={scale}\ntiming={{width=2256,\
+                 height=1504,refresh_mhz=60000}}"
+            ),
         )
         .unwrap();
         check(dir, &CHECK, status);
@@ -181,6 +184,7 @@ fn rejects_bad_files_and_unsafe_desktop_settings_without_dumping_commands() {
         "desktop.shell=[['','private-argument']]",
         "desktop.unknown=true",
         "outputs.Panel.mode='hdr'",
+        "outputs.Panel.timing={width=1920,height=1080,refresh_mhz=0}",
         "desktop.screencast=true\nkeyboard.bindings=[]",
     ] {
         fs::write(dir.join("desktop.toml"), format!("version=1\n{setting}")).unwrap();

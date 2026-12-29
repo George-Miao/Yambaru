@@ -82,6 +82,7 @@ fn parked_or_unverified_scanout_cannot_reuse_a_previous_flip() {
         width: 640,
         height: 480,
         refresh_mhz: 60_000,
+        timing_fallback: None,
         scale: 1.,
         signal: SignalState {
             presented: Some(Encoding::Sdr),

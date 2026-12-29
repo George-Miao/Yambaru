@@ -72,6 +72,40 @@ fn readback(mode: &Modeset, peak: Option<u16>, expected: &[u64; 21]) -> io::Resu
 }
 
 #[test]
+fn a_failed_timing_trial_parks_only_the_rejected_generation() {
+    let mut signal = Signal::default();
+    signal
+        .configure(SignalPolicy::Sdr, 203, false, None, Ok(()))
+        .unwrap();
+    let failed = || {
+        Err(PresentError::Rejected(
+            SignalFailure::Commit,
+            Errno::NOSPC.into(),
+        ))
+    };
+    // Neither an unplug nor a rendering error proves the mode was bad.
+    assert!(matches!(
+        submitted(&mut signal, failed(), true, |_| true),
+        Err(PresentError::Device(_))
+    ));
+    assert!(matches!(
+        submitted(
+            &mut signal,
+            Err(PresentError::Draw(Errno::IO.into())),
+            true,
+            |_| false
+        ),
+        Err(PresentError::Draw(_))
+    ));
+    assert!(signal.accepts(Encoding::Sdr));
+    assert!(!submitted(&mut signal, failed(), true, |_| false).unwrap());
+    assert!(!signal.accepts(Encoding::Sdr));
+    assert_eq!(signal.state.presented, None);
+    assert_eq!(signal.state.failure, Some(SignalFailure::Restore));
+    assert_eq!(signal.state.errno, Some(Errno::NOSPC.raw_os_error()));
+}
+
+#[test]
 fn pq10_and_both_enospc_paths_submit_whole_verified_frames() {
     for failure in [None, Some(SignalFailure::Test), Some(SignalFailure::Commit)] {
         let mut mode = crate::modeset::tests::panel();
@@ -188,7 +222,9 @@ fn pq10_and_both_enospc_paths_submit_whole_verified_frames() {
                 }
             );
             assert_eq!(
-                submitted(&mut signal, result, |e| e.kind() == io::ErrorKind::NotFound).unwrap(),
+                submitted(&mut signal, result, false, |e| e.kind()
+                    == io::ErrorKind::NotFound)
+                .unwrap(),
                 fail.is_none()
             );
             assert_eq!(signal.state.presented, Some(Encoding::Sdr));

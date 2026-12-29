@@ -35,6 +35,32 @@ fn desktop_preserves_connector_steps_across_numeric_spellings() {
 }
 
 #[test]
+fn output_timing_is_desktop_only_and_requires_an_exact_progressive_request() {
+    let text =
+        b"version=1\n[outputs]\nPanel.timing={width=2256,height=1504,refresh_mhz=59940}\nDP-1={}";
+    let heads = parse(text, Policy::DesktopLogin).unwrap().graphics.outputs;
+    assert_eq!(heads["Panel"].timing, VideoMode::new(2256, 1504, 59_940));
+    assert_eq!(heads["DP-1"].timing, None);
+    let error = parse(text, Policy::Native).err().unwrap();
+    assert!(error.to_string().contains("requires --desktop"), "{error}");
+    for request in [
+        "width=0,height=720,refresh_mhz=60000",
+        "width=1280,height=65536,refresh_mhz=60000",
+        "width=1280,height=720",
+        "width=1280,height=720,refresh_mhz=0",
+        "width=1280,height=720,refresh_mhz=59940.1",
+        "width=1280,height=720,refresh_mhz=2147483648",
+        "width=1280,height=720,refresh_mhz=60000,interlaced=true",
+    ] {
+        let text = format!("version=1\noutputs.Panel.timing={{{request}}}");
+        assert!(
+            parse(text.as_bytes(), Policy::DesktopLogin).is_err(),
+            "{request}"
+        );
+    }
+}
+
+#[test]
 fn explicit_scale_requires_desktop_even_at_one_and_never_snaps_to_a_nearby_step() {
     let error = parse(b"version=1\noutputs.DP-1.scale=1", Policy::Native)
         .err()

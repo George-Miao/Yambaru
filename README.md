@@ -341,6 +341,30 @@ total, eight levels including the root and 32 file visits including repeats.
 Missing includes, cycles, invalid settings or files changed during loading
 reject the whole update. A rejected reload keeps the previous settings.
 
+### Display timing
+
+By default Yambaru chooses the display's preferred usable mode. To try
+another mode, set `timing` on the exact connector in your desktop profile.
+Use physical pixels and an integer rate in millihertz. For example:
+
+```toml
+[outputs."DP-1"]
+timing = { width = 1920, height = 1080, refresh_mhz = 60000 }
+```
+
+The display must advertise that progressive timing. A 59.94 Hz mode
+(`59940`) does not match `60000`. Yambaru tests the mode before applying
+it and checks it again on reconnect and VT return. Changing the setting
+requires a new login, not a reload.
+
+Check `width`, `height`, `refresh_mhz` and `presented_frame` under
+`native.outputs` in `yam snapshot`. A non-null frame confirms that a
+frame reached scanout. If Yambaru returns to the default mode,
+`timing_fallback` explains why: `unavailable` for no exact match,
+`rejected` for a mode that could not be set up or verified, or
+`presentation` if the first desktop frame failed. The offline profile
+check cannot tell which timings a monitor accepts.
+
 ## Optional clipboard manager
 
 By default, apps need keyboard focus to read or replace the clipboard
