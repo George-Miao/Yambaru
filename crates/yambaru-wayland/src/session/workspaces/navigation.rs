@@ -13,13 +13,27 @@ use yambaru_core::{OutputId, Placement, WorkspaceId};
 use super::State;
 use crate::native::{Gesture, Owner, Phase};
 use crate::session::cast::Selection;
-use crate::session::keyboard::{Action as Shortcut, Gate, Request, Scope};
+use crate::session::keyboard::{Action as Shortcut, Gate, Modifiers, Request, Scope};
 use crate::session::scene::mapped_under;
 use crate::session::shell::top;
 
 const KEY_ESC: u32 = 1;
 const KEY_ENTER: u32 = 28;
+const KEY_UP: u32 = 103;
+const KEY_DOWN: u32 = 108;
 const BTN_LEFT: u32 = 0x110;
+
+// Physical digits, independent of layout, shift state, Num Lock and IME.
+fn digit(code: u32) -> Option<u8> {
+    Some(match code {
+        2..=10 => (code - 1) as u8,
+        11 | 82 => 0,
+        71..=73 => (code - 64) as u8,
+        75..=77 => (code - 71) as u8,
+        79..=81 => (code - 78) as u8,
+        _ => return None,
+    })
+}
 
 #[derive(Default)]
 pub(super) struct Input {
@@ -132,6 +146,17 @@ impl State {
         lab.navigation.reconcile(lab.scene.desktop());
         if !lab.navigation.active() {
             self.navigation_changed();
+        }
+    }
+
+    pub(in crate::session) fn retire_navigation_device(&mut self, device: u64) {
+        if let Some(lab) = &mut self.workspaces
+            && lab.navigation.active()
+        {
+            lab.navigation.remove_device(device);
+            if !lab.navigation.active() {
+                self.navigation_changed();
+            }
         }
     }
 
@@ -389,7 +414,12 @@ impl State {
     }
 
     // Only the first down of a blocked pair can cancel or confirm a preview.
-    pub(in crate::session) fn navigation_key(&mut self, code: u32) {
+    pub(in crate::session) fn navigation_key(
+        &mut self,
+        device: u64,
+        code: u32,
+        modifiers: Option<Modifiers>,
+    ) {
         if self.picker_key(code) {
             return;
         }
@@ -397,16 +427,40 @@ impl State {
             if code == KEY_ESC {
                 self.cancel_drag();
             }
-        } else if self
-            .workspaces
-            .as_ref()
-            .is_some_and(|lab| lab.navigation.active())
-        {
-            match code {
-                KEY_ESC => self.cancel_navigation(),
-                KEY_ENTER => self.confirm(None),
-                _ => {}
+            return;
+        }
+        if code == KEY_ESC {
+            self.cancel_navigation();
+            return;
+        }
+        self.reconcile_navigation();
+        let Some(lab) = self.workspaces.as_deref_mut() else {
+            return;
+        };
+        if matches!(code, KEY_UP | KEY_DOWN) {
+            if modifiers == Some(Modifiers::default())
+                && let Some(before @ Preview::Overview { output, .. }) = lab.navigation.preview()
+                && let Some(shown) = lab.displayed.get(&output).and_then(|d| d.targets.labels)
+            {
+                lab.navigation
+                    .step(lab.scene.desktop(), shown, code == KEY_DOWN);
+                if lab.navigation.preview() != Some(before) {
+                    self.navigation_changed();
+                }
             }
+            return;
+        }
+        let Some((_, labels)) = lab.shown_cards() else {
+            return;
+        };
+        if code == KEY_ENTER {
+            self.confirm(None);
+        } else if let (Some(shown), Some(digit)) = (labels, digit(code))
+            && let Some(card) = lab
+                .navigation
+                .jump(lab.scene.desktop(), shown, device, digit)
+        {
+            self.confirm(Some(card));
         }
     }
 

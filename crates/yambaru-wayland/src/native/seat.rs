@@ -32,6 +32,12 @@ pub enum Event {
         cancelled: bool,
     },
 
+    /// Retire persistent input state, including gestures whose last finger
+    /// is already up. This is not a user activity event.
+    DeviceLost {
+        device: u64,
+    },
+
     /// Disarm repeat and release actions without generating an XKB up.
     KeyRevoked {
         device: u64,

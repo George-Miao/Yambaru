@@ -8,10 +8,10 @@ use yambaru::TestInput::Key;
 use yambaru_wayland::keyboard::Profile;
 use yambaru_wayland::native::Event as Input;
 
-use super::super::send;
+use super::super::{overview, send, status};
 use super::{
-    Client, Event, GREEN, Provider, RED, Server, deactivated, editor, enable, left, provider,
-    rejected, run,
+    Client, Event, GREEN, Provider, RED, Server, Text, deactivated, editor, edits, enable, left,
+    method, provider, rejected, run,
 };
 
 fn received(app: &mut Client, expected: &[(bool, u32)]) {
@@ -164,6 +164,56 @@ fn grabbed_release_precedes_new_map_even_on_unplug() {
             server.input(Key(30, false, 6));
             tap(server, 7);
             received(&mut app, &[(true, 7), (false, 8)]);
+        },
+    );
+}
+
+#[test]
+#[ignore = "requires the opt-in headless workspace session"]
+fn overview_jump_bypasses_the_active_grab() {
+    run(
+        "ime::grab::overview_jump_bypasses_the_active_grab",
+        |runtime, server| {
+            const ONE: u32 = 2;
+
+            let mut ime = provider(server);
+            let (mut app, text) = editor(runtime, server, RED);
+            enable(&mut app, &text, &mut ime);
+            let _grab = ime.grab();
+            ime.sync().unwrap();
+            tap(server, 1);
+            keys(&grabbed(&mut ime), &[(true, 1), (false, 2)]);
+
+            let start = status(server, 0);
+            overview::shortcut(server, 3);
+            // Super belongs to the grab, but the overview chord does not.
+            let shortcut = grabbed(&mut ime);
+            assert!(
+                shortcut
+                    .iter()
+                    .all(|event| !matches!(event, Grab::Key { key, .. } if *key != 125)),
+                "{shortcut:?}"
+            );
+            server.refresh(|s| s.input(Key(ONE, true, 7)));
+            assert_eq!(status(server, 0), start);
+
+            // The editor is interactive again before the held label repeats
+            // and releases. Neither edge belongs to the provider or editor.
+            server.input(Key(ONE, true, 8));
+            server.input(Key(ONE, false, 9));
+            tap(server, 10);
+            keys(&grabbed(&mut ime), &[(true, 10), (false, 11)]);
+            received(&mut app, &[]);
+            assert!(method(&mut ime).is_empty());
+            assert!(app.client.take_text().is_empty());
+
+            ime.method().commit_string("a".into());
+            ime.method().commit(1);
+            let events = edits(&mut app, &mut ime);
+            assert!(
+                matches!(events.as_slice(), [Text::CommitString { text: Some(value) }, Text::Done { serial: 1 }] if value == "a"),
+                "{events:?}"
+            );
         },
     );
 }

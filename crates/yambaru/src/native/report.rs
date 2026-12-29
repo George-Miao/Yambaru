@@ -69,6 +69,7 @@ fn workspace(status: WorkspaceStatus) -> Workspace {
             Mode::Overview => WorkspaceMode::Overview,
         },
         offset: status.offset,
+        overview_number: status.overview_number,
     }
 }
 

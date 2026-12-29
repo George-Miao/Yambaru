@@ -66,6 +66,7 @@ pub struct WorkspaceStatus {
     pub switches: u64,
     pub mode: WorkspaceMode,
     pub offset: i32,
+    pub overview_number: Option<u32>,
 }
 
 struct Displayed {
@@ -207,10 +208,6 @@ impl Workspaces {
         self.members
             .get(&id)
             .is_some_and(|member| self.clients[member].urgent)
-    }
-
-    fn displayed(&self, output: OutputId) -> Option<Preview> {
-        self.displayed.get(&output)?.preview
     }
 
     pub(super) fn pick_mark(&self, output: OutputId) -> Option<super::cast::Mark> {
@@ -603,6 +600,11 @@ impl State {
             switches: shown.switches,
             mode,
             offset,
+            overview_number: shown
+                .targets
+                .labels
+                .filter(|_| shown.targets.numbered)
+                .and_then(|labels| labels.selected().try_into().ok()),
         })
     }
 

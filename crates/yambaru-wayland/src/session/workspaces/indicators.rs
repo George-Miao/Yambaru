@@ -1,6 +1,5 @@
-//! Foreground of the workspace lab. Only the visible drop affordances go
-//! into the presentation receipt. Labels, the ghost and guides never become
-//! client layers or change the slot being presented.
+//! Display-only workspace foreground. The presentation receipt tracks visible
+//! drop affordances and overview shortcuts, never the glyphs as client layers.
 
 use std::io;
 
@@ -19,6 +18,7 @@ use super::hud::Canvas;
 use super::labels::Font;
 use super::{Hud, Targets, WorkspaceFrame, Workspaces};
 
+mod jumps;
 mod shelf;
 #[cfg(all(test, feature = "test-input"))]
 mod tests;
@@ -103,17 +103,31 @@ impl State {
         Ok(())
     }
 
+    pub(super) fn draw_jumps(
+        &self,
+        id: usize,
+        output: &Output,
+        image: &mut Image<'static, 'static>,
+        plan: &mut WorkspaceFrame,
+    ) -> io::Result<()> {
+        self.jump_hud(id, output, plan, Some(image))?;
+        Ok(())
+    }
+
     /// Stage only the compositor's display overlay, after accepting the real
-    /// client layers. Navigation previews, unlike drag projections, suppress
-    /// all chips. Ghost subtrees are rendered by the destination renderer.
+    /// client layers. Navigation previews replace the ordinary foreground.
+    /// Ghost subtrees are rendered by the destination renderer.
     pub(in crate::session) fn workspace_hud(
         &self,
         id: usize,
         output: &Output,
         plan: &mut WorkspaceFrame,
     ) -> io::Result<Option<Hud>> {
-        if plan.preview.is_some() || self.workspaces.is_none() {
+        if self.workspaces.is_none() {
             return Ok(None);
+        }
+        if plan.preview.is_some() {
+            return self.jump_hud(id, output, plan, None);
         }
         let size = crate::session::render::upright_mode(output)
             .ok_or_else(|| io::Error::other("missing HUD mode"))?

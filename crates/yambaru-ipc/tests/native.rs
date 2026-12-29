@@ -235,8 +235,9 @@ fn explicit_queries_sample_local_state_without_publishing_motion_revisions() {
                     slot: 7,
                     generation: 3,
                     switches: 5,
-                    mode: WorkspaceMode::Idle,
+                    mode: WorkspaceMode::Overview,
                     offset: 0,
+                    overview_number: Some(3),
                 });
                 report.seat.keys_down = 2;
                 report.redact(lock);
@@ -453,6 +454,7 @@ fn snapshots_keep_independent_flip_histories_and_reject_partial_head_lists() {
                     switches: 4_294_967_296,
                     mode: WorkspaceMode::Switch,
                     offset: -103,
+                    overview_number: None,
                 }),
                 ..output(2)
             },

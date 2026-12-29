@@ -239,7 +239,11 @@ impl State {
             }
             Route::Escape => self.keys.inhibition.recover(),
             Route::Consume if down && matches!(gate, Gate::Block | Gate::BlockedDesktop) => {
-                self.navigation_key(code)
+                let modifiers = self
+                    .keys
+                    .policy
+                    .modal_modifiers(&self.keyboard.modifier_state());
+                self.navigation_key(device, code, modifiers)
             }
             Route::Consume => {}
         }

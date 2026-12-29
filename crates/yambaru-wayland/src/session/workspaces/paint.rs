@@ -16,7 +16,7 @@ use yambaru_core::control::{Role, Target, View};
 use yambaru_core::geometry::{PixelRect, Point as Position, Rect, Size};
 use yambaru_core::layout::{Expansion, Mode};
 use yambaru_core::motion::Timing;
-use yambaru_core::navigation::Preview;
+use yambaru_core::navigation::{Labels, Preview};
 use yambaru_core::presented::{Fit, Submission};
 use yambaru_core::scene::Scene;
 use yambaru_core::{OutputId, WindowId, WorkspaceId, drag};
@@ -46,6 +46,8 @@ pub(super) struct Targets {
     has_tabs: bool,
     pub(super) fullscreen: Option<Target>,
     pub(super) picker: Option<crate::session::cast::Mark>,
+    pub(super) labels: Option<Labels>,
+    pub(super) numbered: bool,
     pub(super) tiles: Vec<(View, Fit, Option<drag::Tile>)>,
     pub(super) indicators: Vec<(Rect, drag::Indicator)>,
     pub(super) shelf: Option<Shelf>,
@@ -362,6 +364,23 @@ impl WorkspaceFrame {
         &self.ghost
     }
 
+    pub(super) fn jump_cards(&self) -> impl Iterator<Item = (usize, Rect, bool)> + '_ {
+        self.pass
+            .cards
+            .iter()
+            .flatten()
+            .enumerate()
+            .filter_map(|(offset, &frame)| {
+                let selected = self.targets.labels?.selected();
+                let number = selected.saturating_sub(1).max(1) + offset;
+                Some((number, frame, number == selected))
+            })
+    }
+
+    pub(super) fn show_jumps(&mut self) {
+        self.targets.numbered = true;
+    }
+
     pub(in crate::session) fn preview_fits(&self) -> &[(WorkspaceId, Fit)] {
         &self.pass.fits
     }
@@ -390,6 +409,8 @@ impl WorkspaceFrame {
             || old.layout != new.layout
             || old.fullscreen != new.fullscreen
             || old.picker != new.picker
+            || old.labels != new.labels
+            || old.numbered != new.numbered
             || old.tiles != new.tiles
             || old.indicators != new.indicators
             || old.obstructions != new.obstructions
@@ -709,6 +730,9 @@ impl State {
             self.drag_pass(id)
         });
         if let Some(mut pass) = passive {
+            if matches!(plan.preview, Some(Preview::Overview { .. })) {
+                plan.targets.labels = lab.navigation.labels();
+            }
             queued.layers = mem::take(&mut pass.layers);
             if let Some(pan) = pass.pan {
                 plan.targets
@@ -785,7 +809,9 @@ impl State {
                 cast.as_mut(),
             )?;
         }
-        if plan.preview.is_none() {
+        if plan.targets.labels.is_some() {
+            self.draw_jumps(id, head, image, &mut plan)?;
+        } else if plan.preview.is_none() {
             plan.accepted(&queued.layers);
             if !plan.passive() {
                 plan.methods = MethodFrame::plan(self, &queued.layers, head);
@@ -871,6 +897,19 @@ impl State {
             }
         }
         self.head(id).queued = queued;
+    }
+
+    // KMS scanned out an image whose shell or privacy state was withdrawn.
+    // The previous card set no longer proves what the user can see. A failed
+    // submission, by contrast, leaves the displayed image intact.
+    pub(in crate::session) fn invalidate_cards(&mut self, id: usize) {
+        if let Some(lab) = &mut self.workspaces
+            && let Some((output, _)) = lab.heads.get(&id)
+            && let Some(shown) = lab.displayed.get_mut(output)
+        {
+            shown.targets.labels = None;
+            shown.targets.numbered = false;
+        }
     }
 
     pub(in crate::session) fn discard_workspace(&mut self, id: usize) {

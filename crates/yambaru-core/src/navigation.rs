@@ -135,15 +135,87 @@ impl Motion {
     }
 }
 
+/// A renderer returns this token with the cards it actually showed. Opening
+/// the same workspace twice must not reuse a receipt from the first session.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Labels {
+    session: u64,
+    selected: usize,
+}
+
+impl Labels {
+    /// One-based workspace ordinal, not a position within the viewport.
+    pub fn selected(self) -> usize {
+        self.selected
+    }
+}
+
+#[derive(Debug)]
+struct Overview {
+    device: Option<u64>,
+    cards: Cards,
+    order: Box<[WorkspaceId]>,
+    remainder: f64,
+    prefix: Option<(u64, usize)>,
+}
+
+impl Overview {
+    fn new(device: Option<u64>, cards: Cards, order: &[WorkspaceId]) -> Self {
+        Self {
+            device,
+            cards,
+            order: order.into(),
+            remainder: 0.,
+            prefix: None,
+        }
+    }
+
+    fn step(&mut self, steps: isize) {
+        let index = self
+            .cards
+            .index
+            .saturating_add_signed(steps)
+            .min(self.order.len() - 1);
+        self.cards = Cards::at(&self.order, index).expect("selected in bounds");
+        self.remainder = 0.;
+        self.prefix = None;
+    }
+
+    fn digit(&mut self, device: u64, digit: u8) -> Option<WorkspaceId> {
+        let prefix = self
+            .prefix
+            .take()
+            .filter(|&(id, _)| id == device)
+            .map_or(0, |(_, n)| n);
+        if digit > 9 || (prefix == 0 && digit == 0) {
+            return None;
+        }
+        let number = prefix.checked_mul(10)?.checked_add(usize::from(digit))?;
+        // Three consecutive positive ordinals cannot be prefixes of one
+        // another. An exact match never needs a timeout or a trailing Enter.
+        let start = self.cards.index.saturating_sub(1);
+        let end = (self.cards.index + 2).min(self.order.len());
+        if (start..end).contains(&(number - 1)) {
+            return Some(self.order[number - 1]);
+        }
+        for mut candidate in start + 1..=end {
+            while candidate > number {
+                candidate /= 10;
+            }
+            if candidate == number {
+                self.prefix = Some((device, number));
+                break;
+            }
+        }
+        None
+    }
+}
+
 #[derive(Debug)]
 enum Mode {
     Swipe(Sequence, Axis, Motion),
     Pinch(Sequence, f64),
-    Overview {
-        device: Option<u64>,
-        cards: Cards,
-        remainder: f64,
-    },
+    Overview(Overview),
 }
 
 #[derive(Debug)]
@@ -175,10 +247,10 @@ impl Session {
             return false;
         };
         desktop.active(self.output) == Some(self.origin.center)
-            && Cards::at(list, self.origin.index) == Some(self.origin)
-            && match self.mode {
-                Mode::Overview { cards, .. } => Cards::at(list, cards.index) == Some(cards),
-                _ => true,
+            && match &self.mode {
+                // Never renumber a card just because it scrolled out of view.
+                Mode::Overview(overview) => list == overview.order.as_ref(),
+                _ => Cards::at(list, self.origin.index) == Some(self.origin),
             }
     }
 
@@ -186,7 +258,7 @@ impl Session {
         let output = self.output;
         let origin = self.origin.center;
         match self.mode {
-            Mode::Overview { cards, .. } => Some(Preview::Overview {
+            Mode::Overview(Overview { cards, .. }) => Some(Preview::Overview {
                 output,
                 origin,
                 previous: cards.previous,
@@ -241,7 +313,7 @@ impl Navigation {
     pub fn sequence(&self) -> Option<Sequence> {
         match self.session.as_ref()?.mode {
             Mode::Swipe(seq, ..) | Mode::Pinch(seq, _) => Some(seq),
-            Mode::Overview { .. } => None,
+            Mode::Overview(_) => None,
         }
     }
 
@@ -337,11 +409,11 @@ impl Navigation {
         }
         match session.mode {
             Mode::Pinch(_, scale) if scale <= PINCH => {
-                session.mode = Mode::Overview {
-                    device: Some(seq.device),
-                    cards: session.origin,
-                    remainder: 0.,
-                };
+                session.mode = Mode::Overview(Overview::new(
+                    Some(seq.device),
+                    session.origin,
+                    desktop.list(session.output)?,
+                ));
                 self.session = Some(session);
                 None
             }
@@ -376,12 +448,60 @@ impl Navigation {
         if !can_start || self.active() {
             return false;
         }
-        self.session = Session::start(desktop, output, |cards| Mode::Overview {
-            device: None,
-            cards,
-            remainder: 0.,
+        let Some(serial) = self.serial.checked_add(1) else {
+            return false;
+        };
+        let Some(list) = desktop.list(output) else {
+            return false;
+        };
+        self.session = Session::start(desktop, output, |cards| {
+            Mode::Overview(Overview::new(None, cards, list))
         });
+        self.serial = serial;
         self.active()
+    }
+
+    pub fn labels(&self) -> Option<Labels> {
+        let Mode::Overview(overview) = &self.session.as_ref()?.mode else {
+            return None;
+        };
+        Some(Labels {
+            session: self.serial,
+            selected: overview.cards.index + 1,
+        })
+    }
+
+    /// Browse as fast as distinct presses arrive, even between flips. Only
+    /// confirmation requires a receipt for the exact selected card.
+    pub fn step(&mut self, desktop: &Desktop, shown: Labels, forward: bool) {
+        self.reconcile(desktop);
+        if shown.session == self.serial
+            && let Some(Session {
+                mode: Mode::Overview(overview),
+                ..
+            }) = &mut self.session
+        {
+            overview.step(if forward { 1 } else { -1 });
+        }
+    }
+
+    /// Accumulate only a visible number. A match names a card for the same
+    /// confirmation path as a click; it cannot activate the workspace itself.
+    pub fn jump(
+        &mut self,
+        desktop: &Desktop,
+        shown: Labels,
+        device: u64,
+        digit: u8,
+    ) -> Option<WorkspaceId> {
+        self.reconcile(desktop);
+        if self.labels()? != shown {
+            return None;
+        }
+        let Mode::Overview(overview) = &mut self.session.as_mut()?.mode else {
+            return None;
+        };
+        overview.digit(device, digit)
     }
 
     /// Positive scroll-axis distance selects later cards. Discard overtravel
@@ -389,10 +509,7 @@ impl Navigation {
     pub fn browse(&mut self, desktop: &Desktop, dy: f64) {
         self.reconcile(desktop);
         let Some(Session {
-            output,
-            mode: Mode::Overview {
-                cards, remainder, ..
-            },
+            mode: Mode::Overview(overview),
             ..
         }) = &mut self.session
         else {
@@ -402,13 +519,13 @@ impl Navigation {
             self.cancel();
             return;
         }
-        let list = desktop.list(*output).expect("reconciled output");
-        let distance = *remainder + dy;
+        let distance = overview.remainder + dy;
         let steps = (distance / STEP) as isize;
-        let index = cards.index.saturating_add_signed(steps).min(list.len() - 1);
-        *cards = Cards::at(list, index).expect("selected in bounds");
-        *remainder = if (distance < 0. && cards.previous.is_none())
-            || (distance > 0. && cards.next.is_none())
+        if steps != 0 {
+            overview.step(steps);
+        }
+        overview.remainder = if (distance < 0. && overview.cards.previous.is_none())
+            || (distance > 0. && overview.cards.next.is_none())
         {
             0.
         } else {
@@ -421,7 +538,7 @@ impl Navigation {
     pub fn confirm(&mut self, desktop: &Desktop, card: Option<WorkspaceId>) -> Option<Action> {
         self.reconcile(desktop);
         let session = self.session.as_ref()?;
-        let Mode::Overview { cards, .. } = session.mode else {
+        let Mode::Overview(Overview { cards, .. }) = session.mode else {
             return None;
         };
         let workspace = card.unwrap_or(cards.center);
@@ -437,10 +554,17 @@ impl Navigation {
     }
 
     pub fn remove_device(&mut self, device: u64) {
-        let Some(session) = &self.session else { return };
-        let source = match session.mode {
+        let Some(session) = &mut self.session else {
+            return;
+        };
+        let source = match &mut session.mode {
             Mode::Swipe(seq, ..) | Mode::Pinch(seq, _) => Some(seq.device),
-            Mode::Overview { device, .. } => device,
+            Mode::Overview(overview) => {
+                if overview.prefix.is_some_and(|(id, _)| id == device) {
+                    overview.prefix = None;
+                }
+                overview.device
+            }
         };
         if source == Some(device) {
             self.cancel();

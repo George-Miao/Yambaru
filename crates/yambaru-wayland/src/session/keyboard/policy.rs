@@ -78,13 +78,14 @@ impl<I> Policy<I> {
         let keyboard = ctx.xkb().lock().unwrap();
         // SAFETY: only the serialized bytes are retained. No XKB reference or
         // refcount escapes Smithay's locked, thread-local keyboard.
-        let text = unsafe { keyboard.keymap() }.get_as_string(xkb::KEYMAP_FORMAT_TEXT_V1);
+        let map = unsafe { keyboard.keymap() };
+        let text = map.get_as_string(xkb::KEYMAP_FORMAT_TEXT_V1);
         let names: Vec<_> = keyboard
             .layouts()
             .map(|layout| keyboard.layout_name(layout).to_owned())
             .collect();
         let mut bindings = Bindings::default();
-        bindings.install(Plan::workspace(names.len() as u32));
+        bindings.install(Plan::workspace(map));
         Self {
             text,
             names,

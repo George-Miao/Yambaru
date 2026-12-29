@@ -62,6 +62,18 @@ struct Connection {
     switches: Switches,
 }
 
+fn retire_source(
+    seat: &mut Seat,
+    device: u64,
+    nodes: &Nodes,
+    emit: &mut impl FnMut(Event, Sources<'_>),
+) {
+    seat.cancel(device, now_us(), &mut |event| {
+        emit(event, Sources::new(nodes))
+    });
+    emit(Event::DeviceLost { device }, Sources::new(nodes));
+}
+
 /// Owns the context and the only registration for its readiness descriptor.
 /// Use `poll_ready` even after a dispatch: queued work need not wake the fd.
 pub struct Input {
@@ -183,10 +195,7 @@ impl Input {
             else {
                 continue;
             };
-            self.seat
-                .cancel(connection.binding.id, now_us(), &mut |event| {
-                    emit(event, Sources::new(&nodes));
-                });
+            retire_source(&mut self.seat, connection.binding.id, &nodes, emit);
             if let Change::Resumed(hardware) = change {
                 connection
                     .pointer
@@ -217,9 +226,7 @@ impl Input {
         if matches!(event, InputEvent::Device(DeviceEvent::Removed(_))) {
             let binding = self.devices.swap_remove(index).binding;
             binding.retire(&mut self.nodes.borrow_mut());
-            self.seat.cancel(binding.id, now_us(), &mut |event| {
-                emit(event, Sources::new(&self.nodes.borrow()));
-            });
+            retire_source(&mut self.seat, binding.id, &self.nodes.borrow(), emit);
         } else if let Some(event) =
             self.devices[index].translate(&mut self.seat, event, &self.nodes)
         {
@@ -321,6 +328,9 @@ impl Input {
         let time = now_us();
         for device in self.devices.drain(..) {
             self.seat.cancel(device.binding.id, time, &mut emit);
+            emit(Event::DeviceLost {
+                device: device.binding.id,
+            });
         }
         self.seat.settle();
         self.context.suspend();

@@ -53,7 +53,9 @@ exact command and tty, then `kill -TERM PID` with its numeric process ID.
   as usual, so moving back may not return you to the same workspace.
 - **Super + Space** switches between scrolling columns and master-stack.
   **Super + arrow** focuses a neighbor. **Super + O** opens the overview.
-  See [workspace controls](#workspace-lab-controls) for drag and resize.
+  Press a card's number to jump to that workspace, or use **Up / Down**
+  and **Enter**. See [workspace controls](#workspace-lab-controls) for
+  navigation, drag and resize.
 - **Super + V** (`toggle-vertical`) scrolls this workspace vertically.
   New windows open below the current band. **Super + Up / Down** moves
   between bands. **Super + Left / Right** moves within a band or cycles
@@ -987,7 +989,17 @@ attention.
 
 - **Super + O** opens the overview. The arrow beside each scrolling
   workspace shows its pan direction. Cards always run from top to bottom.
-  **Enter** or a click confirms the selection. **Escape** cancels.
+  Press **Up / Down** or scroll with two fingers to browse. **Enter**
+  confirms the highlighted card. Click another card or type its displayed
+  number on the number row or keypad to jump directly to it. For example,
+  press **1** then **0** for workspace 10. Only visible numbers work.
+  The numbers stay with their workspaces as you browse. If the workspace
+  list changes, the overview closes rather than reassigning a number.
+  **Escape** cancels. The app and input method do not receive these keys.
+  Type the whole number on one keyboard. If a panel covers a number or
+  the cards are too small to label, use the arrows and **Enter** instead.
+  `yam snapshot` reports `workspace.overview_number` only when numbers
+  are visible. It identifies the highlighted card on that output.
 - Swipe with four fingers along the strip to pan, or across it to switch
   workspaces. In scrolling columns, swipe up for the next workspace. In a
   vertical strip, swipe left instead. Release to commit the preview.

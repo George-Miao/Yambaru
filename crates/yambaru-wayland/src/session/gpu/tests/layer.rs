@@ -448,6 +448,66 @@ fn overview_card_paces_hidden_layer_but_only_presents_visible_pixels() {
 
 #[test]
 #[ignore = "requires isolated Lavapipe"]
+fn covered_or_revoked_overview_cannot_redeem_a_previous_number() {
+    workspace::render(1, async |session| {
+        let file = tempfile::tempfile().unwrap();
+        file.set_len(16384).unwrap();
+        let _window = attach(session, &file);
+        session.input(TestInput::Motion(580., 410., 1));
+        workspace::settle(session).await;
+        let origin = session.workspace_status(0).unwrap();
+        let tap = |s: &mut Session, key, time| {
+            s.input(TestInput::Key(key, true, time));
+            s.input(TestInput::Key(key, false, time + 1));
+        };
+        session.input(TestInput::Key(125, true, 2));
+        tap(session, 24, 3);
+        session.input(TestInput::Key(125, false, 5));
+        workspace::settle(session).await;
+        let visible = session.workspace_status(0).unwrap();
+        assert_eq!(visible.overview_number, Some(1));
+        let mut shell = Peer::new(session);
+        let panel = shell.panel(Layer::Overlay, [32, 28]);
+        shell.sync(session);
+        panel.role.set_margin(386, 0, 0, 428);
+        shell.map(&panel, RED, 1);
+        shell.conn.flush().unwrap();
+        let obscured = wait(session, 0).await;
+        assert_primary(pixel(session, 0, 444, 400), RED);
+        assert!(session.flip(obscured, Duration::from_millis(40), 2));
+        workspace::settle(session).await;
+        let covered = session.workspace_status(0).unwrap();
+        assert_eq!(covered.mode, WorkspaceMode::Overview);
+        assert_eq!(covered.overview_number, None);
+        tap(session, 3, 6);
+        panel.role.set_margin(12, 0, 0, 10);
+        panel.surface.commit();
+        shell.conn.flush().unwrap();
+        workspace::settle(session).await;
+        assert_eq!(session.workspace_status(0).unwrap(), visible);
+
+        tap(session, 108, 8);
+        let stale = wait(session, 0).await;
+        tap(session, 103, 10);
+        panel.role.destroy();
+        panel.surface.destroy();
+        shell.sync(session);
+        assert!(!session.flip(stale, Duration::from_millis(60), 3));
+        assert_eq!(session.workspace_status(0).unwrap(), covered);
+        tap(session, 3, 12);
+        tap(session, 28, 14);
+        workspace::settle(session).await;
+        assert_eq!(session.workspace_status(0).unwrap(), visible);
+        tap(session, 3, 16);
+        workspace::settle(session).await;
+        let switched = session.workspace_status(0).unwrap();
+        assert_eq!(switched.switches, origin.switches + 1);
+        assert_ne!(switched.slot, origin.slot);
+    });
+}
+
+#[test]
+#[ignore = "requires isolated Lavapipe"]
 fn confirmed_damage_replaces_both_positions_and_retires_revoked_shell_flips() {
     workspace::render(1, async |session| {
         session.input(TestInput::Motion(580., 410., 1));

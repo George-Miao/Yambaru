@@ -34,6 +34,8 @@ Changes are grouped by [delivery stage](docs/TODO.md) and use the same item IDs 
   [Super+Shift+Minus](README.md#desktop-quickstart) stashes a window or returns it to its original layout. Super+Minus shows or hides a scratchpad and Super+Ctrl+Minus cycles through the pool. `yam desktop` and Waybar distinguish stored and shown windows. Reloading cannot strand a scratchpad without recovery shortcuts.
   Bind `scratchpad` with a name and a command to open a Wayland app on demand. Pressing the shortcut again shows or hides the same window. Duplicate presses during startup do not run the command twice. A failed launch leaves the workspace list unchanged and can be retried.
 
+- **S08.3** In the [overview](README.md#workspace-lab-controls), press a visible workspace number to jump to it. Up and Down browse the cards, Enter confirms and Escape cancels. The keys stay out of the app and input method. `yam snapshot` reports the highlighted number when the labels are visible.
+
 ## [S07](docs/TODO.md#s07) - Desktop session
 
 ### Unreleased

@@ -535,6 +535,7 @@ impl State {
                 || queued.cast != self.cast_frame(id)
                 || !queued.shell_current(self))
         {
+            self.invalidate_cards(id);
             self.discard_scene(id);
             self.dirty = true;
             return false;

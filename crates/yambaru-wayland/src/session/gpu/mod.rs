@@ -495,6 +495,7 @@ impl Pipeline {
             || !queued.shell_current(state)
         {
             if head.queue.submitted() == Some(target) {
+                state.invalidate_cards(head.id);
                 head.reject(state, target);
                 if let Some(workspace) = &mut head.workspace {
                     workspace.invalidate();

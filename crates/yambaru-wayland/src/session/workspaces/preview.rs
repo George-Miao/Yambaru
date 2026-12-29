@@ -7,7 +7,7 @@ use smithay::utils::{Logical, Point};
 use yambaru_core::control::{Target, View};
 use yambaru_core::geometry::{Point as Origin, Rect, Size};
 use yambaru_core::layout::Mode;
-use yambaru_core::navigation::{Axis, Preview};
+use yambaru_core::navigation::{Axis, Labels, Preview};
 use yambaru_core::presented::Fit;
 use yambaru_core::{OutputId, WorkspaceId, drag, scene};
 
@@ -22,6 +22,7 @@ pub(super) struct Pass {
     pub(super) layers: Vec<Layer>,
     pub(super) fits: Vec<(WorkspaceId, Fit)>,
     pub(super) fills: Vec<(Rect, Color32F)>,
+    pub(super) cards: [Option<Rect>; 3],
     pub(super) pan: Option<drag::Pan>,
     pub(super) views: Vec<View>,
 }
@@ -168,6 +169,21 @@ impl Pass {
 }
 
 impl Workspaces {
+    /// A click needs the displayed cards. A number additionally needs a
+    /// rendered badge. Neither may reuse the previous overview's flip.
+    pub(super) fn shown_cards(&self) -> Option<(Preview, Option<Labels>)> {
+        let intent = self.navigation.preview()?;
+        let Preview::Overview { output, .. } = intent else {
+            return None;
+        };
+        let shown = self.displayed.get(&output)?;
+        let labels = self.navigation.labels()?;
+        if shown.preview != Some(intent) || shown.targets.labels != Some(labels) {
+            return None;
+        }
+        Some((intent, shown.targets.numbered.then_some(labels)))
+    }
+
     pub(super) fn preview_pass(&self, head: usize) -> Option<Pass> {
         let &(output, spec) = self.heads.get(&head)?;
         let area = spec.area;
@@ -214,7 +230,8 @@ impl Workspaces {
                 next,
                 ..
             } if id == output => {
-                for card in cards(area, previous, selected, next)? {
+                for (index, card) in cards(area, previous, selected, next)?.enumerate() {
+                    pass.cards[index] = Some(card.frame);
                     let workspace = card.workspace;
                     let fit = Fit::new(area, card.content, card.content)?;
                     pass.fits.push((workspace, fit));
@@ -317,20 +334,19 @@ impl State {
 
     pub(in crate::session) fn card_at(&self, global: Point<f64, Logical>) -> Option<WorkspaceId> {
         let lab = self.workspaces.as_ref()?;
-        let intent = lab.navigation.preview()?;
-        let Preview::Overview {
-            output,
-            previous,
-            selected,
-            next,
-            ..
-        } = intent
+        let (
+            Preview::Overview {
+                output,
+                previous,
+                selected,
+                next,
+                ..
+            },
+            _,
+        ) = lab.shown_cards()?
         else {
             return None;
         };
-        if lab.displayed(output)? != intent {
-            return None;
-        }
         let (_, spec) = lab.heads.values().find(|(id, _)| *id == output)?;
         let point = Origin {
             x: global.x.floor() as i32,

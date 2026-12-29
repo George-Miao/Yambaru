@@ -2,6 +2,7 @@
 
 from evdev import ecodes as e
 
+from devices import KEYBOARD
 from native import aim, controls, devices, drag, finish_drop, idle, key
 from pad import events, observe, open_pad
 from session import clients, presented, profile, seat, single_head, snapshot, start
@@ -74,21 +75,21 @@ def identity(workspace):
     return workspace["slot"], workspace["generation"]
 
 
-def receipt(after, mode="idle", *, escape_held=False):
+def receipt(after, mode="idle", *, key_held=False, number=None):
     def ready(native):
         if not presented(native, after):
             return False
         workspace = single_head(native)["workspace"]
         return (workspace["mode"] == mode and
+                (number is None or workspace.get("overview_number") == number) and
+                (not key_held or native["seat"]["keys_down"] == 1) and
                 (mode != "switch" or workspace["offset"] <= -96))
 
     state = snapshot(ready)
     head = single_head(state)
     if mode == "idle":
         assert head["workspace"]["offset"] == 0, head
-        if escape_held:
-            assert state["seat"]["keys_down"] == 1, state
-        else:
+        if not key_held:
             idle(state["seat"])
     return head, state["seat"]
 
@@ -97,9 +98,9 @@ def overview(pair, keyboard, pad, head, initial):
     assert initial["focus"] is not None
     pair.mode("observe")
     pinch_in(pad)
-    shown, live = receipt(head["presented_frame"], "overview")
+    shown, live = receipt(head["presented_frame"], "overview", number=2)
     assert shown["generation"] == head["generation"]
-    assert shown["workspace"] == dict(head["workspace"], mode="overview"), shown
+    assert shown["workspace"] == dict(head["workspace"], mode="overview", overview_number=2), shown
     assert live["focus"] == initial["focus"]
     # The preview may already have presented before the last lift was read.
     finished = seat(lambda s: s["last_gesture"]["state"] != "active")
@@ -113,7 +114,7 @@ def overview(pair, keyboard, pad, head, initial):
     # Keep Escape physically held until the dismissal has reached scanout.
     # No further touchpad input is needed after this keyboard check.
     key(keyboard, e.KEY_ESC, True)
-    restored, held = receipt(shown["presented_frame"], escape_held=True)
+    restored, held = receipt(shown["presented_frame"], key_held=True)
     assert restored["generation"] == head["generation"]
     assert restored["workspace"] == head["workspace"], restored
     assert held["focus"] == initial["focus"]
@@ -127,6 +128,7 @@ def overview(pair, keyboard, pad, head, initial):
     final = single_head(snapshot())
     assert final["generation"] == head["generation"]
     assert final["workspace"] == head["workspace"], final
+    return final
 
 
 def navigate(pair, pad, baseline):
@@ -177,7 +179,7 @@ def navigate(pair, pad, baseline):
     assert destination["switches"] == origin["switches"] + 1
     assert settled["focus"] is None, settled
     pair.one("keyboard_leave", "B")
-    return previous
+    return previous, initial["focus"]
 
 
 def center_y(mouse):
@@ -227,29 +229,95 @@ def transfer(pair, mouse, pad, destination):
     return final, state
 
 
+def jump(keyboard, head, source, target, digit, *arrows):
+    leaving, current, old_focus = source
+    entering, destination, new_focus = target
+    assert identity(head["workspace"]) == identity(current)
+    assert old_focus != new_focus
+    leaving.events.clear()
+    entering.events.clear()
+
+    def preview(after, number, *, held=False):
+        shown, live = receipt(after["presented_frame"], "overview", key_held=held, number=number)
+        assert shown["generation"] == head["generation"]
+        assert shown["workspace"] == dict(head["workspace"], mode="overview", overview_number=number), shown
+        assert live["focus"] == old_focus, live
+        return shown
+
+    for code in (e.KEY_LEFTMETA, e.KEY_O):
+        key(keyboard, code, True)
+    for code in (e.KEY_O, e.KEY_LEFTMETA):
+        key(keyboard, code, False)
+    leaving.wait("key", client="B", key=e.KEY_LEFTMETA, pressed=False)
+    number = 2 if digit == e.KEY_1 else 1
+    shown = preview(head, number)
+    for arrow in arrows:
+        key(keyboard, arrow, True)
+        number += 1 if arrow == e.KEY_DOWN else -1
+        shown = preview(shown, number, held=True)
+        key(keyboard, arrow, False)
+        idle(seat(lambda s: s["keys_down"] == 0))
+    leaving.sync()
+    entering.sync()
+    assert not leaving.all("keyboard_leave") and not entering.all("keyboard_enter")
+
+    # Hold the label through the flip and release it on the new owner.
+    key(keyboard, digit, True)
+    changed, held = receipt(shown["presented_frame"], key_held=True)
+    assert changed["generation"] == head["generation"]
+    switches = head["workspace"]["switches"] + 1
+    assert changed["workspace"] == dict(destination, switches=switches), changed
+    assert held["focus"] == new_focus, held
+    key(keyboard, digit, False)
+    released = seat(lambda s: s["keys_down"] == 0)
+    idle(released)
+    assert released["focus"] == new_focus, released
+    leaving.sync()
+    entering.sync()
+    leaving.one("keyboard_leave", "B")
+    entering.one("keyboard_enter", "B")
+    assert not entering.all("enter_key"), entering.events
+    assert not leaving.all("keyboard_enter") and not entering.all("keyboard_leave")
+    assert [(ev["client"], ev["key"], ev["pressed"]) for ev in leaving.all("key")] == [
+        ("B", e.KEY_LEFTMETA, True), ("B", e.KEY_LEFTMETA, False),
+    ]
+    assert not entering.all("key"), entering.events
+    return changed
+
+
 def exercise(keyboard, mouse, pad, baseline):
     with clients(gestures=True) as original:
         assert {ev["client"] for ev in original.all("frame")} == {"A", "B"}
-        identity = profile(snapshot())
+        pad_id = profile(snapshot())
         center_y(mouse)
         aim(mouse)
         client_pinch(original, pad)
-        destination = navigate(original, pad, baseline)
+        destination, first_focus = navigate(original, pad, baseline)
         with clients(gestures=True) as pair:
             head, state = transfer(pair, mouse, pad, destination)
-            overview(pair, keyboard, pad, head, state)
-            assert profile(snapshot()) == identity
+            head = overview(pair, keyboard, pad, head, state)
+            assert profile(snapshot()) == pad_id
             pair.sync()
             assert not pair.gestures, pair.gestures
             original.sync()
             assert not original.gestures, original.gestures
             assert not original.all("keyboard_enter") and not original.all("button")
             assert not original.all("key")
-            return head
+
+            # The pair populated the tail reached by the swipe. Slots can
+            # be recycled, so match each label to its actual prior receipt.
+            first = original, baseline["workspace"], first_focus
+            second = pair, head["workspace"], state["focus"]
+            back = jump(keyboard, head, second, first, e.KEY_1)
+            final = jump(keyboard, back, first, second, e.KEY_KP2, e.KEY_DOWN, e.KEY_UP)
+            print("navigation: numbered overview restored both workspaces",
+                  identity(back["workspace"]), identity(final["workspace"]))
+            return final
 
 
 def main():
-    with devices() as (keyboard, mouse), open_pad() as pad:
+    keys = {e.EV_KEY: [*KEYBOARD[e.EV_KEY], e.KEY_LEFTMETA, e.KEY_UP, e.KEY_DOWN]}
+    with devices(keys=keys) as (keyboard, mouse), open_pad() as pad:
         start(export=False)
         baseline, _ = receipt(None)
         assert baseline["workspace"]["switches"] == 0

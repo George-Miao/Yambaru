@@ -137,6 +137,10 @@ pub struct Workspace {
 
     /// Signed displacement in logical pixels along the navigation axis.
     pub offset: i32,
+
+    /// One-based highlighted card on a presented, unobscured overview.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overview_number: Option<u32>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]

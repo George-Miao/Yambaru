@@ -14,6 +14,8 @@ use super::{
     window,
 };
 
+mod jumps;
+
 const SUPER: u32 = 125;
 const O: u32 = 24;
 pub(super) const ESC: u32 = 1;
@@ -276,7 +278,10 @@ fn keys(client: &mut Client, expected: &[(u32, bool)]) {
     client.sync();
     let pressed = client.pending.iter().filter_map(|event| match event {
         Event::Key { key, pressed, .. } => Some((*key, *pressed)),
-        Event::Button { .. } | Event::VerticalAxis { .. } | Event::VerticalStop(_) => {
+        Event::EnterKey(_)
+        | Event::Button { .. }
+        | Event::VerticalAxis { .. }
+        | Event::VerticalStop(_) => {
             panic!("{} received shell input: {event:?}", client.name)
         }
         _ => None,

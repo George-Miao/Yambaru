@@ -93,6 +93,7 @@ impl Input {
                         Event::KeyboardLeave
                     }
                 }
+                ClientEvent::EnterKey(key) => Event::EnterKey { key },
                 ClientEvent::Key {
                     key,
                     pressed,
@@ -198,7 +199,6 @@ impl Input {
 fn device(event: ClientEvent) -> Option<Event<'static>> {
     Some(match event {
         ClientEvent::Keymap => Event::Keymap,
-        ClientEvent::EnterKey(key) => Event::EnterKey { key },
         ClientEvent::RepeatInfo { rate, delay } => Event::RepeatInfo { rate, delay },
         ClientEvent::Modifiers {
             serial,

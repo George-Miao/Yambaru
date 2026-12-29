@@ -4,7 +4,7 @@ Use the [delivery map](#delivery-map) to find a stage. Each checklist has expand
 
 See [AGENTS.md](../AGENTS.md) for ownership and review, and the README for the [target demo](../README.md#target-demo), [runtime contracts](../README.md#architecture) and [test fixtures](../README.md#test-pipeline).
 
-**In progress: S08.3.** Add stable keyboard jump labels to the overview. Verify both renderers, confirmed selection, keyboard and input-method isolation, and installed navigation. Gate B remains open for physical qualification.
+**In progress: S06.3.** Fix the native key release race exposed while checking S08.3. The devices guest observed a synthetic key release while the disconnected event node was still live. Verify the ordinary and cancelled paths before adding the recent-window switcher. Gate B remains open for physical qualification.
 
 ## Delivery map
 
@@ -471,6 +471,8 @@ The picker waits for its prompt to appear and keeps input away from apps until t
 **S08.2** [Super+Shift+Minus, Super+Minus and Super+Ctrl+Minus](../README.md#desktop-quickstart) store, summon and cycle scratchpads. The pool keeps original placements, tags and layouts, skips locally hidden copies and does not consume the empty tail. Tests cover switching, unplug, quick reversals, moving and resizing above fullscreen, a rejected Vulkan frame and lock coverage. `yambaru-desktop-vm` checks that the same foot window remains recoverable after a rejected reload, hides instead of minimizing and returns to its original workspace.
 
 **S08.2** The `scratchpad` action launches a named window on demand. Only the first independent window on that launch's ordinary Wayland connection can claim the name. Repeated presses, a different app using the same ID, slow startup, lock and focus changes were checked. A timed-out launch kept the same empty workspace ID even during a repaint before the client was destroyed. `yambaru-session` checked aliases and conflicts across included profiles. `yambaru-desktop-vm` retried after a failed launch, held the next invocation before mapping, then checked the same foot process and window through repeated toggles, reload and closure. `yambaru-session-vm` and `yambaru-lock-vm` passed.
+
+**S08.3** [Numbered overview cards](../README.md#workspace-lab-controls) keep their workspace numbers through a browse, including across workspace 10. Headless clients on two scales and Lavapipe checked the painted numbers, fast presses, source loss, stale and obscured frames, and keyboard and IME isolation. `yambaru-navigation-vm` and `yambaru-desktop-vm` checked each displayed selection, held number-row and keypad jumps in both directions, focus transfer and empty keyboard enter payloads. `yambaru-lock-vm` and `yambaru-cast-vm` passed.
 
 ## S09
 

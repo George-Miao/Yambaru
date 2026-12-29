@@ -244,7 +244,8 @@ fn reachable(
 }
 
 impl Plan {
-    pub(super) fn workspace(groups: u32) -> Self {
+    pub(super) fn workspace(map: &xkb::Keymap) -> Self {
+        let groups = map.num_layouts();
         Self {
             can_stop_sharing: false,
             can_restore_minimized: false,
@@ -258,7 +259,7 @@ impl Plan {
                     (binding, chords)
                 })
                 .collect(),
-            blocked: BTreeMap::new(),
+            blocked: blocked_modifiers(map),
         }
     }
 
@@ -325,18 +326,11 @@ impl Plan {
             }
             resolved.push((binding, chords));
         }
-        let protective = resolved
-            .iter()
-            .any(|(binding, _)| binding.action.protective());
         let scratchpad = resolved
             .iter()
             .any(|(binding, _)| binding.action.scratchpad());
         let binds = |action| resolved.iter().any(|(binding, _)| binding.action == action);
-        let blocked = if protective || scratchpad || binds(Action::RestoreMinimized) {
-            blocked_modifiers(map)
-        } else {
-            BTreeMap::new()
-        };
+        let blocked = blocked_modifiers(map);
         let in_every_layout = |action| {
             (0..map.num_layouts()).all(|group| {
                 resolved.iter().any(|(binding, chords)| {
@@ -366,7 +360,7 @@ impl Plan {
             can_restore_minimized,
             can_recover_scratchpad: scratchpad,
             commands: resolved,
-            blocked: if protective { blocked } else { BTreeMap::new() },
+            blocked,
         })
     }
 }
@@ -502,12 +496,21 @@ impl<I> Policy<I> {
             .map(|(&code, held)| (held.device, code))
     }
 
-    fn protective_chord(&self, (code, mut modifiers, group): Chord) -> Option<Action> {
+    pub(in crate::session) fn modal_modifiers(&self, mods: &ModifiersState) -> Option<Modifiers> {
+        self.with_blocked(Modifiers::default().with(mods)?)
+    }
+
+    fn with_blocked(&self, mut modifiers: Modifiers) -> Option<Modifiers> {
         for held in self.held.values() {
             if let End::BlockedModifier(mods) = &held.end {
                 modifiers = modifiers.with(mods)?;
             }
         }
+        Some(modifiers)
+    }
+
+    fn protective_chord(&self, (code, modifiers, group): Chord) -> Option<Action> {
+        let modifiers = self.with_blocked(modifiers)?;
         let action = &self
             .bindings
             .commands
@@ -544,7 +547,7 @@ impl<I> Policy<I> {
             && let Some(action) = self.protective_chord(chord)
         {
             (Route::Fire(action), End::Consume)
-        } else if gate == Gate::BlockedDesktop {
+        } else if matches!(gate, Gate::Block | Gate::BlockedDesktop) {
             let end = self
                 .bindings
                 .blocked
@@ -552,8 +555,6 @@ impl<I> Policy<I> {
                 .copied()
                 .map_or(End::Consume, End::BlockedModifier);
             (Route::Consume, end)
-        } else if gate == Gate::Block {
-            (Route::Consume, End::Consume)
         } else if matches!(gate, Gate::Inhibited | Gate::InhibitedDesktop)
             && code == ESC
             && exact

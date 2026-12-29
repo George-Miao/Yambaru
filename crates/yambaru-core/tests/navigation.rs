@@ -349,6 +349,102 @@ fn pinch_is_reversible_and_uses_the_keyboard_selection_path() {
 }
 
 #[test]
+fn numbered_cards_keep_their_ordinal_when_browsed_and_retire_with_the_session() {
+    let (d, output, [first, origin, next, tail]) = strip();
+    let mut nav = Navigation::default();
+    assert!(nav.overview(&d, output, true));
+    let shown = nav.labels().unwrap();
+    assert_eq!(shown.selected(), 2);
+    assert_eq!(nav.jump(&d, shown, 22, 4), None);
+    assert_eq!(nav.jump(&d, shown, 22, 1), Some(first));
+    nav.browse(&d, 40.);
+    nav.step(&d, shown, true);
+    nav.browse(&d, 9.);
+    let advanced = nav.labels().unwrap();
+    assert_eq!(advanced.selected(), 3);
+    assert_eq!(nav.jump(&d, shown, 22, 2), None);
+    assert_eq!(nav.jump(&d, advanced, 22, 1), None);
+    assert_eq!(nav.jump(&d, advanced, 22, 2), Some(origin));
+    assert_eq!(nav.jump(&d, advanced, 22, 4), Some(tail));
+    assert_eq!(d.active(output), Some(origin));
+    nav.step(&d, shown, false);
+    let card = nav.jump(&d, nav.labels().unwrap(), 22, 3).unwrap();
+    assert_eq!(
+        nav.confirm(&d, Some(card)),
+        Some(Action::Activate {
+            output,
+            workspace: next
+        })
+    );
+    assert_eq!(nav.labels(), None);
+
+    let pinch = nav
+        .begin(&d, output, 8, Kind::Pinch, Axis::Horizontal, true)
+        .unwrap();
+    nav.pinch(&d, pinch, 0.5);
+    nav.end(&d, pinch, false);
+    assert_eq!(nav.jump(&d, shown, 22, 1), None);
+    let current = nav.labels().unwrap();
+    nav.step(&d, shown, true);
+    assert_eq!(nav.labels(), Some(current));
+    assert_eq!(nav.jump(&d, current, 22, 2), Some(origin));
+    assert_eq!(nav.confirm(&d, Some(origin)), None);
+    assert!(!nav.active());
+    assert!(nav.overview(&d, output, true));
+    assert_eq!(nav.jump(&d, current, 22, 3), None);
+}
+
+#[test]
+fn multi_digit_jumps_require_the_full_visible_number_on_one_page() {
+    let (mut d, output, [_, origin, _, _]) = strip();
+    for index in 4..=11 {
+        let tail = *d.list(output).unwrap().last().unwrap();
+        d.rename(tail, Some(&format!("desk{index}"))).unwrap();
+    }
+    let list = d.list(output).unwrap();
+    let (ninth, tenth, eleventh, last) = (list[8], list[9], list[10], list[11]);
+    let mut nav = Navigation::default();
+    assert!(nav.overview(&d, output, true));
+    nav.browse(&d, 8. * 48.);
+    let keys = nav.labels().unwrap();
+    assert_eq!(keys.selected(), 10);
+    assert_eq!(nav.jump(&d, keys, 22, 0), None);
+    assert_eq!(nav.jump(&d, keys, 22, 9), Some(ninth));
+    assert_eq!(nav.jump(&d, keys, 22, 1), None);
+    assert_eq!(nav.jump(&d, keys, 23, 0), None);
+    assert_eq!(nav.jump(&d, keys, 22, 1), None);
+    nav.remove_device(22);
+    assert_eq!(nav.jump(&d, keys, 22, 0), None);
+    assert_eq!(nav.jump(&d, keys, 22, 1), None);
+    nav.remove_device(23);
+    assert_eq!(nav.jump(&d, keys, 22, 0), Some(tenth));
+    assert_eq!(nav.jump(&d, keys, 22, 1), None);
+    assert_eq!(nav.jump(&d, keys, 22, 1), Some(eleventh));
+    assert_eq!(nav.jump(&d, keys, 22, 1), None);
+    assert_eq!(nav.jump(&d, keys, 22, 2), None);
+    assert_eq!(nav.jump(&d, keys, 22, 1), None);
+    nav.step(&d, keys, true);
+    let keys = nav.labels().unwrap();
+    assert_eq!(nav.jump(&d, keys, 22, 2), None);
+    assert_eq!(nav.jump(&d, keys, 22, 1), None);
+    assert_eq!(nav.jump(&d, keys, 22, 2), Some(last));
+    assert_eq!(d.active(output), Some(origin));
+    nav.step(&d, keys, true);
+    nav.step(&d, keys, true);
+    assert_eq!(nav.labels().unwrap().selected(), 12);
+    nav.browse(&d, -576.);
+    nav.step(&d, keys, false);
+    assert_eq!(nav.labels().unwrap().selected(), 1);
+
+    // Consuming a distant tail changes neither current neighborhood, but
+    // continuing to use the old label table could silently change a key.
+    let shown = nav.labels().unwrap();
+    d.rename(last, Some("extra")).unwrap();
+    assert_eq!(nav.jump(&d, shown, 22, 2), None);
+    assert!(!nav.active());
+}
+
+#[test]
 fn escape_and_retired_overview_cards_never_activate_replacements() {
     let (mut d, output, [_, origin, next, tail]) = strip();
     let mut nav = Navigation::default();

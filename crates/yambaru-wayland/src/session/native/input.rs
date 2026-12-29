@@ -31,7 +31,7 @@ impl Native {
 pub(super) fn activity(event: &Event) -> bool {
     match event {
         Event::Key { cancelled, .. } | Event::Button { cancelled, .. } => !cancelled,
-        Event::KeyRevoked { .. } => false,
+        Event::DeviceLost { .. } | Event::KeyRevoked { .. } => false,
         Event::Motion { delta, raw, .. } => *delta != (0., 0.) || *raw != (0., 0.),
         Event::Axis { frame, .. } => {
             frame.axis != (0., 0.) || frame.v120.is_some_and(|v| v != (0, 0))
@@ -110,6 +110,7 @@ impl State {
                 self.native_key(device, code, down, time, cancelled, terminal);
             }
             Event::KeyRevoked { device, code } => self.revoke_key(device, code),
+            Event::DeviceLost { device } => self.retire_navigation_device(device),
             Event::Axis { device, frame } => {
                 if self.navigation_axis(device, &frame) {
                     return;
