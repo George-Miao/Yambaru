@@ -123,7 +123,12 @@ fn rotated_output_preserves_portrait_cursor_and_capture_but_scans_out_landscape(
         let frame = session.gpu_frame(0).unwrap();
         Slot::new(&mut raw, 640, 480, 2592)
             .unwrap()
-            .resolve(frame, yambaru_kms::Encoding::Sdr, head.current_transform())
+            .resolve(
+                frame,
+                yambaru_kms::Encoding::Sdr,
+                head.current_transform(),
+                None,
+            )
             .unwrap();
         let offset = 79 * 2592 + 580 * 4;
         assert_eq!(raw[offset..offset + 4], cursor);

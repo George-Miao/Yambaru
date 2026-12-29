@@ -4,7 +4,7 @@ Use the [delivery map](#delivery-map) to find a stage. Each checklist has expand
 
 See [AGENTS.md](../AGENTS.md) for ownership and review, and the README for the [target demo](../README.md#target-demo), [runtime contracts](../README.md#architecture) and [test fixtures](../README.md#test-pipeline).
 
-**Active: Framework scanout and frame pacing (S10.1).** The private test profile enables the [FPS counter](../README.md#frame-rate). Per-output sampling is available through `yam snapshot`; the physical session has not been rerun. Cut the final copy for cursor and terminal updates. Physical timing, [touchpad checks](../README.md#physical-qualification-pending) and HDR signaling still need hardware evidence.
+**Framework retest pending (S10.1).** The private test profile uses the added column and workspace shortcuts and enables the [FPS counter](../README.md#frame-rate). Retest Tern typing, scrolling and pointer motion on the physical panel. Record the renderer and completed presentations, then check the [touchpad](../README.md#physical-qualification-pending). Physical HDR signaling is still unverified.
 
 ## Delivery map
 
@@ -560,6 +560,8 @@ Changing which applications are protected cancels both pending prompts and activ
 </details>
 
 **S10.1** [Per-output FPS](../README.md#frame-rate) uses confirmed native flips, independently of the nominal panel rate. The latest frame interval and active compositor backend are available in `yam snapshot`. Isolated Pixman and Vulkan tests check counter pixels, hiding and capture exclusion. The operator profile opts in; other profiles remain unchanged. No frame rate was measured in the previous physical trial.
+
+**S10.1** The final copy for unrotated Vulkan outputs now covers changes since the idle buffer was last displayed, including the prior cursor position. Both buffers are initialized after a transition. A padded two-buffer test exercises SDR, PQ and empty updates. Isolated Lavapipe compares every pixel after cursor motion against a full resolve. This is not a Framework frame-rate or input latency measurement.
 
 **Framework frame-copy check.** The Framework Laptop 13 Pro reported a 120 Hz panel mode, not 120 completed frames per second. A separate offscreen check on Intel `xe` (Linux 7.3.9, Mesa 26.3.2) moved a synthetic cursor over a styled SDR window. The compositor repainted 28x24 pixels but copied the complete resolved image. The first compatible Vulkan memory type was coherent but uncached. A later compatible type was also host-cached.
 

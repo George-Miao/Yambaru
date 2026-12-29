@@ -12,6 +12,44 @@ use yambaru_render::Frame;
 
 use super::State;
 
+// The next KMS back buffer is the previous front, not the latest one.
+// Repair what it missed as well as the compositor's new repaint. The first
+// two writes of each uninterrupted pair must initialize both buffers.
+#[derive(Clone, Copy)]
+pub(in crate::session) struct Damage {
+    encoding: Encoding,
+    repaint: [i32; 4],
+}
+
+impl Damage {
+    fn advance(
+        previous: Option<Self>,
+        encoding: Encoding,
+        repaint: [i32; 4],
+        full: [i32; 4],
+    ) -> (Self, [i32; 4]) {
+        let Some(old) = previous.filter(|old| old.encoding == encoding) else {
+            return (
+                Self {
+                    encoding,
+                    repaint: full,
+                },
+                full,
+            );
+        };
+        let [l, t, r, b] = repaint;
+        let [x, y, right, bottom] = old.repaint;
+        let area = if l == r || t == b {
+            old.repaint
+        } else if x == right || y == bottom {
+            repaint
+        } else {
+            [l.min(x), t.min(y), r.max(right), b.max(bottom)]
+        };
+        (Self { encoding, repaint }, area)
+    }
+}
+
 pub(in crate::session) struct Slot<'a> {
     bytes: &'a mut [u8],
     size: Size<i32, Physical>,
@@ -102,29 +140,48 @@ impl<'a> Slot<'a> {
         frame: &Frame,
         encoding: Encoding,
         transform: Transform,
-    ) -> io::Result<()> {
+        previous: Option<Damage>,
+    ) -> io::Result<Option<Damage>> {
         let size = transform.transform_size(self.size);
         if frame.size() != [size.w as u32, size.h as u32] {
             return Err(io::Error::other("frame and scanout have different sizes"));
         }
-        if transform == Transform::Normal {
-            let copied = match encoding {
-                Encoding::Sdr => frame.copy_xrgb8888(self.bytes, self.stride as u32),
-                Encoding::Pq => frame.copy_xrgb2101010(self.bytes, self.stride as u32),
-            };
-            if !copied.map_err(io::Error::other)? {
-                return Err(io::Error::other("incomplete frame at scanout"));
-            }
-        } else {
-            let bytes = match encoding {
-                Encoding::Sdr => frame.xrgb8888(),
-                Encoding::Pq => frame.xrgb2101010(),
-            }
-            .map_err(io::Error::other)?
-            .ok_or_else(|| io::Error::other("incomplete frame at scanout"))?;
-            self.rotate(transform, bytes.as_chunks::<4>().0);
+        let bytes = match encoding {
+            Encoding::Sdr => frame.xrgb8888(),
+            Encoding::Pq => frame.xrgb2101010(),
         }
-        Ok(())
+        .map_err(io::Error::other)?
+        .ok_or_else(|| io::Error::other("incomplete frame at scanout"))?;
+        if transform != Transform::Normal {
+            self.rotate(transform, bytes.as_chunks::<4>().0);
+            return Ok(None);
+        }
+        // Display resolves use a fixed dither seed. A retained pixel outside
+        // Frame::repaint is therefore identical after packing, including PQ.
+        let (damage, area) =
+            Damage::advance(previous, encoding, frame.repaint(), [0, 0, size.w, size.h]);
+        self.copy_area(bytes, area);
+        Ok(Some(damage))
+    }
+
+    fn copy_area(self, src: &[u8], [left, top, right, bottom]: [i32; 4]) {
+        if left >= right || top >= bottom {
+            return;
+        }
+        let row = self.size.w as usize * 4;
+        let start = left as usize * 4;
+        let end = right as usize * 4;
+        let rows = top as usize..bottom as usize;
+        if start == 0 && end == row && row == self.stride {
+            let range = rows.start * row..rows.end * row;
+            self.bytes[range.clone()].copy_from_slice(&src[range]);
+            return;
+        }
+        for y in rows {
+            let out = y * self.stride;
+            let input = y * row;
+            self.bytes[out + start..out + end].copy_from_slice(&src[input + start..input + end]);
+        }
     }
 
     // Invert the surface transform to map scene pixels to the panel. Work
@@ -175,6 +232,62 @@ impl<'a> Slot<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn alternating_padded_buffers_restore_disappearing_pixels_and_survive_signal_changes() {
+        #[repr(align(4))]
+        struct Pixels([u8; 40 * 7]);
+        let mut buffers = [const { Pixels([0x55; 40 * 7]) }; 2];
+        let mut source = [[0; 4]; 8 * 7];
+        let mut history = None;
+        let full = [0, 0, 8, 7];
+        let mut frame = 0;
+        for encoding in [Encoding::Sdr, Encoding::Pq, Encoding::Sdr] {
+            let base = if encoding == Encoding::Sdr {
+                [0x22, 0x11, 0, 0xff]
+            } else {
+                [0x56, 0x34, 0x12, 0xc5]
+            };
+            source.fill(base);
+            // Exercise even an initial partial receipt, then cursor motion,
+            // a disappearing cursor and two control-only receipts.
+            for (i, change) in [
+                [1, 2, 2, 3],
+                [1, 2, 4, 3],
+                [3, 2, 5, 3],
+                [4, 2, 5, 3],
+                [0; 4],
+                [0; 4],
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                source[16..24].fill(base);
+                if i < 3 {
+                    source[16 + [1, 3, 4][i]] = [0xff; 4];
+                }
+                let (next, area) = Damage::advance(history, encoding, change, full);
+                if i == 2 {
+                    assert_eq!(area, [1, 2, 5, 3]);
+                }
+                let out = &mut buffers[frame % 2].0;
+                Slot::new(out, 8, 7, 40)
+                    .unwrap()
+                    .copy_area(source.as_flattened(), area);
+                for (actual, expected) in out
+                    .as_chunks::<40>()
+                    .0
+                    .iter()
+                    .zip(source.as_chunks::<8>().0)
+                {
+                    assert_eq!(&actual[..32], expected.as_flattened());
+                    assert_eq!(&actual[32..], &[0x55; 8]);
+                }
+                frame += 1;
+                history = Some(next);
+            }
+        }
+    }
 
     #[test]
     fn every_packed_channel_survives_odd_extents_and_the_last_strip() {

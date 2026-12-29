@@ -185,6 +185,9 @@ struct Screen {
     signal: SignalState,
     white_nits: u16,
     presented: Option<u64>,
+    // Only a matching, confirmed flip lets the next alternating slot reuse
+    // these pixels. The display never lends it before then.
+    damage: Option<slot::Damage>,
     dirty: bool,
 }
 
@@ -408,6 +411,7 @@ impl Native {
                         .find(|s| s.mode.id == id)
                         .expect("retained native display");
                     reset_fps(&screen.head);
+                    screen.damage = None;
                     screen.signal = self.display.signal(id)?;
                     screen.presented = None;
                     screen.dirty = true;
@@ -420,6 +424,7 @@ impl Native {
                     // Signal verification failed, even if the scene receipt
                     // for this generation has already been retired.
                     reset_fps(&screen.head);
+                    screen.damage = None;
                     state.stop_sharing();
                     screen.signal = self.display.signal(id)?;
                     let discarded = match gpu {
@@ -466,6 +471,7 @@ impl Native {
                         }
                     } else {
                         reset_fps(&screen.head);
+                        screen.damage = None;
                         if signal != screen.signal {
                             screen.presented = None;
                         }
@@ -605,6 +611,7 @@ impl Native {
             }
             let frame = self.next_frame;
             let result = self.display.present(id, frame, |bytes, w, h, stride| {
+                screen.damage = None;
                 slot::Slot::new(bytes, w, h, stride)?.draw(
                     state,
                     renderer,
@@ -645,19 +652,25 @@ impl Native {
             .ok_or(io::ErrorKind::NotFound)?;
         let id = screen.mode.id;
         let encoding = screen.signal.target;
+        let mut damage = None;
         let accepted = self.display.present_encoded(
             id,
             frame.target.frame,
             encoding,
             |dst, w, h, stride| {
-                slot::Slot::new(dst, w, h, stride)?.resolve(
+                // A rejected commit may already have overwritten the back
+                // buffer. Drop its history unless this draw is accepted.
+                damage = slot::Slot::new(dst, w, h, stride)?.resolve(
                     frame,
                     encoding,
                     screen.head.current_transform(),
-                )
+                    screen.damage.take(),
+                )?;
+                Ok(())
             },
         )?;
         if accepted {
+            screen.damage = damage;
             return Ok(Submission::Accepted);
         }
         screen.signal = self.display.signal(id)?;
@@ -791,6 +804,7 @@ impl Native {
             signal,
             white_nits: config.white_nits,
             presented: None,
+            damage: None,
             dirty: true,
         };
         if let Some(gpu) = gpu {

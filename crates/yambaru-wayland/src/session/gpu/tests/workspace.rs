@@ -106,6 +106,44 @@ pub(super) async fn settle(session: &mut Session) {
     }
 }
 
+#[test]
+#[ignore = "requires isolated Lavapipe"]
+fn alternating_scanout_slots_match_the_full_resolve_across_cursor_moves() {
+    use smithay::utils::Transform;
+    use yambaru_kms::Encoding;
+
+    use crate::session::native::slot::Slot;
+
+    render_desktop(async |session| {
+        let _clients = columns(session).await;
+        let mut pair = [vec![0xaa; 640 * 480 * 4], vec![0x55; 640 * 480 * 4]];
+        let mut damage = None;
+        for (index, x) in [59., 63., 65., 72., 88., 120., 510.]
+            .into_iter()
+            .enumerate()
+        {
+            session.input(TestInput::Motion(x, 202., 2 + index as u32));
+            let target = wait(session, 0).await;
+            let frame = session.gpu_frame(0).unwrap();
+            let pixels = &mut pair[index % 2];
+            damage = Slot::new(pixels, 640, 480, 640 * 4)
+                .unwrap()
+                .resolve(frame, Encoding::Sdr, Transform::Normal, damage)
+                .unwrap();
+            let reference = frame.xrgb8888().unwrap().unwrap();
+            assert!(
+                pixels.as_slice() == reference,
+                "stale cursor or background at frame {index}"
+            );
+            assert!(session.flip(target, session.state.started.elapsed(), target.frame));
+            if index == 3 {
+                let [left, top, right, bottom] = session.workspace_gpu_damage(0).unwrap();
+                assert!((right - left) * (bottom - top) < 640 * 480 / 8);
+            }
+        }
+    });
+}
+
 // A proposed owner is still inactive before the flip. Compare the actual
 // client buffer independently of focus and preview dimming on each head.
 pub(super) fn unshaded(session: &mut Session) {
