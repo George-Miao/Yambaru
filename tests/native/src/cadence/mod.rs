@@ -1,7 +1,9 @@
 use std::io::{self, Write};
+use std::os::fd::AsFd;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use serde::Serialize;
 
 use self::buffers::Frame;
@@ -18,7 +20,7 @@ const SAMPLES: usize = 48;
 const MIN_SAMPLES: usize = 16;
 const CASE_BUDGET: Duration = Duration::from_secs(5);
 
-pub(super) fn run(socket: &Path, node: Option<&Path>) -> io::Result<()> {
+pub(super) fn run(socket: &Path, node: Option<&Path>, wait_ack: bool) -> io::Result<()> {
     let node = node.map(RenderNode::new).transpose()?;
     let transport = if node.is_some() { "dmabuf" } else { "shm" };
     let mut client = Client::connect(socket, node, Instant::now() + TIMEOUT)?;
@@ -36,7 +38,54 @@ pub(super) fn run(socket: &Path, node: Option<&Path>) -> io::Result<()> {
             full,
         },
     )?;
-    writeln!(out)
+    writeln!(out)?;
+    if wait_ack {
+        // Keep the final surface mapped without posting more frames while the
+        // operator joins the native and desktop receipts.
+        out.flush()?;
+        let deadline = Instant::now() + Duration::from_secs(6);
+        await_receipt(&io::stdin(), deadline, || {
+            client.refresh_interval(deadline)?;
+            writeln!(out, "R")?;
+            out.flush()
+        })?;
+    }
+    Ok(())
+}
+
+fn await_receipt(
+    input: &impl AsFd,
+    deadline: Instant,
+    refresh: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
+    let mut refresh = Some(refresh);
+    let mut fds = [PollFd::new(input, PollFlags::IN)];
+    loop {
+        let remaining = deadline
+            .checked_duration_since(Instant::now())
+            .ok_or(io::ErrorKind::TimedOut)?;
+        let timeout = Timespec::try_from(remaining).map_err(io::Error::other)?;
+        match poll(&mut fds, Some(&timeout)) {
+            Ok(0) => return Err(io::ErrorKind::TimedOut.into()),
+            Err(rustix::io::Errno::INTR) => continue,
+            Err(error) => return Err(error.into()),
+            Ok(_) => {}
+        }
+        let mut request = [0];
+        if rustix::io::read(input, &mut request)? != 1 {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        match request[0] {
+            b'1' => return Ok(()),
+            b'R' => {
+                let recover = refresh
+                    .take()
+                    .ok_or_else(|| io::Error::other("duplicate interval refresh"))?;
+                recover()?;
+            }
+            _ => return Err(io::Error::other("invalid cadence acknowledgement")),
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -113,6 +162,26 @@ fn summarize(ns: &mut [u64], refresh_ns: u32) -> Summary {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_timeout_or_disconnected_operator_cannot_confirm_a_receipt() {
+        let (input, output) = rustix::pipe::pipe().unwrap();
+        assert_eq!(
+            await_receipt(&input, Instant::now(), || unreachable!())
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::TimedOut
+        );
+        let deadline = Instant::now() + Duration::from_secs(1);
+        rustix::io::write(&output, b"0").unwrap();
+        assert!(await_receipt(&input, deadline, || unreachable!()).is_err());
+        rustix::io::write(&output, b"RR").unwrap();
+        assert!(await_receipt(&input, deadline, || Ok(())).is_err());
+        rustix::io::write(&output, b"R1").unwrap();
+        drop(output);
+        await_receipt(&input, deadline, || Ok(())).unwrap();
+        assert!(await_receipt(&input, deadline, || unreachable!()).is_err());
+    }
 
     #[test]
     fn round_only_after_accumulating_and_classifying_intervals() {

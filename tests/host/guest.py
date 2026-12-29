@@ -351,11 +351,18 @@ def main():
             print(report)
             head, small, full, scope, result = report.splitlines()
             assert head.startswith(f"vkms {connector} ") and "scale=1.7 backend=pixman source=wl_callback transport=shm " in head, head
+            samples = 0
             for name, line in (("small", small), ("full", full)):
                 assert line.startswith(name + ": "), line
                 timing = dict(field.split("=") for field in line.split()[1:])
                 assert int(timing["samples"]) >= 16 and float(timing["fps"]) > 0, timing
                 assert 0 < int(timing["median_us"]) <= int(timing["p99_us"]), timing
+                samples += int(timing["samples"])
+            # The receipt must follow both workloads, not just the first map.
+            measured = re.search(r" frames=(\d+)->(\d+) fps=(\d+) last_frame_us=(\d+)$", head)
+            assert measured, head
+            first, last, fps, interval = map(int, measured.groups())
+            assert last - first >= samples and fps > 0 and interval > 0, head
             assert scope == "Virtual display only; no physical scanout tested."
             assert result == "PASS cadence: small and full presented."
             recovered()

@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import re
+import select
 import signal
 import stat
 import subprocess as sp
@@ -36,6 +37,19 @@ def require(condition, message):
         raise RuntimeError(message)
 
 
+@dataclass(frozen=True)
+class Gpu:
+    drm: Path
+    render: Path
+    render_dev: int
+    primary: tuple[int, int]
+    device: tuple[int, int]
+
+    def check(self, connector):
+        # A hotplug can even reuse both DRM minors on a different device.
+        require(discover(self.drm, self.render) == (connector, self), "connected DRM device changed")
+
+
 def discover(drm, render=None):
     connected = [p.parent.name for p in drm.glob("card*-*/status")
                  if p.read_text().strip() == "connected"]
@@ -44,17 +58,24 @@ def discover(drm, render=None):
     require(re.fullmatch(r"card[0-9]+", card) and re.fullmatch(r"[A-Za-z0-9-]+", connector)
             and not connector.startswith(("Virtual-", "Writeback-", "Unknown-")),
             "unsupported connector")
+    gpu = None
     if render is not None:
         # Match the actual character device, not just a plausible basename.
         node = render.lstat()
         entry = drm / render.name
-        require(stat.S_ISCHR(node.st_mode) and (entry / "dev").read_text().strip() ==
-                f"{os.major(node.st_rdev)}:{os.minor(node.st_rdev)}", "wrong DRM render node")
-        require((entry / "device").samefile(drm / card / "device"),
+        require(stat.S_ISCHR(node.st_mode) and os.major(node.st_rdev) == 226
+                and (entry / "dev").read_text().strip() == f"226:{os.minor(node.st_rdev)}",
+                "wrong DRM render node")
+        device = (drm / card / "device").stat()
+        require(os.path.samestat(device, (entry / "device").stat()),
                 "render node does not belong to the connected display")
+        primary = (drm / card / "dev").read_text().strip()
+        require(re.fullmatch(r"226:[0-9]+", primary), "invalid DRM primary")
+        gpu = Gpu(drm, render, node.st_rdev, tuple(map(int, primary.split(":"))),
+                  (device.st_dev, device.st_ino))
     # The bus binding (e.g. vc4-drm) is not DRM_IOCTL_VERSION.name (vc4).
     # Leave card probing to the seat owner and pin its reported driver.
-    return connector
+    return connector, gpu
 
 
 def discover_vkms(drm):
@@ -102,15 +123,15 @@ def preflight():
     require(runtime.is_absolute() and info.st_uid == uid and info.st_mode & 0o777 == 0o700,
             "requires a private user runtime")
     tty = active_tty()
-    session = sp.check_output(
-        ["loginctl", "show-session", "self"], stdin=sp.DEVNULL, stderr=sp.DEVNULL,
-        text=True, timeout=2,
-    )
+    with child(["loginctl", "show-session", "self"], None, None, stdout=sp.PIPE) as login:
+        session = capture(login, monotonic() + 2, 65536).decode()
     require({f"User={uid}", f"TTY={tty}", f"VTNr={tty[3:]}", "Active=yes", "Remote=no"}
             .issubset(session.splitlines()), "wrong local session")
-    connector = (discover_vkms(Path("/sys/bus/faux/devices/vkms/drm")) if vkms
-                 else discover(Path("/sys/class/drm"), render))
-    return runtime, connector, require_pad, vkms, desktop, scale, render
+    if vkms:
+        connector, gpu = discover_vkms(Path("/sys/bus/faux/devices/vkms/drm")), None
+    else:
+        connector, gpu = discover(Path("/sys/class/drm"), render)
+    return runtime, connector, require_pad, vkms, desktop, scale, gpu
 
 
 def configure(run, connector, tap, desktop, scale=None):
@@ -202,7 +223,7 @@ def wait_reason(state, connector, tap, previous=None, require_pad=False, vkms=Fa
     if previous and focus is None:
         pending.append("waiting for client focus")
     # The first flip after an idle gap starts a new history, not an interval.
-    if tap is None and previous and previous["seat"]["focus"] is not None and not has_interval(head):
+    if tap is None and previous and not has_interval(head):
         pending.append("waiting for flip timing")
     if any(p["tap_requested"] is not tap for p in pads):
         pending.append("requested tap setting not applied")
@@ -286,7 +307,13 @@ def desktop_receipt(snapshot, event, previous=None):
     return Receipt(epoch, revision, output, workspace, window)
 
 
-def cadence_report(data, initial, head, scale, render=None):
+def require_primary(head, primary):
+    reported = head.get("drm_primary")
+    require(isinstance(reported, list) and all(type(n) is int for n in reported)
+            and tuple(reported) == primary, "missing or mismatched DRM primary")
+
+
+def cadence_report(data, initial, head, scale, primary=None):
     def unique_fields(pairs):
         fields = dict(pairs)
         require(len(fields) == len(pairs), "duplicate cadence field")
@@ -299,9 +326,11 @@ def cadence_report(data, initial, head, scale, render=None):
     report = json.loads(data, object_pairs_hook=unique_fields)
     require(isinstance(report, dict) and report.keys() == {"transport", "source", "small", "full"},
             "missing or unexpected cadence fields")
-    transport = "shm" if render is None else "dmabuf"
+    transport = "shm" if primary is None else "dmabuf"
     require(report["transport"] == transport, "wrong cadence transport")
-    if render is not None:
+    if primary is not None:
+        require_primary(initial, primary)
+        require_primary(head, primary)
         require(head["backend"] == "vulkan" and head["driver"] != "vkms",
                 "DMA-BUF cadence requires a physical Vulkan output")
     source = "wp_presentation" if head["backend"] == "vulkan" else "wl_callback"
@@ -329,26 +358,74 @@ def cadence_report(data, initial, head, scale, render=None):
 
 
 @contextmanager
-def child(command, run, env, stdin=sp.DEVNULL, stdout=sp.DEVNULL):
+def child(command, run, env, stdin=sp.DEVNULL, stdout=sp.DEVNULL, stderr=sp.DEVNULL, *, graceful=False):
     require(not cancelled, "trial interrupted")
     active_tty()
-    stderr = sp.STDOUT if stdout == sp.PIPE else sp.DEVNULL
     process = sp.Popen(command, cwd=run, env=env, stdin=stdin, stdout=stdout, stderr=stderr)
     try:
         yield process
     finally:
+        if process.stdin:
+            process.stdin.close()
         if process.stdout:
             process.stdout.close()
-        if process.poll() is None:
+        if process.poll() is None and (graceful or not cancelled):
             process.terminate()
             try:
                 process.wait(timeout=1)
             except sp.TimeoutExpired:
-                process.kill()
-                process.wait(timeout=1)
+                pass
+        if process.poll() is None:
+            process.kill()
+            process.wait(timeout=1)
 
 
-def trial(run, connector, require_pad, vkms, desktop, scale, render):
+def capture(process, end, limit, *, line=False):
+    """Read a bounded reply, checking cancellation even after a child closes stdout."""
+    data = bytearray()
+    eof = False
+    while True:
+        require(not cancelled, "trial interrupted")
+        remaining = end - monotonic()
+        require(remaining > 0, f"{process.args[0]} timed out")
+        wait = min(0.05, remaining)
+        if eof:
+            try:
+                status = process.wait(timeout=wait)
+            except sp.TimeoutExpired:
+                continue
+            if status:
+                raise RuntimeError(f"{process.args[0]} exited {status}: {data[:240].decode(errors='replace')}")
+            require(not line, "cadence client exited before acknowledgement")
+            return data
+        if not select.select([process.stdout], [], [], wait)[0]:
+            continue
+        chunk = os.read(process.stdout.fileno(), min(65536, limit + 1 - len(data)))
+        if not chunk:
+            eof = True
+            continue
+        data.extend(chunk)
+        require(len(data) <= limit, f"excessive {process.args[0]} output")
+        if line and b"\n" in chunk:
+            require(data.find(b"\n") == len(data) - 1, "unexpected trailing cadence output")
+            return data
+
+
+def refresh_interval(panel, end):
+    # Only recover an expired counter, never restart a measured workload.
+    require(not cancelled, "trial interrupted")
+    os.write(panel.stdin.fileno(), b"R")
+    require(capture(panel, end, 2, line=True) == b"R\n", "missing interval refresh")
+
+
+def acknowledge(panel, end):
+    require(not cancelled, "trial interrupted")
+    os.write(panel.stdin.fileno(), b"1")
+    panel.stdin.close()
+    capture(panel, end, 0)
+
+
+def trial(run, connector, require_pad, vkms, desktop, scale, gpu):
     env = dict(PATH=os.environ["PATH"], HOME=str(run), XDG_RUNTIME_DIR=str(run),
                LANG="C.UTF-8", LIBSEAT_BACKEND="logind")
     for key in ("XDG_DATA_DIRS", "XKB_CONFIG_ROOT", "FONTCONFIG_FILE"):
@@ -367,8 +444,8 @@ def trial(run, connector, require_pad, vkms, desktop, scale, render):
     receipt = None
 
     def query(command, end):
-        reply = sp.check_output(["yam", command], cwd=run, env=env, stdin=sp.DEVNULL,
-                                stderr=sp.DEVNULL, timeout=min(2, max(0, end - monotonic())))
+        with child(["yam", command], run, env, stdout=sp.PIPE) as yam:
+            reply = capture(yam, min(end, monotonic() + 2), 1 << 20)
         require(not cancelled, "trial interrupted")
         return json.loads(reply)
 
@@ -376,17 +453,24 @@ def trial(run, connector, require_pad, vkms, desktop, scale, render):
         nonlocal receipt
         end = min(deadline, monotonic() + (6 if previous else 10))
         reason = "no native snapshot"
+        refreshed = False
         while monotonic() < end:
             require(not cancelled, "trial interrupted")
             active_tty()
             require(daemon.poll() is None, f"native daemon exited: {daemon.returncode}")
             if panel is not None and panel.poll() is not None:
-                reason = panel.stdout.read(240).decode(errors="replace") if panel.stdout else ""
-                raise RuntimeError(f"client exited {panel.returncode} before snapshot: {reason}")
+                raise RuntimeError(f"client exited {panel.returncode} before snapshot")
             if (run / DISPLAY).is_socket() and (run / "yambaru.sock").is_socket():
                 snapshot = query("snapshot", end)
                 native = snapshot["native"]
                 reason = wait_reason(native, connector, tap, previous, require_pad, vkms, desktop)
+                # The live counter expires after one second. A long last
+                # interval or slow snapshot must not strand an idle client.
+                if previous and tap is None and not has_interval(native["outputs"][0]):
+                    require(not refreshed, "no flip interval after receipt refresh")
+                    refresh_interval(panel, end)
+                    refreshed = True
+                    continue
                 if reason is None and desktop:
                     current = desktop_receipt(snapshot, query("desktop", end), receipt)
                     if current is None:
@@ -398,24 +482,33 @@ def trial(run, connector, require_pad, vkms, desktop, scale, render):
             sleep(0.06)
         raise RuntimeError(f"{label}: {reason}")
 
-    with child(server, run, env, stdin=None) as daemon:
+    # Even after a cancelled request, allow the compositor to drain submitted
+    # work and disable the CRTC within the guardian's termination grace.
+    with child(server, run, env, stdin=None, graceful=True) as daemon:
         state = sample("initial", tap)
         head = state["outputs"][0]
         if scale is not None:
-            client = ["yambaru-native-clients", "--cadence", run / DISPLAY]
-            if render is not None:
-                client.extend(("--dmabuf", render))
+            client = ["yambaru-native-clients", "--cadence", run / DISPLAY, "--wait-ack"]
+            primary = None
+            if gpu is not None:
+                primary = gpu.primary
+                require_primary(head, primary)
+                gpu.check(connector)
+                client.extend(("--dmabuf", gpu.render))
             end = min(deadline, monotonic() + 14)
-            with child(client, run, env, stdout=sp.PIPE) as panel:
-                focused = sample("focused", tap, state)
-                timed = sample("timed", tap, focused)
-                require(panel.poll() is None, "cadence client exited before timing")
-                data, _ = panel.communicate(timeout=max(0, end - monotonic()))
-                if panel.returncode:
-                    raise RuntimeError(f"cadence client exited {panel.returncode}: {data[:240].decode(errors='replace')}")
+            with child(client, run, env, stdin=sp.PIPE, stdout=sp.PIPE, stderr=sp.STDOUT) as panel:
+                # The report follows both workloads. The last buffer stays mapped
+                # until we confirm its focused desktop and the output interval.
+                data = capture(panel, end, 8192, line=True)
+                if not data.startswith(b"{"):
+                    raise RuntimeError(f"cadence client failed: {data[:240].decode(errors='replace')}")
+                timed = sample("timed", tap, state)
+                report = cadence_report(data, head, timed["outputs"][0], scale, primary)
+                if gpu is not None:
+                    gpu.check(connector)
+                acknowledge(panel, deadline)
                 active_tty()
                 require(not cancelled and daemon.poll() is None, "cadence interrupted")
-                report = cadence_report(data, head, timed["outputs"][0], scale, render)
             print(report)
             return
         client = ["foot", "--config=/dev/null", "-f", "monospace:size=19", "-W", "96x30",

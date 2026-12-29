@@ -4,13 +4,19 @@ from copy import deepcopy
 import json
 import os
 from pathlib import Path
+import signal
 import stat
+import subprocess as sp
+import sys
 from tempfile import TemporaryDirectory
+from threading import Timer
+from time import monotonic
 import tomllib
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
+import smoke
 from smoke import cadence_report, configure, desktop_receipt, discover, discover_vkms, trial_options, wait_reason
 
 DISPLAY = "HDMI-A-2"
@@ -56,7 +62,8 @@ def desktop(focus):
 
 class Cadence(unittest.TestCase):
     def setUp(self):
-        self.initial = dict(focused()["outputs"][0], scale=1.7, backend="vulkan", refresh_mhz=120000)
+        self.initial = dict(focused()["outputs"][0], scale=1.7, backend="vulkan", refresh_mhz=120000,
+                            drm_primary=[226, 3])
         self.head = dict(self.initial, presented_frame=51, fps=20, last_frame_us=50000)
         stats = dict(samples=40, elapsed_us=2000000, median_us=50000, p99_us=51000,
                      missed=40, refresh_ns=8333333)
@@ -95,9 +102,9 @@ class Cadence(unittest.TestCase):
         self.assertIn("last_frame_us=50000", report)
 
     def test_dmabuf_requires_matching_transport_and_physical_vulkan_feedback(self):
-        node = Path("/dev/dri/renderD128")
+        primary = (226, 3)
         dma = dict(self.data, transport="dmabuf")
-        report = cadence_report(json.dumps(dma), self.initial, self.head, 1.7, node)
+        report = cadence_report(json.dumps(dma), self.initial, self.head, 1.7, primary)
         self.assertIn("backend=vulkan source=wp_presentation transport=dmabuf", report)
         self.assertEqual(report.splitlines()[-1], "PASS cadence: small and full presented.")
         with self.assertRaisesRegex(RuntimeError, "transport"):
@@ -105,11 +112,24 @@ class Cadence(unittest.TestCase):
         for change in (dict(transport="shm"), dict(transport=None), dict(source="wl_callback"),
                        dict(backend="vulkan")):
             with self.subTest(change=change), self.assertRaises(RuntimeError):
-                cadence_report(json.dumps(dict(dma, **change)), self.initial, self.head, 1.7, node)
+                cadence_report(json.dumps(dict(dma, **change)), self.initial, self.head, 1.7, primary)
         for change in (dict(backend="pixman"), dict(driver="vkms")):
             with self.subTest(change=change), self.assertRaisesRegex(RuntimeError, "physical Vulkan"):
                 cadence_report(json.dumps(dict(dma, source="wl_callback")), dict(self.initial, **change),
-                               dict(self.head, **change), 1.7, node)
+                               dict(self.head, **change), 1.7, primary)
+
+    def test_dmabuf_rejects_namesake_output_on_another_card_or_old_ipc(self):
+        data = json.dumps(dict(self.data, transport="dmabuf"))
+        for stage in ("initial", "measured"):
+            for primary in (None, [226, 5], [226, 3.0], [226, 3, 0]):
+                initial, measured = self.initial.copy(), self.head.copy()
+                head = initial if stage == "initial" else measured
+                if primary is None:
+                    del head["drm_primary"]
+                else:
+                    head["drm_primary"] = primary
+                with self.subTest(stage=stage, primary=primary), self.assertRaisesRegex(RuntimeError, "DRM primary"):
+                    cadence_report(data, initial, measured, 1.7, (226, 3))
 
     def test_missing_or_ambiguous_transport_is_not_shm(self):
         duplicate = '{"transport":"dmabuf",' + json.dumps(self.data)[1:]
@@ -128,15 +148,75 @@ class Cadence(unittest.TestCase):
     def test_newly_focused_window_needs_a_pair_of_flips_after_idle(self):
         before = focused()
         before["seat"]["focus"] = None
-        first = focused()
-        first["outputs"][0]["presented_frame"] += 1
-        self.assertIsNone(wait_reason(first, DISPLAY, None, before, desktop=True))
         current = focused()
         head = current["outputs"][0]
         head.update(presented_frame=50, fps=None, last_frame_us=None)
-        self.assertIn("flip timing", wait_reason(current, DISPLAY, None, first, desktop=True))
+        self.assertIn("flip timing", wait_reason(current, DISPLAY, None, before, desktop=True))
         head.update(presented_frame=51, fps=120, last_frame_us=8333)
-        self.assertIsNone(wait_reason(current, DISPLAY, None, first, desktop=True))
+        self.assertIsNone(wait_reason(current, DISPLAY, None, before, desktop=True))
+
+    def test_completed_client_waits_for_one_late_focused_receipt(self):
+        before, baseline = desktop(False)
+        current, event = desktop(True)
+        current["native"]["outputs"][0].update(presented_frame=148, fps=240, last_frame_us=4167)
+        script = """
+import sys
+print('measured', flush=True)
+sys.exit(0 if sys.stdin.buffer.read(1) == b'1' else 1)
+"""
+        with TemporaryDirectory() as tmp, patch.object(smoke, "active_tty"):
+            with smoke.child([sys.executable, "-I", "-B", "-c", script], tmp, {},
+                             stdin=sp.PIPE, stdout=sp.PIPE) as panel:
+                end = monotonic() + 3
+                self.assertEqual(smoke.capture(panel, end, 64, line=True), b"measured\n")
+                self.assertIsNone(wait_reason(current["native"], DISPLAY, None, before["native"], desktop=True))
+                receipt = desktop_receipt(current, event, desktop_receipt(before, baseline))
+                self.assertIsNotNone(receipt.window)
+                smoke.acknowledge(panel, end)
+                self.assertEqual(panel.returncode, 0)
+
+    def test_cancel_preserves_grace_for_a_running_display_owner(self):
+        script = """
+import signal, sys
+signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+print('ready', flush=True)
+signal.pause()
+"""
+        with TemporaryDirectory() as tmp, patch.object(smoke, "active_tty"), patch.object(smoke, "cancelled", False):
+            with smoke.child([sys.executable, "-I", "-B", "-c", script], tmp, {},
+                             stdout=sp.PIPE, graceful=True) as daemon:
+                self.assertEqual(smoke.capture(daemon, monotonic() + 3, 32, line=True), b"ready\n")
+                smoke.cancel(signal.SIGTERM, None)
+            self.assertEqual(daemon.returncode, 0)
+
+    def test_cancel_reaps_stopped_client_and_removes_private_runtime(self):
+        with patch.object(smoke, "active_tty"), patch.object(smoke, "cancelled", False):
+            with self.assertRaisesRegex(RuntimeError, "trial interrupted"):
+                with TemporaryDirectory(prefix="smoke-") as tmp:
+                    command = [sys.executable, "-I", "-B", "-c", "import signal; signal.pause()"]
+                    with smoke.child(command, tmp, {}, stdout=sp.PIPE) as panel:
+                        panel.send_signal(signal.SIGSTOP)
+                        stopped = os.waitid(os.P_PID, panel.pid, os.WSTOPPED | os.WEXITED | os.WNOWAIT)
+                        self.assertEqual(stopped.si_code, os.CLD_STOPPED)
+                        start = monotonic()
+                        timer = Timer(0.05, smoke.cancel, (signal.SIGTERM, None))
+                        timer.start()
+                        try:
+                            smoke.capture(panel, start + 4, 8192, line=True)
+                        finally:
+                            timer.cancel()
+                            timer.join()
+            self.assertLess(monotonic() - start, 4)
+            self.assertEqual(panel.returncode, -signal.SIGKILL)
+            self.assertFalse(Path(tmp).exists())
+
+    def test_oversized_report_is_rejected_without_waiting_for_eof(self):
+        command = [sys.executable, "-I", "-B", "-c",
+                   "import os, signal; os.write(1, b'x' * 129); signal.pause()"]
+        with TemporaryDirectory() as tmp, patch.object(smoke, "active_tty"):
+            with smoke.child(command, tmp, {}, stdout=sp.PIPE) as panel:
+                with self.assertRaisesRegex(RuntimeError, "excessive"):
+                    smoke.capture(panel, monotonic() + 3, 128, line=True)
 
     def test_unconfirmed_or_changed_output_cannot_qualify(self):
         for change in (dict(scale=1), dict(backend="pixman"), dict(refresh_mhz=60000),
@@ -299,7 +379,9 @@ class Trial(unittest.TestCase):
                 (root / card / "device/driver").symlink_to(root / driver)
             initial = focused()
             initial["seat"]["focus"] = None
-            self.assertIsNone(wait_reason(initial, discover(root), True))
+            connector, gpu = discover(root)
+            self.assertIsNone(gpu)
+            self.assertIsNone(wait_reason(initial, connector, True))
             (root / "card3-DP-1/status").write_text("connected")
             with self.assertRaises(RuntimeError):
                 discover(root)
@@ -312,6 +394,7 @@ class Trial(unittest.TestCase):
             (port / "status").write_text("connected")
             for card in ("card3", "card5"):
                 (root / card / "device").mkdir(parents=True)
+                (root / card / "dev").write_text(f"226:{card[-1]}\n")
             render = root / "dev" / "renderD129"
             render.parent.mkdir()
             render.touch()
@@ -324,7 +407,9 @@ class Trial(unittest.TestCase):
                 discover(root, render)
             node = SimpleNamespace(st_mode=stat.S_IFCHR, st_rdev=os.makedev(226, 129))
             with patch.object(Path, "lstat", return_value=node):
-                self.assertEqual(discover(root, render), "DP-1")
+                connector, gpu = discover(root, render)
+                self.assertEqual((connector, gpu.primary), ("DP-1", (226, 3)))
+                gpu.check(connector)
                 (entry / "dev").write_text("226:128\n")
                 with self.assertRaisesRegex(RuntimeError, "wrong DRM render node"):
                     discover(root, render)
@@ -333,6 +418,19 @@ class Trial(unittest.TestCase):
                 device.symlink_to(root / "card5" / "device")
                 with self.assertRaisesRegex(RuntimeError, "connected display"):
                     discover(root, render)
+                # Even if both sysfs links now agree, the GPU has changed.
+                (port / "status").write_text("disconnected")
+                other = root / "card5-DP-1"
+                other.mkdir()
+                (other / "status").write_text("connected")
+                with self.assertRaisesRegex(RuntimeError, "changed"):
+                    gpu.check(connector)
+                (other / "status").write_text("disconnected")
+                (port / "status").write_text("connected")
+                (root / "card3" / "device").rmdir()
+                (root / "card3" / "device").symlink_to(root / "card5" / "device")
+                with self.assertRaisesRegex(RuntimeError, "changed"):
+                    gpu.check(connector)
 
     def test_pre_activation_is_pending_only_before_baseline(self):
         for change in (dict(active=False, outputs=[]), dict(active=False), dict(outputs=[])):

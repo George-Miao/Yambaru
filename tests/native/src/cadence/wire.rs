@@ -160,6 +160,15 @@ impl Client {
         }
     }
 
+    // Only after the report is frozen. A stale live counter needs two new
+    // flips; neither belongs to the measured presentation intervals.
+    pub fn refresh_interval(&mut self, deadline: Instant) -> io::Result<()> {
+        self.deadline = deadline;
+        self.present(Frame::Small)?;
+        self.present(Frame::Base)?;
+        Ok(())
+    }
+
     pub fn present(&mut self, frame: Frame) -> io::Result<Stamp> {
         // Wait only for the buffer being reused, never for the current one.
         while self.state.busy[frame as usize] {

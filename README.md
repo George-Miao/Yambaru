@@ -1873,7 +1873,8 @@ The default measurement uses shared memory (`transport=shm`). To exercise
 GPU-backed clients such as terminals, arm the spare login with
 `arm --cadence --scale 1.7 --dmabuf /dev/dri/renderD128` instead. Choose the
 render node for the connected panel, not a `card` device. The trial checks
-that they share the same DRM device. The measured buffers use GBM and
+the display card and render node before and after measurement, including
+the card that presented the final frame. The measured buffers use GBM and
 require explicit LINEAR XRGB8888 support on a physical Vulkan output.
 A successful report says `transport=dmabuf`; there is no silent fallback
 to SHM. This option cannot be combined with `--vkms`. Run `cadence` from
@@ -1886,8 +1887,10 @@ mismatched runner refuses the request without switching. To repeat, issue
 `cadence` again after the previous report. Use `stop` to disarm.
 
 The first line reports the output, scale, renderer and one compositor
-counter sample during startup. Use the two **workload** rows for sustained
-rates. `small` changes a 16x32 buffer pixel region; `full` changes the
+counter sample after both workloads. The client stays mapped until the
+host verifies focus and the final frame. If the live counter has expired,
+the host requests one extra pair of flips outside the measured intervals.
+Use the two **workload** rows for sustained rates. `small` changes a 16x32 buffer pixel region; `full` changes the
 whole window. On Vulkan the client waits for both a frame callback and
 `wp_presentation` feedback on each commit. The native Pixman path, including
 VKMS, does not advertise that protocol. Its `wl_callback` timestamps come
