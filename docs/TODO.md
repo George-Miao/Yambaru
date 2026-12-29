@@ -4,7 +4,7 @@ Use the [delivery map](#delivery-map) to find a stage. Each checklist has expand
 
 See [AGENTS.md](../AGENTS.md) for ownership and review, and the README for the [target demo](../README.md#target-demo), [runtime contracts](../README.md#architecture) and [test fixtures](../README.md#test-pipeline).
 
-**In progress: S02.1.** Investigate the installed guest exiting on VT handoff after replug. S08.3 touch input follows. Gate B remains open for physical qualification.
+**Next: Framework session test.** Feature work is paused. Try the current native desktop on a spare VT with niri kept as the fallback. Check keyboard focus, window and workspace changes, touchpad motion and a clean return. The [physical pad checks](../README.md#physical-qualification-pending) and HDR link measurement still need hardware evidence.
 
 ## Delivery map
 
@@ -95,7 +95,7 @@ On the Framework Laptop 13 Pro, the packaged nested session on niri 26.04 displa
 
 **Native display and trackpad** | VM, Framework scanout and Framework desktop trials passed. Physical gestures pending. | Display, Session, Test infrastructure
 
-- [ ] **S02.1** Acquire the seat and present SDR on VKMS and DRM. Handle suspend, unplug, zero outputs, resume and replug.
+- [x] **S02.1** Acquire the seat and present SDR on VKMS and DRM. Handle suspend, unplug, zero outputs, resume and replug.
 - [x] **S02.2** Enable native three-finger drag per pad and route grabs, moves and serial-validated URI transfers through normal pointer input.
 - [x] **S02.3** Deliver the first fast drag frame, preserve tap and recontact semantics, reserve four fingers and balance buttons on interruption.
 - [x] **S02.4** Calibrate both axes from X resolution, filter pointing and dragging before clipping, and report calibration fallback.
@@ -120,7 +120,7 @@ On the Framework Laptop 13 Pro, the packaged nested session on niri 26.04 displa
 
 `cargo xtask verify S02` ran the compositor as an unprivileged tty user on Linux 6.18.68 with VKMS at 1280x720, 60 Hz and scale 1. The guest observed 72 gain applications for 72 pad motions, seven balanced presses and releases, two text selections and one URI transfer. Removing the pad during another drag canceled it without a drop. Reload deferred changes during a grab. Output replug and VT resume presented fresh frames.
 
-**S02.1** Reopened: one installed `yambaru-session-vm` guest exited with permission denied between a replug and the inactive-seat observation on the next VT. The unchanged guest then passed. Establish which operation failed and exercise this transition under active rendering before closing the item.
+**S02.1** Switching VTs immediately after replug could end the session while a frame was being submitted. DRM denied a page flip before libseat reported the switch. In the installed VKMS guest, three back-to-back replug and VT cycles now return to the original focused window at 1920x1080. A separate instrumented run recovered from two early revocations in 16 returns. The seat, login, desktop, lock and sleep guests passed. A missing disable still fails after one second; a renderer permission error is not a VT switch. Physical pad qualification remains open.
 
 With motion pending, the patched library sent the press and movement in the same input frame that started a stock swipe. On fresh contact, libinput reset motion history and movement began on the next eligible sample. Tap-off and external-pad controls matched stock. The guest did not test a physical drop or four-finger navigation.
 

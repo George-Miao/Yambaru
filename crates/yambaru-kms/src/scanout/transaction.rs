@@ -92,6 +92,35 @@ fn standby_retains_the_route_and_wake_replaces_the_fb_before_reactivation() {
 }
 
 #[test]
+fn master_loss_never_parks_a_timing_or_turns_draw_errors_into_vt_switches() {
+    let mut signal = Signal::default();
+    signal
+        .configure(SignalPolicy::Sdr, 203, false, None, Ok(()))
+        .unwrap();
+    let initial = signal.snapshot();
+    for failure in [SignalFailure::Test, SignalFailure::Commit] {
+        let denied = || Err(PresentError::Rejected(failure, Errno::ACCESS.into()));
+        for trial in [true, false] {
+            assert!(matches!(
+                submitted(&mut signal, denied(), trial, |_| false),
+                Err(PresentError::Denied)
+            ));
+            assert_eq!(signal.snapshot(), initial);
+        }
+        assert!(matches!(
+            submitted(&mut signal, denied(), true, |_| true),
+            Err(PresentError::Device(_))
+        ));
+    }
+    let draw = Err(PresentError::Draw(Errno::ACCESS.into()));
+    assert!(matches!(
+        submitted(&mut signal, draw, false, |_| false),
+        Err(PresentError::Draw(_))
+    ));
+    assert_eq!(signal.snapshot(), initial);
+}
+
+#[test]
 fn a_failed_timing_trial_parks_only_the_rejected_generation() {
     let mut signal = Signal::default();
     signal

@@ -396,9 +396,10 @@ def placement(keyboard):
 
     # Both a physical disconnect and a new VT lease must negotiate the
     # configured mode again without moving input to another terminal.
-    lifecycle()
-    desktop(None, focused=True)
-    assert seat()["focus"] == initial["root"]
+    for _ in range(3):
+        lifecycle()
+        desktop(None, focused=True)
+        assert seat()["focus"] == initial["root"]
     path, _ = capture(keyboard, e.KEY_LEFTSHIFT, (1920, 1080))
     path.unlink()
     print("session: timing 1920x1080 survived rejected reload, hotplug and VT return")

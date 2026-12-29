@@ -663,6 +663,16 @@ impl Native {
         Ok(())
     }
 
+    // A page flip can lose DRM master before libseat notifies us. Retire
+    // every output before the next input batch or capture delivery. Only
+    // Event::Disabled releases the seat acknowledgement.
+    pub(super) fn suspend_if_revoked(&mut self, state: &mut State, gpu: Option<&mut Pipeline>) {
+        if self.seat != Activation::Disabled && self.display.disable_deadline().is_some() {
+            self.suspend(state, gpu);
+            state.sync_seat();
+        }
+    }
+
     pub(super) fn suspend(&mut self, state: &mut State, mut gpu: Option<&mut Pipeline>) {
         state.stop_sharing();
         if let Some(input) = &mut self.input {

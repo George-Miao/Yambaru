@@ -293,11 +293,7 @@ impl Session {
             .desktop_deadline()
             .into_iter()
             .chain(self.state.idle_deadline())
-            .chain(
-                self.native
-                    .as_deref()
-                    .and_then(native::Native::standby_deadline),
-            )
+            .chain(self.native.as_deref().and_then(native::Native::deadline))
             .chain(self.state.retired.deadline())
             .chain(self.state.scratchpad_deadline())
             .chain(self.state.cast_deadline());
@@ -409,6 +405,9 @@ impl Session {
             gpu.dispatch(&mut self.state, self.native.as_deref_mut())?;
         } else if let Some(native) = &mut self.native {
             native.paint(&mut self.state, &mut self.renderer)?;
+        }
+        if let Some(native) = &mut self.native {
+            native.suspend_if_revoked(&mut self.state, self.gpu.as_deref_mut());
         }
         if self.gpu.is_some() || self.native.is_some() {
             return self.finish_dispatch();

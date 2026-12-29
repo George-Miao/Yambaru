@@ -4,13 +4,14 @@ use std::os::fd::OwnedFd;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::{Context, Poll};
+use std::time::Instant;
 
 use compio::runtime::fd::PollFd;
 use libseat::SeatEvent;
 use udev::{EventType, MonitorBuilder, MonitorSocket};
 
 use crate::heads::Heads;
-use crate::scanout::Scanout;
+use crate::scanout::{PresentError, Scanout};
 use crate::seat::{Devices, Seat};
 use crate::timing::Preferences;
 use crate::{Encoding, FlipStamp, SignalPolicy, SignalState, TimingFallback, VideoMode, card};
@@ -232,8 +233,17 @@ impl Display {
         heads.nodes(id)?.open_render(&heads.card)
     }
 
+    /// After a denied atomic request, suspend input and sharing immediately.
+    /// Dispatch by this deadline even if the seat never reports a disable.
+    pub fn disable_deadline(&self) -> Option<Instant> {
+        self.seat.disable_deadline()
+    }
+
     /// Poll only; release the borrow before dispatching any source.
     pub fn poll_ready(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if self.disable_deadline().is_some() {
+            return self.seat.poll_ready(cx);
+        }
         if self.hotplug.more {
             return Poll::Ready(Ok(()));
         }
@@ -267,6 +277,7 @@ impl Display {
                 events.push(Event::Enabled);
                 self.hotplug.pending = Change::Probe;
             }
+            None if self.disable_deadline().is_some() => return Ok(events),
             None => {}
         }
         let changes = self.monitor.iter().map(|event| {
@@ -394,7 +405,7 @@ impl Display {
     /// opaque cover presented by the caller and no pending flip.
     pub fn standby(&mut self) -> io::Result<()> {
         let heads = self.heads.as_mut().ok_or(io::ErrorKind::NotConnected)?;
-        if self.hotplug.more || heads.sleeping() {
+        if !self.seat.active() || self.hotplug.more || heads.sleeping() {
             return Err(io::ErrorKind::WouldBlock.into());
         }
         heads.standby()
@@ -482,10 +493,19 @@ impl Display {
         draw: impl FnOnce(&mut [u8], i32, i32, usize) -> io::Result<()>,
     ) -> io::Result<bool> {
         let heads = self.heads.as_mut().ok_or(io::ErrorKind::NotFound)?;
-        if self.hotplug.more {
+        if !self.seat.active() || self.hotplug.more {
             return Ok(false);
         }
-        heads.present(id, frame, encoding, draw)
+        match heads.present(id, frame, encoding, draw) {
+            Ok(accepted) => Ok(accepted),
+            Err(PresentError::Denied) => {
+                self.seat.revoke();
+                Ok(false)
+            }
+            Err(PresentError::Device(e) | PresentError::Draw(e) | PresentError::Rejected(_, e)) => {
+                Err(e)
+            }
+        }
     }
 }
 

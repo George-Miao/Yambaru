@@ -5,6 +5,7 @@ use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
 use std::path::Path;
 use std::rc::Rc;
 use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
 
 use compio::runtime::fd::PollFd;
 use libseat::{Device, SeatEvent};
@@ -16,8 +17,22 @@ enum Phase {
     #[default]
     Starting,
     Active,
+    Revoking(Instant),
     Disabling,
     Inactive,
+}
+
+impl Phase {
+    fn after(self, event: Option<&SeatEvent>, now: impl FnOnce() -> Instant) -> io::Result<Self> {
+        match (self, event) {
+            (_, Some(SeatEvent::Disable)) => Ok(Self::Disabling),
+            (Self::Revoking(until), None) if now() < until => Ok(self),
+            (Self::Revoking(_), _) => Err(rustix::io::Errno::ACCESS.into()),
+            (_, Some(SeatEvent::Enable)) => Ok(Self::Active),
+            (Self::Starting, None) => Ok(Self::Inactive),
+            (_, None) => Ok(self),
+        }
+    }
 }
 
 fn transition(queue: &mut VecDeque<SeatEvent>) -> Option<SeatEvent> {
@@ -150,6 +165,23 @@ impl Seat {
         self.devices.0.phase.get() == Phase::Active
     }
 
+    // Logind can drop DRM master before delivering PauseDevice. Stop
+    // admitting work, but never acknowledge a disable we haven't received.
+    pub fn revoke(&mut self) {
+        debug_assert!(self.active());
+        self.devices
+            .0
+            .phase
+            .set(Phase::Revoking(Instant::now() + Duration::from_secs(1)));
+    }
+
+    pub fn disable_deadline(&self) -> Option<Instant> {
+        match self.devices.0.phase.get() {
+            Phase::Revoking(until) => Some(until),
+            _ => None,
+        }
+    }
+
     pub fn poll_ready(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         if self.devices.0.phase.get() == Phase::Starting || !self.queue.borrow().is_empty() {
             return Poll::Ready(Ok(()));
@@ -171,12 +203,9 @@ impl Seat {
         }
         // Never resume in the same batch that asks the caller to suspend.
         let event = transition(&mut self.queue.borrow_mut());
-        session.phase.set(match event {
-            Some(SeatEvent::Enable) => Phase::Active,
-            Some(SeatEvent::Disable) => Phase::Disabling,
-            None if session.phase.get() == Phase::Starting => Phase::Inactive,
-            None => session.phase.get(),
-        });
+        session
+            .phase
+            .set(session.phase.get().after(event.as_ref(), Instant::now)?);
         Ok(event)
     }
 
@@ -220,6 +249,32 @@ mod tests {
         assert!(matches!(transition(&mut queue), Some(Disable)));
         assert!(matches!(transition(&mut queue), Some(Enable)));
         assert!(queue.is_empty());
+    }
+
+    #[test]
+    fn atomic_denial_needs_a_real_disable_before_the_seat_can_resume() {
+        let now = Instant::now();
+        let until = now + Duration::from_secs(1);
+        let pending = Phase::Revoking(until);
+        assert_eq!(pending.after(None, || now).unwrap(), pending);
+        for event in [None, Some(&SeatEvent::Enable)] {
+            let e = pending.after(event, || until).unwrap_err();
+            assert_eq!(
+                e.raw_os_error(),
+                Some(rustix::io::Errno::ACCESS.raw_os_error())
+            );
+        }
+        let mut queue = VecDeque::from([SeatEvent::Disable, SeatEvent::Enable]);
+        let next = transition(&mut queue);
+        assert_eq!(
+            pending.after(next.as_ref(), || until).unwrap(),
+            Phase::Disabling
+        );
+        let next = transition(&mut queue);
+        assert_eq!(
+            Phase::Inactive.after(next.as_ref(), || until).unwrap(),
+            Phase::Active
+        );
     }
 
     #[test]

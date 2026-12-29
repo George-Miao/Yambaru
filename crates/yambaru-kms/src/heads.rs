@@ -228,24 +228,21 @@ impl Heads {
         frame: u64,
         encoding: Encoding,
         draw: impl FnOnce(&mut [u8], i32, i32, usize) -> io::Result<()>,
-    ) -> io::Result<bool> {
+    ) -> Result<bool, PresentError> {
         let head = self
             .active
             .iter_mut()
             .find(|head| head.id() == id)
-            .ok_or(io::ErrorKind::NotFound)?;
+            .ok_or_else(|| PresentError::Device(io::ErrorKind::NotFound.into()))?;
         if head.lost || self.power != Power::On {
             return Ok(false);
         }
         match head.present(id, frame, encoding, &mut self.cookie, draw) {
-            Ok(submitted) => Ok(submitted),
             Err(PresentError::Device(e)) if self.card.lost(&e) => {
                 head.lost = true;
                 Ok(false)
             }
-            Err(PresentError::Device(e) | PresentError::Draw(e) | PresentError::Rejected(_, e)) => {
-                Err(e)
-            }
+            other => other,
         }
     }
 

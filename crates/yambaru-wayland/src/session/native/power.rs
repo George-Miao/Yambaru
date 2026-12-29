@@ -59,8 +59,10 @@ impl Native {
                 .is_some_and(|timer| matches!(timer.phase, Phase::Draining))
     }
 
-    pub(in crate::session) fn standby_deadline(&self) -> Option<Instant> {
-        self.standby.as_ref()?.deadline()
+    pub(in crate::session) fn deadline(&self) -> Option<Instant> {
+        self.display
+            .disable_deadline()
+            .or_else(|| self.standby.as_ref()?.deadline())
     }
 }
 

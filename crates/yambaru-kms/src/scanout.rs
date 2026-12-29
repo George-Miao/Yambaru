@@ -23,6 +23,7 @@ mod transaction;
 // failures at the device boundary should invalidate the output generation.
 #[derive(Debug)]
 pub(super) enum PresentError {
+    Denied,
     Device(io::Error),
     Draw(io::Error),
     Rejected(SignalFailure, io::Error),
@@ -384,7 +385,17 @@ fn submitted(
         Err(PresentError::Device(error)) => (SignalFailure::Allocation, error),
         other => return other,
     };
-    if lost(&error) || (!trial && signal.accepts(Encoding::Sdr) && !signal.transition()) {
+    if lost(&error) {
+        return Err(PresentError::Device(error));
+    }
+    // Losing DRM master invalidates the entire lease. It says nothing
+    // about a trial mode or the connector's ability to display PQ.
+    if matches!(failure, SignalFailure::Test | SignalFailure::Commit)
+        && error.raw_os_error() == Some(rustix::io::Errno::ACCESS.raw_os_error())
+    {
+        return Err(PresentError::Denied);
+    }
+    if !trial && signal.accepts(Encoding::Sdr) && !signal.transition() {
         return Err(PresentError::Device(error));
     }
     signal.reject(failure, error.raw_os_error());
