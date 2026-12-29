@@ -11,6 +11,8 @@ use crate::session::cast::tests::Portal;
 use crate::session::native::slot::Slot;
 use crate::{GraphicsConfig, OutputConfig, OutputRotation};
 
+mod window;
+
 const BLACK: [u8; 4] = [0, 0, 0, 255];
 const STAMP: Duration = Duration::new(19, 197_835_421);
 

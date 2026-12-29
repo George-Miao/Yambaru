@@ -1,5 +1,6 @@
 mod desktop;
 mod lock;
+mod pick;
 mod privacy;
 mod reload;
 
@@ -12,6 +13,7 @@ use std::os::unix::net;
 use compio::runtime::{Runtime, spawn};
 use futures_channel::oneshot;
 use futures_util::future::join;
+use rustix::net::SendFlags;
 
 use super::*;
 use crate::{Client, Request, Stats};
@@ -21,6 +23,49 @@ fn private_dir() -> tempfile::TempDir {
         .permissions(Permissions::from_mode(0o700))
         .tempdir()
         .unwrap()
+}
+
+fn exercise(check: impl AsyncFnOnce(&Path, Handle, oneshot::Sender<()>)) -> Stats {
+    Runtime::new().unwrap().block_on(async {
+        let dir = private_dir();
+        let path = dir.path().join("ipc");
+        let server = Server::bind_at(&path).unwrap();
+        let handle = server.handle();
+        let (stop, shutdown) = oneshot::channel();
+        let run = server.run(async { shutdown.await.unwrap() });
+        let (result, ()) = timeout(
+            Duration::from_secs(6),
+            join(run, check(&path, handle.clone(), stop)),
+        )
+        .await
+        .unwrap();
+        result.unwrap();
+        handle.stats()
+    })
+}
+
+async fn query(path: &Path, request: Request) -> Reply {
+    let mut client = Client::send(path, request).await.unwrap();
+    client.next().await.unwrap().unwrap()
+}
+
+// Force even a small receipt to suspend until the peer starts reading.
+fn blocked() -> (UnixStream, UnixStream, usize) {
+    let (peer, socket) = net::UnixStream::pair().unwrap();
+    rustix::net::sockopt::set_socket_send_buffer_size(&socket, 4096).unwrap();
+    let mut padding = 0;
+    loop {
+        match rustix::net::send(&socket, &[0; 1024], SendFlags::DONTWAIT) {
+            Ok(written) => padding += written,
+            Err(rustix::io::Errno::AGAIN) => break,
+            Err(error) => panic!("filling send queue: {error}"),
+        }
+    }
+    (
+        UnixStream::from_std(socket).unwrap(),
+        UnixStream::from_std(peer).unwrap(),
+        padding,
+    )
 }
 
 #[test]

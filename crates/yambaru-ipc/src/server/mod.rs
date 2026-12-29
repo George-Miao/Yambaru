@@ -22,6 +22,7 @@ use self::inbox::{Answer, Inbox};
 use crate::endpoint::{Endpoint, peer, socket_path};
 use crate::native::Report;
 use crate::protocol::{Incoming, incoming, send};
+use crate::session::connected;
 use crate::{Command, Failure, Handle, Outcome, Reply, Source};
 
 const TURN: usize = 16;
@@ -194,19 +195,30 @@ impl Server {
                         request_id: request.id,
                     };
                     let response = inbox.request(request, source, Some(&stream));
-                    if matches!(request.command, Command::Lock | Command::Reload) {
+                    if matches!(
+                        request.command,
+                        Command::Lock | Command::Reload | Command::PickWindow
+                    ) {
                         // Each owns its connection. A disconnect withdraws a
-                        // reload, but never reverses an admitted lock.
+                        // reload or pick, but never reverses an admitted lock.
                         let mut reader = &stream;
+                        let mut closed = pin!(reader.read_u8());
                         let Either::Left((answer, _)) =
-                            select(pin!(response), pin!(reader.read_u8())).await
+                            select(pin!(response), closed.as_mut()).await
                         else {
                             return Ok(());
                         };
-                        return self.write_answer(&stream, request.id, answer).await;
+                        let write = self.write_answer(&stream, request.id, answer);
+                        if request.command == Command::PickWindow {
+                            return match select(closed, pin!(write)).await {
+                                Either::Left(_) => Ok(()),
+                                Either::Right((result, _)) => result,
+                            };
+                        }
+                        return write.await;
                     }
                     let Answer::Ready(mut reply) = response.await else {
-                        unreachable!("only a lock request can await presentation");
+                        unreachable!("only dedicated connections receive protected answers");
                     };
                     // A redaction may have landed between inbox settlement
                     // and this writer's turn. Start from the current state.
@@ -281,25 +293,24 @@ impl Server {
     }
 
     async fn write_answer(&self, stream: &UnixStream, id: u64, answer: Answer) -> io::Result<()> {
-        let ticket = match answer {
+        let (reply, lease) = match answer {
             Answer::Ready(reply) => return self.write(stream, &reply).await,
-            Answer::Covered(ticket) => ticket,
+            Answer::Protected(reply, lease) => (reply, lease),
         };
-        let Some(remaining) = ticket.remaining() else {
+        let Some(remaining) = lease.remaining() else {
             return self
                 .write(stream, &Reply::error(id, Failure::Cancelled))
                 .await;
         };
-        let epoch = self.handle.snapshot().epoch;
-        let reply = Reply::new(id, Outcome::Locked { epoch });
+        let pick = matches!(reply.result, Outcome::PickedWindow { .. });
         let mut write = pin!(
             self.handle
                 .while_visible(stream, &reply, send(stream, &reply))
         );
-        // Keep the ticket through publication. If the original deadline or
+        // Keep the lease through publication. If the original deadline or
         // revocation wins, drop the guarded write without appending a reply.
         let deliver = poll_fn(|cx| {
-            if ticket.remaining().is_none() {
+            if lease.remaining().is_none() || pick && !connected(stream) {
                 return Poll::Ready(Err(io::ErrorKind::ConnectionAborted.into()));
             }
             write.as_mut().poll(cx)

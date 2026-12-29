@@ -15,4 +15,4 @@ pub use client::Client;
 pub use endpoint::socket_path;
 pub use protocol::{Change, Command, Failure, Outcome, Reply, Request, Snapshot, Source, VERSION};
 pub use server::Server;
-pub use session::{Handle, Reload, Stats};
+pub use session::{Handle, Pick, Reload, Stats};

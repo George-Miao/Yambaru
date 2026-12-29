@@ -22,6 +22,7 @@ pub enum Command {
     WatchDesktop,
     Lock,
     Reload,
+    PickWindow,
 }
 
 /// The authenticated peer is deliberately not part of this schema. If omitted,
@@ -93,14 +94,28 @@ pub enum Failure {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(tag = "type", rename_all = "kebab-case")]
 pub enum Outcome {
-    Version { server: String },
+    Version {
+        server: String,
+    },
     Snapshot(Snapshot),
     Applied(Change),
     Delta(Change),
     Desktop(desktop::Snapshot),
-    Locked { epoch: u64 },
-    Reloaded { epoch: u64 },
-    Error { error: Failure },
+    Locked {
+        epoch: u64,
+    },
+    Reloaded {
+        epoch: u64,
+    },
+    PickedWindow {
+        epoch: u64,
+        output: desktop::Key,
+        workspace: desktop::Key,
+        window: desktop::Key,
+    },
+    Error {
+        error: Failure,
+    },
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]

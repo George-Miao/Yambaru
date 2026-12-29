@@ -1,6 +1,6 @@
 mod desktop;
 
-pub(super) use desktop::publish;
+pub(super) use desktop::{picked, publish};
 use yambaru_ipc::native::{
     Acceleration, Encoding, Format, Gesture, GestureKind, GestureRoute, GestureState, GrabOwner,
     Keyboard, LayoutMemory, Lock, MAX_MICE, MAX_OUTPUTS, MAX_PADS, Mouse, Output, Pad,

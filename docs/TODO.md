@@ -4,7 +4,7 @@ Use the [delivery map](#delivery-map) to find a stage. Each checklist has expand
 
 See [AGENTS.md](../AGENTS.md) for ownership and review, and the README for the [target demo](../README.md#target-demo), [runtime contracts](../README.md#architecture) and [test fixtures](../README.md#test-pipeline).
 
-**In progress: S08.3.** Add a window picker with explicit confirmation, private overlays and a title-free `yam` response. Gate B remains open for physical qualification.
+**In progress: S08.3.** Add a separately enabled color picker that previews the exact sRGB sample before the user shares it. Gate B remains open for physical qualification.
 
 ## Delivery map
 
@@ -487,6 +487,8 @@ The picker waits for its prompt to appear and keeps input away from apps until t
 **S08.3** [Named shortcut modes](../README.md#named-shortcut-modes) use the current keyboard layout. Home Manager and native checks covered malformed names, aliases, nested choices and failed reloads. Headless and native tests covered unreadable or stale lists, held keys, device loss, unplug, lock and stop-sharing. Validated Vulkan flips changed only the local display, not portal or export pixels. The desktop guest cancelled a nested choice, then maximized and restored the focused client without sending it the mode keys.
 
 **S08.3** [Screen-reader feedback](../README.md#screen-reader-feedback) is opt-in. The installed AT-SPI listener received anonymous focus, workspace, switcher, overview, help and nested mode announcements in order. Typing and filtering stayed silent. Private process tests covered a stalled bridge, revoked startup and failed launches. Native and validated Vulkan tests covered lock, output loss, clipped and rejected frames, and stale selections. The module, login and locked VT checks also passed. This verifies AT-SPI delivery, not spoken output. The installed lock guest also saw the registered AT-SPI application disappear on manual and idle lock, remain absent through a locked VT round trip, locker replacement and output reconnection, and return after each unlock.
+
+**S08.3** [Window selection](../README.md#pick-a-window) requires `desktop.ipc_pick` at login. The installed `yam pick-window` guest exercised cancellation, competing requests and peer loss, then returned only the selected window and placement keys while a different client kept keyboard focus. No file was created. Scale 1 and 1.5 virtual heads showed the two prompts and the unavailable state. Pixman and validated Vulkan covered protected targets and unconfirmed or stale frames. IPC tests covered deadlines, disconnects and interrupted delivery. The optional login rejected enabling selection on reload. The existing named scratchpad launch timed out once before the picker test. A diagnostic guest and a fresh run of the unchanged complete desktop guest both passed. The cause is unconfirmed.
 
 ## S09
 

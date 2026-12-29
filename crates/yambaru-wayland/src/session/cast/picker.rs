@@ -1,12 +1,13 @@
 //! Reserve paired input without granting a client a button serial. The
 //! displayed overlay, not a queued replacement, authorizes each choice.
 
+use std::task::Poll;
 use std::time::{Duration, Instant};
 
 use smithay::input::pointer::CursorImageStatus;
 use smithay::utils::{Physical, Point, Rectangle};
 use yambaru_core::OutputId;
-use yambaru_core::control::{Lifetime, Role};
+use yambaru_core::control::{Lifetime, Role, Target};
 
 use super::{Selection, Session, Source, State, paint};
 use crate::session::layer::Band;
@@ -23,9 +24,25 @@ type Pixels = Rectangle<i32, Physical>;
 pub(super) struct Picker {
     revision: u64,
     fallback: OutputId,
+    task: Task,
     drag: Option<Drag>,
     cursor: bool,
     pub(super) expires: Instant,
+}
+
+enum Task {
+    Screenshot,
+    Window,
+    // This is the exact outline the user clicked, including the lifetime,
+    // not a request to look up whatever is under the pointer on Enter.
+    Share { selection: Mark, submitted: bool },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::session) enum Prompt {
+    Screenshot,
+    PickWindow,
+    ShareWindow,
 }
 
 struct Drag {
@@ -47,6 +64,7 @@ pub(in crate::session) struct Mark {
     pub area: Pixels,
     pub cursor: bool,
     pub choice: Choice,
+    pub prompt: Prompt,
 }
 
 impl Mark {
@@ -55,6 +73,9 @@ impl Mark {
     // Draw the same two-tone edge on both renderers without allocating an
     // output-sized transparent texture. Keep even a single selected pixel.
     pub fn outline(&self, mut draw: impl FnMut(Pixels, bool)) {
+        if self.prompt != Prompt::Screenshot && self.choice == Choice::Output {
+            return;
+        }
         let mut area = self.area;
         for white in [false, true] {
             let (w, h) = (area.size.w, area.size.h);
@@ -114,11 +135,29 @@ impl Picker {
             .unwrap_or(self.fallback)
     }
 
+    fn prompt(&self) -> Prompt {
+        match self.task {
+            Task::Screenshot => Prompt::Screenshot,
+            Task::Window => Prompt::PickWindow,
+            Task::Share { .. } => Prompt::ShareWindow,
+        }
+    }
+
     fn current(&self, state: &State) -> bool {
-        Instant::now() < self.expires
-            && state.portal_ready()
-            && !state.captured()
-            && !state.workspace_modal()
+        if Instant::now() >= self.expires
+            || !state.portal_ready()
+            || state.captured()
+            || state.workspace_modal()
+        {
+            return false;
+        }
+        if matches!(self.task, Task::Screenshot) {
+            return true;
+        }
+        !state.layer_focused()
+            && state.picker_source(self.output(state)).is_some_and(|source| {
+                !matches!(self.task, Task::Share { selection, .. } if self.mark(state, &source) != selection)
+            })
     }
 
     fn mark(&self, state: &State, source: &Source) -> Mark {
@@ -127,10 +166,12 @@ impl Picker {
             area: Pixels::from_size(source.mode.size),
             cursor: self.cursor,
             choice: Choice::Output,
+            prompt: self.prompt(),
         };
         let point = source.pointer(state);
         if let Some(drag) = &self.drag
             && drag.start != point
+            && matches!(self.task, Task::Screenshot)
         {
             let a = drag.start;
             // Both endpoints denote selected pixels. Dragging in reverse
@@ -159,7 +200,11 @@ impl Picker {
         }
         let output = self.output(state);
         let shown = state.workspaces.as_ref()?.pick_mark(output)?;
-        if shown.revision != self.revision || shown.cursor != self.cursor {
+        if shown.revision != self.revision
+            || shown.cursor != self.cursor
+            || shown.prompt != self.prompt()
+            || matches!(self.task, Task::Share { selection, .. } if selection != shown)
+        {
             return None;
         }
         Some((output, shown))
@@ -176,27 +221,43 @@ impl State {
         self.cast.picker.is_some()
     }
 
-    pub(in crate::session) fn shown_picker(&self) -> Option<OutputId> {
-        let (output, _) = self.cast.picker.as_ref()?.shown(self)?;
-        Some(output)
+    pub(in crate::session) fn shown_picker(&self) -> Option<(OutputId, Prompt)> {
+        let (output, mark) = self.cast.picker.as_ref()?.shown(self)?;
+        Some((output, mark.prompt))
+    }
+
+    fn picker_source(&self, output: OutputId) -> Option<Source> {
+        let source = self.capture_source(output)?;
+        self.workspaces.as_ref()?.capture_page(source.frame.head)?;
+        self.window_prompt_fits(&source.output).then_some(source)
     }
 
     pub(in crate::session) fn start_picker(&mut self, fallback: OutputId) {
+        self.open_picker(fallback, Task::Screenshot);
+    }
+
+    fn open_picker(&mut self, fallback: OutputId, task: Task) -> bool {
         if !self.desktop()
             || !self.portal_ready()
             || self.cast.grant.is_some()
             || self.cast.shot.is_some()
             || self.picker_blocks()
-            || self
-                .capture_source(self.pointer_output().unwrap_or(fallback))
-                .is_none()
         {
-            return;
+            return false;
+        }
+        let output = self.pointer_output().unwrap_or(fallback);
+        let source = match task {
+            Task::Screenshot => self.capture_source(output),
+            _ => self.picker_source(output),
+        };
+        if source.is_none() {
+            return false;
         }
         self.cast.revision += 1;
         self.cast.picker = Some(Box::new(Picker {
             revision: self.cast.revision,
             fallback,
+            task,
             drag: None,
             cursor: false,
             expires: Instant::now() + Duration::from_secs(60),
@@ -205,6 +266,7 @@ impl State {
         self.cursor = CursorImageStatus::default_named();
         self.refocus();
         self.dirty = true;
+        true
     }
 
     pub(in crate::session) fn picker_mark(&self, head: usize) -> Option<Mark> {
@@ -213,7 +275,26 @@ impl State {
         if self.workspaces.as_ref()?.heads.get(&head)?.0 != output {
             return None;
         }
-        Some(picker.mark(self, &self.capture_source(output)?))
+        let source = match picker.task {
+            Task::Screenshot => self.capture_source(output)?,
+            _ => self.picker_source(output)?,
+        };
+        let mark = picker.mark(self, &source);
+        if matches!(picker.task, Task::Share { selection, .. } if mark != selection) {
+            return None;
+        }
+        Some(mark)
+    }
+
+    pub(in crate::session) fn cancel_window_pick(&mut self) {
+        if self
+            .cast
+            .picker
+            .as_ref()
+            .is_some_and(|picker| !matches!(picker.task, Task::Screenshot))
+        {
+            self.cancel_picker();
+        }
     }
 
     pub(in crate::session) fn cancel_picker(&mut self) {
@@ -227,13 +308,19 @@ impl State {
         let Some(picker) = &self.cast.picker else {
             return false;
         };
-        match code {
-            ESC => self.cancel_picker(),
-            C => {
+        match (code, &picker.task) {
+            (ESC, _) => self.cancel_picker(),
+            (C, Task::Screenshot) => {
                 self.cast.picker.as_mut().unwrap().cursor = !picker.cursor;
                 self.dirty = true;
             }
-            ENTER if picker.drag.is_none() => {
+            (ENTER, Task::Share { .. }) if picker.shown(self).is_some() => {
+                if let Task::Share { submitted, .. } = &mut self.cast.picker.as_mut().unwrap().task
+                {
+                    *submitted = true;
+                }
+            }
+            (ENTER, Task::Screenshot) if picker.drag.is_none() => {
                 if let Some((output, _, shown)) = picker.confirmed(self) {
                     self.cancel_picker();
                     self.screenshot(Selection::Output(output), shown.cursor);
@@ -257,8 +344,10 @@ impl State {
             self.cancel_picker();
         } else if code == LEFT
             && self.pointer_inside
-            && let Some((output, source, shown)) =
-                self.cast.picker.as_ref().and_then(|p| p.confirmed(self))
+            && let Some(picker) = &self.cast.picker
+            && !matches!(picker.task, Task::Share { .. })
+            && let Some((output, source, shown)) = picker.confirmed(self)
+            && (matches!(picker.task, Task::Screenshot) || shown == picker.mark(self, &source))
         {
             let click = match shown.choice {
                 Choice::Window(window) if source.hovered(self) == Some(window) => Some(window),
@@ -274,7 +363,14 @@ impl State {
     }
 
     pub(in crate::session) fn picker_motion(&mut self) {
-        let Some(drag) = self.cast.picker.as_ref().and_then(|p| p.drag.as_ref()) else {
+        let Some(picker) = &self.cast.picker else {
+            return;
+        };
+        if matches!(picker.task, Task::Share { .. }) && !picker.current(self) {
+            self.cancel_picker();
+            return;
+        }
+        let Some(drag) = &picker.drag else {
             return;
         };
         if drag.click.is_some()
@@ -298,11 +394,34 @@ impl State {
         let Some(picker) = self.cast.picker.as_ref() else {
             return;
         };
+        if cancelled && !matches!(picker.task, Task::Screenshot) {
+            self.cancel_picker();
+            return;
+        }
         if code != LEFT || picker.drag.is_none() {
             return;
         }
         if cancelled {
             self.cancel_picker();
+            return;
+        }
+        if matches!(picker.task, Task::Window) {
+            let selection = picker.confirmed(self).and_then(|(_, source, shown)| {
+                (matches!(shown.choice, Choice::Window(_)) && shown == picker.mark(self, &source))
+                    .then_some(Mark {
+                        prompt: Prompt::ShareWindow,
+                        ..shown
+                    })
+            });
+            let picker = self.cast.picker.as_mut().unwrap();
+            picker.drag = None;
+            if let Some(selection) = selection {
+                picker.task = Task::Share {
+                    selection,
+                    submitted: false,
+                };
+            }
+            self.dirty = true;
             return;
         }
         let choice = picker.confirmed(self).and_then(|(output, source, shown)| {
@@ -322,6 +441,56 @@ impl State {
 }
 
 impl Session {
+    /// Reserve input for a desktop request. The caller retains the IPC lease
+    /// and must withdraw the prompt if the peer goes away.
+    pub fn begin_window_pick(&mut self) -> bool {
+        if !self.portal_ready() || !self.state.desktop_keys_open() || self.state.layer_focused() {
+            return false;
+        }
+        let Some(output) = self
+            .state
+            .pointer_output()
+            .or_else(|| self.workspace_keyboard().map(|(id, _)| id))
+        else {
+            return false;
+        };
+        self.state.open_picker(output, Task::Window)
+    }
+
+    /// Settle after the whole dispatch, so a lock, unplug or later press in
+    /// the same input batch can still withdraw a confirmed selection.
+    pub fn poll_window_pick(&mut self) -> Poll<Option<Target>> {
+        self.sync_picker();
+        let Some(picker) = &self.state.cast.picker else {
+            return Poll::Ready(None);
+        };
+        let target = match picker.task {
+            Task::Screenshot => return Poll::Ready(None),
+            Task::Window
+            | Task::Share {
+                submitted: false, ..
+            } => return Poll::Pending,
+            Task::Share {
+                selection,
+                submitted: true,
+            } => {
+                let Choice::Window(window) = selection.choice else {
+                    unreachable!()
+                };
+                window.target()
+            }
+        };
+        let current =
+            picker.shown(&self.state).is_some() && self.displayed_role(target) == Some(Role::Owner);
+        self.state.cancel_picker();
+        Poll::Ready(current.then_some(target))
+    }
+
+    /// Never dismiss a screenshot opened by the user after an IPC pick ended.
+    pub fn cancel_window_pick(&mut self) {
+        self.state.cancel_window_pick();
+    }
+
     pub(super) fn sync_picker(&mut self) {
         if self
             .state

@@ -36,6 +36,8 @@ pub(super) struct ProfileSet {
     pub screencast: bool,
     pub screen_reader: bool,
     pub ipc_reload: bool,
+    pub ipc_pick: bool,
+
     // Changing this grant on reload requires a fresh login.
     pub clipboard_manager: Option<Arc<[String]>>,
 
@@ -186,6 +188,9 @@ struct Desktop {
 
     #[serde(default)]
     ipc_reload: bool,
+
+    #[serde(default)]
+    ipc_pick: bool,
 }
 
 fn desktop_delay(name: &str, seconds: Option<u64>) -> io::Result<Option<Duration>> {
@@ -975,6 +980,7 @@ fn resolve(file: File, policy: Policy, stage: &mut &'static str) -> io::Result<P
         screencast: settings.screencast,
         screen_reader: settings.screen_reader,
         ipc_reload: settings.ipc_reload,
+        ipc_pick: settings.ipc_pick,
         clipboard_manager,
         autostart,
         shell,
@@ -995,6 +1001,7 @@ mod tests {
     mod cast;
     mod corners;
     mod desktop;
+    mod ipc_pick;
     mod ipc_reload;
     mod lock;
     mod modes;

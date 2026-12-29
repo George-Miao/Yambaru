@@ -163,6 +163,12 @@ let
       Disabled by default. Set false to override an included profile.
       Changes require a new login. SIGHUP works independently.
     '';
+    ipc_pick = optional types.bool ''
+      Allow any same-user client with access to the IPC socket to open the
+      window picker. The client receives window and placement IDs only after
+      you select a window and confirm with Enter. Disabled by default.
+      Set false to override an included profile. Changes require a new login.
+    '';
     screen_reader = optional types.bool ''
       Announce workspace, focus, switcher and dialog changes to screen readers
       through AT-SPI. Requires system AT-SPI services and a running screen reader.

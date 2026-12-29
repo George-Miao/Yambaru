@@ -1,11 +1,12 @@
 """Exercise the installed desktop on pilot's real PAM login in the guest."""
 
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
 import re
 import stat
-from subprocess import Popen, check_output, run
+from subprocess import PIPE, Popen, check_output, run
 import sys
 from time import monotonic
 
@@ -85,7 +86,8 @@ def login(command):
     ''']
     (RUNTIME / "manager.toml").write_text(
         "version = 1\ndesktop.clipboard_manager = " + json.dumps(manager) + "\n")
-    base.write_text('include = ["manager.toml"]\n' + base.read_text() + startup(terminal("startup")))
+    base.write_text('include = ["manager.toml"]\n' + base.read_text() +
+                    startup(terminal("startup")) + "ipc_pick = true\n")
     config.write_text(base.read_text())
     env = dict(os.environ, WAYLAND_DISPLAY="stale", DISPLAY=":99")
     with Popen([*command, "--desktop"], env=env) as daemon:
@@ -1108,24 +1110,25 @@ def overview_corner(pair, keyboard, mouse, head):
     return head
 
 
+def picker_frame(pair):
+    # A higher frame number can still belong to an earlier submission.
+    # Commit a callback after the seat processed the input and wait for
+    # that exact surface commit to present, without replacing its buffer.
+    pair.send("frame")
+    pair.wait("frame", client="A", id=0)
+    idle_head(None, focused=True)
+
+
 def picker(pair, keyboard, mouse, head):
     center_y(mouse)
     before = aim(mouse)
     pair.sync()
     pair.events.clear()
 
-    def presented_after_input():
-        # A higher frame number can still belong to an earlier submission.
-        # Commit a callback after the seat processed the key and wait for
-        # that exact surface commit to present, without replacing its buffer.
-        pair.send("frame")
-        pair.wait("frame", client="A", id=0)
-        idle_head(None, focused=True)
-
     def open_picker():
         chord(keyboard, e.KEY_P)
         pair.wait("pointer_leave", client="A")
-        presented_after_input()
+        picker_frame(pair)
 
     def tap(code):
         key(keyboard, code, True)
@@ -1141,7 +1144,7 @@ def picker(pair, keyboard, mouse, head):
     key(keyboard, e.KEY_C, True)
     seat(lambda s: s["keys_down"] == 1)
     key(keyboard, e.KEY_C, False)
-    presented_after_input()
+    picker_frame(pair)
     tap(e.KEY_ENTER)
     path, colors = saved(offset, (head["width"], head["height"]))
     assert all(high == 255 for _, high in colors), colors
@@ -1176,6 +1179,91 @@ def picker(pair, keyboard, mouse, head):
     print("desktop: picker cancelled, included cursor and cropped a private region without client input")
 
 
+def window_picker(pair, keyboard, mouse, head):
+    # The screenshot picker left the pointer over A and the keyboard on B.
+    before = seat()
+    record = json.loads(check_output(["yam", "desktop"], timeout=3, **pilot()))
+    output, = record["state"]["outputs"]
+    workspace = output["displayed"]["workspace"]
+    assert output["connector"] == head["connector"] and identity(workspace) == identity(head["workspace"])
+    active, = [ws for ws in output["workspaces"] if ws["key"] == workspace]
+    target, = [p for p in active["placements"] if p["displayed"] and not p["focused"]]
+    assert target["controller"]
+    command = ["yam", "pick-window"]
+    files = set(RUNTIME.iterdir())
+    pair.events.clear()
+
+    @contextmanager
+    def prompt():
+        with Popen(command, stdout=PIPE, stderr=PIPE, **pilot()) as request:
+            try:
+                pair.wait("pointer_leave", client="A")
+                picker_frame(pair)
+                yield request
+            finally:
+                if request.poll() is None:
+                    request.kill()
+        pair.wait("pointer_enter", client="A")
+        restored = seat(lambda s: not s["keys_down"])
+        idle(restored)
+        assert restored["focus"] == before["focus"] and restored["pointer"] == before["pointer"]
+
+    def click():
+        key(mouse, e.BTN_LEFT, True)
+        held = seat(lambda s: s["buttons_down"] == 1)
+        assert not held["grabbed"] and held["focus"] == before["focus"]
+        key(mouse, e.BTN_LEFT, False)
+        idle(seat(lambda s: not s["buttons_down"]))
+        picker_frame(pair)
+
+    def check(status, data, **fields):
+        assert status == (1 if "error" in fields else 0)
+        assert data.endswith(b"\n") and data.count(b"\n") == 1
+        assert json.loads(data) == {"version": 1, "id": 1, **fields}
+
+    def finish(request, code, **fields):
+        key(keyboard, code, True)
+        try:
+            data, err = request.communicate(timeout=3)
+        finally:
+            key(keyboard, code, False)
+        check(request.returncode, data, **fields)
+        assert "error" in fields or not err
+
+    with prompt() as request:
+        # Neither screenshot controls nor the click alone may release an ID.
+        for code in (e.KEY_C, e.KEY_ENTER):
+            key(keyboard, code, True)
+            seat(lambda s: s["keys_down"] == 1)
+            key(keyboard, code, False)
+            idle(seat(lambda s: not s["keys_down"]))
+        click()
+        busy = run(command, capture_output=True, timeout=3, **pilot())
+        check(busy.returncode, busy.stdout, type="error", error="busy")
+        finish(request, e.KEY_ESC, type="error", error="cancelled")
+
+    with prompt() as request:
+        request.kill()
+        assert request.communicate(timeout=3) == (b"", b"") and request.returncode < 0
+
+    with prompt() as request:
+        click()
+        finish(request, e.KEY_ENTER, type="picked-window", epoch=record["epoch"],
+               output=output["key"], workspace=workspace, window=target["window"])
+
+    for down in (True, False):
+        key(keyboard, e.KEY_A, down)
+        pair.wait("key", client="B", key=e.KEY_A, pressed=down)
+    pair.sync()
+    assert not pair.all("button") and not pair.all("keyboard_leave")
+    assert not pair.all("keyboard_enter") and not pair.all("enter_key")
+    assert [(ev["client"], ev["key"], ev["pressed"]) for ev in pair.all("key")] == [
+        ("B", e.KEY_A, True), ("B", e.KEY_A, False),
+    ]
+    assert set(RUNTIME.iterdir()) == files
+    print("desktop: window picker cancelled, recovered after disconnect and shared only A's ID")
+
+
 def shortcuts(keyboard, mouse, frame):
     # Replaced defaults and the fixture's F12 must reach an ordinary
     # focused application. Wait for actual key edges, not a quiet interval.
@@ -1198,6 +1286,7 @@ def shortcuts(keyboard, mouse, frame):
         head = named_modes(pair, keyboard, head)
         head = overview_corner(pair, keyboard, mouse, head)
         picker(pair, keyboard, mouse, head)
+        window_picker(pair, keyboard, mouse, head)
     empty_tail(head)
 
     # The invalid second command must not publish the first one. A failed

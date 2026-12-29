@@ -2,6 +2,7 @@ use std::cell::RefCell;
 use std::pin::pin;
 use std::rc::{Rc, Weak};
 use std::task::Poll;
+use std::time::{Duration, Instant};
 use std::{io, mem};
 
 use compio::net::UnixStream;
@@ -10,8 +11,8 @@ use futures_util::poll;
 use local_event::Event;
 use rustix::net::{Shutdown, shutdown};
 
-use super::Handle;
-use crate::desktop::{Snapshot, State};
+use super::{Handle, Worker};
+use crate::desktop::{Key, Snapshot, State};
 use crate::native::Report;
 use crate::{Failure, Outcome, Reply};
 
@@ -23,6 +24,23 @@ pub(super) struct Feed {
     native: Delivery,
     placement: Delivery,
     pub(super) receipts: Delivery,
+    pub(super) picker: Worker<(Outcome, Lease)>,
+    pub(super) picks: Delivery,
+}
+
+// A receipt keeps its original deadline and visibility generation through
+// the first write and every subsequent poll of that write.
+#[derive(Debug)]
+pub(crate) struct Lease {
+    pub(super) deadline: Instant,
+    pub(super) visibility: Weak<()>,
+}
+
+impl Lease {
+    pub(crate) fn remaining(&self) -> Option<Duration> {
+        let remaining = self.deadline.saturating_duration_since(Instant::now());
+        (self.visibility.strong_count() != 0 && !remaining.is_zero()).then_some(remaining)
+    }
 }
 
 #[derive(Debug)]
@@ -151,6 +169,8 @@ impl Feed {
             native: Delivery::new(),
             placement: Delivery::new(),
             receipts: Delivery::new(),
+            picker: Worker::new(),
+            picks: Delivery::new(),
         }
     }
 
@@ -163,6 +183,33 @@ impl Feed {
     fn revoke_native(&self) {
         self.native.revoke();
         self.placement.revoke();
+        self.picker.cancel();
+        self.picks.revoke();
+    }
+
+    pub(super) fn redacted(&self) -> bool {
+        self.latest.borrow().as_ref().is_some_and(|last| {
+            last.state
+                .as_ref()
+                .is_none_or(|state| state.outputs.is_empty())
+        })
+    }
+
+    pub(super) fn owns(&self, output: Key, workspace: Key, window: Key) -> bool {
+        // An idle worker alone is not proof of a desktop. State::fits
+        // guarantees valid generations and a displayed controller.
+        self.latest
+            .borrow()
+            .as_ref()
+            .and_then(|last| last.state.as_ref())
+            .and_then(|state| state.outputs.iter().find(|head| head.key == output))
+            .and_then(|head| head.workspaces.iter().find(|space| space.key == workspace))
+            .is_some_and(|space| {
+                space
+                    .placements
+                    .iter()
+                    .any(|placement| placement.window == window && placement.controller)
+            })
     }
 
     fn reports(&self, report: &Report) -> &Delivery {
@@ -188,13 +235,16 @@ impl Feed {
         // Reserve the final revision for terminal exhaustion. No cursor can
         // then mistake wraparound for a fresh baseline in this epoch.
         let state = state.filter(|_| revision != u64::MAX);
-        let revoked = state.as_ref().is_none_or(|state| state.outputs.is_empty());
         *latest = Some(Publication {
             revision,
             state: state.map(Rc::new),
         });
         drop(latest);
-        if revoked {
+        // A confirmed owner must not outlive the inventory that proved it,
+        // even if an identical placement is restored before the writer runs.
+        self.picks.revoke();
+        if self.redacted() {
+            self.picker.cancel();
             self.desktop.revoke();
         }
         self.changed.notify_all();
@@ -248,8 +298,9 @@ impl Handle {
         Outcome::Error { error }
     }
 
-    /// Invalidate unredacted native samples on each protection transition,
-    /// before polling IPC again. This is independent of desktop publication:
+    /// Invalidate unredacted native samples and window picks on each
+    /// protection transition, before polling IPC again. This is independent
+    /// of desktop publication:
     /// the desktop can already be empty, or protection may have ended again.
     pub fn revoke_native(&self) {
         self.0.desktop.revoke_native();
@@ -289,6 +340,7 @@ impl Handle {
                 )
             }
             (Outcome::Locked { .. }, _) => (&feed.receipts.writes, None),
+            (Outcome::PickedWindow { .. }, _) => (&feed.picks.writes, None),
             _ => return write.await,
         };
         let mut write = pin!(write);

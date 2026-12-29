@@ -8,6 +8,7 @@ use yambaru_core::{OutputId, WindowId, WorkspaceId};
 
 use super::dialog::Page;
 use super::{Session, Workspaces};
+use crate::session::cast::Prompt;
 use crate::session::keyboard::Guide;
 
 /// What an opt-in screen reader can report at the end of a dispatch.
@@ -46,7 +47,7 @@ enum Notice {
         page: usize,
         pages: usize,
     },
-    Picker,
+    Picker(Prompt),
 }
 
 impl fmt::Display for Announcement {
@@ -84,7 +85,13 @@ impl fmt::Display for Announcement {
                 f,
                 "Keyboard mode. Page {page} of {pages}. Press a shortcut or Escape."
             ),
-            Notice::Picker => {
+            Notice::Picker(Prompt::PickWindow) => {
+                f.write_str("Window picker. Click a window to select it. Escape cancels.")
+            }
+            Notice::Picker(Prompt::ShareWindow) => {
+                f.write_str("Window selected. Enter shares its ID. Escape cancels.")
+            }
+            Notice::Picker(Prompt::Screenshot) => {
                 f.write_str("Screenshot picker. Select a window or drag a region. Escape cancels.")
             }
         }
@@ -151,7 +158,8 @@ impl Session {
             return Some((output, notice));
         }
         if state.picking() {
-            return Some((state.shown_picker()?, Notice::Picker));
+            let (output, prompt) = state.shown_picker()?;
+            return Some((output, Notice::Picker(prompt)));
         }
         if let Some((Preview::Overview { output, .. }, Some(labels))) = lab.shown_cards() {
             return Some((output, Notice::Overview(labels.selected())));

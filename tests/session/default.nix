@@ -126,6 +126,7 @@ let
   disableReload = file {
     include = [ "base.toml" ];
     desktop.ipc_reload = false;
+    desktop.ipc_pick = false;
   };
   profile = file {
     include = [ "base.toml" ];
@@ -286,7 +287,10 @@ let
   };
 
   x11Profile = file { desktop.xwayland = true; };
-  readerProfile = file { desktop.screen_reader = true; };
+  readerProfile = file {
+    desktop.screen_reader = true;
+    desktop.ipc_pick = true;
+  };
   stopBinding = overrides: {
     keyboard.bindings = [
       (
@@ -1156,6 +1160,7 @@ in
     assert lib.all (binding: rejected { keyboard.modes.Arrange = [ binding ]; }) windowSwitches;
     assert rejected { desktop.ipc_reload = "true"; };
     assert rejected { desktop.ipc_reload = 1; };
+    assert rejected { desktop.ipc_pick = "true"; };
     assert rejected { desktop.xwayland = "true"; };
     assert rejected { desktop.screen_reader = "true"; };
     assert rejected { desktop.screencast = "true"; };
@@ -1480,6 +1485,8 @@ in
       assert "ipc_reload" not in profile["desktop"]
       no_reload = tomllib.loads(Path("${disableReload}").read_text())
       assert no_reload["include"] == ["base.toml"] and no_reload["desktop"]["ipc_reload"] is False
+      assert "ipc_pick" not in profile["desktop"]
+      assert no_reload["desktop"]["ipc_pick"] is False
       assert "shell" not in profile["desktop"]
       assert "clipboard_manager" not in profile["desktop"]
       assert "xwayland" not in profile["desktop"]
@@ -1521,7 +1528,8 @@ in
       disabled = tomllib.loads(Path("${disableCast}").read_text())
       assert disabled["include"] == ["sharing.toml"] and disabled["desktop"]["screencast"] is False
       assert tomllib.loads(Path("${x11Profile}").read_text())["desktop"]["xwayland"] is True
-      assert tomllib.loads(Path("${readerProfile}").read_text())["desktop"]["screen_reader"] is True
+      reader = tomllib.loads(Path("${readerProfile}").read_text())["desktop"]
+      assert reader["screen_reader"] is True and reader["ipc_pick"] is True
       panels = tomllib.loads(Path("${shellProfile}").read_text())["desktop"]
       assert panels["shell"] == [["waybar", "-c", f"panel {i}", ""] for i in range(8)]
       assert panels["autostart"] == [["foot"]] * 32

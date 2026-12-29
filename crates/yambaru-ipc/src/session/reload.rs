@@ -1,46 +1,17 @@
-use std::cell::RefCell;
-use std::rc::{Rc, Weak};
 use std::time::{Duration, Instant};
 
 use compio::net::UnixStream;
-use compio::time::timeout;
-use futures_channel::oneshot;
-use rustix::io::Errno;
-use rustix::net::{RecvFlags, recv};
 
-use super::Handle;
+use super::worker::Call;
+use super::{Handle, Receipt};
 use crate::Failure;
 
 const WAIT: Duration = Duration::from_secs(4);
 
-type Completion = RefCell<Option<oneshot::Sender<Result<(), Failure>>>>;
-
-#[derive(Debug, Default)]
-pub(super) enum Worker {
-    #[default]
-    Disabled,
-    Idle(oneshot::Sender<Reload>),
-    Loading(Weak<Completion>),
-}
-
-impl Worker {
-    pub(super) fn cancel(&self) {
-        if let Self::Loading(weak) = self
-            && let Some(done) = weak.upgrade()
-        {
-            done.take();
-        }
-    }
-}
-
 /// One request for a fresh read of the session's own startup profile.
 /// Dropping the token cancels only this caller's wait.
 #[derive(Debug)]
-pub struct Reload {
-    peer: UnixStream,
-    deadline: Instant,
-    done: Rc<Completion>,
-}
+pub struct Reload(Call<()>);
 
 impl Reload {
     /// Check before starting the read and immediately before committing the
@@ -48,61 +19,22 @@ impl Reload {
     /// pending EOF, so also check this dedicated connection without consuming
     /// input. Loss after the check can still leave the caller without a reply.
     pub fn pending(&self) -> bool {
-        self.done
-            .borrow()
-            .as_ref()
-            .is_some_and(|tx| !tx.is_canceled())
-            && Instant::now() < self.deadline
-            && matches!(
-                recv(
-                    &self.peer,
-                    &mut [0_u8; 1][..],
-                    RecvFlags::PEEK | RecvFlags::DONTWAIT
-                ),
-                Err(Errno::AGAIN)
-            )
+        self.0.pending()
     }
 
     /// Confirm only after the live settings were accepted.
     pub fn applied(self) {
-        self.finish(Ok(()));
+        self.0.finish(Ok(()));
     }
 
     /// Report a known rejection with the previous settings intact.
     pub fn rejected(self) {
-        self.finish(Err(Failure::Rejected));
+        self.0.finish(Err(Failure::Rejected));
     }
 
     /// The session is ineligible to read or apply the requested settings.
     pub fn unavailable(self) {
-        self.finish(Err(Failure::Unavailable));
-    }
-
-    fn finish(self, result: Result<(), Failure>) {
-        if let Some(tx) = self.done.take() {
-            let _ = tx.send(result);
-        }
-    }
-}
-
-pub(crate) struct Receipt {
-    result: oneshot::Receiver<Result<(), Failure>>,
-    deadline: Instant,
-}
-
-impl Receipt {
-    pub(crate) async fn wait(self) -> Result<(), Failure> {
-        self.wait_with(Instant::now).await
-    }
-
-    async fn wait_with(self, observed: impl FnOnce() -> Instant) -> Result<(), Failure> {
-        let remaining = self.deadline.saturating_duration_since(Instant::now());
-        // Expiry withdraws the acknowledgement, not an update the worker
-        // already committed before this task could observe its completion.
-        match timeout(remaining, self.result).await {
-            Ok(Ok(result)) if observed() < self.deadline => result,
-            _ => Err(Failure::Cancelled),
-        }
+        self.0.finish(Err(Failure::Unavailable));
     }
 }
 
@@ -116,43 +48,11 @@ impl Handle {
     ///
     /// Panics if another registration or its token is still live.
     pub async fn next_reload(&self) -> Reload {
-        let (tx, rx) = oneshot::channel();
-        {
-            let mut worker = self.0.reload.borrow_mut();
-            let available = match &*worker {
-                Worker::Disabled => true,
-                Worker::Idle(idle) => idle.is_canceled(),
-                Worker::Loading(done) => done.strong_count() == 0,
-            };
-            assert!(available, "only one desktop profile worker may register");
-            *worker = Worker::Idle(tx);
-        }
-        rx.await.expect("the session retains the idle registration")
+        Reload(self.0.reload.next().await)
     }
 
-    pub(super) fn reload(&self, peer: UnixStream) -> Result<Receipt, Failure> {
-        let mut worker = self.0.reload.borrow_mut();
-        match &*worker {
-            Worker::Disabled => return Err(Failure::Unavailable),
-            Worker::Idle(tx) if !tx.is_canceled() => {}
-            _ => return Err(Failure::Busy),
-        }
-        let (tx, result) = oneshot::channel();
-        let done = Rc::new(RefCell::new(Some(tx)));
-        let Worker::Idle(idle) =
-            std::mem::replace(&mut *worker, Worker::Loading(Rc::downgrade(&done)))
-        else {
-            unreachable!()
-        };
-        drop(worker);
-        let deadline = Instant::now() + WAIT;
-        idle.send(Reload {
-            peer,
-            deadline,
-            done,
-        })
-        .map_err(|_| Failure::Busy)?;
-        Ok(Receipt { result, deadline })
+    pub(super) fn reload(&self, peer: UnixStream) -> Result<Receipt<()>, Failure> {
+        self.0.reload.start(peer, Instant::now() + WAIT)
     }
 }
 

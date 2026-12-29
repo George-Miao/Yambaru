@@ -1,7 +1,5 @@
 use std::cell::Cell;
 use std::future::poll_fn;
-use std::os::unix::net;
-use std::path::Path;
 use std::pin::pin;
 use std::time::Duration;
 
@@ -13,16 +11,10 @@ use futures_channel::oneshot;
 use futures_util::future::join;
 use futures_util::poll;
 use local_event::Event;
-use rustix::net::SendFlags;
 
-use super::{Inbox, Turn, private_dir};
+use super::{Inbox, Turn, blocked, private_dir, query};
 use crate::protocol::{receive, send};
 use crate::{Client, Command, Failure, Outcome, Reply, Request, Server, Stats};
-
-async fn query(path: &Path, request: Request) -> Reply {
-    let mut client = Client::send(path, request).await.unwrap();
-    client.next().await.unwrap().unwrap()
-}
 
 #[test]
 fn ordinary_sessions_deny_lock_even_when_publishing_desktop_state() {
@@ -251,20 +243,7 @@ fn a_blocked_confirmation_cannot_complete_after_coverage_is_lost() {
         let dir = private_dir();
         let server = Server::bind_at(dir.path().join("session")).unwrap();
         let handle = server.handle();
-        let (peer, socket) = net::UnixStream::pair().unwrap();
-        rustix::net::sockopt::set_socket_send_buffer_size(&socket, 4096).unwrap();
-        // Fill the server's send queue so even a tiny acknowledgement has
-        // to wait for the peer. The request travels in the other direction.
-        let mut padding = 0;
-        loop {
-            match rustix::net::send(&socket, &[0; 1024], SendFlags::DONTWAIT) {
-                Ok(written) => padding += written,
-                Err(rustix::io::Errno::AGAIN) => break,
-                Err(error) => panic!("filling send queue: {error}"),
-            }
-        }
-        let stream = UnixStream::from_std(socket).unwrap();
-        let mut peer = UnixStream::from_std(peer).unwrap();
+        let (stream, mut peer, padding) = blocked();
         let inbox = Inbox::new(&handle, 1);
         let turn = Turn(Cell::new(1));
         let stop = CancelToken::new();

@@ -191,6 +191,7 @@ impl State {
     pub(in crate::session) fn cancel_keys(&mut self) {
         self.cancel_corner();
         self.cancel_dialog();
+        self.cancel_window_pick();
         self.keys.inhibition = Inhibition::None;
         self.keys.requests.clear();
         self.keys.releases.clear();
@@ -286,6 +287,7 @@ impl State {
         }
         if cancelled {
             self.cancel_dialog();
+            self.cancel_window_pick();
         } else if had_alt
             && !self.keys.policy.alt_held(&self.keyboard.modifier_state())
             && self.browsing_recent()

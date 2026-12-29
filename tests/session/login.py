@@ -196,8 +196,8 @@ def confirmed_reload(mouse):
         desktop(frame, focused=True, ready=lambda: pattern.search(trace.read_bytes(), offset))
         assert seat()["pointer"] == point
 
-    def base(rate, enabled="true"):
-        return (f"version = 1\n[desktop]\nipc_reload = {enabled}\n"
+    def base(rate, enabled="true", pick="false"):
+        return (f"version = 1\n[desktop]\nipc_reload = {enabled}\nipc_pick = {pick}\n"
                 f"[keyboard]\nrepeat_rate_hz = {rate}\n")
 
     square = '[[scene.window.rules]]\napp_id = "from-settings"\nradius = 0\n'
@@ -222,6 +222,13 @@ def confirmed_reload(mouse):
         assert scaled_state(37) == active
 
     # Neither an independent HUP nor IPC may change startup eligibility.
+    hup_base(base(38, pick="true"), "changing desktop.ipc_pick requires restart")
+    request_reload("rejected")
+    assert scaled_state(37) == active
+    disabled = run(["yam", "pick-window"], capture_output=True, timeout=3, **pilot())
+    assert disabled.returncode == 1 and json.loads(disabled.stdout) == {
+        "version": 1, "id": 1, "type": "error", "error": "unavailable",
+    }
     hup_base(base(38, "false"), "changing desktop.ipc_reload requires restart")
     assert scaled_state(37) == active
     request_reload("rejected")

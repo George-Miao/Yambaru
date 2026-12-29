@@ -23,6 +23,7 @@ mod corners;
 mod feedback;
 mod help;
 mod modes;
+mod pick;
 mod picker;
 mod scratchpad;
 mod switch;

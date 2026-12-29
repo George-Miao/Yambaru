@@ -1,6 +1,8 @@
 mod desktop;
 mod lock;
+mod pick;
 mod reload;
+mod worker;
 
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
@@ -9,15 +11,24 @@ use std::rc::Rc;
 use compio::net::UnixStream;
 use local_event::Event;
 
+pub(crate) use self::desktop::Lease;
 pub(crate) use self::lock::Ticket;
-pub(crate) use self::reload::Receipt;
+pub use self::pick::Pick;
 pub use self::reload::Reload;
+use self::worker::Worker;
+pub(crate) use self::worker::{Receipt, connected};
 use crate::{Change, Command, Failure, Outcome, Reply, Request, Snapshot, Source};
 
 pub(crate) enum Decision {
     Ready(Reply),
     Waiting(Ticket),
-    Reload(Receipt),
+    Reload(Receipt<()>),
+    Pick(Receipt<(Outcome, Lease)>),
+}
+
+pub(crate) enum Caller {
+    Reload(UnixStream),
+    Pick(UnixStream, Lease),
 }
 
 /// Counts authenticated requests accepted into the inbox. Settlement is the
@@ -44,7 +55,7 @@ struct Session {
     changed: Event,
     desktop: desktop::Feed,
     cover: RefCell<Option<Rc<lock::Cover>>>,
-    reload: RefCell<reload::Worker>,
+    reload: Worker<()>,
     // All policy cursors share this one bounded history, not a copy per reader.
     history: RefCell<VecDeque<Change>>,
     limit: usize,
@@ -63,7 +74,7 @@ impl Handle {
             changed: Event::new(),
             desktop: desktop::Feed::new(),
             cover: RefCell::default(),
-            reload: RefCell::default(),
+            reload: Worker::new(),
             history: RefCell::new(VecDeque::with_capacity(limit)),
             limit,
         }))
@@ -87,7 +98,7 @@ impl Handle {
         self.0.closed.set(true);
         self.0.desktop.clear();
         self.interrupt_lock();
-        self.0.reload.borrow().cancel();
+        self.0.reload.cancel();
     }
 
     /// Dispatch a test-action key press synchronously, on the same revision
@@ -101,12 +112,22 @@ impl Handle {
         );
     }
 
+    pub(crate) fn caller(&self, command: Command, peer: &UnixStream) -> Option<Caller> {
+        match command {
+            Command::Reload => Some(Caller::Reload(peer.clone())),
+            Command::PickWindow => self
+                .reserve_pick()
+                .map(|lease| Caller::Pick(peer.clone(), lease)),
+            _ => None,
+        }
+    }
+
     pub(crate) fn reduce(
         &self,
         request: Request,
         source: Source,
         lock: Option<&dyn Fn() -> bool>,
-        peer: Option<UnixStream>,
+        caller: Option<Caller>,
     ) -> Decision {
         let current = self.snapshot();
         let reject = |error| Decision::Ready(Reply::error(request.id, error));
@@ -140,11 +161,20 @@ impl Handle {
                 return self.wait_for_cover();
             }
             Command::Reload => {
-                let Some(peer) = peer else {
+                let Some(Caller::Reload(peer)) = caller else {
                     return reject(Failure::Unavailable);
                 };
                 return match self.reload(peer) {
                     Ok(receipt) => Decision::Reload(receipt),
+                    Err(error) => reject(error),
+                };
+            }
+            Command::PickWindow => {
+                let Some(Caller::Pick(peer, lease)) = caller else {
+                    return reject(Failure::Unavailable);
+                };
+                return match self.pick(peer, lease) {
+                    Ok(receipt) => Decision::Pick(receipt),
                     Err(error) => reject(error),
                 };
             }

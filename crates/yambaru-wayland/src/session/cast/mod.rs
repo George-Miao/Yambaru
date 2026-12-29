@@ -29,7 +29,7 @@ use yambaru_core::control::Lifetime;
 
 pub(super) use self::display::Portal;
 pub(super) use self::paint::indicator;
-pub(super) use self::picker::{Choice, Mark};
+pub(super) use self::picker::{Choice, Mark, Prompt};
 use self::shm::Size;
 pub use self::shot::Screenshot;
 pub(super) use self::shot::Selection;

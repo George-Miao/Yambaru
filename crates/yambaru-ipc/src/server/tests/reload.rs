@@ -1,41 +1,11 @@
-use std::path::Path;
 use std::pin::pin;
-use std::time::Duration;
 
 use compio::net::UnixStream;
-use compio::runtime::Runtime;
-use compio::time::timeout;
-use futures_channel::oneshot;
-use futures_util::future::join;
 use futures_util::poll;
 
-use super::private_dir;
+use super::{exercise, query};
 use crate::protocol::{receive, send};
-use crate::{Client, Command, Failure, Handle, Outcome, Reply, Request, Server, Stats};
-
-fn exercise(check: impl AsyncFnOnce(&Path, Handle, oneshot::Sender<()>)) -> Stats {
-    Runtime::new().unwrap().block_on(async {
-        let dir = private_dir();
-        let path = dir.path().join("ipc");
-        let server = Server::bind_at(&path).unwrap();
-        let handle = server.handle();
-        let (stop, shutdown) = oneshot::channel();
-        let run = server.run(async { shutdown.await.unwrap() });
-        let (result, ()) = timeout(
-            Duration::from_secs(6),
-            join(run, check(&path, handle.clone(), stop)),
-        )
-        .await
-        .unwrap();
-        result.unwrap();
-        handle.stats()
-    })
-}
-
-async fn query(path: &Path, request: Request) -> Reply {
-    let mut client = Client::send(path, request).await.unwrap();
-    client.next().await.unwrap().unwrap()
-}
+use crate::{Client, Command, Failure, Outcome, Reply, Request, Stats};
 
 #[test]
 fn reload_requires_an_idle_worker_and_valid_envelope() {

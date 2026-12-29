@@ -8,8 +8,8 @@ use yambaru_core::control::{Role, Target};
 use yambaru_core::layout::Mode;
 use yambaru_core::scene::Scene;
 use yambaru_core::{OutputId, Placement, WindowId, WorkspaceId};
-use yambaru_ipc::Handle;
 use yambaru_ipc::desktop::{self, Key, Layout, Output, State, View, Workspace};
+use yambaru_ipc::{Handle, Pick};
 use yambaru_wayland::Session;
 
 pub(in crate::native) fn publish(handle: &Handle, session: &Session) {
@@ -75,10 +75,7 @@ impl<'a> Inventory<'a> {
             None
         };
         desktop::Placement {
-            window: Key {
-                slot: window.slot(),
-                generation: window.generation(),
-            },
+            window: window_key(window),
             home: desktop.home(window) == Some(workspace),
             tags: Vec::new(),
             urgent: self.session.workspace_urgent(window),
@@ -250,6 +247,21 @@ impl Labels {
             changed = changed || prior.next().is_none_or(|old| old != name);
         }
         Some(changed || prior.next().is_some())
+    }
+}
+
+pub(in crate::native) fn picked(request: Pick, target: Target) {
+    request.window(
+        output_key(target.output),
+        workspace_key(target.placement.workspace),
+        window_key(target.placement.window),
+    );
+}
+
+fn window_key(id: WindowId) -> Key {
+    Key {
+        slot: id.slot(),
+        generation: id.generation(),
     }
 }
 

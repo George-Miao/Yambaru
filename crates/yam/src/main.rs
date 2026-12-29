@@ -44,6 +44,11 @@ enum Yam {
     /// A timeout or other failure does not cancel a lock already requested.
     Lock,
 
+    /// Click a window and press Enter to share its ID, or Escape to cancel.
+    ///
+    /// Requires ipc_pick enabled at login. The picker expires after 60 seconds.
+    PickWindow,
+
     /// Reload the running desktop's startup profile and its includes.
     ///
     /// Requires ipc_reload enabled at login. Success confirms application,
@@ -60,6 +65,7 @@ enum Yam {
 
 fn main() -> io::Result<ExitCode> {
     let mut bar = None;
+    let run = |command| Runtime::new()?.block_on(confirm(socket_path()?, command, io::stdout()));
     let request = match Yam::parse() {
         Yam::Version => Request::new(1, Command::Version),
         Yam::Snapshot => Request::new(1, Command::Snapshot),
@@ -70,7 +76,8 @@ fn main() -> io::Result<ExitCode> {
             bar = Some(Bar::new(output));
             Request::new(1, Command::WatchDesktop)
         }
-        Yam::Lock => return Runtime::new()?.block_on(lock(socket_path()?, io::stdout())),
+        Yam::Lock => return run(Command::Lock),
+        Yam::PickWindow => return run(Command::PickWindow),
         Yam::Reload => {
             let reply = socket_path()
                 .and_then(|path| Runtime::new()?.block_on(receipt(path, Command::Reload)));
@@ -91,7 +98,12 @@ fn main() -> io::Result<ExitCode> {
 
 async fn receipt(path: PathBuf, command: Command) -> io::Result<Reply> {
     // Bound the entire exchange, including connection and request delivery.
-    timeout(Duration::from_secs(5), async {
+    let seconds = if matches!(command, Command::PickWindow) {
+        65
+    } else {
+        5
+    };
+    timeout(Duration::from_secs(seconds), async {
         let mut client = Client::send(path, Request::new(1, command)).await?;
         client.next().await
     })
@@ -100,13 +112,12 @@ async fn receipt(path: PathBuf, command: Command) -> io::Result<Reply> {
     .ok_or_else(|| io::ErrorKind::UnexpectedEof.into())
 }
 
-async fn lock(path: PathBuf, out: impl Write) -> io::Result<ExitCode> {
-    let reply = receipt(path, Command::Lock).await?;
+async fn confirm(path: PathBuf, command: Command, out: impl Write) -> io::Result<ExitCode> {
+    let reply = receipt(path, command).await?;
     write_reply(out, &reply)?;
-    Ok(if matches!(reply.result, Outcome::Locked { .. }) {
-        ExitCode::SUCCESS
-    } else {
-        ExitCode::FAILURE
+    Ok(match reply.result {
+        Outcome::Locked { .. } | Outcome::PickedWindow { .. } => ExitCode::SUCCESS,
+        _ => ExitCode::FAILURE,
     })
 }
 
@@ -199,7 +210,7 @@ mod tests {
             server
                 .run(async {
                     let mut out = Vec::new();
-                    let code = lock(path, &mut out).await.unwrap();
+                    let code = confirm(path, Command::Lock, &mut out).await.unwrap();
                     assert_eq!(code, ExitCode::FAILURE);
                     assert!(out.ends_with(b"\n"));
                     assert_eq!(
@@ -245,7 +256,7 @@ mod tests {
                         let path = path.clone();
                         async move {
                             let mut out = Vec::new();
-                            let error = lock(path, &mut out).await.unwrap_err();
+                            let error = confirm(path, Command::Lock, &mut out).await.unwrap_err();
                             assert_eq!(error.kind(), expected);
                             assert!(out.is_empty());
                         }
@@ -257,6 +268,54 @@ mod tests {
                     )
                     .await;
                     client.await.unwrap();
+                }
+            })
+            .await
+            .unwrap();
+        });
+    }
+
+    #[test]
+    fn pick_window_reports_selection_or_cancellation_but_not_a_lock_receipt() {
+        let dir = tempfile::Builder::new()
+            .permissions(Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap();
+        let path = dir.path().join("session");
+        Runtime::new().unwrap().block_on(async {
+            let listener =
+                compio::net::UnixListener::from_std(UnixListener::bind(&path).unwrap()).unwrap();
+            timeout(Duration::from_secs(3), async {
+                let picked: &[u8] = br#"{"version":1,"id":1,"type":"picked-window","epoch":99,
+                    "output":{"slot":1,"generation":2},"workspace":{"slot":3,"generation":4},
+                    "window":{"slot":5,"generation":6}}"#;
+                let cancelled: &[u8] =
+                    br#"{"version":1,"id":1,"type":"error","error":"cancelled"}"#;
+                let crossed: &[u8] = br#"{"version":1,"id":1,"type":"locked","epoch":99}"#;
+                for (body, status) in [
+                    (picked, Some(ExitCode::SUCCESS)),
+                    (cancelled, Some(ExitCode::FAILURE)),
+                    (crossed, None),
+                ] {
+                    let path = path.clone();
+                    let client = compio::runtime::spawn(async move {
+                        let mut out = Vec::new();
+                        let result = confirm(path, Command::PickWindow, &mut out).await;
+                        (result, out)
+                    });
+                    respond(&listener, Some(body)).await;
+                    let (result, out) = client.await.unwrap();
+                    if let Some(status) = status {
+                        assert_eq!(result.unwrap(), status);
+                        assert!(out.ends_with(b"\n"));
+                        assert_eq!(
+                            serde_json::from_slice::<Value>(&out).unwrap(),
+                            serde_json::from_slice::<Value>(body).unwrap()
+                        );
+                    } else {
+                        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData);
+                        assert!(out.is_empty());
+                    }
                 }
             })
             .await

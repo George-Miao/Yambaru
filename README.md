@@ -663,8 +663,8 @@ not start a reader or change the system's accessibility settings.
 
 Display and window numbers identify them within the login. Workspace
 numbers follow the order on that display. The overview and Alt-Tab report
-the confirmed selection. Shortcut help, keyboard modes and the screenshot
-picker announce their controls. Messages use numbers and fixed phrases,
+the confirmed selection. Shortcut help, keyboard modes and private pickers
+announce their controls. Messages use numbers and fixed phrases,
 not window titles, app IDs, key presses, search text or custom labels.
 Other listeners on the accessibility bus can hear those messages too.
 Locking or leaving the session stops further announcements.
@@ -896,6 +896,35 @@ popups, shell panels and notifications, input methods, drag icons, workspace
 strips, previews, indicators and the lock screen. This cannot hide content
 drawn inside a shared window. App IDs are not proof of identity. There is
 no window selection or remote control.
+
+## Pick a window
+
+To let a script ask which window you mean, put this in the [desktop
+profile](#optional-wayland-login) before login:
+
+```toml
+version = 1
+
+[desktop]
+ipc_pick = true
+```
+
+This is off by default. **Any same-user client with access to the IPC socket
+can open the picker once enabled.** Only confirm requests you expect. The
+setting also works in Home Manager. Changing it requires a new login.
+
+Run `yam pick-window`, point to a window and left-click its outline. When
+**Window selected** appears, press **Enter** to share its ID. A click alone
+never shares it. Escape or a right-click cancels, as does moving off the
+selected window. The request expires after 60 seconds. No screenshot is
+saved and keyboard focus stays with the original application.
+
+On success the command prints one `picked-window` JSON reply. Match its
+`epoch`, `output`, `workspace` and `window` to [desktop status](#desktop-status-and-waybar).
+Each key includes its slot and generation. No title or app ID is included.
+Only the displayed copy accepting input can be selected. Protected windows,
+dialogs, popups and panels cannot be selected. A busy, disabled, cancelled
+or interrupted request exits unsuccessfully. Discard partial output.
 
 ## Desktop status and Waybar
 

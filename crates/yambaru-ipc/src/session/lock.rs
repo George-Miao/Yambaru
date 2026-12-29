@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use compio::time::timeout;
 use local_event::Event;
 
-use super::{Decision, Handle};
+use super::{Decision, Handle, Lease};
 
 const WAIT: Duration = Duration::from_secs(4);
 
@@ -30,7 +30,7 @@ pub(crate) struct Ticket {
 }
 
 impl Ticket {
-    pub(crate) async fn confirmed(&self) -> bool {
+    pub(crate) async fn confirmed(self) -> Option<Lease> {
         let wait = async {
             while self.cover.result.get().is_none() {
                 self.cover.changed.listen().await;
@@ -38,15 +38,15 @@ impl Ticket {
         };
         let remaining = self.deadline.saturating_duration_since(Instant::now());
         // Also reject a late dispatch when the event and timer are both ready.
-        timeout(remaining, wait).await.is_ok() && self.remaining().is_some()
-    }
-
-    pub(crate) fn remaining(&self) -> Option<Duration> {
+        timeout(remaining, wait).await.ok()?;
         let Confirmation::Covered(proof) = self.cover.result.get()? else {
             return None;
         };
-        let remaining = self.deadline.saturating_duration_since(Instant::now());
-        (proof.strong_count() != 0 && !remaining.is_zero()).then_some(remaining)
+        let lease = Lease {
+            deadline: self.deadline,
+            visibility: proof.clone(),
+        };
+        lease.remaining().map(|_| lease)
     }
 }
 

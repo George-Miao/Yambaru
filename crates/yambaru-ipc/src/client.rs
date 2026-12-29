@@ -97,6 +97,22 @@ impl Client {
                         .request
                         .epoch
                         .is_none_or(|requested| *epoch == requested) => {}
+                (
+                    None,
+                    Command::PickWindow,
+                    Outcome::PickedWindow {
+                        epoch,
+                        output,
+                        workspace,
+                        window,
+                    },
+                ) if self
+                    .request
+                    .epoch
+                    .is_none_or(|requested| *epoch == requested)
+                    && output.generation != 0
+                    && workspace.generation != 0
+                    && window.generation != 0 => {}
                 (last, Command::Desktop | Command::WatchDesktop, Outcome::Desktop(snapshot))
                     if self
                         .request
@@ -177,6 +193,7 @@ mod tests {
     use futures_util::future::join;
 
     use super::*;
+    use crate::desktop::Key;
     use crate::{Handle, Server};
 
     #[test]
@@ -212,6 +229,43 @@ mod tests {
                 let (stream, _) = endpoint.listener.accept().await.unwrap();
                 crate::protocol::incoming(&stream).await.unwrap().unwrap();
                 send(&stream, &reply).await.unwrap();
+                let error = timeout(Duration::from_secs(1), client.next())
+                    .await
+                    .unwrap()
+                    .unwrap_err();
+                assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+                assert!(client.next().await.unwrap().is_none());
+            }
+        });
+    }
+
+    #[test]
+    fn picks_reject_foreign_epochs_and_invalid_placement_keys() {
+        Runtime::new().unwrap().block_on(async {
+            let dir = tempfile::Builder::new()
+                .permissions(Permissions::from_mode(0o700))
+                .tempdir()
+                .unwrap();
+            let path = dir.path().join("session");
+            let endpoint = crate::endpoint::Endpoint::bind(&path).unwrap();
+            let request = Request {
+                epoch: Some(7),
+                ..Request::new(3, Command::PickWindow)
+            };
+            let key = |slot, generation| Key { slot, generation };
+            for (epoch, output, workspace, window) in
+                [(8, 1, 1, 1), (7, 0, 1, 1), (7, 1, 0, 1), (7, 1, 1, 0)]
+            {
+                let mut client = Client::send(&path, request).await.unwrap();
+                let (stream, _) = endpoint.listener.accept().await.unwrap();
+                crate::protocol::incoming(&stream).await.unwrap().unwrap();
+                let picked = Outcome::PickedWindow {
+                    epoch,
+                    output: key(0, output),
+                    workspace: key(1, workspace),
+                    window: key(2, window),
+                };
+                send(&stream, &Reply::new(3, picked)).await.unwrap();
                 let error = timeout(Duration::from_secs(1), client.next())
                     .await
                     .unwrap()

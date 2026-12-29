@@ -6,12 +6,12 @@ use compio::net::UnixStream;
 use futures_channel::oneshot;
 
 use crate::native::Report;
-use crate::session::{Decision, Receipt, Ticket};
+use crate::session::{Caller, Decision, Lease, Receipt, Ticket};
 use crate::{Command, Failure, Handle, Outcome, Reply, Request, Source};
 
 pub(super) enum Answer {
     Ready(Reply),
-    Covered(Ticket),
+    Protected(Reply, Lease),
 }
 
 pub(super) struct Inbox<'a> {
@@ -44,7 +44,7 @@ impl<'a> Inbox<'a> {
         self.queue.borrow_mut().push_back(Pending {
             request,
             source,
-            peer: peer.filter(|_| request.command == Command::Reload).cloned(),
+            caller: peer.and_then(|peer| self.handle.caller(request.command, peer)),
             reply: tx,
             reservation: Reservation {
                 handle: self.handle,
@@ -63,9 +63,11 @@ impl<'a> Inbox<'a> {
                 }
             }
             Ok(Reserved::Waiting(ticket, mut reservation)) => {
-                if ticket.confirmed().await {
+                if let Some(lease) = ticket.confirmed().await {
                     reservation.cancelled = false;
-                    return Answer::Covered(ticket);
+                    let epoch = self.handle.snapshot().epoch;
+                    let reply = Reply::new(request.id, Outcome::Locked { epoch });
+                    return Answer::Protected(reply, lease);
                 }
                 Reply::error(request.id, Failure::Cancelled)
             }
@@ -82,6 +84,17 @@ impl<'a> Inbox<'a> {
                     Err(error) => Reply::error(request.id, error),
                 }
             }
+            Ok(Reserved::Pick(receipt, mut reservation)) => match receipt.wait().await {
+                Ok((outcome, lease)) if lease.remaining().is_some() => {
+                    reservation.cancelled = false;
+                    return Answer::Protected(Reply::new(request.id, outcome), lease);
+                }
+                Ok(_) => Reply::error(request.id, Failure::Cancelled),
+                Err(error) => {
+                    reservation.cancelled = error == Failure::Cancelled;
+                    Reply::error(request.id, error)
+                }
+            },
             Err(_) => Reply::error(request.id, Failure::Cancelled),
         };
         Answer::Ready(reply)
@@ -117,13 +130,14 @@ enum Reserved<'a> {
         visibility: Option<Weak<()>>,
     },
     Waiting(Ticket, Reservation<'a>),
-    Reload(Receipt, Reservation<'a>),
+    Reload(Receipt<()>, Reservation<'a>),
+    Pick(Receipt<(Outcome, Lease)>, Reservation<'a>),
 }
 
 struct Pending<'a> {
     request: Request,
     source: Source,
-    peer: Option<UnixStream>,
+    caller: Option<Caller>,
     reply: oneshot::Sender<Reserved<'a>>,
     reservation: Reservation<'a>,
 }
@@ -142,7 +156,7 @@ impl Pending<'_> {
         let decision = self
             .reservation
             .handle
-            .reduce(self.request, self.source, lock, self.peer);
+            .reduce(self.request, self.source, lock, self.caller);
         let reserved = match decision {
             Decision::Ready(mut reply) => {
                 let mut visibility = None;
@@ -170,6 +184,7 @@ impl Pending<'_> {
             }
             Decision::Waiting(ticket) => Reserved::Waiting(ticket, self.reservation),
             Decision::Reload(receipt) => Reserved::Reload(receipt, self.reservation),
+            Decision::Pick(receipt) => Reserved::Pick(receipt, self.reservation),
         };
         let wake = matches!(reserved, Reserved::Waiting(..));
         let _ = self.reply.send(reserved);

@@ -40,7 +40,7 @@ fn exercise(check: impl AsyncFnOnce(&Path, Handle, oneshot::Sender<()>)) {
     });
 }
 
-fn inventory(generation: u32) -> State {
+pub(super) fn inventory(generation: u32) -> State {
     let output = Key {
         slot: 0,
         generation: 1,
