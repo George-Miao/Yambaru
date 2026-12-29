@@ -99,6 +99,7 @@ let
             VK_DRIVER_FILES=${deps.lavapipe} "$out/bin/yambaru" --probe > probe.log
           cat probe.log
           grep -Fq 'libinput.path=${lib.getLib deps.libinput}/lib/libinput.so' probe.log
+          grep -Fxq 'libinput.keyboard_reset=supported shim=libinput-key-reset' probe.log
           runHook postInstallCheck
         '';
 

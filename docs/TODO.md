@@ -4,7 +4,7 @@ Use the [delivery map](#delivery-map) to find a stage. Each checklist has expand
 
 See [AGENTS.md](../AGENTS.md) for ownership and review, and the README for the [target demo](../README.md#target-demo), [runtime contracts](../README.md#architecture) and [test fixtures](../README.md#test-pipeline).
 
-**In progress: S06.3.** Fix the native key release race exposed while checking S08.3. The devices guest observed a synthetic key release while the disconnected event node was still live. Verify the ordinary and cancelled paths before adding the recent-window switcher. Gate B remains open for physical qualification.
+**In progress: S08.3.** Add a recent-window switcher with global, output, workspace and same-app scopes. Keep the preview private, cancel on source loss and change focus only after presentation. Gate B remains open for physical qualification.
 
 ## Delivery map
 
@@ -46,7 +46,7 @@ See the [inventory index](#feature-inventory-index) for row assignments and [def
 
 **S00.1 - Default development shell.** Pin nixpkgs and `github:numtide/devshell` in `flake.nix`. Apply `devshell.overlays.default` and use `pkgs.devshell.mkShell` for [`devShells.<system>.default`](https://nix.dev/manual/nix/latest/command-ref/new-cli/nix3-develop.html). Commit `flake.lock` and `Cargo.lock`. Use the same dependency definitions for the shell, packages and CI.
 
-**Temporary libinput override.** Integration copies only the [three-finger drag hunk](https://github.com/George-Miao/nix-config/blob/main/unit/sys/niri/macbook-touchpad.patch#L1-L15) for `src/evdev-mt-touchpad-gestures.c` into `nix/patches/libinput-3fg-drag.patch`. Append it to existing patches with `pkgs.libinput.overrideAttrs`. Scope the result to Yambaru’s package, default devshell and tests. Verify the packaged compositor loads that build. Keep acceleration in Rust under S00.4. Retire the override when upstream passes the S02 fast-start regression.
+**Three-finger drag override.** Integration copies only the [three-finger drag hunk](https://github.com/George-Miao/nix-config/blob/main/unit/sys/niri/macbook-touchpad.patch#L1-L15) for `src/evdev-mt-touchpad-gestures.c` into `nix/patches/libinput-3fg-drag.patch`. Append it to existing patches with `pkgs.libinput.overrideAttrs`. Scope the result to Yambaru’s package, default devshell and tests. Verify the packaged compositor loads that build. Keep acceleration in Rust under S00.4. Retire the drag patch when upstream passes the S02 fast-start regression.
 
 **S00.2 - Dependencies and probes.** Supply Rust, Cargo, rustfmt, Clippy, the C toolchain, pkg-config, Wayland tools, libinput, XKB, udev, libseat, GBM, libdrm, Vulkan loader, validation layers, Mesa Lavapipe, XWayland, PipeWire, foot, libinput tools, WLCS, QEMU and guest test dependencies through the flake. Probe native drag, unaccelerated motion, axis resolution, color protocols, DMA-BUF import, fences and KMS properties. Emit capabilities and shim requirements as test output.
 
@@ -301,7 +301,11 @@ The keyboard checks switch between US and German layouts, reload with AltGr latc
 
 `nix build -L .#checks.x86_64-linux.yambaru-devices-vm` checks [input settings](../README.md#input-settings-in-the-devices-guest) on Linux. With typing suppression enabled, typing on the internal keyboard stopped touchpad motion. Typing on USB did not. The guest verified button reversal, wheel direction across reload, lid and tablet changes, and external input during tablet mode. Switching tablet mode off restored the internal keyboard and touchpad. Removing the active switch instead restored the pad. In that case the guest verified the keyboard after reconnecting it, not automatic keyboard recovery.
 
-With one or two keyboards holding the same shortcut, unplugging its original keyboard canceled the action and balanced the keys sent to the client. A normal release switched layouts while idle and before a following key in the same report. The check waits for `yam snapshot` to show fewer keyboard sources and `settled: true`, then checks the client's event order. This tests disconnects visible by the time the shortcut runs. Linux can report a key release before reporting removal.
+An unplug can deliver all key releases before the event node closes. In a VKMS guest the only keyboard holding F switched the layout when its descriptor still appeared live at 16 ms and hung up at 18 ms. The package and development shell use `nix/patches/libinput-key-reset.patch` to distinguish [kernel key resets](https://github.com/torvalds/linux/blob/v6.18/drivers/input/input.c#L674-L721) from typing. Retire this patch separately from the drag change when libinput exposes equivalent event provenance. Keep the original source and focus checks for ordinary releases.
+
+`yambaru-devices-vm` exercises reset reports on a still-connected keyboard with one key, two keys and a second keyboard holding the same shortcut. It checks application key pairs, focus, layout and the next real shortcut with a cooldown. It also disconnects the original keyboard with and without a second holder and checks `yam snapshot` for fewer sources and `settled: true`. Normal releases must switch layouts both while idle and before a following key in the same report. Linux can also mark a full input buffer with `SYN_REPORT 1`. The guest checks that a normal batch of eight key-ups still fires its shortcut. Reports that large retain the descriptor checks because the reset marker is ambiguous.
+
+The device guest passed both the deterministic reset controls and real guest keyboard removal. The installed package recognized the reset extension without a development environment. `yambaru-vm`, `yambaru-desktop-vm` and all 103 headless navigation cases passed as well.
 
 The [window scene lab](../README.md#window-scene-lab) uses the last displayed frame for clicks, even during a resize. A click through a rounded corner reached the window underneath. Menus stayed usable beyond their parent. A client that delayed a resize on one output did not stall animation on the other. The waiting output resumed on a new buffer or fitted the old one at its deadline.
 

@@ -175,16 +175,26 @@ impl Binding {
         down: bool,
         time_us: u64,
     ) -> Option<Event> {
-        // Delivery determines the up's cancellation, not command authority.
-        // libinput_dispatch can queue both a genuine up and a restricted
-        // close before returning. Its API gives that up the same fields as
-        // one synthesized by suspension. Fail closed for any undelivered up
-        // of that generation, at its queue position. Never undo a prior up.
         if down {
             return seat.control(self.id, control, true, time_us);
         }
+        self.release(nodes, seat, control, time_us, false)
+    }
+
+    pub fn release(
+        &self,
+        nodes: &RefCell<Nodes>,
+        seat: &mut Seat,
+        control: Control,
+        time_us: u64,
+        reset: bool,
+    ) -> Option<Event> {
+        // A kernel reset can precede any evidence of descriptor loss. Revoke
+        // the claim before the seat can pass it to another physical holder.
+        // A restricted close still cancels undelivered ups of this generation
+        // at their queue position, including on stock libinput.
         let nodes = nodes.borrow();
-        let mut event = seat.release(self.id, control, time_us, self.closing(&nodes))?;
+        let mut event = seat.release(self.id, control, time_us, reset || self.closing(&nodes))?;
         // Only a terminal logical key-up can commit a release action.
         // A second keyboard can deliver it ahead of the origin's removal.
         if let Event::Key {
@@ -521,6 +531,59 @@ mod tests {
             seat.control(20, key, false, 5_000),
             Some(Event::Key { device, code: 30, time: 5, down: false, cancelled: true }) if device == id
         ));
+    }
+
+    #[test]
+    fn reset_balances_live_keys_and_revokes_only_the_shared_press() {
+        let mut nodes = RefCell::new(Nodes::default());
+        let mut seat = Seat::default();
+        let (origin, _origin_peer) = UnixStream::pair().unwrap();
+        let (usb, _usb_peer) = UnixStream::pair().unwrap();
+        nodes
+            .get_mut()
+            .opened("event1".into(), origin.as_raw_fd(), Err("keyboard"));
+        let (first, _) = nodes.get_mut().bind("event1").unwrap();
+        nodes
+            .get_mut()
+            .opened("event2".into(), usb.as_raw_fd(), Err("keyboard"));
+        let (last, _) = nodes.get_mut().bind("event2").unwrap();
+        let letter = Control::Key(32);
+        let action = Control::Key(33);
+        first.control(&nodes, &mut seat, letter, true, 1_000);
+        first.control(&nodes, &mut seat, action, true, 1_000);
+        assert!(
+            last.control(&nodes, &mut seat, action, true, 2_000)
+                .is_none()
+        );
+
+        // Both descriptors are still live when the reset frame arrives.
+        let up = first
+            .release(&nodes, &mut seat, letter, 3_000, true)
+            .unwrap();
+        assert!(matches!(up, Event::Key {
+            device, code: 32, down: false, time: 3, cancelled: true
+        } if device == first.id));
+        assert!(first.sources(nodes.get_mut(), &up).release().is_none());
+        assert!(matches!(
+            first.release(&nodes, &mut seat, action, 3_000, true),
+            Some(Event::KeyRevoked { device, code: 33 }) if device == first.id
+        ));
+        assert_eq!(seat.count(false), 1);
+        let up = last
+            .release(&nodes, &mut seat, action, 4_000, false)
+            .unwrap();
+        assert!(matches!(up, Event::Key {
+            device, code: 33, down: false, time: 4, cancelled: true
+        } if device == first.id));
+        assert!(last.sources(nodes.get_mut(), &up).release().is_none());
+        assert_eq!(seat.count(false), 0);
+
+        last.control(&nodes, &mut seat, action, true, 5_000);
+        let up = last
+            .release(&nodes, &mut seat, action, 6_000, false)
+            .unwrap();
+        let sources = last.sources(nodes.get_mut(), &up);
+        assert!(sources.live(sources.release().unwrap()));
     }
 
     #[test]

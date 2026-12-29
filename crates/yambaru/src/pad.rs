@@ -27,6 +27,11 @@ pub(super) fn library() {
     } else {
         pending("libinput.path", "dladdr failed");
     }
+    if yambaru_wayland::native::keyboard_resets_supported() {
+        println!("libinput.keyboard_reset=supported shim=libinput-key-reset");
+    } else {
+        println!("libinput.keyboard_reset=unsupported fallback=descriptor-check");
+    }
     for axis in [
         c"libinput_event_pointer_get_dx_unaccelerated",
         c"libinput_event_pointer_get_dy_unaccelerated",

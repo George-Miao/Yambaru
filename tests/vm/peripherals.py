@@ -304,8 +304,10 @@ def duplicate_reload(pair, internal, usb):
     # A different key from this same keyboard proves its duplicate arrived.
     edges(pair, usb, e.KEY_B)
     assert seat()["keys_down"] == 1
-    reload_profile(KEYS)
-    reload_profile(KEYS.replace('"de"', '"not-a-layout"'), valid=False)
+    # A cancelled release must leave this same binding ready to run.
+    cooled = KEYS + "cooldown_ms = 60000\n"
+    reload_profile(cooled)
+    reload_profile(cooled.replace('"de"', '"not-a-layout"'), valid=False)
     key(internal, e.KEY_A, False)
     edges(pair, internal, e.KEY_C)
     pair.sync()
@@ -330,9 +332,63 @@ def duplicate_reload(pair, internal, usb):
         ("A", 31, 350), ("B", 31, 350)}
 
 
+def kernel_releases(pair, internal, usb):
+    # Reproduce the kernel's reset report without ever closing the device.
+    # Even after the ordinary release deadline, both sources stay live.
+    before = snapshot()
+    assert before["keyboard"]["group"] == 0 and before["seat"]["focus"] is not None
+
+    def unchanged(expected):
+        state = snapshot(lambda n: n["seat"]["keys_down"] == 0 and n["keyboard"]["settled"])
+        pair.sync()
+        assert keys(pair) == expected
+        assert not pair.all("keyboard_leave")
+        assert state["seat"]["focus"] == before["seat"]["focus"]
+        assert state["keyboard"]["sources"] == before["keyboard"]["sources"]
+        assert state["keyboard"]["group"] == 0
+        assert all(ev["group"] == 0 for ev in pair.all("modifiers"))
+        idle(state["seat"])
+
+    for duplicate in (False, True):
+        pair.mode("observe")
+        key(usb, e.KEY_F, True)
+        key(usb, e.KEY_D, True)
+        pair.wait("key", client="A", key=e.KEY_D, pressed=True)
+        assert seat()["keys_down"] == 2
+        expected = [("A", e.KEY_D, True)]
+        if duplicate:
+            key(internal, e.KEY_F, True)
+            edges(pair, internal, e.KEY_B)
+            expected.extend([("A", e.KEY_B, True), ("A", e.KEY_B, False)])
+            assert seat()["keys_down"] == 2
+
+        usb.write(e.EV_KEY, e.KEY_D, 0)
+        usb.write(e.EV_KEY, e.KEY_F, 0)
+        usb.write(e.EV_SYN, e.SYN_REPORT, 1)
+        pair.wait("key", client="A", key=e.KEY_D, pressed=False)
+        expected.append(("A", e.KEY_D, False))
+        if duplicate:
+            # Fence the whole USB report before releasing the surviving F.
+            edges(pair, usb, e.KEY_G)
+            expected.extend([("A", e.KEY_G, True), ("A", e.KEY_G, False)])
+            assert seat()["keys_down"] == 1
+            key(internal, e.KEY_F, False)
+        unchanged(expected)
+
+    # F alone has no client edge. Witness the next report on the same fd.
+    pair.mode("observe")
+    key(usb, e.KEY_F, True)
+    seat(lambda s: s["keys_down"] == 1)
+    usb.write(e.EV_KEY, e.KEY_F, 0)
+    usb.write(e.EV_SYN, e.SYN_REPORT, 1)
+    edges(pair, usb, e.KEY_G)
+    unchanged([("A", e.KEY_G, True), ("A", e.KEY_G, False)])
+
+
 def hold_duplicates(pair, internal, usb):
     pair.mode("observe")
-    # First prove this exact release binding can advance the layout.
+    # No reset spent the cooldown. Make the first real release prove it
+    # before restoring the unthrottled binding for the unplug checks.
     key(internal, e.KEY_F, True)
     seat(lambda s: s["keys_down"] == 1)
     assert snapshot()["keyboard"]["group"] == 0
@@ -340,6 +396,7 @@ def hold_duplicates(pair, internal, usb):
     pair.wait("modifiers", client="A", group=1)
     assert snapshot()["keyboard"]["group"] == 1
     assert not pair.all("key")
+    reload_profile(KEYS)
     key(internal, e.KEY_F, True)
     key(internal, e.KEY_A, True)
     key(internal, e.KEY_D, True)
@@ -377,7 +434,7 @@ def revoke(pair, usb, sources):
     assert all(ev["group"] == 1 for ev in pair.all("modifiers"))
 
 
-def release_controls(pair, usb, *, adjacent):
+def release_controls(pair, usb, *, adjacent, report=0):
     # Idle needs no further input. In the adjacent case a single physical
     # report must switch layouts before its layout-dependent Y/Z key.
     for before, after in ((1, 0), (0, 1)):
@@ -388,7 +445,7 @@ def release_controls(pair, usb, *, adjacent):
         if adjacent:
             usb.write(e.EV_KEY, e.KEY_F, 0)
             usb.write(e.EV_KEY, e.KEY_Y, 1)
-            usb.syn()
+            usb.write(e.EV_SYN, e.SYN_REPORT, report)
         else:
             key(usb, e.KEY_F, False)
         changed = pair.wait("modifiers", client="A", group=after)
@@ -400,6 +457,27 @@ def release_controls(pair, usb, *, adjacent):
         pair.sync()
         expected = [("A", e.KEY_Y, True), ("A", e.KEY_Y, False)] if adjacent else []
         assert keys(pair) == expected
+        state = snapshot()
+        assert state["keyboard"]["group"] == after and state["keyboard"]["settled"]
+        idle(state["seat"])
+
+
+def full_report(pair, usb):
+    # On this key-only device Linux flushes after eight key events with
+    # SYN_REPORT 1, even though the writer sends an ordinary syn().
+    letters = (e.KEY_Q, e.KEY_W, e.KEY_E, e.KEY_R, e.KEY_A, e.KEY_S, e.KEY_D)
+    held = (*letters, e.KEY_F)
+    for after in (0, 1):
+        pair.mode("observe")
+        for code in held:
+            key(usb, code, True)
+        seat(lambda s: s["keys_down"] == len(held))
+        for code in held:
+            usb.write(e.EV_KEY, code, 0)
+        usb.syn()
+        pair.wait("modifiers", client="A", group=after)
+        pair.sync()
+        assert keys(pair) == [("A", code, pressed) for pressed in (True, False) for code in letters]
         state = snapshot()
         assert state["keyboard"]["group"] == after and state["keyboard"]["settled"]
         idle(state["seat"])
@@ -464,13 +542,18 @@ def main():
             detent(pair, mouse, False)
             pair.mode("observe")
             click(pair, mouse, e.BTN_LEFT)
+            kernel_releases(pair, internal, usb)
             sources = hold_duplicates(pair, internal, usb)
         revoke(pair, usb, sources)
         release_controls(pair, usb, adjacent=False)
         release_controls(pair, usb, adjacent=True)
+        # A nonzero report with a key press is not a reset.
+        release_controls(pair, usb, adjacent=True, report=1)
+        full_report(pair, usb)
         sources = hold_sole_origin(pair, usb)
         keyboard.close()
         revoke_sole_origin(pair, sources)
+        print("devices: kernel release cancelled; ordinary releases switched layouts")
         provider_sync()
         run(["sh", "-ec", 'echo quit > "$XDG_RUNTIME_DIR/provider.in"'],
             timeout=5, check=True, **pilot())

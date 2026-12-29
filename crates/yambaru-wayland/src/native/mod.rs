@@ -21,6 +21,7 @@ use compio::runtime::fd::PollFd;
 pub(crate) use devices::with_release;
 use devices::{Binding, Change, Nodes, Restricted};
 pub use devices::{Release, Sources};
+pub use events::keyboard_resets_supported;
 use input::event::{DeviceEvent, EventTrait};
 use input::{Device, DeviceCapability, Event as InputEvent, Libinput};
 pub use pad::{Acceleration, Config, Pad, Profile, ResolutionSource};

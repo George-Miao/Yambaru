@@ -1,21 +1,53 @@
 use std::cell::RefCell;
+use std::sync::LazyLock;
 
-use input::Event as InputEvent;
 use input::event::gesture::{
     GestureEndEvent, GestureEvent, GestureEventCoordinates, GestureEventTrait, GestureHoldEvent,
     GesturePinchEvent, GesturePinchEventTrait, GestureSwipeEvent,
 };
-use input::event::keyboard::{KeyState, KeyboardEvent, KeyboardEventTrait};
+use input::event::keyboard::{KeyState, KeyboardEvent, KeyboardEventTrait, KeyboardKeyEvent};
 use input::event::pointer::{
     Axis as InputAxis, ButtonState, PointerEvent, PointerEventTrait, PointerScrollEvent,
 };
 use input::event::switch::SwitchEvent;
+use input::{AsRaw, Event as InputEvent, ffi};
 use smithay::backend::input::{Axis, AxisRelativeDirection, AxisSource};
 use smithay::input::pointer::AxisFrame;
 
 use super::devices::Nodes;
 use super::seat::{Control, Motion as Source, Seat};
 use super::{Connection, Event, Gesture, Phase, Pointer};
+
+type IsReset = unsafe extern "C" fn(*mut ffi::libinput_event_keyboard) -> libc::c_int;
+
+fn reset_getter() -> Option<IsReset> {
+    static GET: LazyLock<Option<IsReset>> = LazyLock::new(|| {
+        let name = c"yambaru_libinput_event_keyboard_is_reset";
+        // SAFETY: RTLD_DEFAULT searches linked objects for this C string.
+        let symbol = unsafe { libc::dlsym(libc::RTLD_DEFAULT, name.as_ptr()) };
+        if symbol.is_null() {
+            return None;
+        }
+        // SAFETY: POSIX permits converting a dlsym result to its function
+        // pointer type. Our linked libinput exports this private name with
+        // exactly the IsReset ABI and stays loaded for the process lifetime.
+        Some(unsafe { std::mem::transmute::<*mut libc::c_void, IsReset>(symbol) })
+    });
+    *GET
+}
+
+/// Whether the loaded libinput can distinguish a keyboard reset from a key-up.
+pub fn keyboard_resets_supported() -> bool {
+    reset_getter().is_some()
+}
+
+fn is_reset(event: &mut KeyboardKeyEvent) -> bool {
+    let Some(get) = reset_getter() else {
+        return false;
+    };
+    // SAFETY: The getter only reads this live event and retains no pointer.
+    unsafe { get(event.as_raw_mut()) != 0 }
+}
 
 impl Connection {
     pub fn translate(
@@ -45,13 +77,16 @@ impl Connection {
                 e.button_state() == ButtonState::Pressed,
                 e.time_usec(),
             ),
-            InputEvent::Keyboard(KeyboardEvent::Key(e)) => self.binding.control(
-                nodes,
-                seat,
-                Control::Key(e.key()),
-                e.key_state() == KeyState::Pressed,
-                e.time_usec(),
-            ),
+            InputEvent::Keyboard(KeyboardEvent::Key(mut e)) => {
+                let key = Control::Key(e.key());
+                let time = e.time_usec();
+                if e.key_state() == KeyState::Pressed {
+                    seat.control(id, key, true, time)
+                } else {
+                    self.binding
+                        .release(nodes, seat, key, time, is_reset(&mut e))
+                }
+            }
             InputEvent::Switch(SwitchEvent::Toggle(e)) => {
                 self.switches.toggle(e.switch()?, e.switch_state());
                 None

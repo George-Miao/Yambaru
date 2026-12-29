@@ -945,8 +945,10 @@ fixtures with `nix develop -c cargo xtask headless`. The sandboxed check
 `nix build -L .#checks.x86_64-linux.yambaru-headless` also runs `workspaces`
 and `navigation`.
 
-The package checks its loaded libinput path without the development environment.
-Only Yambaru, the shell and tests use the temporary [three-finger drag change](https://github.com/George-Miao/nix-config/blob/main/unit/sys/niri/macbook-touchpad.patch#L1-L15).
+The package checks its loaded libinput path and keyboard reset support without
+the development environment. Only Yambaru, its development shell and tests use
+the [three-finger drag change](https://github.com/George-Miao/nix-config/blob/main/unit/sys/niri/macbook-touchpad.patch#L1-L15)
+and [keyboard reset detection](nix/patches/libinput-key-reset.patch).
 Acceleration stays in Rust.
 
 `nix flake check` also boots NixOS guests. Use a Linux builder with KVM access
@@ -1183,6 +1185,14 @@ code = 33
 trigger = "release"
 action = "next-layout"
 ```
+
+Unplugging a keyboard with **F** held must not switch layouts. Linux can
+release keys before reporting the disconnect. The Nix build recognizes
+short reset reports, forwards the releases owed to applications and cancels
+the shortcut without using its cooldown. Check `libinput.keyboard_reset`
+in `yambaru --probe`. With stock libinput or a batch of eight or more releases,
+Yambaru still checks the original keyboard and focus but cannot distinguish
+a reset from an ordinary buffer flush before the device hangs up.
 
 Layout memory defaults to `global`. With `memory = "per-window"` under
 `[keyboard]`, each window remembers its layout. The guest also checks

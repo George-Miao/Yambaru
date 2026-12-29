@@ -3,7 +3,11 @@ let
   # Only the drag decision from George-Miao/nix-config's macbook-touchpad.patch.
   # Retire when upstream passes the S02 fast-start regression.
   libinput = pkgs.libinput.overrideAttrs (old: {
-    patches = (old.patches or [ ]) ++ [ ./patches/libinput-3fg-drag.patch ];
+    patches = (old.patches or [ ]) ++ [
+      ./patches/libinput-3fg-drag.patch
+      # Preserve Linux keyboard resets before device hangup (S06.3).
+      ./patches/libinput-key-reset.patch
+    ];
   });
 in
 {
