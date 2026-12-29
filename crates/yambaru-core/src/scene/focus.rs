@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 
 use super::{Client, Output, Scene};
 use crate::control::{Lifetime, Role, Target};
+use crate::geometry::{Rect, Size};
 use crate::layout::{CoordinateOverflow, Direction};
 use crate::{Placement, WindowId, WorkspaceId};
 
@@ -51,6 +52,31 @@ impl Scene {
             && !(state.layout.always_on_top(placement.window) && current(placement))
             && current(resident)
             && self.desktop.allows(resident)
+    }
+
+    /// Add a local reason on every workspace of this display without
+    /// moving the window's home or granting control of an incoming view.
+    pub fn toggle_sticky(&mut self, from: Lifetime, output: Rect, committed: Size) -> bool {
+        if self.control.grab().is_some() || !self.anchored(from) {
+            return false;
+        }
+        let placement = from.target().placement;
+        let bounds = if self.desktop.is_sticky(placement) {
+            None
+        } else {
+            let Some(request) = self
+                .layout(placement.workspace)
+                .and_then(|layout| layout.float_request(placement.window, output, committed))
+            else {
+                return false;
+            };
+            Some(request)
+        };
+        self.desktop
+            .set_sticky(placement, bounds)
+            .expect("current controlling placement");
+        self.control.command();
+        true
     }
 
     /// Suppress every placement of the presented keyboard owner. The next

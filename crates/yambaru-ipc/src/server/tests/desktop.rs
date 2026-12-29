@@ -73,6 +73,7 @@ fn inventory(generation: u32) -> State {
                     urgent: false,
                     minimized: false,
                     always_on_top: true,
+                    sticky: false,
                     displayed: true,
                     controller: true,
                     focused: true,
@@ -83,14 +84,16 @@ fn inventory(generation: u32) -> State {
 }
 
 #[test]
-fn older_placements_without_pin_state_are_unpinned() {
+fn older_placements_are_neither_pinned_nor_sticky() {
     let state = inventory(1);
     let placement = &state.outputs[0].workspaces[0].placements[0];
     let mut wire = serde_json::to_value(placement).unwrap();
     assert_eq!(wire["always_on_top"], true);
+    assert!(wire.get("sticky").is_none());
     wire.as_object_mut().unwrap().remove("always_on_top");
     let decoded: Placement = serde_json::from_value(wire).unwrap();
     assert!(!decoded.always_on_top);
+    assert!(!decoded.sticky);
 }
 
 async fn read(client: &mut Client) -> Snapshot {
@@ -167,6 +170,11 @@ fn lag_replaces_the_whole_model_and_redaction_supersedes_pending_publications() 
         let next = read(&mut events).await;
         assert_eq!(next.revision, pause.revision + 1);
         assert_eq!(*next.state, changed);
+        changed.outputs[0].workspaces[0].placements[0].sticky = true;
+        handle.publish_desktop(changed.clone());
+        let sticky = read(&mut events).await;
+        assert_eq!(sticky.revision, next.revision + 1);
+        assert_eq!(*sticky.state, changed);
         assert_eq!(handle.snapshot().counter, 2);
 
         handle.publish_desktop(inventory(101));

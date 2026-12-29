@@ -3,6 +3,7 @@ use std::fmt;
 use std::num::NonZeroU64;
 use std::rc::Rc;
 
+use crate::geometry::Rect;
 use crate::id::Ids;
 use crate::{OutputId, Placement, WindowId, WorkspaceId};
 
@@ -81,6 +82,7 @@ pub struct Desktop {
     last_minimize: u64,
     spaces: BTreeMap<WorkspaceId, Workspace>,
     tags: BTreeMap<Rc<str>, Tag>,
+    sticky: BTreeMap<SavedOutput, Sticky>,
     outputs: BTreeMap<OutputId, Head>,
     detached: Option<Head>,
     sleeping: bool,
@@ -101,6 +103,10 @@ struct Tag {
     subscribers: BTreeSet<WorkspaceId>,
 }
 
+// First floating request for new copies. Existing placements keep their
+// own geometry and order, even when another reason for membership appears.
+type Sticky = BTreeMap<WindowId, Rect>;
+
 #[derive(Debug)]
 struct Membership {
     count: usize,
@@ -115,8 +121,8 @@ struct Workspace {
     subscriptions: BTreeMap<Rc<str>, Subscription>,
     homes: usize,
 
-    // Home and every shared tag each contribute one reason. Only transitions
-    // across zero change ordering or discard a placement's focus history.
+    // Home, each shared tag and the current display's sticky state contribute
+    // separate reasons. Only transitions across zero retire a placement.
     reasons: BTreeMap<WindowId, Membership>,
     last_join: u64,
     order: Vec<WindowId>,
@@ -141,6 +147,7 @@ impl Desktop {
             last_minimize: 0,
             spaces: BTreeMap::new(),
             tags: BTreeMap::new(),
+            sticky: BTreeMap::new(),
             outputs: BTreeMap::new(),
             detached: None,
             sleeping: false,

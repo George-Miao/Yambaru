@@ -68,6 +68,7 @@ impl<'a> Inventory<'a> {
 
     fn placement(&self, target: Target, visible: bool) -> desktop::Placement {
         let Placement { window, workspace } = target.placement;
+        let desktop = self.scene.desktop();
         let role = if visible {
             self.session.displayed_role(target)
         } else {
@@ -78,14 +79,15 @@ impl<'a> Inventory<'a> {
                 slot: window.slot(),
                 generation: window.generation(),
             },
-            home: self.scene.desktop().home(window) == Some(workspace),
+            home: desktop.home(window) == Some(workspace),
             tags: Vec::new(),
             urgent: self.session.workspace_urgent(window),
-            minimized: self.scene.desktop().is_minimized(window),
+            minimized: desktop.is_minimized(window),
             always_on_top: self
                 .scene
                 .layout(workspace)
                 .is_some_and(|layout| layout.always_on_top(window)),
+            sticky: desktop.is_sticky(target.placement),
             displayed: role.is_some(),
             controller: role == Some(Role::Owner),
             focused: self.focus == Some(target),
@@ -152,6 +154,7 @@ impl<'a> Inventory<'a> {
                                 || old.urgent != p.urgent
                                 || old.minimized != p.minimized
                                 || old.always_on_top != p.always_on_top
+                                || old.sticky != p.sticky
                                 || old.displayed != p.displayed
                                 || old.controller != p.controller
                                 || old.focused != p.focused

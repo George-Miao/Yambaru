@@ -72,6 +72,13 @@ exact command and tty, then `kill -TERM PID` with its numeric process ID.
   to return to the previous layer, or **Super + Shift + Space** to retile.
   Unpin before maximizing or entering real fullscreen. A pin stays below
   shell overlays and the lock screen and does not follow other shared copies.
+- **Super + Shift + T** (`toggle-sticky`) shows the window on every
+  workspace of this display, including the empty last one, without moving
+  its home. New copies start floating at the window's saved or centered
+  bounds. Existing copies keep their own layouts. This does not pin the
+  window above fullscreen apps. Repeat on any copy on this display to
+  remove only the sticky copies. A disconnected display's sticky setting
+  resumes when that display returns, not on a replacement display.
 - **Super + Shift + M** (`toggle-monocle`) shows one tiled window at a
   time. Panels and floating windows stay in place. With a tile focused,
   **Super + Left / Right** cycles through the mapped tiles and wraps at
@@ -156,7 +163,7 @@ With [Home Manager](#optional-wayland-login), set
 `wayland.windowManager.yambaru.settings.keyboard.extra_bindings` to a list
 of the same entries. Only the desktop accepts `extra_bindings`, even an
 empty list. The move actions, `toggle-grid`, `toggle-monocle`,
-`toggle-floating`, `toggle-always-on-top`, `toggle-maximized`, `toggle-fullscreen`,
+`toggle-floating`, `toggle-always-on-top`, `toggle-sticky`, `toggle-maximized`, `toggle-fullscreen`,
 `toggle-simulated-fullscreen`, `minimize` and `restore-minimized` are
 also desktop-only. They run on press, not on release or repeat.
 
@@ -746,7 +753,7 @@ config directory. The custom module runs `yam waybar`, which reads the
 
 Leave out `interval`: the command emits changes without polling. It shows
 the keyboard output's one-based workspace number and layout, with placement
-count, minimized and always-on-top counts, urgency and tags in the tooltip
+count, minimized, pinned and sticky counts, urgency and tags in the tooltip
 when available.
 With default bindings,
 **Super + Space** switches layouts, **Super + G** toggles grid, and

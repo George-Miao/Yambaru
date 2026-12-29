@@ -238,7 +238,7 @@ def close_terminal(keyboard, name, after=None):
     return empty_tail(head, ready=lambda: not process.exists())
 
 
-def inventory(head):
+def inventory(head, *, at_home=True):
     record = json.loads(check_output(["yam", "desktop"], timeout=3, **pilot()))
     assert record["type"] == "desktop"
     state = record["state"]
@@ -247,7 +247,7 @@ def inventory(head):
     assert identity(output["displayed"]["workspace"]) == identity(head["workspace"])
     spaces = output["workspaces"]
     owner, = [p for space in spaces for p in space["placements"] if p["focused"]]
-    assert owner["displayed"] and owner["controller"] and owner["home"]
+    assert owner["displayed"] and owner["controller"] and owner["home"] == at_home
     assert any(space["key"] == output["displayed"]["workspace"] and owner in space["placements"]
                for space in spaces)
     return record["epoch"], record["revision"], spaces, owner["window"]
@@ -435,6 +435,57 @@ def window_states(pair, keyboard, epoch, owner):
     return head
 
 
+def sticky_roundtrip(pair, keyboard, head, epoch, owner):
+    _, revision, spaces, focused = inventory(head)
+    home, tail = spaces
+    assert focused == owner and not tail["placements"]
+    pair.events.clear()
+    chord(keyboard, e.KEY_LEFTSHIFT, e.KEY_T)
+    # Membership alone need not repaint the active tiles. Round-trip the
+    # keyboard release, then request a callback on the adjacent client.
+    pair.wait("key", client="B", key=e.KEY_LEFTMETA, pressed=False)
+    pair.send("frame")
+    pair.wait("frame", client="A", id=0)
+    current, newer, spaces, focused = inventory(head)
+    assert current == epoch and newer > revision and focused == owner
+    assert [w["key"] for w in spaces] == [home["key"], tail["key"]]
+    original, copy = [p for w in spaces for p in w["placements"] if p.get("sticky")]
+    assert original["window"] == copy["window"] == owner
+    assert original["home"] and not copy["home"] and not copy["displayed"]
+    assert not any(ev["key"] == e.KEY_T for ev in pair.all("key"))
+
+    pair.sync()
+    pair.events.clear()
+    chord(keyboard, e.KEY_PAGEDOWN)
+    commit = window_frame(pair, False, False)
+    assert (commit["width"], commit["height"]) == (head["width"] // 2, head["height"] * 3 // 4)
+    shown = idle_head(head["presented_frame"], focused=True, retired={identity(home["key"])})
+    assert identity(shown["workspace"]) == identity(tail["key"])
+    current, _, spaces, focused = inventory(shown, at_home=False)
+    assert current == epoch and focused == owner
+    copy, = spaces[1]["placements"]
+    assert copy["sticky"] and copy["controller"] and not copy["home"]
+    for down in (True, False):
+        key(keyboard, e.KEY_A, down)
+        pair.wait("key", client="B", key=e.KEY_A, pressed=down)
+
+    chord(keyboard, e.KEY_LEFTSHIFT, e.KEY_T)
+    empty = idle_head(shown["presented_frame"], focused=False)
+    assert empty["workspace"] == shown["workspace"]
+    pair.sync()
+    pair.events.clear()
+    chord(keyboard, e.KEY_PAGEUP)
+    commit = window_frame(pair, False, False)
+    assert (commit["width"], commit["height"]) == (head["width"] // 2, head["height"])
+    restored = idle_head(empty["presented_frame"], focused=True, retired={identity(tail["key"])})
+    current, _, spaces, focused = inventory(restored)
+    assert current == epoch and focused == owner
+    assert spaces[0]["key"] == home["key"] and spaces[1] == tail
+    assert all(p["home"] and not p.get("sticky") for p in spaces[0]["placements"])
+    print("desktop: sticky copy followed the workspace switch without moving home")
+    return restored
+
+
 def picker(pair, keyboard, mouse, head):
     center_y(mouse)
     before = aim(mouse)
@@ -518,6 +569,7 @@ def shortcuts(keyboard, mouse, frame):
             pair.wait("key", client="B", key=e.KEY_F12, pressed=down)
         epoch, owner = workspace_moves(pair, keyboard, head)
         head = window_states(pair, keyboard, epoch, owner)
+        head = sticky_roundtrip(pair, keyboard, head, epoch, owner)
         picker(pair, keyboard, mouse, head)
     empty_tail(head)
 

@@ -294,7 +294,11 @@ impl WorkspaceLayout {
         // suppressed tiles in every layout order without projecting them.
         let mut eligible = desktop.eligible(workspace).peekable();
         for window in desktop.members(workspace) {
-            self.layout.insert(window, Limits::default());
+            if self.layout.insert(window, Limits::default())
+                && let Some(bounds) = desktop.sticky_seed(Placement { window, workspace })
+            {
+                self.layout.set_float_bounds(window, Some(bounds));
+            }
             let tile = self
                 .layout
                 .placement_mut(window)

@@ -104,6 +104,11 @@ pub struct Placement {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub always_on_top: bool,
 
+    /// Membership across workspaces on this output, independent of home and
+    /// tags.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sticky: bool,
+
     pub displayed: bool,
     pub controller: bool,
     pub focused: bool,

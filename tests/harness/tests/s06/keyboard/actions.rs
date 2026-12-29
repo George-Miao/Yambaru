@@ -20,6 +20,7 @@ mod minimize;
 mod monocle;
 mod pin;
 mod simulated;
+mod sticky;
 
 const Q: u32 = 16;
 const ENTER: u32 = 28;

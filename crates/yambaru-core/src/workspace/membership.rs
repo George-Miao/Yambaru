@@ -2,8 +2,9 @@ use std::collections::BTreeSet;
 use std::num::NonZeroU64;
 use std::rc::Rc;
 
-use super::{Desktop, Error, Membership, Subscription, Window, Workspace, label, remember};
-use crate::{Placement, WindowId, WorkspaceId};
+use super::{Desktop, Error, Membership, Sticky, Subscription, Window, Workspace, label, remember};
+use crate::geometry::Rect;
+use crate::{OutputId, Placement, WindowId, WorkspaceId};
 
 impl Workspace {
     fn add(&mut self, window: WindowId) {
@@ -44,6 +45,36 @@ impl Workspace {
         }
     }
 
+    /// Sticky reasons follow the current host, not the saved affinity of
+    /// a workspace borrowed after unplug. Never inherit a donor's overlay.
+    pub(super) fn rehost(
+        &mut self,
+        output: Option<OutputId>,
+        old: Option<&Sticky>,
+        new: Option<&Sticky>,
+    ) {
+        if let Some(old) = old {
+            let mut removed = false;
+            for &window in old.keys() {
+                removed |= self.remove_reason(window);
+            }
+            if removed {
+                self.retain_members();
+            }
+        }
+        self.output = output;
+        if let Some(new) = new {
+            for &window in new.keys() {
+                self.add(window);
+            }
+        }
+    }
+
+    fn retain_members(&mut self) {
+        self.order.retain(|id| self.reasons.contains_key(id));
+        self.focus.retain(|id| self.reasons.contains_key(id));
+    }
+
     fn hides(&self, id: WindowId, window: &Window) -> bool {
         window.hidden || self.hidden.contains(&id)
     }
@@ -56,6 +87,55 @@ impl Workspace {
 impl Desktop {
     pub fn home(&self, window: WindowId) -> Option<WorkspaceId> {
         Some(self.windows.get(&window)?.home)
+    }
+
+    fn sticky_bounds(&self, placement: Placement) -> Option<Rect> {
+        if self.sticky.is_empty() {
+            return None;
+        }
+        let saved = self.saved(self.output(placement.workspace)?)?;
+        self.sticky.get(saved)?.get(&placement.window).copied()
+    }
+
+    pub fn is_sticky(&self, placement: Placement) -> bool {
+        self.sticky_bounds(placement).is_some()
+    }
+
+    /// Seed only newly materialized sticky-only placements. Homes and
+    /// matching tags retain their normal tiling behavior and local bounds.
+    pub(crate) fn sticky_seed(&self, placement: Placement) -> Option<Rect> {
+        let bounds = self.sticky_bounds(placement)?;
+        (self.spaces[&placement.workspace].reasons[&placement.window].count == 1).then_some(bounds)
+    }
+
+    pub(crate) fn set_sticky(&mut self, p: Placement, bounds: Option<Rect>) -> Result<(), Error> {
+        let output = self
+            .member(p)?
+            .output
+            .ok_or(Error::WrongOutput(p.workspace))?;
+        if self.is_sticky(p) == bounds.is_some() {
+            return Ok(());
+        }
+        let head = &self.outputs[&output];
+        if let Some(request) = bounds {
+            self.sticky
+                .entry(head.saved.clone())
+                .or_default()
+                .insert(p.window, request);
+            for id in &head.list {
+                self.spaces.get_mut(id).unwrap().add(p.window);
+            }
+        } else {
+            let group = self.sticky.get_mut(&head.saved).expect("sticky output");
+            group.remove(&p.window);
+            if group.is_empty() {
+                self.sticky.remove(&head.saved);
+            }
+            for id in &head.list {
+                self.spaces.get_mut(id).unwrap().remove(p.window);
+            }
+        }
+        Ok(())
     }
 
     /// Explicit shares in label order, independent of current subscribers.
@@ -213,6 +293,10 @@ impl Desktop {
     pub fn close(&mut self, window: WindowId) -> Result<(), Error> {
         let closed = self.windows.remove(&window).ok_or(Error::Window(window))?;
         self.window_ids.release(window);
+        self.sticky.retain(|_, windows| {
+            windows.remove(&window);
+            !windows.is_empty()
+        });
         for tag in closed.tags {
             self.tags
                 .get_mut(&tag)
@@ -335,8 +419,7 @@ impl Desktop {
             removed |= space.remove_reason(window);
         }
         if removed {
-            space.order.retain(|id| space.reasons.contains_key(id));
-            space.focus.retain(|id| space.reasons.contains_key(id));
+            space.retain_members();
         }
         self.prune_tag(name);
         self.prune(workspace);

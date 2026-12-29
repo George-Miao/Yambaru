@@ -30,9 +30,9 @@ impl SavedOutput {
 }
 
 impl Workspace {
-    fn tail(output: Option<OutputId>, affinity: SavedOutput) -> Self {
+    fn tail(affinity: SavedOutput) -> Self {
         Self {
-            output,
+            output: None,
             affinity,
             name: None,
             subscriptions: BTreeMap::new(),
@@ -172,13 +172,18 @@ impl Desktop {
             }
             let tail = self.space_ids.issue();
             self.spaces
-                .insert(tail, Workspace::tail(Some(output), head.saved.clone()));
+                .insert(tail, Workspace::tail(head.saved.clone()));
             head.list.push(tail);
             head.recover_focus();
             head
         };
+        let new = self.sticky.get(&head.saved);
         for id in &head.list {
-            self.spaces.get_mut(id).expect("live workspace").output = Some(output);
+            let space = self.spaces.get_mut(id).expect("live workspace");
+            let old = space
+                .output
+                .and_then(|host| self.sticky.get(&self.outputs[&host].saved));
+            space.rehost(Some(output), old, new);
         }
         self.outputs.insert(output, head);
         Ok(output)
@@ -189,17 +194,25 @@ impl Desktop {
     pub fn disconnect(&mut self, output: OutputId) -> Result<(), Error> {
         let mut lost = self.outputs.remove(&output).ok_or(Error::Output(output))?;
         self.output_ids.release(output);
+        let old = self.sticky.get(&lost.saved);
         let Some((&survivor, host)) = self.outputs.first_key_value() else {
             for id in &lost.list {
-                self.spaces.get_mut(id).expect("live workspace").output = None;
+                self.spaces
+                    .get_mut(id)
+                    .expect("live workspace")
+                    .rehost(None, old, None);
             }
             self.detached = Some(lost);
             return Ok(());
         };
         let tail = lost.list.pop().expect("departing tail");
         lost.history.retain(|&id| id != tail);
+        let new = self.sticky.get(&host.saved);
         for id in &lost.list {
-            self.spaces.get_mut(id).expect("live workspace").output = Some(survivor);
+            self.spaces
+                .get_mut(id)
+                .expect("live workspace")
+                .rehost(Some(survivor), old, new);
         }
         let index = host.list.len() - 1;
         let host = self.outputs.get_mut(&survivor).expect("surviving head");
@@ -226,7 +239,11 @@ impl Desktop {
             return Err(Error::Index(index));
         }
         let space = self.spaces.get_mut(&id).expect("validated workspace");
-        space.output = Some(output);
+        if source != output {
+            let old = self.sticky.get(&self.outputs[&source].saved);
+            let new = self.sticky.get(&target.saved);
+            space.rehost(Some(output), old, new);
+        }
         space.affinity = target.saved.clone();
         let from = self.outputs.get_mut(&source).expect("live source");
         if source == output {
@@ -285,7 +302,10 @@ impl Desktop {
         let affinity = space.affinity.clone();
         self.space_ids.check()?;
         let tail = self.space_ids.issue();
-        self.spaces.insert(tail, Workspace::tail(output, affinity));
+        let mut space = Workspace::tail(affinity);
+        let sticky = output.and_then(|host| self.sticky.get(&self.outputs[&host].saved));
+        space.rehost(output, None, sticky);
+        self.spaces.insert(tail, space);
         self.host(output).list.push(tail);
         Ok(())
     }

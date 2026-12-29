@@ -162,6 +162,28 @@ struct Tile {
     simulated_fullscreen: bool,
 }
 
+impl Tile {
+    fn float_request(&self, work: Rect, committed: Size) -> Rect {
+        self.placement
+            .floating
+            .or(self.last_float)
+            .unwrap_or_else(|| {
+                let cap = Ratio::new(3, 4).unwrap();
+                let size = self.placement.limits.constrain(
+                    committed.width().min(cap.of(work.size.width())),
+                    committed.height().min(cap.of(work.size.height())),
+                );
+                Rect {
+                    origin: Point {
+                        x: (work.size.width().saturating_sub(size.width()) / 2) as i32,
+                        y: (work.size.height().saturating_sub(size.height()) / 2) as i32,
+                    },
+                    size,
+                }
+            })
+    }
+}
+
 #[derive(Debug)]
 struct Column {
     rows: Vec<WindowId>,
@@ -584,6 +606,19 @@ impl Layout {
         true
     }
 
+    pub(crate) fn float_request(
+        &self,
+        id: WindowId,
+        output: Rect,
+        committed: Size,
+    ) -> Option<Rect> {
+        Some(
+            self.tiles
+                .get(&id)?
+                .float_request(self.work(output)?, committed),
+        )
+    }
+
     /// Toggle the focused placement without removing it from any tiled
     /// order. The first float leaves room around the committed client size.
     /// Later toggles restore the request, not a particular display's clip.
@@ -599,21 +634,8 @@ impl Layout {
             tile.last_float = Some(rect);
             self.unpin(id);
         } else {
-            let rect = tile.last_float.take().unwrap_or_else(|| {
-                let cap = Ratio::new(3, 4).unwrap();
-                let size = tile.placement.limits.constrain(
-                    committed.width().min(cap.of(work.size.width())),
-                    committed.height().min(cap.of(work.size.height())),
-                );
-                Rect {
-                    origin: Point {
-                        x: (work.size.width().saturating_sub(size.width()) / 2) as i32,
-                        y: (work.size.height().saturating_sub(size.height()) / 2) as i32,
-                    },
-                    size,
-                }
-            });
-            tile.placement.floating = Some(rect);
+            tile.placement.floating = Some(tile.float_request(work, committed));
+            tile.last_float = None;
         }
         self.focus(id)
     }

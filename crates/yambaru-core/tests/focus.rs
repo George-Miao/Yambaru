@@ -411,6 +411,87 @@ fn grabs_and_another_expansion_block_restore_without_consuming_it() {
 }
 
 #[test]
+fn sticky_seeds_a_new_float_once_without_transferring_the_pin_or_another_displays_focus() {
+    let (mut scene, _, home, shared) = shared();
+    let window = home.placement.window;
+    let output = home.output;
+    let area = head(output).area;
+    let workspace = scene.desktop().list(output).unwrap()[1];
+    let copy = Target {
+        output,
+        placement: Placement { window, workspace },
+    };
+    let local = Rect {
+        origin: Point { x: 17, y: 21 },
+        size: Size::new(210, 158).unwrap(),
+    };
+    let layout = scene.layout_mut(home.placement.workspace).unwrap();
+    layout.set_float_bounds(window, Some(local));
+    layout.toggle_always_on_top(window, area, local.size);
+    scene.solve(head, mapped).unwrap();
+    let from = scene.control().lifetime(home).unwrap();
+    let preview = scene.control().lifetime(shared).unwrap();
+    let grab = scene.control_mut().begin_grab(home, Grab::Pointer).unwrap();
+    assert!(!scene.toggle_sticky(from, area, local.size));
+    scene.control_mut().end_grab(grab);
+    assert!(!scene.toggle_sticky(preview, head(shared.output).area, local.size));
+    assert!(scene.toggle_sticky(from, area, local.size));
+    scene.solve(head, mapped).unwrap();
+    assert!(scene.desktop().is_sticky(copy.placement));
+    assert!(!scene.desktop().is_sticky(shared.placement));
+    assert_eq!(scene.control().lifetime(shared), Some(preview));
+    assert_eq!(scene.control().owner(window), Some(home));
+    assert_eq!(scene.control().view(copy), None);
+    let views = scene
+        .preview(output, workspace, head(output), None, mapped)
+        .unwrap()
+        .unwrap();
+    assert_eq!(views[0].slot, scene.control().view(home).unwrap().slot);
+    assert!(!scene.layout(workspace).unwrap().always_on_top(window));
+    scene.desktop_mut().activate(output, workspace).unwrap();
+    scene.solve(head, mapped).unwrap();
+    assert_eq!(scene.control_mut().keyboard(copy), Transfer::Applied);
+    let changed = Rect {
+        origin: Point { x: 30, y: 45 },
+        ..local
+    };
+    scene
+        .layout_mut(workspace)
+        .unwrap()
+        .set_float_bounds(window, Some(changed));
+    let active = scene.control().lifetime(copy).unwrap();
+    assert!(scene.minimize(active));
+    scene.solve(head, mapped).unwrap();
+    assert_eq!(scene.control().view(shared), None);
+    assert_eq!(scene.restore_minimized(workspace), Some(copy.placement));
+    scene.solve(head, mapped).unwrap();
+    assert_eq!(
+        scene
+            .layout(workspace)
+            .unwrap()
+            .placement(window)
+            .unwrap()
+            .float_bounds(),
+        Some(changed)
+    );
+    assert_eq!(scene.control_mut().keyboard(copy), Transfer::Applied);
+    assert!(!scene.toggle_sticky(from, area, local.size));
+    let now = scene.control().lifetime(copy).unwrap();
+    assert!(scene.toggle_sticky(now, area, local.size));
+    assert!(!scene.toggle_sticky(now, area, local.size));
+    scene.solve(head, mapped).unwrap();
+    assert_eq!(scene.control().view(copy), None);
+    assert_eq!(scene.desktop().home(window), Some(home.placement.workspace));
+    let original = scene.layout(home.placement.workspace).unwrap();
+    assert!(original.always_on_top(window));
+    assert_eq!(
+        original.placement(window).unwrap().float_bounds(),
+        Some(local)
+    );
+    assert_eq!(scene.control().owner(window), Some(shared));
+}
+
+#[test]
 fn only_the_pinned_join_can_cover_an_expanded_neighbor() {
     let (mut scene, peer, home, copy) = shared();
     let Placement { window, workspace } = copy.placement;

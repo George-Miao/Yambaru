@@ -75,11 +75,13 @@ fn status(state: &State, connector: Option<&str>) -> Option<Value> {
     let mut count = 0;
     let mut minimized = 0;
     let mut pinned = 0;
+    let mut sticky = 0;
     let mut focused = false;
     let mut urgent = false;
     for placement in &workspace.placements {
         minimized += usize::from(placement.minimized);
         pinned += usize::from(placement.always_on_top);
+        sticky += usize::from(placement.sticky);
         if placement.displayed {
             count += 1;
             focused |= placement.focused;
@@ -92,6 +94,9 @@ fn status(state: &State, connector: Option<&str>) -> Option<Value> {
     }
     if pinned != 0 {
         write!(tooltip, " · Always on top: {pinned}").unwrap();
+    }
+    if sticky != 0 {
+        write!(tooltip, " · Sticky: {sticky}").unwrap();
     }
     if focused {
         tooltip.push_str(" · Focused");
@@ -204,6 +209,7 @@ mod tests {
                 urgent: false,
                 minimized: false,
                 always_on_top: false,
+                sticky: false,
                 displayed: true,
                 controller: true,
                 focused: true,
@@ -215,6 +221,7 @@ mod tests {
                 urgent: true,
                 minimized: false,
                 always_on_top: false,
+                sticky: false,
                 displayed: false,
                 controller: false,
                 focused: false,
@@ -337,7 +344,7 @@ mod tests {
     }
 
     #[test]
-    fn pin_count_includes_minimized_placements_without_revealing_hidden_tags() {
+    fn pin_and_sticky_counts_include_minimized_placements_without_revealing_hidden_tags() {
         let mut bar = Bar::new(None);
         let mut state = desktop();
         let mut out = Vec::new();
@@ -347,10 +354,20 @@ mod tests {
             placement.always_on_top = true;
         }
         bar.update(&mut out, Some(&state)).unwrap();
-        let [before, pinned]: [_; 2] = lines(&out).try_into().unwrap();
+        state.outputs[1].workspaces[1].placements[1].sticky = true;
+        bar.update(&mut out, Some(&state)).unwrap();
+        state.outputs[1].workspaces[1].placements[1].sticky = false;
+        bar.update(&mut out, Some(&state)).unwrap();
+        let [before, pinned, sticky, restored]: [_; 4] = lines(&out).try_into().unwrap();
+        assert_eq!(restored, pinned);
         assert_eq!(before["text"], pinned["text"]);
         let tooltip = pinned["tooltip"].as_str().unwrap();
         assert!(tooltip.contains("Placements: 1 · Minimized: 1 · Always on top: 2"));
+        assert!(!tooltip.contains("pending"));
+        assert!(!tooltip.contains("Sticky"));
+        assert_eq!(sticky["text"], pinned["text"]);
+        let tooltip = sticky["tooltip"].as_str().unwrap();
+        assert!(tooltip.contains("Always on top: 2 · Sticky: 1"));
         assert!(!tooltip.contains("pending"));
     }
 

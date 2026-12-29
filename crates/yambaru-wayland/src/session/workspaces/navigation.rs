@@ -454,10 +454,15 @@ impl State {
 
     // An attached dialog can travel with its family, but it has no layout
     // slot or independent XDG expansion state to toggle.
-    fn shortcut_target(&self) -> Option<Target> {
-        let target = self.window_source()?.target();
+    fn shortcut_source(&self) -> Option<Lifetime> {
+        let from = self.window_source()?;
         let lab = self.workspaces.as_ref()?;
-        (lab.members.get(&target.placement.window) == Some(&self.focus_id()?)).then_some(target)
+        (lab.members.get(&from.target().placement.window) == Some(&self.focus_id()?))
+            .then_some(from)
+    }
+
+    fn shortcut_target(&self) -> Option<Target> {
+        self.shortcut_source().map(|source| source.target())
     }
 
     pub(in crate::session) fn minimize_focused(&mut self) {
@@ -490,9 +495,10 @@ impl State {
     }
 
     fn toggle_layer(&mut self, shortcut: Shortcut) {
-        let Some(target) = self.shortcut_target() else {
+        let Some(from) = self.shortcut_source() else {
             return;
         };
+        let target = from.target();
         let lab = self.workspaces.as_mut().unwrap();
         let Placement { window, workspace } = target.placement;
         let (_, head) = lab
@@ -501,15 +507,22 @@ impl State {
             .find(|(id, _)| *id == target.output)
             .expect("presented output");
         let size = lab.clients[&lab.members[&window]].committed_size();
-        let layout = lab.scene.layout_mut(workspace).expect("owner workspace");
-        let changed = match shortcut {
-            Shortcut::ToggleFloating => layout.toggle_floating(window, head.area, size),
-            Shortcut::ToggleAlwaysOnTop => layout.toggle_always_on_top(window, head.area, size),
-            _ => unreachable!(),
+        let changed = if shortcut == Shortcut::ToggleSticky {
+            lab.scene.toggle_sticky(from, head.area, size)
+        } else {
+            let layout = lab.scene.layout_mut(workspace).expect("owner workspace");
+            match shortcut {
+                Shortcut::ToggleFloating => layout.toggle_floating(window, head.area, size),
+                Shortcut::ToggleAlwaysOnTop => layout.toggle_always_on_top(window, head.area, size),
+                _ => unreachable!(),
+            }
         };
         if changed {
-            if lab.scene.covered(target.placement) {
-                // A returned pin may now be behind the fullscreen resident.
+            if !lab.scene.desktop().is_member(target.placement)
+                || lab.scene.covered(target.placement)
+            {
+                // Removing the sticky reason or unpinning over fullscreen
+                // can leave the old keyboard resource without a visible slot.
                 self.schedule_workspace_focus(workspace);
             }
             self.navigation_changed();
@@ -646,9 +659,9 @@ impl State {
                     self.dirty = true;
                 }
             }
-            action @ (Shortcut::ToggleFloating | Shortcut::ToggleAlwaysOnTop) => {
-                self.toggle_layer(action)
-            }
+            action @ (Shortcut::ToggleFloating
+            | Shortcut::ToggleAlwaysOnTop
+            | Shortcut::ToggleSticky) => self.toggle_layer(action),
             Shortcut::ToggleMaximized => self.toggle_expansion(Expansion::Maximized),
             Shortcut::ToggleFullscreen => self.toggle_expansion(Expansion::Fullscreen),
             Shortcut::ToggleSimulatedFullscreen => self.toggle_simulated_fullscreen(),

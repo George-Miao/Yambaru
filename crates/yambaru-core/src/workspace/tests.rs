@@ -1,4 +1,5 @@
 use super::{Desktop, Error, SavedOutput, Subscription};
+use crate::geometry::{Point, Rect, Size};
 use crate::{OutputId, Placement, WindowId, WorkspaceId};
 
 fn panel(d: &mut Desktop, alias: &str) -> (OutputId, WorkspaceId) {
@@ -124,6 +125,107 @@ fn temporary_matches_never_pin_a_tail_or_a_former_destination() {
     assert_eq!(d.list(o).unwrap(), [empty]);
     assert_eq!(d.active(o), Some(empty));
     assert_eq!(d.previous(o), None);
+}
+
+fn request(x: i32) -> Rect {
+    Rect {
+        origin: Point { x, y: 10 },
+        size: Size::new(300, 200).unwrap(),
+    }
+}
+
+#[test]
+fn sticky_membership_does_not_consume_the_tail_or_overwrite_other_reasons() {
+    let mut d = Desktop::new(29);
+    let (output, home) = panel(&mut d, "left");
+    let id = d.open(home).unwrap();
+    let other = tail(&d, output);
+    d.subscribe(other, "mail", Subscription::Temporary).unwrap();
+    d.share(id, "mail").unwrap();
+    let copy = at(id, other);
+    let joined = d.joined(copy);
+    d.focus(copy).unwrap();
+    d.hide(copy).unwrap();
+    d.set_sticky(at(id, home), Some(request(15))).unwrap();
+    assert_eq!(d.members(other).collect::<Vec<_>>(), [id]);
+    assert_eq!(d.list(output).unwrap(), [home, other]);
+    assert!(d.is_sticky(copy));
+    assert_eq!(d.sticky_seed(copy), None);
+    assert!(!d.allows(copy));
+    d.unhide(copy).unwrap();
+    d.unshare(id, "mail").unwrap();
+    assert_eq!(d.joined(copy), joined);
+    assert_eq!(d.focused(other), Some(id));
+
+    let peer = d.open(other).unwrap();
+    let next = tail(&d, output);
+    assert_eq!(d.list(output).unwrap(), [home, other, next]);
+    assert_eq!(d.sticky_seed(at(id, next)), Some(request(15)));
+    d.share(id, "mail").unwrap();
+    d.set_sticky(at(id, next), None).unwrap();
+    assert_eq!(d.home(id), Some(home));
+    assert_eq!(d.joined(copy), joined);
+    assert_eq!(d.members(other).collect::<Vec<_>>(), [id, peer]);
+    assert_eq!(d.members(next).next(), None);
+    d.set_sticky(copy, Some(request(21))).unwrap();
+    d.close(peer).unwrap();
+    assert_eq!(d.list(output).unwrap(), [home, next]);
+    d.move_home(id, next).unwrap();
+    let end = tail(&d, output);
+    assert_eq!(d.list(output).unwrap(), [next, end]);
+    assert_eq!(d.members(next).collect::<Vec<_>>(), [id]);
+    d.close(id).unwrap();
+    assert_eq!(d.list(output).unwrap(), [end]);
+    assert!(d.members(end).next().is_none());
+    let replacement = d.open(end).unwrap();
+    assert_eq!(replacement.slot(), id.slot());
+    assert!(!d.is_sticky(at(replacement, end)));
+    assert!(d.members(tail(&d, output)).next().is_none());
+}
+
+#[test]
+fn sticky_copies_follow_the_current_host_and_resume_only_on_the_matching_display() {
+    let mut d = Desktop::new(30);
+    let (left, a) = panel(&mut d, "left");
+    let (right, b) = panel(&mut d, "right");
+    let first = d.open(a).unwrap();
+    let second = d.open(b).unwrap();
+    let named = tail(&d, right);
+    d.rename(named, Some("work")).unwrap();
+    d.set_sticky(at(first, a), Some(request(5))).unwrap();
+    d.set_sticky(at(second, b), Some(request(40))).unwrap();
+    let copy = at(second, named);
+    let initial = d.joined(copy).unwrap();
+    d.move_workspace(named, right, 0).unwrap();
+    assert_eq!(d.joined(copy), Some(initial));
+    d.move_workspace(named, left, 0).unwrap();
+    assert_eq!(d.members(named).collect::<Vec<_>>(), [first]);
+    d.move_workspace(named, right, 0).unwrap();
+    assert!(d.joined(copy).unwrap() > initial);
+    d.disconnect(right).unwrap();
+    assert_eq!(d.members(named).collect::<Vec<_>>(), [first]);
+    assert_eq!(d.home(second), Some(b));
+    assert!(!d.is_sticky(at(second, b)));
+    assert_eq!(d.members(b).collect::<Vec<_>>(), [second, first]);
+    let (replug, _) = panel(&mut d, "right");
+    assert_ne!(right, replug);
+    assert_eq!(d.members(named).collect::<Vec<_>>(), [second]);
+    assert_eq!(d.sticky_seed(copy), Some(request(40)));
+    assert_eq!(d.members(tail(&d, left)).collect::<Vec<_>>(), [first]);
+    d.disconnect(replug).unwrap();
+    d.disconnect(left).unwrap();
+    assert_eq!(d.members(named).next(), None);
+    assert_eq!(d.set_sticky(at(first, a), None), Err(Error::WrongOutput(a)));
+    let (borrowed, _) = panel(&mut d, "loan");
+    assert_eq!(d.output(named), Some(borrowed));
+    assert_eq!(d.members(named).next(), None);
+    d.close(second).unwrap();
+    let (fresh, _) = panel(&mut d, "right");
+    assert_eq!(d.output(named), Some(fresh));
+    assert_eq!(d.members(named).next(), None);
+    assert_eq!(d.members(tail(&d, fresh)).next(), None);
+    let (returned, _) = panel(&mut d, "left");
+    assert_eq!(d.members(tail(&d, returned)).collect::<Vec<_>>(), [first]);
 }
 
 #[test]

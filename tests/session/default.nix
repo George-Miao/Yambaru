@@ -352,21 +352,36 @@ let
     action = "toggle-always-on-top";
     cooldown_ms = 225;
   };
-  topKey =
-    key: modifiers:
+  sticky = {
+    code = 20;
+    modifiers = [
+      "super"
+      "ctrl"
+      "shift"
+    ];
+    action = "toggle-sticky";
+    cooldown_ms = 200;
+  };
+  tKey =
+    action: key: modifiers:
     file {
       keyboard.extra_bindings = [
         (
           key
           // {
-            inherit modifiers;
-            action = "toggle-always-on-top";
+            inherit action modifiers;
           }
         )
       ];
     };
-  topCode = topKey { code = 20; };
-  topSymbol = topKey { symbol = "t"; };
+  topCode = tKey alwaysOnTop.action { code = 20; };
+  topSymbol = tKey alwaysOnTop.action { symbol = "t"; };
+  stickyCode = tKey sticky.action { code = 20; };
+  stickySymbol = tKey sticky.action { symbol = "t"; };
+  superShift = [
+    "super"
+    "shift"
+  ];
   grid = {
     code = 34;
     modifiers = [
@@ -440,6 +455,7 @@ let
     simulated
     floating
     alwaysOnTop
+    sticky
     grid
     monocle
     minimize
@@ -811,6 +827,8 @@ in
         && rejected { keyboard.extra_bindings = [ (simulated // { inherit trigger; }) ]; }
         && rejected { keyboard.bindings = [ (alwaysOnTop // { inherit trigger; }) ]; }
         && rejected { keyboard.extra_bindings = [ (alwaysOnTop // { inherit trigger; }) ]; }
+        && rejected { keyboard.bindings = [ (sticky // { inherit trigger; }) ]; }
+        && rejected { keyboard.extra_bindings = [ (sticky // { inherit trigger; }) ]; }
       )
       [
         "release"
@@ -920,6 +938,7 @@ in
           {"symbol": "f", "modifiers": ["super", "ctrl"], "action": "toggle-simulated-fullscreen", "cooldown_ms": 175},
           {"symbol": "space", "modifiers": ["super", "ctrl"], "action": "toggle-floating", "cooldown_ms": 250},
           {"symbol": "t", "modifiers": ["super", "ctrl"], "action": "toggle-always-on-top", "cooldown_ms": 225},
+          {"code": 20, "modifiers": ["super", "ctrl", "shift"], "action": "toggle-sticky", "cooldown_ms": 200},
           {"code": 34, "modifiers": ["super", "ctrl"], "action": "toggle-grid", "cooldown_ms": 100},
           {"code": 50, "modifiers": ["super", "ctrl"], "action": "toggle-monocle", "cooldown_ms": 125},
           {"code": 49, "modifiers": ["super", "ctrl"], "action": "minimize", "cooldown_ms": 150},
@@ -1021,6 +1040,8 @@ in
           }"),
           ("${topSymbol alwaysOnTop.modifiers}", "${topSymbol [ "super" ]}"),
           ("${topCode alwaysOnTop.modifiers}", "${topCode [ "super" ]}"),
+          ("${stickySymbol sticky.modifiers}", "${stickySymbol superShift}"),
+          ("${stickyCode sticky.modifiers}", "${stickyCode superShift}"),
           ("${commaKey fullscreen "gb"}", "${commaKey fullscreen "fr"}"),
           ("${commaKey shiftedComma "gb"}", "${commaKey shiftedComma "fr"}"),
           ("${spaceKey "ctrl"}", "${spaceKey "shift"}"),

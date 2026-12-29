@@ -78,6 +78,12 @@ fn extra_bindings_extend_only_the_selected_desktop_shortcuts() {
         cooldown_ms = 225
 
         [[keyboard.extra_bindings]]
+        code = 20
+        modifiers = ["super", "ctrl", "shift"]
+        action = "toggle-sticky"
+        cooldown_ms = 200
+
+        [[keyboard.extra_bindings]]
         code = 34
         modifiers = ["super", "ctrl"]
         action = "toggle-grid"
@@ -95,6 +101,10 @@ fn extra_bindings_extend_only_the_selected_desktop_shortcuts() {
         ..plain
     };
     let ctrl = Modifiers { ctrl: true, ..logo };
+    let ctrl_shift = Modifiers {
+        shift: true,
+        ..ctrl
+    };
     let press = |key, modifiers, action, cooldown_ms| keyboard::Binding {
         key,
         modifiers,
@@ -111,6 +121,7 @@ fn extra_bindings_extend_only_the_selected_desktop_shortcuts() {
         press(symbol("f"), ctrl, Action::ToggleSimulatedFullscreen, 175),
         press(symbol("space"), ctrl, Action::ToggleFloating, 250),
         press(symbol("t"), ctrl, Action::ToggleAlwaysOnTop, 225),
+        press(Key::Code(20), ctrl_shift, Action::ToggleSticky, 200),
         press(Key::Code(34), ctrl, Action::ToggleGrid, 100),
         press(Key::Code(50), ctrl, Action::ToggleMonocle, 125),
     ];
@@ -182,6 +193,8 @@ fn extra_bindings_cannot_shadow_a_chord_in_any_layout() {
         ("", "symbol='q'\nmodifiers=['super']"),
         ("", "code=20\nmodifiers=['super']"),
         ("", "symbol='t'\nmodifiers=['super']"),
+        ("", "code=20\nmodifiers=['super','shift']"),
+        ("", "symbol='t'\nmodifiers=['shift','super']"),
         ("", "code=33\nmodifiers=['super']"),
         ("", "code=33\nmodifiers=['super','shift']"),
         ("", "symbol='f'\nmodifiers=['shift','super']"),
@@ -250,6 +263,7 @@ fn native_rejects_desktop_commands_but_keeps_layout_switching() {
         "'toggle-presentation'",
         "'toggle-floating'",
         "'toggle-always-on-top'",
+        "'toggle-sticky'",
         "'toggle-maximized'",
         "'toggle-fullscreen'",
         "'toggle-simulated-fullscreen'",
@@ -281,6 +295,7 @@ fn desktop_press_actions_reject_release_and_repeat() {
         "toggle-presentation",
         "toggle-floating",
         "toggle-always-on-top",
+        "toggle-sticky",
         "toggle-maximized",
         "toggle-fullscreen",
         "toggle-simulated-fullscreen",

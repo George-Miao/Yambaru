@@ -8,6 +8,7 @@ use smithay::input::pointer::AxisFrame;
 use wayland_server::ListeningSocket;
 use yambaru_color::{Kind, Target};
 use yambaru_core::Subscription;
+use yambaru_core::control::Role;
 use yambaru_core::layout::Mode;
 use yambaru_render::Renderer;
 
@@ -257,6 +258,54 @@ fn rejected_restore_cannot_authorize_keyboard_focus() {
         receive(&mut queue, &mut app);
         assert_eq!(app.focused.as_ref(), Some(&root));
         assert_eq!(session.workspace_keyboard(), Some((head, Some(owner))));
+    });
+}
+
+#[test]
+#[ignore = "requires isolated Lavapipe"]
+fn rejected_switch_cannot_publish_the_sticky_copy_or_its_keyboard_focus() {
+    render_desktop(async |session| {
+        session.install_keyboard(Profile::desktop().prepare().unwrap());
+        unshaded(session);
+        session.input(TestInput::Motion(540., 410., 1));
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(&[255; 16384]).unwrap();
+        let _client = attach(session, &file);
+        settle(session).await;
+        let (head, home) = session.workspace_keyboard().unwrap();
+        let shown = session.displayed_workspace(head);
+        let desktop = session.workspace_scene().unwrap().desktop();
+        let mut copy = home.unwrap();
+        copy.placement.workspace = desktop.list(head).unwrap()[1];
+
+        for (i, code) in [125, 42, 20, 20, 42, 125].into_iter().enumerate() {
+            session.input(TestInput::Key(code, i < 3, 10 + i as u32));
+        }
+        settle(session).await;
+        for (i, code) in [125, 109, 109, 125].into_iter().enumerate() {
+            session.input(TestInput::Key(code, i < 2, 20 + i as u32));
+        }
+
+        let pending = |s: &Session| {
+            assert_eq!(s.displayed_workspace(head), shown);
+            assert_eq!(s.displayed_role(copy), None);
+            assert_ne!(s.workspace_keyboard(), Some((head, Some(copy))));
+        };
+        // The sticky copy uses the client's committed 64x64 size. Its
+        // center crosses the right edge of the original 320-wide tile.
+        let rejected = wait(session, 0).await;
+        assert!(pixel(session, 0, 340, 240)[0] >= 254);
+        assert!(pixel(session, 0, 400, 240)[0] < 128);
+        pending(session);
+        assert!(session.fail(rejected));
+        pending(session);
+        let retry = wait(session, 0).await;
+        assert!(pixel(session, 0, 340, 240)[0] >= 254);
+        assert!(pixel(session, 0, 400, 240)[0] < 128);
+        pending(session);
+        assert!(session.flip(retry, session.state.started.elapsed(), retry.frame));
+        assert_eq!(session.displayed_role(copy), Some(Role::Owner));
+        assert_eq!(session.workspace_keyboard(), Some((head, Some(copy))));
     });
 }
 
