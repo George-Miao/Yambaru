@@ -6,6 +6,7 @@ use drm::buffer::{Buffer, DrmFourcc};
 use drm::control::dumbbuffer::DumbBuffer;
 use drm::control::{Device, Mode, PageFlipEvent, crtc, framebuffer, from_u32};
 
+use crate::atomic::Request;
 use crate::card::{Card, Link, Nodes};
 use crate::modeset::{Modeset, Route};
 use crate::signal::Signal;
@@ -235,6 +236,18 @@ impl Scanout {
         self.modeset.route
     }
 
+    pub fn standby(&self, request: &mut Request) -> io::Result<()> {
+        if self.lost || self.flips.pending.is_some() || !self.signal.suspendible() {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        self.modeset.standby(request);
+        Ok(())
+    }
+
+    pub fn resume(&mut self) {
+        self.signal.resume();
+    }
+
     pub fn needs_rollback(&self) -> bool {
         self.signal.state.failure == Some(SignalFailure::Restore)
             && self.link.timings.custom(self.mode)
@@ -322,17 +335,28 @@ impl Scanout {
             Ok(cookie)
         });
         let trial = self.signal.state.presented.is_none() && self.link.timings.custom(self.mode);
-        submitted(&mut self.signal, result, trial, |error| {
+        let waking = self.signal.waking();
+        let accepted = submitted(&mut self.signal, result, trial, |error| {
             self.card.lost(error)
-        })
+        })?;
+        if waking && !accepted && !self.signal.waking() {
+            // A failed re-enable cannot be left parked on an inactive CRTC.
+            // Reacquire the route with a fresh black scanout on the next turn.
+            self.lost = true;
+        }
+        Ok(accepted)
     }
 
     pub fn complete(&mut self, cookie: u64, flip: PageFlipEvent) -> Option<Event> {
+        let waking = self.signal.waking();
         let event = self
             .flips
             .verified(&mut self.signal, cookie, flip, |peak| {
                 self.modeset.verify(&self.card, peak)
             })?;
+        if waking && matches!(event, Event::Discarded { .. }) {
+            self.lost = true;
+        }
         if self.signal.state.presented == Some(Encoding::Sdr) {
             self.buffers.hdr = None;
         }

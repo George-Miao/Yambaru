@@ -10,8 +10,10 @@ import resource
 from subprocess import Popen, check_output, run
 import sys
 
+from evdev import ecodes as e
+
 from desktop import KEYS, startup
-from lock import inventory, locker, native, wait_for
+from lock import crtc_active, inventory, locker, native, standby, wait_for
 from login import CONFIG, INSTALLED, check_environment, publish_pid
 from native import devices
 from pad import open_pad
@@ -118,7 +120,8 @@ def login(connector):
     profile = ROOT / CONFIG
     profile.parent.mkdir(parents=True)
     profile.write_text(base + startup([str(SWAYIDLE), "-C", "/dev/null", "-w",
-                                       "before-sleep", lock, "lock", f"{lock} >> {HOOK}"]))
+                                       "before-sleep", lock, "lock", f"{lock} >> {HOOK}"])
+                       + "lock_display_off_seconds = 3\n")
     env = dict(os.environ, XDG_CONFIG_HOME=str(ROOT))
     with Popen([command], env=env) as daemon:
         publish_pid(daemon.pid)
@@ -177,7 +180,7 @@ def ready():
     return state["lock"] == "ready"
 
 
-def workflow():
+def workflow(mouse):
     start(export=False)
     check_environment()
     wait_for(inhibited)
@@ -195,9 +198,17 @@ def workflow():
     owner = locker()
     assert owner
     for action in ("unlock-session", "direct"):
+        if action == "direct":
+            sleeping = wait_for(standby)
         step(action)
         if action == "direct":
             reply(DIRECT, before["epoch"])
+            assert not crtc_active()
+            mouse.write(e.EV_REL, e.REL_X, 40)
+            mouse.syn()
+            wait_for(ready)
+            assert crtc_active()
+            assert single_head(native())["generation"] == sleeping["generation"]
         # An unlock notification isn't authentication. Even a transient
         # desktop publication followed by another lock changes this revision.
         assert ready() and locker() == owner and inventory() == hidden
@@ -209,8 +220,9 @@ if __name__ == "__main__":
     if len(sys.argv) == 3 and sys.argv[1] == "--login":
         login(sys.argv[2])
     elif len(sys.argv) == 1 and os.getuid() == os.geteuid() == 0:
-        with devices(keys=KEYS), open_pad(), redirect_stdout(None):
-            workflow()
+        with devices(keys=KEYS) as (_, mouse), open_pad(), redirect_stdout(None):
+            workflow(mouse)
+        print("logind: repeated lock confirmed in standby and pointer woke the same output")
         print("logind: pilot sleep delay held, lock confirmed, unlock ignored, same locker on repeat")
     else:
         raise SystemExit("invalid logind guest invocation")

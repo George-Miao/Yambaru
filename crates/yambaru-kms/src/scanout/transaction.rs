@@ -72,6 +72,72 @@ fn readback(mode: &Modeset, peak: Option<u16>, expected: &[u64; 21]) -> io::Resu
 }
 
 #[test]
+fn standby_retains_the_route_and_wake_replaces_the_fb_before_reactivation() {
+    let mut signal = Signal::default();
+    signal
+        .configure(SignalPolicy::Sdr, 203, false, None, Ok(()))
+        .unwrap();
+    assert!(!signal.suspendible());
+    let mut panel = crate::modeset::tests::panel();
+    assert!(signal.flipped(|| readback(&panel, None, &values(40, false))));
+    assert!(signal.suspendible());
+    let mut sleep = Request::default();
+    panel.standby(&mut sleep);
+    let mut operations = Vec::new();
+    sleep
+        .commit(None, |request, flags, key| {
+            request.assert_layout(&[12], &[1], &[6], &[0]);
+            operations.push((flags, key));
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(
+        operations,
+        [
+            (Flags::ALLOW_MODESET | Flags::TEST_ONLY, 0),
+            (Flags::ALLOW_MODESET, 0),
+        ]
+    );
+    signal.resume();
+    assert!(signal.transition());
+    assert_eq!(signal.state.presented, None);
+    let expected = values(41, false);
+    operations.clear();
+    panel
+        .transaction(
+            from_u32(41).unwrap(),
+            COOKIE,
+            None,
+            |_| unreachable!(),
+            |request, flags, key| {
+                request.assert_layout(&[11, 12, 13], &[5, 6, 10], &FIELDS, &expected);
+                operations.push((flags, key));
+                Ok(())
+            },
+            |_| unreachable!(),
+        )
+        .unwrap();
+    assert_eq!(
+        operations,
+        [
+            (Flags::ALLOW_MODESET | Flags::TEST_ONLY, 0),
+            (
+                Flags::ALLOW_MODESET | Flags::NONBLOCK | Flags::PAGE_FLIP_EVENT,
+                COOKIE
+            ),
+        ]
+    );
+    assert!(!signal.suspendible());
+    assert!(signal.flipped(|| readback(&panel, None, &expected)));
+    assert!(signal.suspendible());
+
+    signal.resume();
+    assert!(!signal.flipped(|| readback(&panel, None, &values(40, false))));
+    assert!(!signal.suspendible());
+    assert_eq!(signal.state.presented, None);
+}
+
+#[test]
 fn a_failed_timing_trial_parks_only_the_rejected_generation() {
     let mut signal = Signal::default();
     signal

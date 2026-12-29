@@ -95,6 +95,7 @@ enum Phase {
     Priming,
     Activating,
     Restoring,
+    Waking,
     Stable,
     Blocked,
 }
@@ -145,8 +146,25 @@ impl Signal {
             .filter(|_| self.state.target == Encoding::Pq)
     }
 
+    pub fn suspendible(&self) -> bool {
+        self.phase == Phase::Stable && self.state.policy == SignalPolicy::Sdr
+    }
+
+    pub fn resume(&mut self) {
+        debug_assert!(self.suspendible());
+        self.state.presented = None;
+        self.phase = Phase::Waking;
+    }
+
+    pub fn waking(&self) -> bool {
+        self.phase == Phase::Waking
+    }
+
     pub fn transition(&self) -> bool {
-        matches!(self.phase, Phase::Activating | Phase::Restoring)
+        matches!(
+            self.phase,
+            Phase::Activating | Phase::Restoring | Phase::Waking
+        )
     }
 
     pub fn reject(&mut self, failure: SignalFailure, errno: Option<i32>) {

@@ -252,6 +252,7 @@ impl Route {
 
 pub(super) struct Modeset {
     pub route: Route,
+    active: property::Handle,
     fb: property::Handle,
     fb_index: usize,
     connector: connector::Handle,
@@ -317,7 +318,7 @@ impl Modeset {
         let crtc = route.crtc;
         let mut off = AtomicModeReq::new();
         connector.set(&mut off, "CRTC_ID", 0)?;
-        controller.set(&mut off, "ACTIVE", 0)?;
+        let active = controller.set(&mut off, "ACTIVE", 0)?;
         let mode = controller.set(&mut off, "MODE_ID", 0)?;
         plane.set(&mut off, "CRTC_ID", 0)?;
         let fb = plane.set(&mut off, "FB_ID", 0)?;
@@ -327,7 +328,7 @@ impl Modeset {
         connector.add(&mut on, "CRTC_ID", id)?;
         let colors = Colors::discover(connector, &mut on, &mut off)?;
         connector.optional(&mut on, "link-status", 0);
-        controller.add(&mut on, "ACTIVE", 1)?;
+        on.add(crtc.into(), active, 1);
         let mode_index = on.add(crtc.into(), mode, 0);
         for name in ["DEGAMMA_LUT", "CTM", "GAMMA_LUT", "VRR_ENABLED"] {
             controller.optional(&mut on, name, 0);
@@ -349,6 +350,7 @@ impl Modeset {
         Ok((
             Self {
                 route,
+                active,
                 fb,
                 fb_index,
                 connector: connector.handle(),
@@ -444,6 +446,12 @@ impl Modeset {
         atomic::flip(card, self.route.plane.into(), self.fb, fb.into(), cookie)?;
         self.on.set(self.fb_index, u64::from(u32::from(fb)));
         Ok(())
+    }
+
+    /// Retain MODE_ID, the connector route and the covered front buffer.
+    /// The next full transaction will enable scanout with a fresh framebuffer.
+    pub fn standby(&self, request: &mut Request) {
+        request.add(self.route.crtc.into(), self.active, 0);
     }
 
     pub fn disable(&mut self, card: &Card) -> io::Result<()> {

@@ -292,6 +292,11 @@ impl Session {
             .desktop_deadline()
             .into_iter()
             .chain(self.state.idle_deadline())
+            .chain(
+                self.native
+                    .as_deref()
+                    .and_then(native::Native::standby_deadline),
+            )
             .chain(self.state.retired.deadline())
             .chain(self.state.cast_deadline());
         if let Some(gpu) = &self.gpu {
@@ -475,6 +480,7 @@ impl Session {
         if let Some(native) = &mut self.native {
             native.reset_lock_input(&mut self.state);
         }
+        self.dispatch_standby(now);
         // A flip can finish before a stop or an idle lock in the same turn.
         // Deliver only after those decisions, even when no repaint was due.
         self.state.sync_cast();

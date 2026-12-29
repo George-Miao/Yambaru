@@ -328,6 +328,7 @@ pub(super) async fn run(
                         // timer change on a rejected graphics or input
                         // transaction.
                         session.set_idle_lock(config.idle_lock)?;
+                        session.set_lock_display_off(config.lock_display_off)?;
                         session.install_placement_rules(config.rules);
                     }
                     redispatch.set(true);
@@ -524,6 +525,7 @@ fn bind(
         Target::Desktop(driver) => {
             let mut session = Session::bind_desktop(socket, driver, config.pads, binding)?;
             session.set_idle_lock(config.idle_lock)?;
+            session.set_lock_display_off(config.lock_display_off)?;
             session
         }
 

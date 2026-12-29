@@ -110,6 +110,7 @@ let
           Omit or use an empty list to disable. Changes require a new login.
         '';
     idle_lock_seconds = optional (between 1 86400) "Idle time in seconds before locking. Omit to disable automatic locking.";
+    lock_display_off_seconds = optional (between 1 86400) "Idle time under confirmed lock before putting the displays in standby. Omit to leave them on.";
     ipc_reload = optional types.bool ''
       Allow any same-user client with access to the IPC socket, including
       sandboxed status readers, to request a reload of the startup profile.

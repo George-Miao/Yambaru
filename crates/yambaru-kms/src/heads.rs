@@ -9,6 +9,7 @@ use drm::control::{Device, PageFlipEvent, connector, from_u32};
 use drm_ffi::{DRM_EVENT_FLIP_COMPLETE, drm_event, drm_event_vblank};
 use rustix::io::{Errno, read};
 
+use crate::atomic::Request;
 use crate::card::{self, Card, Nodes};
 use crate::display::Change;
 use crate::modeset::Route;
@@ -26,6 +27,14 @@ pub(super) struct Heads {
     unsupported: Vec<connector::Handle>,
     nodes: Nodes,
     cookie: u64,
+    power: Power,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Power {
+    On,
+    Standby,
+    Waking,
 }
 
 impl Heads {
@@ -44,6 +53,7 @@ impl Heads {
             card,
             driver,
             cookie: 0,
+            power: Power::On,
         };
         heads.refresh(Change::Probe, timings, events)?;
         Ok((!heads.active.is_empty()).then_some(heads))
@@ -54,6 +64,36 @@ impl Heads {
             return Err(io::ErrorKind::NotFound.into());
         }
         Ok(&self.nodes)
+    }
+
+    pub fn sleeping(&self) -> bool {
+        self.power != Power::On
+    }
+
+    pub fn wake(&mut self) {
+        if self.sleeping() {
+            self.power = Power::Waking;
+        }
+    }
+
+    // One card-wide transaction. A rejected test or commit leaves every
+    // head active. If readback disagrees, revalidate and repaint immediately.
+    pub fn standby(&mut self) -> io::Result<()> {
+        let mut request = Request::default();
+        for head in &self.active {
+            head.standby(&mut request)?;
+        }
+        request
+            .commit(None, |arrays, flags, cookie| {
+                arrays.submit(&self.card, flags, cookie)
+            })
+            .map_err(|(_, error)| error)?;
+        self.power = Power::Waking;
+        for head in &self.active {
+            request.verify(&self.card, head.route().crtc)?;
+        }
+        self.power = Power::Standby;
+        Ok(())
     }
 
     /// One anonymous hotplug can be attributed to a visible topology
@@ -95,6 +135,7 @@ impl Heads {
         // Roll back a failed first flip only for the same monitor and
         // candidates. A replacement gets its own attempt.
         let mut rollback = Vec::new();
+        let previous = self.active.len();
         self.active.retain(|head| {
             if unchanged(head) {
                 if head.needs_rollback() {
@@ -106,6 +147,7 @@ impl Heads {
             events.push(Event::Removed(head.id()));
             false
         });
+        let retained = self.active.len();
         // Release superseded routes first. Constrained connectors get first
         // choice among the remaining compatible CRTC/primary-plane pairs.
         let mut candidates = Vec::new();
@@ -143,6 +185,18 @@ impl Heads {
                 }
             }
         }
+        // Only retained heads need powering up. A replacement has already
+        // established a black front in its own generation. A no-op property
+        // probe alone must not light the displays.
+        if self.power == Power::Waking
+            || (self.sleeping() && (retained != previous || self.active.len() != retained))
+        {
+            self.power = Power::On;
+            for head in &mut self.active[..retained] {
+                head.resume();
+                events.push(Event::Waking(head.id()));
+            }
+        }
         if self.active.is_empty()
             && let Some(e) = failure
         {
@@ -172,7 +226,7 @@ impl Heads {
             .iter_mut()
             .find(|head| head.id() == id)
             .ok_or(io::ErrorKind::NotFound)?;
-        if head.lost {
+        if head.lost || self.power != Power::On {
             return Ok(false);
         }
         match head.present(id, frame, encoding, &mut self.cookie, draw) {
@@ -188,9 +242,11 @@ impl Heads {
     }
 
     pub fn needs_probe(&self) -> bool {
-        self.active
-            .iter()
-            .any(|head| head.lost || head.needs_rollback())
+        self.power == Power::Waking
+            || self
+                .active
+                .iter()
+                .any(|head| head.lost || head.needs_rollback())
     }
 
     pub fn poll_ready(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {

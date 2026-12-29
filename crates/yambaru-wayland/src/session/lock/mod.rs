@@ -272,6 +272,7 @@ impl Session {
     /// seat and every connected head has presented this lock's cover.
     pub fn locker_ready(&self) -> bool {
         self.state.keyboard_active
+            && !self.native.as_ref().is_some_and(|n| n.sleeping())
             && self.state.lock_focus().is_some_and(|surface| {
                 self.state.keyboard.current_focus().as_ref() == Some(surface)
             })
@@ -387,6 +388,21 @@ impl State {
             self.dirty |= self.lock.map(head.id, &head.output, bounds.size);
         }
         if focused {
+            self.sync_lock_focus();
+        }
+    }
+
+    // A retained output keeps its role and buffer across standby, but the
+    // previous flip cannot grant focus or release a pending unlock on wake.
+    pub(super) fn wake_output(&mut self, id: usize) {
+        self.dirty = true;
+        if let Some(screen) = self.lock.screens.iter_mut().find(|screen| screen.id == id) {
+            self.lock.generation += 1;
+            screen.generation = self.lock.generation;
+            screen.presented = false;
+            if let Some(role) = &mut screen.surface {
+                role.show(&screen.output, false);
+            }
             self.sync_lock_focus();
         }
     }

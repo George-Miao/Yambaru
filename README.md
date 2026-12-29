@@ -457,6 +457,21 @@ authenticates and requests unlock, input returns only after the desktop
 has been redrawn. Release keys held across the transition before using them
 again.
 
+### Locked display standby
+
+To turn off the displays after 30 seconds of inactivity at the lock screen,
+set `lock_display_off_seconds = 30` under `[desktop]`. Use 1 to 86400 whole
+seconds, or omit this setting to leave displays on. This is independent of
+`idle_lock_seconds` and applies after a successful reload. It does not lock
+the desktop on its own or suspend the computer.
+
+The countdown starts only when every output has shown the lock cover.
+Move the pointer or press and release a key to wake the displays. Wait for
+the locker to reappear before typing: wake input is discarded. Yambaru
+rechecks the connectors and waits for fresh lock frames without moving
+workspaces off a sleeping display. A driver can reject standby without
+unlocking the session.
+
 ### Presentation mode
 
 To pause automatic locking and idle notifications across all displays,

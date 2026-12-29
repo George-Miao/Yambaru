@@ -26,20 +26,22 @@ fn lock_requires_desktop_and_an_immediate_press() {
 }
 
 #[test]
-fn idle_lock_requires_an_integer_number_of_seconds_on_desktop() {
-    let settings = "version=1\n[desktop]\nidle_lock_seconds";
-    let text = format!("{settings}=15");
-    let error = parse(text.as_bytes(), Policy::Native).err().unwrap();
-    assert!(
-        error.to_string().contains("[desktop] requires --desktop"),
-        "{error}"
-    );
-    for seconds in ["0", "-1", "86401", "1.0", "'30'", "false"] {
-        let text = format!("{settings}={seconds}");
+fn desktop_timeouts_require_positive_integer_seconds() {
+    for name in ["idle_lock_seconds", "lock_display_off_seconds"] {
+        let settings = format!("version=1\n[desktop]\n{name}");
+        let text = format!("{settings}=15");
+        let error = parse(text.as_bytes(), Policy::Native).err().unwrap();
         assert!(
-            parse(text.as_bytes(), Policy::DesktopLogin).is_err(),
-            "accepted {seconds}"
+            error.to_string().contains("[desktop] requires --desktop"),
+            "{error}"
         );
+        for seconds in ["0", "-1", "86401", "1.0", "'30'", "false"] {
+            let text = format!("{settings}={seconds}");
+            assert!(
+                parse(text.as_bytes(), Policy::DesktopLogin).is_err(),
+                "accepted {name}={seconds}"
+            );
+        }
     }
 }
 
@@ -55,7 +57,10 @@ fn idle_timeout_and_bindings_apply_as_one_reload_without_replaying_autostart() {
     .unwrap();
     fs::write(
         &layer,
-        "version=1\ndesktop.idle_lock_seconds=86400\ntouchpad.tap=false",
+        "version=1
+         desktop.idle_lock_seconds=86400
+         desktop.lock_display_off_seconds=15
+         touchpad.tap=false",
     )
     .unwrap();
     let mask = SigSet::thread_get_mask().unwrap();
@@ -67,11 +72,13 @@ fn idle_timeout_and_bindings_apply_as_one_reload_without_replaying_autostart() {
         let signal = PollFd::new(source.signal).unwrap();
         for invalid in [
             "desktop.idle_lock_seconds=0".to_owned(),
+            "desktop.idle_lock_seconds=1\ndesktop.lock_display_off_seconds=0".to_owned(),
             format!("desktop.idle_lock_seconds=1\n{LOCK}\ntrigger='release'"),
         ] {
             fs::write(&layer, format!("version=1\ntouchpad.tap=true\n{invalid}")).unwrap();
             hangup(&signal, &path, Policy::DesktopReload, &mut active).await;
             assert_eq!(active.idle_lock, Some(Duration::from_secs(86_400)));
+            assert_eq!(active.lock_display_off, Some(Duration::from_secs(15)));
             assert!(!active.pads.default.tap);
         }
         fs::write(
@@ -84,6 +91,7 @@ fn idle_timeout_and_bindings_apply_as_one_reload_without_replaying_autostart() {
         .unwrap();
         hangup(&signal, &path, Policy::DesktopReload, &mut active).await;
         assert_eq!(active.idle_lock, Some(Duration::from_secs(1)));
+        assert_eq!(active.lock_display_off, None);
         assert!(active.pads.default.tap);
         assert!(active.autostart.is_empty());
         fs::write(&layer, "version=1").unwrap();

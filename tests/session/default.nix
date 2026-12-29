@@ -183,6 +183,7 @@ let
     }
     // {
       desktop.idle_lock_seconds = 86400;
+      desktop.lock_display_off_seconds = 30;
     }
   );
 
@@ -717,6 +718,9 @@ in
     assert rejected { desktop.idle_lock_seconds = 0; };
     assert !(rejected { desktop.idle_lock_seconds = 1; });
     assert rejected { desktop.idle_lock_seconds = 86401; };
+    assert rejected { desktop.lock_display_off_seconds = 0; };
+    assert !(rejected { desktop.lock_display_off_seconds = 1; });
+    assert rejected { desktop.lock_display_off_seconds = 86401; };
     assert !(rejected (lockBinding { }));
     assert rejected (lockBinding {
       trigger = "release";
@@ -829,6 +833,7 @@ in
       assert profile["scene"]["window"] == {"radius": 8}
       lock = tomllib.loads(Path("${lockProfile}").read_text())
       assert lock["desktop"]["idle_lock_seconds"] == 86400
+      assert lock["desktop"]["lock_display_off_seconds"] == 30
       assert lock["keyboard"]["bindings"] == [
           {"code": 38, "modifiers": ["super"], "action": "lock", "trigger": "press", "cooldown_ms": 0}
       ]

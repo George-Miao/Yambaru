@@ -280,6 +280,10 @@ impl Pipeline {
         }
     }
 
+    pub fn outputs_idle(&self) -> bool {
+        self.heads.iter().all(|head| head.queue.is_idle())
+    }
+
     pub fn deadline(&self) -> Option<Instant> {
         self.heads
             .iter()
@@ -318,7 +322,9 @@ impl Pipeline {
         if workspace {
             state.sync_grab();
         }
-        if std::mem::take(&mut state.dirty) {
+        // Keep fence retirement and previously submitted flips live during
+        // the drain. Wake or cancellation always requests a complete repaint.
+        if std::mem::take(&mut state.dirty) && !native.as_ref().is_some_and(|n| n.paused()) {
             if workspace {
                 state.update_workspaces()?;
             } else if !covering {

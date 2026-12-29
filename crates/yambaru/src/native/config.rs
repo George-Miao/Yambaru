@@ -29,6 +29,7 @@ pub(super) struct ProfileSet {
     pub window: Option<WindowConfig>,
     pub rules: PlacementRules,
     pub idle_lock: Option<Duration>,
+    pub lock_display_off: Option<Duration>,
     pub xwayland: bool,
     pub screencast: bool,
     pub ipc_reload: bool,
@@ -167,6 +168,7 @@ struct Desktop {
     #[serde(default)]
     rules: Vec<Rule>,
     idle_lock_seconds: Option<u64>,
+    lock_display_off_seconds: Option<u64>,
     #[serde(default)]
     xwayland: bool,
     #[serde(default)]
@@ -176,13 +178,11 @@ struct Desktop {
     ipc_reload: bool,
 }
 
-impl Desktop {
-    fn idle_lock(&self) -> io::Result<Option<Duration>> {
-        match self.idle_lock_seconds {
-            None => Ok(None),
-            Some(seconds @ 1..=86_400) => Ok(Some(Duration::from_secs(seconds))),
-            Some(_) => Err(invalid("desktop.idle_lock_seconds must be in 1..=86400")),
-        }
+fn desktop_delay(name: &str, seconds: Option<u64>) -> io::Result<Option<Duration>> {
+    match seconds {
+        None => Ok(None),
+        Some(seconds @ 1..=86_400) => Ok(Some(Duration::from_secs(seconds))),
+        Some(_) => Err(invalid(format_args!("desktop.{name} must be in 1..=86400"))),
     }
 }
 
@@ -731,7 +731,11 @@ fn resolve(file: File, policy: Policy, stage: &mut &'static str) -> io::Result<P
         return Err(invalid("[desktop] requires --desktop"));
     }
     let settings = file.desktop.unwrap_or_default();
-    let idle_lock = settings.idle_lock()?;
+    let idle_lock = desktop_delay("idle_lock_seconds", settings.idle_lock_seconds)?;
+    let lock_display_off = desktop_delay(
+        "lock_display_off_seconds",
+        settings.lock_display_off_seconds,
+    )?;
     let autostart = startup(policy, "autostart", settings.autostart, 32)?;
     let shell = startup(policy, "shell", settings.shell, 8)?;
     *stage = "check desktop clipboard manager";
@@ -831,6 +835,7 @@ fn resolve(file: File, policy: Policy, stage: &mut &'static str) -> io::Result<P
         window,
         rules,
         idle_lock,
+        lock_display_off,
         xwayland: settings.xwayland,
         screencast: settings.screencast,
         ipc_reload: settings.ipc_reload,

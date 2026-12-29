@@ -28,7 +28,7 @@ impl Native {
     }
 }
 
-fn activity(event: &Event) -> bool {
+pub(super) fn activity(event: &Event) -> bool {
     match event {
         Event::Key { cancelled, .. } | Event::Button { cancelled, .. } => !cancelled,
         Event::KeyRevoked { .. } => false,

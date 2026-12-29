@@ -2,7 +2,7 @@
 
 The [handoff](HANDOFF.md) defines the requirements and test fixtures. The [changelog](../CHANGELOG.md) records what landed under the same item IDs. Check an item after review, integration and its checks. Keep the stage exit open until its evidence is available, including any required hardware runs.
 
-**In progress: S07.3 and S07.4.** Power down idle displays only after lock coverage is confirmed. Keep the output identity and the lock across standby. Revalidate the display and show a fresh cover before accepting keyboard input on wake.
+**In progress: S07.3.** Support startup rotation per connector. Keep the physical timing, logical layout, pointer, lock surface and upright screenshots in agreement across VT return and hotplug.
 
 ## S00
 
@@ -213,6 +213,8 @@ With no manager configured, `yambaru-apps-vm` waited for Firefox to confirm the 
 
 [Display timing](../README.md#display-timing) is a startup setting, not a live mode switch. In `yambaru-session-vm` the generated 60001 mHz request fell back to 60000 mHz. A 1920x1080 mode at 60 Hz survived a rejected reload, unplug and VT return. The same terminal retained focus and its output capture was 1920x1080. KMS tests covered rejected submissions, fallback failure and device loss. The native input, desktop, lock, multihead and export guests passed. Check the Framework panel separately.
 
+[Locked display standby](../README.md#locked-display-standby) is opt-in, independent of idle locking and reloadable. In the installed VKMS guests the display controller stopped scanning out without losing its mode or output identity. Keyboard and pointer wake restored the same locker. The desktop, session, multihead and export checks passed. This is display power management, not system suspend.
+
 `cargo xtask idle` exercises idle notification and inhibition. An inhibitor must belong to visible content to postpone the optional idle lock.
 
 [Presentation mode](../README.md#presentation-mode) is an explicit exception to automatic locking, with no default shortcut. `cargo xtask idle` checked two displays, the independent lifetime of an app's inhibitor, reload and loss of the last display. The Vulkan tests saw the reminder outside fullscreen but not in the screenshot. In `yambaru-lock-vm`, manual lock cleared the pause on both status feeds. PAM restored the application and the next idle lock still fired. The session, desktop, color, shell, sleep hook and sharing checks passed.
@@ -230,6 +232,8 @@ The picker waits for its prompt to appear and keeps input away from apps until t
 **S07.4** The [session lock](../README.md#session-lock) needs a working swaylock PAM service. `cargo xtask lock` checks private locker admission, opaque coverage and input isolation. An ordinary application must stay connected when it processes a display announcement after a quick unplug and replug under lock. While locked, only a confirmed lock surface can receive keys. A black screen is not evidence that authentication is ready. While locked, both live status feeds must clear. Recovery must show the current workspace, not the view cached before locking. After a display reconnects, unlock and type without clicking. The same window must receive the input if it is still in control. Closing it while locked must not send keys to its neighbor.
 
 `yambaru-lock-vm` exercises manual and idle locking, loss and return of a display, locker replacement and authenticated unlock in a disposable login. Check lock coverage and recovery on the physical Framework before relying on it. Do not assume suspend triggers locking.
+
+**S07.4** `yambaru-lock-vm` unplugged a sleeping display and waited for a freshly covered replacement. A printable wake key did not enter the next successful PAM request. Both status feeds stayed redacted. `yambaru-sleep-vm` confirmed a second `yam lock` while the display was dark. The Vulkan fixture rejected a wake frame and verified that keyboard focus waited for the successful retry. These checks do not establish physical wake reliability.
 
 [`yam lock`](../README.md#lock-command-and-optional-sleep-hook) waits for an opaque cover on every current display. Before relying on the optional hook, check that logind granted swayidle a sleep delay inhibitor. `yambaru-sleep-vm` checks this grant, a logind lock request and a second command while locked. It does not put the machine to sleep. A failed hook or an expired delay can leave a laptop unlocked on resume.
 

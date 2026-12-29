@@ -307,6 +307,25 @@ fn unsent_desktop_retires_before_shm_cover_and_fresh_unlock() {
         assert_eq!(client.feedback, [(11, Some(3))]);
         blocked(session);
 
+        // The role survives standby but even an unchanged UI has to be
+        // presented again. A failed wake frame cannot restore the keyboard.
+        let interval = session.lock_interval().unwrap();
+        assert!(session.locker_ready());
+        session.state.wake_output(0);
+        assert!(!session.lock_covered());
+        assert!(!session.locker_ready());
+        let wake = wait(session, 0).await;
+        assert!(session.fail(wake));
+        let retry = wait(session, 0).await;
+        assert!(!session.locker_ready());
+        let (_, pixels) = session.resolved(0, Kind::Sdr).unwrap();
+        assert_eq!(&pixels[(300 * 640 + 104) * 4..][..4], &[128, 128, 128, 255]);
+        assert!(session.flip(retry, Duration::from_millis(45), 4));
+        session.dispatch().unwrap();
+        assert_eq!(session.lock_interval(), Some(interval));
+        assert!(session.locker_ready());
+        blocked(session);
+
         // The old root resource is gone, but the immutable texture survives.
         // A synchronized update waits for a parent commit without an attach.
         let next = pool.create_buffer(0, 8, 8, 32, wl_shm::Format::Argb8888, &qh, ());
@@ -323,7 +342,7 @@ fn unsent_desktop_retires_before_shm_cover_and_fresh_unlock() {
         let tile_start = (300 * 640 + 104) * 4;
         assert_eq!(&pixels[tile_start..tile_start + 4], &pixels[..4]);
         assert!((187..=189).contains(&pixels[0]));
-        assert!(session.flip(update, Duration::from_millis(50), 4));
+        assert!(session.flip(update, Duration::from_millis(50), 5));
         let mut done = sync(session, &conn, &mut queue, &mut client);
         done.sort_unstable();
         assert_eq!(done, [(12, 50), (13, 50)]);
@@ -338,12 +357,12 @@ fn unsent_desktop_retires_before_shm_cover_and_fresh_unlock() {
         session.dispatch().unwrap();
         assert!(!session.state.covering());
         blocked(session);
-        assert!(!session.flip(stale, Duration::from_millis(60), 5));
+        assert!(!session.flip(stale, Duration::from_millis(60), 6));
         let restored = wait(session, 0).await;
         blocked(session);
         let (_, desktop) = session.resolved(0, Kind::Sdr).unwrap();
         assert!(frame_pixels(desktop).iter().any(|p| p[0] > 128));
-        assert!(session.flip(restored, Duration::from_millis(80), 6));
+        assert!(session.flip(restored, Duration::from_millis(80), 7));
         session.dispatch().unwrap();
         assert!(!session.locked());
         assert_eq!(session.workspace_gpu_damage(0), Some([0, 0, 640, 480]));

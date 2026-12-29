@@ -63,7 +63,7 @@ action = "toggle-presentation"
     settings += startup(["foot", "--app-id=probe", "--", sys.executable, __file__, "--reader"])
     PROFILE.parent.mkdir(parents=True)
     PROFILE.write_text(settings)
-    IDLE.write_text(settings + "idle_lock_seconds = 3\n")
+    IDLE.write_text(settings + "idle_lock_seconds = 3\nlock_display_off_seconds = 6\n")
     launch([entry["Desktop Entry"]["Exec"]], dict(os.environ, XDG_CONFIG_HOME=str(SETTINGS)))
 
 
@@ -292,8 +292,30 @@ def covered(status, *, disconnected=False):
     return head
 
 
-def replug(status):
-    old = covered(status)
+def crtc_active():
+    # Independent KMS evidence from the disposable guest's sole VKMS head.
+    # The route must remain enabled even while scanout is inactive.
+    minor = vkms_port().parent.parent.name.removeprefix("card")
+    assert minor.isdecimal()
+    state = (Path("/sys/kernel/debug/dri") / minor / "state").read_text()
+    fields = [line.strip() for line in state.splitlines()]
+    assert "enable=1" in fields
+    active, = [line for line in fields if line.startswith("active=")]
+    assert active in ("active=0", "active=1")
+    return active == "active=1"
+
+
+def standby():
+    if not crtc_active():
+        state = native()
+        assert state["active"] and state["lock"] == "covering"
+        head = single_head(state)
+        assert head["presented_frame"] is None and head.get("workspace") is None
+        return head
+
+
+def replug(status, *, asleep=False):
+    old = wait_for(standby) if asleep else covered(status)
     port = vkms_port()
     for action in ("off", "detect"):
         port.write_text(action + "\n")
@@ -363,7 +385,7 @@ def replace_locker(keyboard, status):
     print("lock: shortcuts suppressed and private locker replaced")
 
 
-def authenticate(keyboard, password, status):
+def authenticate(keyboard, password, status, *, wake=False):
     owner = locker()
     assert owner
 
@@ -395,6 +417,15 @@ def authenticate(keyboard, password, status):
     # delay. Elapsed time is not evidence of a rejection.
     status.quiet_until(monotonic() + 4)
     assert not ENTERED.exists()
+    if wake:
+        # This printable key must not become part of the next PAM input.
+        # The same private UI must resume, not a fresh locker or output.
+        before = wait_for(standby)
+        assert inventory() == status.hidden and locker() == owner
+        press(keyboard, e.KEY_D)
+        after = covered(status)
+        assert crtc_active() and before["generation"] == after["generation"]
+        print("lock: standby preserved the connector and resumed the same locker")
     DENY.write_text("")
     submit()
 
@@ -465,7 +496,10 @@ def exercise(keyboard, pad, status):
     assert observed >= not_before
     diagnostic(offset, "yambaru: config reload accepted")
     replace_locker(keyboard, status)
-    authenticate(keyboard, password, status)
+    replug(status, asleep=True)
+    assert crtc_active()
+    print("lock: unplug during standby restored a fresh covered output")
+    authenticate(keyboard, password, status, wake=True)
     status.shown(probe(keyboard, e.KEY_C, "manual", "idle"))
     print("lock: PAM restored input to the same application after manual and idle lock")
     offset = LOG.stat().st_size

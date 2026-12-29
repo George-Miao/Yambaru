@@ -24,6 +24,7 @@ use super::{GrabOwner, Session, State, WorkspaceStatus, gpu::Pipeline, keyboard,
 use crate::native::{Config, Input, Mouse, Pad, Stats, Switches};
 
 mod input;
+mod power;
 mod present;
 
 #[cfg(test)]
@@ -127,6 +128,7 @@ pub(super) struct Native {
     // Input closes its restricted descriptors through the still-live seat.
     input: Option<Input>,
     display: Display,
+    standby: Option<power::Standby>,
     seat: Activation,
     screens: Vec<Screen>,
     software: bool,
@@ -175,6 +177,7 @@ impl Session {
         session.native = Some(Box::new(Native {
             input: None,
             display,
+            standby: None,
             seat: Activation::Disabled,
             screens: Vec::new(),
             software: false,
@@ -370,6 +373,17 @@ impl Native {
                     self.remove(state, gpu.as_deref_mut(), id);
                     topology = true;
                 }
+                Event::Waking(id) => {
+                    let screen = self
+                        .screens
+                        .iter_mut()
+                        .find(|s| s.mode.id == id)
+                        .expect("retained native display");
+                    screen.signal = self.display.signal(id)?;
+                    screen.presented = None;
+                    screen.dirty = true;
+                    state.wake_output(id.get() as usize);
+                }
                 Event::Discarded { id, frame } => {
                     let Some(screen) = self.screens.iter_mut().find(|s| s.mode.id == id) else {
                         continue;
@@ -447,10 +461,26 @@ impl Native {
         }
         if let Some(input) = &mut self.input {
             let locked = state.locked();
+            let sleeping = self.display.sleeping();
             input.measure(!locked);
             // A lock shortcut can revoke this very batch. Leave the tail
             // for reset_lock_input rather than measuring or forwarding it.
             input.dispatch_while(|event, sources| {
+                if sleeping {
+                    // Consume the wake edge and stop this batch. The new
+                    // cover must take keyboard ownership from scratch.
+                    if input::activity(&event) {
+                        self.display.wake();
+                        return false;
+                    }
+                    return true;
+                }
+                if locked
+                    && let Some(timer) = &mut self.standby
+                    && input::activity(&event)
+                {
+                    state.dirty |= timer.reset();
+                }
                 state.source_event(event, Some(sources));
                 locked || !state.locked()
             })?;
@@ -467,6 +497,9 @@ impl Native {
     // A busy head already has a KMS wake. Never arm a layout timer for an
     // outputless seat or a generation parked after signal verification.
     pub(super) fn workspace_deadline(&self, state: &State) -> Option<Instant> {
+        if self.paused() {
+            return None;
+        }
         self.screens
             .iter()
             .filter(|screen| screen.idle(state))
@@ -493,6 +526,10 @@ impl Native {
         state: &mut State,
         renderer: &mut PixmanRenderer,
     ) -> io::Result<()> {
+        if self.paused() {
+            state.dirty = false;
+            return Ok(());
+        }
         let workspace = state.workspaces.is_some();
         if workspace {
             state.prepare_workspaces()?;

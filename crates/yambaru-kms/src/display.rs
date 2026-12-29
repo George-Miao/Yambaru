@@ -63,6 +63,10 @@ pub enum Event {
 
     Added(Output),
 
+    /// Same output, freshly probed. Submit a new complete frame to reactivate
+    /// the CRTC. The old presentation no longer authorizes input.
+    Waking(OutputId),
+
     /// Discard any pending frame. A new mode gets a new generation.
     Removed(OutputId),
 
@@ -372,15 +376,37 @@ impl Display {
                         published = false;
                         false
                     }
-                    Event::Flipped { id: output, .. } | Event::Discarded { id: output, .. } => {
-                        *output != id
-                    }
+                    Event::Waking(output)
+                    | Event::Flipped { id: output, .. }
+                    | Event::Discarded { id: output, .. } => *output != id,
                     _ => true,
                 });
                 if published {
                     events.push(Event::Removed(id));
                 }
             }
+        }
+    }
+
+    /// Stop scanout on all connected, stable SDR heads without disconnecting
+    /// their modes. The caller must first present an opaque cover on each.
+    pub fn standby(&mut self) -> io::Result<()> {
+        let heads = self.heads.as_mut().ok_or(io::ErrorKind::NotConnected)?;
+        if self.hotplug.more || heads.sleeping() {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        heads.standby()
+    }
+
+    /// Rendering stays paused until dispatch has reconciled the connector
+    /// list and returned `Waking` for each surviving output.
+    pub fn sleeping(&self) -> bool {
+        self.heads.as_ref().is_some_and(Heads::sleeping)
+    }
+
+    pub fn wake(&mut self) {
+        if let Some(heads) = &mut self.heads {
+            heads.wake();
         }
     }
 

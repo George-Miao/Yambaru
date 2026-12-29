@@ -134,7 +134,7 @@ impl Session {
                     && gpu.retiring.is_empty()
                     && matches!(gpu.capture, Capture::Idle)
                     && gpu.feed.is_none()
-                    && gpu.heads.iter().all(|head| head.queue.is_idle())
+                    && gpu.outputs_idle()
             })
     }
 
