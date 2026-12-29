@@ -47,15 +47,7 @@ impl<T> Readback<T> {
         // zero.
         unsafe {
             gpu.raw.bind_buffer_memory(buffer, result.memory, 0)?;
-            result.map = gpu
-                .raw
-                .map_memory(
-                    result.memory,
-                    0,
-                    vk::WHOLE_SIZE,
-                    vk::MemoryMapFlags::empty(),
-                )?
-                .cast();
+            result.map = gpu.map(result.memory)?.cast();
         }
         Ok(result)
     }

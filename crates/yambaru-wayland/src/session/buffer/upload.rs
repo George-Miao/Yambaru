@@ -286,34 +286,15 @@ fn upload_shm(
     buffer: &WlBuffer,
     layout: Layout,
 ) -> io::Result<Option<Texture>> {
-    let [width, height] = layout.size.map(|v| v as usize);
-    let row = width * 4;
-    let mut bytes = Vec::<u8>::with_capacity(row * height);
-    let copied = with_buffer_contents(buffer, |ptr, len, _| {
-        layout.validate(len as u64)?;
-        // SAFETY: validate covers every source row. The destination is a
-        // distinct, tightly packed allocation of checked size. No reference
-        // to client-writable memory is formed. Smithay catches pool SIGBUS.
-        unsafe {
-            for y in 0..height {
-                ptr.add(layout.offset as usize + y * layout.stride as usize)
-                    .copy_to_nonoverlapping(bytes.as_mut_ptr().add(y * row), row);
-            }
-            bytes.set_len(row * height);
-        }
-        Ok::<_, Error>(())
-    });
-    if !matches!(copied, Ok(Ok(()))) {
-        return Ok(None);
-    }
-    let tight = Layout {
-        offset: 0,
-        stride: row as u32,
-        ..layout
-    };
     renderer
-        .upload(tight, &bytes)
-        .map(Some)
+        .upload_with(layout, |upload| {
+            with_buffer_contents(buffer, |ptr, len, _| {
+                // SAFETY: The read lease and Smithay guard cover this pool
+                // for the synchronous copy. No client reference escapes.
+                unsafe { upload.copy_from(ptr, len) }
+            })
+            .is_ok()
+        })
         .map_err(io::Error::other)
 }
 

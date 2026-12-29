@@ -3,6 +3,7 @@ use std::ffi::CStr;
 
 use ash::{Entry, ext, khr, vk};
 
+use crate::image::HOST;
 use crate::pipeline::Pipeline;
 use crate::{Error, Format, dmabuf};
 
@@ -138,6 +139,17 @@ impl Extents {
     }
 }
 
+// Two retired uploads can keep a changing client and a small overlay warm.
+// Do not retain unusually large client allocations between commits.
+const MAX_SPARE_SIZE: u64 = 32 << 20;
+
+pub(crate) struct Mapped {
+    pub memory: vk::DeviceMemory,
+    pub base: *mut u8,
+    size: u64,
+    types: u32,
+}
+
 pub(crate) struct Gpu {
     _instance: Instance,
     identity: Option<Identity>,
@@ -157,6 +169,7 @@ pub(crate) struct Gpu {
     pub name: String,
     memory: vk::PhysicalDeviceMemoryProperties,
     allocated: Cell<u32>,
+    spares: [Cell<Option<Mapped>>; 2],
 }
 
 impl Gpu {
@@ -308,6 +321,7 @@ impl Gpu {
                     .into_owned(),
                 memory,
                 allocated: Cell::new(0),
+                spares: Default::default(),
             };
             if gpu.imports.is_some() {
                 let mut kind = vk::SemaphoreTypeCreateInfo::default()
@@ -373,14 +387,93 @@ impl Gpu {
         Ok(())
     }
 
+    pub fn map_upload(&self, req: vk::MemoryRequirements) -> Result<Mapped, Error> {
+        for slot in &self.spares {
+            let Some(map) = slot.take() else { continue };
+            // Only private, non-dedicated HOST allocations enter this cache.
+            // Identical type masks admit the original type; offset zero meets
+            // any alignment. The previous image has already been destroyed.
+            if map.size == req.size && map.types == req.memory_type_bits {
+                return Ok(map);
+            }
+            slot.set(Some(map));
+        }
+        let memory = self.allocate(
+            vk::MemoryAllocateInfo::default().allocation_size(req.size),
+            req.memory_type_bits,
+            HOST,
+        )?;
+        // SAFETY: This entire host-visible, coherent allocation is new and
+        // unmapped. Freeing it also releases the mapping.
+        match unsafe { self.map(memory) } {
+            Ok(base) => Ok(Mapped {
+                memory,
+                base,
+                size: req.size,
+                types: req.memory_type_bits,
+            }),
+            Err(error) => {
+                self.free(memory);
+                Err(error)
+            }
+        }
+    }
+
+    /// # Safety
+    /// `memory` is an unmapped, host-visible allocation on this device.
+    pub unsafe fn map(&self, memory: vk::DeviceMemory) -> Result<*mut u8, Error> {
+        // SAFETY: The caller owns the new allocation. Failed attempts leave it
+        // unmapped. Freeing the allocation also releases the whole mapping.
+        let base = self.with_reclaim(|| unsafe {
+            self.raw
+                .map_memory(memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty())
+        })?;
+        Ok(base.cast())
+    }
+
+    // Idle uploads must not crowd out live resources. A device allocation
+    // can succeed even when there's insufficient host address space to map it.
+    fn with_reclaim<T>(&self, op: impl Fn() -> Result<T, vk::Result>) -> Result<T, vk::Result> {
+        match op() {
+            Err(
+                vk::Result::ERROR_OUT_OF_DEVICE_MEMORY
+                | vk::Result::ERROR_OUT_OF_HOST_MEMORY
+                | vk::Result::ERROR_MEMORY_MAP_FAILED,
+            ) if self.free_spares() => op(),
+            result => result,
+        }
+    }
+
+    pub fn recycle(&self, mut map: Mapped) {
+        if map.size <= MAX_SPARE_SIZE && !self.lost.get() {
+            for slot in &self.spares {
+                let Some(old) = slot.replace(Some(map)) else {
+                    return;
+                };
+                map = old;
+            }
+        }
+        self.free(map.memory);
+    }
+
+    fn free_spares(&self) -> bool {
+        let mut freed = false;
+        for slot in &self.spares {
+            if let Some(map) = slot.take() {
+                self.free(map.memory);
+                freed = true;
+            }
+        }
+        freed
+    }
+
     pub fn allocate(
         &self,
         info: vk::MemoryAllocateInfo<'_>,
         bits: u32,
         flags: vk::MemoryPropertyFlags,
     ) -> Result<vk::DeviceMemory, Error> {
-        let n = self.allocated.get();
-        if n >= self.limits.max_memory_allocation_count {
+        if self.allocated.get() >= self.limits.max_memory_allocation_count && !self.free_spares() {
             return Err(Error::Busy);
         }
         let index = (0..self.memory.memory_type_count)
@@ -391,14 +484,12 @@ impl Gpu {
                         .contains(flags)
             })
             .ok_or(Error::NoMemoryType)?;
+        let info = info.memory_type_index(index);
         // SAFETY: Size and type mask are from this resource's requirements;
         // import callers also intersect the FD memory mask and own the FD until
         // success.
-        let memory = unsafe {
-            self.raw
-                .allocate_memory(&info.memory_type_index(index), None)?
-        };
-        self.allocated.set(n + 1);
+        let memory = self.with_reclaim(|| unsafe { self.raw.allocate_memory(&info, None) })?;
+        self.allocated.set(self.allocated.get() + 1);
         Ok(memory)
     }
 
@@ -414,6 +505,7 @@ impl Gpu {
 
 impl Drop for Gpu {
     fn drop(&mut self) {
+        self.free_spares();
         self.pipeline.destroy(&self.raw);
         // SAFETY: All GPU resources own this device through Rc and the queue
         // was drained.

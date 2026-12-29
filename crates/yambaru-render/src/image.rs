@@ -1,13 +1,16 @@
+mod upload;
+
 use std::cell::Cell;
+use std::fmt;
 use std::rc::Rc;
-use std::{fmt, ptr};
 
 use ash::vk;
+pub use upload::Upload;
 
-use crate::device::Gpu;
+use crate::Error;
+use crate::device::{Gpu, Mapped};
 use crate::dmabuf::Allocation;
 use crate::lease::Read;
-use crate::{Error, Format, Layout, Renderer};
 
 pub(crate) const HOST: vk::MemoryPropertyFlags = vk::MemoryPropertyFlags::from_raw(
     vk::MemoryPropertyFlags::HOST_VISIBLE.as_raw()
@@ -36,21 +39,32 @@ pub(crate) fn image_info(size: [u32; 2], format: vk::Format) -> vk::ImageCreateI
         .usage(vk::ImageUsageFlags::SAMPLED)
 }
 
+pub(crate) enum Memory {
+    Device(vk::DeviceMemory),
+    Upload(Mapped),
+}
+
+impl From<vk::DeviceMemory> for Memory {
+    fn from(memory: vk::DeviceMemory) -> Self {
+        Self::Device(memory)
+    }
+}
+
 pub(crate) struct Image {
     pub gpu: Rc<Gpu>,
     pub handle: vk::Image,
     pub view: vk::ImageView,
     pub descriptor: vk::DescriptorSet,
     pub size: [u32; 2],
-    memory: vk::DeviceMemory,
+    memory: Option<Memory>,
 }
 
 impl Image {
-    pub fn create(
+    pub fn create<M: Into<Memory>>(
         gpu: &Rc<Gpu>,
         info: &vk::ImageCreateInfo<'_>,
         opaque: bool,
-        allocate: impl FnOnce(vk::Image, vk::MemoryRequirements) -> Result<vk::DeviceMemory, Error>,
+        allocate: impl FnOnce(vk::Image, vk::MemoryRequirements) -> Result<M, Error>,
     ) -> Result<Self, Error> {
         let raw = &gpu.raw;
         let size = [info.extent.width, info.extent.height];
@@ -64,11 +78,14 @@ impl Image {
             view: vk::ImageView::null(),
             descriptor: vk::DescriptorSet::null(),
             size,
-            memory: vk::DeviceMemory::null(),
+            memory: None,
         };
         // SAFETY: A live image on this device, not yet bound.
         let requirements = unsafe { raw.get_image_memory_requirements(handle) };
-        image.memory = allocate(handle, requirements)?;
+        let memory = match image.memory.insert(allocate(handle, requirements)?.into()) {
+            Memory::Device(memory) => *memory,
+            Memory::Upload(map) => map.memory,
+        };
         let mut view = vk::ImageViewCreateInfo::default()
             .image(handle)
             .format(info.format)
@@ -80,7 +97,7 @@ impl Image {
         // SAFETY: The allocator uses this image's requirements. Only the
         // sampled XRGB view needs a non-identity component mapping.
         unsafe {
-            raw.bind_image_memory(handle, image.memory, 0)?;
+            raw.bind_image_memory(handle, memory, 0)?;
             image.view = raw.create_image_view(&view, None)?;
         }
         Ok(image)
@@ -154,7 +171,12 @@ impl Drop for Image {
             self.gpu.raw.destroy_image_view(self.view, None);
             self.gpu.raw.destroy_image(self.handle, None);
         }
-        self.gpu.free(self.memory);
+        // No view, image or outstanding GPU read can alias a new binding.
+        match self.memory.take() {
+            Some(Memory::Device(memory)) => self.gpu.free(memory),
+            Some(Memory::Upload(map)) => self.gpu.recycle(map),
+            None => {}
+        }
     }
 }
 
@@ -209,65 +231,5 @@ impl Drop for Source {
                 .expect("imported image")
                 .remove(allocation);
         }
-    }
-}
-
-impl Renderer {
-    /// Linear sampled-image support, independent of DRM import and output.
-    pub fn supports_shm(&self, format: Format) -> bool {
-        self.gpu.upload.get(format).is_some()
-    }
-
-    /// Copy visible SHM bytes while the producer's read lease is held. `bytes`
-    /// starts at the pool base; no shared memory is referenced after this call.
-    pub fn upload(&self, layout: Layout, bytes: &[u8]) -> Result<Texture, Error> {
-        self.gpu.alive()?;
-        self.gpu.track(self.upload_inner(layout, bytes))
-    }
-
-    fn upload_inner(&self, layout: Layout, bytes: &[u8]) -> Result<Texture, Error> {
-        layout.validate(bytes.len() as u64)?;
-        let gpu = &self.gpu;
-        gpu.upload.check(layout.format, layout.size)?;
-        let info = image_info(layout.size, layout.format.vk())
-            .tiling(vk::ImageTiling::LINEAR)
-            .initial_layout(vk::ImageLayout::PREINITIALIZED);
-        let image = Image::create(gpu, &info, layout.format.opaque(), |_, req| {
-            gpu.allocate(
-                vk::MemoryAllocateInfo::default().allocation_size(req.size),
-                req.memory_type_bits,
-                HOST,
-            )
-        })?;
-        let subresource = vk::ImageSubresource::default().aspect_mask(vk::ImageAspectFlags::COLOR);
-        let [width, height] = layout.size.map(|v| v as usize);
-        // SAFETY: The fresh linear image is not yet visible to the queue.
-        // Vulkan gives the destination offset and pitch in this coherent
-        // mapping. The checked source contains every visible row, even if the
-        // last is unpadded.
-        unsafe {
-            let plane = gpu
-                .raw
-                .get_image_subresource_layout(image.handle, subresource);
-            let map =
-                gpu.raw
-                    .map_memory(image.memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty())?;
-            let dst = map.cast::<u8>().add(plane.offset as usize);
-            let src = bytes.as_ptr().add(layout.offset as usize);
-            for y in 0..height {
-                ptr::copy_nonoverlapping(
-                    src.add(y * layout.stride as usize),
-                    dst.add(y * plane.row_pitch as usize),
-                    width * 4,
-                );
-            }
-            gpu.raw.unmap_memory(image.memory);
-        }
-        Texture::new(
-            image,
-            Backing::Shm {
-                uploaded: Cell::new(false),
-            },
-        )
     }
 }
