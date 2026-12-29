@@ -96,6 +96,11 @@ impl Report {
 pub struct Output {
     pub generation: u64,
     pub driver: String,
+
+    /// Scanout DRM primary node (major, minor). Absent on older providers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drm_primary: Option<(u32, u32)>,
+
     pub connector: String,
     pub width: i32,
     pub height: i32,

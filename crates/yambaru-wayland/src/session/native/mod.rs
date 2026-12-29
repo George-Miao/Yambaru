@@ -44,6 +44,10 @@ mod tests;
 pub struct NativeOutput<'a> {
     pub generation: u64,
     pub driver: &'a str,
+
+    /// DRM primary node (major, minor) for this output generation.
+    pub drm_primary: (u32, u32),
+
     pub connector: &'a str,
     pub width: i32,
     pub height: i32,
@@ -103,6 +107,7 @@ impl NativeStatus<'_> {
             NativeOutput {
                 generation: screen.mode.id.get(),
                 driver: &screen.mode.driver,
+                drm_primary: screen.mode.primary,
                 connector: &screen.mode.connector,
                 width: screen.mode.width,
                 height: screen.mode.height,

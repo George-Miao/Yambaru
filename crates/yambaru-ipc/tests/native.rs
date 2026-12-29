@@ -83,6 +83,7 @@ fn output(generation: u64) -> Output {
     Output {
         generation,
         driver: "vkms".into(),
+        drm_primary: None,
         connector: "Virtual-1".into(),
         width: 1280,
         height: 720,
@@ -137,11 +138,18 @@ fn explicit_queries_sample_local_state_without_publishing_motion_revisions() {
             // A pre-extension v1 sample passed through both the server and
             // client. Missing reports must stay missing, not become "off".
             let mut legacy = serde_json::to_value(&before.native).unwrap();
-            for key in ["timing_fallback", "fps", "last_frame_us", "backend"] {
+            for key in [
+                "drm_primary",
+                "timing_fallback",
+                "fps",
+                "last_frame_us",
+                "backend",
+            ] {
                 assert!(legacy["outputs"][0].get(key).is_none());
             }
             legacy["outputs"][0].as_object_mut().unwrap().remove("rotation");
             let original: Report = serde_json::from_value(legacy.clone()).unwrap();
+            assert_eq!(original.outputs[0].drm_primary, None);
             assert_eq!(original.outputs[0].rotation, 0);
             assert_eq!(original.outputs[0].signal.settled, None);
             for key in ["initial_placement", "grab_owner", "last_gesture"] {
@@ -155,6 +163,7 @@ fn explicit_queries_sample_local_state_without_publishing_motion_revisions() {
             }
             {
                 let mut current = state.borrow_mut();
+                current.outputs[0].drm_primary = Some((226, 3));
                 current.outputs[0].presented_frame = Some(8);
                 current.outputs[0].fps = Some(48);
                 current.outputs[0].last_frame_us = Some(16_667);
@@ -211,6 +220,7 @@ fn explicit_queries_sample_local_state_without_publishing_motion_revisions() {
             assert_eq!(before.native.unwrap().outputs[0].presented_frame, None);
             assert_eq!(before.result, during.result);
             let legacy = serde_json::to_value(&during.native).unwrap();
+            assert_eq!(legacy["outputs"][0]["drm_primary"], serde_json::json!([226, 3]));
             assert_eq!(legacy["seat"]["grab_owner"], "data_device");
             assert_eq!(
                 legacy["seat"]["last_gesture"],
@@ -256,6 +266,7 @@ fn explicit_queries_sample_local_state_without_publishing_motion_revisions() {
                 assert!(json.get("keyboard").is_none());
                 assert_eq!(json["seat"], serde_json::to_value(Seat::default()).unwrap());
                 assert_eq!(json["outputs"][0]["connector"], "Virtual-1");
+                assert_eq!(json["outputs"][0]["drm_primary"], serde_json::json!([226, 3]));
                 assert!(json["outputs"][0]["presented_frame"].is_null());
                 assert!(json["outputs"][0].get("fps").is_none());
                 assert!(json["outputs"][0].get("last_frame_us").is_none());

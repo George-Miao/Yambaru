@@ -261,6 +261,7 @@ fn snapshot_exposes_the_current_native_sample_at_the_top_level() {
         outputs: vec![Output {
             generation: 2,
             driver: "vkms".into(),
+            drm_primary: Some((226, 1)),
             connector: "Virtual-1".into(),
             width: 1280,
             height: 720,
@@ -373,6 +374,7 @@ fn snapshot_exposes_the_current_native_sample_at_the_top_level() {
     assert_eq!(outputs.len(), 1);
     assert_eq!(outputs[0]["generation"], 2);
     assert_eq!(outputs[0]["presented_frame"], 9);
+    assert_eq!(outputs[0]["drm_primary"], serde_json::json!([226, 1]));
     assert_eq!(outputs[0]["fps"], 42);
     assert_eq!(outputs[0]["last_frame_us"], 33_333);
     assert_eq!(outputs[0]["backend"], "vulkan");

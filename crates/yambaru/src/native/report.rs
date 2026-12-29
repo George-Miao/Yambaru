@@ -148,6 +148,7 @@ pub(super) fn sample(session: &Session) -> Report {
             .map(|out| Output {
                 generation: out.generation,
                 driver: out.driver.to_owned(),
+                drm_primary: Some(out.drm_primary),
                 connector: out.connector.to_owned(),
                 width: out.width,
                 height: out.height,

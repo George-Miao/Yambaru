@@ -679,9 +679,10 @@ output. `-- FPS` means there is no recent pair to time. The counter updates
 on the next repaint, never wakes an idle desktop, and is not included in
 screenshots or screen shares. Set `show_fps = false` to hide it again.
 
-`yam snapshot` reports `backend` (`vulkan` or `pixman`), `fps` and the
-latest interval in microseconds (`last_frame_us`) in `native.outputs`, even
-when the counter is hidden. A one-second gap, a lock or an inactive session
+`yam snapshot` reports the display card (`drm_primary` as its Linux
+`[major, minor]` device numbers), `backend` (`vulkan` or `pixman`), `fps`
+and the latest interval in microseconds (`last_frame_us`) in
+`native.outputs`, even when the counter is hidden. A one-second gap, a lock or an inactive session
 invalidates the timing. For a local trace, run this from a terminal in the
 session and stop with Ctrl+C. It records only output timing, not input or
 window details:

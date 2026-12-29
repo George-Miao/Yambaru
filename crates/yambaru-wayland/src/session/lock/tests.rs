@@ -78,6 +78,7 @@ fn parked_or_unverified_scanout_cannot_reuse_a_previous_flip() {
     let mut head = NativeOutput {
         generation: 7,
         driver: "vkms",
+        drm_primary: (226, 1),
         connector: "panel",
         width: 640,
         height: 480,
