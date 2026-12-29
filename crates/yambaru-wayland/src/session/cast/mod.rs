@@ -34,7 +34,7 @@ use self::shm::Size;
 pub use self::shot::Screenshot;
 pub(super) use self::shot::Selection;
 use self::shot::Shot;
-use super::render::Head;
+use super::render::{Head, upright_mode};
 use super::{Session, State, server};
 
 const PERIOD: Duration = Duration::from_nanos(1_000_000_000_u64.div_ceil(15));
@@ -65,6 +65,7 @@ struct Source {
     frame: Frame,
     output: Output,
     mode: Mode,
+    transform: Transform,
     scale: f64,
     size: Size,
 }
@@ -72,7 +73,7 @@ struct Source {
 impl Source {
     fn new(state: &State, head: &Head) -> Option<Self> {
         state.workspace_status(head.id)?;
-        let mode = head.output.current_mode()?;
+        let mode = upright_mode(&head.output)?;
         Some(Self {
             frame: Frame {
                 head: head.id,
@@ -80,6 +81,7 @@ impl Source {
             },
             output: head.output.clone(),
             mode,
+            transform: head.output.current_transform(),
             scale: head.output.current_scale().fractional_scale(),
             size: Size::new(mode.size.w, mode.size.h)?,
         })
@@ -90,9 +92,9 @@ impl Source {
             .heads
             .iter()
             .any(|head| head.id == self.frame.head && head.output == self.output)
-            && self.output.current_mode() == Some(self.mode)
+            && self.output.current_transform() == self.transform
+            && upright_mode(&self.output) == Some(self.mode)
             && self.output.current_scale().fractional_scale() == self.scale
-            && self.output.current_transform() == Transform::Normal
             && state.workspace_status(self.frame.head).is_some()
     }
 }

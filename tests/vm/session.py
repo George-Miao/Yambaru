@@ -23,6 +23,7 @@ DEFAULT_TIMING = (1280, 720, 60000)
 expected_scale = 1
 expected_timing = DEFAULT_TIMING
 expected_fallback = None
+expected_rotation = 0
 
 
 def pilot():
@@ -151,9 +152,10 @@ def installed_ready():
             os.path.samestat(marker, (RUNTIME / "yambaru.pid").lstat()))
 
 
-def start(*, export=True, scale=1, timing=DEFAULT_TIMING, fallback=None):
-    global expected_scale, expected_timing, expected_fallback
+def start(*, export=True, scale=1, timing=DEFAULT_TIMING, fallback=None, rotation=0):
+    global expected_scale, expected_timing, expected_fallback, expected_rotation
     expected_scale = scale
+    expected_rotation = rotation
     expected_timing = timing
     expected_fallback = fallback
     port = vkms_port()
@@ -186,6 +188,7 @@ def single_head(native):
     assert output["connector"].startswith("Virtual-"), output
     assert (output["width"], output["height"], output["refresh_mhz"]) == expected_timing, output
     assert output.get("timing_fallback") == expected_fallback, output
+    assert output["rotation"] == expected_rotation, output
     return output
 
 

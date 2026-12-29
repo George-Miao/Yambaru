@@ -1,59 +1,8 @@
 use std::io;
 
-use smithay::backend::renderer::pixman::PixmanRenderer;
-use smithay::output::Output;
-use smithay::reexports::pixman::{FormatCode, Image};
-
 use super::State;
 
 impl State {
-    pub(super) fn draw_scanout(
-        &mut self,
-        renderer: &mut PixmanRenderer,
-        output: &Output,
-        bytes: &mut [u8],
-        width: i32,
-        height: i32,
-        stride: usize,
-    ) -> io::Result<()> {
-        let bits = bytes.as_mut_ptr().cast::<u32>();
-        if width <= 0
-            || height <= 0
-            || !bits.is_aligned()
-            || !stride.is_multiple_of(4)
-            || stride > i32::MAX as usize
-            || stride / 4 < width as usize
-            || bytes.len() / stride < height as usize
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "invalid XRGB8888 scanout layout",
-            ));
-        }
-        // SAFETY: KMS lends the complete writable slot exclusively through
-        // this call. The checked layout fits Pixman's signed dimensions and
-        // byte stride. Smithay requires a static image, but the synchronous
-        // Pixman target and image both drop before KMS can submit the slot.
-        let mut image = unsafe {
-            Image::from_raw_mut(
-                FormatCode::X8R8G8B8,
-                width as usize,
-                height as usize,
-                bits,
-                stride,
-                false,
-            )
-        }
-        .map_err(io::Error::other)?;
-        let id = self
-            .heads
-            .iter()
-            .find(|head| head.output == *output)
-            .expect("mapped scanout")
-            .id;
-        self.draw_head(id, renderer, output, &mut image)
-    }
-
     pub(super) fn submitted(
         &mut self,
         id: usize,

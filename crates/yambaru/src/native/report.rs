@@ -143,6 +143,7 @@ pub(super) fn sample(session: &Session) -> Report {
                 width: out.width,
                 height: out.height,
                 refresh_mhz: out.refresh_mhz,
+                rotation: out.rotation,
                 timing_fallback: out.timing_fallback.map(|failure| match failure {
                     kms::TimingFallback::Unavailable => TimingFallback::Unavailable,
                     kms::TimingFallback::Rejected => TimingFallback::Rejected,

@@ -52,6 +52,7 @@ struct Fixture {
     client: Client,
     surface: wl_surface::WlSurface,
     slot: Slot,
+    canvas: Option<smithay::reexports::pixman::Image<'static, 'static>>,
     _runtime: tempfile::TempDir,
 }
 
@@ -90,6 +91,7 @@ impl Fixture {
             client,
             surface,
             slot: Slot([0x5a; 400 * 64]),
+            canvas: None,
             _runtime: dir,
         }
     }
@@ -120,14 +122,20 @@ impl Fixture {
         let state = &mut self.session.state;
         let output = state.space.outputs().next().unwrap().clone();
         let size = output.current_mode().unwrap().size;
-        state
-            .draw_scanout(
+        let id = state
+            .heads
+            .iter()
+            .find(|head| head.output == output)
+            .unwrap()
+            .id;
+        super::slot::Slot::new(&mut slot.0, size.w, size.h, 400)
+            .unwrap()
+            .draw(
+                state,
                 &mut self.session.renderer,
+                id,
                 &output,
-                &mut slot.0,
-                size.w,
-                size.h,
-                400,
+                &mut self.canvas,
             )
             .unwrap();
         assert!(

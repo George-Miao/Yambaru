@@ -369,6 +369,23 @@ frame reached scanout. If Yambaru returns to the default mode,
 `presentation` if the first desktop frame failed. The offline profile
 check cannot tell which timings a monitor accepts.
 
+### Display rotation
+
+Set `rotation` per connector before login. Use `0` (the default), `90`,
+`180` or `270` degrees counterclockwise. For example, if you mounted a
+landscape panel with its top edge on the right:
+
+```toml
+[outputs."DP-1"]
+rotation = 90
+scale = 1.5
+```
+
+Keep the physical width and height in `timing`. A 1920x1080 panel in this
+example has a 720x1280 logical desktop and produces upright 1080x1920
+screenshots. `yam snapshot` reports the physical timing and `rotation`
+separately. Changing rotation requires a new login.
+
 ## Optional clipboard manager
 
 By default, apps need keyboard focus to read or replace the clipboard

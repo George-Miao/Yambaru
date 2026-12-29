@@ -132,7 +132,9 @@ impl Head {
     }
 
     fn scene(&mut self, capture: bool) -> Scene {
-        let size = self.output.current_mode().unwrap().size;
+        let size = crate::session::render::upright_mode(&self.output)
+            .unwrap()
+            .size;
         Scene {
             scale: self.output.current_scale().fractional_scale(),
             clip: Rectangle::from_size(size),

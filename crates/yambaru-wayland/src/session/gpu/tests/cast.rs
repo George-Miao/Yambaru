@@ -8,7 +8,8 @@ use yambaru_kms::SignalPolicy;
 
 use super::{Session, TestInput, attach, export, pixel, wait, workspace};
 use crate::session::cast::tests::Portal;
-use crate::{GraphicsConfig, OutputConfig};
+use crate::session::native::slot::Slot;
+use crate::{GraphicsConfig, OutputConfig, OutputRotation};
 
 const BLACK: [u8; 4] = [0, 0, 0, 255];
 const STAMP: Duration = Duration::new(19, 197_835_421);
@@ -85,6 +86,58 @@ fn cast_needs_its_own_indicator_flip_and_does_not_consume_the_cli_export() {
         assert!(pixels.iter().all(|pixel| *pixel == BLACK));
         assert!(session.flip(cover, Duration::from_secs(21), 5));
         assert_eq!(portal.pixel(520, 280), BLACK);
+    });
+}
+
+#[test]
+#[ignore = "requires isolated Lavapipe"]
+fn rotated_output_preserves_portrait_cursor_and_capture_but_scans_out_landscape() {
+    workspace::render_desktop(async |session| {
+        session.input(TestInput::RemoveOutput(0));
+        let mode = smithay::output::Mode {
+            size: (640, 480).into(),
+            refresh: 60_000,
+        };
+        let config = OutputConfig {
+            rotation: OutputRotation::new(90).unwrap(),
+            ..Default::default()
+        };
+        let head = session
+            .state
+            .map_scanout(0, "software", "Portrait", mode, config)
+            .unwrap();
+        session.add_gpu_output(0, head.clone()).unwrap();
+        session.input(TestInput::Motion(400., 580., 1));
+        workspace::settle(session).await;
+        let mut portal = Portal::new(session);
+        portal.start(session, 0, true);
+        portal.capture(session);
+        let fresh = wait(session, 0).await;
+        let cursor = pixel(session, 0, 400, 580);
+        assert!(cursor[0] > 235);
+        let mut raw = vec![0x55; 2592 * 480];
+        let frame = session.gpu_frame(0).unwrap();
+        Slot::new(&mut raw, 640, 480, 2592)
+            .unwrap()
+            .resolve(frame, yambaru_kms::Encoding::Sdr, head.current_transform())
+            .unwrap();
+        let offset = 79 * 2592 + 580 * 4;
+        assert_eq!(raw[offset..offset + 4], cursor);
+        assert!(
+            raw.as_chunks::<2592>()
+                .0
+                .iter()
+                .all(|row| row[2560..] == [0x55; 32])
+        );
+        assert!(session.flip(fresh, STAMP, 3));
+        receive(session, &mut portal).await;
+        // The SDR export maps the same 203-nit cursor to code 245, not the
+        // display's full-scale white.
+        let capture = portal.pixel(400, 580);
+        assert!(capture[..3].iter().all(|v| v.abs_diff(245) <= 1));
+        assert_eq!(capture[3], 255);
+        assert_eq!(portal.pixel(479, 639), BLACK);
+        assert_eq!(session.workspace_gpu_damage(0), Some([0, 0, 480, 640]));
     });
 }
 

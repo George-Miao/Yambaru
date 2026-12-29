@@ -44,6 +44,18 @@ let
     mode = optional (enum [ "sdr" ]) "Output signal policy. The desktop supports SDR only.";
     white_nits = optional (between 1 9090) "Reference white in nits.";
     scale = optional scale "Logical scale from 1 to 3 in steps of 1/120.";
+    rotation =
+      optional
+        (addCheck types.int (
+          n:
+          builtins.elem n [
+            0
+            90
+            180
+            270
+          ]
+        ))
+        "Counterclockwise desktop rotation in degrees: 0, 90, 180 or 270. Does not swap the configured timing.";
     timing = optional (table {
       width = mkOption {
         type = between 1 65535;

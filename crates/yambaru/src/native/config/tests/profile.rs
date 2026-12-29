@@ -61,6 +61,29 @@ fn output_timing_is_desktop_only_and_requires_an_exact_progressive_request() {
 }
 
 #[test]
+fn desktop_rotations_are_exact_quarter_turns_and_combine_with_scaling() {
+    for angle in [0, 90, 180, 270] {
+        let text = format!("version=1\n[outputs.Panel]\nrotation={angle}\nscale=1.5");
+        let error = parse(text.as_bytes(), Policy::Native).err().unwrap();
+        assert!(
+            error.to_string().contains("rotation requires --desktop"),
+            "{error}"
+        );
+        let profile = parse(text.as_bytes(), Policy::DesktopLogin).unwrap();
+        let panel = profile.graphics.outputs["Panel"];
+        assert_eq!(panel.rotation.degrees(), angle);
+        assert_eq!(panel.scale.units(), 180);
+    }
+    for value in ["360", "-90", "45", "90.0", "'90'", "false"] {
+        let text = format!("version=1\noutputs.Panel.rotation={value}");
+        assert!(
+            parse(text.as_bytes(), Policy::DesktopLogin).is_err(),
+            "{value}"
+        );
+    }
+}
+
+#[test]
 fn explicit_scale_requires_desktop_even_at_one_and_never_snaps_to_a_nearby_step() {
     let error = parse(b"version=1\noutputs.DP-1.scale=1", Policy::Native)
         .err()

@@ -14,8 +14,8 @@ use yambaru_render::effects::{Program, WindowProgram};
 use yambaru_wayland::keyboard::{self, Action, Key, Memory, Modifiers, Trigger};
 use yambaru_wayland::native::{Config, MouseProfile, Profile};
 use yambaru_wayland::{
-    AppearanceRules, Background, GraphicsConfig, InitialPlacement, OutputConfig, PlacementRules,
-    SceneProfile, Style, Timing, WindowConfig,
+    AppearanceRules, Background, GraphicsConfig, InitialPlacement, OutputConfig, OutputRotation,
+    PlacementRules, SceneProfile, Style, Timing, WindowConfig,
 };
 
 mod include;
@@ -409,6 +409,7 @@ struct Output {
 
     white_nits: Option<u16>,
     scale: Option<f64>,
+    rotation: Option<u16>,
     timing: Option<OutputTiming>,
 }
 
@@ -445,6 +446,12 @@ impl Output {
             ),
         };
         let default = OutputConfig::default();
+        let rotation = match self.rotation {
+            None => default.rotation,
+            Some(_) if !desktop => return Err(invalid("output rotation requires --desktop")),
+            Some(degrees) => OutputRotation::new(degrees)
+                .ok_or_else(|| invalid("expected rotation of 0, 90, 180 or 270 degrees"))?,
+        };
         let scale = match self.scale {
             None => default.scale,
             Some(_) if !desktop => return Err(invalid("output scale requires --desktop")),
@@ -473,6 +480,7 @@ impl Output {
         Ok(OutputConfig {
             mode,
             timing,
+            rotation,
             white_nits,
             scale,
         })

@@ -55,6 +55,7 @@ def login(connector):
     settings = (RUNTIME / "output.toml").read_text()
     assert connector in settings
     settings += f'''
+rotation = 270
 [[keyboard.extra_bindings]]
 code = {e.KEY_I}
 modifiers = ["super", "shift"]
@@ -515,7 +516,7 @@ if __name__ == "__main__":
         reader()
     elif len(sys.argv) == 1 and os.getuid() == os.geteuid() == 0:
         with devices(keys=KEYS) as (keyboard, _), open_pad() as pad:
-            start(export=False)
+            start(export=False, rotation=270)
             check_environment()
             with stream("desktop", "--watch") as watch, stream("waybar") as bar:
                 exercise(keyboard, pad, Status(watch, bar))

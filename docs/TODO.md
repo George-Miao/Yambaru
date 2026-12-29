@@ -4,9 +4,7 @@ Use the [delivery map](#delivery-map) to find a stage. Each checklist has expand
 
 See [AGENTS.md](../AGENTS.md) for ownership and review, and the README for the [target demo](../README.md#target-demo), [runtime contracts](../README.md#architecture) and [test fixtures](../README.md#test-pipeline).
 
-**In progress: S07.3.** Support startup rotation per connector. Keep the physical timing, logical layout, pointer, lock surface and upright screenshots in agreement across VT return and hotplug.
-
-**Next: S04.3 and S07.3.** Accept opt-in HDR in the desktop, with per-output verification and independent SDR capture. Leave physical HDR qualification open and skip the RX 6900 XT.
+**In progress: S04.3 and S07.3.** Integrate opt-in HDR in the desktop, including verified SDR fallback, mixed outputs, private SDR capture and lock recovery. Leave physical HDR qualification open and skip the RX 6900 XT.
 
 ## Delivery map
 
@@ -383,6 +381,10 @@ With no manager configured, `yambaru-apps-vm` waited for Firefox to confirm the 
 **S07.3** Fullscreen hides ordinary top panels and idle labels on the controlling output. Overlay notifications and panels with exclusive keyboard access remain available. The headless checks cover a resize on another output and a fullscreen window with no drawable pixels. `yambaru-color` checks that a hidden panel's new buffer is presented only after a successful restore, even if the first display update fails. In `yambaru-shell-vm`, the pointer switches from Waybar to foot in fullscreen and back to the same panel on restore. A mako notification on Overlay stays clickable.
 
 [Display timing](../README.md#display-timing) is a startup setting, not a live mode switch. In `yambaru-session-vm` the generated 60001 mHz request fell back to 60000 mHz. A 1920x1080 mode at 60 Hz survived a rejected reload, unplug and VT return. The same terminal retained focus and its output capture was 1920x1080. KMS tests covered rejected submissions, fallback failure and device loss. The native input, desktop, lock, multihead and export guests passed. Check the Framework panel separately.
+
+[Display rotation](../README.md#display-rotation) uses counterclockwise quarter turns at startup. On private outputs, all three rotations kept the client under the pointer and its screenshot upright at 150%. The lock cover cleared the full physical frame without writing to row padding. The Vulkan check confirmed the portal cursor at the upright position and the physical cursor at its rotated position.
+
+In `yambaru-session-vm`, a rotated 1920x1080 output at 150% reported 720x1280 logical pixels and saved a 1080x1920 PNG. A client verified the physical timing and transform. A rejected rotation reload, hotplug and VT return preserved terminal focus and the pointer reached the new bottom right. `yambaru-lock-vm` exercised the opposite quarter turn through lock, standby and authenticated unlock.
 
 [Locked display standby](../README.md#locked-display-standby) is opt-in, independent of idle locking and reloadable. In the installed VKMS guests the display controller stopped scanning out without losing its mode or output identity. Keyboard and pointer wake restored the same locker. The desktop, session, multihead and export checks passed. This is display power management, not system suspend.
 

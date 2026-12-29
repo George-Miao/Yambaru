@@ -129,14 +129,8 @@ impl Session {
 
     pub fn resolved(&self, id: usize, encoding: Encoding) -> Option<(Target, &[u8])> {
         let frame = self.gpu_frame(id)?;
-        let size = self
-            .state
-            .heads
-            .iter()
-            .find(|head| head.id == id)?
-            .output
-            .current_mode()?
-            .size;
+        let head = self.state.heads.iter().find(|head| head.id == id)?;
+        let size = super::render::upright_mode(&head.output)?.size;
         assert_eq!(frame.size(), [size.w as u32, size.h as u32]);
         let bytes = match encoding {
             Encoding::Hdr10 => frame.xrgb2101010(),

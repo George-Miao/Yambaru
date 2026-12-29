@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::io;
 
+use smithay::utils::Transform;
 use yambaru_color::Target;
 use yambaru_core::geometry::Scale;
 use yambaru_kms::{SignalPolicy, VideoMode};
@@ -8,12 +9,33 @@ use yambaru_render::effects::{Program, WindowProgram};
 
 use super::{AppearanceRules, Background, SceneProfile, Session, State};
 
+/// Counterclockwise rotation of desktop pixels in the scanout framebuffer.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct OutputRotation(pub(super) Transform);
+
+impl OutputRotation {
+    pub fn new(degrees: u16) -> Option<Self> {
+        Some(Self(match degrees {
+            0 => Transform::Normal,
+            90 => Transform::_90,
+            180 => Transform::_180,
+            270 => Transform::_270,
+            _ => return None,
+        }))
+    }
+
+    pub fn degrees(self) -> u32 {
+        self.0.degrees()
+    }
+}
+
 /// Display policy is selected once per connector generation, never per window.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct OutputConfig {
     pub mode: SignalPolicy,
     /// Exact advertised timing to try before the connector's normal mode.
     pub timing: Option<VideoMode>,
+    pub rotation: OutputRotation,
     pub white_nits: u16,
     /// Physical pixels per logical pixel. Only the desktop permits a value
     /// other than 1×.
@@ -36,6 +58,7 @@ impl Default for OutputConfig {
         Self {
             mode: SignalPolicy::Sdr,
             timing: None,
+            rotation: OutputRotation::default(),
             white_nits: Target::SDR.white(),
             scale: Scale::new(120).unwrap(),
         }
@@ -141,6 +164,12 @@ impl Session {
                 return Err(io::Error::new(
                     io::ErrorKind::Unsupported,
                     "output timing requires the native desktop",
+                ));
+            }
+            if !desktop && output.rotation != OutputRotation::default() {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "output rotation requires the native desktop",
                 ));
             }
             if !desktop && output.scale.units() != 120 {

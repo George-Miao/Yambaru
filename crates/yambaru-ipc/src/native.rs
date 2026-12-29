@@ -99,6 +99,10 @@ pub struct Output {
     /// Only present when an explicit startup timing fell back to the default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timing_fallback: Option<TimingFallback>,
+    /// Desktop pixel rotation in counterclockwise degrees. Width and height
+    /// always refer to the physical timing, including for portrait outputs.
+    #[serde(default)]
+    pub rotation: u32,
     pub scale: f64,
     pub signal: Signal,
 

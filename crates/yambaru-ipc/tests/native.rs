@@ -86,6 +86,7 @@ fn output(generation: u64) -> Output {
         height: 720,
         refresh_mhz: 60_000,
         timing_fallback: None,
+        rotation: 0,
         scale: 1.0,
         signal: SDR,
         presented_frame: None,
@@ -130,8 +131,11 @@ fn explicit_queries_sample_local_state_without_publishing_motion_revisions() {
             assert_eq!(before.native.as_deref(), Some(&*state.borrow()));
             // A pre-extension v1 sample passed through both the server and
             // client. Missing reports must stay missing, not become "off".
-            let legacy = serde_json::to_value(&before.native).unwrap();
+            let mut legacy = serde_json::to_value(&before.native).unwrap();
             assert!(legacy["outputs"][0].get("timing_fallback").is_none());
+            legacy["outputs"][0].as_object_mut().unwrap().remove("rotation");
+            let original: Report = serde_json::from_value(legacy.clone()).unwrap();
+            assert_eq!(original.outputs[0].rotation, 0);
             for key in ["initial_placement", "grab_owner", "last_gesture"] {
                 assert!(legacy["seat"].get(key).is_none());
             }
@@ -144,6 +148,7 @@ fn explicit_queries_sample_local_state_without_publishing_motion_revisions() {
             {
                 let mut current = state.borrow_mut();
                 current.outputs[0].presented_frame = Some(8);
+                current.outputs[0].rotation = 90;
                 current.outputs[0].signal = PRESENTED_SDR;
                 current.keyboard = Some(Keyboard {
                     group: 1,

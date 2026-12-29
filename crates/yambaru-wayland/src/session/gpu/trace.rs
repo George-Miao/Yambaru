@@ -100,9 +100,7 @@ impl Pipeline {
         let ms = (now.tv_sec * 1_000 + now.tv_nsec / 1_000_000) as u32;
         for head in &mut self.heads {
             let origin = head.output.current_location().to_f64();
-            let size = head
-                .output
-                .current_mode()
+            let size = crate::session::render::upright_mode(&head.output)
                 .unwrap()
                 .size
                 .to_f64()

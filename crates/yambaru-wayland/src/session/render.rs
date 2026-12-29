@@ -24,6 +24,16 @@ use super::{State, cast, layer};
 
 mod outputs;
 
+/// Scene, pointer overlays and capture use upright pixels. Only wl_output
+/// and the final copy to KMS address the untransformed physical mode.
+pub(super) fn upright_mode(output: &Output) -> Option<Mode> {
+    let mode = output.current_mode()?;
+    Some(Mode {
+        size: output.current_transform().transform_size(mode.size),
+        ..mode
+    })
+}
+
 pub(super) struct DrawnOverlays {
     elements: [Vec<WaylandSurfaceRenderElement<PixmanRenderer>>; 2],
     clip: Rectangle<i32, Physical>,
@@ -165,7 +175,7 @@ impl State {
                 model: "Virtual".into(),
             },
         );
-        let output = self.map_output(id, output, origin, scale, mode);
+        let output = self.map_output(id, output, origin, scale, mode, Transform::Normal);
         if self.native {
             self.rehome_scanouts();
         }
@@ -179,11 +189,12 @@ impl State {
         origin: Point<i32, Logical>,
         scale: f64,
         mode: Mode,
+        transform: Transform,
     ) -> Output {
         self.stop_sharing();
         output.change_current_state(
             Some(mode),
-            None,
+            Some(transform),
             Some(Scale::Fractional(scale)),
             Some(origin),
         );

@@ -9,7 +9,7 @@ mod trackpad;
 pub use session::FrameMetrics;
 pub use session::{
     AppearanceRules, Background, Export, GrabOwner, GraphicsConfig, InitialPlacement, NativeOutput,
-    NativeStatus, OutputConfig, PlacementEffect, PlacementOutput, PlacementRules,
+    NativeStatus, OutputConfig, OutputRotation, PlacementEffect, PlacementOutput, PlacementRules,
     PlacementWorkspace, SceneProfile, Screenshot, Session, Target, TestInput, WindowConfig,
     WorkspaceMode, WorkspaceStatus, keyboard,
 };

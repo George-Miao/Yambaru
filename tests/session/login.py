@@ -90,6 +90,10 @@ def login(connector):
     with open("/run/start-yambaru") as gate:
         assert gate.readline().strip() == connector
     launch(command, env)
+    config.write_text(rule_profile(31, f'output = "{connector}"', connector, scale=1.5, rotation=90))
+    with open("/run/start-yambaru") as gate:
+        assert gate.readline().strip() == connector
+    launch(command, env)
 
 
 def check_environment():
@@ -247,12 +251,13 @@ def rollback(mouse):
     assert scaled_state(31) == active
 
 
-def rule_profile(rate, effect, connector, *, scale=1, refresh=60000):
+def rule_profile(rate, effect, connector, *, scale=1, refresh=60000, rotation=0):
     foot = ["foot", "--app-id=placed"]
     return f'''version = 1
 [outputs."{connector}"]
 timing = {{ width = 1920, height = 1080, refresh_mhz = {refresh} }}
 scale = {scale}
+rotation = {rotation}
 [keyboard]
 repeat_rate_hz = {rate}
 {startup(foot)}
@@ -387,6 +392,42 @@ def placement(keyboard):
     print(diagnostic(offset, "desktop: clean exit"))
 
 
+def portrait(keyboard, mouse):
+    start(export=False, scale=1.5, timing=(1920, 1080, 60000), rotation=90)
+    desktop(None, focused=True)
+    current = snapshot()
+    connector = single_head(current)["connector"]
+    focus = current["seat"]["focus"]
+    other = rule_profile(32, 'workspace = "new"', connector, scale=1.5, rotation=270)
+    reload_rules(other, "rejected: output policy cannot change during a native session")
+    assert snapshot()["keyboard"]["repeat_rate_hz"] == 31
+    lifecycle()
+    desktop(None, focused=True)
+    before = seat()
+    assert before["focus"] == focus
+    for axis in (e.REL_X, e.REL_Y):
+        mouse.write(e.EV_REL, axis, 4000)
+    mouse.syn()
+    x, y = seat(lambda s: s["motions"] > before["motions"])["pointer"]
+    assert 719 < x < 720 and 1279 < y < 1280, (x, y)
+
+    # A separate Wayland client must see the underlying panel timing and
+    # transform, but the rotated and scaled xdg-output logical dimensions.
+    options = pilot()
+    options["env"]["WAYLAND_DEBUG"] = "client"
+    info = run(["wayland-info"], check=True, capture_output=True, text=True, timeout=5, **options)
+    assert re.search(r"wl_output[@#]\d+\.geometry\([^\n]*, 1\)", info.stderr)
+    assert re.search(r"wl_output[@#]\d+\.mode\(\d+, 1920, 1080, 60000\)", info.stderr)
+    assert ".logical_size(720, 1280)" in info.stderr
+    path, visible = capture(keyboard, e.KEY_LEFTSHIFT, (1080, 1920))
+    assert any(high - low > 64 for low, high in visible)
+    path.unlink()
+    print("session: confirmed rotated geometry, pointer and upright capture after hotplug and VT return")
+    offset = LOG.stat().st_size
+    chord(keyboard, e.KEY_F)
+    print(diagnostic(offset, "desktop: clean exit"))
+
+
 def main():
     with devices(keys=KEYS) as (keyboard, mouse), open_pad():
         start(export=False)
@@ -409,6 +450,7 @@ def main():
         chord(keyboard, e.KEY_F)
         print(diagnostic(offset, "desktop: clean exit"))
         placement(keyboard)
+        portrait(keyboard, mouse)
 
 
 if __name__ == "__main__":

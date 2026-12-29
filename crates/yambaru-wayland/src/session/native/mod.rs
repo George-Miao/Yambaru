@@ -12,11 +12,12 @@ use std::{
 use smithay::{
     backend::renderer::pixman::PixmanRenderer,
     output::{Mode, Output, PhysicalProperties, Subpixel},
+    reexports::pixman::Image,
     reexports::wayland_protocols::wp::presentation_time::server::wp_presentation_feedback::Kind,
     wayland::pointer_gestures::PointerGesturesState,
 };
 use yambaru_color::Target as Destination;
-use yambaru_core::geometry::Scale;
+use super::OutputConfig;
 use yambaru_kms::{Display, Encoding, Event, OutputId, SignalFailure, SignalPolicy, SignalState, TimingFallback};
 use yambaru_render::{DrmNode, Frame, Renderer};
 
@@ -26,6 +27,7 @@ use crate::native::{Config, Input, Mouse, Pad, Stats, Switches};
 mod input;
 mod power;
 mod present;
+pub(super) mod slot;
 
 #[cfg(test)]
 mod tests;
@@ -40,6 +42,8 @@ pub struct NativeOutput<'a> {
     pub height: i32,
     pub refresh_mhz: u32,
     pub timing_fallback: Option<TimingFallback>,
+    /// Counterclockwise degrees, independent of the physical mode dimensions.
+    pub rotation: u32,
     pub scale: f64,
     pub signal: SignalState,
     pub white_nits: u16,
@@ -80,6 +84,7 @@ impl NativeStatus<'_> {
             height: screen.mode.height,
             refresh_mhz: screen.mode.refresh_mhz,
             timing_fallback: screen.mode.timing_fallback,
+            rotation: screen.head.current_transform().degrees(),
             scale: screen.head.current_scale().fractional_scale(),
             presented_frame: screen.presented,
             workspace: self.state.workspace_status(screen.mode.id.get() as usize),
@@ -149,6 +154,7 @@ enum Activation {
 struct Screen {
     mode: yambaru_kms::Output,
     head: Output,
+    canvas: Option<Image<'static, 'static>>,
     signal: SignalState,
     white_nits: u16,
     presented: Option<u64>,
@@ -561,7 +567,13 @@ impl Native {
             }
             let frame = self.next_frame;
             let result = self.display.present(id, frame, |bytes, w, h, stride| {
-                state.draw_scanout(renderer, &screen.head, bytes, w, h, stride)
+                slot::Slot::new(bytes, w, h, stride)?.draw(
+                    state,
+                    renderer,
+                    index,
+                    &screen.head,
+                    &mut screen.canvas,
+                )
             });
             if state.submitted(index, id.get(), frame, result)? {
                 screen.dirty = false;
@@ -599,18 +611,11 @@ impl Native {
             frame.target.frame,
             encoding,
             |dst, w, h, stride| {
-                if frame.size() != [w as u32, h as u32] {
-                    return Err(io::Error::other("frame and scanout have different sizes"));
-                }
-                let stride = u32::try_from(stride).map_err(io::Error::other)?;
-                let copied = match encoding {
-                    Encoding::Sdr => frame.copy_xrgb8888(dst, stride),
-                    Encoding::Pq => frame.copy_xrgb2101010(dst, stride),
-                };
-                if !copied.map_err(io::Error::other)? {
-                    return Err(io::Error::other("incomplete frame at scanout"));
-                }
-                Ok(())
+                slot::Slot::new(dst, w, h, stride)?.resolve(
+                    frame,
+                    encoding,
+                    screen.head.current_transform(),
+                )
             },
         )?;
         if accepted {
@@ -729,10 +734,11 @@ impl Native {
             refresh: i32::try_from(mode.refresh_mhz).map_err(io::Error::other)?,
         };
         let id = mode.id.get() as usize;
-        let head = state.map_scanout(id, &mode.driver, &mode.connector, timing, config.scale)?;
+        let head = state.map_scanout(id, &mode.driver, &mode.connector, timing, config)?;
         let screen = Screen {
             mode,
             head,
+            canvas: None,
             signal,
             white_nits: config.white_nits,
             presented: None,
@@ -775,13 +781,13 @@ impl Native {
 }
 
 impl State {
-    fn map_scanout(
+    pub(super) fn map_scanout(
         &mut self,
         id: usize,
         driver: &str,
         connector: &str,
         timing: Mode,
-        scale: Scale,
+        config: OutputConfig,
     ) -> io::Result<Output> {
         let output = Output::new(
             connector.to_owned(),
@@ -794,9 +800,9 @@ impl State {
         );
         // Match Space::output_geometry, including the partial last logical
         // column. Reuse gaps on unplug without moving any surviving output.
-        let scale = f64::from(scale.units()) / 120.;
-        let width = output
-            .current_transform()
+        let scale = f64::from(config.scale.units()) / 120.;
+        let transform = config.rotation.0;
+        let width = transform
             .transform_size(timing.size)
             .to_f64()
             .to_logical(scale)
@@ -815,7 +821,7 @@ impl State {
             };
             x = bounds.loc.x + bounds.size.w;
         }
-        let head = self.map_output(id, output, (x, 0).into(), scale, timing);
+        let head = self.map_output(id, output, (x, 0).into(), scale, timing, transform);
         if self.workspaces.is_some() {
             self.connect_workspace(id, &head, connector)?;
         }

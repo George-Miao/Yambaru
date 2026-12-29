@@ -28,7 +28,7 @@ impl State {
         let Some(head) = self.heads.iter().find(|head| Some(head.id) == layer.output) else {
             return false;
         };
-        let Some(mode) = head.output.current_mode() else {
+        let Some(mode) = super::super::render::upright_mode(&head.output) else {
             return false;
         };
         let screen = Rectangle::from_size(mode.size);

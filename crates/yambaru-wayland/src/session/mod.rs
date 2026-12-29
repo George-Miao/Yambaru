@@ -8,7 +8,7 @@ pub use cast::Screenshot;
 pub use gpu::Export;
 #[cfg(feature = "test-input")]
 pub use gpu::FrameMetrics;
-pub use graphics::{GraphicsConfig, OutputConfig, WindowConfig};
+pub use graphics::{GraphicsConfig, OutputConfig, OutputRotation, WindowConfig};
 use host::Nested;
 pub use native::{NativeOutput, NativeStatus};
 use render::{Head, VirtualOutput};

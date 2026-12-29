@@ -115,8 +115,7 @@ impl State {
         if plan.preview.is_some() || self.workspaces.is_none() {
             return Ok(None);
         }
-        let size = output
-            .current_mode()
+        let size = crate::session::render::upright_mode(output)
             .ok_or_else(|| io::Error::other("missing HUD mode"))?
             .size;
         let canvas = Canvas::record(size.w, size.h);
@@ -165,7 +164,9 @@ impl State {
     ) -> io::Result<Option<Hud>> {
         let scale = output.current_scale().fractional_scale();
         let font = self.workspaces.as_ref().unwrap().labels.font(scale);
-        let size = output.current_mode().expect("picker output").size;
+        let size = crate::session::render::upright_mode(output)
+            .expect("picker output")
+            .size;
         let pad = (6. * scale).round() as i32;
         let height = font.height() + 2 * pad;
         let full = "Drag region   Click window   Enter output";

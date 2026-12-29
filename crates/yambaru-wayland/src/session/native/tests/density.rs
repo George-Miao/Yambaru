@@ -11,7 +11,7 @@ use yambaru_core::geometry::{Point, Rect, Scale, Size};
 use super::{Fixture, HEAD, Session, TestInput, desktop};
 use crate::keyboard::Profile;
 use crate::session::render::VirtualOutput;
-use crate::{GraphicsConfig, OutputConfig};
+use crate::{GraphicsConfig, OutputConfig, OutputRotation};
 
 fn policy(units: u32) -> GraphicsConfig {
     let mut config = GraphicsConfig::default();
@@ -40,9 +40,16 @@ fn connect(session: &mut Session, id: usize, name: &str, size: (i32, i32)) -> Ou
         .copied()
         .unwrap_or_default();
     let head = state
-        .map_scanout(id, "software", name, mode, config.scale)
+        .map_scanout(id, "software", name, mode, config)
         .unwrap();
-    let image = Image::new(FormatCode::X8R8G8B8, size.0 as usize, size.1 as usize, true).unwrap();
+    let pixels = crate::session::render::upright_mode(&head).unwrap().size;
+    let image = Image::new(
+        FormatCode::X8R8G8B8,
+        pixels.w as usize,
+        pixels.h as usize,
+        true,
+    )
+    .unwrap();
     session.outputs.push(VirtualOutput {
         id,
         head: head.clone(),
@@ -52,12 +59,17 @@ fn connect(session: &mut Session, id: usize, name: &str, size: (i32, i32)) -> Ou
 }
 
 fn scaled() -> Fixture {
+    panel(0)
+}
+
+fn panel(rotation: u16) -> Fixture {
     Fixture::with_session(|listener| {
         let mut session = Session::create(listener, "seat0", || {}).unwrap();
         session.state.enable_desktop().unwrap();
         session.state.pointer_inside = false;
         session.state.keyboard_active = false;
         let mut config = policy(180);
+        config.outputs.get_mut("Panel").unwrap().rotation = OutputRotation::new(rotation).unwrap();
         for (name, units) in [("Wide", 150), ("Dense", 240)] {
             config.outputs.insert(
                 name.into(),
@@ -98,6 +110,98 @@ fn desktop_scale_validation_is_atomic_and_does_not_enable_legacy_scaling() {
             .w,
         64
     );
+}
+
+#[test]
+fn rotated_scanout_preserves_pointer_targets_screenshot_orientation_and_lock_coverage() {
+    for angle in [90, 180, 270] {
+        let mut f = panel(angle);
+        let (w, h) = if angle == 180 { (95, 63) } else { (63, 95) };
+        let head = f.session.outputs[0].head.clone();
+        let bounds = f.session.state.space.output_geometry(&head).unwrap();
+        assert_eq!(
+            (bounds.size.w, bounds.size.h),
+            if angle == 180 { (64, 42) } else { (42, 64) }
+        );
+        let right = connect(&mut f.session, 1, "Other", (80, 60));
+        assert_eq!(right.current_location().x, bounds.size.w);
+        f.session.input(TestInput::RemoveOutput(1));
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(&[12, 36, 211, 255].repeat(64 * 64)).unwrap();
+        f.client.attach_buffer(&f.queue.handle(), &f.surface, &file);
+        f.dispatch();
+        let output = f.session.workspace_output(HEAD).unwrap();
+        let target = f
+            .session
+            .workspace_scene()
+            .unwrap()
+            .views(output)
+            .next()
+            .unwrap()
+            .target;
+        let top = if angle == 180 { 14 } else { 36 };
+        f.session
+            .workspace_float(
+                target.placement,
+                Some(Rect {
+                    origin: Point { x: 6, y: top },
+                    size: Size::new(18, 20).unwrap(),
+                }),
+            )
+            .unwrap();
+        f.session.state.update_workspaces().unwrap();
+        f.session.present_workspaces().unwrap();
+        f.session.state.enter_scanout();
+        f.session
+            .install_keyboard(Profile::desktop().prepare().unwrap());
+        f.draw();
+        let y = top + 14;
+        assert_eq!(
+            f.session.state.workspace_target_at((12., y as f64).into()),
+            Some(target)
+        );
+        assert_eq!(
+            f.session.state.workspace_target_at((34., y as f64).into()),
+            None
+        );
+
+        for (index, code) in [125, 42, 25, 25, 42, 125].into_iter().enumerate() {
+            f.session
+                .input(TestInput::Key(code, index < 3, index as u32 + 1));
+        }
+        let (receipt, image) = desktop::render_screenshot(&mut f, 1);
+        assert_eq!((image.width, image.height), (w, h));
+        let sy = (y * 3 / 2) as usize;
+        let upright = (sy * w as usize + 18) * 4;
+        assert_eq!(image.bgra[upright..upright + 3], [12, 36, 211]);
+        let (x, y) = match angle {
+            90 => (sy, 62 - 18),
+            180 => (94 - 18, 62 - sy),
+            270 => (94 - sy, 18),
+            _ => unreachable!(),
+        };
+        let byte = y * 400 + x * 4;
+        assert_eq!(f.slot.0[byte..byte + 3], [12, 36, 211]);
+        assert!(f.session.finish_screenshot(receipt));
+
+        assert!(f.session.request_lock());
+        f.submit(1, 3);
+        let (scanout, spare) = f.slot.0.split_at(63 * 400);
+        for row in scanout.as_chunks::<400>().0 {
+            assert!(
+                row[..95 * 4]
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .all(|px| px[..3] == [0; 3])
+            );
+            assert_eq!(row[95 * 4..], [0x5a; 20]);
+        }
+        assert_eq!(spare, [0x5a; 400]);
+        assert!(!f.session.lock_covered());
+        assert!(f.session.state.flipped(1, 3, super::ms(40)));
+        assert!(f.session.lock_covered());
+    }
 }
 
 #[test]

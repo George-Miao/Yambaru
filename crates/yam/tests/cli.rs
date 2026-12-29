@@ -156,6 +156,7 @@ fn snapshot_exposes_the_current_native_sample_at_the_top_level() {
             height: 720,
             refresh_mhz: 60_000,
             timing_fallback: Some(TimingFallback::Presentation),
+            rotation: 270,
             scale: 1.0,
             signal: Signal {
                 requested: SignalPolicy::Hdr,
@@ -259,6 +260,7 @@ fn snapshot_exposes_the_current_native_sample_at_the_top_level() {
     assert_eq!(outputs[0]["generation"], 2);
     assert_eq!(outputs[0]["presented_frame"], 9);
     assert_eq!(outputs[0]["timing_fallback"], "presentation");
+    assert_eq!(outputs[0]["rotation"], 270);
     assert!(outputs[0].get("workspace").is_none());
     assert_eq!(
         outputs[0]["signal"],

@@ -143,6 +143,7 @@ let
       DP-2 = {
         mode = "sdr";
         scale = 121.0 / 120;
+        rotation = 270;
       };
     };
     keyboard.repeat_delay_ms = 325;
@@ -553,6 +554,9 @@ in
     assert rejected { include = [ " " ]; };
     assert rejected { outputs.DP-1.mode = "hdr"; };
     assert rejected { outputs.DP-1.scale = 1.001; };
+    assert rejected { outputs.DP-1.rotation = 45; };
+    assert rejected { outputs.DP-1.rotation = 90.0; };
+    assert rejected { outputs.DP-1.rotation = "90"; };
     assert rejected {
       outputs.DP-1.timing = {
         width = 1280;
@@ -829,6 +833,7 @@ in
       assert profile["outputs"]["Virtual-1"]["scale"] == 1.5
       assert profile["outputs"]["Virtual-1"]["timing"] == {"width": 1280, "height": 720, "refresh_mhz": 60001}
       assert abs(profile["outputs"]["DP-2"]["scale"] - 121 / 120) <= math.ulp(121 / 120)
+      assert profile["outputs"]["DP-2"]["rotation"] == 270
       assert profile["keyboard"] == {"repeat_delay_ms": 325}
       assert profile["scene"]["window"] == {"radius": 8}
       lock = tomllib.loads(Path("${lockProfile}").read_text())
