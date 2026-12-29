@@ -2,7 +2,9 @@ use std::fmt;
 use std::ops::Range;
 
 use super::resize::{Divider, Edit};
-use super::{Center, Expansion, Insets, Layer, Layout, Limits, Mode, Plan, Preset, Slot, Width};
+use super::{
+    Center, Expansion, Insets, Layer, Layout, Limits, Mode, Plan, Preset, Ratio, Slot, Width,
+};
 use crate::WindowId;
 use crate::geometry::{Point, Rect, Size};
 
@@ -110,6 +112,7 @@ impl Grid {
         &mut self,
         layout: &Layout,
         width: u32,
+        height: Option<u32>,
         tiled: impl Fn(WindowId) -> Option<Limits>,
         edit: Edit,
     ) -> Result<(), CoordinateOverflow> {
@@ -119,7 +122,11 @@ impl Grid {
             if rows.is_empty() {
                 continue;
             }
-            let (min, max) = widths(&self.rows[rows.clone()]);
+            let group = &mut self.rows[rows.clone()];
+            if let (Some(height), Some((id, ratio))) = (height, column.height) {
+                request_height(group, id, ratio, height, layout.gaps.inner);
+            }
+            let (min, max) = widths(group);
             let requested = match edit {
                 Edit::Column {
                     window,
@@ -459,7 +466,7 @@ impl Layout {
         let width = view.size.width();
         let focus = match self.mode {
             Mode::Scroll => {
-                grid.strip(self, width, tiled, edit)?;
+                grid.strip(self, width, Some(view.size.height()), tiled, edit)?;
                 self.strip.focus
             }
             Mode::Master => {
@@ -579,7 +586,7 @@ impl Layout {
         let tiled = |id| self.tiled(id).then(|| self.tiles[&id].placement.limits);
         let view = self.viewport(self.work(output)?, tiled).ok()?;
         let mut grid = Grid::default();
-        grid.strip(self, view.size.width(), tiled, Edit::Current)
+        grid.strip(self, view.size.width(), None, tiled, Edit::Current)
             .ok()?;
         if grid.bands.is_empty() {
             return None;
@@ -588,6 +595,46 @@ impl Layout {
         let movement = offset(Some(delta)).ok()?.0 - offset(None).ok()?.0;
         movement.try_into().ok()
     }
+}
+
+fn spacing(count: u32, extent: u32, inner: u32, minimum: u32) -> (u32, u32) {
+    let gap = inner.min(extent.saturating_sub(minimum) / (count - 1).max(1));
+    (gap, extent - (count - 1) * gap)
+}
+
+/// Fix the requested row only for this projection. Leave a feasible
+/// budget for the remaining rows, including when every sibling is capped.
+fn request_height(rows: &mut [Row], id: WindowId, ratio: Ratio, height: u32, inner: u32) {
+    let count = u32::try_from(rows.len()).unwrap_or(u32::MAX);
+    if count < 2 {
+        return;
+    }
+    let mut requested = None;
+    let (mut other_min, mut other_max) = (0_u32, 0_u32);
+    for row in rows {
+        if row.id == id {
+            requested = Some(&mut row.limits);
+        } else {
+            other_min = other_min.saturating_add(row.limits.min.height());
+            other_max = other_max.saturating_add(row.limits.max.height());
+        }
+    }
+    let Some(limits) = requested else { return };
+    let minimum = limits.min.height().saturating_add(other_min);
+    if minimum > height {
+        // Defer to the normal focused clipping policy for impossible minima.
+        return;
+    }
+    let (_, budget) = spacing(count, height, inner, minimum);
+    let max = limits.max.height().min(budget - other_min);
+    let min = limits
+        .min
+        .height()
+        .max(budget.saturating_sub(other_max))
+        .min(max);
+    let fixed = ratio.of(budget).clamp(min, max);
+    limits.min = Size::new(limits.min.width(), fixed).unwrap();
+    limits.max = Size::new(limits.max.width(), fixed).unwrap();
 }
 
 /// Divide one nonempty axis. Give up gaps before minima. If even the
@@ -601,8 +648,7 @@ fn spans(
 ) -> (u32, impl Iterator<Item = u32>) {
     let count = u32::try_from(len).unwrap_or(u32::MAX);
     let minimum = (0..len).fold(0_u32, |sum, i| sum.saturating_add(limits(i).0));
-    let gap = inner.min(extent.saturating_sub(minimum) / (count - 1).max(1));
-    let budget = extent - (count - 1) * gap;
+    let (gap, budget) = spacing(count, extent, inner, minimum);
     let bounds = move |i| {
         let (min, max) = limits(i);
         (if minimum <= extent { min } else { 0 }, max)

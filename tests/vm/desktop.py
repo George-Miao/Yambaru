@@ -505,13 +505,30 @@ def column_roundtrip(pair, keyboard, head, epoch, owner):
     _, _, spaces, _ = inventory(head)
     home, = [w for w in spaces if w["placements"]]
     peer, = [p["window"] for p in home["placements"] if p["window"] != owner]
-    width, height = head["width"] // 2, head["height"]
-    for code, rows in ((e.KEY_LEFTBRACE, 2), (e.KEY_RIGHTBRACE, 1)):
+    width, height = head["width"], head["height"]
+    half, wide = width // 2, width * 2 // 3
+    row, tall, short = height // 2, height * 2 // 3, height // 3
+    cycle_height = (e.KEY_LEFTSHIFT, e.KEY_R)
+    for codes, column, top, bottom in (
+        ((e.KEY_LEFTBRACE,), half, row, row),
+        ((e.KEY_R,), wide, row, row),
+        (cycle_height, wide, height - tall, tall),
+        ((e.KEY_W,), width, height - tall, tall),
+        ((e.KEY_W,), wide, height - tall, tall),
+        (cycle_height, wide, height - short, short),
+        (cycle_height, wide, height - row, row),
+        (cycle_height, wide, height - tall, tall),
+        ((e.KEY_LEFTCTRL, e.KEY_R), wide, row, row),
+        ((e.KEY_R,), width // 3, row, row),
+        ((e.KEY_R,), half, row, row),
+        ((e.KEY_RIGHTBRACE,), half, height, height),
+    ):
         pair.events.clear()
-        chord(keyboard, code)
+        chord(keyboard, *codes)
         commits = window_frames(pair, False, False, "A", "B")
-        for commit in commits.values():
-            assert (commit["width"], commit["height"]) == (width, height // rows), commit
+        for client, expected in (("A", top), ("B", bottom)):
+            commit = commits[client]
+            assert (commit["width"], commit["height"]) == (column, expected), (codes, commit)
         shown = idle_head(head["presented_frame"], focused=True)
         assert shown["generation"] == head["generation"] and shown["workspace"] == head["workspace"]
         current, _, spaces, controller = inventory(shown)
@@ -525,8 +542,9 @@ def column_roundtrip(pair, keyboard, head, epoch, owner):
             pair.wait("key", client="B", key=e.KEY_A, pressed=down)
         pair.sync()
         assert not pair.all("keyboard_leave")
-        assert not any(ev["key"] == code for ev in pair.all("key"))
+        assert not any(ev["key"] == codes[-1] for ev in pair.all("key"))
         head = shown
+    print("desktop: column presets cycled, fit without expansion and restored automatic rows")
     print("desktop: stacked and separated both tiles without moving focus or home")
     return head
 

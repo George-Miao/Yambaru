@@ -420,6 +420,46 @@ let
   leftSymbol = extraKey stackLeft.action { symbol = "bracketleft"; };
   rightCode = extraKey unstack.action { code = 27; };
   rightSymbol = extraKey unstack.action { symbol = "bracketright"; };
+  cycleWidth = {
+    code = 19;
+    modifiers = [ "alt" ];
+    action = "cycle-width";
+    cooldown_ms = 150;
+  };
+  toggleFit = {
+    symbol = "w";
+    modifiers = [ "alt" ];
+    action = "toggle-fit";
+    trigger = "press";
+  };
+  cycleHeight = {
+    symbol = "r";
+    modifiers = [
+      "alt"
+      "shift"
+    ];
+    action = "cycle-height";
+  };
+  resetHeight = {
+    code = 19;
+    modifiers = [
+      "alt"
+      "ctrl"
+    ];
+    action = "reset-height";
+  };
+  sizing = file {
+    keyboard.extra_bindings = [
+      cycleWidth
+      toggleFit
+      cycleHeight
+      resetHeight
+    ];
+  };
+  rCode = extraKey cycleWidth.action { code = 19; };
+  rSymbol = extraKey cycleWidth.action { symbol = "r"; };
+  wCode = extraKey toggleFit.action { code = 17; };
+  wSymbol = extraKey toggleFit.action { symbol = "w"; };
   superG = [
     {
       code = 34;
@@ -537,6 +577,10 @@ let
     monocle
     stackLeft
     unstack
+    cycleWidth
+    toggleFit
+    cycleHeight
+    resetHeight
     minimize
     restore
     stash
@@ -976,6 +1020,10 @@ in
               monocle
               stackLeft
               unstack
+              cycleWidth
+              toggleFit
+              cycleHeight
+              resetHeight
               simulated
               alwaysOnTop
               sticky
@@ -1104,6 +1152,10 @@ in
           {"code": 50, "modifiers": ["super", "ctrl"], "action": "toggle-monocle", "cooldown_ms": 125},
           {"code": 26, "modifiers": ["super", "ctrl"], "action": "stack-left", "cooldown_ms": 150},
           {"symbol": "bracketright", "modifiers": ["super", "ctrl"], "action": "unstack", "trigger": "press"},
+          {"code": 19, "modifiers": ["alt"], "action": "cycle-width", "cooldown_ms": 150},
+          {"symbol": "w", "modifiers": ["alt"], "action": "toggle-fit", "trigger": "press"},
+          {"symbol": "r", "modifiers": ["alt", "shift"], "action": "cycle-height"},
+          {"code": 19, "modifiers": ["alt", "ctrl"], "action": "reset-height"},
           {"code": 49, "modifiers": ["super", "ctrl"], "action": "minimize", "cooldown_ms": 150},
           {"code": 49, "modifiers": ["super", "ctrl", "shift"], "action": "restore-minimized", "trigger": "press", "cooldown_ms": 200},
           {"code": 13, "modifiers": ["super", "shift"], "action": "stash", "cooldown_ms": 200},
@@ -1209,6 +1261,7 @@ in
            "name": "Notes_1.x-y", "command": ["foot", "--app-id=notes"]},
       ]
       run([*check, notes_path], env={}, timeout=10, check=True)
+      run([*check, "${sizing}"], env={}, timeout=10, check=True)
       alias_path = config.with_name("alias.toml")
       alias_path.symlink_to("${inheritedNotes alias}")
       conflict_path = config.with_name("conflict.toml")
@@ -1230,6 +1283,10 @@ in
           ("${leftSymbol superCtrl}", "${leftSymbol [ "super" ]}"),
           ("${rightCode superCtrl}", "${rightCode [ "super" ]}"),
           ("${rightSymbol superCtrl}", "${rightSymbol [ "super" ]}"),
+          ("${rCode [ "alt" ]}", "${rCode [ "super" ]}", "${rCode superShift}", "${rCode superCtrl}"),
+          ("${rSymbol [ "alt" ]}", "${rSymbol [ "super" ]}", "${rSymbol superShift}", "${rSymbol superCtrl}"),
+          ("${wCode [ "alt" ]}", "${wCode [ "super" ]}"),
+          ("${wSymbol [ "alt" ]}", "${wSymbol [ "super" ]}"),
           ("${minusCode [ "alt" ]}", "${minusCode [ "super" ]}", "${minusCode superShift}", "${minusCode superCtrl}"),
           ("${minusSymbol [ "alt" ]}", "${minusSymbol [ "super" ]}", "${minusSymbol superShift}", "${minusSymbol superCtrl}"),
           ("${commaKey fullscreen "gb"}", "${commaKey fullscreen "fr"}"),

@@ -38,6 +38,10 @@ impl Action {
                 | Self::MoveToNextWorkspace
                 | Self::StackLeft
                 | Self::Unstack
+                | Self::CycleWidth
+                | Self::ToggleFit
+                | Self::CycleHeight
+                | Self::ResetHeight
                 | Self::ToggleFloating
                 | Self::ToggleAlwaysOnTop
                 | Self::ToggleSticky

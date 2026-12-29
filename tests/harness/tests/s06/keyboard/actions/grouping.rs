@@ -1,11 +1,21 @@
 use super::expansion::steady;
 use super::{
-    A, Event, GREEN, Key, Motion, PAGE_DOWN, PAGE_UP, RED, SPACE, SUPER, Surface, desktop, keys,
-    pair, pixel, reset, resize_pair, tap, window,
+    A, Client, Event, GREEN, Key, Motion, PAGE_DOWN, PAGE_UP, Path, RED, SPACE, SUPER, Server,
+    Surface, desktop, keys, pair, pixel, reset, resize_pair, tap, window,
 };
 
-const LEFT_BRACE: u32 = 26;
+pub(super) const LEFT_BRACE: u32 = 26;
 const RIGHT_BRACE: u32 = 27;
+
+pub(super) fn columns(runtime: &Path, server: &Server) -> (Client, Client) {
+    let mut left = window(runtime, server, 0, "Left", RED);
+    let mut right = window(runtime, server, 0, "Right", GREEN);
+    right.expect(Event::KeyboardFocus(true));
+    reset(&mut left);
+    reset(&mut right);
+    server.input(Motion(800., 240., 1));
+    (left, right)
+}
 
 #[test]
 #[ignore = "requires the opt-in headless desktop session"]
@@ -13,12 +23,7 @@ fn group_survives_layout_and_workspace_switches() {
     desktop(
         "keyboard::actions::grouping::group_survives_layout_and_workspace_switches",
         |runtime, server| {
-            let mut left = window(runtime, server, 0, "Left", RED);
-            let mut right = window(runtime, server, 0, "Right", GREEN);
-            right.expect(Event::KeyboardFocus(true));
-            reset(&mut left);
-            reset(&mut right);
-            server.input(Motion(800., 240., 1));
+            let (mut left, mut right) = columns(runtime, server);
             let colors = || {
                 server.call(|s| {
                     let edges = [(319, 239), (319, 240), (320, 239), (320, 240)];

@@ -107,6 +107,25 @@ fn extra_bindings_extend_only_the_selected_desktop_shortcuts() {
         action = "unstack"
 
         [[keyboard.extra_bindings]]
+        symbol = "r"
+        action = "cycle-width"
+        cooldown_ms = 100
+
+        [[keyboard.extra_bindings]]
+        code = 17
+        action = "toggle-fit"
+
+        [[keyboard.extra_bindings]]
+        code = 19
+        modifiers = ["super", "ctrl", "shift"]
+        action = "cycle-height"
+
+        [[keyboard.extra_bindings]]
+        symbol = "w"
+        modifiers = ["super", "ctrl"]
+        action = "reset-height"
+
+        [[keyboard.extra_bindings]]
         code = 13
         modifiers = ["super", "ctrl", "shift"]
         action = "stash"
@@ -154,6 +173,10 @@ fn extra_bindings_extend_only_the_selected_desktop_shortcuts() {
         press(Key::Code(50), ctrl, Action::ToggleMonocle, 125),
         press(Key::Code(26), ctrl, Action::StackLeft, 150),
         press(Key::Code(27), ctrl, Action::Unstack, 0),
+        press(symbol("r"), plain, Action::CycleWidth, 100),
+        press(Key::Code(17), plain, Action::ToggleFit, 0),
+        press(Key::Code(19), ctrl_shift, Action::CycleHeight, 0),
+        press(symbol("w"), ctrl, Action::ResetHeight, 0),
         press(Key::Code(13), ctrl_shift, Action::Stash, 200),
         press(symbol("equal"), logo, Action::ToggleScratchpad, 0),
         press(Key::Code(13), ctrl, Action::CycleScratchpad, 100),
@@ -337,6 +360,16 @@ fn extra_bindings_cannot_shadow_a_chord_in_any_layout() {
         // The same two physical keys on German.
         ("", "symbol='udiaeresis'\nmodifiers=['super']"),
         ("", "symbol='plus'\nmodifiers=['super']"),
+        ("", "code=19\nmodifiers=['super']"),
+        ("", "symbol='r'\nmodifiers=['super']"),
+        ("", "code=17\nmodifiers=['super']"),
+        ("", "symbol='w'\nmodifiers=['super']"),
+        // Physical W on US is Z on French AZERTY.
+        ("", "symbol='z'\nmodifiers=['super']"),
+        ("", "code=19\nmodifiers=['super','shift']"),
+        ("", "symbol='r'\nmodifiers=['shift','super']"),
+        ("", "code=19\nmodifiers=['super','ctrl']"),
+        ("", "symbol='r'\nmodifiers=['ctrl','super']"),
         ("", "symbol='m'\nmodifiers=['super']"),
         ("", "code=50\nmodifiers=['super','shift']"),
         ("", "code=35\nmodifiers=['super']"),
@@ -406,6 +439,10 @@ fn native_rejects_desktop_commands_but_keeps_layout_switching() {
         "'toggle-monocle'",
         "'stack-left'",
         "'unstack'",
+        "'cycle-width'",
+        "'toggle-fit'",
+        "'cycle-height'",
+        "'reset-height'",
         "'toggle-presentation'",
         "'toggle-floating'",
         "'toggle-always-on-top'",
@@ -440,6 +477,10 @@ fn desktop_press_actions_reject_release_and_repeat() {
         "toggle-monocle",
         "stack-left",
         "unstack",
+        "cycle-width",
+        "toggle-fit",
+        "cycle-height",
+        "reset-height",
         "toggle-presentation",
         "toggle-floating",
         "toggle-always-on-top",

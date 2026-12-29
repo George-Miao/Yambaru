@@ -1,6 +1,8 @@
 use super::*;
 use crate::geometry::{Point, Scale};
 
+mod heights;
+
 const A: WindowId = WindowId::new(1, 1, 1);
 const B: WindowId = WindowId::new(1, 2, 1);
 const C: WindowId = WindowId::new(1, 3, 1);
@@ -89,6 +91,44 @@ fn split_expel_and_fit_recover_each_members_preset() {
     assert_eq!(
         slot(&state.solve(output).unwrap(), B).rect.size.width(),
         300
+    );
+}
+
+#[test]
+fn sizing_keeps_automatic_centering_and_a_deliberate_pan_distinct() {
+    let mut state = layout(&[A, B, C, D]);
+    let output = rect(0, 0, 900, 600);
+    state.place(B, at(A, Direction::Down));
+    state.focus(A);
+    let initial = state.solve(output).unwrap();
+    assert_eq!(slot(&initial, A).rect, rect(225, 0, 450, 300));
+    assert!(state.edit_column(A, ColumnEdit::ToggleFit, |_| true));
+    assert_eq!(
+        slot(&state.solve(output).unwrap(), A).rect,
+        rect(0, 0, 900, 300)
+    );
+    assert!(state.edit_column(A, ColumnEdit::ToggleFit, |_| true));
+    assert_eq!(state.solve(output).unwrap(), initial);
+    assert!(state.edit_column(A, ColumnEdit::CycleWidth, |_| true));
+    assert_eq!(
+        slot(&state.solve(output).unwrap(), A).rect,
+        rect(150, 0, 600, 300)
+    );
+
+    state.pan(75);
+    let panned = state.solve(output).unwrap();
+    assert_eq!(slot(&panned, A).rect, rect(75, 0, 600, 300));
+    assert!(state.edit_column(A, ColumnEdit::CycleHeight, |_| true));
+    assert_eq!(
+        slot(&state.solve(output).unwrap(), A).rect,
+        rect(75, 0, 600, 400)
+    );
+    assert!(state.edit_column(A, ColumnEdit::ResetHeight, |_| true));
+    assert_eq!(state.solve(output).unwrap(), panned);
+    assert!(state.edit_column(A, ColumnEdit::CycleWidth, |_| true));
+    assert_eq!(
+        slot(&state.solve(output).unwrap(), A).rect,
+        rect(75, 0, 300, 300)
     );
 }
 

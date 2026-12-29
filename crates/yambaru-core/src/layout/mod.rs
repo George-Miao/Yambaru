@@ -190,6 +190,18 @@ impl Tile {
 struct Column {
     rows: Vec<WindowId>,
     preset: Preset,
+    // One requested share. The other visible rows divide the remainder.
+    height: Option<(WindowId, Ratio)>,
+}
+
+impl Column {
+    fn new(window: WindowId, preset: Preset) -> Self {
+        Self {
+            rows: vec![window],
+            preset,
+            height: None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -238,16 +250,36 @@ impl Strip {
         self.columns.iter().position(|c| c.rows.contains(&id))
     }
 
-    fn detach(&mut self, id: WindowId) -> usize {
-        let index = self
-            .column(id)
-            .expect("every placement belongs to a column");
+    fn detach(&mut self, index: usize, id: WindowId) {
         let column = &mut self.columns[index];
         column.rows.retain(|&row| row != id);
+        if column.height.is_some_and(|(row, _)| row == id) {
+            column.height = None;
+        }
         if column.rows.is_empty() {
             self.columns.remove(index);
         }
-        index
+    }
+
+    fn place(&mut self, id: WindowId, preset: Preset, target: Target, after: usize) {
+        let source = self.column(id).unwrap();
+        let split = matches!(target.direction, Direction::Left | Direction::Right);
+        let rows = &mut self.columns[source].rows;
+        if !split && rows.contains(&target.window) {
+            // Reordering within a group keeps its row preference.
+            reorder(rows, id, target.window, after);
+            return;
+        }
+
+        self.detach(source, id);
+        let index = self.column(target.window).unwrap();
+        if split {
+            self.columns.insert(index + after, Column::new(id, preset));
+        } else {
+            let rows = &mut self.columns[index].rows;
+            let index = rows.iter().position(|&w| w == target.window).unwrap();
+            rows.insert(index + after, id);
+        }
     }
 }
 
@@ -257,6 +289,16 @@ impl Strip {
 struct Order {
     windows: Vec<WindowId>,
     focus: Option<WindowId>,
+}
+
+fn reorder(windows: &mut [WindowId], id: WindowId, target: WindowId, after: usize) {
+    let from = windows.iter().position(|&w| w == id).unwrap();
+    let boundary = windows.iter().position(|&w| w == target).unwrap() + after;
+    if from < boundary {
+        windows[from..boundary].rotate_left(1);
+    } else {
+        windows[boundary..=from].rotate_right(1);
+    }
 }
 
 impl Order {
@@ -281,13 +323,7 @@ impl Order {
     }
 
     fn place(&mut self, id: WindowId, target: WindowId, after: usize) {
-        let from = self.index(id).unwrap();
-        let boundary = self.index(target).unwrap() + after;
-        if from < boundary {
-            self.windows[from..boundary].rotate_left(1);
-        } else {
-            self.windows[boundary..=from].rotate_right(1);
-        }
+        reorder(&mut self.windows, id, target, after);
     }
 
     fn swap(&mut self, a: WindowId, b: WindowId) -> bool {
@@ -415,13 +451,7 @@ impl Layout {
             .focus
             .and_then(|focus| self.strip.column(focus))
             .map_or(self.strip.columns.len(), |i| i + 1);
-        self.strip.columns.insert(
-            index,
-            Column {
-                rows: vec![id],
-                preset,
-            },
-        );
+        self.strip.columns.insert(index, Column::new(id, preset));
         self.master.insert(id);
         self.grid.insert(id);
         self.monocle.insert(id);
@@ -465,7 +495,11 @@ impl Layout {
         if tile.pinned_from.is_some() {
             self.pins.retain(|&pin| pin != id);
         }
-        let index = self.strip.detach(id);
+        let index = self
+            .strip
+            .column(id)
+            .expect("every placement belongs to a column");
+        self.strip.detach(index, id);
         if self.strip.columns.is_empty() {
             self.strip.pan = None;
             self.strip.offset = 0;
@@ -695,9 +729,7 @@ impl Layout {
         let Some(index) = self.strip.column(id) else {
             return false;
         };
-        let preset = Preset { width, fit: false };
-        self.strip.columns[index].preset = preset;
-        self.tiles.get_mut(&id).unwrap().preset = preset;
+        self.resize_column(index, id, width);
         true
     }
 
@@ -705,11 +737,7 @@ impl Layout {
         let Some(index) = self.strip.column(id) else {
             return false;
         };
-        let column = &mut self.strip.columns[index];
-        column.preset.fit = !column.preset.fit;
-        if column.rows.len() == 1 {
-            self.tiles.get_mut(&id).unwrap().preset = column.preset;
-        }
+        self.fit_column(index, id);
         true
     }
 
@@ -792,23 +820,7 @@ impl Layout {
             Direction::Right | Direction::Down
         ));
         match self.mode {
-            Mode::Scroll => {
-                self.strip.detach(id);
-                let index = self.strip.column(target.window).unwrap();
-                if matches!(target.direction, Direction::Left | Direction::Right) {
-                    self.strip.columns.insert(
-                        index + after,
-                        Column {
-                            rows: vec![id],
-                            preset: tile.preset,
-                        },
-                    );
-                } else {
-                    let rows = &mut self.strip.columns[index].rows;
-                    let index = rows.iter().position(|&w| w == target.window).unwrap();
-                    rows.insert(index + after, id);
-                }
-            }
+            Mode::Scroll => self.strip.place(id, tile.preset, target, after),
             Mode::Master => self.master.place(id, target.window, after),
             Mode::Grid => self.grid.place(id, target.window, after),
             Mode::Monocle => self.monocle.place(id, target.window, after),

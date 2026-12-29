@@ -4,7 +4,7 @@ Use the [delivery map](#delivery-map) to find a stage. Each checklist has expand
 
 See [AGENTS.md](../AGENTS.md) for ownership and review, and the README for the [target demo](../README.md#target-demo), [runtime contracts](../README.md#architecture) and [test fixtures](../README.md#test-pipeline).
 
-**In progress: S08.1.** Group and separate windows with the keyboard, then cycle column widths and row heights without losing individual presets. Gate B remains open for physical qualification.
+**In progress: S08.1.** Switch a column between split rows and tabs. Keep hidden tabs out of input and paint, then restore the split and its sizes. Gate B remains open for physical qualification.
 
 ## Delivery map
 
@@ -448,7 +448,9 @@ The picker waits for its prompt to appear and keeps input away from apps until t
 
 **S08.1** [Super+Shift+M](../README.md#desktop-quickstart) shows one tile at a time under floating windows. Super+Left and Super+Right wrap in tile order. Client tests covered hidden callbacks, a late first buffer, movement into a populated stack and a return through grid to master-stack. Rejected Vulkan frames did not publish the layout or transfer the keyboard. `yambaru-desktop-vm` matched each new owner to a full-sized frame with neither XDG expansion flag, then restored scrolling columns. `yambaru-shell-vm` confirmed Waybar and foot resized together in both directions.
 
-**S08.1** [Keyboard grouping](../README.md#desktop-quickstart) stacks a tile below its left neighbor, then puts it back in a separate column. Checks cover offscreen rows, clients waiting for their first buffer, hidden and shared windows, grabs, saved widths and layout changes. The headless check compares pixels on both sides of the split. `yambaru-desktop-vm` checks both clients' new frames, keyboard delivery and unchanged workspace homes. Vertical strips, tabs, recursive splits and height presets remain open.
+**S08.1** [Keyboard grouping](../README.md#desktop-quickstart) stacks a tile below its left neighbor, then puts it back in a separate column. Checks covered offscreen rows, pending clients, hidden and shared windows, grabs, saved widths, layout changes and fitting both columns after panning. Headless clients checked both sides of the split. `yambaru-desktop-vm` confirmed both clients' new frames, keyboard delivery and unchanged workspace homes.
+
+**S08.1** [Sizing shortcuts](../README.md#desktop-quickstart) cycle width and height, fit one column to the work area and restore automatic row sizing. Geometry cases covered automatic centering versus manual pan, sibling size limits, one-pixel clips, gaps, hidden rows, reordering and leaving a group. Headless clients checked the painted edges, including after a layout change. `yambaru-desktop-vm` matched both clients' new frames, focus and XDG states through a full cycle, fit and reset. Vertical strips, tabs and recursive splits remain open.
 
 **S08.2** [Super+H and Super+Shift+H](../README.md#desktop-quickstart) minimize a family across all shared views and restore the latest eligible window on the keyboard workspace. Client checks covered focusless restore, fullscreen, dialogs, shared displays, denied background requests, grabs and a profile without a restore chord. A rejected Vulkan frame did not return the keyboard to the window. `yam desktop` and Waybar distinguish minimized and offscreen windows.
 

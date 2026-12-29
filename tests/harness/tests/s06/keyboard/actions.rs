@@ -22,6 +22,7 @@ mod monocle;
 mod pin;
 mod scratchpad;
 mod simulated;
+mod sizing;
 mod sticky;
 
 const Q: u32 = 16;
@@ -434,15 +435,20 @@ fn move_respects_boundaries_inhibition_grabs_and_clear_focus() {
     );
 }
 
+fn resize_pair(windows: [(&mut Client, [u8; 3], i32); 2]) {
+    resize_tiles(320, windows);
+}
+
 // Submit both resizes before waiting for either frame. A configure alone
 // does not show what the user actually saw.
-fn resize_pair(windows: [(&mut Client, [u8; 3], i32); 2]) {
+fn resize_tiles(width: i32, windows: [(&mut Client, [u8; 3], i32); 2]) {
     let frames = windows.map(|(app, color, height)| {
         // A client re-entering the strip can have an older activation
         // configure with the same dimensions. Only ack the matching serial.
         loop {
             let Event::Configure { serial, .. } = app.take("paired resize", |event| {
-                matches!(*event, Event::Configure { width: 320, height: h, .. } if h == height)
+                matches!(*event, Event::Configure { width: w, height: h, .. }
+                     if (w, h) == (width, height))
             }) else {
                 unreachable!()
             };
@@ -450,8 +456,10 @@ fn resize_pair(windows: [(&mut Client, [u8; 3], i32); 2]) {
                 break;
             }
         }
+        assert!(!app.client.maximized());
+        assert!(!app.client.fullscreen_configured());
         assert!(app.client.ack_configure());
-        let id = app.client.commit_acked(320, height, color).unwrap();
+        let id = app.client.commit_acked(width, height, color).unwrap();
         (app, id)
     });
     for (app, id) in frames {

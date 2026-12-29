@@ -59,6 +59,15 @@ exact command and tty, then `kill -TERM PID` with its numeric process ID.
   separates it into a new column on the right at its own saved width.
   Both follow the tile without moving its home or any shared copies.
   Hidden rows, floating windows and apps still starting up are skipped.
+- **Super + R** (`cycle-width`) cycles the column through two thirds,
+  one third and half the working width. **Super + W** (`toggle-fit`)
+  fits it to the available width or restores the previous size. The
+  panel stays visible and the window does not enter fullscreen.
+- In a split column, **Super + Shift + R** (`cycle-height`) gives the
+  focused row two thirds, one third or half the height left after gaps.
+  The other rows share the rest, subject to app size limits. Sizing a
+  different row replaces the previous request. **Super + Ctrl + R**
+  (`reset-height`) returns the whole column to automatic sizing.
 - **Super + G** (`toggle-grid`) arranges the current workspace in a grid.
   Windows fill each column from top to bottom. Portrait displays favor
   taller columns. Drop on the top or bottom half of a tile to place a
@@ -175,7 +184,8 @@ action = "move-to-next-workspace"
 With [Home Manager](#optional-wayland-login), set
 `wayland.windowManager.yambaru.settings.keyboard.extra_bindings` to a list
 of the same entries. Only the desktop accepts `extra_bindings`, even an
-empty list. The move actions, `stack-left`, `unstack`, `toggle-grid`, `toggle-monocle`,
+empty list. The move actions, `stack-left`, `unstack`, `cycle-width`,
+`toggle-fit`, `cycle-height`, `reset-height`, `toggle-grid`, `toggle-monocle`,
 `toggle-floating`, `toggle-always-on-top`, `toggle-sticky`, `toggle-maximized`, `toggle-fullscreen`,
 `toggle-simulated-fullscreen`, `minimize`, `restore-minimized`, `stash`,
 `toggle-scratchpad` and `cycle-scratchpad` are also desktop-only.

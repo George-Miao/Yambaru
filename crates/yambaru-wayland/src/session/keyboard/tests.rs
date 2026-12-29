@@ -576,6 +576,10 @@ fn desktop_chords_own_one_pair_but_not_f12_or_inhibited_input() {
     for (code, shift, ctrl, action) in [
         (26, false, false, Action::StackLeft),
         (27, false, false, Action::Unstack),
+        (19, false, false, Action::CycleWidth),
+        (17, false, false, Action::ToggleFit),
+        (19, true, false, Action::CycleHeight),
+        (19, false, true, Action::ResetHeight),
         (12, true, false, Action::Stash),
         (12, false, false, Action::ToggleScratchpad),
         (12, false, true, Action::CycleScratchpad),
@@ -603,18 +607,32 @@ fn desktop_chords_own_one_pair_but_not_f12_or_inhibited_input() {
 #[test]
 fn column_keys_are_physical_but_symbolic_aliases_follow_the_active_group() {
     let mut bindings = Profile::desktop().bindings.unwrap();
-    for (symbol, action) in [
-        ("bracketleft", Action::StackLeft),
-        ("bracketright", Action::Unstack),
-    ] {
+    let chords = [
+        (26, "bracketleft", false, false, Action::StackLeft),
+        (27, "bracketright", false, false, Action::Unstack),
+        (19, "r", false, false, Action::CycleWidth),
+        (17, "w", false, false, Action::ToggleFit),
+        (19, "r", true, false, Action::CycleHeight),
+        (19, "r", false, true, Action::ResetHeight),
+    ];
+    for &(_, symbol, shift, ctrl, ref action) in &chords {
         bindings.push(Binding {
-            action,
+            action: action.clone(),
+            modifiers: Modifiers {
+                shift,
+                ctrl,
+                ..Default::default()
+            },
             ..shortcut(Key::Symbol(symbol.into()), Trigger::Press)
         });
     }
-    let mut keys = keys(profile(bindings));
+    let mut keys = keys(Profile {
+        layouts: vec!["us".into(), "ru".into()],
+        bindings: Some(bindings),
+        ..Profile::default()
+    });
     let now = Instant::now();
-    for (code, action) in [(26, Action::StackLeft), (27, Action::Unstack)] {
+    for (code, _, shift, ctrl, action) in chords {
         for (group, logo, fire) in [
             (0, true, true),
             (1, true, true),
@@ -623,6 +641,8 @@ fn column_keys_are_physical_but_symbolic_aliases_follow_the_active_group() {
         ] {
             let mut mods = ModifiersState {
                 logo,
+                shift,
+                ctrl,
                 ..Default::default()
             };
             mods.serialized.layout_effective = group;
@@ -650,6 +670,10 @@ fn desktop_actions_only_fire_on_a_fresh_press_after_cooldown() {
         Action::MoveToNextWorkspace,
         Action::StackLeft,
         Action::Unstack,
+        Action::CycleWidth,
+        Action::ToggleFit,
+        Action::CycleHeight,
+        Action::ResetHeight,
         Action::ToggleFloating,
         Action::ToggleAlwaysOnTop,
         Action::ToggleSticky,
