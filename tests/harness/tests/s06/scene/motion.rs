@@ -1,5 +1,5 @@
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use yambaru::TestInput::{Button, Motion, RemoveOutput};
 use yambaru_wayland::{SceneProfile, Session, Style, Timing};
@@ -19,15 +19,15 @@ fn profile(timing: Timing) -> SceneProfile {
     }
 }
 
-fn idle(server: &Server) {
-    let frame = server.call(|s| {
+fn idle(server: &Server, retirement: Option<Instant>) {
+    let frame = server.call(move |s| {
         let frame = s.workspace_frame().unwrap();
-        assert_eq!(s.deadline(), None);
+        assert_eq!(s.deadline(), retirement);
         s.workspace_time(Duration::from_secs(5)).unwrap();
         frame
     });
     server.call(move |s| {
-        assert_eq!(s.deadline(), None);
+        assert_eq!(s.deadline(), retirement);
         assert_eq!(s.workspace_frame(), Some(frame));
     });
 }
@@ -125,7 +125,7 @@ fn reverse(runtime: &Path, server: &Server) {
         "{:?}",
         app.pending
     );
-    idle(server);
+    idle(server, None);
 }
 
 #[test]
@@ -222,7 +222,7 @@ fn exit(runtime: &Path, server: &Server) {
         }
         assert_eq!(pixel(s, 1, 180, 300), GREEN);
     });
-    idle(server);
+    idle(server, None);
 }
 
 #[test]
@@ -266,13 +266,21 @@ fn resize(runtime: &Path, server: &Server) {
         "{:?}",
         app.pending
     );
+    // Removing a wl_output arms a real registry cleanup timer. Advancing
+    // manual scene time must neither displace it nor wake the survivor.
+    let grace = Duration::from_secs(5);
+    let earliest = Instant::now() + grace;
     server.refresh(|s| s.input(RemoveOutput(1)));
+    let latest = Instant::now() + grace;
     attach(&mut peer, 320, GREEN);
-    server.call(|s| {
+    let retirement = server.call(move |s| {
         assert_eq!(s.workspace_scene_active(1), None);
         assert_eq!(s.workspace_damage(1), None);
         assert_eq!(s.workspace_pixel(1, 130, 360), None);
         assert_eq!(pixel(s, 0, 160, 240), GREEN);
+        let deadline = s.deadline().expect("withdrawn output still bindable");
+        assert!((earliest..=latest).contains(&deadline));
+        deadline
     });
-    idle(server);
+    idle(server, Some(retirement));
 }

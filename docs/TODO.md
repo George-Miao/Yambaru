@@ -121,6 +121,8 @@ The headless checks compare displayed pixels and pointer coordinates after panni
 - [x] **S06.4** Use the displayed window shape for painting and pointer input. Draw rounded corners, focus rings, shadows and opacity. Set transition timings or use reduced motion. Keep the last working effect when a replacement fails.
 - [ ] **Exit** Repeat the navigation checks with mixed-scale drops, modal grabs, IME focus, held keys across reload and unplug on the integrated build.
 
+**S06.4** After unplug during a resize, the surviving display needs no extra animation frames. The headless check verifies that advancing animation time leaves only the withdrawn display's five-second Wayland cleanup timer, with its original deadline.
+
 `nix develop -c cargo xtask navigation` runs real Wayland clients on private 100% and 150% outputs. The checks follow displayed pixels and input through axis lock, cancellation, overview, focus changes and unplug. A live preview can display a new buffer without taking control or receiving a frame callback.
 
 The placement checks compare drag guides with the final window size and position. Only the initiating button completes a drop. Escape cancels the drag, including edge scrolling. A move changes home. A Share drop adds the displayed tag without moving home. The checks cover narrow tag lists, client size limits and unplug during a focus change.
