@@ -31,9 +31,9 @@ impl Reveal {
 }
 
 impl Scene {
-    // A maximized or fullscreen resident excludes every other slot. Match
-    // sync_members: an expansion cannot survive leaving and rejoining.
-    pub(crate) fn covered(&self, placement: Placement) -> bool {
+    /// Whether another eligible maximized or fullscreen resident excludes
+    /// this slot. As in `sync_members`, leaving and rejoining ends expansion.
+    pub fn covered(&self, placement: Placement) -> bool {
         let workspace = placement.workspace;
         let Some(state) = self.layouts.get(&workspace) else {
             return false;

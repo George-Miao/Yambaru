@@ -30,10 +30,13 @@ pub(in crate::session) enum Gate {
 }
 
 impl Action {
-    pub(in crate::session) fn moves_window(&self) -> bool {
+    pub(in crate::session) fn edits_window(&self) -> bool {
         matches!(
             self,
-            Self::MoveToPreviousWorkspace | Self::MoveToNextWorkspace
+            Self::MoveToPreviousWorkspace
+                | Self::MoveToNextWorkspace
+                | Self::ToggleMaximized
+                | Self::ToggleFullscreen
         )
     }
 
@@ -205,8 +208,8 @@ impl Plan {
                     "lock and stop-sharing require a press without cooldown",
                 ));
             }
-            if binding.action.moves_window() && binding.trigger != Trigger::Press {
-                return Err(invalid("workspace moves require a press"));
+            if binding.action.edits_window() && binding.trigger != Trigger::Press {
+                return Err(invalid("window changes require a press"));
             }
             if binding.cooldown_ms > 60_000 {
                 return Err(invalid("keyboard cooldown exceeds 60000 ms"));
@@ -479,7 +482,7 @@ impl<I> Policy<I> {
             && exact
             && let Some(command) = self.bindings.commands.get(&chord)
             && !command.binding.action.protective()
-            && (scope == Scope::Desktop || !command.binding.action.moves_window())
+            && (scope == Scope::Desktop || !command.binding.action.edits_window())
             && (scope != Scope::Plain || command.binding.action == Action::NextLayout)
         {
             if !gate.admits(&command.binding.action) {

@@ -257,6 +257,33 @@ let
     include = [ "moves.toml" ];
     keyboard.extra_bindings = [ ];
   };
+  maximize = {
+    code = 33;
+    modifiers = [ "super" ];
+    action = "toggle-maximized";
+    cooldown_ms = 150;
+  };
+  fullscreen = {
+    symbol = "comma";
+    modifiers = [ "super" ];
+    action = "toggle-fullscreen";
+    trigger = "press";
+  };
+  toggles = [
+    maximize
+    fullscreen
+  ];
+  remapped = file { keyboard.bindings = toggles; };
+  commaKey =
+    second:
+    file {
+      keyboard.layouts = [
+        "us"
+        second
+      ];
+      # French AZERTY puts comma on physical M.
+      keyboard.extra_bindings = [ fullscreen ];
+    };
   extraStop = file {
     desktop.screencast = true;
     keyboard.bindings = [ ];
@@ -499,6 +526,12 @@ in
     assert rejected {
       keyboard.extra_bindings = [ (moveNext // { trigger = "repeat"; }) ];
     };
+    assert rejected {
+      keyboard.bindings = [ (maximize // { trigger = "release"; }) ];
+    };
+    assert rejected {
+      keyboard.extra_bindings = [ (fullscreen // { trigger = "repeat"; }) ];
+    };
     assert rejected { desktop.idle_lock_seconds = 0; };
     assert !(rejected { desktop.idle_lock_seconds = 1; });
     assert rejected { desktop.idle_lock_seconds = 86401; };
@@ -547,6 +580,11 @@ in
       assert moves["keyboard"] == {"extra_bindings": [
           {"code": 104, "modifiers": ["super", "ctrl"], "action": "move-to-previous-workspace", "cooldown_ms": 150},
           {"code": 109, "modifiers": ["super", "ctrl"], "action": "move-to-next-workspace", "cooldown_ms": 150, "trigger": "press"},
+      ]}
+      remapped = tomllib.loads(Path("${remapped}").read_text())
+      assert remapped["keyboard"] == {"bindings": [
+          {"code": 33, "modifiers": ["super"], "action": "toggle-maximized", "cooldown_ms": 150},
+          {"symbol": "comma", "modifiers": ["super"], "action": "toggle-fullscreen", "trigger": "press"},
       ]}
       cleared_moves = tomllib.loads(Path("${clearMoves}").read_text())
       assert cleared_moves["include"] == ["moves.toml"]
@@ -614,8 +652,10 @@ in
       for path in (moves_path, clear_path):
           run([*check, path], env={}, timeout=10, check=True)
       # The offline checker deliberately reports the stage, not user input.
-      # Vary only the modifier or second layout to isolate each collision.
+      # Vary only the binding list, modifier or second layout to isolate each collision.
       for good, bad in (
+          ("${remapped}", "${file { keyboard.extra_bindings = toggles; }}"),
+          ("${commaKey "gb"}", "${commaKey "fr"}"),
           ("${pageKey "ctrl"}", "${pageKey "shift"}"),
           ("${layoutKeys "gb"}", "${layoutKeys "de"}"),
       ):

@@ -270,6 +270,28 @@ impl Workspaces {
         {
             return;
         }
+        self.set_expansion(owner.placement, kind, set);
+    }
+
+    // A key changes the presented window, not a different client's pending
+    // request. Only the client may change its restore state under fullscreen.
+    pub(super) fn toggle_expansion(&mut self, placement: Placement, kind: Expansion) -> bool {
+        let current = self
+            .scene
+            .layout(placement.workspace)
+            .and_then(|layout| layout.expansion());
+        if let Some((window, state)) = current
+            && (window != placement.window
+                || (state == Expansion::Fullscreen && kind == Expansion::Maximized))
+        {
+            return false;
+        }
+        self.set_expansion(placement, kind, current != Some((placement.window, kind)));
+        true
+    }
+
+    fn set_expansion(&mut self, placement: Placement, kind: Expansion, set: bool) {
+        let Placement { window, workspace } = placement;
         let layout = self.scene.layout_mut(workspace).expect("owner workspace");
         let current = layout.expansion();
         let maximized = Some((window, Expansion::Maximized));

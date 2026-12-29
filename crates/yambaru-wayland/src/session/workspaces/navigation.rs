@@ -5,9 +5,9 @@ use smithay::backend::input::AxisSource;
 use smithay::input::pointer::AxisFrame;
 use yambaru_core::control::{Lifetime, Role};
 use yambaru_core::drag::Kind as Drag;
-use yambaru_core::layout::{Direction, Mode};
+use yambaru_core::layout::{Direction, Expansion, Mode};
 use yambaru_core::navigation::{Action, Kind, Preview};
-use yambaru_core::{OutputId, WorkspaceId};
+use yambaru_core::{OutputId, Placement, WorkspaceId};
 
 use super::State;
 use crate::native::{Gesture, Owner, Phase};
@@ -422,9 +422,9 @@ impl State {
         }
     }
 
-    // Only the actual keyboard resource can authorize a move. A popup can
-    // resolve to its parent and a promoted preview can still be on screen.
-    fn move_source(&self) -> Option<Lifetime> {
+    // A popup can resolve to its parent and a promoted preview can still
+    // be on screen. Require the live keyboard resource and presented owner.
+    fn window_source(&self) -> Option<Lifetime> {
         let lab = self.workspaces.as_ref()?;
         if self.popup_grab.is_some()
             || lab.pending_focus.is_some()
@@ -445,8 +445,28 @@ impl State {
         .then_some(from)
     }
 
+    // An attached dialog can travel with its family, but it has no layout
+    // slot or independent XDG expansion state to toggle.
+    fn shortcut_placement(&self) -> Option<Placement> {
+        let placement = self.window_source()?.target().placement;
+        let lab = self.workspaces.as_ref()?;
+        (lab.members.get(&placement.window) == Some(&self.focus_id()?)).then_some(placement)
+    }
+
+    fn toggle_expansion(&mut self, kind: Expansion) {
+        if let Some(placement) = self.shortcut_placement()
+            && self
+                .workspaces
+                .as_mut()
+                .unwrap()
+                .toggle_expansion(placement, kind)
+        {
+            self.navigation_changed();
+        }
+    }
+
     fn move_focused(&mut self, step: isize) {
-        if let Some(from) = self.move_source()
+        if let Some(from) = self.window_source()
             && let Some(workspace) = self.adjacent_workspace(from.target().output, step)
             && let Some(placement) = self
                 .workspaces
@@ -461,7 +481,7 @@ impl State {
     }
 
     pub(in crate::session) fn shortcut(&mut self, action: Shortcut) {
-        if !action.moves_window()
+        if !action.edits_window()
             && !matches!(
                 action,
                 Shortcut::NextLayout | Shortcut::Overview | Shortcut::StopSharing
@@ -521,6 +541,8 @@ impl State {
                     self.dirty = true;
                 }
             }
+            Shortcut::ToggleMaximized => self.toggle_expansion(Expansion::Maximized),
+            Shortcut::ToggleFullscreen => self.toggle_expansion(Expansion::Fullscreen),
             Shortcut::PreviousWorkspace => self.step_workspace(-1),
             Shortcut::NextWorkspace => self.step_workspace(1),
             Shortcut::MoveToPreviousWorkspace => self.move_focused(-1),

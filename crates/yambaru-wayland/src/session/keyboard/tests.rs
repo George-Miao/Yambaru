@@ -460,6 +460,12 @@ fn desktop_chords_own_one_pair_but_not_f12_or_inhibited_input() {
             Route::Fire(Action::MoveToPreviousWorkspace),
         ),
         (DESKTOP, 109, true, Route::Fire(Action::MoveToNextWorkspace)),
+        (DESKTOP, 50, false, Route::Fire(Action::ToggleMaximized)),
+        (DESKTOP, 33, false, Route::Fire(Action::ToggleFullscreen)),
+        (OPEN, 50, false, Route::Forward),
+        (guarded, 33, false, Route::Consume),
+        (Gate::InhibitedDesktop, 33, false, Route::Forward),
+        (Gate::BlockedDesktop, 50, false, Route::Consume),
         (DESKTOP, 104, false, Route::Fire(Action::PreviousWorkspace)),
         (DESKTOP, 109, false, Route::Fire(Action::NextWorkspace)),
         (OPEN, 104, true, Route::Forward),
@@ -489,8 +495,13 @@ fn desktop_chords_own_one_pair_but_not_f12_or_inhibited_input() {
 }
 
 #[test]
-fn workspace_moves_only_fire_on_a_fresh_press_after_cooldown() {
-    for action in [Action::MoveToPreviousWorkspace, Action::MoveToNextWorkspace] {
+fn window_edits_only_fire_on_a_fresh_press_after_cooldown() {
+    for action in [
+        Action::MoveToPreviousWorkspace,
+        Action::MoveToNextWorkspace,
+        Action::ToggleMaximized,
+        Action::ToggleFullscreen,
+    ] {
         let config = |trigger| {
             profile(vec![Binding {
                 action: action.clone(),

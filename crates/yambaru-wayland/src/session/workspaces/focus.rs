@@ -449,6 +449,17 @@ impl State {
             return;
         }
         let lab = self.workspaces.as_mut().unwrap();
+        // A first buffer behind an expanded window has no slot to present.
+        // Do not strand the incumbent's exit shortcut or let a late map
+        // steal focus on restore. A visible copy can still earn its receipt.
+        if let Some(Focus::Window(mapped)) = &lab.pending_focus
+            && let Some(window) = lab.family(mapped)
+            && lab.scene.control().owner(window).is_none()
+            && let Some(workspace) = lab.scene.desktop().home(window)
+            && lab.scene.covered(Placement { window, workspace })
+        {
+            lab.pending_focus = None;
+        }
         let revealed = lab
             .reveal
             .take()

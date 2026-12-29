@@ -51,6 +51,10 @@ exact command and tty, then `kill -TERM PID` with its numeric process ID.
 - **Super + Space** switches between scrolling columns and master-stack.
   **Super + arrow** focuses a neighbor. **Super + O** opens the overview.
   See [workspace controls](#workspace-lab-controls) for drag and resize.
+- **Super + M** maximizes the focused window within the work area.
+  **Super + F** uses the whole display. Press the same shortcut again to
+  restore the window. If you entered fullscreen from maximized, Super + F
+  returns to maximized. Super + M has no effect while fullscreen.
 
 ### Desktop shortcuts
 
@@ -72,8 +76,9 @@ action = "move-to-next-workspace"
 
 With [Home Manager](#optional-wayland-login), set
 `wayland.windowManager.yambaru.settings.keyboard.extra_bindings` to a list
-of the same entries. Only the desktop accepts these move actions or
-`extra_bindings`, even an empty list.
+of the same entries. Only the desktop accepts `extra_bindings`, even an
+empty list. The move actions, `toggle-maximized` and `toggle-fullscreen`
+are also desktop-only. They run on press, not on release or repeat.
 
 **Explicit `keyboard.bindings` replaces all defaults.** Omit it to keep
 them or set `bindings = []` under `[keyboard]` to clear them. After includes

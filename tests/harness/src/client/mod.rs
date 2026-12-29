@@ -45,6 +45,14 @@ pub struct XdgClient {
     buffer_id: u64,
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+struct Toplevel {
+    width: i32,
+    height: i32,
+    maximized: bool,
+    fullscreen: bool,
+}
+
 #[derive(Debug, Default)]
 struct Window {
     compositor: Option<wl_compositor::WlCompositor>,
@@ -58,9 +66,8 @@ struct Window {
     dialogs: dialog::Dialogs,
     ime: ime::State,
     synced: bool,
-    size: (i32, i32),
-    maximized: bool,
-    fullscreen: bool,
+    proposed: Toplevel,
+    configured_state: Toplevel,
     pending: Option<u32>,
     configured: bool,
     outputs: BTreeMap<u32, OutputInfo>,
@@ -278,11 +285,11 @@ impl XdgClient {
     }
 
     pub fn maximized(&self) -> bool {
-        self.window.maximized
+        self.window.configured_state.maximized
     }
 
     pub fn fullscreen_configured(&self) -> bool {
-        self.window.fullscreen
+        self.window.configured_state.fullscreen
     }
 
     /// Serial the next call to `ack_configure` would acknowledge.
@@ -710,15 +717,8 @@ impl Dispatch<xdg_wm_base::XdgWmBase, ()> for Window {
     }
 }
 
-impl Dispatch<xdg_toplevel::XdgToplevel, ()> for Window {
-    fn event(
-        window: &mut Self,
-        _: &xdg_toplevel::XdgToplevel,
-        event: xdg_toplevel::Event,
-        _: &(),
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
+impl Window {
+    fn toplevel(&mut self, event: xdg_toplevel::Event) {
         match event {
             xdg_toplevel::Event::Configure {
                 width,
@@ -729,14 +729,81 @@ impl Dispatch<xdg_toplevel::XdgToplevel, ()> for Window {
                 assert!(trailing.is_empty(), "malformed xdg_toplevel state array");
                 let has =
                     |state: xdg_toplevel::State| states.contains(&(state as u32).to_ne_bytes());
-                window.size = (width, height);
-                window.maximized = has(xdg_toplevel::State::Maximized);
-                window.fullscreen = has(xdg_toplevel::State::Fullscreen);
+                self.proposed = Toplevel {
+                    width,
+                    height,
+                    maximized: has(xdg_toplevel::State::Maximized),
+                    fullscreen: has(xdg_toplevel::State::Fullscreen),
+                };
             }
-            xdg_toplevel::Event::Close => window.events.push(ClientEvent::Close),
+            xdg_toplevel::Event::Close => self.events.push(ClientEvent::Close),
             _ => {}
         }
     }
+
+    fn configure(&mut self, serial: u32) {
+        // A dispatch can stop between the next toplevel and surface events.
+        // Only the surface serial seals a complete size and state transaction.
+        self.decoration.configure(serial);
+        self.configured_state = self.proposed;
+        self.pending = Some(serial);
+        self.events.push(ClientEvent::Configure {
+            serial,
+            width: self.configured_state.width,
+            height: self.configured_state.height,
+        });
+    }
+}
+
+impl Dispatch<xdg_toplevel::XdgToplevel, ()> for Window {
+    fn event(
+        window: &mut Self,
+        _: &xdg_toplevel::XdgToplevel,
+        event: xdg_toplevel::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        window.toplevel(event);
+    }
+}
+
+#[test]
+fn split_configures_preserve_the_state_of_the_acknowledgeable_serial() {
+    use xdg_toplevel::State;
+
+    let mut window = Window::default();
+    let offer = |height, state: State| xdg_toplevel::Event::Configure {
+        width: 640,
+        height,
+        states: (state as u32).to_ne_bytes().to_vec(),
+    };
+    window.toplevel(offer(448, State::Maximized));
+    window.configure(17);
+    window.toplevel(offer(480, State::Fullscreen));
+    assert_eq!(window.pending, Some(17));
+    assert!(window.configured_state.maximized);
+    assert!(!window.configured_state.fullscreen);
+    assert_eq!(
+        window.events,
+        [ClientEvent::Configure {
+            serial: 17,
+            width: 640,
+            height: 448
+        }]
+    );
+    window.configure(18);
+    assert_eq!(window.pending, Some(18));
+    assert!(window.configured_state.fullscreen);
+    assert!(!window.configured_state.maximized);
+    assert_eq!(
+        window.events[1],
+        ClientEvent::Configure {
+            serial: 18,
+            width: 640,
+            height: 480
+        }
+    );
 }
 
 impl Dispatch<xdg_surface::XdgSurface, ()> for Window {
@@ -749,13 +816,7 @@ impl Dispatch<xdg_surface::XdgSurface, ()> for Window {
         _: &QueueHandle<Self>,
     ) {
         if let xdg_surface::Event::Configure { serial } = event {
-            window.decoration.configure(serial);
-            window.pending = Some(serial);
-            window.events.push(ClientEvent::Configure {
-                serial,
-                width: window.size.0,
-                height: window.size.1,
-            });
+            window.configure(serial);
         }
     }
 }

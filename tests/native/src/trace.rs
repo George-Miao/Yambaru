@@ -15,6 +15,14 @@ pub enum Client {
 #[derive(Serialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum Event<'a> {
+    Commit {
+        serial: u32,
+        maximized: bool,
+        fullscreen: bool,
+        width: i32,
+        height: i32,
+        id: u64,
+    },
     Frame {
         id: u64,
     },

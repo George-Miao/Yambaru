@@ -47,6 +47,17 @@ fn extra_bindings_extend_only_the_selected_desktop_shortcuts() {
         [[keyboard.extra_bindings]]
         code = 107
         action = "move-to-next-workspace"
+
+        [[keyboard.extra_bindings]]
+        code = 33
+        action = "toggle-maximized"
+        cooldown_ms = 150
+
+        [[keyboard.extra_bindings]]
+        symbol = "comma"
+        modifiers = ["super"]
+        action = "toggle-fullscreen"
+        trigger = "press"
     "#;
     let defaults = keyboard::Profile::desktop().bindings.unwrap();
     for (base, expected) in [("", defaults.as_slice()), ("keyboard.bindings=[]", &[][..])] {
@@ -55,14 +66,21 @@ fn extra_bindings_extend_only_the_selected_desktop_shortcuts() {
         let bindings = file.keyboard.resolve(true).unwrap().bindings.unwrap();
         let (base, additions) = bindings.split_at(expected.len());
         assert_eq!(base, expected);
-        let [previous, next] = additions else {
-            panic!("expected both moves after the selected shortcuts");
+        let [previous, next, maximize, fullscreen] = additions else {
+            panic!("expected both moves and both toggles after the selected shortcuts");
         };
         assert_eq!(previous.action, Action::MoveToPreviousWorkspace);
         assert_eq!(previous.key, Key::Symbol("Home".into()));
         assert_eq!(previous.cooldown_ms, 200);
         assert_eq!(next.action, Action::MoveToNextWorkspace);
         assert_eq!(next.key, Key::Code(107));
+        assert_eq!(maximize.action, Action::ToggleMaximized);
+        assert_eq!(maximize.key, Key::Code(33));
+        assert_eq!(maximize.trigger, Trigger::Press);
+        assert_eq!(maximize.cooldown_ms, 150);
+        assert_eq!(fullscreen.action, Action::ToggleFullscreen);
+        assert_eq!(fullscreen.key, Key::Symbol("comma".into()));
+        assert!(fullscreen.modifiers.logo);
         parse(text.as_bytes(), Policy::DesktopLogin).unwrap();
     }
 }
@@ -84,6 +102,10 @@ fn extra_bindings_require_desktop_even_when_empty() {
 fn extra_bindings_cannot_shadow_a_chord_in_any_layout() {
     for (base, key) in [
         ("", "symbol='q'\nmodifiers=['super']"),
+        ("", "code=33\nmodifiers=['super']"),
+        ("", "symbol='m'\nmodifiers=['super']"),
+        // Physical M on US produces a comma on French AZERTY.
+        ("", "symbol='comma'\nmodifiers=['super']"),
         ("", "symbol='s'\nmodifiers=['shift','super']"),
         ("", "symbol='Page_Down'\nmodifiers=['shift','super']"),
         // Physical Y on US is Z on German.
@@ -94,7 +116,7 @@ fn extra_bindings_cannot_shadow_a_chord_in_any_layout() {
     ] {
         let text = format!(
             "version=1
-             keyboard.layouts=['us','de']
+             keyboard.layouts=['us','de','fr']
              {base}
              [[keyboard.extra_bindings]]
              {key}
@@ -132,6 +154,8 @@ fn native_rejects_desktop_commands_but_keeps_layout_switching() {
         "'quit'",
         "'spawn'\ncommand=['foot']",
         "'toggle-layout'",
+        "'toggle-maximized'",
+        "'toggle-fullscreen'",
         "'previous-workspace'",
         "'next-workspace'",
         "'move-to-previous-workspace'",
@@ -146,6 +170,22 @@ fn native_rejects_desktop_commands_but_keeps_layout_switching() {
         toml::from_str("version=1\n[[keyboard.bindings]]\ncode=33\naction='next-layout'").unwrap();
     let bindings = file.keyboard.resolve(false).unwrap().bindings.unwrap();
     assert_eq!(bindings[0].action, Action::NextLayout);
+}
+
+#[test]
+fn window_toggles_require_a_press() {
+    for action in ["toggle-maximized", "toggle-fullscreen"] {
+        for trigger in ["release", "repeat"] {
+            let text = format!(
+                "version=1\n[[keyboard.bindings]]\ncode=33\naction='{action}'\ntrigger='{trigger}'"
+            );
+            let error = parse(text.as_bytes(), Policy::DesktopLogin).err().unwrap();
+            assert!(
+                error.to_string().contains("press"),
+                "{action} on {trigger}: {error}"
+            );
+        }
+    }
 }
 
 #[test]

@@ -24,6 +24,7 @@ struct Peer {
     xdg: XdgClient,
     input: Input,
     drag: Drag,
+    commits: Option<Client>,
 }
 
 impl Peer {
@@ -45,7 +46,12 @@ impl Peer {
         let mut input = Input::new(client, mode == Probe::Devices);
         let (drag, initial) =
             Drag::bind(client, &mut xdg, &mut input, mode == Probe::Gestures, trace)?;
-        let mut peer = Self { xdg, input, drag };
+        let mut peer = Self {
+            xdg,
+            input,
+            drag,
+            commits: None,
+        };
         peer.apply(initial, trace)?;
         let deadline = Instant::now() + Duration::from_secs(5);
         // Map in order. An XDG configure alone proves neither presentation
@@ -82,7 +88,23 @@ impl Peer {
 
     fn apply(&mut self, batch: Batch, trace: &mut Trace) -> io::Result<()> {
         if let Some((width, height)) = batch.size {
-            self.xdg.commit(width, height)?;
+            // A dispatch can coalesce several configures. Only commit's
+            // newest ack owns the current toplevel flags and buffer.
+            let serial = self.xdg.pending_configure();
+            let id = self.xdg.commit(width, height)?;
+            if let Some(client) = self.commits {
+                trace.emit(
+                    client,
+                    Event::Commit {
+                        serial: serial.expect("configure batch has a pending serial"),
+                        maximized: self.xdg.maximized(),
+                        fullscreen: self.xdg.fullscreen_configured(),
+                        width,
+                        height,
+                        id,
+                    },
+                )?;
+            }
         }
         if let Some(request) = batch.request {
             let event = match request {
@@ -115,7 +137,11 @@ impl Pair {
         self.a.dispatch(true, &mut self.trace)?;
         self.b.dispatch(true, &mut self.trace)?;
         self.a.dispatch(true, &mut self.trace)?;
-        if line == b"sync" {
+        if line == b"sync" || line == b"commits" {
+            if line == b"commits" {
+                self.a.commits = Some(Client::A);
+                self.b.commits = Some(Client::B);
+            }
             self.trace.emit(None, Event::Synced)?;
             return Ok(true);
         }

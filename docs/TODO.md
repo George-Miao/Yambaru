@@ -111,6 +111,8 @@ The complete atomic request passed simulated TEST_ONLY and commit checks. Inject
 
 The headless checks compare displayed pixels and pointer coordinates after panning, cropping, changing scale or rotating a retained buffer. They also check popup visibility, floating and fullscreen restoration, and that a resize on one output cannot postpone another output's expired frame.
 
+**S05.3** Super+M maximizes the focused window in the work area. Super+F toggles fullscreen on its controlling display. Leaving fullscreen restores the previous state, including maximized. Windows that open behind it cannot take focus or block the restore shortcut. The private desktop checks match XDG state to its configure serial and check displayed pixels, not just requested sizes.
+
 ## S06
 
 **Navigation, input and animation** | Navigation and window styling available with `--native --desktop`. The private input method and window hooks remain test-only. | Session, Policy, Graphics
@@ -134,6 +136,8 @@ The same private clients verify that a popup keeps input when a modal dialog ope
 The keyboard checks switch between US and German layouts, reload with AltGr latched and recover inhibited shortcuts with Super+Escape. Private clients compose Japanese text. Input method popups move to the controlling output above the workspace labels, then disappear on blur. A late frame cannot restore a detached popup. Edits for the previous editor never reach the new one.
 
 **S06.3** Bind `move-to-previous-workspace` and `move-to-next-workspace` to a press, not a repeat or release. `yambaru-desktop-vm` checks home, focus and key delivery after moves in both directions. It also checks that a custom move shortcut and built-in navigation still work after a conflicting reload is rejected.
+
+`toggle-maximized` and `toggle-fullscreen` also require a fresh key press. `yambaru-desktop-vm` checks application state, completed frames and keyboard delivery through maximize, fullscreen and both restore steps.
 
 `nix build -L .#checks.x86_64-linux.yambaru-navigation-vm` uses a virtual touchpad and confirmed VKMS frames. Canceling a swipe kept the original workspace. Lifting after a second swipe switched once. A three-finger drag transferred one file URI without another switch. Both client pairs received two-finger pinches, but not the four-finger gestures or Escape used to close overview. These are guest results, not [physical touchpad qualification](#s02).
 
@@ -160,6 +164,8 @@ The [window scene lab](../README.md#window-scene-lab) uses the last displayed fr
 **S07.1** The [desktop profile](../README.md#sdr-desktop-quickstart) accepts startup programs and configurable shortcuts as literal argument lists. The private Wayland checks cover close requests, inhibited shortcuts, switching layouts, launching on an empty workspace and reloading during a held key. A release keeps its original command but loses permission to run if its input source is revoked.
 
 Use `keyboard.extra_bindings` to add shortcuts to the desktop defaults or to an explicit `keyboard.bindings` list. An empty extra list clears only the additions. Home Manager accepts the same fields. `yambaru-session` checks generated profiles and rejects chords that conflict even in just one XKB layout.
+
+The [desktop shortcuts](../README.md#desktop-shortcuts) include remappable maximize and fullscreen actions. Generated profiles check both new actions and reject a collision with a default shortcut, including an alias in a secondary layout.
 
 Profiles can [include other files](../README.md#optional-wayland-login). Later files override earlier files and local settings take precedence. Invalid changes, include cycles and changes to output scale reject the entire reload. The session checks exercise a 150% display and rollback after a broken include.
 

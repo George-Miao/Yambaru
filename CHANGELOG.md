@@ -22,6 +22,7 @@ Changes are grouped by [delivery stage](docs/TODO.md) and use the same item IDs 
 
 - **S07.1** Set startup programs and keyboard shortcuts in a [desktop profile](README.md#sdr-desktop-quickstart). Commands run without a shell. An explicit binding list replaces the defaults. Profiles can include other files and set a per-output scale from 1 to 3 in steps of 1/120. Scale changes require a restart. Reloading keeps the previous settings on error and never reruns startup programs.
   Add `[[keyboard.extra_bindings]]` to keep the existing shortcuts while defining new ones. Home Manager accepts the same setting. A shortcut conflict in any active keyboard layout rejects the whole update.
+  Desktop profiles and Home Manager accept `toggle-maximized` and `toggle-fullscreen` as press-only actions.
   Use [`yambaru --check-config PATH`](README.md#check-desktop-settings) with the intended login package. It checks your desktop profile, includes and build support for X11 and monitor sharing without starting a session or running configured programs.
   Set [`desktop.rules`](README.md#initial-window-placement) to open an application on a selected monitor, on a fresh workspace or in a floating window. Changing the rules affects new windows only. `yam snapshot` can show the initial placement of the focused window without exposing its application ID or title.
   Reload [`scene.private_apps`](README.md#output-color-and-protected-windows) on the SDR desktop to protect open windows or clear the list with `[]`. Rejected changes keep the previous protection. A change to the set cancels pending SDR exports.
@@ -42,6 +43,7 @@ Changes are grouped by [delivery stage](docs/TODO.md) and use the same item IDs 
   Super+Shift+Page Up or Page Down moves the focused window to the previous or next workspace on its output and follows it without changing its tags. Moving by keyboard or drag no longer puts a window behind a maximized or fullscreen resident.
 - **S06.3** Choose a global or per-window keyboard layout, repeat settings and shortcut cooldowns. Super+Escape restores shortcuts until focus changes. Native release shortcuts recheck the keyboard and focus before acting, without delaying key releases to applications. The private input method keeps its popups with the active editor. The [devices guest](README.md#input-settings-in-the-devices-guest) exercises typing suppression, natural scrolling, handedness and lid and tablet switches. `yam snapshot` reports keyboard sources, pending release status and effective device settings. An unavailable setting is distinct from `false`. Older snapshots remain readable.
   Use the press-only actions `move-to-previous-workspace` and `move-to-next-workspace` to choose your own move shortcuts.
+  Super+M and Super+F follow keyboard focus, not the pointer. A held key never toggles the window twice.
 - **S06.4** In the [window scene lab](README.md#window-scene-lab), clicks follow the window you see, including its rounded corners. Set focus rings, shadows, opacity and dimming. Adjust transition timings or use reduced motion. Dragging still follows your fingers directly. A [window hook](README.md#window-hook) can change colors as windows open, resize and close. A rejected reload keeps the previous effect, keyboard repeat rate and background callback limits together.
   The navigation check now distinguishes the five-second display cleanup timer after unplug from an unwanted animation frame.
 
@@ -53,6 +55,7 @@ Changes are grouped by [delivery stage](docs/TODO.md) and use the same item IDs 
   Applications can finish processing a recent display announcement after unplug, even while the session is locked. Reconnecting the display creates a new output.
 - **S05.2** Only one placement controls client size and scale. Click a preview to take control without sending the click to the application. Transfers wait for an active grab to finish.
 - **S05.3** Super+Space switches between scrolling columns and master-stack. Each layout remembers its own ordering and sizes. Floating, maximizing and fullscreen preserve the layout to restore on return.
+  Press Super+M to maximize or restore and Super+F for fullscreen. Leaving fullscreen restores a previously maximized window. New windows opening behind it cannot block these shortcuts or claim focus on restore.
 - **S05.4** The last committed image stays fitted while the client resizes. Pointer coordinates follow the displayed image, including after a scale or rotation change without a new buffer. Popups stay with the controlling placement.
 
 ## [S04](docs/TODO.md#s04) - HDR, effects and SDR capture
