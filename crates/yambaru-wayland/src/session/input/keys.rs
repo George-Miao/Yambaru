@@ -141,7 +141,7 @@ impl State {
     pub(in crate::session) fn tick_keyboard(&mut self, now: Instant) {
         let gate = self.keyboard_gate(self.keys.inhibition.active());
         if let Some(action) = self.keys.policy.tick(gate, now) {
-            self.shortcut(action);
+            self.shortcut(action, None);
             self.sync_keyboard();
         }
     }
@@ -160,6 +160,7 @@ impl State {
     }
 
     pub(in crate::session) fn cancel_keys(&mut self) {
+        self.cancel_recent();
         self.keys.inhibition = Inhibition::None;
         self.keys.requests.clear();
         self.keys.releases.clear();
@@ -212,6 +213,11 @@ impl State {
             self.prepare_keys()
         };
         let now = Instant::now();
+        // XKB, rather than a hardcoded evdev code, owns the Alt state.
+        // Observe its last transition only after forwarding the original up.
+        let had_alt = !down
+            && self.browsing_recent()
+            && self.keys.policy.alt_held(&self.keyboard.modifier_state());
         let route = if down {
             let mods = self.keyboard.modifier_state();
             let ime = if gate == Gate::Locker {
@@ -229,12 +235,12 @@ impl State {
             Route::Callback => (self.binding)(),
             // Held modifiers can keep the old keymap live across a reload.
             Route::Fire(Action::TogglePresentation) if self.keys.policy.pending() => {}
-            Route::Fire(action) => self.shortcut(action),
+            Route::Fire(action) => self.shortcut(action, Some(code)),
             Route::Release(command) => {
                 if let Some(source) = terminal {
                     self.queue_release(command, source, now);
                 } else if let Some(action) = command.commit(gate) {
-                    self.shortcut(action);
+                    self.shortcut(action, None);
                 }
             }
             Route::Escape => self.keys.inhibition.recover(),
@@ -246,6 +252,14 @@ impl State {
                 self.navigation_key(device, code, modifiers)
             }
             Route::Consume => {}
+        }
+        if cancelled {
+            self.cancel_recent();
+        } else if had_alt
+            && !self.keys.policy.alt_held(&self.keyboard.modifier_state())
+            && self.browsing_recent()
+        {
+            self.release_recent(terminal, now);
         }
         if self.locked() {
             return;

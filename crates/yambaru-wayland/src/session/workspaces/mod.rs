@@ -1,7 +1,7 @@
 //! Opt-in workspace policy. Space keeps role stacking; only the core scene
 //! assigns output membership, controllers and layout in this session.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
@@ -47,6 +47,7 @@ mod navigation;
 mod paint;
 mod preview;
 mod protocol;
+mod recent;
 mod rules;
 mod scratchpad;
 
@@ -108,6 +109,9 @@ pub(super) struct Workspaces {
     reveal: Option<Reveal>,
     follow: Option<Target>,
     navigation: Navigation,
+    recent: Option<recent::Recent>,
+    recent_serial: u64,
+    parked: BTreeSet<OutputId>,
     input: navigation::Input,
     displayed: BTreeMap<OutputId, Displayed>,
     methods: Vec<paint::ShownMethod>,
@@ -133,6 +137,7 @@ enum Focus {
     Replacement(OutputId, WorkspaceId),
     Window(Window),
     Target(Lifetime),
+    Switch(Box<recent::Switch>),
     Survivor(Option<WindowId>),
 }
 
@@ -182,6 +187,9 @@ impl Workspaces {
             follow: None,
             scene: Scene::new(NEXT_EPOCH.fetch_add(1, Ordering::Relaxed)),
             navigation: Navigation::default(),
+            recent: None,
+            recent_serial: 0,
+            parked: BTreeSet::new(),
             input: navigation::Input::default(),
             displayed: BTreeMap::new(),
             methods: Vec::new(),
@@ -240,6 +248,7 @@ impl Workspaces {
 
     pub(super) fn disconnect(&mut self, head: usize) {
         let (id, _) = self.heads.remove(&head).expect("registered head");
+        self.parked.remove(&id);
         self.displayed.remove(&id);
         self.canvases.remove(&id);
         self.methods.retain(|shown| shown.head != head);
@@ -649,21 +658,30 @@ impl State {
     }
 
     pub(super) fn navigation_blocked(&self) -> bool {
+        self.workspaces
+            .as_ref()
+            .is_some_and(|lab| matches!(lab.pending_focus, Some(Focus::Switch(_))))
+            || self.navigation_unsettled()
+    }
+
+    fn navigation_unsettled(&self) -> bool {
         let Some(lab) = &self.workspaces else {
             return false;
         };
         self.picker_blocks()
             || lab.navigation.active()
+            || lab.recent.is_some()
             || lab.displayed.iter().any(|(&output, shown)| {
                 shown.preview.is_some()
+                    || shown.targets.recent.is_some()
                     || shown.targets.is_passive()
                     || lab.scene.desktop().active(output) != Some(shown.workspace)
             })
             || self.heads.iter().any(|head| {
-                head.queued
-                    .workspace
-                    .as_ref()
-                    .is_some_and(|plan| plan.passive())
+                head.queued.workspace.as_ref().is_some_and(|plan| {
+                    !lab.parked.contains(&plan.output)
+                        && (plan.passive() || plan.recent().is_some())
+                })
             })
     }
 
@@ -713,7 +731,7 @@ impl State {
         if defer
             && matches!(
                 lab.pending_focus,
-                Some(Focus::Workspace(..) | Focus::Replacement(..))
+                Some(Focus::Workspace(..) | Focus::Replacement(..) | Focus::Switch(_))
             )
         {
             return true;
@@ -784,6 +802,13 @@ impl State {
     }
 
     fn confirm_workspace_focus(&mut self, output: OutputId, revision: u64) {
+        if matches!(
+            self.workspaces.as_ref().unwrap().pending_focus,
+            Some(Focus::Switch(_))
+        ) {
+            self.confirm_switch(output, revision);
+            return;
+        }
         if !self.keyboard_active
             || self.navigation_blocked()
             || self.popup_grab.is_some()
@@ -836,6 +861,7 @@ impl State {
                     self.workspaces.as_mut().unwrap().keyboard_output = Some(output);
                 }
             }
+            Some(Focus::Switch(_)) => unreachable!("handled before ordinary focus"),
             Some(Focus::Survivor(family)) => {
                 let owner = family.and_then(|window| lab.scene.control().owner(window));
                 if owner.is_none_or(|target| target.output == output) {
@@ -924,6 +950,7 @@ impl State {
             }
         }
         self.reconcile_drag();
+        self.resolve_switch();
         self.resolve_focus();
         self.sync_seat();
         self.workspaces.as_mut().unwrap().configure(self.started)

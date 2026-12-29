@@ -236,6 +236,7 @@ impl Pipeline {
             head.workspace = None;
             head.stopped = true;
             let id = head.id;
+            state.park_workspace(id);
             self.revoke(Some(id));
         }
     }
@@ -251,6 +252,8 @@ impl Pipeline {
         else {
             return false;
         };
+        // Readback rejected a completed flip, not a failed submission.
+        state.invalidate_navigation(head.id);
         head.reject(state, target);
         // A failed readback invalidates the current signal, even when a
         // successful SDR restore may later make the same connector usable.
@@ -495,7 +498,7 @@ impl Pipeline {
             || !queued.shell_current(state)
         {
             if head.queue.submitted() == Some(target) {
-                state.invalidate_cards(head.id);
+                state.invalidate_navigation(head.id);
                 head.reject(state, target);
                 if let Some(workspace) = &mut head.workspace {
                     workspace.invalidate();

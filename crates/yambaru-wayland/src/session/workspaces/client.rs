@@ -35,6 +35,7 @@ pub(super) struct Client {
     pub window: Window,
     pub urgent: bool,
     pub registered: u64,
+    pub last_focus: u64,
     pub(super) origin: Option<(OutputId, WorkspaceId)>,
     pub(super) initial: Option<Initial>,
     // Resolved on identity or policy change, never in a frame's paint loop.
@@ -187,6 +188,7 @@ impl Workspaces {
         self.clients.entry(key(window)).or_insert_with(|| Client {
             window: window.clone(),
             registered: self.focus_revision,
+            last_focus: 0,
             origin,
             initial: None,
             style: self.appearance.matched(window),
@@ -543,6 +545,7 @@ impl Workspaces {
                     let workspace = origin.map_or(workspace, |origin| origin.workspace);
                     let window = desktop.open(workspace).map_err(io::Error::other)?;
                     self.members.insert(window, key);
+                    client.last_focus = 0;
                     client.role =
                         Role::Member(window, mem::take(history).into_surface(window, LAYOUT_WAIT));
                     if let Some((name, _)) = arrival {
@@ -565,6 +568,7 @@ impl Workspaces {
                             && self.follow.is_none()
                             && self.reveal.is_none()
                             && !self.navigation.active()
+                            && self.recent.is_none()
                             && let Some(ScratchChange::Shown(placement)) =
                                 self.scene.toggle_named_scratchpad(workspace, &name)
                         {
@@ -573,6 +577,7 @@ impl Workspaces {
                     } else if client.registered == self.focus_revision
                         && self.scene.control().grab().is_none()
                         && !self.navigation.active()
+                        && self.recent.is_none()
                         && self.pending_focus.is_none()
                         && self
                             .scene

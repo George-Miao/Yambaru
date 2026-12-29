@@ -36,7 +36,9 @@ impl State {
         else {
             return false;
         };
-        self.discard_scene(head.id);
+        let id = head.id;
+        self.invalidate_navigation(id);
+        self.discard_scene(id);
         true
     }
 

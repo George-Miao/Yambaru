@@ -74,6 +74,7 @@ impl State {
     }
 
     pub(in crate::session) fn revoke_key(&mut self, device: u64, code: u32) {
+        self.cancel_recent();
         self.keys.policy.revoke(device, code);
         self.keys
             .releases
@@ -84,7 +85,14 @@ impl State {
     }
 
     pub(in crate::session) fn release_deadline(&self) -> Option<Instant> {
-        self.keys.releases.front().map(|r| r.due)
+        self.keys
+            .releases
+            .front()
+            .map(|r| r.due)
+            .into_iter()
+            .chain(self.recent_release().map(|(due, _)| due))
+            .chain(self.switch_release().map(|_| self.started))
+            .min()
     }
 
     pub(in crate::session) fn settle_releases(
@@ -93,9 +101,27 @@ impl State {
         force: bool,
         mut live: impl FnMut(native::Release) -> bool,
     ) {
+        if !force && let Some(source) = self.switch_release() {
+            if live(source) {
+                self.enter_switch();
+            } else {
+                self.cancel_recent();
+            }
+        }
+        if let Some((due, source)) = self.recent_release()
+            && (force || due <= now)
+        {
+            if live(source) {
+                self.authorize_recent(Some(source));
+            } else {
+                self.cancel_recent();
+            }
+        }
         while self
-            .release_deadline()
-            .is_some_and(|due| force || due <= now)
+            .keys
+            .releases
+            .front()
+            .is_some_and(|next| force || next.due <= now)
         {
             // Recheck after each action: a workspace command can change focus,
             // activate a grab or enter overview and discard the rest.
@@ -106,7 +132,7 @@ impl State {
             if live(next.source)
                 && let Some(action) = next.command.commit(gate)
             {
-                self.shortcut(action);
+                self.shortcut(action, None);
             }
             self.sync_keyboard();
         }

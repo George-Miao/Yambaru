@@ -112,6 +112,7 @@ struct Receipt {
     bodies: Vec<Body>,
     fills: Vec<Fill>,
     hud: Option<Rc<Upload>>,
+    switcher: bool,
     foreground: usize,
     cursor: usize,
     passive: bool,
@@ -202,6 +203,7 @@ impl Head {
             bodies: Vec::new(),
             fills: Vec::new(),
             hud: None,
+            switcher: plan.switcher(),
             foreground: 0,
             cursor: 0,
             passive,
@@ -368,6 +370,7 @@ impl Receipt {
                 && let Some(shell) = shell
             {
                 if self.picker.is_none()
+                    && !self.switcher
                     && let Some(upload) = &self.hud
                 {
                     draws.push(upload.draw());
@@ -406,6 +409,14 @@ impl Receipt {
         }
         if cast != Some(false) {
             scene.crosshair(&mut draws, pass.cursor);
+        }
+        // Keep the original cursor in captures; place only the display's
+        // selection above client-controlled cursor surfaces.
+        if shell.is_some()
+            && self.switcher
+            && let Some(upload) = &self.hud
+        {
+            draws.push(upload.draw());
         }
         let size = [scene.clip.size.w as u32, scene.clip.size.h as u32];
         if shell.is_some()

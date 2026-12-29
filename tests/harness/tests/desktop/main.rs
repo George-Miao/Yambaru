@@ -13,6 +13,7 @@ use yambaru_harness::{ClientEvent as Event, XdgClient};
 #[path = "../support/common.rs"]
 mod common;
 mod placement;
+mod recent;
 mod selection;
 #[path = "../support/server.rs"]
 mod server;

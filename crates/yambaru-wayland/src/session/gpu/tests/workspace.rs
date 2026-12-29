@@ -23,6 +23,7 @@ use crate::session::tests::{Client as App, receive};
 use crate::{GraphicsConfig, SceneProfile, Style, Timing, WindowConfig, WorkspaceMode};
 
 mod jumps;
+mod recent;
 
 pub(super) fn render(heads: usize, test: impl AsyncFnOnce(&mut Session)) {
     run(heads, State::enable_render_workspaces, test);

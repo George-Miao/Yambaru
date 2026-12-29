@@ -21,19 +21,21 @@ use crate::{GrabOwner, GraphicsConfig, OutputConfig, SceneProfile, SignalPolicy,
 
 mod picker;
 mod scratchpad;
+mod switch;
 
 // Use the desktop policy and a real XDG client on a local software output.
 // Only the guest binds a native seat and provides actual DRM flips.
 fn desktop() -> Fixture {
+    desktop_at(96, 64)
+}
+
+// Only 96x64 fits Fixture's pitched scanout slot. At other sizes use
+// Session::present_workspaces to present the virtual output directly.
+fn desktop_at(width: i32, height: i32) -> Fixture {
     let mut f = Fixture::with_session(|listener| {
-        let mut session = Session::new(
-            listener,
-            Target::Virtual {
-                width: 96,
-                height: 64,
-            },
-            || panic!("desktop intercepted the client's F12"),
-        )
+        let mut session = Session::new(listener, Target::Virtual { width, height }, || {
+            panic!("desktop intercepted the client's F12")
+        })
         .unwrap();
         let state = &mut session.state;
         state.pointer_inside = false;
@@ -202,7 +204,10 @@ fn lock_retires_a_submitted_desktop_without_granting_its_callbacks() {
 }
 
 fn two_tiles() -> Fixture {
-    let mut f = desktop();
+    add_tile(desktop())
+}
+
+fn add_tile(mut f: Fixture) -> Fixture {
     let workspace = f
         .session
         .state

@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 use smithay::backend::input::KeyState;
 use smithay::input::keyboard::{Layout, ModifiersState, xkb};
 use smithay::reexports::wayland_server::ListeningSocket;
+use yambaru_core::scene::WindowScope;
 
 use super::{
     Action, Binding, Gate, Key, Masks, Memory, Modifiers, Policy, Profile, Request, Route, SUPER,
@@ -610,6 +611,109 @@ fn desktop_chords_own_one_pair_but_not_f12_or_inhibited_input() {
 }
 
 #[test]
+fn window_switches_use_physical_keys_in_both_directions_only_on_an_open_desktop() {
+    let mut keys = keys(Profile {
+        layouts: vec!["us".into(), "ru".into()],
+        ..Profile::desktop()
+    });
+    let now = Instant::now();
+    for (code, ctrl, logo, scope) in [
+        (15, false, false, WindowScope::Global),
+        (15, true, false, WindowScope::Workspace),
+        (15, false, true, WindowScope::Output),
+        (41, false, false, WindowScope::App),
+    ] {
+        for shift in [false, true] {
+            let mut mods = ModifiersState {
+                alt: true,
+                shift,
+                ctrl,
+                logo,
+                ..Default::default()
+            };
+            mods.serialized.layout_effective = 1;
+            for (gate, down) in [
+                (DESKTOP, Route::Fire(Action::SwitchWindow(scope))),
+                (OPEN, Route::Forward),
+                (Gate::InhibitedDesktop, Route::Forward),
+                (Gate::Locker, Route::Forward),
+                (Gate::Guarded(Scope::Desktop), Route::Consume),
+                (Gate::BlockedDesktop, Route::Consume),
+            ] {
+                let up = if down == Route::Forward {
+                    Route::Forward
+                } else {
+                    Route::Consume
+                };
+                assert_eq!(keys.press(1, code, gate, mods, None, now), down);
+                assert_eq!(keys.release(1, code, false, DESKTOP, now), up);
+            }
+        }
+    }
+}
+
+#[test]
+fn window_switches_require_reachable_non_modifier_keys_where_mapped() {
+    let switch = |key| Binding {
+        action: Action::SwitchWindow(WindowScope::Global),
+        modifiers: Modifiers {
+            alt: true,
+            ..Default::default()
+        },
+        ..shortcut(key, Trigger::Press)
+    };
+    for code in [1, 42, 56, 125] {
+        assert!(profile(vec![switch(Key::Code(code))]).prepare().is_err());
+    }
+    assert!(
+        profile(vec![switch(Key::Symbol("Escape".into()))])
+            .prepare()
+            .is_err()
+    );
+    let no_alt = || vec!["lv3:alt_switch".into()];
+    let explicit = Profile {
+        options: no_alt(),
+        ..profile(vec![switch(Key::Code(15))])
+    };
+    assert!(explicit.prepare().is_err());
+    let mut implicit = keys(Profile {
+        layouts: vec!["us".into()],
+        options: no_alt(),
+        ..Profile::desktop()
+    });
+    let mods = ModifiersState {
+        logo: true,
+        ..Default::default()
+    };
+    assert_eq!(
+        implicit.press(1, 15, DESKTOP, mods, None, Instant::now()),
+        Route::Fire(Action::ToggleTabs)
+    );
+    let missing_super = Profile {
+        options: vec!["altwin:alt_win".into()],
+        ..profile(vec![Binding {
+            modifiers: Modifiers { alt: true, ..SUPER },
+            ..switch(Key::Code(15))
+        }])
+    };
+    assert!(missing_super.prepare().is_err());
+
+    let mut keys = keys(profile(vec![switch(Key::Symbol("udiaeresis".into()))]));
+    let now = Instant::now();
+    let mut mods = ModifiersState {
+        alt: true,
+        ..Default::default()
+    };
+    assert_eq!(keys.press(1, 26, DESKTOP, mods, None, now), Route::Forward);
+    assert_eq!(keys.release(1, 26, false, DESKTOP, now), Route::Forward);
+    mods.serialized.layout_effective = 1;
+    assert_eq!(
+        keys.press(1, 26, DESKTOP, mods, None, now),
+        Route::Fire(Action::SwitchWindow(WindowScope::Global))
+    );
+}
+
+#[test]
 fn column_keys_are_physical_but_symbolic_aliases_follow_the_active_group() {
     let mut bindings = Profile::desktop().bindings.unwrap();
     let chords = [
@@ -1149,6 +1253,7 @@ fn stop_sharing_rejects_mapped_buttons_and_symbol_less_keys() {
                 action: Action::StopSharing,
                 ..shortcut(Key::Code(code), Trigger::Press)
             }],
+            false,
         )
         .unwrap()
         .can_stop_sharing

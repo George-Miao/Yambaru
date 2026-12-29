@@ -242,6 +242,32 @@ fn extra_bindings_extend_only_the_selected_desktop_shortcuts() {
 }
 
 #[test]
+fn window_switches_require_desktop_and_an_alt_press() {
+    for (name, scope) in [
+        ("switch-window", WindowScope::Global),
+        ("switch-window-output", WindowScope::Output),
+        ("switch-window-workspace", WindowScope::Workspace),
+        ("switch-window-app", WindowScope::App),
+    ] {
+        let base = format!("version=1\n[[keyboard.bindings]]\ncode=33\naction='{name}'");
+        let text = format!("{base}\nmodifiers=['alt','shift']");
+        let file: File = toml::from_str(&text).unwrap();
+        let profile = file.keyboard.resolve(true).unwrap();
+        assert_eq!(
+            profile.bindings.as_ref().unwrap()[0].action,
+            Action::SwitchWindow(scope)
+        );
+        profile.prepare().unwrap();
+        assert!(parse(text.as_bytes(), Policy::Native).is_err());
+        assert!(parse(base.as_bytes(), Policy::DesktopLogin).is_err());
+        for trigger in ["release", "repeat"] {
+            let text = format!("{text}\ntrigger='{trigger}'");
+            assert!(parse(text.as_bytes(), Policy::DesktopLogin).is_err());
+        }
+    }
+}
+
+#[test]
 fn minimize_requires_restore_after_combining_desktop_bindings() {
     let minimize = "{code=49, action='minimize', cooldown_ms=150}";
     let restore = "{code=50, action='restore-minimized', cooldown_ms=200}";
@@ -416,6 +442,10 @@ fn extra_bindings_cannot_shadow_a_chord_in_any_layout() {
         ("", "symbol='plus'\nmodifiers=['super']"),
         ("", "code=15\nmodifiers=['super']"),
         ("", "symbol='Tab'\nmodifiers=['super']"),
+        ("", "symbol='Tab'\nmodifiers=['alt']"),
+        ("", "code=15\nmodifiers=['ctrl','alt','shift']"),
+        ("", "code=15\nmodifiers=['super','alt']"),
+        ("", "code=41\nmodifiers=['alt','shift']"),
         ("", "code=19\nmodifiers=['super']"),
         ("", "symbol='r'\nmodifiers=['super']"),
         ("", "code=17\nmodifiers=['super']"),

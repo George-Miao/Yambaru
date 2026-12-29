@@ -150,6 +150,12 @@ let
       and are not isolated from each other.
     '';
   };
+  windowSwitches = [
+    "switch-window"
+    "switch-window-output"
+    "switch-window-workspace"
+    "switch-window-app"
+  ];
   binding = table {
     code = optional (between 1 767) "Physical evdev key code, instead of symbol.";
     symbol = optional (addCheck types.str exact) "Level-zero XKB keysym, instead of code.";
@@ -166,53 +172,56 @@ let
     ]) "Key event that fires this binding.";
     cooldown_ms = optional (between 0 60000) "Minimum interval between activations in milliseconds.";
     action = mkOption {
-      type = enum [
-        "overview"
-        "focus-left"
-        "focus-right"
-        "focus-up"
-        "focus-down"
-        "next-layout"
-        "toggle-layout"
-        "toggle-vertical"
-        "toggle-grid"
-        "toggle-monocle"
-        "toggle-split"
-        "rotate-split"
-        "cycle-split"
-        "stack-left"
-        "unstack"
-        "toggle-tabs"
-        "cycle-width"
-        "toggle-fit"
-        "cycle-height"
-        "reset-height"
-        "toggle-presentation"
-        "toggle-floating"
-        "toggle-always-on-top"
-        "toggle-sticky"
-        "toggle-maximized"
-        "toggle-fullscreen"
-        "toggle-simulated-fullscreen"
-        "minimize"
-        "restore-minimized"
-        "stash"
-        "scratchpad"
-        "toggle-scratchpad"
-        "cycle-scratchpad"
-        "previous-workspace"
-        "next-workspace"
-        "move-to-previous-workspace"
-        "move-to-next-workspace"
-        "lock"
-        "stop-sharing"
-        "screenshot"
-        "screenshot-output"
-        "screenshot-window"
-        "close"
-        "quit"
-        "spawn"
-      ];
+      type = enum (
+        windowSwitches
+        ++ [
+          "overview"
+          "focus-left"
+          "focus-right"
+          "focus-up"
+          "focus-down"
+          "next-layout"
+          "toggle-layout"
+          "toggle-vertical"
+          "toggle-grid"
+          "toggle-monocle"
+          "toggle-split"
+          "rotate-split"
+          "cycle-split"
+          "stack-left"
+          "unstack"
+          "toggle-tabs"
+          "cycle-width"
+          "toggle-fit"
+          "cycle-height"
+          "reset-height"
+          "toggle-presentation"
+          "toggle-floating"
+          "toggle-always-on-top"
+          "toggle-sticky"
+          "toggle-maximized"
+          "toggle-fullscreen"
+          "toggle-simulated-fullscreen"
+          "minimize"
+          "restore-minimized"
+          "stash"
+          "scratchpad"
+          "toggle-scratchpad"
+          "cycle-scratchpad"
+          "previous-workspace"
+          "next-workspace"
+          "move-to-previous-workspace"
+          "move-to-next-workspace"
+          "lock"
+          "stop-sharing"
+          "screenshot"
+          "screenshot-output"
+          "screenshot-window"
+          "close"
+          "quit"
+          "spawn"
+        ]
+      );
       description = "Desktop action to perform.";
     };
     name = optional (types.strMatching "[a-zA-Z0-9._-]{1,64}") "Case-sensitive name required only for scratchpad. Bindings with the same name must use identical commands.";
@@ -299,6 +308,10 @@ let
       (b.action == "spawn" || b.action == "scratchpad") == (b ? command)
     ) "Yambaru bindings must set command if and only if the action is spawn or scratchpad.";
     assert lib.assertMsg (lib.allUnique (b.modifiers or [ ])) "Duplicate Yambaru shortcut modifier.";
+    assert lib.assertMsg (
+      !(lib.elem b.action windowSwitches)
+      || (lib.elem "alt" (b.modifiers or [ ]) && b.trigger or "press" == "press")
+    ) "Yambaru ${b.action} bindings require a key press with Alt.";
     assert lib.assertMsg (
       !(lib.elem b.action [
         "lock"

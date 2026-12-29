@@ -4,7 +4,7 @@ Use the [delivery map](#delivery-map) to find a stage. Each checklist has expand
 
 See [AGENTS.md](../AGENTS.md) for ownership and review, and the README for the [target demo](../README.md#target-demo), [runtime contracts](../README.md#architecture) and [test fixtures](../README.md#test-pipeline).
 
-**In progress: S08.3.** Add a recent-window switcher with global, output, workspace and same-app scopes. Keep the preview private, cancel on source loss and change focus only after presentation. Gate B remains open for physical qualification.
+**In progress: S08.3.** Add per-display overview corners. Keep them off by default, require a deliberate dwell and suppress them during games, grabs and private input. Gate B remains open for physical qualification.
 
 ## Delivery map
 
@@ -477,6 +477,8 @@ The picker waits for its prompt to appear and keeps input away from apps until t
 **S08.2** The `scratchpad` action launches a named window on demand. Only the first independent window on that launch's ordinary Wayland connection can claim the name. Repeated presses, a different app using the same ID, slow startup, lock and focus changes were checked. A timed-out launch kept the same empty workspace ID even during a repaint before the client was destroyed. `yambaru-session` checked aliases and conflicts across included profiles. `yambaru-desktop-vm` retried after a failed launch, held the next invocation before mapping, then checked the same foot process and window through repeated toggles, reload and closure. `yambaru-session-vm` and `yambaru-lock-vm` passed.
 
 **S08.3** [Numbered overview cards](../README.md#workspace-lab-controls) keep their workspace numbers through a browse, including across workspace 10. Headless clients on two scales and Lavapipe checked the painted numbers, fast presses, source loss, stale and obscured frames, and keyboard and IME isolation. `yambaru-navigation-vm` and `yambaru-desktop-vm` checked each displayed selection, held number-row and keypad jumps in both directions, focus transfer and empty keyboard enter payloads. `yambaru-lock-vm` and `yambaru-cast-vm` passed.
+
+**S08.3** [Scoped switching](../README.md#switch-recent-windows) follows recent focus across displays, within one display or workspace, or by committed application ID. Real clients checked reverse cycling, both Alt keys, inhibition, cancellation and paired key delivery. Two-head Pixman and Vulkan tests covered stale and rejected frames, failed signal readback, parked displays, unplug, grabs, lock, scratchpad rollback, disappearing targets and private captures. The installed desktop guest switched in both directions and kept focus on Escape and kernel reset. The session, device, lock, shell, cast and navigation checks also passed.
 
 ## S09
 

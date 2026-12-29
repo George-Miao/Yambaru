@@ -19,8 +19,8 @@ use crate::session::shell::top;
 
 const KEY_ESC: u32 = 1;
 const KEY_ENTER: u32 = 28;
-const KEY_UP: u32 = 103;
-const KEY_DOWN: u32 = 108;
+pub(super) const KEY_UP: u32 = 103;
+pub(super) const KEY_DOWN: u32 = 108;
 const BTN_LEFT: u32 = 0x110;
 
 // Physical digits, independent of layout, shift state, Num Lock and IME.
@@ -44,6 +44,7 @@ impl State {
     // A hot-unplug is not a seat reset. Keep consumed edges, Smithay
     // modifiers and captures on other heads intact through their releases.
     pub(in crate::session) fn retire_workspace_input(&mut self, head: usize) {
+        self.cancel_recent();
         let output = self.workspaces.as_ref().expect("workspace output").heads[&head].0;
         self.drag_unplugged(output);
         if self.heads.len() == 1 {
@@ -125,6 +126,7 @@ impl State {
     }
 
     pub(in crate::session) fn reconcile_navigation(&mut self) {
+        self.reconcile_recent();
         if !self
             .workspaces
             .as_ref()
@@ -150,6 +152,7 @@ impl State {
     }
 
     pub(in crate::session) fn retire_navigation_device(&mut self, device: u64) {
+        self.cancel_recent();
         if let Some(lab) = &mut self.workspaces
             && lab.navigation.active()
         {
@@ -161,6 +164,7 @@ impl State {
     }
 
     pub(in crate::session) fn cancel_navigation(&mut self) {
+        self.cancel_recent();
         if let Some(lab) = &mut self.workspaces
             && lab.navigation.active()
         {
@@ -176,7 +180,7 @@ impl State {
         }
     }
 
-    fn navigation_changed(&mut self) {
+    pub(super) fn navigation_changed(&mut self) {
         self.suppress_shortcuts();
         self.invalidate_activation();
         self.trigger = None;
@@ -434,6 +438,9 @@ impl State {
             return;
         }
         self.reconcile_navigation();
+        if self.recent_key(code, modifiers) {
+            return;
+        }
         let Some(lab) = self.workspaces.as_deref_mut() else {
             return;
         };
@@ -466,14 +473,14 @@ impl State {
 
     // A keyboard command follows the presented owner, not a pointer parked
     // on another head. The empty tail and an untouched seat have no owner.
-    fn shortcut_output(&self) -> Option<OutputId> {
+    pub(super) fn shortcut_output(&self) -> Option<OutputId> {
         let lab = self.workspaces.as_ref()?;
         self.focused_target()
             .map(|target| target.output)
             .or(lab.keyboard_output)
             .or_else(|| self.pointer_output())
-            .or_else(|| lab.displayed.keys().next().copied())
             .filter(|id| lab.displayed.contains_key(id))
+            .or_else(|| lab.displayed.keys().next().copied())
     }
 
     fn adjacent_workspace(&self, output: OutputId, step: isize) -> Option<WorkspaceId> {
@@ -722,17 +729,23 @@ impl State {
         }
     }
 
-    pub(in crate::session) fn shortcut(&mut self, action: Shortcut) {
+    pub(in crate::session) fn shortcut(&mut self, action: Shortcut, press: Option<u32>) {
         if !action.edits_window()
             && !matches!(
                 action,
-                Shortcut::NextLayout | Shortcut::Overview | Shortcut::StopSharing
+                Shortcut::NextLayout
+                    | Shortcut::Overview
+                    | Shortcut::StopSharing
+                    | Shortcut::SwitchWindow(_)
             )
         {
             self.invalidate_activation();
             self.trigger = None;
         }
         match action {
+            Shortcut::SwitchWindow(scope) => {
+                self.open_recent(scope, press.expect("press-only window switcher"))
+            }
             Shortcut::Overview => {
                 let output = if self.desktop() {
                     self.shortcut_output()

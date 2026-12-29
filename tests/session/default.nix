@@ -436,6 +436,44 @@ let
   };
   bCode = extraKey toggleSplit.action { code = 48; };
   bSymbol = extraKey rotateSplit.action { symbol = "b"; };
+  windowSwitches = [
+    {
+      code = 36;
+      modifiers = [ "alt" ];
+      action = "switch-window";
+    }
+    {
+      code = 36;
+      modifiers = [
+        "alt"
+        "ctrl"
+      ];
+      action = "switch-window-workspace";
+    }
+    {
+      code = 36;
+      modifiers = [
+        "alt"
+        "super"
+      ];
+      action = "switch-window-output";
+    }
+    {
+      symbol = "j";
+      modifiers = [
+        "alt"
+        "shift"
+      ];
+      action = "switch-window-app";
+    }
+  ];
+  recentTab = extraKey "switch-window" { code = 15; };
+  recentGrave = extraKey "switch-window-app" { symbol = "grave"; };
+  spareAlt = [
+    "alt"
+    "ctrl"
+    "super"
+  ];
   stackLeft = {
     code = 26;
     modifiers = superCtrl;
@@ -635,7 +673,8 @@ let
     picker
     screenshot
     screenshotWindow
-  ];
+  ]
+  ++ windowSwitches;
   remapped = file { keyboard.bindings = pressActions; };
   spaceKey =
     modifier:
@@ -936,6 +975,9 @@ in
           motion.reduced = true;
         }
       ];
+    assert lib.all (
+      binding: rejected { keyboard.extra_bindings = [ (binding // { modifiers = [ "ctrl" ]; }) ]; }
+    ) windowSwitches;
     assert rejected { desktop.ipc_reload = "true"; };
     assert rejected { desktop.ipc_reload = 1; };
     assert rejected { desktop.xwayland = "true"; };
@@ -1060,24 +1102,27 @@ in
               in
               rejected { keyboard.bindings = [ invalid ]; } && rejected { keyboard.extra_bindings = [ invalid ]; }
             )
-            [
-              vertical
-              grid
-              monocle
-              toggleSplit
-              rotateSplit
-              cycleSplit
-              stackLeft
-              unstack
-              toggleTabs
-              cycleWidth
-              toggleFit
-              cycleHeight
-              resetHeight
-              simulated
-              alwaysOnTop
-              sticky
-            ]
+            (
+              [
+                vertical
+                grid
+                monocle
+                toggleSplit
+                rotateSplit
+                cycleSplit
+                stackLeft
+                unstack
+                toggleTabs
+                cycleWidth
+                toggleFit
+                cycleHeight
+                resetHeight
+                simulated
+                alwaysOnTop
+                sticky
+              ]
+              ++ windowSwitches
+            )
         && lib.all (
           binding:
           let
@@ -1220,6 +1265,10 @@ in
           {"code": 99, "modifiers": ["shift"], "action": "screenshot"},
           {"code": 99, "action": "screenshot-output"},
           {"code": 99, "modifiers": ["ctrl"], "action": "screenshot-window"},
+          {"code": 36, "modifiers": ["alt"], "action": "switch-window"},
+          {"code": 36, "modifiers": ["alt", "ctrl"], "action": "switch-window-workspace"},
+          {"code": 36, "modifiers": ["alt", "super"], "action": "switch-window-output"},
+          {"symbol": "j", "modifiers": ["alt", "shift"], "action": "switch-window-app"},
       ]}
       cleared_moves = tomllib.loads(Path("${clearMoves}").read_text())
       assert cleared_moves["include"] == ["moves.toml"]
@@ -1344,6 +1393,29 @@ in
           ("${bSymbol [ "alt" ]}", "${bSymbol [ "super" ]}", "${bSymbol superShift}", "${bSymbol superCtrl}"),
           ("${tabCode superCtrl}", "${tabCode [ "super" ]}"),
           ("${tabSymbol superCtrl}", "${tabSymbol [ "super" ]}"),
+          ("${recentTab spareAlt}", "${recentTab [ "alt" ]}", "${
+            recentTab [
+              "alt"
+              "shift"
+            ]
+          }",
+           "${
+             recentTab [
+               "alt"
+               "ctrl"
+             ]
+           }", "${
+             recentTab [
+               "alt"
+               "super"
+             ]
+           }"),
+          ("${recentGrave spareAlt}", "${recentGrave [ "alt" ]}", "${
+            recentGrave [
+              "alt"
+              "shift"
+            ]
+          }"),
           ("${rCode [ "alt" ]}", "${rCode [ "super" ]}", "${rCode superShift}", "${rCode superCtrl}"),
           ("${rSymbol [ "alt" ]}", "${rSymbol [ "super" ]}", "${rSymbol superShift}", "${rSymbol superCtrl}"),
           ("${wCode [ "alt" ]}", "${wCode [ "super" ]}"),

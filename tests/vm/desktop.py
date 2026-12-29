@@ -782,6 +782,83 @@ def sticky_roundtrip(pair, keyboard, head, epoch, owner):
     return restored
 
 
+def switch_windows(pair, keyboard, head):
+    original = seat()["focus"]
+    assert original is not None
+    pair.sync()
+
+    def frame():
+        # Fence the observed input with a new surface callback. An older
+        # submission can still flip after the seat processes the chord.
+        pair.send("frame")
+        pair.wait("frame", client="A", id=0)
+
+    for action, source, target in (
+        ("held", "B", "A"),
+        ("quick", "A", "B"),
+        ("escape", "B", "B"),
+        ("reset", "B", "B"),
+    ):
+        pair.events.clear()
+        key(keyboard, e.KEY_LEFTALT, True)
+        key(keyboard, e.KEY_TAB, True)
+        # On the return trip release both keys without waiting for a flip.
+        if action != "quick":
+            seat(lambda s: s["keys_down"] == 2)
+            frame()
+            preview = snapshot(lambda n: presented(n, head["presented_frame"]))
+            assert preview["seat"]["focus"] == original
+            shown = single_head(preview)
+            assert shown["generation"] == head["generation"] and shown["workspace"] == head["workspace"]
+            head = shown
+            pair.sync()
+            assert not pair.all("keyboard_leave") and not pair.all("keyboard_enter")
+
+        if action != "held":
+            key(keyboard, e.KEY_TAB, False)
+        if action == "escape":
+            key(keyboard, e.KEY_ESC, True)
+            key(keyboard, e.KEY_ESC, False)
+        if action == "reset":
+            # An all-up kernel reset is not a physical Alt release.
+            keyboard.write(e.EV_KEY, e.KEY_LEFTALT, 0)
+            keyboard.write(e.EV_SYN, e.SYN_REPORT, 1)
+        else:
+            key(keyboard, e.KEY_LEFTALT, False)
+
+        if source != target:
+            pair.wait("keyboard_enter", client=target)
+            if action == "held":
+                # Neither the enter payload nor the later up may leak Tab.
+                key(keyboard, e.KEY_TAB, False)
+        else:
+            pair.wait("key", client=source, key=e.KEY_LEFTALT, pressed=False)
+            snapshot(lambda n: not n["seat"]["keys_down"] and n["keyboard"]["settled"])
+            frame()
+
+        state = snapshot(lambda n: presented(n, head["presented_frame"]) and
+                         not n["seat"]["keys_down"] and n["keyboard"]["settled"])
+        idle(state["seat"])
+        focus = state["seat"]["focus"]
+        assert focus is not None and (focus == original) == (target == "B")
+        shown = single_head(state)
+        assert shown["generation"] == head["generation"] and shown["workspace"] == head["workspace"]
+        head = shown
+        pair.sync()
+        assert not pair.all("enter_key")
+        keys = pair.all("key")
+        assert [(ev["client"], ev["key"], ev["pressed"]) for ev in keys] == [
+            (source, e.KEY_LEFTALT, True), (source, e.KEY_LEFTALT, False),
+        ]
+        if source != target:
+            assert keys[-1]["seq"] < pair.one("keyboard_leave", source)["seq"]
+            pair.one("keyboard_enter", target)
+        else:
+            assert not pair.all("keyboard_leave") and not pair.all("keyboard_enter")
+    print("desktop: Alt+Tab switched both ways; Escape and input reset kept focus")
+    return head
+
+
 def picker(pair, keyboard, mouse, head):
     center_y(mouse)
     before = aim(mouse)
@@ -866,6 +943,7 @@ def shortcuts(keyboard, mouse, frame):
         epoch, owner = workspace_moves(pair, keyboard, head)
         head = window_states(pair, keyboard, epoch, owner)
         head = sticky_roundtrip(pair, keyboard, head, epoch, owner)
+        head = switch_windows(pair, keyboard, head)
         picker(pair, keyboard, mouse, head)
     empty_tail(head)
 

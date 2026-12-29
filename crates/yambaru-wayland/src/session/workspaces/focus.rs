@@ -182,6 +182,7 @@ impl State {
         let id = self.workspaces.as_ref().unwrap().family(window).unwrap();
         let lab = self.workspaces.as_mut().unwrap();
         let client = lab.clients.get_mut(&lab.members[&id]).unwrap();
+        client.last_focus = lab.focus_revision;
         self.dirty |= std::mem::take(&mut client.urgent);
         // A close can give the keyboard to a still-visible survivor before
         // the next flip. A minimize can do so on that flip. Both take
@@ -278,6 +279,24 @@ impl State {
         if lab.scene.focus(target.placement).is_err() {
             return;
         }
+        if !self.navigation_blocked()
+            && let Some(window) = self.presented_window(target, requested)
+        {
+            self.focus(Some(&window));
+        } else {
+            let lab = self.workspaces.as_mut().unwrap();
+            lab.focus_revision += 1;
+            lab.pending_focus = Some(Focus::Target(lifetime));
+        }
+        self.dirty = true;
+    }
+
+    pub(super) fn presented_window(
+        &self,
+        target: Target,
+        requested: Option<Window>,
+    ) -> Option<Window> {
+        let lab = self.workspaces.as_ref().unwrap();
         let id = target.placement.window;
         let root = &lab.clients[&lab.members[&id]].window;
         let window = requested
@@ -300,15 +319,7 @@ impl State {
             .is_some_and(|view| view.tab.is_some());
         let ready = !selected || lab.displayed_tab(target).is_some();
         let window = self.modal_for(&window).cloned().unwrap_or(window);
-        if ready && self.visible_owner(&window) == Some(target.output) && !self.navigation_blocked()
-        {
-            self.focus(Some(&window));
-        } else {
-            let lab = self.workspaces.as_mut().unwrap();
-            lab.focus_revision += 1;
-            lab.pending_focus = Some(Focus::Target(lifetime));
-        }
-        self.dirty = true;
+        (ready && self.visible_owner(&window) == Some(target.output)).then_some(window)
     }
 
     // Do not replay activation, a hidden reveal, or a speculative handoff on
@@ -316,6 +327,7 @@ impl State {
     pub(in crate::session) fn suspend_workspace_focus(
         &mut self,
     ) -> Option<(Window, Lifetime, u64)> {
+        self.cancel_recent();
         self.invalidate_activation();
         let lab = self.workspaces.as_mut()?;
         lab.focus_revision += 1;

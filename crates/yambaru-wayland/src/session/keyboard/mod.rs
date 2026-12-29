@@ -11,6 +11,8 @@ mod tests;
 use std::io;
 use std::sync::Arc;
 
+use yambaru_core::scene::WindowScope;
+
 use self::bindings::Plan;
 pub(super) use self::bindings::{Gate, Release, Route, Scope};
 pub(super) use self::policy::{Masks, Policy};
@@ -39,6 +41,8 @@ pub struct Profile {
 
     /// Omission retains the workspace shortcuts. An empty list clears them.
     pub bindings: Option<Vec<Binding>>,
+    /// Offer the built-in switch chords only where XKB can produce them.
+    pub default_switches: bool,
 }
 
 impl Default for Profile {
@@ -55,6 +59,7 @@ impl Default for Profile {
             caps_lock: None,
             num_lock: None,
             bindings: None,
+            default_switches: false,
         }
     }
 }
@@ -96,6 +101,7 @@ pub struct Modifiers {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Action {
     Overview,
+    SwitchWindow(WindowScope),
     FocusLeft,
     FocusRight,
     FocusUp,
@@ -275,6 +281,7 @@ impl Profile {
             .collect();
         Self {
             bindings: Some(bindings),
+            default_switches: true,
             ..Self::default()
         }
     }
@@ -290,7 +297,7 @@ impl Profile {
         let commands = self
             .bindings
             .unwrap_or_else(|| workspace_bindings().collect());
-        let bindings = Plan::compile(&map, commands)?;
+        let bindings = Plan::compile(&map, commands, self.default_switches)?;
         Ok(Prepared {
             text,
             names,
@@ -317,6 +324,27 @@ fn workspace_bindings() -> impl Iterator<Item = Binding> {
         shortcut(108, Action::FocusDown),
     ]
     .into_iter()
+}
+
+fn switch_bindings() -> impl Iterator<Item = Binding> {
+    [
+        (15, WindowScope::Global),
+        (15, WindowScope::Workspace),
+        (15, WindowScope::Output),
+        (41, WindowScope::App),
+    ]
+    .into_iter()
+    .flat_map(|(code, scope)| {
+        [false, true].map(|shift| Binding {
+            modifiers: Modifiers {
+                alt: true,
+                ctrl: scope == WindowScope::Workspace,
+                logo: scope == WindowScope::Output,
+                shift,
+            },
+            ..shortcut(code, Action::SwitchWindow(scope))
+        })
+    })
 }
 
 fn shortcut(code: u32, action: Action) -> Binding {

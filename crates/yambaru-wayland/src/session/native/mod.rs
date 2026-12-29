@@ -400,7 +400,7 @@ impl Native {
                         if let Some(pipeline) = gpu.as_mut() {
                             pipeline.retarget(state, id.get() as usize, screen.destination()?);
                         } else {
-                            screen.dirty = !screen.parked();
+                            screen.retry_software(state);
                         }
                     }
                 }
@@ -582,6 +582,7 @@ impl Native {
                 self.next_frame += 1;
             } else {
                 screen.signal = self.display.signal(id)?;
+                screen.retry_software(state);
             }
         }
         if workspace && !self.screens.iter().any(|s| s.dirty && !s.parked()) {
@@ -737,7 +738,7 @@ impl Native {
         };
         let id = mode.id.get() as usize;
         let head = state.map_scanout(id, &mode.driver, &mode.connector, timing, config)?;
-        let screen = Screen {
+        let mut screen = Screen {
             mode,
             head,
             canvas: None,
@@ -749,6 +750,8 @@ impl Native {
         if let Some(gpu) = gpu {
             gpu.add(id, screen.head.clone())?;
             gpu.retarget(state, id, screen.destination()?);
+        } else {
+            screen.retry_software(state);
         }
         self.screens.push(screen);
         state.dirty = true;
@@ -838,6 +841,13 @@ pub(super) enum Submission {
 }
 
 impl Screen {
+    fn retry_software(&mut self, state: &mut State) {
+        self.dirty = !self.parked();
+        if !self.dirty {
+            state.park_workspace(self.mode.id.get() as usize);
+        }
+    }
+
     fn ready(&self) -> bool {
         self.presented.is_some() && self.signal.settled
     }

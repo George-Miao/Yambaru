@@ -67,7 +67,8 @@ impl Action {
         self.edits_window()
             || matches!(
                 self,
-                Self::ToggleVertical
+                Self::SwitchWindow(_)
+                    | Self::ToggleVertical
                     | Self::ToggleGrid
                     | Self::ToggleMonocle
                     | Self::ToggleSplit
@@ -263,11 +264,22 @@ impl Plan {
         }
     }
 
-    pub(super) fn compile(map: &xkb::Keymap, commands: Vec<Binding>) -> io::Result<Self> {
+    pub(super) fn compile(
+        map: &xkb::Keymap,
+        commands: Vec<Binding>,
+        default_switches: bool,
+    ) -> io::Result<Self> {
         validate_scratchpads(&commands)?;
+        let blocked = blocked_modifiers(map);
         let mut keys = BTreeSet::new();
-        let mut resolved = Vec::with_capacity(commands.len());
-        for binding in commands {
+        let defaults = default_switches
+            .then(super::switch_bindings)
+            .into_iter()
+            .flatten();
+        let mut resolved = Vec::with_capacity(commands.len() + defaults.size_hint().0);
+        let explicit = commands.len();
+        for (index, binding) in commands.into_iter().chain(defaults).enumerate() {
+            let implicit = index >= explicit;
             if binding.action.protective()
                 && (binding.trigger != Trigger::Press || binding.cooldown_ms != 0)
             {
@@ -293,13 +305,28 @@ impl Plan {
                 validate_command(argv)?;
             }
             let modifiers = binding.modifiers;
-            let matches = resolve(map, &binding.key)?;
+            let switching = matches!(binding.action, Action::SwitchWindow(_));
+            if switching && !modifiers.alt {
+                return Err(invalid("window switching requires Alt"));
+            }
+            let matches = match resolve(map, &binding.key) {
+                Ok(matches) => matches,
+                Err(_) if implicit => continue,
+                Err(error) => return Err(error),
+            };
             let mut chords = Vec::with_capacity(matches.len());
             for (code, group) in matches {
-                if code == F12 || (code == ESC && modifiers == SUPER) {
+                if code == F12 || (code == ESC && (modifiers == SUPER || switching)) {
                     return Err(invalid("reserved keyboard shortcut"));
                 }
-                if !keys.insert((code, modifiers, group)) {
+                let chord = (code, modifiers, group);
+                if switching && !reachable(map, &blocked, chord) {
+                    if implicit {
+                        continue;
+                    }
+                    return Err(invalid("unreachable window switching shortcut"));
+                }
+                if !keys.insert(chord) {
                     return Err(invalid("conflicting keyboard shortcuts"));
                 }
                 let key = (code + 8).into();
@@ -322,15 +349,16 @@ impl Plan {
                 {
                     return Err(invalid("shortcut key changes XKB state"));
                 }
-                chords.push((code, modifiers, group));
+                chords.push(chord);
             }
-            resolved.push((binding, chords));
+            if !chords.is_empty() {
+                resolved.push((binding, chords));
+            }
         }
         let scratchpad = resolved
             .iter()
             .any(|(binding, _)| binding.action.scratchpad());
         let binds = |action| resolved.iter().any(|(binding, _)| binding.action == action);
-        let blocked = blocked_modifiers(map);
         let in_every_layout = |action| {
             (0..map.num_layouts()).all(|group| {
                 resolved.iter().any(|(binding, chords)| {
@@ -494,6 +522,16 @@ impl<I> Policy<I> {
         self.held
             .first_key_value()
             .map(|(&code, held)| (held.device, code))
+    }
+
+    pub(in crate::session) fn alt_held(&self, mods: &ModifiersState) -> bool {
+        // A modifier pressed over a modal never reached XKB. Level-three
+        // modifiers may prevent a chord but must not simulate an Alt release.
+        mods.alt
+            || self
+                .held
+                .values()
+                .any(|held| matches!(&held.end, End::BlockedModifier(m) if m.alt))
     }
 
     pub(in crate::session) fn modal_modifiers(&self, mods: &ModifiersState) -> Option<Modifiers> {

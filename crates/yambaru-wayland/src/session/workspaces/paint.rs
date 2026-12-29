@@ -31,6 +31,7 @@ use super::indicators::Shelf;
 use super::interaction::Interaction;
 use super::motion::Picture;
 use super::preview::Pass;
+use super::recent::Mark;
 use super::{Displayed, Visual, Workspaces};
 
 #[path = "status.rs"]
@@ -47,6 +48,7 @@ pub(super) struct Targets {
     pub(super) fullscreen: Option<Target>,
     pub(super) picker: Option<crate::session::cast::Mark>,
     pub(super) labels: Option<Labels>,
+    pub(super) recent: Option<Mark>,
     pub(super) numbered: bool,
     pub(super) tiles: Vec<(View, Fit, Option<drag::Tile>)>,
     pub(super) indicators: Vec<(Rect, drag::Indicator)>,
@@ -208,7 +210,7 @@ impl State {
 // submitted frames or culls and adds exclusions for vanished placements.
 // The output queue owns those exact tickets until flip, discard or unplug.
 pub(in crate::session) struct WorkspaceFrame {
-    output: OutputId,
+    pub(super) output: OutputId,
     workspace: WorkspaceId,
     pub(super) preview: Option<Preview>,
     focus_revision: u64,
@@ -337,6 +339,22 @@ impl WorkspaceFrame {
         self.targets.picker
     }
 
+    pub(in crate::session) fn switcher(&self) -> bool {
+        self.targets.recent.is_some()
+    }
+
+    pub(super) fn recent(&self) -> Option<Mark> {
+        self.targets.recent
+    }
+
+    pub(super) fn show_recent(&mut self) {
+        self.targets
+            .recent
+            .as_mut()
+            .expect("planned switcher")
+            .painted = true;
+    }
+
     pub(in crate::session) fn accepted(&mut self, layers: &[Layer]) {
         self.targets.accepted(layers);
     }
@@ -409,6 +427,7 @@ impl WorkspaceFrame {
             || old.layout != new.layout
             || old.fullscreen != new.fullscreen
             || old.picker != new.picker
+            || old.recent != new.recent
             || old.labels != new.labels
             || old.numbered != new.numbered
             || old.tiles != new.tiles
@@ -719,6 +738,7 @@ impl State {
             targets: Targets {
                 head: drag::Head::new(&lab.scene, output, lab.heads[&id].1),
                 picker: self.picker_mark(id),
+                recent: lab.recent_mark(output),
                 layout: lab.scene.layout(workspace).map(|layout| layout.mode()),
                 ..Targets::default()
             },
@@ -811,6 +831,8 @@ impl State {
         }
         if plan.targets.labels.is_some() {
             self.draw_jumps(id, head, image, &mut plan)?;
+        } else if plan.recent().is_some() {
+            plan.accepted(&queued.layers);
         } else if plan.preview.is_none() {
             plan.accepted(&queued.layers);
             if !plan.passive() {
@@ -857,6 +879,10 @@ impl State {
         if let Some(draft) = cast {
             self.stage_cast(draft, &queued.layers, &overlays, renderer);
         }
+        // Unbounded client cursor images must never obscure the selection.
+        if plan.switcher() {
+            self.draw_recent(id, head, image, &mut plan)?;
+        }
         queued.workspace = Some(plan);
         Ok(())
     }
@@ -900,15 +926,27 @@ impl State {
     }
 
     // KMS scanned out an image whose shell or privacy state was withdrawn.
-    // The previous card set no longer proves what the user can see. A failed
-    // submission, by contrast, leaves the displayed image intact.
-    pub(in crate::session) fn invalidate_cards(&mut self, id: usize) {
+    // The previous selection no longer proves what the user can see. A
+    // failed submission, by contrast, leaves the displayed image intact.
+    pub(in crate::session) fn invalidate_navigation(&mut self, id: usize) {
+        // The failed receipt may describe pixels already scanned out. It
+        // cannot authorize a row, but a clean frame must still replace it.
+        let rejected = self
+            .head(id)
+            .queued
+            .workspace
+            .as_ref()
+            .and_then(|plan| plan.recent());
         if let Some(lab) = &mut self.workspaces
             && let Some((output, _)) = lab.heads.get(&id)
             && let Some(shown) = lab.displayed.get_mut(output)
         {
             shown.targets.labels = None;
             shown.targets.numbered = false;
+            if let Some(mut mark) = rejected.or(shown.targets.recent) {
+                mark.painted = false;
+                shown.targets.recent = Some(mark);
+            }
         }
     }
 
@@ -939,6 +977,11 @@ impl State {
             lab.callback_clock = super::background::VirtualClock::accepted(vblank, lab.manual);
         }
         let refresh = lab.shelf_changed(output, &plan.targets);
+        let cleared_recent = plan.recent().is_none()
+            && lab
+                .displayed
+                .get(&output)
+                .is_some_and(|old| old.targets.recent.is_some());
         let picker = plan.picker();
         let swiping = lab.navigation.swipe_origin() == Some(plan.workspace);
         let align_insertion = publish
@@ -987,7 +1030,13 @@ impl State {
             self.cancel_navigation();
         }
         if publish && !outgoing && !self.locked() && !self.layer_focused() {
+            self.confirm_recent(output);
             self.confirm_workspace_focus(output, revision);
+            // A second head can flip before the switcher clears here. Ask
+            // for a new focus receipt now that the barrier is gone.
+            if cleared_recent && self.workspaces.as_ref().unwrap().pending_focus.is_some() {
+                self.dirty = true;
+            }
             // A late flip can hand the keyboard to a different tile. A
             // returning layout can retain it without a second keyboard.enter.
             if align_insertion
@@ -1032,6 +1081,7 @@ impl Workspaces {
     pub(in crate::session) fn revoke_scene(&mut self) {
         self.canvases.clear();
         self.displayed.clear();
+        self.recent = None;
         self.pages.clear();
         self.ghost = None;
         self.methods.clear();

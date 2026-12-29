@@ -28,7 +28,7 @@ async fn pages(session: &mut Session) -> [Tile; 3] {
     [first, second, third]
 }
 
-fn tap(session: &mut Session, code: u32, time: u32) {
+pub(super) fn tap(session: &mut Session, code: u32, time: u32) {
     session.input(TestInput::Key(code, true, time));
     session.input(TestInput::Key(code, false, time + 1));
 }
@@ -36,7 +36,7 @@ fn tap(session: &mut Session, code: u32, time: u32) {
 // A held jump may leak through the pressed array of a keyboard enter even
 // when neither the original press nor its late release is forwarded.
 #[derive(Default)]
-struct Keys(Vec<(u32, KeyState)>);
+pub(super) struct Keys(Vec<(u32, KeyState)>);
 
 impl Dispatch<WlKeyboard, ()> for Keys {
     fn event(
@@ -59,7 +59,7 @@ impl Dispatch<WlKeyboard, ()> for Keys {
     }
 }
 
-fn listen(tile: &Tile) -> EventQueue<Keys> {
+pub(super) fn listen(tile: &Tile) -> EventQueue<Keys> {
     let queue = tile.conn.new_event_queue();
     tile.app
         .seat
@@ -69,7 +69,7 @@ fn listen(tile: &Tile) -> EventQueue<Keys> {
     queue
 }
 
-fn events(queue: &mut EventQueue<Keys>) -> Vec<(u32, KeyState)> {
+pub(super) fn events(queue: &mut EventQueue<Keys>) -> Vec<(u32, KeyState)> {
     let mut keys = Keys::default();
     queue.dispatch_pending(&mut keys).unwrap();
     keys.0

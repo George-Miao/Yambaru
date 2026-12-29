@@ -3,11 +3,13 @@
 //! it keeps each surface's configure and presentation history across solves.
 
 mod focus;
+mod recent;
 
 use std::collections::BTreeMap;
 use std::fmt;
 
 pub use focus::{Neighbor, Reveal, ScratchChange, valid_scratchpad_name};
+pub use recent::{Choice, Visit, WindowScope};
 
 use crate::control::{Change, ColorKey, Content, Control, GrabId, Target, View};
 use crate::geometry::{Rect, Scale};

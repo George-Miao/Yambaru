@@ -57,6 +57,7 @@ impl State {
         {
             inhibitor.activate();
             self.keys.inhibition = Inhibition::Active(inhibitor);
+            self.cancel_recent();
             self.suppress_shortcuts();
         }
     }

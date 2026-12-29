@@ -147,6 +147,20 @@ async fn capture(session: &mut Session) -> Vec<u8> {
 
 const BLUE: [u8; 4] = [255, 0, 0, 255];
 const RED: [u8; 4] = [0, 0, 255, 255];
+
+// Outside the switcher's rows, but part of the same scanout receipt.
+pub(super) fn corner_panel(session: &mut Session) -> impl FnOnce(&mut Session) + use<> {
+    let mut shell = Peer::new(session);
+    let panel = shell.panel(Layer::Overlay, [40, 32]);
+    shell.sync(session);
+    shell.map(&panel, RED, 1);
+    shell.sync(session);
+    move |session| {
+        panel.role.destroy();
+        panel.surface.destroy();
+        shell.sync(session);
+    }
+}
 const GREEN: [u8; 4] = [0, 255, 0, 255];
 
 fn assert_primary(pixel: [u8; 4], expected: [u8; 4]) {

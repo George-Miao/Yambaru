@@ -5,6 +5,8 @@ use yambaru_core::control::Target;
 use super::{Fixture, HEAD, Session, ms};
 use crate::native::Event;
 
+#[cfg(feature = "test-input")]
+mod recent;
 const CONNECTOR: &str = "Virtual-1";
 
 // Establish an actual synchronous software presentation first. Exercise only

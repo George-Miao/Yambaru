@@ -10,6 +10,8 @@ use yambaru_core::{OutputId, Placement, SavedOutput, Subscription, WindowId, Wor
 
 #[path = "focus/columns.rs"]
 mod columns;
+#[path = "focus/recent.rs"]
+mod recent;
 #[path = "focus/split.rs"]
 mod split;
 

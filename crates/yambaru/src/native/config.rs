@@ -9,6 +9,7 @@ use compio::runtime::spawn_blocking;
 use nix::sys::signal::{SIGHUP, SigSet};
 use nix::sys::signalfd::{SfdFlags, SignalFd};
 use serde::Deserialize;
+use yambaru_core::scene::WindowScope;
 use yambaru_kms::{SignalPolicy, VideoMode};
 use yambaru_render::effects::{Program, WindowProgram};
 use yambaru_wayland::keyboard::{self, Action, Key, Memory, Modifiers, Trigger};
@@ -555,6 +556,7 @@ enum LayoutMemory {
 impl Keyboard {
     fn resolve(self, desktop: bool) -> io::Result<keyboard::Profile> {
         let default = keyboard::Profile::default();
+        let default_switches = desktop && self.bindings.is_none();
         let mut bindings = match self.bindings {
             Some(bindings) => Some(
                 bindings
@@ -590,6 +592,7 @@ impl Keyboard {
             caps_lock: self.caps_lock,
             num_lock: self.num_lock,
             bindings,
+            default_switches,
         })
     }
 }
@@ -632,6 +635,10 @@ enum Command {
     FocusUp,
     FocusDown,
     NextLayout,
+    SwitchWindow,
+    SwitchWindowOutput,
+    SwitchWindowWorkspace,
+    SwitchWindowApp,
     Close,
     Quit,
     Lock,
@@ -694,6 +701,10 @@ impl Command {
             Self::FocusDown => Action::FocusDown,
             Self::NextLayout => Action::NextLayout,
             _ if !desktop => return Err(invalid("desktop binding requires --desktop")),
+            Self::SwitchWindow => Action::SwitchWindow(WindowScope::Global),
+            Self::SwitchWindowOutput => Action::SwitchWindow(WindowScope::Output),
+            Self::SwitchWindowWorkspace => Action::SwitchWindow(WindowScope::Workspace),
+            Self::SwitchWindowApp => Action::SwitchWindow(WindowScope::App),
             Self::Close => Action::Close,
             Self::Quit => Action::Quit,
             Self::Lock => Action::Lock,

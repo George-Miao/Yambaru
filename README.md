@@ -51,6 +51,8 @@ exact command and tty, then `kill -TERM PID` with its numeric process ID.
   window on the destination blocks the move rather than hiding your window.
   You can move to the empty last workspace. Empty workspaces are pruned
   as usual, so moving back may not return you to the same workspace.
+- **Alt + Tab** [switches recent windows](#switch-recent-windows). Add
+  **Shift** to reverse direction or press **Escape** to stay put.
 - **Super + Space** switches between scrolling columns and master-stack.
   **Super + arrow** focuses a neighbor. **Super + O** opens the overview.
   Press a card's number to jump to that workspace, or use **Up / Down**
@@ -152,6 +154,30 @@ exact command and tty, then `kill -TERM PID` with its numeric process ID.
 - **Super + P** opens the [SDR screenshot picker](#desktop-screenshots).
   **Super + Shift + P** saves the active output immediately.
   **Super + Ctrl + P** saves just the focused window.
+
+### Switch recent windows
+
+Hold **Alt** and press **Tab**. Keep holding Alt to browse. Release it to
+focus the highlighted window or press **Escape** to cancel. Repeated
+presses of Tab or the opening key advance through the original list.
+Hold **Shift** to go backward, or use the arrow keys.
+
+| Start with | Windows to show | Action |
+|---|---|---|
+| Alt + Tab | All displays and workspaces | `switch-window` |
+| Alt + Ctrl + Tab | Current workspace | `switch-window-workspace` |
+| Alt + Super + Tab | Current display | `switch-window-output` |
+| Alt + grave (key above Tab on US keyboards) | Same application ID as the focused window | `switch-window-app` |
+
+The list follows recent focus, with one entry per window family. It can
+reveal an offscreen tile or inactive tab. Minimized, hidden and stashed
+windows stay out. The number before each name is its workspace; with
+multiple displays it reads `display:workspace`. The list stays off
+screenshots and screencasts. No other matching window means no switch.
+Custom switch shortcuts must include `alt` and use the `press` trigger.
+Escape stays reserved for cancelling a switch. The defaults skip switch
+chords that your keyboard layout cannot produce. Explicit bindings still
+require a reachable shortcut.
 
 ### Desktop screenshots
 
