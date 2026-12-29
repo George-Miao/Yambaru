@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import signal
+import stat
 import subprocess as sp
 import sys
 from tempfile import TemporaryDirectory
@@ -35,7 +36,7 @@ def require(condition, message):
         raise RuntimeError(message)
 
 
-def discover(drm):
+def discover(drm, render=None):
     connected = [p.parent.name for p in drm.glob("card*-*/status")
                  if p.read_text().strip() == "connected"]
     require(len(connected) == 1, "requires exactly one connected physical display")
@@ -43,6 +44,14 @@ def discover(drm):
     require(re.fullmatch(r"card[0-9]+", card) and re.fullmatch(r"[A-Za-z0-9-]+", connector)
             and not connector.startswith(("Virtual-", "Writeback-", "Unknown-")),
             "unsupported connector")
+    if render is not None:
+        # Match the actual character device, not just a plausible basename.
+        node = render.lstat()
+        entry = drm / render.name
+        require(stat.S_ISCHR(node.st_mode) and (entry / "dev").read_text().strip() ==
+                f"{os.major(node.st_rdev)}:{os.minor(node.st_rdev)}", "wrong DRM render node")
+        require((entry / "device").samefile(drm / card / "device"),
+                "render node does not belong to the connected display")
     # The bus binding (e.g. vc4-drm) is not DRM_IOCTL_VERSION.name (vc4).
     # Leave card probing to the seat owner and pin its reported driver.
     return connector
@@ -65,18 +74,28 @@ def active_tty():
     return Path(tty).name
 
 
-def preflight():
-    uid = os.getuid()
-    flags = sys.argv[1:]
-    scale = None
+def trial_options(flags):
     if flags[:1] == ["--cadence"]:
-        require(len(flags) >= 2 and flags[2:] in ([], ["--vkms"]), "unexpected cadence argument")
+        require(len(flags) >= 2, "missing cadence scale")
         units = int(flags[1])
         require(120 <= units <= 360, "invalid cadence scale")
-        scale = units / 120
-        flags = ["--desktop", *flags[2:]]
+        options = flags[2:]
+        render = None
+        if options[:1] == ["--dmabuf"]:
+            require(len(options) == 2 and re.fullmatch(r"/dev/dri/renderD[0-9]+", options[1]),
+                    "invalid DRM render node")
+            render = Path(options[1])
+        else:
+            require(options in ([], ["--vkms"]), "unexpected cadence argument")
+        return False, "--vkms" in options, True, units / 120, render
     allowed = ("--desktop", "--require-pad", "--vkms")
     require(flags == [flag for flag in allowed if flag in flags], "unexpected argument")
+    return "--require-pad" in flags, "--vkms" in flags, "--desktop" in flags, None, None
+
+
+def preflight():
+    uid = os.getuid()
+    require_pad, vkms, desktop, scale, render = trial_options(sys.argv[1:])
     require(uid == os.geteuid() != 0, "requires an unprivileged runner")
     runtime = Path(os.environ["XDG_RUNTIME_DIR"])
     info = runtime.stat()
@@ -89,10 +108,9 @@ def preflight():
     )
     require({f"User={uid}", f"TTY={tty}", f"VTNr={tty[3:]}", "Active=yes", "Remote=no"}
             .issubset(session.splitlines()), "wrong local session")
-    vkms = "--vkms" in flags
     connector = (discover_vkms(Path("/sys/bus/faux/devices/vkms/drm")) if vkms
-                 else discover(Path("/sys/class/drm")))
-    return runtime, connector, "--require-pad" in flags, vkms, "--desktop" in flags, scale
+                 else discover(Path("/sys/class/drm"), render))
+    return runtime, connector, require_pad, vkms, desktop, scale, render
 
 
 def configure(run, connector, tap, desktop, scale=None):
@@ -133,6 +151,10 @@ def initial_wait(state, require_pad):
     if require_pad and not state["pads"]:
         return "required touchpad not detected"
     return None
+
+
+def has_interval(head):
+    return (head.get("fps") or 0) > 0 and (head.get("last_frame_us") or 0) > 0
 
 
 def wait_reason(state, connector, tap, previous=None, require_pad=False, vkms=False, desktop=False):
@@ -179,6 +201,9 @@ def wait_reason(state, connector, tap, previous=None, require_pad=False, vkms=Fa
             pending.append("presented frame did not advance")
     if previous and focus is None:
         pending.append("waiting for client focus")
+    # The first flip after an idle gap starts a new history, not an interval.
+    if tap is None and previous and previous["seat"]["focus"] is not None and not has_interval(head):
+        pending.append("waiting for flip timing")
     if any(p["tap_requested"] is not tap for p in pads):
         pending.append("requested tap setting not applied")
     elif any(p["tap"] is not tap for p in pads):
@@ -261,20 +286,30 @@ def desktop_receipt(snapshot, event, previous=None):
     return Receipt(epoch, revision, output, workspace, window)
 
 
-def cadence_report(data, initial, head, scale):
+def cadence_report(data, initial, head, scale, render=None):
+    def unique_fields(pairs):
+        fields = dict(pairs)
+        require(len(fields) == len(pairs), "duplicate cadence field")
+        return fields
     for key in ("width", "height", "refresh_mhz", "backend", "scale"):
         require(initial[key] == head[key], f"changed {key}")
     require(head["scale"] == scale, "wrong output scale")
     require(head["backend"] in ("vulkan", "pixman"), "unknown composition backend")
-    require((head.get("fps") or 0) > 0 and (head.get("last_frame_us") or 0) > 0, "missing flip timing")
-    report = json.loads(data)
-    require(isinstance(report, dict) and report.keys() == {"source", "small", "full"}, "missing cadence cases")
+    require(has_interval(head), "missing flip timing")
+    report = json.loads(data, object_pairs_hook=unique_fields)
+    require(isinstance(report, dict) and report.keys() == {"transport", "source", "small", "full"},
+            "missing or unexpected cadence fields")
+    transport = "shm" if render is None else "dmabuf"
+    require(report["transport"] == transport, "wrong cadence transport")
+    if render is not None:
+        require(head["backend"] == "vulkan" and head["driver"] != "vkms",
+                "DMA-BUF cadence requires a physical Vulkan output")
     source = "wp_presentation" if head["backend"] == "vulkan" else "wl_callback"
     require(report["source"] == source, "wrong timing source for backend")
     lines = [
         f"{head['driver']} {head['connector']} {head['width']}x{head['height']}@"
         f"{head['refresh_mhz']/1000:.3f}Hz SDR XR24 scale={scale} backend={head['backend']} source={source} "
-        f"frames={initial['presented_frame']}->{head['presented_frame']} "
+        f"transport={transport} frames={initial['presented_frame']}->{head['presented_frame']} "
         f"fps={head['fps']} last_frame_us={head['last_frame_us']}"
     ]
     fields = ("samples", "elapsed_us", "median_us", "p99_us", "missed", "refresh_ns")
@@ -313,7 +348,7 @@ def child(command, run, env, stdin=sp.DEVNULL, stdout=sp.DEVNULL):
                 process.wait(timeout=1)
 
 
-def trial(run, connector, require_pad, vkms, desktop, scale):
+def trial(run, connector, require_pad, vkms, desktop, scale, render):
     env = dict(PATH=os.environ["PATH"], HOME=str(run), XDG_RUNTIME_DIR=str(run),
                LANG="C.UTF-8", LIBSEAT_BACKEND="logind")
     for key in ("XDG_DATA_DIRS", "XKB_CONFIG_ROOT", "FONTCONFIG_FILE"):
@@ -368,6 +403,8 @@ def trial(run, connector, require_pad, vkms, desktop, scale):
         head = state["outputs"][0]
         if scale is not None:
             client = ["yambaru-native-clients", "--cadence", run / DISPLAY]
+            if render is not None:
+                client.extend(("--dmabuf", render))
             end = min(deadline, monotonic() + 14)
             with child(client, run, env, stdout=sp.PIPE) as panel:
                 focused = sample("focused", tap, state)
@@ -378,7 +415,7 @@ def trial(run, connector, require_pad, vkms, desktop, scale):
                     raise RuntimeError(f"cadence client exited {panel.returncode}: {data[:240].decode(errors='replace')}")
                 active_tty()
                 require(not cancelled and daemon.poll() is None, "cadence interrupted")
-                report = cadence_report(data, head, timed["outputs"][0], scale)
+                report = cadence_report(data, head, timed["outputs"][0], scale, render)
             print(report)
             return
         client = ["foot", "--config=/dev/null", "-f", "monospace:size=19", "-W", "96x30",
@@ -425,10 +462,10 @@ if __name__ == "__main__":
         signal.signal(sig, cancel)
     os.umask(0o077)
     try:
-        runtime, connector, require_pad, vkms, desktop, scale = preflight()
+        runtime, *options = preflight()
         with TemporaryDirectory(dir=runtime, prefix="smoke-") as directory:
             require(not cancelled, "trial interrupted")
-            trial(Path(directory), connector, require_pad, vkms, desktop, scale)
+            trial(Path(directory), *options)
     except (OSError, RuntimeError, ValueError, TypeError, KeyError, sp.SubprocessError) as exc:
         print(f"Native smoke failed: {str(exc)[:300]}", file=sys.stderr)
         sys.exit(1)

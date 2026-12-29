@@ -5,9 +5,11 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 
 use self::buffers::Frame;
+use self::gbm::RenderNode;
 use self::wire::Client;
 
 mod buffers;
+mod gbm;
 mod wire;
 
 const TIMEOUT: Duration = Duration::from_secs(13);
@@ -16,8 +18,10 @@ const SAMPLES: usize = 48;
 const MIN_SAMPLES: usize = 16;
 const CASE_BUDGET: Duration = Duration::from_secs(5);
 
-pub(super) fn run(socket: &Path) -> io::Result<()> {
-    let mut client = Client::connect(socket, Instant::now() + TIMEOUT)?;
+pub(super) fn run(socket: &Path, node: Option<&Path>) -> io::Result<()> {
+    let node = node.map(RenderNode::new).transpose()?;
+    let transport = if node.is_some() { "dmabuf" } else { "shm" };
+    let mut client = Client::connect(socket, node, Instant::now() + TIMEOUT)?;
     let source = client.source();
     let mut last = client.present(Frame::Base)?;
     let small = measure(&mut client, &mut last, Frame::Small)?;
@@ -26,6 +30,7 @@ pub(super) fn run(socket: &Path) -> io::Result<()> {
     serde_json::to_writer(
         &mut out,
         &Report {
+            transport,
             source,
             small,
             full,
@@ -36,6 +41,7 @@ pub(super) fn run(socket: &Path) -> io::Result<()> {
 
 #[derive(Serialize)]
 struct Report {
+    transport: &'static str,
     source: &'static str,
     small: Summary,
     full: Summary,

@@ -3,6 +3,7 @@
 import math
 import os
 from pathlib import Path
+import re
 import select
 import signal
 import socket
@@ -346,27 +347,32 @@ def serve(server, seat, stopping, flags):
 
 def parse(args):
     # Only the console operator selects trial options. The socket accepts no flags.
-    flags = tuple(flag for flag in ("--desktop", "--require-pad", "--vkms") if flag in args[1:])
+    cadence = "arm --cadence [--scale SCALE] [--vkms | --dmabuf /dev/dri/renderD<N>]"
     if args[:2] == ["arm", "--cadence"]:
         options = args[2:]
-        if options[-1:] == ["--vkms"]:
-            options.pop()
-        require(not options or (len(options) == 2 and options[0] == "--scale"),
-                "usage: yambaru-native-smoke arm --cadence [--scale SCALE] [--vkms]")
-        try:
-            scale = float(options[1]) if options else 1.0
-        except ValueError as error:
-            raise RuntimeError("invalid scale") from error
+        scale = 1.0
+        if options[:1] == ["--scale"]:
+            require(len(options) >= 2, "missing scale")
+            try:
+                scale = float(options[1])
+            except ValueError as error:
+                raise RuntimeError("invalid scale") from error
+            options = options[2:]
+        require(options in ([], ["--vkms"]) or
+                (len(options) == 2 and options[0] == "--dmabuf"
+                 and re.fullmatch(r"/dev/dri/renderD[0-9]+", options[1])),
+                f"usage: yambaru-native-smoke {cadence}")
         require(1 <= scale <= 3, "scale must be in 1..=3")
         units = round(scale * 120)
         exact = units / 120
         require(math.nextafter(exact, 0) <= scale <= math.nextafter(exact, math.inf),
                 "scale must be in steps of 1/120")
-        return "arm", ("--cadence", str(units), *flags)
+        return "arm", ("--cadence", str(units), *options)
+    flags = tuple(flag for flag in ("--desktop", "--require-pad", "--vkms") if flag in args[1:])
     require(args in (["run"], ["verify"], ["desktop-verify"], ["cadence"], ["stop"]) or
             (args[:1] == ["arm"] and len(args) == len(flags) + 1),
             "usage: yambaru-native-smoke arm [--desktop] [--require-pad] [--vkms] "
-            "| arm --cadence [--scale SCALE] [--vkms] | run | verify | desktop-verify | cadence | stop")
+            f"| {cadence} | run | verify | desktop-verify | cadence | stop")
     return args[0], flags
 
 

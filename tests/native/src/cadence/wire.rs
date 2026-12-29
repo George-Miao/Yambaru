@@ -6,12 +6,16 @@ use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use wayland_client::backend::WaylandError;
 use wayland_client::protocol::{wl_buffer, wl_callback, wl_registry, wl_shm, wl_shm_pool};
 use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, delegate_noop};
+use wayland_protocols::wp::linux_dmabuf::zv1::client::{
+    zwp_linux_buffer_params_v1 as params, zwp_linux_dmabuf_v1 as dma,
+};
 use wayland_protocols::wp::presentation_time::client::{wp_presentation, wp_presentation_feedback};
 use wayland_protocols::wp::viewporter::client::{wp_viewport, wp_viewporter};
 use yambaru_harness::{ClientEvent, XdgClient};
 
 use super::Stamp;
-use super::buffers::{Buffers, Frame};
+use super::buffers::{Buffers, Frame, Pattern};
+use super::gbm::{RenderNode, XRGB8888};
 
 pub(super) struct Client {
     xdg: XdgClient,
@@ -26,6 +30,9 @@ pub(super) struct Client {
 #[derive(Default)]
 pub(super) struct State {
     shm: Option<wl_shm::WlShm>,
+    dma: Option<dma::ZwpLinuxDmabufV1>,
+    linear_xrgb: bool,
+    import_failed: bool,
     viewporter: Option<wp_viewporter::WpViewporter>,
     presentation: Option<wp_presentation::WpPresentation>,
     clock: bool,
@@ -69,7 +76,11 @@ impl Size {
 }
 
 impl Client {
-    pub fn connect(socket: &Path, deadline: Instant) -> io::Result<Self> {
+    pub fn connect(
+        socket: &Path,
+        node: Option<RenderNode<'_>>,
+        deadline: Instant,
+    ) -> io::Result<Self> {
         let mut xdg = XdgClient::connect(socket, "Cadence")?;
         if xdg.surface().version() < 4 {
             return Err(io::Error::other("cadence requires wl_surface v4"));
@@ -77,7 +88,7 @@ impl Client {
         xdg.set_app_id("yambaru-cadence");
         let mut queue = xdg.connection().new_event_queue();
         let qh = queue.handle();
-        xdg.connection().display().get_registry(&qh, ());
+        xdg.connection().display().get_registry(&qh, node.is_some());
         let mut size = Size {
             width: 800,
             height: 480,
@@ -92,10 +103,6 @@ impl Client {
             .viewporter
             .take()
             .ok_or_else(|| io::Error::other("missing wp_viewporter"))?;
-        let shm = state
-            .shm
-            .take()
-            .ok_or_else(|| io::Error::other("missing wl_shm"))?;
         while xdg.pending_configure().is_none() {
             size.update(xdg.dispatch_until(deadline)?)?;
         }
@@ -113,12 +120,27 @@ impl Client {
             .map_err(io::Error::other)?;
         let viewport = viewporter.get_viewport(xdg.surface(), &qh, ());
         viewport.set_destination(size.width, size.height);
-        let buffers = Buffers::new(
-            &shm,
-            &qh,
-            size.pixels(size.width)?,
-            size.pixels(size.height)?,
-        )?;
+        let pattern = Pattern::new(size.pixels(size.width)?, size.pixels(size.height)?)?;
+        let buffers = if let Some(node) = node {
+            // The registry binds precede the initial map, so its frame callback
+            // orders all v3 modifier events before this check.
+            let dma = state
+                .dma
+                .take()
+                .ok_or_else(|| io::Error::other("missing zwp_linux_dmabuf_v1 v3"))?;
+            if !state.linear_xrgb {
+                return Err(io::Error::other("missing explicit LINEAR XR24 support"));
+            }
+            let buffers = pattern.dmabuf(&dma, &qh, node, deadline)?;
+            dma.destroy();
+            buffers
+        } else {
+            let shm = state
+                .shm
+                .take()
+                .ok_or_else(|| io::Error::other("missing wl_shm"))?;
+            pattern.shm(&shm, &qh)?
+        };
         Ok(Self {
             xdg,
             queue,
@@ -209,6 +231,9 @@ impl Client {
         self.queue
             .dispatch_pending(&mut self.state)
             .map_err(io::Error::other)?;
+        if self.state.import_failed {
+            return Err(io::Error::other("cadence DMA-BUF import failed"));
+        }
         let mut size = self.size;
         size.update(self.xdg.dispatch_pending()?)?;
         if size != self.size {
@@ -225,26 +250,66 @@ delegate_noop!(State: wl_shm_pool::WlShmPool);
 delegate_noop!(State: wp_viewporter::WpViewporter);
 delegate_noop!(State: wp_viewport::WpViewport);
 
-impl Dispatch<wl_registry::WlRegistry, ()> for State {
+impl Dispatch<wl_registry::WlRegistry, bool> for State {
     fn event(
         state: &mut Self,
         registry: &wl_registry::WlRegistry,
         event: wl_registry::Event,
-        _: &(),
+        &dmabuf: &bool,
         _: &Connection,
         qh: &QueueHandle<Self>,
     ) {
         let wl_registry::Event::Global {
-            name, interface, ..
+            name,
+            interface,
+            version,
         } = event
         else {
             return;
         };
         match interface.as_str() {
-            "wl_shm" => state.shm = Some(registry.bind(name, 1, qh, ())),
+            "wl_shm" if !dmabuf => state.shm = Some(registry.bind(name, 1, qh, ())),
+            "zwp_linux_dmabuf_v1" if dmabuf && version >= 3 && state.dma.is_none() => {
+                state.dma = Some(registry.bind(name, 3, qh, ()))
+            }
             "wp_viewporter" => state.viewporter = Some(registry.bind(name, 1, qh, ())),
             "wp_presentation" => state.presentation = Some(registry.bind(name, 1, qh, ())),
             _ => {}
+        }
+    }
+}
+
+impl Dispatch<dma::ZwpLinuxDmabufV1, ()> for State {
+    fn event(
+        state: &mut Self,
+        _: &dma::ZwpLinuxDmabufV1,
+        event: dma::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let dma::Event::Modifier {
+            format: XRGB8888,
+            modifier_hi: 0,
+            modifier_lo: 0,
+        } = event
+        {
+            state.linear_xrgb = true;
+        }
+    }
+}
+
+impl Dispatch<params::ZwpLinuxBufferParamsV1, ()> for State {
+    fn event(
+        state: &mut Self,
+        _: &params::ZwpLinuxBufferParamsV1,
+        event: params::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let params::Event::Failed = event {
+            state.import_failed = true;
         }
     }
 }

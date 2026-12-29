@@ -182,12 +182,30 @@ class ControlTests(unittest.TestCase):
             with self.subTest(args=args), self.assertRaises(RuntimeError):
                 runner.parse(args)
 
+    def test_only_console_can_fix_a_physical_render_node_for_cadence(self):
+        node = "/dev/dri/renderD129"
+        arm = ["arm", "--cadence"]
+        dma = ["--dmabuf", node]
+        self.assertEqual(runner.parse(arm + dma), ("arm", ("--cadence", "120", *dma)))
+        self.assertEqual(runner.parse(arm + ["--scale", "1.7"] + dma),
+                         ("arm", ("--cadence", "204", *dma)))
+        for args in (["arm"] + dma, ["cadence"] + dma, ["run"] + dma, arm + ["--dmabuf"],
+                     arm + dma + dma, arm + ["--vkms"] + dma, arm + dma + ["--vkms"],
+                     arm + dma + ["--scale", "1.7"], arm + ["--desktop"] + dma):
+            with self.subTest(args=args), self.assertRaises(RuntimeError):
+                runner.parse(args)
+        for path in ("", "renderD128", "/dev/dri/card0", "/dev/dri/renderD", "/dev/dri/renderD-1",
+                     "/dev/dri/renderD１２８", node + "\n", node + "/../card0", node + "/", "/tmp" + node):
+            with self.subTest(path=path), self.assertRaises(RuntimeError):
+                runner.parse(arm + ["--dmabuf", path])
+
     def test_only_matching_requests_reach_admission(self):
         class Refuse:
             def active(self, deadline):
                 raise RuntimeError("admission")
 
-        for flags in ((), ("--desktop",), ("--cadence", "204")):
+        for flags in ((), ("--desktop",), ("--cadence", "204"),
+                      ("--cadence", "204", "--dmabuf", "/dev/dri/renderD128")):
             with self.subTest(flags=flags), tempfile.TemporaryDirectory() as directory:
                 path = Path(directory) / "control"
                 stopping = threading.Event()
@@ -196,6 +214,7 @@ class ControlTests(unittest.TestCase):
                     thread.start()
                     try:
                         commands = {b"cadence --scale 1.7": b"invalid request",
+                                    b"cadence --dmabuf /dev/dri/renderD129": b"invalid request",
                                     b"cadence /tmp/client": b"invalid request",
                                     b"cadence": b"cadence requires arm --cadence"}
                         if "--cadence" in flags:

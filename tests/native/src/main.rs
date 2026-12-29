@@ -261,17 +261,22 @@ fn main() -> io::Result<()> {
     let usage = || {
         io::Error::other(
             "usage: yambaru-native-clients /absolute/socket [--gestures|--devices] | --provider | \
-             --cadence /absolute/socket",
+             --cadence /absolute/socket [--dmabuf /dev/dri/renderD128]",
         )
     };
     let socket = args.next().ok_or_else(usage)?;
     if socket == "--cadence" {
         let path = args.next().ok_or_else(usage)?;
         let socket = Path::new(&path);
+        let node = match args.next() {
+            None => None,
+            Some(flag) if flag == "--dmabuf" => Some(args.next().ok_or_else(usage)?),
+            _ => return Err(usage()),
+        };
         if !socket.is_absolute() || args.next().is_some() {
             return Err(usage());
         }
-        return cadence::run(socket);
+        return cadence::run(socket, node.as_deref().map(Path::new));
     }
     if socket == "--provider" {
         if args.next().is_some() {

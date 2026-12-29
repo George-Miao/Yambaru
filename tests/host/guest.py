@@ -350,7 +350,7 @@ def main():
             report = check_output(["yambaru-native-smoke", "cadence"], text=True, timeout=50, **pilot())
             print(report)
             head, small, full, scope, result = report.splitlines()
-            assert head.startswith(f"vkms {connector} ") and "scale=1.7 backend=pixman source=wl_callback " in head, head
+            assert head.startswith(f"vkms {connector} ") and "scale=1.7 backend=pixman source=wl_callback transport=shm " in head, head
             for name, line in (("small", small), ("full", full)):
                 assert line.startswith(name + ": "), line
                 timing = dict(field.split("=") for field in line.split()[1:])

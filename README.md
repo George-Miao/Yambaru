@@ -1868,6 +1868,16 @@ desktop request one measurement:
 # Or from source: python3 -I -B tests/host/runner.py cadence
 ```
 
+The default measurement uses shared memory (`transport=shm`). To exercise
+GPU-backed clients such as terminals, arm the spare login with
+`arm --cadence --scale 1.7 --dmabuf /dev/dri/renderD128` instead. Choose the
+render node for the connected panel, not a `card` device. The trial checks
+that they share the same DRM device. The measured buffers use GBM and
+require explicit LINEAR XRGB8888 support on a physical Vulkan output.
+A successful report says `transport=dmabuf`; there is no silent fallback
+to SHM. This option cannot be combined with `--vkms`. Run `cadence` from
+the original desktop as above. Changing the transport requires rearming.
+
 Each request switches VTs once and returns automatically. It runs a native
 desktop with a disposable profile, `show_fps = true`, no shortcuts and no
 personal apps. Only `cadence` and `stop` work on this type of login. A

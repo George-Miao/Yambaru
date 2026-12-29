@@ -2,12 +2,16 @@
 
 from copy import deepcopy
 import json
+import os
 from pathlib import Path
+import stat
 from tempfile import TemporaryDirectory
 import tomllib
+from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
-from smoke import cadence_report, configure, desktop_receipt, discover, discover_vkms, wait_reason
+from smoke import cadence_report, configure, desktop_receipt, discover, discover_vkms, trial_options, wait_reason
 
 DISPLAY = "HDMI-A-2"
 
@@ -56,7 +60,20 @@ class Cadence(unittest.TestCase):
         self.head = dict(self.initial, presented_frame=51, fps=20, last_frame_us=50000)
         stats = dict(samples=40, elapsed_us=2000000, median_us=50000, p99_us=51000,
                      missed=40, refresh_ns=8333333)
-        self.data = dict(source="wp_presentation", small=stats, full=dict(stats, elapsed_us=2040000, median_us=51000))
+        self.data = dict(transport="shm", source="wp_presentation", small=stats,
+                         full=dict(stats, elapsed_us=2040000, median_us=51000))
+
+    def test_dmabuf_is_only_a_physical_cadence_option(self):
+        node = "/dev/dri/renderD128"
+        cadence = ["--cadence", "204"]
+        dma = ["--dmabuf", node]
+        self.assertEqual(trial_options(cadence + dma), (False, False, True, 1.7, Path(node)))
+        self.assertEqual(trial_options(cadence + ["--vkms"]), (False, True, True, 1.7, None))
+        for args in (dma, ["--desktop"] + dma, cadence + ["--dmabuf", "/dev/dri/card0"],
+                     cadence + ["--dmabuf", node + "/"], cadence + ["--dmabuf"],
+                     cadence + ["--vkms"] + dma, cadence + dma + ["--vkms"]):
+            with self.subTest(args=args), self.assertRaises(RuntimeError):
+                trial_options(args)
 
     def test_profile_has_counter_and_no_shortcuts_or_touchpad_override(self):
         with TemporaryDirectory() as tmp:
@@ -74,7 +91,32 @@ class Cadence(unittest.TestCase):
         self.assertIn("full: fps=19.608", report)
         self.assertIn("missed=40", report)
         self.assertIn("backend=vulkan", report)
+        self.assertIn("transport=shm", report)
         self.assertIn("last_frame_us=50000", report)
+
+    def test_dmabuf_requires_matching_transport_and_physical_vulkan_feedback(self):
+        node = Path("/dev/dri/renderD128")
+        dma = dict(self.data, transport="dmabuf")
+        report = cadence_report(json.dumps(dma), self.initial, self.head, 1.7, node)
+        self.assertIn("backend=vulkan source=wp_presentation transport=dmabuf", report)
+        self.assertEqual(report.splitlines()[-1], "PASS cadence: small and full presented.")
+        with self.assertRaisesRegex(RuntimeError, "transport"):
+            cadence_report(json.dumps(dma), self.initial, self.head, 1.7)
+        for change in (dict(transport="shm"), dict(transport=None), dict(source="wl_callback"),
+                       dict(backend="vulkan")):
+            with self.subTest(change=change), self.assertRaises(RuntimeError):
+                cadence_report(json.dumps(dict(dma, **change)), self.initial, self.head, 1.7, node)
+        for change in (dict(backend="pixman"), dict(driver="vkms")):
+            with self.subTest(change=change), self.assertRaisesRegex(RuntimeError, "physical Vulkan"):
+                cadence_report(json.dumps(dict(dma, source="wl_callback")), dict(self.initial, **change),
+                               dict(self.head, **change), 1.7, node)
+
+    def test_missing_or_ambiguous_transport_is_not_shm(self):
+        duplicate = '{"transport":"dmabuf",' + json.dumps(self.data)[1:]
+        del self.data["transport"]
+        for data in (duplicate, json.dumps(self.data)):
+            with self.subTest(data=data), self.assertRaises(RuntimeError):
+                cadence_report(data, self.initial, self.head, 1.7)
 
     def test_callback_timing_requires_verified_software_scanout(self):
         data = json.dumps(dict(self.data, source="wl_callback"))
@@ -82,6 +124,19 @@ class Cadence(unittest.TestCase):
             cadence_report(data, self.initial, self.head, 1.7)
         report = cadence_report(data, dict(self.initial, backend="pixman"), dict(self.head, backend="pixman"), 1.7)
         self.assertIn("source=wl_callback", report)
+
+    def test_newly_focused_window_needs_a_pair_of_flips_after_idle(self):
+        before = focused()
+        before["seat"]["focus"] = None
+        first = focused()
+        first["outputs"][0]["presented_frame"] += 1
+        self.assertIsNone(wait_reason(first, DISPLAY, None, before, desktop=True))
+        current = focused()
+        head = current["outputs"][0]
+        head.update(presented_frame=50, fps=None, last_frame_us=None)
+        self.assertIn("flip timing", wait_reason(current, DISPLAY, None, first, desktop=True))
+        head.update(presented_frame=51, fps=120, last_frame_us=8333)
+        self.assertIsNone(wait_reason(current, DISPLAY, None, first, desktop=True))
 
     def test_unconfirmed_or_changed_output_cannot_qualify(self):
         for change in (dict(scale=1), dict(backend="pixman"), dict(refresh_mhz=60000),
@@ -248,6 +303,36 @@ class Trial(unittest.TestCase):
             (root / "card3-DP-1/status").write_text("connected")
             with self.assertRaises(RuntimeError):
                 discover(root)
+
+    def test_render_device_must_match_both_sysfs_and_the_connected_card(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            port = root / "card3-DP-1"
+            port.mkdir()
+            (port / "status").write_text("connected")
+            for card in ("card3", "card5"):
+                (root / card / "device").mkdir(parents=True)
+            render = root / "dev" / "renderD129"
+            render.parent.mkdir()
+            render.touch()
+            entry = root / render.name
+            entry.mkdir()
+            (entry / "dev").write_text("226:129\n")
+            device = entry / "device"
+            device.symlink_to(root / "card3" / "device")
+            with self.assertRaisesRegex(RuntimeError, "wrong DRM render node"):
+                discover(root, render)
+            node = SimpleNamespace(st_mode=stat.S_IFCHR, st_rdev=os.makedev(226, 129))
+            with patch.object(Path, "lstat", return_value=node):
+                self.assertEqual(discover(root, render), "DP-1")
+                (entry / "dev").write_text("226:128\n")
+                with self.assertRaisesRegex(RuntimeError, "wrong DRM render node"):
+                    discover(root, render)
+                (entry / "dev").write_text("226:129\n")
+                device.unlink()
+                device.symlink_to(root / "card5" / "device")
+                with self.assertRaisesRegex(RuntimeError, "connected display"):
+                    discover(root, render)
 
     def test_pre_activation_is_pending_only_before_baseline(self):
         for change in (dict(active=False, outputs=[]), dict(active=False), dict(outputs=[])):
