@@ -473,6 +473,13 @@ fn desktop_chords_own_one_pair_but_not_f12_or_inhibited_input() {
         ),
         (DESKTOP, 109, true, Route::Fire(Action::MoveToNextWorkspace)),
         (DESKTOP, 57, false, Route::Fire(Action::ToggleLayout)),
+        (DESKTOP, 34, false, Route::Fire(Action::ToggleGrid)),
+        (OPEN, 34, false, Route::Forward),
+        (plain, 34, false, Route::Forward),
+        (guarded, 34, false, Route::Consume),
+        (Gate::InhibitedDesktop, 34, false, Route::Forward),
+        (Gate::BlockedDesktop, 34, false, Route::Consume),
+        (Gate::Locker, 34, false, Route::Forward),
         (DESKTOP, 57, true, Route::Fire(Action::ToggleFloating)),
         (OPEN, 57, true, Route::Forward),
         (guarded, 57, true, Route::Consume),
@@ -525,6 +532,7 @@ fn desktop_chords_own_one_pair_but_not_f12_or_inhibited_input() {
 #[test]
 fn desktop_actions_only_fire_on_a_fresh_press_after_cooldown() {
     for action in [
+        Action::ToggleGrid,
         Action::TogglePresentation,
         Action::Screenshot,
         Action::ScreenshotOutput,

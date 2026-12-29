@@ -607,15 +607,20 @@ impl State {
                     self.keys.request(Request::Spawn(argv));
                 }
             }
-            Shortcut::ToggleLayout => {
+            Shortcut::ToggleLayout | Shortcut::ToggleGrid => {
                 if let Some(output) = self.shortcut_output() {
                     let lab = self.workspaces.as_mut().unwrap();
                     let workspace = lab.displayed[&output].workspace;
                     let layout = lab.scene.layout_mut(workspace).expect("active workspace");
-                    layout.mode = match layout.mode {
-                        Mode::Scroll => Mode::Master,
-                        Mode::Master => Mode::Scroll,
-                    };
+                    if matches!(action, Shortcut::ToggleGrid) || layout.mode == Mode::Grid {
+                        layout.toggle_grid();
+                    } else {
+                        layout.mode = if layout.mode == Mode::Scroll {
+                            Mode::Master
+                        } else {
+                            Mode::Scroll
+                        };
+                    }
                     self.dirty = true;
                 }
             }

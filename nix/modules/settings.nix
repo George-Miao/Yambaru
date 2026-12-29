@@ -174,6 +174,7 @@ let
         "focus-down"
         "next-layout"
         "toggle-layout"
+        "toggle-grid"
         "toggle-presentation"
         "toggle-floating"
         "toggle-maximized"
@@ -285,6 +286,7 @@ let
     assert lib.assertMsg (
       b.trigger or "press" == "press"
       || !(lib.elem b.action [
+        "toggle-grid"
         "toggle-presentation"
         "toggle-floating"
         "toggle-maximized"

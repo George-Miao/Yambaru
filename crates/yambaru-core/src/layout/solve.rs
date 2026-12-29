@@ -144,7 +144,7 @@ impl Grid {
         tiled: impl Fn(WindowId) -> Option<Limits>,
         edit: Edit,
     ) -> Option<Divider> {
-        let rows = self.extend(&layout.master, tiled);
+        let rows = self.extend(&layout.master.windows, tiled);
         if rows.is_empty() {
             return None;
         }
@@ -164,7 +164,7 @@ impl Grid {
         }
         .of(space);
         let a = if space < 2 {
-            u32::from(!right.iter().any(|r| Some(r.id) == layout.master_focus))
+            u32::from(!right.iter().any(|r| Some(r.id) == layout.master.focus))
         } else if min_a + min_b > space {
             desired.clamp(1, space - 1)
         } else {
@@ -185,6 +185,50 @@ impl Grid {
             width: space - a,
         });
         (space >= 2).then_some(Divider { left: a, space })
+    }
+
+    fn balanced(
+        &mut self,
+        layout: &Layout,
+        view: Rect,
+        tiled: impl Fn(WindowId) -> Option<Limits>,
+    ) {
+        let count = self.extend(&layout.grid.windows, tiled).len();
+        if count == 0 {
+            return;
+        }
+        let wide = (count - 1).isqrt() + 1;
+        let columns = if view.size.width() >= view.size.height() {
+            wide
+        } else {
+            count.div_ceil(wide)
+        };
+        // Fill columns in order. Distribute extra rows at the leading
+        // edge, so the final column isn't a stack of empty cells.
+        let boundary = |i: usize| i * (count / columns) + i.min(count % columns);
+        let group = |i| boundary(i)..boundary(i + 1);
+        let rows = &self.rows;
+        let (gap, sizes) = spans(
+            columns,
+            view.size.width(),
+            layout.gaps.inner,
+            |i| widths(&rows[group(i)]),
+            |i| {
+                rows[group(i)]
+                    .iter()
+                    .any(|row| Some(row.id) == layout.grid.focus)
+            },
+        );
+        self.bands.reserve(columns);
+        let mut x = 0;
+        for (i, width) in sizes.enumerate() {
+            self.bands.push(Band {
+                rows: group(i),
+                x,
+                width,
+            });
+            x += i64::from(width) + i64::from(gap);
+        }
     }
 
     /// Preserve an anchor by identity, not by absolute strip distance.
@@ -396,7 +440,11 @@ impl Layout {
             }
             Mode::Master => {
                 projection.divider = grid.master(self, width, tiled, edit);
-                self.master_focus
+                self.master.focus
+            }
+            Mode::Grid => {
+                grid.balanced(self, view, tiled);
+                self.grid.focus
             }
         };
         let mut offset = 0;
@@ -491,6 +539,71 @@ impl Layout {
     }
 }
 
+/// Divide one nonempty axis. Give up gaps before minima. If even the
+/// minima don't fit, constrain the client size but clip to a fair cell.
+fn spans(
+    len: usize,
+    extent: u32,
+    inner: u32,
+    limits: impl Fn(usize) -> (u32, u32),
+    focused: impl Fn(usize) -> bool,
+) -> (u32, impl Iterator<Item = u32>) {
+    let count = u32::try_from(len).unwrap_or(u32::MAX);
+    let minimum = (0..len).fold(0_u32, |sum, i| sum.saturating_add(limits(i).0));
+    let gap = inner.min(extent.saturating_sub(minimum) / (count - 1).max(1));
+    let budget = extent - (count - 1) * gap;
+    let bounds = move |i| {
+        let (min, max) = limits(i);
+        (if minimum <= extent { min } else { 0 }, max)
+    };
+    let total = |level: u32| {
+        (0..len).fold(0_u32, |sum, i| {
+            let (min, max) = bounds(i);
+            sum.saturating_add(level.clamp(min, max))
+        })
+    };
+    let mut level = budget / count;
+    let used = total(level);
+    // Redistribute capped shares before handing out the final single
+    // units. The equal-share case needs no bisection.
+    let mut remainder =
+        if used > budget || (used < budget && level < budget && total(level + 1) <= budget) {
+            let mut high = budget;
+            level = 0;
+            while level < high {
+                let mid = level + (high - level).div_ceil(2);
+                if total(mid) <= budget {
+                    level = mid;
+                } else {
+                    high = mid - 1;
+                }
+            }
+            budget - total(level)
+        } else {
+            budget - used
+        };
+    let priority = if level == 0 {
+        (0..len).find(|&i| focused(i))
+    } else {
+        None
+    };
+    if priority.is_some() {
+        remainder -= 1;
+    }
+    let cells = (0..len).map(move |i| {
+        let (min, max) = bounds(i);
+        if Some(i) == priority {
+            1
+        } else if remainder != 0 && min <= level && level < max {
+            remainder -= 1;
+            level + 1
+        } else {
+            level.clamp(min, max)
+        }
+    });
+    (gap, cells)
+}
+
 impl Plan {
     fn split(
         &mut self,
@@ -501,62 +614,15 @@ impl Plan {
         inner: u32,
         focus: Option<WindowId>,
     ) -> Result<(), CoordinateOverflow> {
-        let height = view.size.height();
-        let count = u32::try_from(rows.len()).unwrap_or(u32::MAX);
-        let minimum = rows.iter().fold(0_u32, |sum, row| {
-            sum.saturating_add(row.limits.min.height())
-        });
-        let gap = inner.min(height.saturating_sub(minimum) / (count - 1).max(1));
-        let budget = height - (count - 1) * gap;
-
-        // Infeasible minima constrain the client, not its clip. Divide the
-        // cells fairly even if that means some have no visible pixels.
-        let lower = |row: &Row| {
-            if minimum <= height {
-                row.limits.min.height()
-            } else {
-                0
-            }
-        };
-        let share = |row: &Row, level: u32| level.clamp(lower(row), row.limits.max.height());
-        let total = |level: u32| {
-            rows.iter()
-                .fold(0_u32, |sum, row| sum.saturating_add(share(row, level)))
-        };
-        let mut level = budget / count;
-        let used = total(level);
-        // Capped rows can fit the base share exactly but reject the remainder.
-        // If another full level still fits, redistribute before assigning the
-        // final single units. At most 31 bisections for a logical extent.
-        let mut remainder =
-            if used > budget || (used < budget && level < budget && total(level + 1) <= budget) {
-                let mut high = budget;
-                level = 0;
-                while level < high {
-                    let mid = level + (high - level).div_ceil(2);
-                    if total(mid) <= budget {
-                        level = mid;
-                    } else {
-                        high = mid - 1;
-                    }
-                }
-                budget - total(level)
-            } else {
-                budget - used
-            };
-        let priority = level == 0 && rows.iter().any(|row| Some(row.id) == focus);
-        if priority {
-            remainder -= 1;
-        }
+        let (gap, cells) = spans(
+            rows.len(),
+            view.size.height(),
+            inner,
+            |i| (rows[i].limits.min.height(), rows[i].limits.max.height()),
+            |i| Some(rows[i].id) == focus,
+        );
         let mut y = i64::from(view.origin.y);
-        for row in rows {
-            let mut cell = share(row, level);
-            if priority && Some(row.id) == focus {
-                cell = 1;
-            } else if remainder != 0 && lower(row) <= level && level < row.limits.max.height() {
-                cell += 1;
-                remainder -= 1;
-            }
+        for (row, cell) in rows.iter().zip(cells) {
             let origin = point(x, y)?;
             let rect = Rect {
                 origin,

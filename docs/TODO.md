@@ -4,7 +4,7 @@ Use the [delivery map](#delivery-map) to find a stage. Each checklist has expand
 
 See [AGENTS.md](../AGENTS.md) for ownership and review, and the README for the [target demo](../README.md#target-demo), [runtime contracts](../README.md#architecture) and [test fixtures](../README.md#test-pipeline).
 
-**In progress: S08.1.** Add a grid alongside scrolling columns and master-stack. Keep the three orders independent across client churn and report the confirmed layout to panels. Gate B remains open for physical qualification.
+**In progress: S08.1.** Add monocle on the keyboard workspace. Preserve floating overlays, cycle eligible tiles by keyboard and restore the previous layout. Gate B remains open for physical qualification.
 
 ## Delivery map
 
@@ -441,6 +441,10 @@ The picker waits for its prompt to appear and keeps input away from apps until t
 **Acceptance.** Round-trip each layout while clients change. Test failed launches, rapid scratchpad toggles, keyboard navigation, accessibility and privacy changes mid-transition.
 
 </details>
+
+**S08.1** [Super+G](../README.md#desktop-quickstart) switches the keyboard workspace to a balanced grid and back. The grid remembers its own order. Geometry tests covered orientation changes, gaps, constrained sizes, a single remaining pixel, inactive orders, insertions, drops and float resize. Headless clients clicked a lower tile, typed into it and returned to master-stack while a shared copy stayed in scrolling columns on the other display.
+
+`yambaru-session` checked replacement bindings and conflicts. In `yambaru-shell-vm` the live Waybar label changed from master-stack to grid and back. Its reserved height changed from 158 to 86 to 158 and foot presented each matching resize. `yambaru-desktop-vm` also passed. Vertical strips, tabs, monocle, recursive splits and height presets remain open.
 
 **S08.2** [Super+H and Super+Shift+H](../README.md#desktop-quickstart) minimize a family across all shared views and restore the latest eligible window on the keyboard workspace. Client checks covered focusless restore, fullscreen, dialogs, shared displays, denied background requests, grabs and a profile without a restore chord. A rejected Vulkan frame did not return the keyboard to the window. `yam desktop` and Waybar distinguish minimized and offscreen windows.
 

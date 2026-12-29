@@ -328,6 +328,22 @@ let
     action = "toggle-floating";
     cooldown_ms = 250;
   };
+  grid = {
+    code = 34;
+    modifiers = [
+      "super"
+      "ctrl"
+    ];
+    action = "toggle-grid";
+    cooldown_ms = 100;
+  };
+  superG = [
+    {
+      code = 34;
+      modifiers = [ "super" ];
+      action = "overview";
+    }
+  ];
   minimize = {
     code = 49;
     modifiers = [
@@ -374,6 +390,7 @@ let
     maximize
     fullscreen
     floating
+    grid
     minimize
     restore
     presentation
@@ -729,6 +746,8 @@ in
         trigger:
         rejected { keyboard.extra_bindings = [ (minimize // { inherit trigger; }) ]; }
         && rejected { keyboard.bindings = [ (restore // { inherit trigger; }) ]; }
+        && rejected { keyboard.bindings = [ (grid // { inherit trigger; }) ]; }
+        && rejected { keyboard.extra_bindings = [ (grid // { inherit trigger; }) ]; }
       )
       [
         "release"
@@ -836,6 +855,7 @@ in
           {"code": 33, "modifiers": ["super"], "action": "toggle-maximized", "cooldown_ms": 150},
           {"symbol": "comma", "modifiers": ["super"], "action": "toggle-fullscreen", "trigger": "press"},
           {"symbol": "space", "modifiers": ["super", "ctrl"], "action": "toggle-floating", "cooldown_ms": 250},
+          {"code": 34, "modifiers": ["super", "ctrl"], "action": "toggle-grid", "cooldown_ms": 100},
           {"code": 49, "modifiers": ["super", "ctrl"], "action": "minimize", "cooldown_ms": 150},
           {"code": 49, "modifiers": ["super", "ctrl", "shift"], "action": "restore-minimized", "trigger": "press", "cooldown_ms": 200},
           {"code": 23, "modifiers": ["super", "shift"], "action": "toggle-presentation"},
@@ -929,6 +949,7 @@ in
       # Vary only the binding list, modifier or second layout to isolate each collision.
       for good, bad in (
           ("${remapped}", "${file { keyboard.extra_bindings = pressActions; }}"),
+          ("${file { keyboard.bindings = superG; }}", "${file { keyboard.extra_bindings = superG; }}"),
           ("${commaKey "gb"}", "${commaKey "fr"}"),
           ("${spaceKey "ctrl"}", "${spaceKey "shift"}"),
           ("${pageKey "ctrl"}", "${pageKey "shift"}"),

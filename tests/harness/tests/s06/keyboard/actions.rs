@@ -15,6 +15,7 @@ use crate::{BLUE, BTN_LEFT, head, isolated, reset, server, status};
 
 mod expansion;
 mod floating;
+mod grid;
 mod minimize;
 
 const Q: u32 = 16;
@@ -427,6 +428,31 @@ fn move_respects_boundaries_inhibition_grabs_and_clear_focus() {
     );
 }
 
+// Submit both resizes before waiting for either frame. A configure alone
+// does not show what the user actually saw.
+fn resize_pair(windows: [(&mut Client, [u8; 3], i32); 2]) {
+    let frames = windows.map(|(app, color, height)| {
+        // A client re-entering the strip can have an older activation
+        // configure with the same dimensions. Only ack the matching serial.
+        loop {
+            let Event::Configure { serial, .. } = app.take("paired resize", |event| {
+                matches!(*event, Event::Configure { width: 320, height: h, .. } if h == height)
+            }) else {
+                unreachable!()
+            };
+            if app.client.pending_configure() == Some(serial) {
+                break;
+            }
+        }
+        assert!(app.client.ack_configure());
+        let id = app.client.commit_acked(320, height, color).unwrap();
+        (app, id)
+    });
+    for (app, id) in frames {
+        app.expect(Event::Frame(id));
+    }
+}
+
 #[test]
 #[ignore = "requires the opt-in headless workspace session"]
 fn toggle_stacks_clients_then_restores_the_scrolled_strip() {
@@ -449,17 +475,7 @@ fn toggle_stacks_clients_then_restores_the_scrolled_strip() {
             server.input(Key(SUPER, true, 1));
             for (time, height, expected) in [(2, 240, [RED, GREEN, BLUE]), (4, 480, strip)] {
                 tap(server, SPACE, time);
-                // Submit both resizes before waiting for either frame. A
-                // configure alone does not show what the user actually saw.
-                let resize = |app: &mut Client, color| {
-                    app.configure(320, height);
-                    assert!(app.client.ack_configure());
-                    app.client.commit_acked(320, height, color).unwrap()
-                };
-                let green = resize(&mut middle, GREEN);
-                let blue = resize(&mut right, BLUE);
-                middle.expect(Event::Frame(green));
-                right.expect(Event::Frame(blue));
+                resize_pair([(&mut middle, GREEN, height), (&mut right, BLUE, height)]);
                 assert_eq!(colors(), expected);
             }
             server.input(Key(SUPER, false, 6));

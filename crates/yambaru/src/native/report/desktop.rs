@@ -255,6 +255,7 @@ fn layout(mode: Mode) -> Layout {
     match mode {
         Mode::Scroll => Layout::Scroll,
         Mode::Master => Layout::MasterStack,
+        Mode::Grid => Layout::Grid,
     }
 }
 

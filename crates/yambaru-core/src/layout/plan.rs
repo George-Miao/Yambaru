@@ -83,7 +83,7 @@ impl Plan {
 
     /// Insertion zones belong only to the frontmost visible tile at the point.
     /// In a strip the outer quarters create columns and the middle splits rows.
-    /// Master-stack has a single order, so its halves insert before and after.
+    /// In master-stack and grid, top and bottom halves insert before and after.
     pub fn target_at(&self, point: Point) -> Option<Target> {
         self.slots
             .iter()

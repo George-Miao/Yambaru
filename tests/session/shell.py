@@ -49,8 +49,8 @@ def login(connector):
 shell = {json.dumps(shell)}
 autostart = {json.dumps([[*SCRIPT, "--client", "foot"]])}
 ''')
-    # The vertical label determines the height. Changing its text from
-    # '1 scroll' to '1 master-stack' must grow the strip.
+    # The vertical label determines the height. Changing layout must grow
+    # or shrink the strip and give the difference to the terminal.
     (SETTINGS / "waybar.json").write_text(json.dumps({
         "layer": "top", "position": "top", "exclusive": True,
         "modules-left": ["ext/workspaces"],
@@ -245,10 +245,11 @@ def layouts(keyboard, head):
     previous = 32  # exclude the empty widget before the first JSON update
     frame = owner = None
     status = bar = foot = 0
-    for layout in ("scroll", "master-stack"):
-        if owner is not None:
+    for layout, key in (("scroll", None), ("master-stack", e.KEY_SPACE),
+                        ("grid", e.KEY_G), ("master-stack", e.KEY_G)):
+        if key is not None:
             status, bar, foot = (path.stat().st_size for path in (STATUS, BAR, FOOT))
-            chord(keyboard, e.KEY_SPACE)
+            chord(keyboard, key)
         # Read the actual custom module's pipe, not a second yam waybar process.
         trace_event(STATUS, rf'(?=.*"text":"1 {layout}")(?=.*Focused)'.encode(), status)
         state = json.loads(check_output(["yam", "desktop"], timeout=3, **pilot()))
@@ -262,7 +263,13 @@ def layouts(keyboard, head):
             nonlocal previous
             trace = BAR.read_text()[bar:]
             zones = re.findall(rf"{role}\.set_exclusive_zone\((-?\d+)\)", trace)
-            if not zones or (zone := int(zones[-1])) <= previous:
+            if not zones:
+                return False
+            zone = int(zones[-1])
+            if layout == "grid":
+                if not 32 < zone < previous:
+                    return False
+            elif zone <= previous:
                 return False
             if not painted(trace, surface, (head["width"], zone)):
                 return False

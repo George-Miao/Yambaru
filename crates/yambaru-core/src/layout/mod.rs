@@ -1,6 +1,6 @@
-//! One layout per workspace. Insert and remove membership changes in both
-//! orders; change `visible` instead when a placement is merely suppressed.
-//! Solving never changes membership, remembered sizes or the inactive order.
+//! Each workspace keeps its layouts in parallel. Membership changes update
+//! every order; suppression changes `visible` without removing a placement.
+//! Solving never changes membership, remembered sizes or the inactive orders.
 
 mod plan;
 mod resize;
@@ -20,8 +20,8 @@ use crate::geometry::{Point, Rect, Size};
 pub enum Mode {
     #[default]
     Scroll,
-
     Master,
+    Grid,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -200,6 +200,54 @@ impl Strip {
     }
 }
 
+/// Master-stack and grid each group a flat order at solve time. Their
+/// insertion points survive independently of the visible grouping.
+#[derive(Debug, Default)]
+struct Order {
+    windows: Vec<WindowId>,
+    focus: Option<WindowId>,
+}
+
+impl Order {
+    fn index(&self, id: WindowId) -> Option<usize> {
+        self.windows.iter().position(|&w| w == id)
+    }
+
+    fn insert(&mut self, id: WindowId) {
+        let index = self
+            .focus
+            .and_then(|w| self.index(w))
+            .map_or(self.windows.len(), |i| i + 1);
+        self.windows.insert(index, id);
+    }
+
+    fn remove(&mut self, id: WindowId) {
+        let index = self.index(id).unwrap();
+        self.windows.remove(index);
+        if self.focus == Some(id) {
+            self.focus = self.windows.get(index).or(self.windows.last()).copied();
+        }
+    }
+
+    fn place(&mut self, id: WindowId, target: WindowId, after: usize) {
+        let from = self.index(id).unwrap();
+        let boundary = self.index(target).unwrap() + after;
+        if from < boundary {
+            self.windows[from..boundary].rotate_left(1);
+        } else {
+            self.windows[boundary..=from].rotate_right(1);
+        }
+    }
+
+    fn swap(&mut self, a: WindowId, b: WindowId) -> bool {
+        let (Some(a), Some(b)) = (self.index(a), self.index(b)) else {
+            return false;
+        };
+        self.windows.swap(a, b);
+        true
+    }
+}
+
 #[derive(Debug)]
 pub struct Layout {
     pub mode: Mode,
@@ -211,8 +259,9 @@ pub struct Layout {
     pub ratio: Ratio,
     tiles: BTreeMap<WindowId, Tile>,
     strip: Strip,
-    master: Vec<WindowId>,
-    master_focus: Option<WindowId>,
+    master: Order,
+    grid: Order,
+    before_grid: Mode,
     raised: Option<WindowId>,
     expansion: Option<(WindowId, Expansion)>,
 }
@@ -229,8 +278,9 @@ impl Default for Layout {
             ratio: Ratio::default(),
             tiles: BTreeMap::new(),
             strip: Strip::default(),
-            master: Vec::new(),
-            master_focus: None,
+            master: Order::default(),
+            grid: Order::default(),
+            before_grid: Mode::Scroll,
             raised: None,
             expansion: None,
         }
@@ -238,6 +288,16 @@ impl Default for Layout {
 }
 
 impl Layout {
+    /// Grid is a reversible visit, not a third step of the normal layout cycle.
+    pub fn toggle_grid(&mut self) {
+        if self.mode == Mode::Grid {
+            self.mode = self.before_grid;
+        } else {
+            self.before_grid = self.mode;
+            self.mode = Mode::Grid;
+        }
+    }
+
     /// Insert once beside each layout's own focus, or append if none is set.
     pub fn insert(&mut self, id: WindowId, limits: Limits) -> bool {
         let std::collections::btree_map::Entry::Vacant(entry) = self.tiles.entry(id) else {
@@ -265,12 +325,8 @@ impl Layout {
                 preset,
             },
         );
-        let index = self
-            .master
-            .iter()
-            .position(|&w| Some(w) == self.master_focus)
-            .map_or(self.master.len(), |i| i + 1);
-        self.master.insert(index, id);
+        self.master.insert(id);
+        self.grid.insert(id);
         true
     }
 
@@ -324,11 +380,8 @@ impl Layout {
                 self.strip.anchor = successor.map(|w| (w, x));
             }
         }
-        let index = self.master.iter().position(|&w| w == id).unwrap();
-        self.master.remove(index);
-        if self.master_focus == Some(id) {
-            self.master_focus = self.master.get(index).or(self.master.last()).copied();
-        }
+        self.master.remove(id);
+        self.grid.remove(id);
         if self.expansion.is_some_and(|(w, _)| w == id) {
             self.expansion = None;
         }
@@ -356,7 +409,8 @@ impl Layout {
                 self.strip.pinned = false;
                 self.strip.reveal = None;
             }
-            Mode::Master => self.master_focus = Some(id),
+            Mode::Master => self.master.focus = Some(id),
+            Mode::Grid => self.grid.focus = Some(id),
         }
         true
     }
@@ -464,8 +518,8 @@ impl Layout {
         true
     }
 
-    /// Move an existing placement without changing home or the other layout.
-    /// Left/right expel to a new column; up/down insert into a vertical split.
+    /// Move a placement without changing its home or other layout orders.
+    /// Only the strip distinguishes new columns from vertical splits.
     pub fn place(&mut self, id: WindowId, target: Target) -> bool {
         let Some(tile) = self.tiles.get(&id) else {
             return false;
@@ -495,20 +549,13 @@ impl Layout {
                     rows.insert(index + after, id);
                 }
             }
-            Mode::Master => {
-                self.master.retain(|&w| w != id);
-                let index = self
-                    .master
-                    .iter()
-                    .position(|&w| w == target.window)
-                    .unwrap();
-                self.master.insert(index + after, id);
-            }
+            Mode::Master => self.master.place(id, target.window, after),
+            Mode::Grid => self.grid.place(id, target.window, after),
         }
         true
     }
 
-    /// Exchange whole columns in the strip or individual master-stack entries.
+    /// Exchange whole columns in the strip or individual entries otherwise.
     pub fn swap_groups(&mut self, a: WindowId, b: WindowId) -> bool {
         match self.mode {
             Mode::Scroll => {
@@ -516,16 +563,11 @@ impl Layout {
                     return false;
                 };
                 self.strip.columns.swap(a, b);
+                true
             }
-            Mode::Master => {
-                let index = |w| self.master.iter().position(|&id| id == w);
-                let (Some(a), Some(b)) = (index(a), index(b)) else {
-                    return false;
-                };
-                self.master.swap(a, b);
-            }
+            Mode::Master => self.master.swap(a, b),
+            Mode::Grid => self.grid.swap(a, b),
         }
-        true
     }
 }
 

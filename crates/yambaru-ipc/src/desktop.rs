@@ -71,6 +71,7 @@ pub struct View {
 pub enum Layout {
     Scroll,
     MasterStack,
+    Grid,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]

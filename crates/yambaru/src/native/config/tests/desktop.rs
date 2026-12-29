@@ -64,6 +64,12 @@ fn extra_bindings_extend_only_the_selected_desktop_shortcuts() {
         modifiers = ["super", "ctrl"]
         action = "toggle-floating"
         cooldown_ms = 250
+
+        [[keyboard.extra_bindings]]
+        code = 34
+        modifiers = ["super", "ctrl"]
+        action = "toggle-grid"
+        cooldown_ms = 100
     "#;
     let defaults = keyboard::Profile::desktop().bindings.unwrap();
     for (base, expected) in [("", defaults.as_slice()), ("keyboard.bindings=[]", &[][..])] {
@@ -72,8 +78,8 @@ fn extra_bindings_extend_only_the_selected_desktop_shortcuts() {
         let bindings = file.keyboard.resolve(true).unwrap().bindings.unwrap();
         let (base, additions) = bindings.split_at(expected.len());
         assert_eq!(base, expected);
-        let [previous, next, maximize, fullscreen, floating] = additions else {
-            panic!("expected both moves and all three toggles after the selected shortcuts");
+        let [previous, next, maximize, fullscreen, floating, grid] = additions else {
+            panic!("expected both moves and all four toggles after the selected shortcuts");
         };
         assert_eq!(previous.action, Action::MoveToPreviousWorkspace);
         assert_eq!(previous.key, Key::Symbol("Home".into()));
@@ -90,6 +96,9 @@ fn extra_bindings_extend_only_the_selected_desktop_shortcuts() {
         assert_eq!(floating.action, Action::ToggleFloating);
         assert_eq!(floating.trigger, Trigger::Press);
         assert_eq!(floating.cooldown_ms, 250);
+        assert_eq!(grid.action, Action::ToggleGrid);
+        assert_eq!(grid.trigger, Trigger::Press);
+        assert_eq!(grid.cooldown_ms, 100);
         parse(text.as_bytes(), Policy::DesktopLogin).unwrap();
     }
 }
@@ -149,6 +158,7 @@ fn extra_bindings_cannot_shadow_a_chord_in_any_layout() {
     for (base, key) in [
         ("", "symbol='q'\nmodifiers=['super']"),
         ("", "code=33\nmodifiers=['super']"),
+        ("", "symbol='g'\nmodifiers=['super']"),
         ("", "symbol='m'\nmodifiers=['super']"),
         ("", "code=35\nmodifiers=['super']"),
         ("", "code=35\nmodifiers=['super','shift']"),
@@ -206,6 +216,7 @@ fn native_rejects_desktop_commands_but_keeps_layout_switching() {
         "'quit'",
         "'spawn'\ncommand=['foot']",
         "'toggle-layout'",
+        "'toggle-grid'",
         "'toggle-presentation'",
         "'toggle-floating'",
         "'toggle-maximized'",
@@ -231,8 +242,9 @@ fn native_rejects_desktop_commands_but_keeps_layout_switching() {
 }
 
 #[test]
-fn window_edits_presentation_and_screenshots_require_a_press() {
+fn desktop_press_actions_reject_release_and_repeat() {
     for action in [
+        "toggle-grid",
         "toggle-presentation",
         "toggle-floating",
         "toggle-maximized",

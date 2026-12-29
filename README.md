@@ -54,6 +54,12 @@ exact command and tty, then `kill -TERM PID` with its numeric process ID.
 - **Super + Space** switches between scrolling columns and master-stack.
   **Super + arrow** focuses a neighbor. **Super + O** opens the overview.
   See [workspace controls](#workspace-lab-controls) for drag and resize.
+- **Super + G** (`toggle-grid`) arranges the current workspace in a grid.
+  Windows fill each column from top to bottom. Portrait displays favor
+  taller columns. Drop on the top or bottom half of a tile to place a
+  window before or after it. Grid tiles resize automatically. Floats keep
+  their own bounds. Press **Super + G** or **Super + Space** to return to
+  the previous layout. Each layout keeps its own order as apps open and close.
 - **Super + Shift + Space** floats the focused window or returns it to
   its tile. A new float starts centered, using the app's current size up
   to three quarters of the work area in each direction, subject to the
@@ -130,8 +136,8 @@ action = "move-to-next-workspace"
 With [Home Manager](#optional-wayland-login), set
 `wayland.windowManager.yambaru.settings.keyboard.extra_bindings` to a list
 of the same entries. Only the desktop accepts `extra_bindings`, even an
-empty list. The move actions, `toggle-floating`, `toggle-maximized`,
-`toggle-fullscreen`, `minimize` and `restore-minimized` are also
+empty list. The move actions, `toggle-grid`, `toggle-floating`,
+`toggle-maximized`, `toggle-fullscreen`, `minimize` and `restore-minimized` are also
 desktop-only. They run on press, not on release or repeat.
 
 If you bind `minimize`, keep a reachable `restore-minimized` shortcut in
@@ -722,8 +728,8 @@ Leave out `interval`: the command emits changes without polling. It shows
 the keyboard output's one-based workspace number and layout, with placement
 count, minimized count, urgency and tags in the tooltip when available.
 With default bindings,
-**Super + Space** changes the layout and **Super + Page Up / Page Down**
-switches workspaces. To pin a connector,
+**Super + Space** switches layouts, **Super + G** toggles grid, and
+**Super + Page Up / Page Down** switches workspaces. To pin a connector,
 use e.g. `yam waybar --output eDP-1`. A missing, ambiguous or not yet
 displayed output clears the module. Disconnect clears it and ends the
 command; restart it to reconnect.

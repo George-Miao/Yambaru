@@ -167,7 +167,9 @@ impl Layout {
                 (_, true) => (vertical, None),
                 _ => return None,
             }
-        } else if self.mode == Mode::Master {
+        } else if self.mode != Mode::Scroll {
+            // Grid cells have no manual divider. They must not expose a grip
+            // for a geometrically identical column in the inactive strip.
             bounds = current.view?;
             divider = Some(current.divider?);
             if slot.rect.origin.x == bounds.origin.x {

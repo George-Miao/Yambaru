@@ -286,7 +286,7 @@ impl WorkspaceLayout {
         });
         self.last_join = desktop.last_join(workspace);
         // Eligibility is a filtered subsequence of the membership order. Keep
-        // suppressed tiles in both layout orders without projecting them.
+        // suppressed tiles in every layout order without projecting them.
         let mut eligible = desktop.eligible(workspace).peekable();
         for window in desktop.members(workspace) {
             self.layout.insert(window, Limits::default());

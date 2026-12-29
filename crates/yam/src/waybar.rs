@@ -62,6 +62,7 @@ fn status(state: &State, connector: Option<&str>) -> Option<Value> {
     let layout = match view.layout {
         Layout::Scroll => "scroll",
         Layout::MasterStack => "master-stack",
+        Layout::Grid => "grid",
     };
 
     let mut tooltip = String::from("Output: ");
@@ -279,6 +280,22 @@ mod tests {
                 json!({"text": "", "tooltip": "", "class": ""}),
             ]
         );
+    }
+
+    #[test]
+    fn grid_waits_for_the_displayed_view() {
+        let mut bar = Bar::new(None);
+        let mut state = desktop();
+        let mut out = Vec::new();
+        bar.update(&mut out, Some(&state)).unwrap();
+        state.outputs[1].workspaces[1].layout = Layout::Grid;
+        bar.update(&mut out, Some(&state)).unwrap();
+        state.outputs[1].displayed.as_mut().unwrap().layout = Layout::Grid;
+        bar.update(&mut out, Some(&state)).unwrap();
+        let [before, shown]: [_; 2] = lines(&out).try_into().unwrap();
+        assert_eq!(before["text"], "2 master-stack");
+        assert_eq!(shown["text"], "2 grid");
+        assert_eq!(shown["tooltip"], before["tooltip"]);
     }
 
     #[test]

@@ -380,11 +380,16 @@ impl Session {
     }
 
     pub fn workspace_layout(&mut self, workspace: WorkspaceId, mode: Mode) -> io::Result<()> {
-        self.edit_workspaces()?
+        let layout = self
+            .edit_workspaces()?
             .scene
             .layout_mut(workspace)
-            .ok_or_else(|| invalid("unknown workspace"))?
-            .mode = mode;
+            .ok_or_else(|| invalid("unknown workspace"))?;
+        if mode == Mode::Grid && layout.mode != mode {
+            layout.toggle_grid();
+        } else {
+            layout.mode = mode;
+        }
         Ok(())
     }
 
