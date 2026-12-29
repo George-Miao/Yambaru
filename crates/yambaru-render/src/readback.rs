@@ -35,11 +35,14 @@ impl<T> Readback<T> {
         };
         // SAFETY: The buffer is live, owned by result and not yet bound.
         let req = unsafe { gpu.raw.get_buffer_memory_requirements(buffer) };
-        result.memory = gpu.allocate(
-            vk::MemoryAllocateInfo::default().allocation_size(req.size),
-            req.memory_type_bits,
-            HOST,
-        )?;
+        // A coherent mapping can still be uncached. Reading a complete
+        // frame from it can cost more than the entire refresh interval.
+        let info = vk::MemoryAllocateInfo::default().allocation_size(req.size);
+        let allocate = |flags| gpu.allocate(info, req.memory_type_bits, flags);
+        result.memory = match allocate(HOST | vk::MemoryPropertyFlags::HOST_CACHED) {
+            Err(Error::NoMemoryType) => allocate(HOST)?,
+            memory => memory?,
+        };
         // SAFETY: Matching host-visible, coherent storage at aligned offset
         // zero.
         unsafe {

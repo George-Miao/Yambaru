@@ -6,7 +6,7 @@ Changes are grouped by [delivery stage](docs/TODO.md) and use the same item IDs 
 
 ### Unreleased
 
-- **S10.1** `cargo xtask verify S03` reports per-output input, CPU and GPU timings and missed deadlines. The wire guest now also measures scrolling, SDR capture and a slow subscriber on virtual 120 Hz PQ and 60 Hz SDR outputs. In the window scene lab, set [background callback limits](README.md#hidden-window-callbacks) by app ID at 1 to 30 fps. Unlisted hidden windows stay paused. A callback does not count as a presentation.
+- **S10.1** Reduced the time spent copying Vulkan frames to the display on the Framework Laptop 13 Pro, including during pointer movement. `cargo xtask verify S03` reports per-output input, CPU and GPU timings and missed deadlines. The wire guest now also measures scrolling, SDR capture and a slow subscriber on virtual 120 Hz PQ and 60 Hz SDR outputs. In the window scene lab, set [background callback limits](README.md#hidden-window-callbacks) by app ID at 1 to 30 fps. Unlisted hidden windows stay paused. A callback does not count as a presentation.
 
 ## [S09](docs/TODO.md#s09) - Compatibility and sharing
 
