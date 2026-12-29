@@ -327,7 +327,7 @@ impl Scene {
                         })
                         .then_some(tile.limits)
                 },
-                |_| true,
+                &mut mapped,
             )?
             .plan;
         // Provisional clients still consume geometry. Filtering them before

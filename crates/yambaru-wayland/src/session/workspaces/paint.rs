@@ -43,6 +43,7 @@ mod status;
 pub(super) struct Targets {
     head: Option<drag::Head>,
     layout: Option<Mode>,
+    has_tabs: bool,
     pub(super) fullscreen: Option<Target>,
     pub(super) picker: Option<crate::session::cast::Mark>,
     pub(super) tiles: Vec<(View, Fit, Option<drag::Tile>)>,
@@ -591,6 +592,7 @@ impl State {
                     .visuals
                     .push(pose.visual(fit, frame.commit(), role, style));
             }
+            plan.targets.has_tabs |= view.tab.is_some();
             plan.targets
                 .tiles
                 .push((view, fit, drag::Tile::new(&lab.scene, view, &frame)));

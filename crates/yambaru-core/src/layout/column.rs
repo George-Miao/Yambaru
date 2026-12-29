@@ -6,6 +6,7 @@ use crate::WindowId;
 pub enum ColumnEdit {
     StackLeft,
     Unstack,
+    ToggleTabs,
     CycleWidth,
     ToggleFit,
     CycleHeight,
@@ -79,6 +80,16 @@ impl Layout {
                 self.strip.expose(window, left, 0);
                 return true;
             }
+            ColumnEdit::ToggleTabs => {
+                let selected = if column.tab.is_some() {
+                    None
+                } else if column.rows.iter().any(eligible) {
+                    Some(window)
+                } else {
+                    return false;
+                };
+                self.strip.columns[index].tab = selected;
+            }
             ColumnEdit::CycleWidth => {
                 let next = match column.preset.width {
                     Width::Fraction(ratio) => ratio.next_preset(),
@@ -88,7 +99,7 @@ impl Layout {
             }
             ColumnEdit::ToggleFit => self.fit_column(index, window),
             ColumnEdit::CycleHeight => {
-                if !column.rows.iter().any(eligible) {
+                if column.tab.is_some() || !column.rows.iter().any(eligible) {
                     return false;
                 }
                 let current = column
@@ -99,7 +110,7 @@ impl Layout {
                 self.strip.columns[index].height = Some((window, current.next_preset()));
             }
             ColumnEdit::ResetHeight => {
-                if self.strip.columns[index].height.take().is_none() {
+                if column.tab.is_some() || self.strip.columns[index].height.take().is_none() {
                     return false;
                 }
             }

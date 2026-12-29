@@ -145,9 +145,13 @@ impl Client {
 }
 
 impl State {
-    // The outgoing membership was pruned. Its successor isn't visible yet,
-    // and a client on another head isn't a substitute for that receipt.
-    pub(in crate::session) fn focus_after_prune(&mut self, workspace: WorkspaceId, live: bool) {
+    // Closing a workspace's final member or an active tab exposes a new
+    // owner. A client on another head isn't a substitute for that receipt.
+    pub(in crate::session) fn focus_after_replacement(
+        &mut self,
+        workspace: WorkspaceId,
+        live: bool,
+    ) {
         let lab = self.workspaces.as_mut().unwrap();
         let pending = lab.pending_focus.take();
         let reveal = lab.reveal.take();
@@ -166,7 +170,7 @@ impl State {
             lab.scene
                 .desktop()
                 .output(workspace)
-                .map(|output| Focus::Pruned(output, workspace))
+                .map(|output| Focus::Replacement(output, workspace))
         } else {
             pending
         };
@@ -199,16 +203,38 @@ impl Workspaces {
         if matches!(&self.pending_focus, Some(Focus::Window(pending)) if pending == window) {
             self.pending_focus = None;
         }
-        let Role::Member(id, _) = self.clients.remove(&key(window))?.role else {
+        // A submitted switch may already have withdrawn the outgoing
+        // controller. Read its receipt before retiring the surface.
+        let key = key(window);
+        let shown_tab = self.keyboard_output.and_then(|output| {
+            let workspace = self.displayed.get(&output)?.workspace;
+            let window = self.clients.get(&key)?.family()?;
+            let target = Target {
+                output,
+                placement: Placement { window, workspace },
+            };
+            self.displayed_tab(target).map(|_| target)
+        });
+        let Role::Member(id, _) = self.clients.remove(&key)?.role else {
             return None;
         };
         self.members.remove(&id);
-        let owner = self.scene.control().owner(id).filter(|target| {
+        let control = self.scene.control();
+        let owner = shown_tab.or_else(|| control.owner(id)).filter(|target| {
             self.keyboard_output == Some(target.output)
                 && self.scene.desktop().active(target.output) == Some(target.placement.workspace)
         });
+        let pending_tab = match self.pending_focus {
+            Some(Focus::Target(lifetime)) => {
+                let target = lifetime.target();
+                target.placement.window == id
+                    && control.lifetime(target) == Some(lifetime)
+                    && control.view(target).is_some_and(|view| view.tab.is_some())
+            }
+            _ => false,
+        };
         let recovering = match self.pending_focus {
-            Some(Focus::Pruned(output, workspace)) => {
+            Some(Focus::Replacement(output, workspace)) => {
                 self.scene.desktop().active(output) == Some(workspace)
                     && self.keyboard_output.is_none()
                     && self.reveal.is_none()
@@ -219,12 +245,22 @@ impl Workspaces {
         self.scene.desktop_mut().close(id).expect("live membership");
         let desktop = self.scene.desktop();
         match self.pending_focus {
+            Some(Focus::Target(lifetime)) if pending_tab => {
+                // The destination can close between solve and flip. Invalidate
+                // its queued receipt and recover on the replacement's first
+                // flip.
+                self.focus_revision += 1;
+                let output = lifetime.target().output;
+                self.pending_focus = desktop
+                    .active(output)
+                    .map(|next| Focus::Workspace(output, next));
+            }
             Some(Focus::Workspace(output, workspace))
                 if desktop.output(workspace) != Some(output) =>
             {
                 self.pending_focus = None;
             }
-            Some(Focus::Pruned(output, workspace))
+            Some(Focus::Replacement(output, workspace))
                 if !recovering || desktop.active(output) != Some(workspace) =>
             {
                 // The last member of the successor can disappear in the
@@ -233,7 +269,7 @@ impl Workspaces {
                 self.pending_focus = if recovering && desktop.output(workspace).is_none() {
                     desktop
                         .active(output)
-                        .map(|next| Focus::Pruned(output, next))
+                        .map(|next| Focus::Replacement(output, next))
                 } else {
                     None
                 };
@@ -246,7 +282,7 @@ impl Workspaces {
         (shown.workspace == owner.placement.workspace
             && shown.preview.is_none()
             && !shown.targets.is_passive()
-            && next != shown.workspace)
+            && (shown_tab.is_some() || next != shown.workspace))
             .then_some(next)
     }
 

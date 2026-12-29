@@ -93,6 +93,9 @@ impl<'a> Inventory<'a> {
             displayed: role.is_some(),
             controller: role == Some(Role::Owner),
             focused: self.focus == Some(target),
+            tab: role
+                .and_then(|_| self.session.displayed_tab(target))
+                .map(|(position, count)| desktop::Tab { position, count }),
         }
     }
 
@@ -162,6 +165,7 @@ impl<'a> Inventory<'a> {
                                 || old.displayed != p.displayed
                                 || old.controller != p.controller
                                 || old.focused != p.focused
+                                || old.tab != p.tab
                         });
                     }
                 }

@@ -34,6 +34,8 @@ pub enum Content {
 pub struct View {
     pub target: Target,
     pub content: Content,
+    /// One-based position and group size for the visible tab only.
+    pub tab: Option<(u32, u32)>,
     pub slot: Rect,
     pub clip: Rect,
     pub scale: Scale,

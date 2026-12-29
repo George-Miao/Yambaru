@@ -68,6 +68,11 @@ exact command and tty, then `kill -TERM PID` with its numeric process ID.
   The other rows share the rest, subject to app size limits. Sizing a
   different row replaces the previous request. **Super + Ctrl + R**
   (`reset-height`) returns the whole column to automatic sizing.
+- **Super + Tab** (`toggle-tabs`) shows just the focused row in its
+  column. **Super + Up / Down** cycles the tabs, wrapping at either end.
+  **Super + Left / Right** still goes to the neighboring column. Press
+  **Super + Tab** again to restore the split and its row heights.
+  Window size limits still apply. Other columns keep their own layout.
 - **Super + G** (`toggle-grid`) arranges the current workspace in a grid.
   Windows fill each column from top to bottom. Portrait displays favor
   taller columns. Drop on the top or bottom half of a tile to place a
@@ -184,7 +189,7 @@ action = "move-to-next-workspace"
 With [Home Manager](#optional-wayland-login), set
 `wayland.windowManager.yambaru.settings.keyboard.extra_bindings` to a list
 of the same entries. Only the desktop accepts `extra_bindings`, even an
-empty list. The move actions, `stack-left`, `unstack`, `cycle-width`,
+empty list. The move actions, `stack-left`, `unstack`, `toggle-tabs`, `cycle-width`,
 `toggle-fit`, `cycle-height`, `reset-height`, `toggle-grid`, `toggle-monocle`,
 `toggle-floating`, `toggle-always-on-top`, `toggle-sticky`, `toggle-maximized`, `toggle-fullscreen`,
 `toggle-simulated-fullscreen`, `minimize`, `restore-minimized`, `stash`,
@@ -731,7 +736,10 @@ before presentation. The ordered `workspaces` list, subscriptions and tags
 describe policy, not visibility. `minimized` is present and true on each
 copy of a minimized window. A placement's `displayed`, `controller` and
 `focused` flags distinguish a visible copy from the one receiving input.
-The stream omits window titles and application IDs.
+Only the displayed tab of a group has a `tab` field. For example,
+`{"position":2,"count":3}` denotes the second of three mapped tabs.
+The Waybar tooltip shows `Tab: 2/3` for the focused group. Hidden tabs
+and lone windows have no tab field. The stream omits titles and app IDs.
 
 ### Gesture and grab diagnostics
 

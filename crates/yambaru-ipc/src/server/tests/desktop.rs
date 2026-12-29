@@ -16,7 +16,8 @@ use futures_util::future::join;
 
 use super::{Inbox, Turn, private_dir};
 use crate::desktop::{
-    Key, Layout, MAX_BYTES, MAX_NAME, Output, Placement, Snapshot, State, View, Workspace,
+    Key, Layout, MAX_BYTES, MAX_NAME, MAX_OUTPUTS, MAX_PLACEMENTS, MAX_TAGS, MAX_WORKSPACES,
+    Output, Placement, Snapshot, State, Tab, View, Workspace,
 };
 use crate::protocol::{receive, send};
 use crate::{Client, Command, Failure, Handle, Outcome, Reply, Request, Server};
@@ -79,6 +80,7 @@ fn inventory(generation: u32) -> State {
                     displayed: true,
                     controller: true,
                     focused: true,
+                    tab: None,
                 }],
             }],
         }],
@@ -94,12 +96,14 @@ fn older_placements_default_to_ordinary_window_policy() {
     assert!(wire.get("sticky").is_none());
     assert!(wire.get("scratchpad").is_none());
     assert!(wire.get("summoned").is_none());
+    assert!(wire.get("tab").is_none());
     wire.as_object_mut().unwrap().remove("always_on_top");
     let decoded: Placement = serde_json::from_value(wire).unwrap();
     assert!(!decoded.always_on_top);
     assert!(!decoded.sticky);
     assert!(!decoded.scratchpad);
     assert!(!decoded.summoned);
+    assert_eq!(decoded.tab, None);
 }
 
 async fn read(client: &mut Client) -> Snapshot {
@@ -194,6 +198,143 @@ fn lag_replaces_the_whole_model_and_redaction_supersedes_pending_publications() 
         assert!(late.next().await.unwrap().is_none());
         handle.publish_desktop(inventory(102));
         assert!(handle.desktop().is_none());
+    });
+}
+
+#[test]
+fn confirmed_tab_changes_replace_the_desktop_even_when_focus_stays_put() {
+    exercise(async |path, handle, stop| {
+        let mut state = inventory(1);
+        handle.publish_desktop(state.clone());
+        let mut events = Client::send(path, Request::new(1, Command::WatchDesktop))
+            .await
+            .unwrap();
+        let mut revision = read(&mut events).await.revision;
+        for tab in [
+            Some(Tab {
+                position: 2,
+                count: 2,
+            }),
+            Some(Tab {
+                position: 2,
+                count: 3,
+            }),
+            None,
+        ] {
+            state.outputs[0].workspaces[0].placements[0].tab = tab;
+            handle.publish_desktop(state.clone());
+            let next = read(&mut events).await;
+            revision += 1;
+            assert_eq!(next.revision, revision);
+            assert_eq!(*next.state, state);
+        }
+        stop.send(()).unwrap();
+    });
+}
+
+#[test]
+fn invalid_or_hidden_tabs_revoke_the_desktop() {
+    exercise(async |path, handle, stop| {
+        let request = Request::new(1, Command::Desktop);
+        for layout in [Layout::Grid, Layout::MasterStack, Layout::Monocle] {
+            handle.publish_desktop(inventory(1));
+            let mut state = inventory(1);
+            let output = &mut state.outputs[0];
+            output.displayed.as_mut().unwrap().layout = layout;
+            output.workspaces[0].layout = Layout::Scroll;
+            output.workspaces[0].placements[0].tab = Some(Tab {
+                position: 1,
+                count: 2,
+            });
+            handle.publish_desktop(state);
+            rejected(path, request, Failure::Exhausted).await;
+        }
+        for (position, count, displayed) in [
+            (0, 2, true),
+            (3, 2, true),
+            (1, 1, true),
+            (1, MAX_PLACEMENTS as u32 + 1, true),
+            (1, 2, false),
+        ] {
+            handle.publish_desktop(inventory(1));
+            let mut state = inventory(1);
+            let placement = &mut state.outputs[0].workspaces[0].placements[0];
+            placement.tab = Some(Tab { position, count });
+            placement.displayed = displayed;
+            placement.controller = displayed;
+            placement.focused = displayed;
+            handle.publish_desktop(state);
+            rejected(path, request, Failure::Exhausted).await;
+        }
+        stop.send(()).unwrap();
+    });
+}
+
+#[test]
+fn full_desktop_with_tab_positions_and_escaped_labels_fits_one_frame() {
+    exercise(async |path, handle, stop| {
+        let key = |index: usize| Key {
+            slot: u32::MAX - index as u32,
+            generation: u32::MAX,
+        };
+        let mut state = State {
+            keyboard: Some(key(0)),
+            presenting: true,
+            outputs: (0..MAX_OUTPUTS)
+                .map(|i| Output {
+                    key: key(i),
+                    connector: "\0".into(),
+                    displayed: Some(View {
+                        workspace: key(i),
+                        layout: Layout::Scroll,
+                        overview: false,
+                    }),
+                    workspaces: Vec::new(),
+                })
+                .collect(),
+        };
+        for i in 0..MAX_WORKSPACES {
+            state.outputs[i % MAX_OUTPUTS].workspaces.push(Workspace {
+                key: key(i),
+                layout: Layout::MasterStack,
+                subscriptions: Vec::new(),
+                placements: Vec::new(),
+            });
+        }
+        // NUL takes six JSON bytes. Spend every label byte left by connectors.
+        let bytes = MAX_BYTES - MAX_OUTPUTS;
+        let space = &mut state.outputs[0].workspaces[0];
+        space.subscriptions = (0..MAX_TAGS)
+            .map(|i| "\0".repeat(bytes / MAX_TAGS + usize::from(i < bytes % MAX_TAGS)))
+            .collect();
+        let count = MAX_PLACEMENTS as u32;
+        space.placements = (0..MAX_PLACEMENTS)
+            .map(|i| Placement {
+                window: key(i),
+                home: false,
+                tags: Vec::new(),
+                urgent: false,
+                minimized: true,
+                always_on_top: true,
+                sticky: true,
+                scratchpad: true,
+                summoned: true,
+                displayed: true,
+                controller: false,
+                focused: false,
+                tab: Some(Tab {
+                    position: count,
+                    count,
+                }),
+            })
+            .collect();
+        handle.publish_desktop(state);
+        let mut client = Client::send(path, Request::new(u64::MAX, Command::Desktop))
+            .await
+            .unwrap();
+        let reply = read(&mut client).await;
+        assert_eq!(Some(reply.state.as_ref()), handle.desktop().as_deref());
+        stop.send(()).unwrap();
     });
 }
 

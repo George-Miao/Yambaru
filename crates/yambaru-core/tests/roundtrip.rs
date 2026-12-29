@@ -53,6 +53,7 @@ fn solve<const N: usize>(
         assert!(desktop.visible().any(|p| p == placement));
         View {
             target: Target { placement, output },
+            tab: slot.tab_position(),
             slot: slot.rect,
             clip: slot.clip.unwrap(),
             scale: Scale::new(units).unwrap(),

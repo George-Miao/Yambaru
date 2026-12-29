@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 use std::num::{NonZeroU32, NonZeroUsize};
 
 pub use column::ColumnEdit;
-pub use plan::{Direction, Layer, Plan, Slot, Target};
+pub use plan::{Direction, Layer, Plan, Slot, Tab, Target};
 pub use resize::Resize;
 pub use solve::CoordinateOverflow;
 
@@ -157,6 +157,8 @@ enum UnderPin {
 #[derive(Debug)]
 struct Tile {
     placement: Placement,
+    // Replay the same client snapshot when validating and previewing grips.
+    mapped: bool,
     // Work-relative request while tiled. Removing the placement retires it.
     last_float: Option<Rect>,
     preset: Preset,
@@ -192,6 +194,8 @@ struct Column {
     preset: Preset,
     // One requested share. The other visible rows divide the remainder.
     height: Option<(WindowId, Ratio)>,
+    // None splits the column. Suppression leaves the preferred tab intact.
+    tab: Option<WindowId>,
 }
 
 impl Column {
@@ -200,6 +204,7 @@ impl Column {
             rows: vec![window],
             preset,
             height: None,
+            tab: None,
         }
     }
 }
@@ -250,9 +255,25 @@ impl Strip {
         self.columns.iter().position(|c| c.rows.contains(&id))
     }
 
+    fn select_tab(&mut self, window: WindowId) {
+        if let Some(column) = self
+            .columns
+            .iter_mut()
+            .find(|column| column.tab.is_some() && column.rows.contains(&window))
+        {
+            column.tab = Some(window);
+        }
+    }
+
     fn detach(&mut self, index: usize, id: WindowId) {
         let column = &mut self.columns[index];
-        column.rows.retain(|&row| row != id);
+        let position = column.rows.iter().position(|&row| row == id).unwrap();
+        column.rows.remove(position);
+        if column.rows.len() < 2 {
+            column.tab = None;
+        } else if column.tab == Some(id) {
+            column.tab = column.rows.get(position).or(column.rows.last()).copied();
+        }
         if column.height.is_some_and(|(row, _)| row == id) {
             column.height = None;
         }
@@ -436,6 +457,7 @@ impl Layout {
         };
         let preset = Preset::default();
         entry.insert(Tile {
+            mapped: true,
             placement: Placement {
                 limits,
                 visible: true,
@@ -535,6 +557,12 @@ impl Layout {
         true
     }
 
+    pub(crate) fn set_client(&mut self, id: WindowId, limits: Limits, mapped: bool) {
+        let tile = self.tiles.get_mut(&id).expect("member has a slot");
+        tile.placement.limits = limits;
+        tile.mapped = mapped;
+    }
+
     pub fn placement_mut(&mut self, id: WindowId) -> Option<&mut Placement> {
         Some(&mut self.tiles.get_mut(&id)?.placement)
     }
@@ -561,6 +589,7 @@ impl Layout {
         }
         match self.mode {
             Mode::Scroll => {
+                self.strip.select_tab(id);
                 self.strip.focus = Some(id);
                 self.strip.pan = None;
                 self.strip.pinned = false;
@@ -718,7 +747,10 @@ impl Layout {
             return;
         }
         match self.mode {
-            Mode::Scroll => self.strip.expose(window, None, delta),
+            Mode::Scroll => {
+                self.strip.select_tab(window);
+                self.strip.expose(window, None, delta);
+            }
             Mode::Monocle => self.monocle.focus = Some(window),
             Mode::Master | Mode::Grid => {}
         }

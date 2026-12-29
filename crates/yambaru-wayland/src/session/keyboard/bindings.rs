@@ -38,6 +38,7 @@ impl Action {
                 | Self::MoveToNextWorkspace
                 | Self::StackLeft
                 | Self::Unstack
+                | Self::ToggleTabs
                 | Self::CycleWidth
                 | Self::ToggleFit
                 | Self::CycleHeight

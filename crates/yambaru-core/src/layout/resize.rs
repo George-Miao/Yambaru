@@ -124,7 +124,12 @@ impl Layout {
             return None;
         }
         let current = self
-            .project(output, None, |_, p| p.visible.then_some(p.limits), |_| true)
+            .project(
+                output,
+                None,
+                |_, p| p.visible.then_some(p.limits),
+                |id| self.tiles[&id].mapped,
+            )
             .ok()?;
         let actual = current
             .plan
@@ -218,7 +223,7 @@ impl Layout {
                 drag.output,
                 None,
                 |_, p| p.visible.then_some(p.limits),
-                |_| true,
+                |id| self.tiles[&id].mapped,
                 edit,
             )
             .ok()?;

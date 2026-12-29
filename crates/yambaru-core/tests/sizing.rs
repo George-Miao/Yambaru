@@ -38,6 +38,7 @@ fn actual_accepted_clip_defines_target_zones_and_inward_guides() {
     let accepted = Slot {
         window: A,
         layer: Layer::Tile,
+        tab: None,
         rect: rect(-72, -11, 80, 61),
         clip: Some(rect(-3, 2, 9, 7)),
     };

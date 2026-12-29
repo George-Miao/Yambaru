@@ -738,6 +738,7 @@ impl State {
             | Shortcut::Scratchpad { .. }) => self.toggle_scratchpad(action),
             Shortcut::StackLeft => self.edit_column(ColumnEdit::StackLeft),
             Shortcut::Unstack => self.edit_column(ColumnEdit::Unstack),
+            Shortcut::ToggleTabs => self.edit_column(ColumnEdit::ToggleTabs),
             Shortcut::CycleWidth => self.edit_column(ColumnEdit::CycleWidth),
             Shortcut::ToggleFit => self.edit_column(ColumnEdit::ToggleFit),
             Shortcut::CycleHeight => self.edit_column(ColumnEdit::CycleHeight),

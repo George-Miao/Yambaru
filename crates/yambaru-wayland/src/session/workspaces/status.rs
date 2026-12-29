@@ -35,6 +35,22 @@ impl Workspaces {
         ))
     }
 
+    pub(in crate::session::workspaces) fn displayed_tab(
+        &self,
+        target: Target,
+    ) -> Option<(u32, u32)> {
+        let targets = &self.displayed.get(&target.output)?.targets;
+        if !targets.has_tabs {
+            return None;
+        }
+        let (view, ..) = targets
+            .tiles
+            .iter()
+            .find(|(view, ..)| view.target == target)?;
+        let tab = view.tab?;
+        self.displayed_role(target).map(|_| tab)
+    }
+
     pub(in crate::session::workspaces) fn displayed_role(&self, target: Target) -> Option<Role> {
         let shown = self.displayed.get(&target.output)?;
         if shown.workspace != target.placement.workspace
@@ -64,6 +80,12 @@ impl Session {
     /// drag previews retain the previous input layers but do not present them.
     pub fn displayed_role(&self, target: Target) -> Option<Role> {
         self.state.workspaces.as_ref()?.displayed_role(target)
+    }
+
+    /// One-based position and count from the accepted frame. A proposed
+    /// selection, a passive preview or a stale membership is not a tab receipt.
+    pub fn displayed_tab(&self, target: Target) -> Option<(u32, u32)> {
+        self.state.workspaces.as_ref()?.displayed_tab(target)
     }
 
     /// Applied rule at first map, not a description of the current layout.

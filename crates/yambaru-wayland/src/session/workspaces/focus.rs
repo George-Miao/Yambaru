@@ -285,8 +285,17 @@ impl State {
             })
             .unwrap_or(root)
             .clone();
+        // A row may have the same placement lifetime in the old split.
+        // It cannot authorize a transfer to the newly selected tab.
+        let selected = lab
+            .scene
+            .control()
+            .view(target)
+            .is_some_and(|view| view.tab.is_some());
+        let ready = !selected || lab.displayed_tab(target).is_some();
         let window = self.modal_for(&window).cloned().unwrap_or(window);
-        if self.visible_owner(&window) == Some(target.output) && !self.navigation_blocked() {
+        if ready && self.visible_owner(&window) == Some(target.output) && !self.navigation_blocked()
+        {
             self.focus(Some(&window));
         } else {
             let lab = self.workspaces.as_mut().unwrap();

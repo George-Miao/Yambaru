@@ -416,10 +416,18 @@ let
     action = "unstack";
     trigger = "press";
   };
+  toggleTabs = {
+    symbol = "Tab";
+    modifiers = superCtrl;
+    action = "toggle-tabs";
+    cooldown_ms = 150;
+  };
   leftCode = extraKey stackLeft.action { code = 26; };
   leftSymbol = extraKey stackLeft.action { symbol = "bracketleft"; };
   rightCode = extraKey unstack.action { code = 27; };
   rightSymbol = extraKey unstack.action { symbol = "bracketright"; };
+  tabCode = extraKey toggleTabs.action { code = 15; };
+  tabSymbol = extraKey toggleTabs.action { symbol = "Tab"; };
   cycleWidth = {
     code = 19;
     modifiers = [ "alt" ];
@@ -577,6 +585,7 @@ let
     monocle
     stackLeft
     unstack
+    toggleTabs
     cycleWidth
     toggleFit
     cycleHeight
@@ -1020,6 +1029,7 @@ in
               monocle
               stackLeft
               unstack
+              toggleTabs
               cycleWidth
               toggleFit
               cycleHeight
@@ -1152,6 +1162,7 @@ in
           {"code": 50, "modifiers": ["super", "ctrl"], "action": "toggle-monocle", "cooldown_ms": 125},
           {"code": 26, "modifiers": ["super", "ctrl"], "action": "stack-left", "cooldown_ms": 150},
           {"symbol": "bracketright", "modifiers": ["super", "ctrl"], "action": "unstack", "trigger": "press"},
+          {"symbol": "Tab", "modifiers": ["super", "ctrl"], "action": "toggle-tabs", "cooldown_ms": 150},
           {"code": 19, "modifiers": ["alt"], "action": "cycle-width", "cooldown_ms": 150},
           {"symbol": "w", "modifiers": ["alt"], "action": "toggle-fit", "trigger": "press"},
           {"symbol": "r", "modifiers": ["alt", "shift"], "action": "cycle-height"},
@@ -1283,6 +1294,8 @@ in
           ("${leftSymbol superCtrl}", "${leftSymbol [ "super" ]}"),
           ("${rightCode superCtrl}", "${rightCode [ "super" ]}"),
           ("${rightSymbol superCtrl}", "${rightSymbol [ "super" ]}"),
+          ("${tabCode superCtrl}", "${tabCode [ "super" ]}"),
+          ("${tabSymbol superCtrl}", "${tabSymbol [ "super" ]}"),
           ("${rCode [ "alt" ]}", "${rCode [ "super" ]}", "${rCode superShift}", "${rCode superCtrl}"),
           ("${rSymbol [ "alt" ]}", "${rSymbol [ "super" ]}", "${rSymbol superShift}", "${rSymbol superCtrl}"),
           ("${wCode [ "alt" ]}", "${wCode [ "super" ]}"),

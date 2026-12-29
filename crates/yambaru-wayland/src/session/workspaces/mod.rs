@@ -129,7 +129,7 @@ pub(super) struct Workspaces {
 enum Focus {
     Workspace(OutputId, WorkspaceId),
     // Only automatic close recovery follows a second prune before receipt.
-    Pruned(OutputId, WorkspaceId),
+    Replacement(OutputId, WorkspaceId),
     Window(Window),
     Target(Lifetime),
     Survivor(Option<WindowId>),
@@ -250,7 +250,7 @@ impl Workspaces {
         if self.keyboard_output == Some(id) {
             self.keyboard_output = None;
         }
-        if matches!(self.pending_focus, Some(Focus::Workspace(output, _) | Focus::Pruned(output, _)) if output == id)
+        if matches!(self.pending_focus, Some(Focus::Workspace(output, _) | Focus::Replacement(output, _)) if output == id)
         {
             self.pending_focus = None;
         }
@@ -706,7 +706,7 @@ impl State {
         if defer
             && matches!(
                 lab.pending_focus,
-                Some(Focus::Workspace(..) | Focus::Pruned(..))
+                Some(Focus::Workspace(..) | Focus::Replacement(..))
             )
         {
             return true;
@@ -819,7 +819,7 @@ impl State {
                     self.focus_target(target, requested);
                 }
             }
-            Some(Focus::Workspace(id, workspace) | Focus::Pruned(id, workspace)) => {
+            Some(Focus::Workspace(id, workspace) | Focus::Replacement(id, workspace)) => {
                 if *id == output && lab.scene.desktop().active(output) == Some(*workspace) {
                     self.workspaces.as_mut().unwrap().pending_focus = None;
                     self.restore_workspace_focus(Some(output));

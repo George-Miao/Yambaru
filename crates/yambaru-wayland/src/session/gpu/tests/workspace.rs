@@ -5,10 +5,12 @@ use compio::runtime::Runtime;
 use compio::time::{sleep_until, timeout, timeout_at};
 use smithay::backend::input::{Axis, AxisSource};
 use smithay::input::pointer::AxisFrame;
+use wayland_client::protocol::wl_surface::WlSurface;
+use wayland_client::{Connection, EventQueue};
 use wayland_server::ListeningSocket;
 use yambaru_color::{Kind, Target};
 use yambaru_core::Subscription;
-use yambaru_core::control::Role;
+use yambaru_core::control::{Role, Target as Owner};
 use yambaru_core::layout::Mode;
 use yambaru_render::Renderer;
 
@@ -16,7 +18,7 @@ use super::{Client, Session, TestInput, attach, pixel, sync, wait};
 use crate::keyboard::Profile;
 use crate::native::Event;
 use crate::session::State;
-use crate::session::tests::receive;
+use crate::session::tests::{Client as App, receive};
 use crate::{GraphicsConfig, SceneProfile, Style, Timing, WindowConfig, WorkspaceMode};
 
 pub(super) fn render(heads: usize, test: impl AsyncFnOnce(&mut Session)) {
@@ -309,37 +311,69 @@ fn rejected_switch_cannot_publish_the_sticky_copy_or_its_keyboard_focus() {
     });
 }
 
+struct Tile {
+    conn: Connection,
+    queue: EventQueue<App>,
+    app: App,
+    root: WlSurface,
+    owner: Owner,
+}
+
+impl Tile {
+    async fn map(session: &mut Session, gray: u8) -> Self {
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(&[gray; 16384]).unwrap();
+        let (conn, queue, app, root) = attach(session, &file);
+        app.seat.as_ref().unwrap().get_keyboard(&queue.handle(), ());
+        conn.flush().unwrap();
+        settle(session).await;
+        let owner = session.workspace_keyboard().unwrap().1.unwrap();
+        Self {
+            conn,
+            queue,
+            app,
+            root,
+            owner,
+        }
+    }
+
+    fn focus(&mut self, session: &mut Session, expected: bool) {
+        self.conn.display().sync(&self.queue.handle(), ());
+        self.conn.flush().unwrap();
+        session.dispatch().unwrap();
+        receive(&mut self.queue, &mut self.app);
+        assert_eq!(self.app.focused.as_ref(), expected.then_some(&self.root));
+    }
+}
+
+async fn columns(session: &mut Session) -> [Tile; 2] {
+    session.install_keyboard(Profile::desktop().prepare().unwrap());
+    unshaded(session);
+    session.input(TestInput::Motion(540., 410., 1));
+    let mut first = Tile::map(session, 73).await;
+    let mut second = Tile::map(session, 185).await;
+    assert_ne!(first.owner, second.owner);
+    first.focus(session, false);
+    second.focus(session, true);
+    [first, second]
+}
+
+fn gray(session: &Session, x: u32, y: u32, expected: u8) {
+    let [b, g, r, a] = pixel(session, 0, x, y);
+    assert_eq!([g, r, a], [b, b, 255]);
+    assert!(b.abs_diff(expected) <= 1, "({x}, {y}): {b} vs {expected}");
+}
+
 #[test]
 #[ignore = "requires isolated Lavapipe"]
 fn rejected_monocle_frames_cannot_publish_layout_or_focus() {
     render_desktop(async |session| {
-        session.install_keyboard(Profile::desktop().prepare().unwrap());
-        unshaded(session);
-        session.input(TestInput::Motion(540., 410., 1));
-        let mut first = tempfile::tempfile().unwrap();
-        first.write_all(&[73; 16384]).unwrap();
-        let (conn, mut queue, mut app, root) = attach(session, &first);
-        app.seat.as_ref().unwrap().get_keyboard(&queue.handle(), ());
-        conn.flush().unwrap();
-        settle(session).await;
-        let (head, first_owner) = session.workspace_keyboard().unwrap();
-        let first_owner = first_owner.unwrap();
+        let [mut first, second] = columns(session).await;
+        let first_owner = first.owner;
+        let second_owner = second.owner;
+        let head = first_owner.output;
         let workspace = first_owner.placement.workspace;
-
-        let mut second = tempfile::tempfile().unwrap();
-        second.write_all(&[185; 16384]).unwrap();
-        let _second = attach(session, &second);
-        settle(session).await;
-        receive(&mut queue, &mut app);
-        assert_eq!(app.focused, None);
-        let second_owner = session.workspace_keyboard().unwrap().1.unwrap();
-        assert_ne!(second_owner, first_owner);
-
-        let center = |s: &Session, gray: u8| {
-            let [b, g, r, a] = pixel(s, 0, 320, 240);
-            assert_eq!([g, r, a], [b, b, 255]);
-            assert!(b.abs_diff(gray) <= 1, "{b} vs {gray}");
-        };
+        let center = |s: &Session, expected| gray(s, 320, 240, expected);
         for (i, code) in [125, 42, 50, 50, 42, 125].into_iter().enumerate() {
             session.input(TestInput::Key(code, i < 3, 10 + i as u32));
         }
@@ -375,11 +409,7 @@ fn rejected_monocle_frames_cannot_publish_layout_or_focus() {
         assert!(session.fail(rejected));
         let retry = wait(session, 0).await;
         center(session, 73);
-        conn.display().sync(&queue.handle(), ());
-        conn.flush().unwrap();
-        session.dispatch().unwrap();
-        receive(&mut queue, &mut app);
-        assert_eq!(app.focused, None);
+        first.focus(session, false);
         assert_eq!(session.displayed_workspace(head), monocle);
         assert_ne!(
             session.workspace_keyboard(),
@@ -387,13 +417,176 @@ fn rejected_monocle_frames_cannot_publish_layout_or_focus() {
         );
         assert!(session.flip(retry, session.state.started.elapsed(), retry.frame));
         settle(session).await;
-        receive(&mut queue, &mut app);
-        assert_eq!(app.focused.as_ref(), Some(&root));
+        first.focus(session, true);
         assert_eq!(
             session.workspace_keyboard(),
             Some((head, Some(first_owner)))
         );
         assert_eq!(session.displayed_workspace(head), monocle);
+    });
+}
+
+fn tab_shortcut(s: &mut Session, key: u32, time: u32) {
+    for (i, code) in [125, key, key, 125].into_iter().enumerate() {
+        s.input(TestInput::Key(code, i < 2, time + i as u32));
+    }
+}
+
+#[test]
+#[ignore = "requires isolated Lavapipe"]
+fn rejected_tab_entry_cannot_reuse_a_split_or_strand_a_closing_destination() {
+    render_desktop(async |session| {
+        let [mut first, mut second] = columns(session).await;
+        tab_shortcut(session, 26, 10);
+        settle(session).await;
+        let mut third = Tile::map(session, 220).await;
+        tab_shortcut(session, 26, 20);
+        settle(session).await;
+        third.focus(session, true);
+        tab_shortcut(session, 15, 30);
+        let entry = wait(session, 0).await;
+        gray(session, 160, 240, 220);
+        assert!(session.fail(entry));
+
+        // The first row is present in the old split. Its first image as a
+        // selected tab must still land before the keyboard can follow.
+        tab_shortcut(session, 108, 40);
+        let first_tab = wait(session, 0).await;
+        gray(session, 160, 240, 73);
+        first.focus(session, false);
+        assert_eq!(session.displayed_tab(first.owner), None);
+        assert!(session.flip(first_tab, session.state.started.elapsed(), first_tab.frame));
+        settle(session).await;
+        first.focus(session, true);
+        assert_eq!(session.displayed_tab(first.owner), Some((1, 3)));
+
+        tab_shortcut(session, 108, 50);
+        let next = wait(session, 0).await;
+        gray(session, 160, 240, 185);
+        second.focus(session, false);
+        assert!(session.fail(next));
+        second.app.toplevel.take().unwrap().destroy();
+        second.conn.flush().unwrap();
+        let survivor = wait(session, 0).await;
+        gray(session, 160, 240, 220);
+        third.focus(session, false);
+        assert!(session.flip(survivor, session.state.started.elapsed(), survivor.frame));
+        third.focus(session, true);
+        first.focus(session, false);
+        assert_eq!(session.displayed_tab(third.owner), Some((2, 2)));
+        settle(session).await;
+
+        // Now close the still-presented outgoing role while the next
+        // selection is in flight. Losing it must not cancel the handoff.
+        tab_shortcut(session, 108, 60);
+        let held = wait(session, 0).await;
+        gray(session, 160, 240, 73);
+        third.app.toplevel.take().unwrap().destroy();
+        third.conn.flush().unwrap();
+        first.focus(session, false);
+        assert!(session.flip(held, session.state.started.elapsed(), held.frame));
+        settle(session).await;
+        first.focus(session, true);
+        assert_eq!(session.displayed_tab(first.owner), None);
+        assert_eq!(
+            session.workspace_keyboard(),
+            Some((first.owner.output, Some(first.owner)))
+        );
+    });
+}
+
+#[test]
+#[ignore = "requires isolated Lavapipe"]
+fn rejected_tab_frames_cannot_publish_selection_or_focus() {
+    render_desktop(async |session| {
+        let [mut first, mut second] = columns(session).await;
+        // Measure client pixels right up to the shared edge. The adjacent
+        // window's shadow normally darkens the last few pixels of a row.
+        session
+            .set_workspace_scene(SceneProfile {
+                timing: Timing::REDUCED,
+                style: Style {
+                    radius: 0,
+                    ring: 0,
+                    shadow: 0,
+                    shadow_alpha: 0,
+                    preview_dim: 0,
+                    inactive_dim: 0,
+                    ..Style::default()
+                },
+            })
+            .unwrap();
+        let owners = [first.owner, second.owner];
+        let tabs = |s: &Session| owners.map(|owner| s.displayed_tab(owner));
+        let column = |s: &Session, top, bottom| {
+            // The 64x64 buffers are aspect-fitted into their slots. Sample
+            // opaque content on each side of the split, not the letterbox.
+            for x in [100, 219] {
+                gray(s, x, 100, top);
+                gray(s, x, 159, top);
+                gray(s, x, 160, bottom);
+                gray(s, x, 379, bottom);
+            }
+            for y in [159, 160] {
+                let outside = pixel(s, 0, 320, y);
+                assert!(outside[0].abs_diff(73) > 1 && outside[0].abs_diff(185) > 1);
+            }
+        };
+
+        tab_shortcut(session, 26, 10);
+        settle(session).await;
+        // Give the lower row a non-default height before hiding its sibling.
+        for (i, code) in [125, 42, 19, 19, 42, 125].into_iter().enumerate() {
+            session.input(TestInput::Key(code, i < 3, 20 + i as u32));
+        }
+        let split = wait(session, 0).await;
+        column(session, 73, 185);
+        assert!(session.flip(split, session.state.started.elapsed(), split.frame));
+        settle(session).await;
+        assert_eq!(tabs(session), [None, None]);
+
+        tab_shortcut(session, 15, 30);
+        let rejected = wait(session, 0).await;
+        column(session, 185, 185);
+        assert_eq!(tabs(session), [None, None]);
+        assert!(session.fail(rejected));
+        let retry = wait(session, 0).await;
+        column(session, 185, 185);
+        assert_eq!(tabs(session), [None, None]);
+        assert!(session.flip(retry, session.state.started.elapsed(), retry.frame));
+        settle(session).await;
+        let selected = [None, Some((2, 2))];
+        assert_eq!(tabs(session), selected);
+        first.focus(session, false);
+        second.focus(session, true);
+
+        // Super+Down wraps to the first row. Check the submitted image and
+        // the first client's keyboard independently on both attempts.
+        tab_shortcut(session, 108, 40);
+        let rejected = wait(session, 0).await;
+        column(session, 73, 73);
+        first.focus(session, false);
+        assert_eq!(tabs(session), selected);
+        assert!(session.fail(rejected));
+        assert_eq!(tabs(session), selected);
+        let retry = wait(session, 0).await;
+        column(session, 73, 73);
+        first.focus(session, false);
+        assert_eq!(tabs(session), selected);
+        assert!(session.flip(retry, session.state.started.elapsed(), retry.frame));
+        assert_eq!(tabs(session), [Some((1, 2)), None]);
+        first.focus(session, true);
+        second.focus(session, false);
+        settle(session).await;
+
+        tab_shortcut(session, 15, 50);
+        let restored = wait(session, 0).await;
+        column(session, 73, 185);
+        assert_eq!(tabs(session), [Some((1, 2)), None]);
+        assert!(session.flip(restored, session.state.started.elapsed(), restored.frame));
+        settle(session).await;
+        assert_eq!(tabs(session), [None, None]);
+        first.focus(session, true);
     });
 }
 

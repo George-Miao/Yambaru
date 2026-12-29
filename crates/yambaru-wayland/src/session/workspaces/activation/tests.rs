@@ -62,6 +62,7 @@ fn rejoining_the_same_placement_cannot_revive_a_claim() {
     let view = View {
         target,
         content: Content::Mapped,
+        tab: None,
         slot,
         clip: slot,
         scale: Scale::new(120).unwrap(),

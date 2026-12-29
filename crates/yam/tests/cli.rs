@@ -10,6 +10,7 @@ use compio::runtime::Runtime;
 use compio::time::timeout;
 use futures_channel::oneshot;
 use serde_json::Value;
+use yambaru_ipc::desktop::{self, Key, Layout, Placement, State, Tab, View, Workspace};
 use yambaru_ipc::native::{
     Acceleration, Encoding, Format, Gesture, GestureKind, GestureRoute, GestureState, GrabOwner,
     Keyboard, LayoutMemory, Mouse, Output, Pad, Report, ResolutionSource, Seat, Setting, Signal,
@@ -20,6 +21,7 @@ use yambaru_ipc::{Server, Stats};
 fn start(
     socket: &Path,
     native: Option<Report>,
+    desktop: Option<State>,
 ) -> (oneshot::Sender<()>, std::thread::JoinHandle<Stats>) {
     let (ready, bound) = mpsc::channel();
     let (stop, shutdown) = oneshot::channel();
@@ -28,6 +30,9 @@ fn start(
         Runtime::new().unwrap().block_on(async move {
             let server = Server::bind_at(path).unwrap();
             let handle = server.handle();
+            if let Some(state) = desktop {
+                handle.publish_desktop(state);
+            }
             ready.send(()).unwrap();
             let run = async {
                 let stop = async {
@@ -53,7 +58,7 @@ fn cli_reports_remote_results_and_flushes_live_subscription_lines() {
         .tempdir()
         .unwrap();
     let socket = dir.path().join("yambaru.sock");
-    let (stop, server) = start(&socket, None);
+    let (stop, server) = start(&socket, None, None);
 
     let yam = |args: &[&str], success| -> Value {
         let output = Command::new(env!("CARGO_BIN_EXE_yam"))
@@ -101,13 +106,81 @@ fn cli_reports_remote_results_and_flushes_live_subscription_lines() {
 }
 
 #[test]
+fn desktop_reports_only_the_active_tabs_position_in_membership_order() {
+    let dir = tempfile::Builder::new()
+        .permissions(Permissions::from_mode(0o700))
+        .tempdir()
+        .unwrap();
+    let socket = dir.path().join("session");
+    let key = |slot| Key {
+        slot,
+        generation: 1,
+    };
+    let placement = |slot, displayed: bool| Placement {
+        window: key(slot),
+        home: true,
+        tags: Vec::new(),
+        urgent: false,
+        minimized: false,
+        always_on_top: false,
+        sticky: false,
+        scratchpad: false,
+        summoned: false,
+        displayed,
+        controller: displayed,
+        focused: displayed,
+        tab: displayed.then_some(Tab {
+            position: 2,
+            count: 2,
+        }),
+    };
+    let state = State {
+        keyboard: Some(key(1)),
+        presenting: false,
+        outputs: vec![desktop::Output {
+            key: key(1),
+            connector: "DP-1".into(),
+            displayed: Some(View {
+                workspace: key(2),
+                layout: Layout::Scroll,
+                overview: false,
+            }),
+            workspaces: vec![Workspace {
+                key: key(2),
+                layout: Layout::Scroll,
+                subscriptions: Vec::new(),
+                placements: vec![placement(3, false), placement(4, true)],
+            }],
+        }],
+    };
+    let (stop, server) = start(&socket, None, Some(state));
+    let output = Command::new(env!("CARGO_BIN_EXE_yam"))
+        .arg("desktop")
+        .env("YAMBARU_SOCKET", &socket)
+        .output()
+        .unwrap();
+    stop.send(()).unwrap();
+    server.join().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let reply: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let members = &reply["state"]["outputs"][0]["workspaces"][0]["placements"];
+    assert_eq!(members[0]["window"]["slot"], 3);
+    assert!(members[0].get("tab").is_none());
+    assert_eq!(members[1]["window"]["slot"], 4);
+    assert_eq!(
+        members[1]["tab"],
+        serde_json::json!({"position": 2, "count": 2})
+    );
+}
+
+#[test]
 fn reload_rejects_operands_before_contacting_an_unsupported_session() {
     let dir = tempfile::Builder::new()
         .permissions(Permissions::from_mode(0o700))
         .tempdir()
         .unwrap();
     let socket = dir.path().join("session");
-    let (stop, server) = start(&socket, None);
+    let (stop, server) = start(&socket, None, None);
     let reload = |args: &[&str]| {
         Command::new(env!("CARGO_BIN_EXE_yam"))
             .arg("reload")
@@ -242,7 +315,7 @@ fn snapshot_exposes_the_current_native_sample_at_the_top_level() {
             ..Seat::default()
         },
     };
-    let (stop, server) = start(&socket, Some(report));
+    let (stop, server) = start(&socket, Some(report), None);
     let output = Command::new(env!("CARGO_BIN_EXE_yam"))
         .arg("snapshot")
         .env("YAMBARU_SOCKET", &socket)

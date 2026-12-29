@@ -26,7 +26,7 @@ fn shifted(server: &Server, app: &mut Client, code: u32, time: u32) {
     );
 }
 
-fn tile(app: &mut Client, width: i32, color: [u8; 3]) {
+pub(super) fn tile(app: &mut Client, width: i32, color: [u8; 3]) {
     // A returning tile can have a deactivation configure of the same size.
     // Match the serial we can actually acknowledge after the shortcut.
     app.sync();

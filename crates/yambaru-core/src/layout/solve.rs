@@ -3,7 +3,7 @@ use std::ops::Range;
 
 use super::resize::{Divider, Edit};
 use super::{
-    Center, Expansion, Insets, Layer, Layout, Limits, Mode, Plan, Preset, Ratio, Slot, Width,
+    Center, Expansion, Insets, Layer, Layout, Limits, Mode, Plan, Preset, Ratio, Slot, Tab, Width,
 };
 use crate::WindowId;
 use crate::geometry::{Point, Rect, Size};
@@ -76,6 +76,7 @@ struct Band {
     rows: Range<usize>,
     x: i64,
     width: u32,
+    tab: Option<WindowId>,
 }
 
 /// A projected column references just its visible tiled rows. Neither filtering
@@ -123,7 +124,7 @@ impl Grid {
                 continue;
             }
             let group = &mut self.rows[rows.clone()];
-            if let (Some(height), Some((id, ratio))) = (height, column.height) {
+            if let (None, Some(height), Some((id, ratio))) = (column.tab, height, column.height) {
                 request_height(group, id, ratio, height, layout.gaps.inner);
             }
             let (min, max) = widths(group);
@@ -136,7 +137,12 @@ impl Grid {
                 _ => column.preset.resolve(width),
             };
             let width = requested.clamp(min, max);
-            self.bands.push(Band { rows, x, width });
+            self.bands.push(Band {
+                rows,
+                x,
+                width,
+                tab: column.tab,
+            });
             x = x
                 .checked_add(i64::from(width) + i64::from(layout.gaps.inner))
                 .ok_or(CoordinateOverflow)?;
@@ -157,7 +163,12 @@ impl Grid {
         }
         let split = layout.masters.get();
         if split >= rows.end {
-            self.bands.push(Band { rows, x: 0, width });
+            self.bands.push(Band {
+                rows,
+                x: 0,
+                width,
+                tab: None,
+            });
             return None;
         }
         let (left, right) = self.rows.split_at(split);
@@ -185,11 +196,13 @@ impl Grid {
             rows: 0..split,
             x: 0,
             width: a,
+            tab: None,
         });
         self.bands.push(Band {
             rows: split..rows.end,
             x: i64::from(a + gap),
             width: space - a,
+            tab: None,
         });
         (space >= 2).then_some(Divider { left: a, space })
     }
@@ -233,6 +246,7 @@ impl Grid {
                 rows: group(i),
                 x,
                 width,
+                tab: None,
             });
             x += i64::from(width) + i64::from(gap);
         }
@@ -329,9 +343,14 @@ impl Grid {
                     .map(|left| left.x)
                     .filter(|x| (flush..=band.x).contains(x))
                     .unwrap_or(band.x);
-                offset = offset
-                    .clamp(flush.min(leading), flush.max(leading))
-                    .clamp(start, end);
+                offset = if band.tab.is_some() && flush > band.x {
+                    // A narrower tab can end before the oversized band's
+                    // center.
+                    band.x
+                } else {
+                    offset.clamp(flush.min(leading), flush.max(leading))
+                }
+                .clamp(start, end);
             }
             let anchor = self
                 .bands
@@ -342,7 +361,20 @@ impl Grid {
         }
         let slack = width - i64::from(focus.width);
         let offset = if centered {
-            focus.x - slack.div_euclid(2)
+            let centered = focus.x - slack.div_euclid(2);
+            if slack < 0 && focus.tab.is_some() {
+                // Keep the shared width and origin stable across tab changes.
+                // A small capped member still needs to be visible when its
+                // sibling's minimum forces the band beyond the viewport.
+                let narrowest = self.rows[focus.rows.clone()]
+                    .iter()
+                    .map(|row| row.limits.max.width())
+                    .min()
+                    .unwrap();
+                centered.min(focus.x + (i64::from(narrowest) - width).max(0))
+            } else {
+                centered
+            }
         } else {
             prior
                 .clamp(focus.x - slack.max(0), focus.x)
@@ -375,16 +407,12 @@ impl Layout {
     /// Project one logical output. No anchor or pan is consumed on failure.
     /// Use `Scale::pixels` on the resulting rectangles and clips per output.
     pub fn solve(&mut self, output: Rect) -> Result<Plan, CoordinateOverflow> {
-        self.solve_mapped(output, |_| true)
-    }
-
-    pub(crate) fn solve_mapped(
-        &mut self,
-        output: Rect,
-        mapped: impl Fn(WindowId) -> bool,
-    ) -> Result<Plan, CoordinateOverflow> {
-        let projection =
-            self.project(output, None, |_, p| p.visible.then_some(p.limits), mapped)?;
+        let projection = self.project(
+            output,
+            None,
+            |_, p| p.visible.then_some(p.limits),
+            |id| self.tiles[&id].mapped,
+        )?;
         if let Some(anchor) = projection.anchor {
             self.strip.anchor = Some(anchor);
             self.strip.offset = projection.offset;
@@ -403,7 +431,7 @@ impl Layout {
         output: Rect,
         pan: Option<i32>,
         limits: impl Fn(WindowId, &super::Placement) -> Option<Limits>,
-        mapped: impl Fn(WindowId) -> bool,
+        mapped: impl FnMut(WindowId) -> bool,
     ) -> Result<Projection, CoordinateOverflow> {
         self.project_edit(output, pan, limits, mapped, Edit::Current)
     }
@@ -413,7 +441,7 @@ impl Layout {
         output: Rect,
         pan: Option<i32>,
         limits: impl Fn(WindowId, &super::Placement) -> Option<Limits>,
-        mapped: impl Fn(WindowId) -> bool,
+        mut mapped: impl FnMut(WindowId) -> bool,
         edit: Edit,
     ) -> Result<Projection, CoordinateOverflow> {
         let work = self.reserved.apply(output)?;
@@ -441,6 +469,7 @@ impl Layout {
                 plan.slots.push(Slot {
                     window,
                     layer,
+                    tab: None,
                     rect,
                     clip: Some(rect),
                 });
@@ -478,7 +507,12 @@ impl Layout {
                 self.grid.focus
             }
             Mode::Monocle => {
-                plan.monocle(&self.monocle, view, tiled, mapped);
+                let members = self
+                    .monocle
+                    .windows
+                    .iter()
+                    .filter_map(|&id| Some((id, tiled(id)?)));
+                plan.stack(members, self.monocle.focus, view, view, &mut mapped);
                 self.monocle.focus
             }
         };
@@ -494,7 +528,16 @@ impl Layout {
                 .checked_add(view.origin.x.into())
                 .ok_or(CoordinateOverflow)?;
             let rows = &grid.rows[band.rows];
-            plan.split(rows, x, band.width, view, self.gaps.inner, focus)?;
+            if let Some(selected) = band.tab {
+                let column = Rect {
+                    origin: point(x, i64::from(view.origin.y))?,
+                    size: Size::new(band.width, view.size.height()).unwrap(),
+                };
+                let members = rows.iter().map(|r| (r.id, r.limits));
+                plan.stack(members, Some(selected), column, view, &mut mapped);
+            } else {
+                plan.split(rows, x, band.width, view, self.gaps.inner, focus)?;
+            }
         }
         let mut raised = None;
         for (&window, tile) in &self.tiles {
@@ -551,14 +594,31 @@ impl Layout {
         tiled: impl Fn(WindowId) -> Option<Limits>,
     ) -> Result<Rect, CoordinateOverflow> {
         let single = self.gaps.single.is_some()
-            && (self.mode == Mode::Monocle
-                || self
-                    .tiles
-                    .keys()
-                    .filter(|&&id| tiled(id).is_some())
-                    .take(2)
-                    .count()
-                    == 1);
+            && match self.mode {
+                Mode::Monocle => true,
+                Mode::Scroll => {
+                    self.strip
+                        .columns
+                        .iter()
+                        .flat_map(|c| {
+                            c.rows
+                                .iter()
+                                .filter(|&&id| tiled(id).is_some())
+                                .take(if c.tab.is_some() { 1 } else { 2 })
+                        })
+                        .take(2)
+                        .count()
+                        == 1
+                }
+                Mode::Master | Mode::Grid => {
+                    self.tiles
+                        .keys()
+                        .filter(|&&id| tiled(id).is_some())
+                        .take(2)
+                        .count()
+                        == 1
+                }
+            };
         let outer = if single {
             self.gaps.single.unwrap()
         } else {
@@ -704,26 +764,28 @@ fn spans(
 impl Plan {
     /// Keep hidden tiles in navigation order, with no paint or hit area.
     /// Proposals get a configure without displacing a mapped incumbent.
-    fn monocle(
+    fn stack(
         &mut self,
-        order: &super::Order,
+        members: impl Iterator<Item = (WindowId, Limits)>,
+        preferred: Option<WindowId>,
+        bounds: Rect,
         view: Rect,
-        tiled: impl Fn(WindowId) -> Option<Limits>,
-        mapped: impl Fn(WindowId) -> bool,
+        mut mapped: impl FnMut(WindowId) -> bool,
     ) {
+        let tabs = self.mode == Mode::Scroll;
         let mut selected = None;
-        for &window in &order.windows {
-            let Some(limits) = tiled(window) else {
-                continue;
-            };
+        let mut count = 0;
+        for (window, limits) in members {
             let rect = Rect {
-                origin: view.origin,
-                size: limits.constrain(view.size.width(), view.size.height()),
+                origin: bounds.origin,
+                size: limits.constrain(bounds.size.width(), bounds.size.height()),
             };
             let mut clip = rect.intersection(view);
-            if mapped(window) {
-                if selected.is_none() || Some(window) == order.focus {
-                    if let Some(previous) = selected.replace(self.slots.len()) {
+            let live = mapped(window);
+            if live {
+                count += 1;
+                if selected.is_none() || Some(window) == preferred {
+                    if let Some((previous, _)) = selected.replace((self.slots.len(), count)) {
                         self.slots[previous].clip = None;
                     }
                 } else {
@@ -733,9 +795,13 @@ impl Plan {
             self.slots.push(Slot {
                 window,
                 layer: Layer::Tile,
+                tab: (tabs && live).then_some(Tab::Hidden),
                 rect,
                 clip,
             });
+        }
+        if tabs && let Some((index, position)) = selected {
+            self.slots[index].tab = Some(Tab::Active { position, count });
         }
     }
 
@@ -768,6 +834,7 @@ impl Plan {
             self.slots.push(Slot {
                 window: row.id,
                 layer: Layer::Tile,
+                tab: None,
                 rect,
                 clip,
             });
@@ -807,6 +874,7 @@ fn floating(
     Ok(Slot {
         window,
         layer: Layer::Float,
+        tab: None,
         rect,
         clip: rect.intersection(work),
     })

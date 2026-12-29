@@ -4,7 +4,7 @@ use std::time::Duration;
 use super::Pan;
 use crate::control::{Content, Lifetime, Role, Target, View};
 use crate::geometry::{Point, Rect};
-use crate::layout::{Mode, Slot};
+use crate::layout::{Mode, Slot, Tab};
 use crate::presented::{Fit, Frame};
 use crate::scene::{Output, Scene};
 use crate::{Desktop, OutputId, WorkspaceId};
@@ -184,6 +184,9 @@ impl Tile {
             slot: Slot {
                 window: p.window,
                 layer: layout.layer(p.window)?,
+                tab: view
+                    .tab
+                    .map(|(position, count)| Tab::Active { position, count }),
                 rect: slot,
                 clip: Some(clip),
             },

@@ -2,9 +2,9 @@ use std::num::NonZeroU32;
 
 use yambaru_core::control::{Grab, Transfer};
 use yambaru_core::layout::{ColumnEdit, Direction, Expansion, Mode, Target, Width};
-use yambaru_core::scene::Client;
+use yambaru_core::scene::{Client, Neighbor};
 
-use super::{head, mapped, shared, strip};
+use super::{head, mapped, neighbor, shared, strip};
 
 #[test]
 fn stack_follows_the_last_mapped_row_past_proposals_floats_and_suppression() {
@@ -113,6 +113,46 @@ fn unstack_restores_the_controlling_copy_at_its_previous_width() {
     scene.desktop_mut().unshare(window, "docs").unwrap();
     scene.desktop_mut().share(window, "docs").unwrap();
     assert!(!scene.edit_column(source, ColumnEdit::StackLeft, |_| true));
+}
+
+#[test]
+fn suppressed_tabs_do_not_accept_preview_or_keyboard_input_and_restore_locally() {
+    let (mut scene, [a, b, c]) = strip();
+    let workspace = a.placement.workspace;
+    let id = b.placement.window;
+    scene.focus(b.placement).unwrap();
+    let owner = scene.control().lifetime(b).unwrap();
+    assert!(scene.edit_column(owner, ColumnEdit::StackLeft, |_| true));
+    scene.solve(head, mapped).unwrap();
+    assert!(scene.edit_column(owner, ColumnEdit::ToggleTabs, |_| true));
+    scene.solve(head, mapped).unwrap();
+    assert_eq!(scene.control().view(a), None);
+    assert_eq!(scene.control_mut().keyboard(a), Transfer::Rejected);
+    let preview = scene
+        .preview(b.output, workspace, head(b.output), None, mapped)
+        .unwrap()
+        .unwrap();
+    assert!(preview.iter().map(|v| v.target).eq([b, c]));
+    assert_eq!(preview[0].tab, Some((2, 2)));
+    assert!(scene.minimize(owner));
+    scene.solve(head, mapped).unwrap();
+    assert_eq!(scene.control().view(a).unwrap().tab, None);
+    assert_eq!(scene.control().view(b), None);
+    assert_eq!(neighbor(&scene, a, Direction::Down), None);
+    assert_eq!(scene.restore_minimized(workspace), Some(b.placement));
+    scene.solve(head, mapped).unwrap();
+    assert_eq!(scene.control().view(b).unwrap().tab, Some((2, 2)));
+    assert!(!scene.desktop().is_minimized(id));
+
+    let Some(Neighbor::Reveal(request)) = neighbor(&scene, b, Direction::Up) else {
+        panic!("the inactive tab requires a new solve")
+    };
+    assert!(scene.reveal(&request));
+    scene.desktop_mut().close(a.placement.window).unwrap();
+    scene.solve(head, mapped).unwrap();
+    assert_eq!(scene.revealed(request), None);
+    assert_eq!(scene.control().view(b).unwrap().tab, None);
+    assert_eq!(scene.control().view(c).unwrap().slot.origin.x, 400);
 }
 
 #[test]

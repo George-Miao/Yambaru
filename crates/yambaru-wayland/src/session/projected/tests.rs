@@ -39,6 +39,7 @@ fn pair() -> (Control, Projection, Target) {
             output: b,
         },
         content: Content::Mapped,
+        tab: None,
         slot: rect(635, 3, 72, 84),
         clip: rect(640, 3, 63, 84),
         scale: Scale::new(180).unwrap(),

@@ -34,6 +34,7 @@ fn pair() -> (Desktop, Control, View, View, Surface) {
         scale: Scale::new(scale).unwrap(),
         color: ColorKey(color),
         content: Content::Provisional,
+        tab: None,
     };
     let slot = rect(10, 20, 400, 200);
     let mut a = view(first, home, slot, slot, 120, 1);

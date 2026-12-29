@@ -84,6 +84,7 @@ impl<'a> History<'a> {
                 target,
                 slot,
                 clip: slot,
+                tab: None,
                 content: Content::Mapped,
                 scale: Scale::new(120).unwrap(),
                 color: ColorKey(1),

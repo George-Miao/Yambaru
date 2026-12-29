@@ -217,21 +217,16 @@ impl Scene {
             let head = output(id);
             for window in desktop.eligible(workspace) {
                 let state = clients.entry(window).or_insert_with(|| client(window));
-                layout
-                    .placement_mut(window)
-                    .expect("member has a slot")
-                    .limits = state.limits;
+                layout.set_client(window, state.limits, state.geometry.is_some());
             }
-            let plan = layout
-                .solve_mapped(head.area, |id| clients[&id].geometry.is_some())
-                .map_err(|source| {
-                    self.order.clear();
-                    self.revealing = None;
-                    SolveError {
-                        source,
-                        changes: self.control.withdraw(desktop),
-                    }
-                })?;
+            let plan = layout.solve(head.area).map_err(|source| {
+                self.order.clear();
+                self.revealing = None;
+                SolveError {
+                    source,
+                    changes: self.control.withdraw(desktop),
+                }
+            })?;
             views.extend(project_views(plan, workspace, id, head, &clients));
         }
         self.order.clear();
@@ -271,6 +266,7 @@ fn project_views(
                 },
                 output,
             },
+            tab: slot.tab_position(),
             slot: slot.rect,
             clip,
             scale: head.scale,

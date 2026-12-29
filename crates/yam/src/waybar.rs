@@ -78,7 +78,7 @@ fn status(state: &State, connector: Option<&str>) -> Option<Value> {
     let mut sticky = 0;
     let mut scratchpads = 0;
     let mut shown = 0;
-    let mut focused = false;
+    let mut focused = None;
     let mut urgent = false;
     for placement in &workspace.placements {
         minimized += usize::from(placement.minimized);
@@ -88,7 +88,9 @@ fn status(state: &State, connector: Option<&str>) -> Option<Value> {
         if placement.displayed {
             shown += usize::from(placement.summoned);
             count += 1;
-            focused |= placement.focused;
+            if placement.focused {
+                focused = Some(placement);
+            }
             urgent |= placement.urgent;
         }
     }
@@ -108,8 +110,11 @@ fn status(state: &State, connector: Option<&str>) -> Option<Value> {
     if shown != 0 {
         write!(tooltip, " · Shown: {shown}").unwrap();
     }
-    if focused {
+    if let Some(placement) = focused {
         tooltip.push_str(" · Focused");
+        if let Some(tab) = placement.tab {
+            write!(tooltip, " · Tab: {}/{}", tab.position, tab.count).unwrap();
+        }
     }
     if urgent {
         tooltip.push_str(" · Urgent");
@@ -188,7 +193,7 @@ fn label(out: &mut String, value: &str) {
 
 #[cfg(test)]
 mod tests {
-    use yambaru_ipc::desktop::{Key, Output, Placement, View, Workspace};
+    use yambaru_ipc::desktop::{Key, Output, Placement, Tab, View, Workspace};
 
     use super::*;
 
@@ -225,6 +230,7 @@ mod tests {
                 displayed: true,
                 controller: true,
                 focused: true,
+                tab: None,
             },
             Placement {
                 window: key(5),
@@ -239,6 +245,7 @@ mod tests {
                 displayed: false,
                 controller: false,
                 focused: false,
+                tab: None,
             },
         ];
         State {
@@ -309,6 +316,31 @@ mod tests {
                 json!({"text": "", "tooltip": "", "class": ""}),
             ]
         );
+    }
+
+    #[test]
+    fn only_the_focused_column_reports_its_active_tab() {
+        let mut bar = Bar::new(None);
+        let mut state = desktop();
+        let mut out = Vec::new();
+        let output = &mut state.outputs[1];
+        let view = output.displayed.as_mut().unwrap();
+        view.layout = Layout::Scroll;
+        view.overview = false;
+        let placements = &mut output.workspaces[1].placements;
+        placements[0].tab = Some(Tab {
+            position: 2,
+            count: 3,
+        });
+        bar.update(&mut out, Some(&state)).unwrap();
+        state.outputs[1].workspaces[1].placements[0].focused = false;
+        bar.update(&mut out, Some(&state)).unwrap();
+        let [focused, unfocused]: [_; 2] = lines(&out).try_into().unwrap();
+        assert_eq!(focused["text"], "2 scroll");
+        let tooltip = focused["tooltip"].as_str().unwrap();
+        assert!(tooltip.contains("Placements: 1 · Focused · Tab: 2/3"));
+        assert!(!tooltip.contains("pending"));
+        assert!(!unfocused["tooltip"].as_str().unwrap().contains("Tab:"));
     }
 
     #[test]

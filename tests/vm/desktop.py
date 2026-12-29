@@ -23,7 +23,7 @@ from session import (
 
 KEYS = {e.EV_KEY: [
     *KEYBOARD[e.EV_KEY], e.KEY_LEFTMETA, e.KEY_F12, e.KEY_PAGEUP, e.KEY_PAGEDOWN,
-    e.KEY_LEFT, e.KEY_RIGHT,
+    e.KEY_LEFT, e.KEY_RIGHT, e.KEY_UP, e.KEY_DOWN,
 ]}
 FORBIDDEN = ["touch", str(RUNTIME / "forbidden")]
 LAUNCHES = RUNTIME / "launches"
@@ -513,6 +513,11 @@ def column_roundtrip(pair, keyboard, head, epoch, owner):
         ((e.KEY_LEFTBRACE,), half, row, row),
         ((e.KEY_R,), wide, row, row),
         (cycle_height, wide, height - tall, tall),
+        # A hidden row has no frame. Restore the asymmetric height request.
+        ((e.KEY_TAB,), wide, None, height),
+        ((e.KEY_UP,), wide, height, None),
+        ((e.KEY_DOWN,), wide, None, height),
+        ((e.KEY_TAB,), wide, height - tall, tall),
         ((e.KEY_W,), width, height - tall, tall),
         ((e.KEY_W,), wide, height - tall, tall),
         (cycle_height, wide, height - short, short),
@@ -525,25 +530,45 @@ def column_roundtrip(pair, keyboard, head, epoch, owner):
     ):
         pair.events.clear()
         chord(keyboard, *codes)
-        commits = window_frames(pair, False, False, "A", "B")
-        for client, expected in (("A", top), ("B", bottom)):
-            commit = commits[client]
-            assert (commit["width"], commit["height"]) == (column, expected), (codes, commit)
+        rows = {"A": top, "B": bottom}
+        visible = [client for client, size in rows.items() if size is not None]
+        commits = window_frames(pair, False, False, *visible)
+        for client, commit in commits.items():
+            assert (commit["width"], commit["height"]) == (column, rows[client]), (codes, commit)
+        focused = "A" if bottom is None else "B"
+        switching = codes[-1] in (e.KEY_UP, e.KEY_DOWN)
+        if switching and not pair.all("keyboard_enter"):
+            pair.wait("keyboard_enter", client=focused)
         shown = idle_head(head["presented_frame"], focused=True)
         assert shown["generation"] == head["generation"] and shown["workspace"] == head["workspace"]
         current, _, spaces, controller = inventory(shown)
-        assert current == epoch and controller == owner
+        assert current == epoch and controller == (peer if focused == "A" else owner)
         active, = [w for w in spaces if w["placements"]]
         assert active["key"] == home["key"] and active["layout"] == "scroll"
-        assert all(p["home"] and p["displayed"] for p in active["placements"])
-        assert [p["window"] for p in active["placements"] if not p["focused"]] == [peer]
+        placements = active["placements"]
+        assert len(placements) == 2
+        for position, (client, window) in enumerate((("A", peer), ("B", owner)), 1):
+            placement, = [p for p in placements if p["window"] == window]
+            assert placement["home"] and placement["displayed"] == (client in visible)
+            if len(visible) == 1 and client == focused:
+                assert placement["tab"] == {"position": position, "count": 2}
+            else:
+                assert "tab" not in placement
         for down in (True, False):
             key(keyboard, e.KEY_A, down)
-            pair.wait("key", client="B", key=e.KEY_A, pressed=down)
+            pair.wait("key", client=focused, key=e.KEY_A, pressed=down)
         pair.sync()
-        assert not pair.all("keyboard_leave")
+        if switching:
+            pair.one("keyboard_enter", focused)
+            pair.one("keyboard_leave", "B" if focused == "A" else "A")
+        else:
+            assert not pair.all("keyboard_leave")
         assert not any(ev["key"] == codes[-1] for ev in pair.all("key"))
+        assert all(ev["client"] == focused for ev in pair.all("key") if ev["key"] == e.KEY_A)
+        assert all(ev["client"] in visible for ev in pair.all("frame"))
+        assert not any(ev["maximized"] or ev["fullscreen"] for ev in pair.all("commit"))
         head = shown
+    print("desktop: tabs switched focus and typing, then restored both split frames and heights")
     print("desktop: column presets cycled, fit without expansion and restored automatic rows")
     print("desktop: stacked and separated both tiles without moving focus or home")
     return head

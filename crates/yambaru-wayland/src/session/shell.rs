@@ -217,7 +217,7 @@ impl State {
         }
         if focused {
             if let Some(workspace) = replacement {
-                self.focus_after_prune(workspace, live);
+                self.focus_after_replacement(workspace, live);
             } else if !live {
                 self.keyboard_disconnected();
             } else if self.workspaces.is_some() {

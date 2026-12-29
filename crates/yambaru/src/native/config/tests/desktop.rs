@@ -107,6 +107,12 @@ fn extra_bindings_extend_only_the_selected_desktop_shortcuts() {
         action = "unstack"
 
         [[keyboard.extra_bindings]]
+        symbol = "Tab"
+        modifiers = ["super", "ctrl"]
+        action = "toggle-tabs"
+        cooldown_ms = 125
+
+        [[keyboard.extra_bindings]]
         symbol = "r"
         action = "cycle-width"
         cooldown_ms = 100
@@ -173,6 +179,7 @@ fn extra_bindings_extend_only_the_selected_desktop_shortcuts() {
         press(Key::Code(50), ctrl, Action::ToggleMonocle, 125),
         press(Key::Code(26), ctrl, Action::StackLeft, 150),
         press(Key::Code(27), ctrl, Action::Unstack, 0),
+        press(symbol("Tab"), ctrl, Action::ToggleTabs, 125),
         press(symbol("r"), plain, Action::CycleWidth, 100),
         press(Key::Code(17), plain, Action::ToggleFit, 0),
         press(Key::Code(19), ctrl_shift, Action::CycleHeight, 0),
@@ -360,6 +367,8 @@ fn extra_bindings_cannot_shadow_a_chord_in_any_layout() {
         // The same two physical keys on German.
         ("", "symbol='udiaeresis'\nmodifiers=['super']"),
         ("", "symbol='plus'\nmodifiers=['super']"),
+        ("", "code=15\nmodifiers=['super']"),
+        ("", "symbol='Tab'\nmodifiers=['super']"),
         ("", "code=19\nmodifiers=['super']"),
         ("", "symbol='r'\nmodifiers=['super']"),
         ("", "code=17\nmodifiers=['super']"),
@@ -439,6 +448,7 @@ fn native_rejects_desktop_commands_but_keeps_layout_switching() {
         "'toggle-monocle'",
         "'stack-left'",
         "'unstack'",
+        "'toggle-tabs'",
         "'cycle-width'",
         "'toggle-fit'",
         "'cycle-height'",
@@ -477,6 +487,7 @@ fn desktop_press_actions_reject_release_and_repeat() {
         "toggle-monocle",
         "stack-left",
         "unstack",
+        "toggle-tabs",
         "cycle-width",
         "toggle-fit",
         "cycle-height",

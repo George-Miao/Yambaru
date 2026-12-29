@@ -6,10 +6,10 @@ use super::{
 };
 
 const W: u32 = 17;
-const R: u32 = 19;
+pub(super) const R: u32 = 19;
 const CTRL: u32 = 29;
 
-fn rows(server: &Server, top: &mut Client, bottom: &mut Client, width: i32, split: i32) {
+pub(super) fn rows(server: &Server, top: &mut Client, bottom: &mut Client, width: i32, split: i32) {
     resize_tiles(width, [(top, RED, split), (bottom, GREEN, 480 - split)]);
     server.call(move |s| {
         let x = width as usize;

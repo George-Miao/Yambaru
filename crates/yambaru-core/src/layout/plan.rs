@@ -24,10 +24,19 @@ pub enum Layer {
     Fullscreen,
 }
 
+/// Only a mapped tab participates in cycling. A provisional toplevel
+/// still needs a configure but cannot displace the displayed member.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tab {
+    Hidden,
+    Active { position: u32, count: u32 },
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Slot {
     pub window: WindowId,
     pub layer: Layer,
+    pub tab: Option<Tab>,
 
     /// Requested logical placement, including any offscreen portion.
     pub rect: Rect,
@@ -50,11 +59,30 @@ pub struct Plan {
 
 impl Plan {
     /// Use unclipped centers so keyboard focus can reveal an offscreen column.
-    /// Prefer candidates in the same lane, then nearest along the requested
-    /// axis, then transverse distance and finally stable identity.
+    /// In a strip, move sideways one column at a time. Within that column
+    /// and elsewhere, prefer the same lane, then the nearest center.
     pub fn neighbor(&self, window: WindowId, direction: Direction) -> Option<WindowId> {
         let index = self.slots.iter().position(|slot| slot.window == window)?;
         let source = self.slots[index];
+        if source.tab == Some(Tab::Hidden) {
+            return None;
+        }
+        if source.tab.is_some() && matches!(direction, Direction::Up | Direction::Down) {
+            // Every tab in this column has the same origin, even if
+            // different size limits restrict its width or height.
+            let mut siblings = self.slots[index + 1..]
+                .iter()
+                .chain(&self.slots[..index])
+                .filter(|other| {
+                    other.tab == Some(Tab::Hidden) && other.rect.origin == source.rect.origin
+                });
+            let next = if direction == Direction::Up {
+                siblings.next_back()
+            } else {
+                siblings.next()
+            };
+            return next.map(|slot| slot.window);
+        }
         if self.mode == Mode::Monocle && source.layer == Layer::Tile {
             // No geometric distance separates the stacked tiles. Rotate
             // around the presented source, ignoring floats and the source.
@@ -84,8 +112,32 @@ impl Plan {
             }
         };
         let (center, low, high) = axes(source.rect);
+        let strip = self.mode == Mode::Scroll
+            && source.layer == Layer::Tile
+            && matches!(direction, Direction::Left | Direction::Right);
+        let adjacent = if strip {
+            let x = source.rect.origin.x;
+            self.slots
+                .iter()
+                .filter(|slot| slot.layer == Layer::Tile && slot.tab != Some(Tab::Hidden))
+                .map(|slot| slot.rect.origin.x)
+                .filter(|&other| {
+                    if direction == Direction::Left {
+                        other < x
+                    } else {
+                        other > x
+                    }
+                })
+                .min_by_key(|other| x.abs_diff(*other))
+        } else {
+            None
+        };
         self.slots
             .iter()
+            .filter(|slot| slot.tab != Some(Tab::Hidden))
+            .filter(|slot| {
+                !strip || slot.layer != Layer::Tile || Some(slot.rect.origin.x) == adjacent
+            })
             .filter(|slot| self.mode != Mode::Monocle || slot.clip.is_some())
             .filter_map(|slot| {
                 let (other, start, end) = axes(slot.rect);
@@ -113,6 +165,13 @@ impl Plan {
 }
 
 impl Slot {
+    pub fn tab_position(self) -> Option<(u32, u32)> {
+        match self.tab? {
+            Tab::Active { position, count } if count > 1 => Some((position, count)),
+            Tab::Active { .. } | Tab::Hidden => None,
+        }
+    }
+
     fn visible(self) -> Option<Rect> {
         self.rect.intersection(self.clip?)
     }

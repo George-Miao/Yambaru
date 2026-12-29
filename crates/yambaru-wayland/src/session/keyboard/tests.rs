@@ -576,6 +576,7 @@ fn desktop_chords_own_one_pair_but_not_f12_or_inhibited_input() {
     for (code, shift, ctrl, action) in [
         (26, false, false, Action::StackLeft),
         (27, false, false, Action::Unstack),
+        (15, false, false, Action::ToggleTabs),
         (19, false, false, Action::CycleWidth),
         (17, false, false, Action::ToggleFit),
         (19, true, false, Action::CycleHeight),
@@ -610,6 +611,7 @@ fn column_keys_are_physical_but_symbolic_aliases_follow_the_active_group() {
     let chords = [
         (26, "bracketleft", false, false, Action::StackLeft),
         (27, "bracketright", false, false, Action::Unstack),
+        (15, "Tab", false, false, Action::ToggleTabs),
         (19, "r", false, false, Action::CycleWidth),
         (17, "w", false, false, Action::ToggleFit),
         (19, "r", true, false, Action::CycleHeight),
@@ -632,12 +634,12 @@ fn column_keys_are_physical_but_symbolic_aliases_follow_the_active_group() {
         ..Profile::default()
     });
     let now = Instant::now();
-    for (code, _, shift, ctrl, action) in chords {
+    for (code, symbol, shift, ctrl, action) in chords {
         for (group, logo, fire) in [
             (0, true, true),
             (1, true, true),
             (0, false, true),
-            (1, false, false),
+            (1, false, symbol == "Tab"),
         ] {
             let mut mods = ModifiersState {
                 logo,
@@ -670,6 +672,7 @@ fn desktop_actions_only_fire_on_a_fresh_press_after_cooldown() {
         Action::MoveToNextWorkspace,
         Action::StackLeft,
         Action::Unstack,
+        Action::ToggleTabs,
         Action::CycleWidth,
         Action::ToggleFit,
         Action::CycleHeight,

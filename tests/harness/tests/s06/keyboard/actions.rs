@@ -24,6 +24,7 @@ mod scratchpad;
 mod simulated;
 mod sizing;
 mod sticky;
+mod tabs;
 
 const Q: u32 = 16;
 const ENTER: u32 = 28;

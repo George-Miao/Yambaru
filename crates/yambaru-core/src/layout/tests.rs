@@ -2,6 +2,7 @@ use super::*;
 use crate::geometry::{Point, Scale};
 
 mod heights;
+mod tabs;
 
 const A: WindowId = WindowId::new(1, 1, 1);
 const B: WindowId = WindowId::new(1, 2, 1);

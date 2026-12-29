@@ -86,8 +86,8 @@ pub struct Workspace {
     pub placements: Vec<Placement>,
 }
 
-/// Ordered policy membership within a workspace. The final three flags
-/// describe the confirmed view only, never a pending ownership transfer.
+/// Ordered policy membership within a workspace. Visibility, control, focus
+/// and tab position describe the confirmed view, never a pending transfer.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Placement {
     pub window: Key,
@@ -120,6 +120,17 @@ pub struct Placement {
     pub displayed: bool,
     pub controller: bool,
     pub focused: bool,
+
+    /// Only the active placement in a displayed tabbed column.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tab: Option<Tab>,
+}
+
+/// One-based position among the column's mapped tiles.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct Tab {
+    pub position: u32,
+    pub count: u32,
 }
 
 impl State {
@@ -168,6 +179,14 @@ impl State {
                 for placement in &workspace.placements {
                     if !labels.take(&placement.tags)
                         || placement.displayed && !visible
+                        || placement.tab.is_some_and(|tab| {
+                            !placement.displayed
+                                || !output
+                                    .displayed
+                                    .is_some_and(|view| view.layout == Layout::Scroll)
+                                || !(2..=MAX_PLACEMENTS as u32).contains(&tab.count)
+                                || !(1..=tab.count).contains(&tab.position)
+                        })
                         || placement.controller && !placement.displayed
                         || placement.focused
                             && (!placement.controller
