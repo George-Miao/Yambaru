@@ -101,7 +101,7 @@ The complete atomic request passed simulated TEST_ONLY and commit checks. Inject
 
 ## S05
 
-**Window membership and placement** | Available in the opt-in [SDR desktop](../README.md#sdr-desktop-quickstart). [Gate A](#s04) remains open. | Policy
+**Window membership and placement** | Available in the opt-in [desktop](../README.md#desktop-quickstart). [Gate A](#s04) remains open. | Policy
 
 - [x] **S05.1** Combine homes and tags without duplicates. Preserve placements, empty tails and output affinity across hotplug.
 - [x] **S05.2** Assign one visible controller, fit previews and defer transfers during grabs.
@@ -157,7 +157,7 @@ The [window scene lab](../README.md#window-scene-lab) uses the last displayed fr
 
 ## S07
 
-**Gate B: installable desktop** | Opt-in SDR preview. Keep the existing login as a fallback. | Services, Integration, Session
+**Gate B: installable desktop** | Opt-in preview. Output is currently limited to SDR. Keep the existing login as a fallback. | Services, Integration, Session
 
 - [x] **S07.1** Validate TOML and Nix settings, resolve includes and reload rules atomically with rollback.
 - [x] **S07.2** Package the session and CLI, status reporting, Waybar, portals, NixOS and Home Manager modules.
@@ -165,7 +165,7 @@ The [window scene lab](../README.md#window-scene-lab) uses the last displayed fr
 - [ ] **S07.4** Authorize privileged protocols and keep all outputs covered through hotplug and locker failure.
 - [ ] **Exit** Exercise login, rollback, reload under grab, slow subscribers, lock and recovery, hotplug and resume. Run the native demo.
 
-**S07.1** The [desktop profile](../README.md#sdr-desktop-quickstart) accepts startup programs and configurable shortcuts as literal argument lists. The private Wayland checks cover close requests, inhibited shortcuts, switching layouts, launching on an empty workspace and reloading during a held key. A release keeps its original command but loses permission to run if its input source is revoked.
+**S07.1** The [desktop profile](../README.md#desktop-quickstart) accepts startup programs and configurable shortcuts as literal argument lists. The private Wayland checks cover close requests, inhibited shortcuts, switching layouts, launching on an empty workspace and reloading during a held key. A release keeps its original command but loses permission to run if its input source is revoked.
 
 Use `keyboard.extra_bindings` to add shortcuts to the desktop defaults or to an explicit `keyboard.bindings` list. An empty extra list clears only the additions. Home Manager accepts the same fields. `yambaru-session` checks generated profiles and rejects chords that conflict even in just one XKB layout.
 
@@ -183,7 +183,7 @@ A desktop started with a profile can opt in to [`yam reload`](../README.md#reloa
 
 `cargo xtask navigation` checked the window and preview at 100% and 150% without new client buffers. `yambaru-session-vm` checked a stationary pointer on a terminal corner: changing the generated appearance let the pointer enter, conflicting rules were rejected, and restoring the include made it leave without changing keyboard focus. `yambaru-color` checked opacity and corner pixels on SDR and PQ, including recovery from a rejected frame. These are software checks, not Gate A or B hardware results.
 
-The SDR desktop can reload [protected application IDs](../README.md#output-color-and-protected-windows) for windows that are already open. A rejected update keeps the old protection. The session guest checks that `yam snapshot` omits the focused window's initial placement while it is protected and shows it again after `private_apps = []`.
+The desktop can reload [protected application IDs](../README.md#output-color-and-protected-windows) for windows that are already open. A rejected update keeps the old protection. The session guest checks that `yam snapshot` omits the focused window's initial placement while it is protected and shows it again after `private_apps = []`.
 
 **S07.2** `nix build -L .#checks.x86_64-linux.yambaru-desktop-vm` exercises the normal package on VKMS as a regular user. It checks that a startup terminal opens once across VT changes and hotplug, a rejected reload keeps the working shortcut, and a failed launch doesn't prevent the next one. It also exercises navigation, three-finger drag and clean exit with a live terminal.
 

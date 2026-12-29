@@ -6,14 +6,14 @@ libinput. Automated checks use VKMS. The optional native smoke test uses a
 physical display.
 See [milestones](docs/TODO.md) and the [changelog](CHANGELOG.md).
 
-## SDR desktop quickstart
+## Desktop quickstart
 
 **Keep niri as your normal session.** Try Yambaru from a spare active
 text login, not inside another desktop. This test leaves a shell behind
 the compositor. Do not rely on it as a [locked login](#session-lock).
 Save your work and keep a second login open for recovery, for example over
-SSH. Don't rely on a VT shortcut to get out. Physical gestures and HDR
-are not qualified for this desktop.
+SSH. Don't rely on a VT shortcut to get out. Physical gestures are not
+yet qualified. The desktop currently supports SDR output only.
 
 Launching programs from the desktop, including via autostart and keyboard
 shortcuts, requires Linux 5.11 or later or a kernel with `CLOSE_RANGE_CLOEXEC`
@@ -163,12 +163,15 @@ leaves the old settings in place. A held key keeps its original release
 action across reload. Autostart changes take effect on the next launch.
 For confirmation, [enable `yam reload`](#reload-desktop-settings) at startup.
 
-`--desktop` requires `--native` and uses SDR only. It accepts [window style,
-motion and hidden callbacks](#window-scene-lab), not `auto` or `hdr` output
-modes, `scene.effect` or window hooks. The test input method and virtual
-input controls are not part of the desktop. Plain
-[`--native`](#native-input-and-display) still starts the basic session
-without desktop shortcuts or autostart.
+`--desktop` adds workspaces, shortcuts, autostart and locking to `--native`.
+It accepts [window style, motion and hidden callbacks](#window-scene-lab),
+not `scene.effect`, window hooks or test input. It currently requires
+`mode = "sdr"` on every output, which is the default.
+
+Plain [`--native`](#native-input-and-display) starts the basic session
+without those desktop features. It uses the same renderer selection and
+can [request HDR](#output-color-and-protected-windows) on capable displays.
+There is no separate HDR desktop.
 
 ### Check desktop settings
 
@@ -179,7 +182,7 @@ checkout after `nix build .#yambaru`:
 ./result/bin/yambaru --check-config desktop.toml
 ```
 
-`yambaru --check-config PATH` checks version 1 SDR desktop startup settings
+`yambaru --check-config PATH` checks version 1 desktop startup settings
 offline. Give one explicit path and no other options. It resolves relative
 includes from the file that lists them, without searching for a default
 profile, accessing a session or launching configured commands.
@@ -277,7 +280,7 @@ current layout.
 ## Optional Wayland login
 
 Keep niri as the default and follow the [desktop safety and recovery
-advice](#sdr-desktop-quickstart). The optional
+advice](#desktop-quickstart). The optional
 `yambaru-session` package contains `share/wayland-sessions/yambaru.desktop`
 and its launcher, `bin/yambaru-session`. Selecting **Yambaru** starts
 `yambaru --native --desktop` as the login user. Building it with
@@ -824,7 +827,7 @@ display or touchpad.
 
 ### Workspace lab controls
 
-The [SDR desktop](#sdr-desktop-quickstart) and the private
+The [desktop](#desktop-quickstart) and the private
 [navigation checks](#build-and-check) share these controls.
 
 `CONTROL` marks the view that accepts input for a window. `VIEW` marks a
@@ -859,7 +862,7 @@ input. The [color checks](#color-qualification) cover software Vulkan:
 checks hook reloads against SDR exports in a VKMS guest. These are software
 checks, not physical display tests.
 
-On the [SDR desktop](#sdr-desktop-quickstart), use `--config FILE` without
+On the [desktop](#desktop-quickstart), use `--config FILE` without
 any lab variables. The following options are **only** for `test-input`
 guests running `yambaru --native --drm-driver vkms --config FILE`. Choose
 one in the guest:
@@ -910,7 +913,7 @@ together.
 
 #### Application appearance
 
-On the SDR desktop or in the window scene lab, override the look of a
+On the desktop or in the window scene lab, override the look of a
 particular app without changing its [initial placement](#initial-window-placement):
 
 ```toml
@@ -1080,7 +1083,7 @@ are not replaced.
 ## Native input and display
 
 The instructions below use the basic `--native` session, not the
-[SDR desktop](#sdr-desktop-quickstart). Only `--native` takes
+[desktop](#desktop-quickstart). Only `--native` takes
 control of a seat. Use a spare active tty as an unprivileged user with
 libseat access (the guest uses logind), a connected DRM display and a private
 `XDG_RUNTIME_DIR`. Do not take over a seat running an existing desktop.
@@ -1166,7 +1169,7 @@ windows and their transients are excluded from exports and their effect
 inputs.
 
 Only `--native --desktop` can reload `private_apps` with SIGHUP. In the
-example above, use just `[scene]` and `private_apps` for the SDR desktop.
+example above, use just `[scene]` and `private_apps` for the desktop.
 Set `private_apps = []` to clear protection by app ID. Output settings
 still require a restart, as do protected ID changes outside desktop mode.
 
