@@ -13,7 +13,7 @@ from evdev import ecodes as e
 
 from devices import KEYBOARD
 from native import aim, devices, idle, key
-from navigation import center_y, exercise, identity
+from navigation import center_y, exercise, identity, receipt
 from pad import open_pad
 from session import (
     DISPLAY, LOG, RUNTIME, clients, diagnostic, lifecycle, pilot, presented,
@@ -859,6 +859,88 @@ def switch_windows(pair, keyboard, head):
     return head
 
 
+def overview_corner(pair, keyboard, mouse, head):
+    # Only A can request a fresh frame from the pair, so make it the game.
+    def focus(code, client):
+        pair.events.clear()
+        chord(keyboard, code)
+        pair.wait("keyboard_enter", client=client)
+        pair.send("frame")
+        pair.wait("frame", client="A", id=0)
+        return idle_head(None, focused=True)
+
+    def move(state, dx, dy):
+        mouse.write(e.EV_REL, e.REL_X, dx)
+        mouse.write(e.EV_REL, e.REL_Y, dy)
+        mouse.syn()
+        return seat(lambda s: s["motions"] > state["motions"])
+
+    def restore_pointer():
+        # Correct for libinput acceleration using the observed logical position.
+        state = seat()
+        for _ in range(32):
+            dx, dy = (round(a - b) for a, b in zip(origin, state["pointer"]))
+            if max(abs(dx), abs(dy)) <= 2:
+                return
+            state = move(state, round(dx / 3), round(dy / 3))
+        raise AssertionError(state)
+
+    def enter():
+        before = seat()
+        assert max(before["pointer"]) >= 3
+        start = monotonic()
+        edge = move(before, -4000, -4000)
+        assert edge["pointer"] == [0, 0], edge
+        return start
+
+    def stays_idle():
+        # Fence the far side of a full dwell with a new visible client frame.
+        until = monotonic() + 0.4
+        while True:
+            last = monotonic() >= until
+            pair.send("frame")
+            pair.wait("frame", client="A", id=0)
+            state = snapshot()
+            assert single_head(state)["workspace"] == head["workspace"], state
+            assert state["seat"]["focus"] == owner and state["seat"]["pointer"] == [0, 0]
+            if last:
+                return
+
+    origin = seat()["pointer"]
+    reload_profile(f'\n[desktop.overview_corners]\n"{head["connector"]}" = ["top-left"]\n')
+    try:
+        head = focus(e.KEY_LEFT, "A")
+        owner = seat()["focus"]
+        started = enter()
+        shown, live = receipt(head["presented_frame"], "overview", number=1)
+        assert monotonic() - started >= 0.3
+        assert live["focus"] == owner and live["pointer"] == [0, 0]
+        key(keyboard, e.KEY_ESC, True)
+        restored, held = receipt(shown["presented_frame"], key_held=True)
+        key(keyboard, e.KEY_ESC, False)
+        assert restored["workspace"] == head["workspace"] and held["focus"] == owner
+        released = seat(lambda s: not s["keys_down"])
+        move(released, -24, -24)
+        stays_idle()
+
+        inside = move(seat(), 24, 24)
+        assert min(inside["pointer"]) >= 3, inside
+        chord(keyboard, e.KEY_F)
+        game = window_frame(pair, False, True, "A")
+        assert (game["width"], game["height"]) == (head["width"], head["height"])
+        idle_head(restored["presented_frame"], focused=True)
+        enter()
+        stays_idle()
+        chord(keyboard, e.KEY_F)
+        window_frame(pair, False, False, "A")
+        head = focus(e.KEY_RIGHT, "B")
+    finally:
+        reload_profile("")
+        restore_pointer()
+    print("desktop: overview corner opened once and stayed off in fullscreen")
+    return head
+
+
 def picker(pair, keyboard, mouse, head):
     center_y(mouse)
     before = aim(mouse)
@@ -944,6 +1026,7 @@ def shortcuts(keyboard, mouse, frame):
         head = window_states(pair, keyboard, epoch, owner)
         head = sticky_roundtrip(pair, keyboard, head, epoch, owner)
         head = switch_windows(pair, keyboard, head)
+        head = overview_corner(pair, keyboard, mouse, head)
         picker(pair, keyboard, mouse, head)
     empty_tail(head)
 

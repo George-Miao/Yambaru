@@ -3,6 +3,8 @@
 //! and cancels on capture, sleep or output geometry changes. The desktop and
 //! scroll anchor stay untouched until the caller applies a returned action.
 
+pub mod corners;
+
 use crate::{Desktop, OutputId, WorkspaceId};
 
 const LOCK: f64 = 12.;

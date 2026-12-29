@@ -179,6 +179,29 @@ Escape stays reserved for cancelling a switch. The defaults skip switch
 chords that your keyboard layout cannot produce. Explicit bindings still
 require a reachable shortcut.
 
+### Overview corners
+
+Corners are off by default. To open the overview on the display under the
+pointer, enter a configured corner and stay there for 300 ms. Use the
+connector names from `yam snapshot`:
+
+```toml
+[desktop.overview_corners]
+"eDP-1" = ["top-left"]
+"DP-1" = ["top-right", "bottom-left", "bottom-right"]
+```
+
+The outer three logical pixels on each axis count, even over a panel.
+Escape closes the overview. Leave the corner before trying again. Moving
+within it, logging in or reloading the profile cannot open it. Typing,
+scrolling, a gesture or a button press cancels the wait. Grabs, shortcut
+inhibition, presentation mode, lock and fullscreen windows (including
+simulated fullscreen) on the pointed or focused display prevent entry.
+
+Use up to 64 connectors and one to four distinct corners per connector.
+Included tables merge by connector. To disable corners, remove the entries
+from the profile and its includes, then reload.
+
 ### Desktop screenshots
 
 In `--desktop`, press **Super + P** and wait for the outline. Drag with the

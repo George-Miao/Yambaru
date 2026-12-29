@@ -16,7 +16,7 @@ use yambaru_wayland::keyboard::{self, Action, Key, Memory, Modifiers, Trigger};
 use yambaru_wayland::native::{Config, MouseProfile, Profile};
 use yambaru_wayland::{
     AppearanceRules, Background, GraphicsConfig, InitialPlacement, OutputConfig, OutputRotation,
-    PlacementRules, SceneProfile, Style, Timing, WindowConfig,
+    OverviewCorners, PlacementRules, SceneProfile, Style, Timing, WindowConfig,
 };
 
 mod include;
@@ -29,6 +29,7 @@ pub(super) struct ProfileSet {
     pub graphics: GraphicsConfig,
     pub window: Option<WindowConfig>,
     pub rules: PlacementRules,
+    pub overview_corners: OverviewCorners,
     pub idle_lock: Option<Duration>,
     pub lock_display_off: Option<Duration>,
     pub xwayland: bool,
@@ -168,6 +169,10 @@ struct Desktop {
     clipboard_manager: Vec<String>,
     #[serde(default)]
     rules: Vec<Rule>,
+
+    #[serde(default)]
+    overview_corners: BTreeMap<String, Vec<String>>,
+
     idle_lock_seconds: Option<u64>,
     lock_display_off_seconds: Option<u64>,
     #[serde(default)]
@@ -829,6 +834,13 @@ fn resolve(file: File, policy: Policy, stage: &mut &'static str) -> io::Result<P
     };
     *stage = "check window placement rules";
     let rules = placement(settings.rules)?;
+    *stage = "check desktop overview corners";
+    let mut overview_corners = OverviewCorners::default();
+    for (connector, corners) in settings.overview_corners {
+        overview_corners
+            .try_insert(connector, &corners)
+            .map_err(|error| invalid(format_args!("desktop.overview_corners: {error}")))?;
+    }
     *stage = "check touchpad and mouse settings";
     let default = file.touchpad.resolve(Profile::default());
     let mouse = file.mouse.resolve(MouseProfile::default());
@@ -910,6 +922,7 @@ fn resolve(file: File, policy: Policy, stage: &mut &'static str) -> io::Result<P
         keyboard: Some(keyboard),
         window,
         rules,
+        overview_corners,
         idle_lock,
         lock_display_off,
         xwayland: settings.xwayland,
@@ -933,6 +946,7 @@ fn invalid(error: impl std::fmt::Display) -> io::Error {
 mod tests {
     mod appearance;
     mod cast;
+    mod corners;
     mod desktop;
     mod ipc_reload;
     mod lock;

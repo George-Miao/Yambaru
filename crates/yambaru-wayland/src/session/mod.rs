@@ -33,8 +33,9 @@ use smithay::wayland::shm::ShmState;
 use smithay::wayland::viewporter::ViewporterState;
 pub use transfer::GrabOwner;
 pub use workspaces::{
-    AppearanceRules, Background, InitialPlacement, PlacementEffect, PlacementOutput,
-    PlacementRules, PlacementWorkspace, SceneProfile, WorkspaceMode, WorkspaceStatus,
+    AppearanceRules, Background, InitialPlacement, OverviewCorners, PlacementEffect,
+    PlacementOutput, PlacementRules, PlacementWorkspace, SceneProfile, WorkspaceMode,
+    WorkspaceStatus,
 };
 
 use crate::Trackpad;
@@ -316,6 +317,14 @@ impl Session {
         self.paint_deadline().into_iter().chain(timers).min()
     }
 
+    fn corner_pending(&self) -> Option<Instant> {
+        self.state.corner_deadline().filter(|_| {
+            self.native
+                .as_deref()
+                .is_none_or(|native| native.drained_input().is_some())
+        })
+    }
+
     fn desktop_deadline(&self) -> Option<Instant> {
         if self.state.locked() {
             return None;
@@ -334,6 +343,7 @@ impl Session {
                     .drag_deadline()
                     .filter(|_| !self.state.heads.is_empty()),
             )
+            .chain(self.corner_pending())
             .chain(self.state.background_deadline())
             .min()
     }
@@ -467,6 +477,11 @@ impl Session {
             .is_some_and(|deadline| deadline <= now)
         {
             self.state.tick_keyboard(now);
+        }
+        // Never open over an unread device loss, press or gesture. A budgeted
+        // native batch owns its next wake until the seat has drained.
+        if self.corner_pending().is_some() {
+            self.state.tick_corner(now);
         }
     }
 

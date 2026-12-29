@@ -90,7 +90,7 @@ let
   systemInstall = home {
     enable = true;
     package = null;
-    settings = { };
+    settings.desktop.overview_corners = corners;
   };
   configured =
     settings:
@@ -213,6 +213,23 @@ let
     desktop.clipboard_manager = [ ];
   };
 
+  corners = {
+    eDP-1 = [
+      "top-left"
+      "bottom-right"
+    ];
+    "Virtual.2" = [
+      "top-left"
+      "top-right"
+      "bottom-left"
+      "bottom-right"
+    ];
+  };
+  cornerMap = count: {
+    desktop.overview_corners = lib.genAttrs (lib.genList (i: "DP-${toString i}") count) (_: [
+      "top-left"
+    ]);
+  };
   placementList = count: {
     desktop.rules = lib.genList (index: {
       app_id = "org.example.App${toString index}";
@@ -226,6 +243,7 @@ let
     }) count;
   };
   placement = file {
+    desktop.overview_corners = corners;
     desktop.rules = [
       {
         app_id = "org.example.Terminal";
@@ -262,6 +280,7 @@ let
   };
   clearPlacement = file {
     include = [ "placement.toml" ];
+    desktop.overview_corners = { };
     desktop.rules = [ ];
     scene.window.rules = [ ];
   };
@@ -906,6 +925,13 @@ in
     assert rejected { desktop.clipboard_manager = "/opt/bin/manager"; };
     assert rejected { desktop.clipboard_manager = [ "manager" ]; };
     assert rejected { desktop.clipboard_manager = [ [ "/opt/bin/manager" ] ]; };
+    assert !(rejected (cornerMap 64));
+    assert rejected (cornerMap 65);
+    assert rejected { desktop.overview_corners."DP-1 " = [ "top-left" ]; };
+    assert rejected { desktop.overview_corners.DP-1 = "top-left"; };
+    assert rejected { desktop.overview_corners.DP-1 = [ ]; };
+    assert rejected { desktop.overview_corners.DP-1 = [ "left" ]; };
+    assert rejected { desktop.overview_corners.DP-1 = lib.replicate 2 "top-right"; };
     assert !(rejected (placementList 64));
     assert rejected (placementList 65);
     assert rejected {
@@ -1289,6 +1315,16 @@ in
       assert "screencast" not in profile["desktop"]
       assert "rules" not in profile["desktop"]
       placement = tomllib.loads(Path("${placement}").read_text())
+      assert "overview_corners" not in profile["desktop"]
+      corners = {
+          "eDP-1": ["top-left", "bottom-right"],
+          "Virtual.2": ["top-left", "top-right", "bottom-left", "bottom-right"],
+      }
+      system_profile = tomllib.loads(Path("${
+        systemInstall.xdg.configFile."yambaru/config.toml".source
+      }").read_text())
+      assert system_profile["desktop"]["overview_corners"] == corners
+      assert placement["desktop"]["overview_corners"] == corners
       assert placement["desktop"]["rules"] == [
           {"app_id": "org.example.Terminal", "output": "DP-1", "workspace": "new", "floating": True},
           {"app_id": "org.example.terminal", "floating": True},
@@ -1300,6 +1336,7 @@ in
       ]}
       cleared = tomllib.loads(Path("${clearPlacement}").read_text())
       assert cleared["include"] == ["placement.toml"] and cleared["desktop"]["rules"] == []
+      assert cleared["desktop"]["overview_corners"] == {}
       assert cleared["scene"]["window"] == {"rules": []}
       sharing = tomllib.loads(Path("${castProfile}").read_text())
       assert sharing["desktop"]["screencast"] is True

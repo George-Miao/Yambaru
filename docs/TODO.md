@@ -4,7 +4,7 @@ Use the [delivery map](#delivery-map) to find a stage. Each checklist has expand
 
 See [AGENTS.md](../AGENTS.md) for ownership and review, and the README for the [target demo](../README.md#target-demo), [runtime contracts](../README.md#architecture) and [test fixtures](../README.md#test-pipeline).
 
-**In progress: S08.3.** Add per-display overview corners. Keep them off by default, require a deliberate dwell and suppress them during games, grabs and private input. Gate B remains open for physical qualification.
+**In progress: S08.3.** Build searchable shortcut help from the current keyboard layout, user labels and navigation modes. Keep search private and preserve lock and stop-sharing controls. Gate B remains open for physical qualification.
 
 ## Delivery map
 
@@ -479,6 +479,8 @@ The picker waits for its prompt to appear and keeps input away from apps until t
 **S08.3** [Numbered overview cards](../README.md#workspace-lab-controls) keep their workspace numbers through a browse, including across workspace 10. Headless clients on two scales and Lavapipe checked the painted numbers, fast presses, source loss, stale and obscured frames, and keyboard and IME isolation. `yambaru-navigation-vm` and `yambaru-desktop-vm` checked each displayed selection, held number-row and keypad jumps in both directions, focus transfer and empty keyboard enter payloads. `yambaru-lock-vm` and `yambaru-cast-vm` passed.
 
 **S08.3** [Scoped switching](../README.md#switch-recent-windows) follows recent focus across displays, within one display or workspace, or by committed application ID. Real clients checked reverse cycling, both Alt keys, inhibition, cancellation and paired key delivery. Two-head Pixman and Vulkan tests covered stale and rejected frames, failed signal readback, parked displays, unplug, grabs, lock, scratchpad rollback, disappearing targets and private captures. The installed desktop guest switched in both directions and kept focus on Escape and kernel reset. The session, device, lock, shell, cast and navigation checks also passed.
+
+**S08.3** [Per-display overview corners](../README.md#overview-corners) are off by default. The installed desktop guest opened the configured corner, cancelled with Escape, stayed closed on clipped motion and ignored a new entry in fullscreen. Client tests checked the pointed 150% display, reload beneath a parked pointer, shortcut inhibition, grabs and simulated fullscreen. Seat tests covered scroll, presentation, device loss, lock, screenshot selection and last-head unplug. The generated Home Manager profiles, navigation and lock guests passed.
 
 ## S09
 

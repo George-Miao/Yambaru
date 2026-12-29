@@ -70,6 +70,15 @@ impl State {
         } else if activity(&event) {
             self.activity(Instant::now());
         }
+        if matches!(
+            event,
+            Event::Axis { .. }
+                | Event::Gesture { .. }
+                | Event::DeviceLost { .. }
+                | Event::KeyRevoked { .. }
+        ) {
+            self.cancel_corner();
+        }
         match event {
             Event::Motion {
                 delta,

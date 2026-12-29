@@ -126,6 +126,7 @@ impl State {
 
     pub(super) fn set_presenting(&mut self, presenting: bool) {
         if self.idle.presenting != presenting {
+            self.cancel_corner();
             self.idle.presenting = presenting;
             self.dirty = true;
         }

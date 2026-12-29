@@ -19,6 +19,7 @@ use crate::session::cast::tests::Portal;
 use crate::session::tests::attach_window;
 use crate::{GrabOwner, GraphicsConfig, OutputConfig, SceneProfile, SignalPolicy, WindowConfig};
 
+mod corners;
 mod picker;
 mod scratchpad;
 mod switch;

@@ -106,8 +106,19 @@ let
     floating = optional types.bool "Open the window floating instead of tiled.";
   };
 
+  corner = enum [
+    "top-left"
+    "top-right"
+    "bottom-left"
+    "bottom-right"
+  ];
   argv = addCheck (types.nonEmptyListOf types.str) (args: nonBlank (builtins.head args));
   desktop = table {
+    overview_corners = optional (named ruleSelector.check (types.nonEmptyListOf corner)) ''
+      Open the overview after dwelling for 300 ms in a configured corner.
+      Set one to four distinct corners per exact connector name, up to 64
+      connectors. Disabled by default. Included tables merge by connector.
+    '';
     rules = optional (listOf rule) ''
       Initial placement for newly mapped independent windows, keyed by exact app ID.
       Each of up to 64 rules must select an output, request a new workspace or enable
@@ -384,10 +395,17 @@ let
       layouts = keys.layouts or [ ];
       variants = keys.variants or [ ];
       inheritedLayouts = settings ? include && !(keys ? layouts);
+      corners = settings.desktop.overview_corners or { };
       rules = settings.desktop.rules or [ ];
       appearance = settings.scene.window.rules or [ ];
     in
     # Validate the combined lists, not individual module contributions.
+    assert lib.assertMsg (
+      builtins.length (builtins.attrNames corners) <= 64
+    ) "Yambaru supports overview corners on up to 64 connectors.";
+    assert lib.assertMsg (lib.all lib.allUnique (
+      builtins.attrValues corners
+    )) "Duplicate Yambaru overview corner on the same connector.";
     assert checkRules "placement" rules;
     assert lib.assertMsg (lib.all (r: r ? output || r ? workspace || r.floating or false)
       rules
@@ -461,7 +479,7 @@ mkOption {
     mice = optional (named nonBlank (table mouse)) "Mouse overrides by device path or name.";
     outputs = optional (named exact output) "Output settings by exact connector name.";
     keyboard = optional keyboard "Keyboard and shortcut settings.";
-    desktop = optional desktop "Desktop startup, idle lock and initial window placement settings.";
+    desktop = optional desktop "Desktop startup, idle lock, overview and initial window placement settings.";
     scene = optional scene "Desktop scene settings.";
   });
 }

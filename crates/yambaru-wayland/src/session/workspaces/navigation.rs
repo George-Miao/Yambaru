@@ -111,18 +111,21 @@ impl State {
             .or_else(|| Some(self.focused_target()?.output))
     }
 
-    pub(in crate::session) fn pointer_output(&self) -> Option<OutputId> {
+    pub(super) fn pointed_head(&self) -> Option<(OutputId, &smithay::output::Output)> {
         let lab = self.workspaces.as_ref()?;
-        if self.pointer_inside
-            && let Some(output) = self
-                .space
-                .output_under(self.pointer.current_location())
-                .next()
-            && let Some(head) = self.heads.iter().find(|head| head.output == *output)
-        {
-            return lab.heads.get(&head.id).map(|&(id, _)| id);
+        if !self.pointer_inside {
+            return None;
         }
-        None
+        let output = self
+            .space
+            .output_under(self.pointer.current_location())
+            .next()?;
+        let head = self.heads.iter().find(|head| head.output == *output)?;
+        Some((lab.heads.get(&head.id)?.0, &head.output))
+    }
+
+    pub(in crate::session) fn pointer_output(&self) -> Option<OutputId> {
+        self.pointed_head().map(|(id, _)| id)
     }
 
     pub(in crate::session) fn reconcile_navigation(&mut self) {
@@ -177,6 +180,13 @@ impl State {
         if let Some(lab) = &mut self.workspaces {
             lab.input = Input::default();
             self.cancel_navigation();
+        }
+    }
+
+    pub(super) fn open_overview(&mut self, output: OutputId) {
+        let lab = self.workspaces.as_mut().expect("workspace overview");
+        if lab.navigation.overview(lab.scene.desktop(), output, true) {
+            self.navigation_changed();
         }
     }
 
@@ -753,10 +763,7 @@ impl State {
                     self.navigation_output()
                 };
                 if let Some(output) = output {
-                    let lab = self.workspaces.as_mut().unwrap();
-                    if lab.navigation.overview(lab.scene.desktop(), output, true) {
-                        self.navigation_changed();
-                    }
+                    self.open_overview(output);
                 }
             }
             Shortcut::NextLayout => {

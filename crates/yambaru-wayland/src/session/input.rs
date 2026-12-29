@@ -365,6 +365,7 @@ impl State {
     }
 
     pub(super) fn leave_pointer(&mut self) {
+        self.cancel_corner();
         self.pointer_inside = false;
         self.cancel_picker();
         self.cancel_drag();
@@ -509,7 +510,9 @@ impl State {
                 None => {}
             }
         }
+        let before = self.pointer_corner();
         self.move_pointer(location, hit, time);
+        self.corner_motion(before);
         self.picker_motion();
         if self.drag_active() {
             self.update_drag(Instant::now());

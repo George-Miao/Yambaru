@@ -242,6 +242,7 @@ pub(super) async fn run(
     let shell_commands = std::mem::take(&mut config.shell);
     let clipboard_manager = config.clipboard_manager.take();
     let rules = std::mem::take(&mut config.rules);
+    let overview_corners = std::mem::take(&mut config.overview_corners);
     let server = Server::bind()?;
     let handle = server.handle();
     let fixed_apps = (!desktop && source.is_some()).then(|| config.graphics.private_apps.clone());
@@ -249,6 +250,7 @@ pub(super) async fn run(
     let mut export = export::Outputs::new(connector, &session)?;
     if desktop {
         session.install_placement_rules(rules);
+        session.install_overview_corners(overview_corners);
     }
     let launcher = desktop.then(|| launch::Launcher::new(socket, bridge.as_ref()));
     let mut locker = desktop.then(launch::Locker::default);
@@ -349,6 +351,7 @@ pub(super) async fn run(
                         session.set_idle_lock(config.idle_lock)?;
                         session.set_lock_display_off(config.lock_display_off)?;
                         session.install_placement_rules(config.rules);
+                        session.install_overview_corners(config.overview_corners);
                     }
                     redispatch.set(true);
                     Ok(())

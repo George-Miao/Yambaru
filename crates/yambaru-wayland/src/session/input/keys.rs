@@ -12,7 +12,9 @@ use super::{State, Trigger};
 use crate::native;
 use crate::session::Session;
 use crate::session::ime::ImeKeyboard;
-use crate::session::keyboard::{Action, Gate, Masks, Policy, Prepared, Request, Route, Status};
+use crate::session::keyboard::{
+    Action, Gate, Masks, Policy, Prepared, Request, Route, Scope, Status,
+};
 
 #[derive(Default)]
 pub(in crate::session) struct Keys {
@@ -81,7 +83,18 @@ impl State {
         self.keys.policy.forget(root);
     }
 
+    pub(in crate::session) fn corner_keys_ready(&self) -> bool {
+        self.keys.policy.first_held().is_none()
+            && !self.keys.policy.pending()
+            && self.keys.releases.is_empty()
+            && matches!(
+                self.keyboard_gate(self.keys.inhibition.active()),
+                Gate::Open(Scope::Desktop)
+            )
+    }
+
     pub(in crate::session) fn suppress_shortcuts(&mut self) {
+        self.cancel_corner();
         self.keys.releases.clear();
         self.keys.policy.suppress();
     }
@@ -160,6 +173,7 @@ impl State {
     }
 
     pub(in crate::session) fn cancel_keys(&mut self) {
+        self.cancel_corner();
         self.cancel_recent();
         self.keys.inhibition = Inhibition::None;
         self.keys.requests.clear();
@@ -192,6 +206,7 @@ impl State {
         cancelled: bool,
         terminal: Option<native::Release>,
     ) {
+        self.cancel_corner();
         if (down && cancelled)
             || code.checked_add(8).is_none()
             || !self.keys.policy.accepts(device, code, down)

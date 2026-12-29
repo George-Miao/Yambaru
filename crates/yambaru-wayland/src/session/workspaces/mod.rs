@@ -20,6 +20,7 @@ use yambaru_core::{OutputId, Placement, SavedOutput, Subscription, WindowId, Wor
 
 pub use self::background::Background;
 use self::client::Client;
+pub use self::corners::OverviewCorners;
 pub(super) use self::hud::Hud;
 pub use self::motion::SceneProfile;
 pub(super) use self::motion::Visual;
@@ -37,6 +38,7 @@ mod activation;
 mod app;
 mod background;
 mod client;
+mod corners;
 mod focus;
 mod hud;
 mod indicators;
@@ -97,6 +99,7 @@ pub(super) struct Workspaces {
     appearance: AppearanceRules,
     background: background::Budget,
     rules: PlacementRules,
+    corners: corners::Trigger,
     launches: scratchpad::Launches,
     canvases: BTreeMap<OutputId, super::projected::Canvas>,
     #[cfg(feature = "test-input")]
@@ -172,6 +175,7 @@ impl Workspaces {
             appearance: AppearanceRules::default(),
             background: background::Budget::default(),
             rules: PlacementRules::default(),
+            corners: corners::Trigger::default(),
             launches: scratchpad::Launches::default(),
             canvases: BTreeMap::new(),
             #[cfg(feature = "test-input")]
