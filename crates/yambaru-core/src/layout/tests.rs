@@ -352,6 +352,34 @@ fn retiling_reveals_the_old_column_even_after_panning_away() {
 }
 
 #[test]
+fn simulation_returns_to_float_bounds_and_does_not_replace_a_neighbors_expansion() {
+    let mut state = layout(&[A, B]);
+    let output = rect(0, 0, 800, 560);
+    state.reserved.top = 24;
+    state.placement_mut(B).unwrap().floating = Some(rect(10, 18, 300, 211));
+    let ordinary = state.solve(output).unwrap();
+    for kind in [Expansion::Maximized, Expansion::Fullscreen] {
+        assert!(state.expand(Some((B, kind))));
+        assert!(!state.simulated_fullscreen(B));
+        assert_eq!(state.client_expansion(B), Some(kind));
+        assert!(state.set_simulated_fullscreen(B, true));
+        assert_eq!(state.expansion(), None);
+        assert_eq!(state.client_expansion(B), Some(Expansion::Fullscreen));
+        assert_eq!(state.solve(output).unwrap(), ordinary);
+    }
+    state.expand(Some((A, Expansion::Maximized)));
+    state.set_simulated_fullscreen(B, false);
+    assert_eq!(state.client_expansion(B), None);
+    assert_eq!(state.expansion(), Some((A, Expansion::Maximized)));
+    assert_eq!(
+        slot(&state.solve(output).unwrap(), A).rect,
+        rect(0, 24, 800, 536)
+    );
+    state.expand(None);
+    assert_eq!(state.solve(output).unwrap(), ordinary);
+}
+
+#[test]
 fn constrained_rows_redistribute_and_impossible_minima_clip_without_overlap() {
     let mut state = layout(&[A, B, C]);
     let output = rect(0, 0, 200, 200);

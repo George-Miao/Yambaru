@@ -38,6 +38,7 @@ impl Action {
                 | Self::ToggleFloating
                 | Self::ToggleMaximized
                 | Self::ToggleFullscreen
+                | Self::ToggleSimulatedFullscreen
                 | Self::Minimize
                 | Self::RestoreMinimized
         )

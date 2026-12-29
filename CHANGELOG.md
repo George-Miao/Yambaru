@@ -23,6 +23,7 @@ Changes are grouped by [delivery stage](docs/TODO.md) and use the same item IDs 
 - **S08.1** [Super+G](README.md#desktop-quickstart) fits tiles into a grid on the keyboard workspace. Super+Shift+M shows one tile beneath your floating windows. Super+Left and Super+Right cycle tiles in monocle. Repeat either layout shortcut or use Super+Space to return. Both layouts keep their own order. `yam desktop` and Waybar report `grid` or `monocle` when shown.
 
 - **S08.2** [Super+H](README.md#desktop-quickstart) minimizes the focused window and its shared copies. Super+Shift+H restores the latest one on the current workspace. `yam desktop` marks minimized placements and Waybar shows their count. Reloading cannot remove the last restore shortcut while windows are minimized.
+  [Super+Shift+F](README.md#desktop-quickstart) gives an app fullscreen state inside its tile or float, without hiding other windows or the panel. It can also bring an already fullscreen game back into its window.
 
 ## [S07](docs/TODO.md#s07) - Desktop session
 

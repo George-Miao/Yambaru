@@ -146,6 +146,7 @@ struct Tile {
     // Work-relative request while tiled. Removing the placement retires it.
     last_float: Option<Rect>,
     preset: Preset,
+    simulated_fullscreen: bool,
 }
 
 #[derive(Debug)]
@@ -350,6 +351,7 @@ impl Layout {
             },
             last_float: None,
             preset,
+            simulated_fullscreen: false,
         });
         let index = self
             .strip
@@ -550,20 +552,51 @@ impl Layout {
         true
     }
 
-    /// Current request, retained while its placement is suppressed and
-    /// cleared when the placement is removed.
+    /// Only real expansion changes geometry, excludes neighbors or covers
+    /// panels. It survives suppression but not removal of the placement.
     pub fn expansion(&self) -> Option<(WindowId, Expansion)> {
         self.expansion
     }
 
-    /// Expansion overlays either order without changing its scroll or float
-    /// state.
     pub fn expand(&mut self, request: Option<(WindowId, Expansion)>) -> bool {
-        if request.is_some_and(|(w, _)| !self.tiles.contains_key(&w)) {
-            return false;
+        if let Some((window, _)) = request {
+            let Some(tile) = self.tiles.get_mut(&window) else {
+                return false;
+            };
+            tile.simulated_fullscreen = false;
         }
         self.expansion = request;
         true
+    }
+
+    pub fn simulated_fullscreen(&self, id: WindowId) -> bool {
+        self.tiles
+            .get(&id)
+            .is_some_and(|tile| tile.simulated_fullscreen)
+    }
+
+    /// Keep the client's fullscreen state inside its normal placement. A
+    /// simulation can replace this tile's expansion but not a neighbor's.
+    pub fn set_simulated_fullscreen(&mut self, id: WindowId, enabled: bool) -> bool {
+        let Some(tile) = self.tiles.get_mut(&id) else {
+            return false;
+        };
+        if enabled && self.expansion.is_some_and(|(window, _)| window == id) {
+            self.expansion = None;
+        }
+        tile.simulated_fullscreen = enabled;
+        true
+    }
+
+    /// State to advertise while this placement controls its client. Never
+    /// use this answer to determine display coverage.
+    pub fn client_expansion(&self, id: WindowId) -> Option<Expansion> {
+        if self.simulated_fullscreen(id) {
+            Some(Expansion::Fullscreen)
+        } else {
+            self.expansion
+                .and_then(|(window, kind)| (window == id).then_some(kind))
+        }
     }
 
     /// Move a placement without changing its home or other layout orders.

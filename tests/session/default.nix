@@ -319,6 +319,21 @@ let
     action = "toggle-fullscreen";
     trigger = "press";
   };
+  simulated = {
+    symbol = "f";
+    modifiers = [
+      "super"
+      "ctrl"
+    ];
+    action = "toggle-simulated-fullscreen";
+    cooldown_ms = 175;
+  };
+  shiftedF = simulated // {
+    modifiers = [
+      "super"
+      "shift"
+    ];
+  };
   floating = {
     symbol = "space";
     modifiers = [
@@ -398,6 +413,7 @@ let
   pressActions = [
     maximize
     fullscreen
+    simulated
     floating
     grid
     monocle
@@ -766,6 +782,8 @@ in
         && rejected { keyboard.extra_bindings = [ (grid // { inherit trigger; }) ]; }
         && rejected { keyboard.bindings = [ (monocle // { inherit trigger; }) ]; }
         && rejected { keyboard.extra_bindings = [ (monocle // { inherit trigger; }) ]; }
+        && rejected { keyboard.bindings = [ (simulated // { inherit trigger; }) ]; }
+        && rejected { keyboard.extra_bindings = [ (simulated // { inherit trigger; }) ]; }
       )
       [
         "release"
@@ -872,6 +890,7 @@ in
       assert remapped["keyboard"] == {"bindings": [
           {"code": 33, "modifiers": ["super"], "action": "toggle-maximized", "cooldown_ms": 150},
           {"symbol": "comma", "modifiers": ["super"], "action": "toggle-fullscreen", "trigger": "press"},
+          {"symbol": "f", "modifiers": ["super", "ctrl"], "action": "toggle-simulated-fullscreen", "cooldown_ms": 175},
           {"symbol": "space", "modifiers": ["super", "ctrl"], "action": "toggle-floating", "cooldown_ms": 250},
           {"code": 34, "modifiers": ["super", "ctrl"], "action": "toggle-grid", "cooldown_ms": 100},
           {"code": 50, "modifiers": ["super", "ctrl"], "action": "toggle-monocle", "cooldown_ms": 125},
@@ -969,6 +988,9 @@ in
       for good, bad in (
           ("${remapped}", "${file { keyboard.extra_bindings = pressActions; }}"),
           ("${file { keyboard.bindings = superG; }}", "${file { keyboard.extra_bindings = superG; }}"),
+          ("${file { keyboard.extra_bindings = [ simulated ]; }}", "${
+            file { keyboard.extra_bindings = [ shiftedF ]; }
+          }"),
           ("${commaKey fullscreen "gb"}", "${commaKey fullscreen "fr"}"),
           ("${commaKey shiftedComma "gb"}", "${commaKey shiftedComma "fr"}"),
           ("${spaceKey "ctrl"}", "${spaceKey "shift"}"),

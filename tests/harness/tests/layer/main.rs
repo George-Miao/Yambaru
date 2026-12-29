@@ -32,6 +32,8 @@ const BLUE: [u8; 3] = [0, 0, 255];
 const YELLOW: [u8; 3] = [255, 255, 0];
 const F1: u32 = 59;
 const SUPER: u32 = 125;
+const SHIFT: u32 = 42;
+const F: u32 = 33;
 const O: u32 = 24;
 const ESC: u32 = 1;
 
@@ -526,17 +528,60 @@ fn fullscreen_preserves_exclusive_shell_and_passive_overview_panels() {
                     assert_eq!(pixel(s, 0, 112, 40), BLUE);
                 });
                 menu.keys(&[]);
-                server.input(Key(SUPER, true, 10));
-                server.input(Key(33, true, 11));
-                server.input(Key(33, false, 12));
-                server.input(Key(SUPER, false, 13));
+                toggle_fullscreen(server, 10);
                 resize(&mut app, 480);
                 assert!(!app.client.fullscreen_configured());
                 server.call(|s| assert_eq!(pixel(s, 0, 112, 40), RED));
                 menu.keys(&[]);
+
+                simulated_fullscreen(server, &mut app, output);
             })
         },
     );
+}
+
+fn toggle_fullscreen(server: &Server, time: u32) {
+    server.input(Key(SUPER, true, time));
+    server.input(Key(F, true, time + 1));
+    server.input(Key(F, false, time + 2));
+    server.input(Key(SUPER, false, time + 3));
+}
+
+fn simulated_fullscreen(server: &Server, app: &mut Client, output: u32) {
+    let mut bar = Shell::new(server, Some(output), Layer::Top);
+    panel(&mut bar);
+    bar.show();
+    resize(app, 448);
+    // Discard focus configures from the earlier exclusive keyboard handoff.
+    app.pending.clear();
+
+    server.input(Key(SUPER, true, 14));
+    server.input(Key(SHIFT, true, 15));
+    server.input(Key(F, true, 16));
+    server.input(Key(F, false, 17));
+    server.input(Key(SHIFT, false, 18));
+    server.input(Key(SUPER, false, 19));
+    resize(app, 448);
+    assert!(app.client.fullscreen_configured());
+    assert!(!app.client.maximized());
+    server.call(|s| {
+        assert_eq!(pixel(s, 0, 280, 20), GREEN);
+        assert_eq!(pixel(s, 0, 280, 36), BLUE);
+    });
+    click(server, 280., 20., 20);
+    bar.buttons(&pair(BTN_LEFT, 21));
+    click(server, 280., 36., 23);
+    app.expect(Event::PointerEnter { x: 280., y: 4. });
+    app.left_button(true, 24);
+    app.left_button(false, 25);
+
+    toggle_fullscreen(server, 26);
+    expanded(app, 480);
+    server.call(|s| assert_eq!(pixel(s, 0, 280, 20), BLUE));
+    click(server, 280., 20., 30);
+    app.left_button(true, 31);
+    app.left_button(false, 32);
+    bar.buttons(&[]);
 }
 
 #[test]

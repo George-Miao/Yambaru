@@ -1,21 +1,22 @@
 use yambaru_core::geometry::{Point, Rect, Size};
 use yambaru_wayland::WorkspaceMode;
 
-use self::View::{Fullscreen, Maximized, Normal};
+use self::View::{Fullscreen, Maximized, Normal, Simulated};
 use super::{
-    A, BLUE, BTN_LEFT, Button, Client, Event, GREEN, Key, Motion, RED, SUPER, Server, Surface,
-    click, desktop, editor, keys, pair, pixel, reset, status, tap, window,
+    A, BLUE, BTN_LEFT, Button, Client, Event, GREEN, Key, Motion, RED, SHIFT, SUPER, Server,
+    Surface, click, desktop, editor, keys, pair, pixel, reset, status, tap, window,
 };
 use crate::overview::ESC;
 
-const M: u32 = 50;
-const F: u32 = 33;
+pub(super) const M: u32 = 50;
+pub(super) const F: u32 = 33;
 const O: u32 = 24;
 
 pub(super) enum View {
     Normal(i32, i32),
     Maximized,
     Fullscreen,
+    Simulated(i32, i32),
 }
 
 pub(super) fn accept(app: &mut Client, view: View) {
@@ -25,6 +26,7 @@ pub(super) fn accept(app: &mut Client, view: View) {
         Normal(w, h) => (w, h, GREEN),
         Maximized => (640, 480, GREEN),
         Fullscreen => (640, 480, BLUE),
+        Simulated(w, h) => (w, h, BLUE),
     };
     let Event::Configure { serial, .. } = app.take("view configure", |event| {
         matches!(*event, Event::Configure { width: w, height: h, .. } if (w, h) == (width, height))
@@ -35,7 +37,7 @@ pub(super) fn accept(app: &mut Client, view: View) {
     assert_eq!(app.client.maximized(), matches!(view, Maximized));
     assert_eq!(
         app.client.fullscreen_configured(),
-        matches!(view, Fullscreen)
+        matches!(view, Fullscreen | Simulated(..))
     );
     assert!(app.client.ack_configure());
     let id = app.client.commit_acked(width, height, color).unwrap();
@@ -54,7 +56,7 @@ pub(super) fn steady(app: &Client, focus: Surface) {
     );
 }
 
-fn toggle(server: &Server, app: &mut Client, code: u32, time: u32, view: View) {
+pub(super) fn toggle(server: &Server, app: &mut Client, code: u32, time: u32, view: View) {
     server.input(Key(SUPER, true, time));
     server.input(Key(code, true, time + 1));
     accept(app, view);
@@ -224,30 +226,41 @@ fn inhibition_grabs_and_attached_focus_protect_the_root() {
                 server.input(Key(SUPER, true, time));
                 tap(server, M, time + 1);
                 tap(server, F, time + 3);
-                server.input(Key(SUPER, false, time + 5));
-                keys(app, &[(SUPER, true, time), (SUPER, false, time + 5)]);
-                tap(server, A, time + 6);
-                pair(app, A, time + 6);
+                server.input(Key(SHIFT, true, time + 5));
+                tap(server, F, time + 6);
+                server.input(Key(SHIFT, false, time + 8));
+                server.input(Key(SUPER, false, time + 9));
+                keys(
+                    app,
+                    &[
+                        (SUPER, true, time),
+                        (SHIFT, true, time + 5),
+                        (SHIFT, false, time + 8),
+                        (SUPER, false, time + 9),
+                    ],
+                );
+                tap(server, A, time + 10);
+                pair(app, A, time + 10);
                 steady(app, focus);
             };
             server.input(Button(BTN_LEFT, true, 8));
             app.left_button(true, 8);
             blocked(&mut app, Surface::Toplevel, 9);
-            server.input(Button(BTN_LEFT, false, 17));
-            app.left_button(false, 17);
+            server.input(Button(BTN_LEFT, false, 21));
+            app.left_button(false, 21);
 
             let dialog = app.client.show_dialog(None, false, (80, 80), BLUE).unwrap();
             app.expect(Event::Frame(dialog));
-            click(server, 160., 18);
+            click(server, 160., 22);
             reset(&mut app);
-            blocked(&mut app, Surface::Dialog(dialog), 21);
-            click(server, 60., 29);
+            blocked(&mut app, Surface::Dialog(dialog), 25);
+            click(server, 60., 37);
             reset(&mut app);
             assert_eq!(app.client.keyboard_focus(), Some(Surface::Toplevel));
             app.client.set_modal(dialog).unwrap();
             app.expect(Event::KeyboardFocus(true));
             reset(&mut app);
-            blocked(&mut app, Surface::Dialog(dialog), 32);
+            blocked(&mut app, Surface::Dialog(dialog), 40);
             server.call(|s| {
                 assert_eq!(pixel(s, 0, 160, 240), BLUE);
                 assert_ne!(pixel(s, 0, 540, 240), GREEN);

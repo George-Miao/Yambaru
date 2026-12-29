@@ -411,6 +411,51 @@ fn grabs_and_another_expansion_block_restore_without_consuming_it() {
 }
 
 #[test]
+fn simulated_fullscreen_stays_on_the_controlling_placement_and_expires_on_rejoin() {
+    let (mut scene, peer, home, copy) = shared();
+    let Placement { workspace, window } = copy.placement;
+    assert_eq!(scene.control_mut().keyboard(copy), Transfer::Applied);
+    let before = scene.control().feedback(window);
+    let neighbor = scene.control().view(peer).unwrap();
+    let own = scene.control().view(copy).unwrap();
+    assert!(
+        scene
+            .layout_mut(workspace)
+            .unwrap()
+            .set_simulated_fullscreen(window, true)
+    );
+    scene.solve(head, mapped).unwrap();
+    assert_eq!(scene.control().feedback(window), before);
+    assert_eq!(scene.control().view(copy), Some(own));
+    assert_eq!(scene.control().view(peer), Some(neighbor));
+    assert!(!scene.covered(peer.placement));
+    let advertised = |scene: &Scene| {
+        let owner = scene.control().owner(window).unwrap();
+        scene
+            .layout(owner.placement.workspace)
+            .unwrap()
+            .client_expansion(window)
+    };
+    assert_eq!(advertised(&scene), Some(Expansion::Fullscreen));
+    assert_eq!(scene.control_mut().keyboard(home), Transfer::Applied);
+    assert_eq!(advertised(&scene), None);
+    assert_eq!(scene.control_mut().keyboard(copy), Transfer::Applied);
+    assert_eq!(advertised(&scene), Some(Expansion::Fullscreen));
+
+    assert!(scene.minimize(scene.control().lifetime(copy).unwrap()));
+    scene.solve(head, mapped).unwrap();
+    assert_eq!(scene.restore_minimized(workspace), Some(copy.placement));
+    scene.solve(head, mapped).unwrap();
+    assert_eq!(scene.control_mut().keyboard(copy), Transfer::Applied);
+    assert_eq!(advertised(&scene), Some(Expansion::Fullscreen));
+    scene.desktop_mut().unshare(window, "docs").unwrap();
+    scene.desktop_mut().share(window, "docs").unwrap();
+    scene.solve(head, mapped).unwrap();
+    assert_eq!(scene.control_mut().keyboard(copy), Transfer::Applied);
+    assert_eq!(advertised(&scene), None);
+}
+
+#[test]
 fn minimizing_an_expanded_float_keeps_its_expansion_and_underlying_bounds() {
     let (mut scene, [a, b]) = strip();
     let Placement { workspace, window } = a.placement;

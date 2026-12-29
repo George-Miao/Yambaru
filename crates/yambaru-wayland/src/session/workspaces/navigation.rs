@@ -511,6 +511,18 @@ impl State {
         }
     }
 
+    fn toggle_simulated_fullscreen(&mut self) {
+        let Some(target) = self.shortcut_target() else {
+            return;
+        };
+        let Placement { window, workspace } = target.placement;
+        let lab = self.workspaces.as_mut().unwrap();
+        let layout = lab.scene.layout_mut(workspace).expect("owner workspace");
+        if layout.set_simulated_fullscreen(window, !layout.simulated_fullscreen(window)) {
+            self.navigation_changed();
+        }
+    }
+
     fn toggle_expansion(&mut self, kind: Expansion) {
         if let Some(target) = self.shortcut_target()
             && self
@@ -632,6 +644,7 @@ impl State {
             Shortcut::ToggleFloating => self.toggle_floating(),
             Shortcut::ToggleMaximized => self.toggle_expansion(Expansion::Maximized),
             Shortcut::ToggleFullscreen => self.toggle_expansion(Expansion::Fullscreen),
+            Shortcut::ToggleSimulatedFullscreen => self.toggle_simulated_fullscreen(),
             Shortcut::Minimize => self.minimize_focused(),
             Shortcut::RestoreMinimized => self.restore_minimized(),
             Shortcut::PreviousWorkspace => self.step_workspace(-1),

@@ -76,6 +76,13 @@ exact command and tty, then `kill -TERM PID` with its numeric process ID.
   **Super + F** uses the whole display. Press the same shortcut again to
   restore the window. If you entered fullscreen from maximized, Super + F
   returns to maximized. Super + M has no effect while fullscreen.
+- **Super + Shift + F** (`toggle-simulated-fullscreen`) tells the app it
+  is fullscreen while keeping it inside its tile or float. This also
+  brings a fullscreen game back beside other windows without leaving
+  fullscreen in the game. Panels stay visible. The setting belongs to
+  this workspace's copy. Press it again or exit fullscreen in the app
+  to end simulation. **Super + F** and **Super + M** replace simulation
+  with real fullscreen or maximization.
 - **Super + H** minimizes the focused window, including its dialogs and
   shared copies. **Super + Shift + H** restores the most recently minimized
   window on the keyboard workspace, even when nothing has focus. Its tile
@@ -143,9 +150,9 @@ With [Home Manager](#optional-wayland-login), set
 `wayland.windowManager.yambaru.settings.keyboard.extra_bindings` to a list
 of the same entries. Only the desktop accepts `extra_bindings`, even an
 empty list. The move actions, `toggle-grid`, `toggle-monocle`,
-`toggle-floating`, `toggle-maximized`, `toggle-fullscreen`, `minimize`
-and `restore-minimized` are also desktop-only. They run on press, not on
-release or repeat.
+`toggle-floating`, `toggle-maximized`, `toggle-fullscreen`,
+`toggle-simulated-fullscreen`, `minimize` and `restore-minimized` are
+also desktop-only. They run on press, not on release or repeat.
 
 If you bind `minimize`, keep a reachable `restore-minimized` shortcut in
 every keyboard layout. Without a restore shortcut the desktop ignores

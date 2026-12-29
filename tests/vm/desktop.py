@@ -363,14 +363,20 @@ def window_states(pair, keyboard, epoch, owner):
     head = idle_head(None, focused=True)
     previous = None
     toggle_float = (e.KEY_LEFTSHIFT, e.KEY_SPACE)
+    simulate = (e.KEY_LEFTSHIFT, e.KEY_F)
     for codes, state, label in (
         ((e.KEY_LEFTSHIFT, e.KEY_M), "monocle", "Super+Shift+M selected the active tile"),
         ((e.KEY_SPACE,), "tiled", "Super+Space restored scrolling columns"),
+        (simulate, "simulated-tile", "Super+Shift+F kept fullscreen inside a tile"),
         ((e.KEY_M,), "maximized", "Super+M maximized"),
         ((e.KEY_F,), "fullscreen", "Super+F fullscreen over maximize"),
         ((e.KEY_F,), "maximized", "Super+F restored maximize"),
         ((e.KEY_M,), "tiled", "Super+M restored tile"),
         (toggle_float, "floating", "Super+Shift+Space floated"),
+        (simulate, "simulated-float", "Super+Shift+F kept fullscreen inside a float"),
+        ((e.KEY_F,), "fullscreen", "Super+F fullscreen over float"),
+        (simulate, "simulated-float", "Super+Shift+F contained a fullscreen app"),
+        (simulate, "floating", "Super+Shift+F ended simulated fullscreen"),
         ((e.KEY_F,), "fullscreen", "Super+F fullscreen over float"),
         ((e.KEY_F,), "floating", "Super+F restored float"),
         (toggle_float, "tiled", "Super+Shift+Space retiled"),
@@ -378,15 +384,16 @@ def window_states(pair, keyboard, epoch, owner):
         pair.events.clear()
         chord(keyboard, *codes)
         maximized = state == "maximized"
-        fullscreen = state == "fullscreen"
+        fullscreen = state in ("fullscreen", "simulated-tile", "simulated-float")
         commit = window_frame(pair, maximized, fullscreen)
         if previous:
             assert commit["serial"] != previous["serial"] and commit["id"] > previous["id"]
         previous = commit
-        # No panel in this login: maximize and fullscreen are the same size.
-        single = maximized or fullscreen or state == "monocle"
+        # Only real expansion and monocle remove the other tile.
+        single = state in ("maximized", "fullscreen", "monocle")
         width = head["width"] if single else head["width"] // 2
-        height = head["height"] * 3 // 4 if state == "floating" else head["height"]
+        floating = state in ("floating", "simulated-float")
+        height = head["height"] * 3 // 4 if floating else head["height"]
         assert (commit["width"], commit["height"]) == (width, height), (state, commit)
         shown = idle_head(head["presented_frame"], focused=True)
         assert shown["generation"] == head["generation"] and shown["workspace"] == head["workspace"]
@@ -399,7 +406,7 @@ def window_states(pair, keyboard, epoch, owner):
             _, colors = capture(keyboard, e.KEY_LEFTCTRL, (width, height))
             assert colors == ((0, 0), (0, 0), (0, 0)), colors
             print("desktop: focused screenshot matched the floating client")
-        if fullscreen:
+        if state == "fullscreen":
             # Neither press may leave fullscreen or change the restore target.
             chord(keyboard, e.KEY_M)
             chord(keyboard, *toggle_float)

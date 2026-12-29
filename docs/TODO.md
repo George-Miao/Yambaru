@@ -4,7 +4,7 @@ Use the [delivery map](#delivery-map) to find a stage. Each checklist has expand
 
 See [AGENTS.md](../AGENTS.md) for ownership and review, and the README for the [target demo](../README.md#target-demo), [runtime contracts](../README.md#architecture) and [test fixtures](../README.md#test-pipeline).
 
-**In progress: S08.2.** Let a game or presentation receive fullscreen state while staying in its tile or float. Keep panels, input and neighboring windows where they are. Gate B remains open for physical qualification.
+**In progress: S08.2.** Keep a chosen window above its workspace, including over fullscreen, without letting it cover privileged shell controls or the lock screen. Gate B remains open for physical qualification.
 
 ## Delivery map
 
@@ -450,7 +450,9 @@ The picker waits for its prompt to appear and keeps input away from apps until t
 
 **S08.2** [Super+H and Super+Shift+H](../README.md#desktop-quickstart) minimize a family across all shared views and restore the latest eligible window on the keyboard workspace. Client checks covered focusless restore, fullscreen, dialogs, shared displays, denied background requests, grabs and a profile without a restore chord. A rejected Vulkan frame did not return the keyboard to the window. `yam desktop` and Waybar distinguish minimized and offscreen windows.
 
-`yambaru-session` checked the generated shortcuts. `yambaru-desktop-vm` restored the same foot window after a rejected keymap replacement, replug and VT return. The replacement succeeded after restore. Both that guest and `yambaru-navigation-vm` checked the cancelled and successful swipe against the current workspace generation and switch count. `yambaru-session-vm` also passed. Simulated fullscreen, sticky windows, always-on-top and scratchpads remain open.
+`yambaru-session` checked the generated shortcuts. `yambaru-desktop-vm` restored the same foot window after a rejected keymap replacement, replug and VT return. The replacement succeeded after restore. Both that guest and `yambaru-navigation-vm` checked the cancelled and successful swipe against the current workspace generation and switch count. `yambaru-session-vm` also passed.
+
+**S08.2** [Super+Shift+F](../README.md#desktop-quickstart) keeps an app fullscreen inside its tile or float. Headless clients checked repeated fullscreen requests, maximize, exit, input to a neighbor and unchanged panel pixels and clicks. Switching control to a shared copy did not carry the fullscreen state across displays. `yambaru-session` checked key conflicts. `yambaru-desktop-vm` matched presented client frames to the original tile and floating bounds, including a return from actual fullscreen. Sticky windows, always-on-top and scratchpads remain open.
 
 ## S09
 

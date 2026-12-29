@@ -274,6 +274,22 @@ impl Workspaces {
         {
             return;
         }
+        // The client can leave simulated fullscreen, but repeating its
+        // fullscreen request cannot take over the whole output. respond()
+        // still guarantees a configure for every accepted or denied request.
+        if self
+            .scene
+            .layout(workspace)
+            .is_some_and(|l| l.simulated_fullscreen(window))
+        {
+            if kind == Expansion::Fullscreen && !set {
+                self.scene
+                    .layout_mut(workspace)
+                    .unwrap()
+                    .set_simulated_fullscreen(window, false);
+            }
+            return;
+        }
         self.set_expansion(owner.placement, kind, set);
     }
 
@@ -531,10 +547,11 @@ impl Workspaces {
         for client in self.clients.values_mut() {
             let expansion = match client.role {
                 Role::Attached(..) => None,
-                Role::Member(window, _) => control
-                    .owner(window)
-                    .and_then(|owner| self.scene.layout(owner.placement.workspace)?.expansion())
-                    .and_then(|(id, kind)| (id == window).then_some(kind)),
+                Role::Member(window, _) => control.owner(window).and_then(|owner| {
+                    self.scene
+                        .layout(owner.placement.workspace)?
+                        .client_expansion(window)
+                }),
             };
             top(&client.window).with_pending_state(|state| {
                 for (kind, bit) in [
