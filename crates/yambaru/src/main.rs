@@ -94,6 +94,10 @@ struct Args {
 }
 
 fn main() -> ExitCode {
+    #[cfg(target_arch = "x86_64")]
+    if let Some(status) = yambaru_render::CopyJob::init_reader() {
+        return status;
+    }
     let args = Args::parse();
     if let Some(path) = args.check_config.as_deref() {
         if let Err(error) = native::check(path) {

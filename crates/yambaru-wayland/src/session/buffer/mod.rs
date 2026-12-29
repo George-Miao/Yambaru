@@ -20,7 +20,7 @@ use std::io;
 use std::os::fd::OwnedFd;
 use std::rc::Rc;
 use std::task::{Context, Poll};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 pub(super) use dmabuf::shm_formats;
 pub(super) use geometry::{
@@ -507,6 +507,9 @@ impl Buffers {
                 return Poll::Ready(Ok(()));
             }
         }
+        if gpu.renderer.poll_copy_release(cx).is_ready() {
+            return Poll::Ready(Ok(()));
+        }
         let mut ready = Poll::Pending;
         for (&root, batch) in &gpu.batches {
             batch.visit(root, |content| {
@@ -536,6 +539,8 @@ impl Buffers {
                 info.done();
             }
         }
+        // A failed read can finish reaping after its worker has returned.
+        gpu.renderer.retire_copies();
         for index in (0..gpu.jobs.len()).rev() {
             if gpu.jobs[index].finished() {
                 gpu.jobs.swap_remove(index).finish(&gpu.renderer)?;
@@ -593,7 +598,21 @@ impl Buffers {
         let mut result = Ok(());
         while let Some(job) = gpu.jobs.last() {
             poll_fn(|cx| job.poll_ready(cx)).await;
+            gpu.renderer.retire_copies();
             result = result.and(gpu.jobs.pop().unwrap().finish(&gpu.renderer));
+        }
+        if gpu.renderer.retire_copies() != 0 {
+            // A stalled exporter must not prevent terminal shutdown. On a
+            // timeout, renderer teardown leaves any outstanding lease pinned.
+            let retired = poll_fn(|cx| {
+                while gpu.renderer.retire_copies() != 0 {
+                    std::task::ready!(gpu.renderer.poll_copy_release(cx));
+                }
+                Poll::Ready(())
+            });
+            compio::time::timeout(Duration::from_secs(1), retired)
+                .await
+                .map_err(|_| io::ErrorKind::TimedOut)?;
         }
         result.and(gpu.releases.check())
     }

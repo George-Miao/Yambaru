@@ -11,6 +11,7 @@ half = "2.7"
 libc.workspace = true
 memmap2.workspace = true
 naga.workspace = true
+rustix = { workspace = true, features = ["event", "fs", "net", "process"] }
 yambaru-color.workspace = true
 
 [build-dependencies]

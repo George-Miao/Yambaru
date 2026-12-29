@@ -2235,6 +2235,7 @@ dependencies = [
  "libc",
  "memmap2",
  "naga",
+ "rustix",
  "yambaru-color",
 ]
 

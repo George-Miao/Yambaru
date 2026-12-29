@@ -261,8 +261,8 @@ impl Content {
                 None => Storage::Failed,
             }
         } else {
-            // The renderer pins this exact Read until run() actually ends,
-            // even if the surface disappears before its worker completes.
+            // Keep this exact Read until the last reader finishes, even if
+            // the surface or worker has already disappeared.
             match renderer.copy_dmabuf(self.layout, LINEAR, &read) {
                 Ok(copy) => {
                     jobs.push(Job {
@@ -324,7 +324,6 @@ impl Job {
     }
 
     pub fn finish(self, renderer: &Renderer) -> io::Result<()> {
-        renderer.retire_copies();
         let pixels = self.result.into_inner().unwrap()?;
         let Some(content) = self.target.upgrade() else {
             return Ok(());

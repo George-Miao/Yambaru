@@ -1,10 +1,66 @@
 use std::fs::File;
 use std::io;
-use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd};
 
 use memmap2::{Mmap, MmapOptions, MmapRaw};
 
+use super::client::Source;
 use crate::Layout;
+
+#[cfg(target_arch = "x86_64")]
+pub(super) mod stream;
+
+#[derive(Debug)]
+pub(super) struct Target {
+    #[cfg(target_arch = "x86_64")]
+    pub slot: Option<stream::Slot>,
+}
+
+#[derive(Debug)]
+pub(super) enum Data {
+    Sealed(Mmap),
+    #[cfg(target_arch = "x86_64")]
+    Streaming(stream::Slot),
+}
+
+impl Data {
+    pub fn bytes(&self) -> &[u8] {
+        match self {
+            Self::Sealed(map) => map,
+            #[cfg(target_arch = "x86_64")]
+            Self::Streaming(slot) => slot.bytes(),
+        }
+    }
+}
+
+impl Target {
+    pub fn copy(self, source: Source, layout: Layout, extent: usize) -> io::Result<Data> {
+        #[cfg(target_arch = "x86_64")]
+        let source = if let Some(mut slot) = self.slot
+            && let Some(reader) = slot.prepare()?
+        {
+            sync(source.fd.as_fd(), READ)?;
+            let (source, completed) = slot.transfer(reader, source, layout)?;
+            sync(source.fd.as_fd(), READ | END)?;
+            if let Some(pixels) = completed {
+                return Ok(Data::Streaming(pixels));
+            }
+            source
+        } else {
+            source
+        };
+        copy(source.fd.as_fd(), layout, extent).map(Data::Sealed)
+    }
+}
+
+fn access<T>(fd: BorrowedFd<'_>, read: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
+    sync(fd, READ)?;
+    let result = read();
+    let end = sync(fd, READ | END);
+    let value = result?;
+    end?;
+    Ok(value)
+}
 
 // linux/dma-buf.h: a read acquires cache coherency, not exclusive access.
 const READ: u64 = 1;
@@ -41,14 +97,10 @@ fn staging() -> io::Result<File> {
     Ok(unsafe { File::from_raw_fd(raw) })
 }
 
-pub(super) fn copy(fd: BorrowedFd<'_>, layout: Layout, extent: usize) -> io::Result<Mmap> {
+fn copy(fd: BorrowedFd<'_>, layout: Layout, extent: usize) -> io::Result<Mmap> {
     let source = map(fd, extent)?;
     let stage = staging()?;
-    sync(fd, READ)?;
-    let result = rows(&source, layout, &stage);
-    let end = sync(fd, READ | END);
-    result?;
-    end?;
+    access(fd, || rows(&source, layout, &stage))?;
 
     let seals = libc::F_SEAL_GROW | libc::F_SEAL_SHRINK | libc::F_SEAL_WRITE | libc::F_SEAL_SEAL;
     // SAFETY: F_ADD_SEALS takes a bitmask and the private descriptor is live.
@@ -105,8 +157,6 @@ fn rows(source: &MmapRaw, layout: Layout, stage: &File) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use std::os::fd::AsFd;
-
     use super::*;
     use crate::Format;
 

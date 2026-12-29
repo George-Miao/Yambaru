@@ -1,10 +1,9 @@
 use std::cell::RefCell;
 use std::io;
-use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
-use std::sync::Arc;
+use std::os::fd::{BorrowedFd, OwnedFd};
 use std::sync::atomic::{AtomicU8, Ordering};
-
-use memmap2::Mmap;
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll, Waker};
 
 use super::{Allocation, Imports, snapshot};
 use crate::lease::{Commit, Read};
@@ -12,24 +11,60 @@ use crate::{Error, Layout, Renderer};
 
 // Bound the whole exporter allocation (cache sync can touch all of it),
 // concurrent descriptors and the aggregate amount of staging memory.
-const MAX_BUFFER: u64 = 128 << 20;
+pub(super) const MAX_BUFFER: u64 = 128 << 20;
 const MAX_PENDING: usize = 32;
 const MAX_BYTES: u64 = 256 << 20;
 
 const QUEUED: u8 = 0;
 const RUNNING: u8 = 1;
-const DONE: u8 = 2;
+const REAPING: u8 = 2;
+const DONE: u8 = 3;
+
+// The normal worker wakes its own join handle. Only a failed exchange
+// handed to the reaper can outlive that wakeup.
+#[derive(Debug, Default)]
+struct Status {
+    phase: AtomicU8,
+    waiter: Mutex<Option<Waker>>,
+}
+
+impl Status {
+    fn poll(&self, cx: &mut Context<'_>) -> Poll<()> {
+        match self.phase.load(Ordering::Acquire) {
+            DONE => Poll::Ready(()),
+            REAPING => {
+                let mut waiter = self.waiter.lock().unwrap();
+                if self.phase.load(Ordering::Acquire) == DONE {
+                    return Poll::Ready(());
+                }
+                if !waiter.as_ref().is_some_and(|w| w.will_wake(cx.waker())) {
+                    *waiter = Some(cx.waker().clone());
+                }
+                Poll::Pending
+            }
+            _ => Poll::Pending,
+        }
+    }
+}
 
 /// One acquired client plane. Pass to a bounded blocking task, not the
 /// Vulkan thread. Dropping the unstarted job cancels it without a read.
 #[derive(Debug)]
 #[must_use]
 pub struct CopyJob {
-    fd: OwnedFd,
+    source: Source,
     layout: Layout,
     extent: usize,
+    target: snapshot::Target,
     commit: Commit,
-    state: Arc<AtomicU8>,
+}
+
+// Moves with the actual reader, including off-thread cleanup of a failed
+// transfer. Only the compositor can retire the corresponding release fence.
+#[derive(Debug)]
+pub(super) struct Source {
+    pub fd: OwnedFd,
+    state: Arc<Status>,
 }
 
 /// Fully detached, tightly packed RGB. Check the commit against the current
@@ -38,7 +73,7 @@ pub struct CopyJob {
 pub struct Pixels {
     commit: Commit,
     layout: Layout,
-    bytes: Mmap,
+    bytes: snapshot::Data,
 }
 
 impl Pixels {
@@ -51,7 +86,7 @@ impl Pixels {
     }
 
     pub fn bytes(&self) -> &[u8] {
-        &self.bytes
+        self.bytes.bytes()
     }
 }
 
@@ -59,10 +94,12 @@ impl CopyJob {
     /// Cache synchronization may wait for a producer even after the commit's
     /// original acquire fence signals. This method never touches Vulkan.
     pub fn run(self) -> Result<Pixels, Error> {
-        self.state
+        self.source
+            .state
+            .phase
             .compare_exchange(QUEUED, RUNNING, Ordering::AcqRel, Ordering::Acquire)
             .map_err(|_| io::Error::from(io::ErrorKind::Interrupted))?;
-        let bytes = snapshot::copy(self.fd.as_fd(), self.layout, self.extent)?;
+        let bytes = self.target.copy(self.source, self.layout, self.extent)?;
         Ok(Pixels {
             commit: self.commit,
             layout: Layout {
@@ -75,9 +112,33 @@ impl CopyJob {
     }
 }
 
-impl Drop for CopyJob {
+impl Source {
+    pub fn new(fd: OwnedFd) -> Self {
+        Self {
+            fd,
+            state: Arc::default(),
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    pub fn defer(&self) {
+        let _ = self.state.phase.compare_exchange(
+            RUNNING,
+            REAPING,
+            Ordering::Release,
+            Ordering::Relaxed,
+        );
+    }
+}
+
+impl Drop for Source {
     fn drop(&mut self) {
-        self.state.store(DONE, Ordering::Release);
+        if self.state.phase.swap(DONE, Ordering::Release) == REAPING {
+            let waiter = self.state.waiter.lock().unwrap().take();
+            if let Some(waker) = waiter {
+                waker.wake();
+            }
+        }
     }
 }
 
@@ -88,14 +149,17 @@ struct Pending {
     allocation: Allocation,
     bytes: u64,
     read: Read,
-    state: Arc<AtomicU8>,
+    state: Arc<Status>,
 }
 
 impl Pending {
     // An outstanding kernel read cannot be canceled. Return its release
     // obligation to the owner instead of signaling the producer.
     fn cancel(self) -> Result<(), Read> {
-        if self.state.swap(DONE, Ordering::AcqRel) == RUNNING {
+        if matches!(
+            self.state.phase.swap(DONE, Ordering::AcqRel),
+            RUNNING | REAPING
+        ) {
             return Err(self.read);
         }
         Ok(())
@@ -103,17 +167,24 @@ impl Pending {
 }
 
 #[derive(Default)]
-pub(crate) struct Copies(RefCell<Vec<Pending>>);
+pub(crate) struct Copies {
+    pending: RefCell<Vec<Pending>>,
+    #[cfg(target_arch = "x86_64")]
+    readers: snapshot::stream::Pool,
+}
 
 impl Copies {
     pub(super) fn contains(&self, allocation: Allocation) -> bool {
-        self.0.borrow().iter().any(|p| p.allocation == allocation)
+        self.pending
+            .borrow()
+            .iter()
+            .any(|p| p.allocation == allocation)
     }
 }
 
 impl Drop for Copies {
     fn drop(&mut self) {
-        for pending in self.0.get_mut().drain(..) {
+        for pending in self.pending.get_mut().drain(..) {
             // Terminal teardown without a successful async drain. Cancel
             // queued jobs before releasing. Never block on the exporter or
             // signal reuse while an orphaned worker could still be reading.
@@ -179,26 +250,40 @@ impl Renderer {
         if imports.live.borrow().contains(&allocation) || self.copies.contains(allocation) {
             return Err(Error::Busy);
         }
-        let mut pending = self.copies.0.borrow_mut();
+        let mut pending = self.copies.pending.borrow_mut();
         if pending.len() == MAX_PENDING
             || pending.iter().map(|p| p.bytes).sum::<u64>() + bytes > MAX_BYTES
         {
             return Err(Error::Busy);
         }
         let job = CopyJob {
-            fd: fd.try_clone_to_owned()?,
+            source: Source::new(fd.try_clone_to_owned()?),
             layout,
             extent: bytes as usize,
+            target: snapshot::Target {
+                #[cfg(target_arch = "x86_64")]
+                slot: self.copies.readers.reserve(layout),
+            },
             commit: read.commit(),
-            state: Arc::new(AtomicU8::new(QUEUED)),
         };
         pending.push(Pending {
             allocation,
             bytes,
             read: read.clone(),
-            state: Arc::clone(&job.state),
+            state: Arc::clone(&job.source.state),
         });
         Ok(job)
+    }
+
+    /// Also watch for read completions that outlive a failed copy task.
+    /// Poll alongside the worker handles, then call `retire_copies` on wake.
+    pub fn poll_copy_release(&self, cx: &mut Context<'_>) -> Poll<()> {
+        for read in self.copies.pending.borrow().iter() {
+            if read.state.poll(cx).is_ready() {
+                return Poll::Ready(());
+            }
+        }
+        Poll::Pending
     }
 
     /// Release completed and canceled reads on the session thread. Call
@@ -206,10 +291,10 @@ impl Renderer {
     /// asynchronously before shutdown. Returns the number still pending.
     pub fn retire_copies(&self) -> usize {
         loop {
-            let mut pending = self.copies.0.borrow_mut();
+            let mut pending = self.copies.pending.borrow_mut();
             let Some(index) = pending
                 .iter()
-                .position(|p| p.state.load(Ordering::Acquire) == DONE)
+                .position(|p| p.state.phase.load(Ordering::Acquire) == DONE)
             else {
                 return pending.len();
             };
@@ -229,6 +314,32 @@ mod tests {
     use super::*;
     use crate::lease::Lease;
 
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn late_reaper_wakes_an_idle_session_only_when_the_source_is_released() {
+        use std::sync::atomic::AtomicBool;
+        use std::task::Wake;
+
+        struct Observer(AtomicBool);
+        impl Wake for Observer {
+            fn wake(self: Arc<Self>) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+        let source = Source::new(std::fs::File::open("/dev/null").unwrap().into());
+        let state = source.state.clone();
+        state.phase.store(RUNNING, Ordering::Release);
+        source.defer();
+        let observer = Arc::new(Observer(AtomicBool::new(false)));
+        let waker = Waker::from(observer.clone());
+        let mut cx = Context::from_waker(&waker);
+        assert!(state.poll(&mut cx).is_pending());
+        assert!(!observer.0.load(Ordering::Acquire));
+        std::thread::spawn(move || drop(source)).join().unwrap();
+        assert!(observer.0.load(Ordering::Acquire));
+        assert!(state.poll(&mut cx).is_ready());
+    }
+
     #[test]
     fn cancellation_returns_an_active_read_instead_of_signaling_reuse() {
         let commit = Commit {
@@ -247,7 +358,10 @@ mod tests {
             allocation: Allocation(1, 2),
             bytes: 4096,
             read: lease.read(commit).unwrap(),
-            state: Arc::new(AtomicU8::new(RUNNING)),
+            state: Arc::new(Status {
+                phase: AtomicU8::new(RUNNING),
+                ..Status::default()
+            }),
         };
         drop(lease);
         let active = pending.cancel().unwrap_err();
