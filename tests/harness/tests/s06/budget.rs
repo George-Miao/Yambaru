@@ -28,8 +28,8 @@ fn configure(server: &Server, background: Option<Background>) {
                     ..Style::default()
                 },
             },
-            hook: None,
             background,
+            ..WindowConfig::default()
         });
         s.configure_scene(GraphicsConfig::default(), windows)
             .unwrap();

@@ -743,6 +743,40 @@ and protected IDs](#output-color-and-protected-windows) unchanged in the
 lab. A rejected reload keeps the previous shader, style and input settings
 together.
 
+#### Application appearance
+
+On the SDR desktop or in the window scene lab, override the look of a
+particular app without changing its [initial placement](#initial-window-placement):
+
+```toml
+version = 1
+
+[scene.window]
+radius = 12
+ring = 2
+
+[[scene.window.rules]]
+app_id = "org.example.Terminal"
+radius = 0
+opacity = 238
+```
+
+The terminal keeps the two-pixel ring. Each rule inherits unspecified
+fields from `[scene.window]`. Set at least one of `radius`, `ring`, `shadow`,
+`opacity`, `inactive_dim`, `preview_dim`, `backdrop_dim` or `shadow_alpha`
+using the same ranges as above. Motion, hooks and callback limits are
+separate settings. Home Manager accepts the same list under
+`wayland.windowManager.yambaru.settings.scene.window.rules`.
+
+Use up to 64 distinct, case-sensitive app IDs (1 to 255 UTF-8 bytes, no
+control characters or surrounding whitespace). These IDs come from the
+client, not a trusted identity service. A new ID takes effect when its
+window commit applies. [Reloading](#reload-desktop-settings) updates open
+windows and their previews without moving or refocusing them. Pointer input
+follows the displayed corners. A later list replaces an included list;
+`rules = []` under `[scene.window]` clears it. Invalid rules reject the
+entire update.
+
 #### Hidden window callbacks
 
 By default hidden windows get no background frame callbacks. To let a game

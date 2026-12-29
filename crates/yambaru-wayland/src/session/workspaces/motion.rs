@@ -14,7 +14,7 @@ use yambaru_core::scene::Output;
 
 use super::super::projected::{self, Snapshot};
 use super::super::scene::Layer;
-use super::{Session, State, Workspaces, invalid};
+use super::{AppearanceRules, Session, State, Workspaces, invalid};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct SceneProfile {
@@ -34,14 +34,15 @@ impl SceneProfile {
 }
 
 impl Session {
-    /// Enable or retarget the opt-in workspace scene. This never promotes an
-    /// ordinary session to a workspace, or installs a window shader.
+    /// Install a global profile without per-app overrides. This never promotes
+    /// an ordinary session to a workspace, or installs a window shader.
     pub fn set_workspace_scene(&mut self, profile: SceneProfile) -> io::Result<()> {
         if self.state.workspaces.is_none() {
             return Err(invalid("not a workspace session"));
         }
         profile.validate()?;
-        self.state.install_workspace_scene(Some(profile));
+        self.state
+            .install_workspace_scene(Some(profile), AppearanceRules::default());
         Ok(())
     }
 
@@ -90,9 +91,18 @@ impl Session {
 }
 
 impl State {
-    pub(in crate::session) fn install_workspace_scene(&mut self, profile: Option<SceneProfile>) {
+    pub(in crate::session) fn install_workspace_scene(
+        &mut self,
+        profile: Option<SceneProfile>,
+        appearance: AppearanceRules,
+    ) {
         let lab = self.workspaces.as_mut().expect("workspace session");
-        if lab.profile == profile {
+        if lab.appearance != appearance {
+            for client in lab.clients.values_mut() {
+                client.style = appearance.matched(&client.window);
+            }
+            lab.appearance = appearance;
+        } else if lab.profile == profile {
             return;
         }
         lab.profile = profile;
@@ -179,6 +189,7 @@ pub(in crate::session) struct Visual {
     pub lifetime: Lifetime,
     pub fit: Fit,
     pub role: Role,
+    pub style: Style,
     pub sample: Sample,
     pub closing: bool,
     motion: Motion,
@@ -192,7 +203,7 @@ pub(super) struct Picture {
     pub(super) visuals: Vec<Visual>,
     pub(super) damage: Vec<PixelRect>,
     pub(super) snapshots: Vec<(Target, Snapshot)>,
-    style: Option<Style>,
+    styled: bool,
     transient: Vec<PixelRect>,
     // Passive poses never confer input authority. They supply only the
     // starting position when a direct manipulation settles or rolls back.
@@ -200,10 +211,10 @@ pub(super) struct Picture {
 }
 
 impl Picture {
-    pub(super) fn new(at: Duration, profile: Option<SceneProfile>) -> Self {
+    pub(super) fn new(at: Duration, styled: bool) -> Self {
         Self {
             at,
-            style: profile.map(|p| p.style),
+            styled,
             ..Self::default()
         }
     }
@@ -213,7 +224,7 @@ impl Picture {
     }
 
     pub(super) fn track(&mut self, target: Target, slot: Rect) {
-        if self.style.is_some() {
+        if self.styled {
             self.tracked.push((target, slot));
         }
     }
@@ -285,7 +296,7 @@ impl Picture {
                 exit.commit.geometry,
                 exit.sample.slot,
                 head.area,
-                profile.style.radius.into(),
+                exit.style.radius.into(),
             ) else {
                 continue;
             };
@@ -320,6 +331,7 @@ impl Picture {
                 target: v.target,
                 fit: v.fit,
                 role: v.role,
+                style: v.style,
                 opacity: v.sample.opacity,
                 snapshot,
             });
@@ -329,9 +341,9 @@ impl Picture {
     }
 
     pub(super) fn measure(&mut self, prior: Option<&Self>, head: Output, layers: &[Layer]) {
-        let Some(style) = self.style else {
+        if !self.styled {
             return;
-        };
+        }
         let area = head.area;
         let full = PixelRect {
             left: 0,
@@ -373,14 +385,15 @@ impl Picture {
                 })
                 .nth(1)
                 .is_some()
-                && let Some(bounds) = visual
-                    .fit
-                    .damage(area, head.scale, Some(style.shadow.into()))
+                && let Some(bounds) =
+                    visual
+                        .fit
+                        .damage(area, head.scale, Some(visual.style.shadow.into()))
             {
                 self.transient.push(bounds);
             }
         }
-        let Some(prev) = prior.filter(|p| p.style.is_some()) else {
+        let Some(prev) = prior.filter(|p| p.styled) else {
             self.damage.push(full);
             return;
         };
@@ -391,23 +404,19 @@ impl Picture {
             (&self.visuals, &prev.visuals),
         ] {
             for (index, v) in p.iter().enumerate() {
-                let changed = prev.style != self.style
-                    || !other.get(index).is_some_and(|w| {
-                        v.lifetime == w.lifetime
-                            && v.commit == w.commit
-                            && v.fit == w.fit
-                            && v.role == w.role
-                            && v.sample.opacity == w.sample.opacity
-                            && v.closing == w.closing
-                            && !v.sample.active
-                            && !w.sample.active
-                    });
+                let changed = !other.get(index).is_some_and(|w| {
+                    v.lifetime == w.lifetime
+                        && v.style == w.style
+                        && v.commit == w.commit
+                        && v.fit == w.fit
+                        && v.role == w.role
+                        && v.sample.opacity == w.sample.opacity
+                        && v.closing == w.closing
+                        && !v.sample.active
+                        && !w.sample.active
+                });
                 if changed
-                    && let Some(rect) = v.fit.damage(
-                        area,
-                        head.scale,
-                        Some(u32::from(style.shadow.max(prev.style.unwrap().shadow))),
-                    )
+                    && let Some(rect) = v.fit.damage(area, head.scale, Some(v.style.shadow.into()))
                     && !self.damage.contains(&rect)
                 {
                     self.damage.push(rect);
@@ -425,12 +434,13 @@ pub(super) struct Pose {
 }
 
 impl Pose {
-    pub(super) fn visual(self, fit: Fit, commit: Commit, role: Role) -> Visual {
+    pub(super) fn visual(self, fit: Fit, commit: Commit, role: Role, style: Style) -> Visual {
         Visual {
             target: self.lifetime.target(),
             lifetime: self.lifetime,
             fit,
             role,
+            style,
             sample: self.sample,
             closing: false,
             motion: self.motion,

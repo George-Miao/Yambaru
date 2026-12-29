@@ -64,7 +64,6 @@ impl View {
         self,
         dst: &mut Plane<&mut [Light]>,
         visual: &Visual,
-        style: Style,
         image: &Snapshot,
         viewport: [f32; 4],
     ) {
@@ -74,7 +73,7 @@ impl View {
         };
         let bounds = self.bounds(fit);
         let [l, t, r, b] = bounds;
-        let shade = Shade::new(style, visual.role, visual.opacity);
+        let shade = Shade::new(visual.style, visual.role, visual.opacity);
         if shade.opacity == 0. || r <= l || b <= t {
             return;
         }

@@ -55,12 +55,11 @@ fn exercise(test: impl AsyncFnOnce(&mut Session)) {
             .configure_scene(
                 GraphicsConfig::default(),
                 Some(WindowConfig {
-                    background: Default::default(),
                     profile: SceneProfile {
                         timing: Timing::new(0, 200, 200, 0, 0).unwrap(),
                         style: Default::default(),
                     },
-                    hook: None,
+                    ..WindowConfig::default()
                 }),
             )
             .unwrap();

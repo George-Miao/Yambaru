@@ -6,7 +6,7 @@ use yambaru_core::geometry::Scale;
 use yambaru_kms::SignalPolicy;
 use yambaru_render::effects::{Program, WindowProgram};
 
-use super::{Background, SceneProfile, Session, State};
+use super::{AppearanceRules, Background, SceneProfile, Session, State};
 
 /// Display policy is selected once per connector generation, never per window.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -67,9 +67,10 @@ impl GraphicsConfig {
 }
 
 /// The hook is compiled off the session thread, alongside the panel program.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct WindowConfig {
     pub profile: SceneProfile,
+    pub appearance: AppearanceRules,
     pub hook: Option<WindowProgram>,
     pub background: Background,
 }
@@ -191,11 +192,17 @@ impl Session {
         if let Windows::Replace(next) = windows
             && self.state.workspaces.is_some()
         {
-            self.state
-                .install_workspace_scene(next.as_ref().map(|config| config.profile));
-            let (hook, background) = next
-                .map(|config| (config.hook, config.background))
+            let (profile, appearance, hook, background) = next
+                .map(|config| {
+                    (
+                        Some(config.profile),
+                        config.appearance,
+                        config.hook,
+                        config.background,
+                    )
+                })
                 .unwrap_or_default();
+            self.state.install_workspace_scene(profile, appearance);
             self.state.window_hook = hook;
             self.state.install_background(background);
         }

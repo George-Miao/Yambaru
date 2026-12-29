@@ -37,13 +37,13 @@ pub(in crate::session) struct Visual {
     pub target: Target,
     pub fit: Fit,
     pub role: Role,
+    pub style: Style,
     pub opacity: f32,
     pub snapshot: Option<Snapshot>,
 }
 
 pub(in crate::session) struct Scene<'a> {
     pub visuals: &'a [Visual],
-    pub style: Style,
     pub damage: &'a [PixelRect],
     pub backdrop: &'a mut [Option<Sample>],
     pub cast: Option<&'a mut Draft>,
@@ -258,14 +258,7 @@ impl Canvas {
             remaining: 32 * 1024 * 1024,
             monitor: scene.cast.and_then(|draft| Monitor::new(draft, full)),
         };
-        painter.render(
-            layers,
-            scene.visuals,
-            scene.style,
-            &[],
-            &mut repaint,
-            Some(&mut cache),
-        )?;
+        painter.render(layers, scene.visuals, &[], &mut repaint, Some(&mut cache))?;
         if let Some(mut monitor) = cache.monitor {
             monitor.pixels.store(&mut monitor.draft.image);
         }
@@ -373,7 +366,6 @@ impl<'a> Painter<'a> {
         &mut self,
         layers: &mut Vec<Layer>,
         visuals: &[Visual],
-        style: Style,
         workspaces: &[(WorkspaceId, Fit)],
         repaint: &mut Repaint,
         mut cache: Option<&mut Cache<'_>>,
@@ -403,7 +395,7 @@ impl<'a> Painter<'a> {
                     super::viewport(visual.fit, self.view.origin, self.view.scale, outer);
                 if let Some(copy) = &visual.snapshot {
                     for mut dst in repaint.planes() {
-                        view.paint(&mut dst, visual, style, copy, viewport);
+                        view.paint(&mut dst, visual, copy, viewport);
                     }
                     continue;
                 }
@@ -427,11 +419,11 @@ impl<'a> Painter<'a> {
                 {
                     monitor.mask(body);
                 }
-                if visual.opacity == 0. || style.opacity == 0 {
+                if visual.opacity == 0. || visual.style.opacity == 0 {
                     body.fill_with(|| None);
                 } else if let Some(copy) = self.body(visual, view, body, cache.as_deref_mut())? {
                     for mut dst in repaint.planes() {
-                        view.paint(&mut dst, visual, style, &copy, viewport);
+                        view.paint(&mut dst, visual, &copy, viewport);
                     }
                     if let Some(monitor) = cache
                         .as_deref_mut()
@@ -439,7 +431,7 @@ impl<'a> Painter<'a> {
                         && monitor.draft.allowed.contains(&visual.target)
                     {
                         for mut dst in monitor.pixels.planes() {
-                            view.paint(&mut dst, visual, style, &copy, viewport);
+                            view.paint(&mut dst, visual, &copy, viewport);
                         }
                     }
                 }
@@ -627,26 +619,33 @@ pub(super) fn pass(
     pass: Pass<'_>,
 ) -> io::Result<()> {
     let mut temporary = None;
-    let (style, fits, fills, scratch, ghost) = match pass {
-        Pass::Workspace(fits, fills, Some(style), backdrop, None) => {
-            (style, fits, Some((fills, backdrop)), &mut temporary, false)
+    let (fits, fills, scratch, ghost) = match pass {
+        Pass::Workspace(fits, fills, true, backdrop, None) => {
+            (fits, Some((fills, backdrop)), &mut temporary, false)
         }
-        Pass::Ghost(cache, Some(style)) => (Style { ring: 0, ..style }, &[][..], None, cache, true),
-        Pass::Overlay(true) => (Style::default(), &[][..], None, &mut temporary, false),
+        Pass::Ghost(cache, true) => (&[][..], None, cache, true),
+        Pass::Overlay(true) => (&[][..], None, &mut temporary, false),
         _ => unreachable!("the legacy Pixman path handles unstyled passes"),
     };
     let full = screen(image);
     let mut painter = Painter::new(renderer, output, scratch, full);
     let mut visuals = Vec::new();
+    let mut shadow = 0;
     for group in
         layers.chunk_by(|a, b| a.projection.map(|p| p.target) == b.projection.map(|p| p.target))
     {
         let Some(p) = group[0].projection else {
             continue;
         };
+        let mut style = p.style.expect("styled projection");
+        if ghost {
+            style.ring = 0;
+            shadow = shadow.max(style.shadow);
+        }
         visuals.push(Visual {
             target: p.target,
             fit: p.fit,
+            style,
             role: if ghost { Role::Active } else { Role::Preview },
             opacity: if ghost { 0.55 } else { 1. },
             snapshot: None,
@@ -685,11 +684,7 @@ pub(super) fn pass(
             layers.clear();
             return Ok(());
         };
-        let outset = if ghost {
-            (f64::from(style.shadow) * painter.view.scale).ceil() as i64
-        } else {
-            0
-        };
+        let outset = (f64::from(shadow) * painter.view.scale).ceil() as i64;
         let region = PixelRect {
             left: i64::from(area.loc.x) - outset,
             top: i64::from(area.loc.y) - outset,
@@ -700,7 +695,7 @@ pub(super) fn pass(
         plane.load(image);
         Repaint::single(plane)
     };
-    painter.render(layers, &visuals, style, fits, &mut repaint, None)?;
+    painter.render(layers, &visuals, fits, &mut repaint, None)?;
     repaint.store(image);
     Ok(())
 }

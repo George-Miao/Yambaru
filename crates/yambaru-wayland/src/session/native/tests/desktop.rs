@@ -317,8 +317,7 @@ fn rejected_desktop_graphics_preserve_the_active_scene() {
     let profile = SceneProfile::default();
     let window = WindowConfig {
         profile,
-        hook: None,
-        background: Default::default(),
+        ..WindowConfig::default()
     };
     f.session
         .configure_scene(GraphicsConfig::default(), Some(window))

@@ -157,7 +157,7 @@ The [window scene lab](../README.md#window-scene-lab) uses the last displayed fr
 
 **Gate B: installable desktop** | Opt-in SDR preview. Keep the existing login as a fallback. | Services, Integration, Session
 
-- [ ] **S07.1** Validate TOML and Nix settings, resolve includes and reload rules atomically with rollback.
+- [x] **S07.1** Validate TOML and Nix settings, resolve includes and reload rules atomically with rollback.
 - [ ] **S07.2** Package the session and CLI, status reporting, Waybar, portals, NixOS and Home Manager modules.
 - [ ] **S07.3** Provide panels, decorations, selection, restricted data control, output controls, idle handling and SDR screenshots.
 - [ ] **S07.4** Authorize privileged protocols and keep all outputs covered through hotplug and locker failure.
@@ -176,6 +176,10 @@ Before trying a login, [check the desktop settings](../README.md#check-desktop-s
 A desktop started with a profile can opt in to [`yam reload`](../README.md#reload-desktop-settings) with `desktop.ipc_reload = true`. The session guest checks that the command is unavailable without a profile or opt-in, that a valid include updates the very next settings snapshot and that a bad include or a startup-only change leaves the last working settings in place. A `cancelled` result does not confirm rollback. `SIGHUP` works independently.
 
 [Initial window placement](../README.md#initial-window-placement) matches the exact application ID when an independent window first maps. A rule can choose a display, request a fresh workspace or start the window floating. Existing windows stay where the user put them. The session guest checks that an accepted reload applies to the next window and a rejected update keeps the last working rules.
+
+[Application appearance](../README.md#application-appearance) matches exact committed app IDs. A reload can restyle an open window and its previews without reapplying initial placement. Home Manager and TOML use `scene.window.rules`. An empty list clears inherited rules.
+
+`cargo xtask navigation` checked the window and preview at 100% and 150% without new client buffers. `yambaru-session-vm` checked a stationary pointer on a terminal corner: changing the generated appearance let the pointer enter, conflicting rules were rejected, and restoring the include made it leave without changing keyboard focus. `yambaru-color` checked opacity and corner pixels on SDR and PQ, including recovery from a rejected frame. These are software checks, not Gate A or B hardware results.
 
 The SDR desktop can reload [protected application IDs](../README.md#output-color-and-protected-windows) for windows that are already open. A rejected update keeps the old protection. The session guest checks that `yam snapshot` omits the focused window's initial placement while it is protected and shows it again after `private_apps = []`.
 

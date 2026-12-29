@@ -541,9 +541,10 @@ impl State {
             let member = lab.members[&id];
             let pose = profile.map(|profile| plan.picture.pose(lab, view, profile));
             let client = lab.clients.get_mut(&member).unwrap();
+            let style = client.style.or(profile.map(|p| p.style));
             let surface = client.surface_mut().expect("independent toplevel");
-            let frame = match (&pose, lab.profile) {
-                (Some(pose), Some(profile)) => {
+            let frame = match (&pose, style) {
+                (Some(pose), Some(style)) => {
                     let clip = if !pose.sample.active
                         && view.slot.intersection(spec.area) != Some(view.clip)
                     {
@@ -551,13 +552,7 @@ impl State {
                     } else {
                         spec.area
                     };
-                    surface.plan_at(
-                        control,
-                        target,
-                        pose.sample.slot,
-                        clip,
-                        profile.style.radius.into(),
-                    )
+                    surface.plan_at(control, target, pose.sample.slot, clip, style.radius.into())
                 }
                 _ => surface.plan(control, target),
             }
@@ -574,7 +569,7 @@ impl State {
             {
                 plan.targets.fullscreen = true;
             }
-            if let Some(pose) = pose {
+            if let (Some(pose), Some(style)) = (pose, style) {
                 let role = if !owner {
                     Accent::Preview
                 } else if lab.urgent(id) {
@@ -586,7 +581,7 @@ impl State {
                 };
                 plan.picture
                     .visuals
-                    .push(pose.visual(fit, frame.commit(), role));
+                    .push(pose.visual(fit, frame.commit(), role, style));
             }
             plan.targets
                 .tiles
@@ -597,6 +592,7 @@ impl State {
             let projection = Projection {
                 target,
                 fit,
+                style,
                 popup: false,
             };
             if owner {
@@ -628,9 +624,8 @@ impl State {
                         dialog,
                         origin + offset,
                         Some(Projection {
-                            target,
-                            fit,
                             popup: true,
+                            ..projection
                         }),
                         true,
                     );
@@ -687,7 +682,7 @@ impl State {
             workspace,
             preview,
             focus_revision: lab.focus_revision,
-            picture: Picture::new(self.scene_time(), lab.profile),
+            picture: Picture::new(self.scene_time(), lab.profile.is_some()),
             pass: Pass::default(),
             ghost: Vec::new(),
             targets: Targets {
@@ -744,20 +739,19 @@ impl State {
                 projected::Pass::Workspace(
                     &plan.pass.fits,
                     &plan.pass.fills,
-                    lab.profile.map(|p| p.style),
+                    lab.profile.is_some(),
                     &mut below,
                     None,
                 ),
             )?;
             lab.canvases.remove(&plan.output);
-        } else if let Some(profile) = lab.profile {
+        } else if lab.profile.is_some() {
             let prior = lab.displayed.get(&plan.output).map(|d| &d.picture);
             let visuals = plan.picture.software(prior);
             plan.picture
                 .measure(prior, lab.heads[&id].1, &queued.layers);
             let scene = projected::Scene {
                 visuals: &visuals,
-                style: profile.style,
                 damage: plan.damage(),
                 backdrop: &mut below,
                 cast: cast.as_mut(),

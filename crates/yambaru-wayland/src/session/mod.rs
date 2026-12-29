@@ -31,8 +31,8 @@ use smithay::wayland::shell::xdg::decoration::XdgDecorationState;
 use smithay::wayland::shm::ShmState;
 use smithay::wayland::viewporter::ViewporterState;
 pub use workspaces::{
-    Background, InitialPlacement, PlacementEffect, PlacementOutput, PlacementRules,
-    PlacementWorkspace, SceneProfile, WorkspaceMode, WorkspaceStatus,
+    AppearanceRules, Background, InitialPlacement, PlacementEffect, PlacementOutput,
+    PlacementRules, PlacementWorkspace, SceneProfile, WorkspaceMode, WorkspaceStatus,
 };
 
 use crate::Trackpad;

@@ -26,12 +26,14 @@ pub(super) use self::motion::Visual;
 use self::paint::Targets;
 pub(super) use self::paint::WorkspaceFrame;
 pub use self::rules::{
-    InitialPlacement, PlacementEffect, PlacementOutput, PlacementRules, PlacementWorkspace,
+    AppearanceRules, InitialPlacement, PlacementEffect, PlacementOutput, PlacementRules,
+    PlacementWorkspace,
 };
 use super::shell::key;
 use super::{KeyboardShortcutsInhibitState, Session, State, ime};
 
 mod activation;
+mod app;
 mod background;
 mod client;
 mod focus;
@@ -87,6 +89,7 @@ pub(super) struct Workspaces {
     activation: activation::Activation,
     labels: labels::Labels,
     profile: Option<SceneProfile>,
+    appearance: AppearanceRules,
     background: background::Budget,
     rules: PlacementRules,
     canvases: BTreeMap<OutputId, super::projected::Canvas>,
@@ -156,6 +159,7 @@ impl Workspaces {
             policy,
             labels: labels::Labels::new()?,
             profile: None,
+            appearance: AppearanceRules::default(),
             background: background::Budget::default(),
             rules: PlacementRules::default(),
             canvases: BTreeMap::new(),

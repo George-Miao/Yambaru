@@ -135,7 +135,6 @@ fn workspace_export_and_damage_follow_only_the_confirmed_generation() {
             session.workspace_time(Duration::ZERO).unwrap();
             let windows = |opacity| {
                 Some(WindowConfig {
-                    background: Default::default(),
                     profile: SceneProfile {
                         timing: Timing::REDUCED,
                         style: Style {
@@ -143,7 +142,7 @@ fn workspace_export_and_damage_follow_only_the_confirmed_generation() {
                             ..Style::default()
                         },
                     },
-                    hook: None,
+                    ..WindowConfig::default()
                 })
             };
             session

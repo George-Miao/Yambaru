@@ -38,6 +38,8 @@ type Pixels = Rectangle<i32, Physical>;
 pub(super) struct Projection {
     pub target: Target,
     pub fit: Fit,
+    // Captured alongside the fit, including for a passive preview or ghost.
+    pub style: Option<Style>,
     pub popup: bool,
 }
 
@@ -219,7 +221,7 @@ pub(super) fn draw(
         output,
         image,
         layers,
-        Pass::Workspace(&[], &[], None, backdrop, cast),
+        Pass::Workspace(&[], &[], false, backdrop, cast),
     )
 }
 
@@ -227,11 +229,11 @@ pub(super) enum Pass<'a> {
     Workspace(
         &'a [(WorkspaceId, Fit)],
         &'a [(Rect, Color32F)],
-        Option<Style>,
+        bool,
         &'a mut [Option<Sample>],
         Option<&'a mut Draft>,
     ),
-    Ghost(&'a mut Option<Image<'static, 'static>>, Option<Style>),
+    Ghost(&'a mut Option<Image<'static, 'static>>, bool),
     Overlay(bool),
 }
 
@@ -245,10 +247,10 @@ pub(super) fn compose(
     pass: Pass<'_>,
 ) -> io::Result<()> {
     let (workspaces, fills, cache, cast) = match pass {
-        Pass::Workspace(fits, fills, None, backdrop, cast) => {
+        Pass::Workspace(fits, fills, false, backdrop, cast) => {
             (fits, Some((fills, backdrop)), None, cast)
         }
-        Pass::Ghost(cache, None) => (&[][..], None, Some(cache), None),
+        Pass::Ghost(cache, false) => (&[][..], None, Some(cache), None),
         Pass::Overlay(false) => (&[][..], None, None, None),
         _ => return linear::pass(renderer, output, image, layers, pass),
     };

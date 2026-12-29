@@ -5,7 +5,6 @@ use smithay::reexports::pixman::{Box32, Operation};
 use wayland_client::protocol::wl_shm;
 use wayland_server::ListeningSocket;
 use wayland_server::protocol::wl_surface::WlSurface;
-use yambaru_color::style::Style;
 use yambaru_core::geometry::PixelRect;
 
 use super::{Canvas, Pixels, Scene};
@@ -49,7 +48,6 @@ fn repaint(
             &mut Vec::new(),
             Scene {
                 visuals: &[],
-                style: Style::default(),
                 damage,
                 backdrop: &mut backdrop,
                 cast: None,
@@ -91,7 +89,6 @@ fn stationary_backdrop_skips_linear_resolve_and_retires_only_its_footprint() {
             &mut Vec::new(),
             Scene {
                 visuals: &[],
-                style: Style::default(),
                 damage: &[],
                 backdrop: &mut backdrop,
                 cast: None,

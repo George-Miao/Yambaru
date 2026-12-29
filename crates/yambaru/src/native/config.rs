@@ -14,8 +14,8 @@ use yambaru_render::effects::{Program, WindowProgram};
 use yambaru_wayland::keyboard::{self, Action, Key, Memory, Modifiers, Trigger};
 use yambaru_wayland::native::{Config, MouseProfile, Profile};
 use yambaru_wayland::{
-    Background, GraphicsConfig, InitialPlacement, OutputConfig, PlacementRules, SceneProfile,
-    Style, Timing, WindowConfig,
+    AppearanceRules, Background, GraphicsConfig, InitialPlacement, OutputConfig, PlacementRules,
+    SceneProfile, Style, Timing, WindowConfig,
 };
 
 mod include;
@@ -261,6 +261,9 @@ struct Window {
     shadow_alpha: Option<u8>,
     hook: Option<PathBuf>,
 
+    #[serde(default, deserialize_with = "parse_appearance")]
+    rules: Vec<AppearanceRule>,
+
     #[serde(default)]
     motion: Motion,
 
@@ -285,6 +288,11 @@ impl Window {
             timing: self.motion.resolve()?,
         };
         profile.validate()?;
+        let mut appearance = AppearanceRules::default();
+        for (index, rule) in self.rules.into_iter().enumerate() {
+            rule.insert(&mut appearance, profile.style)
+                .map_err(|error| invalid(format_args!("scene.window.rules[{index}]: {error}")))?;
+        }
         let background = Background::new(self.background_fps)?;
         let hook = match self.hook {
             None => None,
@@ -293,9 +301,69 @@ impl Window {
         };
         Ok(WindowConfig {
             profile,
+            appearance,
             hook,
             background,
         })
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AppearanceRule {
+    app_id: String,
+    radius: Option<u8>,
+    ring: Option<u8>,
+    shadow: Option<u8>,
+    opacity: Option<u8>,
+    inactive_dim: Option<u8>,
+    preview_dim: Option<u8>,
+    backdrop_dim: Option<u8>,
+    shadow_alpha: Option<u8>,
+}
+
+// Deserializer errors for malformed entries can quote client selectors.
+fn parse_appearance<'de, D: serde::Deserializer<'de>>(
+    value: D,
+) -> Result<Vec<AppearanceRule>, D::Error> {
+    Vec::deserialize(value).map_err(|_| {
+        serde::de::Error::custom("expected scene.window.rules with app_id and style fields only")
+    })
+}
+
+impl AppearanceRule {
+    fn insert(self, rules: &mut AppearanceRules, base: Style) -> io::Result<()> {
+        if [
+            self.radius,
+            self.ring,
+            self.shadow,
+            self.opacity,
+            self.inactive_dim,
+            self.preview_dim,
+            self.backdrop_dim,
+            self.shadow_alpha,
+        ]
+        .iter()
+        .all(Option::is_none)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "expected at least one style field",
+            ));
+        }
+        rules.try_insert(
+            self.app_id,
+            Style {
+                radius: self.radius.unwrap_or(base.radius),
+                ring: self.ring.unwrap_or(base.ring),
+                shadow: self.shadow.unwrap_or(base.shadow),
+                opacity: self.opacity.unwrap_or(base.opacity),
+                inactive_dim: self.inactive_dim.unwrap_or(base.inactive_dim),
+                preview_dim: self.preview_dim.unwrap_or(base.preview_dim),
+                backdrop_dim: self.backdrop_dim.unwrap_or(base.backdrop_dim),
+                shadow_alpha: self.shadow_alpha.unwrap_or(base.shadow_alpha),
+            },
+        )
     }
 }
 
@@ -737,6 +805,7 @@ fn invalid(error: impl std::fmt::Display) -> io::Error {
 
 #[cfg(test)]
 mod tests {
+    mod appearance;
     mod cast;
     mod desktop;
     mod ipc_reload;

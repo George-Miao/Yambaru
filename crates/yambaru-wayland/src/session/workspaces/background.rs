@@ -1,6 +1,5 @@
 //! Hidden toplevel callbacks use a clock, never a synthetic presentation.
 
-use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::io;
 use std::time::{Duration, Instant};
@@ -8,14 +7,12 @@ use std::time::{Duration, Instant};
 use rustix::time::{ClockId, clock_gettime};
 use smithay::desktop::Window;
 use smithay::reexports::wayland_server::Resource;
-use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::wayland::compositor::{SurfaceAttributes, with_states};
-use smithay::wayland::shell::xdg::XdgToplevelSurfaceData;
 use yambaru_core::WindowId;
 
 use super::super::scene;
 use super::super::shell::{key, top};
-use super::{State, invalid};
+use super::{State, app, invalid};
 
 /// Exact, case-sensitive XDG app IDs. Unlisted windows stay paused offscreen.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -38,52 +35,6 @@ impl Background {
         }
         Ok(Self(rates))
     }
-}
-
-// Smithay updates the XDG role on set_app_id. Capture the value at the
-// surface commit, even if the acquire fence delays its callbacks or the
-// application is opted in later while its request is still outstanding.
-#[derive(Default)]
-struct App {
-    id: String,
-    revision: u64,
-    deferred: bool,
-}
-
-impl State {
-    pub(in crate::session) fn latch_background(surface: &WlSurface, deferred: bool) {
-        with_states(surface, |data| {
-            let Some(role) = data.data_map.get::<XdgToplevelSurfaceData>() else {
-                return;
-            };
-            let role = role.lock().unwrap();
-            let id = role
-                .app_id
-                .as_deref()
-                .filter(|id| id.len() <= 255)
-                .unwrap_or_default();
-            let mut current = data
-                .data_map
-                .get_or_insert(RefCell::<App>::default)
-                .borrow_mut();
-            if current.id != id {
-                current.id.clear();
-                current.id.push_str(id);
-                current.revision += 1;
-            }
-            current.deferred = deferred;
-        });
-    }
-}
-
-pub(super) fn committed_app<T>(
-    window: &Window,
-    read: impl FnOnce(&String) -> Option<T>,
-) -> Option<T> {
-    with_states(top(window).wl_surface(), |data| {
-        let app = data.data_map.get::<RefCell<App>>()?.borrow();
-        read(&app.id)
-    })
 }
 
 fn monotonic_ms() -> u32 {
@@ -153,23 +104,14 @@ impl Budget {
         }
     }
 
-    pub(super) fn applied(&mut self, window: &Window) {
-        with_states(top(window).wl_surface(), |data| {
-            if let Some(app) = data.data_map.get::<RefCell<App>>() {
-                app.borrow_mut().deferred = false;
-            }
-        });
-        self.watch(window);
-    }
-
-    fn watch(&mut self, window: &Window) {
+    pub(super) fn watch(&mut self, window: &Window) {
         if self.policy.0.is_empty() {
             return;
         }
         let key = key(window);
         let surface = top(window).wl_surface();
         let matched = with_states(surface, |data| {
-            let app = data.data_map.get::<RefCell<App>>()?.borrow();
+            let app = app::current(data)?;
             let fps = *self.policy.0.get(&app.id)?;
             data.cached_state
                 .get::<SurfaceAttributes>()
@@ -254,12 +196,8 @@ impl State {
                 return false;
             }
             let (deferred, last) = with_states(root, |data| {
-                let app = data
-                    .data_map
-                    .get::<RefCell<App>>()
-                    .expect("committed app")
-                    .borrow();
-                (app.deferred, scene::last_callback(data))
+                let app = app::current(data).expect("committed app");
+                (app.waiting(), scene::last_callback(data))
             });
             let Some(last) = last else {
                 return false;

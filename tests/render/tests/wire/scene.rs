@@ -50,6 +50,7 @@ pub(super) fn exercise(socket: &Path, host: &mut Host) {
         if head == 0 {
             image::capture(host, STABLE);
         }
+        appearance(host, &mut client, head, &path, timing);
         resize(host, &mut client, head, start, &path, timing);
         close(host, client, head, start);
     }
@@ -66,24 +67,7 @@ pub(super) fn exercise(socket: &Path, host: &mut Host) {
     host.drain();
     image::capture(host, BLACK);
     // A failed replacement must not drop either privacy or the current hook.
-    host.session(|s| {
-        let style = Style {
-            opacity: 0,
-            ..Style::default()
-        };
-        let window = WindowConfig {
-            background: Default::default(),
-            profile: SceneProfile {
-                style,
-                timing: Timing::default(),
-            },
-            hook: None,
-        };
-        assert!(
-            s.configure_scene(GraphicsConfig::default(), Some(window))
-                .is_err()
-        );
-    });
+    reject(host);
     client.window.commit_acked(320, 480, [255; 3]).unwrap();
     let retained = Image::read(host, 0);
     retained.check(240, 240, STABLE);
@@ -114,6 +98,20 @@ pub(super) fn exercise(socket: &Path, host: &mut Host) {
     drop(late);
 }
 
+fn window(path: &Path, timing: Timing) -> WindowConfig {
+    let style = Style {
+        radius: 12,
+        ring: 0,
+        inactive_dim: 0,
+        ..Style::default()
+    };
+    WindowConfig {
+        profile: SceneProfile { style, timing },
+        hook: Some(WindowProgram::load(path).unwrap()),
+        ..WindowConfig::default()
+    }
+}
+
 fn configure(host: &Host, path: &Path, timing: Timing, private: bool) {
     let config = GraphicsConfig {
         private_apps: if private {
@@ -123,20 +121,18 @@ fn configure(host: &Host, path: &Path, timing: Timing, private: bool) {
         },
         ..GraphicsConfig::default()
     };
-    let hook = WindowProgram::load(path).unwrap();
-    host.session(move |s| {
-        let style = Style {
-            radius: 12,
-            ring: 0,
-            inactive_dim: 0,
-            ..Style::default()
-        };
-        let window = WindowConfig {
-            background: Default::default(),
-            profile: SceneProfile { style, timing },
-            hook: Some(hook),
-        };
-        s.configure_scene(config, Some(window)).unwrap();
+    let window = window(path, timing);
+    host.session(move |s| s.configure_scene(config, Some(window)).unwrap());
+}
+
+fn reject(host: &Host) {
+    host.session(|s| {
+        let mut window = WindowConfig::default();
+        window.profile.style.opacity = 0;
+        assert!(
+            s.configure_scene(GraphicsConfig::default(), Some(window))
+                .is_err()
+        );
     });
 }
 
@@ -160,6 +156,61 @@ fn map(socket: &Path, host: &mut Host, head: usize) -> Client {
     client.sync();
     host.drain();
     client
+}
+
+fn appearance(host: &mut Host, client: &mut Client, head: usize, path: &Path, timing: Timing) {
+    // One-third opacity times the stable hook's 3/4 white gives the same
+    // linear 1/4 white as the resize midpoint, but with square corners.
+    const STYLED: [u32; 3] = RESIZE;
+    let mut window = window(path, timing);
+    let style = Style {
+        opacity: 85,
+        radius: 0,
+        ..window.profile.style
+    };
+    window.appearance.try_insert(APP.to_owned(), style).unwrap();
+
+    // The new ID is pending. Reload against the committed ID without a new
+    // buffer, a clock tick or a change to the global profile.
+    client.window.set_app_id("org.example.Scene.Other");
+    client.sync();
+    host.drain();
+    host.session(move |s| {
+        s.configure_scene(GraphicsConfig::default(), Some(window))
+            .unwrap();
+    });
+    let pending = Image::read(host, head);
+    pending.check(180, 180, STYLED);
+    host.fail(pending.target);
+    if head == 0 {
+        // Reinstalling a guest hook invalidates the old capture history.
+        // A rejected replacement cannot authorize either set of pixels.
+        host.expect_capture_interrupted();
+    }
+    let present = |host: &mut Host, body, corner| {
+        let image = Image::read(host, head);
+        image.check(180, 180, body);
+        image.check(1, 1, corner);
+        host.flip(image.target);
+        host.drain();
+    };
+    present(host, STYLED, STYLED);
+    if head == 0 {
+        image::capture(host, STYLED);
+    }
+
+    // Metadata-only commits switch between fallback and the retained rule
+    // after a rejected reload. Removing the rule restores the same buffer.
+    reject(host);
+    client.window.surface().commit();
+    client.sync();
+    present(host, STABLE, BLACK);
+    client.window.set_app_id(APP);
+    client.window.surface().commit();
+    client.sync();
+    present(host, STYLED, STYLED);
+    configure(host, path, timing, false);
+    present(host, STABLE, BLACK);
 }
 
 fn resize(

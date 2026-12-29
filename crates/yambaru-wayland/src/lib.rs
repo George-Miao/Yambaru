@@ -8,9 +8,10 @@ mod trackpad;
 #[cfg(feature = "test-input")]
 pub use session::FrameMetrics;
 pub use session::{
-    Background, Export, GraphicsConfig, InitialPlacement, NativeOutput, NativeStatus, OutputConfig,
-    PlacementEffect, PlacementOutput, PlacementRules, PlacementWorkspace, SceneProfile, Session,
-    Target, TestInput, WindowConfig, WorkspaceMode, WorkspaceStatus, keyboard,
+    AppearanceRules, Background, Export, GraphicsConfig, InitialPlacement, NativeOutput,
+    NativeStatus, OutputConfig, PlacementEffect, PlacementOutput, PlacementRules,
+    PlacementWorkspace, SceneProfile, Session, Target, TestInput, WindowConfig, WorkspaceMode,
+    WorkspaceStatus, keyboard,
 };
 pub use trackpad::{Trackpad, TrackpadError};
 pub use yambaru_color::style::Style;

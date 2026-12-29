@@ -83,7 +83,7 @@ impl State {
                     output,
                     image,
                     &mut layers,
-                    projected::Pass::Ghost(&mut lab.ghost, lab.profile.map(|p| p.style)),
+                    projected::Pass::Ghost(&mut lab.ghost, lab.profile.is_some()),
                 )?;
             }
         }

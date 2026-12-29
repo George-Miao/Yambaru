@@ -57,11 +57,12 @@ let
       invalid = builtins.match ".*([[:cntrl:]]|${c1}).*|${space}.*|.*${space}";
     in
     addCheck types.str (s: s != "" && builtins.stringLength s <= 255 && invalid s == null);
+  appId = mkOption {
+    type = ruleSelector;
+    description = "Exact case-sensitive app ID reported by the client, not a trusted identity.";
+  };
   rule = table {
-    app_id = mkOption {
-      type = ruleSelector;
-      description = "Exact case-sensitive app ID reported by the client, not a trusted identity.";
-    };
+    app_id = appId;
     output = optional ruleSelector "Preferred connector name. If disconnected, use ordinary placement.";
     workspace = optional (enum [
       "new"
@@ -174,7 +175,7 @@ let
     settle_ms = duration;
   };
   byte = between 0 255;
-  window = table {
+  style = {
     radius = optional byte "Corner radius in logical pixels.";
     ring = optional byte "Focus ring width in logical pixels.";
     shadow = optional byte "Shadow reach in logical pixels.";
@@ -183,9 +184,20 @@ let
     preview_dim = optional byte "Preview dimming in 255ths.";
     backdrop_dim = optional byte "Backdrop dimming in 255ths.";
     shadow_alpha = optional byte "Shadow opacity in 255ths.";
-    motion = optional motion "Window motion settings.";
-    background_fps = optional (named exact (between 1 30)) "Hidden-window frame limits by exact app ID.";
   };
+  appearanceRule = table (style // { app_id = appId; });
+  window = table (
+    style
+    // {
+      rules = optional (listOf appearanceRule) ''
+        Override at least one window style field per exact app ID, up to 64 rules.
+        Omitted fields inherit the global window style. An empty list clears
+        appearance rules from included profiles.
+      '';
+      motion = optional motion "Window motion settings.";
+      background_fps = optional (named exact (between 1 30)) "Hidden-window frame limits by exact app ID.";
+    }
+  );
   scene = table {
     private_apps = optional (listOf (addCheck types.str exact)) "Exact protected application IDs.";
     window = optional window "Window appearance, motion and hidden-window frame limits.";
@@ -235,6 +247,11 @@ let
       ])
     ) "Yambaru cannot repeat spawn, close or quit.";
     true;
+  checkRules =
+    name: rules:
+    assert lib.assertMsg (builtins.length rules <= 64) "Yambaru supports up to 64 ${name} rules.";
+    assert lib.assertMsg (lib.allUnique (map (r: r.app_id) rules)) "Duplicate Yambaru ${name} app ID.";
+    true;
   check =
     settings:
     let
@@ -244,15 +261,17 @@ let
       variants = keys.variants or [ ];
       inheritedLayouts = settings ? include && !(keys ? layouts);
       rules = settings.desktop.rules or [ ];
+      appearance = settings.scene.window.rules or [ ];
     in
     # Validate the combined lists, not individual module contributions.
-    assert lib.assertMsg (builtins.length rules <= 64) "Yambaru supports up to 64 placement rules.";
-    assert lib.assertMsg (lib.allUnique (
-      map (r: r.app_id) rules
-    )) "Duplicate Yambaru placement app ID.";
+    assert checkRules "placement" rules;
     assert lib.assertMsg (lib.all (r: r ? output || r ? workspace || r.floating or false)
       rules
     ) "Each Yambaru placement rule must select an output, request a new workspace or enable floating.";
+    assert checkRules "appearance" appearance;
+    assert lib.assertMsg (lib.all (
+      r: removeAttrs r [ "app_id" ] != { }
+    ) appearance) "Each Yambaru appearance rule must set at least one style field.";
     assert lib.assertMsg (
       builtins.length (settings.desktop.autostart or [ ]) <= 32
     ) "Yambaru supports up to 32 autostart commands.";

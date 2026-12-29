@@ -62,6 +62,7 @@ fn pair() -> (Control, Projection, Target) {
     let projection = Projection {
         fit: Fit::new(rect(8, 4, 48, 40), view.slot, view.clip).unwrap(),
         target: view.target,
+        style: None,
         popup: false,
     };
     (control, projection, preview.target)
@@ -211,6 +212,7 @@ fn fractional_scene_preserves_the_linear_copy_not_the_backdrop_or_input() {
     let mut visual = Visual {
         target: p.target,
         fit: p.fit,
+        style: Style::default(),
         role: Role::Active,
         opacity: 1.,
         snapshot: None,
@@ -226,7 +228,6 @@ fn fractional_scene_preserves_the_linear_copy_not_the_backdrop_or_input() {
                     &mut session.state.layers,
                     Scene {
                         visuals: std::slice::from_ref(visual),
-                        style: Style::default(),
                         damage,
                         backdrop: &mut [],
                         cast: None,
@@ -278,7 +279,6 @@ fn fractional_scene_preserves_the_linear_copy_not_the_backdrop_or_input() {
                 &mut session.state.layers,
                 Scene {
                     visuals: std::slice::from_ref(&visual),
-                    style: Style::default(),
                     damage: &[],
                     backdrop: &mut panels,
                     cast: None,

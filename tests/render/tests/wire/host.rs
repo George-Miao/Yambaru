@@ -4,7 +4,7 @@ use std::path::Path;
 use std::process::Command;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
-use std::{env, thread};
+use std::{env, io, thread};
 
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::process::{Pid, PidfdFlags, pidfd_open};
@@ -12,8 +12,8 @@ use rustix::time::{ClockId, clock_gettime};
 use yambaru::{Driver, next};
 use yambaru_color::{Kind, Target as Display};
 use yambaru_ipc::{Handle, Server, Stats};
-use yambaru_render::Target;
 use yambaru_render::effects::Program;
+use yambaru_render::{Error, Target};
 use yambaru_wayland::{FrameMetrics, GraphicsConfig, Session, TestInput};
 
 use super::client::TIMEOUT;
@@ -197,7 +197,7 @@ enum Reply {
     Pending(Target),
     Frame(Target, [u8; 4]),
     Resolved(Target, Vec<u8>),
-    Captured(Vec<u8>),
+    Captured(io::Result<Vec<u8>>),
     Applied(bool),
     Metrics(FrameMetrics),
     Finished([FrameMetrics; 2]),
@@ -324,7 +324,20 @@ impl Host {
         let Reply::Captured(pixels) = self.request(Request::Capture) else {
             unreachable!()
         };
-        pixels
+        pixels.unwrap()
+    }
+
+    pub fn expect_capture_interrupted(&self) {
+        let Reply::Captured(Err(error)) = self.request(Request::Capture) else {
+            panic!("capture reused an invalidated receipt");
+        };
+        assert!(
+            matches!(
+                error.get_ref().and_then(|e| e.downcast_ref::<Error>()),
+                Some(Error::Io(e)) if e.kind() == io::ErrorKind::Interrupted
+            ),
+            "{error:?}"
+        );
     }
 
     pub fn fallback(&self, target: Target) {
@@ -465,11 +478,12 @@ async fn dispatch(
             reply = Some(Reply::Resolved(target, pixels.to_vec()));
         }
         if capture && let Some(result) = session.take_export() {
-            let export = result.unwrap();
-            assert_eq!((export.width, export.height), (640, 480));
-            assert_eq!(export.bgra.len(), 640 * 480 * 4);
             capture = false;
-            reply = Some(Reply::Captured(export.bgra));
+            reply = Some(Reply::Captured(result.map(|export| {
+                assert_eq!((export.width, export.height), (640, 480));
+                assert_eq!(export.bgra.len(), 640 * 480 * 4);
+                export.bgra
+            })));
         }
         if timer.is_some_and(|at| Instant::now() >= at) {
             timer = None;

@@ -507,8 +507,8 @@ fn background_callbacks_keep_the_native_flip_clock() {
                     timing: Timing::REDUCED,
                     ..Default::default()
                 },
-                hook: None,
                 background: Background::new([(app.into(), 30)].into()).unwrap(),
+                ..WindowConfig::default()
             }),
         )
         .unwrap();
@@ -581,8 +581,8 @@ fn manual_callbacks_follow_the_accepted_virtual_flip_epoch() {
                     timing: Timing::REDUCED,
                     ..Default::default()
                 },
-                hook: None,
                 background: Background::new([(app.into(), 10)].into()).unwrap(),
+                ..WindowConfig::default()
             }),
         )
         .unwrap();
@@ -625,8 +625,8 @@ fn background_waits_for_the_flip_that_retires_the_last_visible_layer() {
                     timing: Timing::REDUCED,
                     ..Default::default()
                 },
-                hook: None,
                 background: Background::new([(app.into(), 3)].into()).unwrap(),
+                ..WindowConfig::default()
             }),
         )
         .unwrap();

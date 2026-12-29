@@ -8,6 +8,7 @@ use smithay::wayland::compositor::{send_surface_state, with_states};
 use smithay::wayland::fractional_scale::with_fractional_scale;
 use smithay::wayland::shell::xdg::{SurfaceCachedState, ToplevelSurface};
 use wayland_protocols::xdg::shell::server::xdg_toplevel::State as XdgState;
+use yambaru_color::style::Style;
 use yambaru_core::control::Control;
 use yambaru_core::geometry::Size;
 use yambaru_core::layout::{Expansion, Limits};
@@ -17,7 +18,7 @@ use yambaru_core::{OutputId, Placement, WindowId, WorkspaceId, scene};
 use super::super::buffer;
 use super::super::shell::{key, top};
 use super::rules::Initial;
-use super::{Focus, PlacementEffect, Policy, State, Workspaces, rect};
+use super::{Focus, PlacementEffect, Policy, State, Workspaces, app, rect};
 
 const LAYOUT_WAIT: Duration = Duration::from_millis(70);
 
@@ -34,6 +35,8 @@ pub(super) struct Client {
     pub registered: u64,
     pub(super) origin: Option<(OutputId, WorkspaceId)>,
     pub(super) initial: Option<Initial>,
+    // Resolved on identity or policy change, never in a frame's paint loop.
+    pub(super) style: Option<Style>,
     role: Role,
     respond: bool,
 }
@@ -175,6 +178,7 @@ impl Workspaces {
             registered: self.focus_revision,
             origin,
             initial: None,
+            style: self.appearance.matched(window),
             urgent: false,
             role: Role::Attached(None, Configures::default()),
             respond: false,
@@ -354,7 +358,10 @@ impl Workspaces {
             }
         };
         committed.expect("attach requires an acknowledged configure");
-        self.background.applied(window);
+        if app::apply(window) {
+            client.style = self.appearance.matched(window);
+        }
+        self.background.watch(window);
     }
 
     pub(in crate::session) fn subsurface_changed(&mut self, window: &Window) {

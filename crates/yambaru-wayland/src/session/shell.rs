@@ -431,7 +431,7 @@ impl CompositorHandler for State {
         }
         let applied = self.buffers.apply(surface);
         if self.workspaces.is_some() {
-            Self::latch_background(surface, !applied);
+            Self::latch_app(surface);
         }
         if applied {
             self.applied(surface);

@@ -1,4 +1,5 @@
-//! Desktop placement is a first-map decision, not a continuing constraint.
+//! Placement is a first-map decision. Appearance follows the applied app ID
+//! and can change on reload without making another placement decision.
 
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
@@ -6,6 +7,7 @@ use std::io;
 
 use smithay::desktop::Window;
 use smithay::reexports::wayland_server::Resource;
+use yambaru_color::style::Style;
 use yambaru_core::control::Lifetime;
 use yambaru_core::geometry::{Point, Rect, Size};
 use yambaru_core::navigation::Action;
@@ -13,7 +15,37 @@ use yambaru_core::{OutputId, WindowId, WorkspaceId};
 
 use super::super::server;
 use super::super::shell::{key, top};
-use super::{Focus, Policy, Session, State, Workspaces, background, invalid};
+use super::{Focus, Policy, Session, State, Workspaces, app, invalid};
+
+/// Resolved styles for exact XDG app IDs. A match is cosmetic only.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct AppearanceRules(BTreeMap<String, Style>);
+
+impl AppearanceRules {
+    pub fn try_insert(&mut self, app_id: String, style: Style) -> io::Result<()> {
+        if !super::valid_selector(&app_id) {
+            return Err(invalid("invalid appearance application ID"));
+        }
+        if style.opacity == 0 {
+            return Err(invalid("window opacity must be in 1..=255"));
+        }
+        if self.0.len() >= 64 {
+            return Err(invalid("at most 64 appearance rules are supported"));
+        }
+        let Entry::Vacant(entry) = self.0.entry(app_id) else {
+            return Err(invalid("duplicate appearance application ID"));
+        };
+        entry.insert(style);
+        Ok(())
+    }
+
+    pub(super) fn matched(&self, window: &Window) -> Option<Style> {
+        if self.0.is_empty() {
+            return None;
+        }
+        app::committed(window, |id| self.0.get(id).copied())
+    }
+}
 
 /// Exact, untrusted XDG app IDs. These never confer activation or privileges.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -260,7 +292,7 @@ impl State {
         {
             return may_focus;
         }
-        let Some((placement, private)) = background::committed_app(window, |id| {
+        let Some((placement, private)) = app::committed(window, |id| {
             Some((
                 lab.rules.0.get(id)?,
                 self.graphics.private_apps.contains(id),

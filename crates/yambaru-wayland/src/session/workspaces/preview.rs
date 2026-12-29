@@ -219,12 +219,8 @@ impl Workspaces {
             .clients
             .get(self.members.get(&target.placement.window)?)?;
         let geometry = client.surface()?.committed()?.geometry;
-        let fit = Fit::rounded(
-            geometry,
-            slot,
-            clip,
-            self.profile.map_or(0, |p| p.style.radius.into()),
-        )?;
+        let style = client.style.or(self.profile.map(|p| p.style));
+        let fit = Fit::rounded(geometry, slot, clip, style.map_or(0, |s| s.radius.into()))?;
         State::collect_window(
             layers,
             &client.window,
@@ -232,6 +228,7 @@ impl Workspaces {
             Some(Projection {
                 target,
                 fit,
+                style,
                 popup: false,
             }),
             false,

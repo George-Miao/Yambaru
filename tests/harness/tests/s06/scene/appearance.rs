@@ -1,10 +1,134 @@
 use std::path::Path;
+use std::time::Duration;
 
+use yambaru::TestInput::Motion;
 use yambaru_core::{Placement, Subscription};
-use yambaru_wayland::{SceneProfile, Style, Timing};
+use yambaru_wayland::{GraphicsConfig, SceneProfile, Style, Timing, WindowConfig};
 
-use super::{accept, owner, rect, scene};
-use crate::{BLUE, Event, GREEN, RED, Server, attach, head, pixel, run, window};
+use super::{accept, half, owner, rect, scene};
+use crate::{BLUE, Client, Event, GREEN, RED, Server, attach, head, pixel, reset, run, window};
+
+fn share(server: &Server, app: &mut Client) -> Placement {
+    app.expect(Event::KeyboardFocus(true));
+    let placement = server.call(|s| {
+        let placement = owner(s, 0);
+        let (_, preview) = head(s, 1);
+        s.workspace_subscribe(preview, "share", Subscription::Saved)
+            .unwrap();
+        s.workspace_share(placement.window, "share").unwrap();
+        placement
+    });
+    let preview = app.output();
+    app.expect(Event::OutputScale(preview, 2));
+    placement
+}
+
+#[test]
+#[ignore = "requires the opt-in headless workspace session"]
+fn committed_style_and_live_preview_reload() {
+    run(
+        "scene::appearance::committed_style_and_live_preview_reload",
+        reload,
+    );
+}
+
+fn reload(runtime: &Path, server: &Server) {
+    const APP: &str = "org.example.Paint";
+    let profile = SceneProfile {
+        timing: Timing::REDUCED,
+        style: Style {
+            radius: 0,
+            ring: 0,
+            shadow: 0,
+            preview_dim: 0,
+            ..Style::default()
+        },
+    };
+    let config = move |style: Option<Style>| {
+        let mut windows = WindowConfig {
+            profile,
+            ..WindowConfig::default()
+        };
+        if let Some(style) = style {
+            windows
+                .appearance
+                .try_insert(APP.to_owned(), style)
+                .unwrap();
+        }
+        Some(windows)
+    };
+    let rounded = Style {
+        radius: 40,
+        ..profile.style
+    };
+    server.call(move |s| {
+        s.workspace_time(Duration::ZERO).unwrap();
+        s.configure_scene(GraphicsConfig::default(), config(Some(rounded)))
+            .unwrap();
+    });
+    let mut app = window(runtime, server, 0, "Paint", RED);
+    let placement = share(server, &mut app);
+    app.client.set_app_id("org.example.paint");
+    attach(&mut app, 320, RED);
+    server.input(Motion(400., 200., 1));
+    reset(&mut app);
+
+    let square = || {
+        server.call(move |s| {
+            assert_eq!(owner(s, 0), placement);
+            assert_eq!(pixel(s, 0, 310, 470), RED);
+            assert_eq!(pixel(s, 1, 465, 705), RED);
+        });
+    };
+    app.client.set_app_id(APP);
+    app.sync();
+    square();
+    // Stay in the same clipped arc without painting the software cursor
+    // over the (310, 470) sample.
+    server.input(Motion(318., 464., 2));
+    let corner = Event::PointerEnter { x: 318., y: 464. };
+    app.expect(corner);
+
+    // No buffer attachment or client damage. The stationary pointer leaves
+    // when the new corner is displayed, and returns on removal of the rule.
+    app.client.surface().commit();
+    app.sync();
+    app.expect(Event::PointerFocus(None));
+    server.call(|s| {
+        assert_eq!(pixel(s, 0, 310, 470), pixel(s, 0, 370, 470));
+        assert_eq!(pixel(s, 1, 465, 705), pixel(s, 1, 530, 705));
+        assert_eq!(pixel(s, 0, 160, 240), RED);
+        assert_eq!(pixel(s, 1, 240, 360), RED);
+    });
+
+    // Even a rule replacement must use the last committed identity.
+    app.client.set_app_id("org.example.paint");
+    app.sync();
+    server.refresh(move |s| {
+        let style = Style {
+            opacity: 128,
+            preview_dim: 255,
+            ..rounded
+        };
+        s.configure_scene(GraphicsConfig::default(), config(Some(style)))
+            .unwrap();
+    });
+    server.call(|s| {
+        half(pixel(s, 0, 160, 240), RED, pixel(s, 0, 370, 240));
+        half(pixel(s, 1, 240, 360), [0; 3], pixel(s, 1, 530, 360));
+    });
+    server.refresh(move |s| {
+        s.configure_scene(GraphicsConfig::default(), config(None))
+            .unwrap();
+    });
+    app.expect(corner);
+    square();
+    app.sync();
+    assert!(!app.pending.iter().any(|event| matches!(
+        event,
+        Event::Configure { .. } | Event::KeyboardFocus(_) | Event::LeftOutput(_)
+    )));
+}
 
 #[test]
 #[ignore = "requires the opt-in headless workspace session"]
@@ -30,17 +154,7 @@ fn rings(runtime: &Path, server: &Server) {
     };
     scene(server, profile(128));
     let mut app = window(runtime, server, 0, "Shared", RED);
-    app.expect(Event::KeyboardFocus(true));
-    let window_id = server.call(|s| {
-        let id = owner(s, 0).window;
-        let (_, preview) = head(s, 1);
-        s.workspace_subscribe(preview, "share", Subscription::Saved)
-            .unwrap();
-        s.workspace_share(id, "share").unwrap();
-        id
-    });
-    let preview = app.output();
-    app.expect(Event::OutputScale(preview, 2));
+    let window_id = share(server, &mut app).window;
     attach(&mut app, 320, RED);
     server.call(|s| {
         // Insets of 10 and 20 logical pixels straddle the radius-40 arc.

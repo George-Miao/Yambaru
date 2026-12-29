@@ -106,6 +106,12 @@ let
     )).success;
   base = file {
     desktop.ipc_reload = true;
+    scene.window.rules = [
+      {
+        app_id = "from-settings";
+        radius = 200;
+      }
+    ];
     keyboard = {
       repeat_rate_hz = 31;
       bindings = [
@@ -197,6 +203,12 @@ let
       floating = true;
     }) count;
   };
+  appearanceList = count: {
+    scene.window.rules = lib.genList (index: {
+      app_id = "org.example.App${toString index}";
+      ring = 0;
+    }) count;
+  };
   placement = file {
     desktop.rules = [
       {
@@ -210,10 +222,32 @@ let
         floating = true;
       }
     ];
+    # Placement and appearance may independently match the same client.
+    scene.window = {
+      radius = 9;
+      rules = [
+        {
+          app_id = "org.example.Terminal";
+          radius = 0;
+          ring = 255;
+          shadow = 12;
+          opacity = 1;
+          inactive_dim = 32;
+          preview_dim = 48;
+          backdrop_dim = 64;
+          shadow_alpha = 80;
+        }
+        {
+          app_id = "org.example.terminal";
+          opacity = 255;
+        }
+      ];
+    };
   };
   clearPlacement = file {
     include = [ "placement.toml" ];
     desktop.rules = [ ];
+    scene.window.rules = [ ];
   };
 
   x11Profile = file { desktop.xwayland = true; };
@@ -509,6 +543,51 @@ in
         workspace = "new";
       };
     };
+    assert !(rejected (appearanceList 64));
+    assert rejected (appearanceList 65);
+    assert rejected {
+      scene.window.rules = [
+        {
+          app_id = "org.example.Terminal";
+          opacity = 200;
+        }
+        {
+          app_id = "org.example.Terminal";
+          radius = 12;
+        }
+      ];
+    };
+    assert lib.all
+      (
+        app_id:
+        rejected {
+          scene.window.rules = [
+            {
+              inherit app_id;
+              ring = 1;
+            }
+          ];
+        }
+      )
+      [
+        ""
+        " leading"
+        "foo\nbar"
+        (builtins.fromJSON ''"trailing\u00a0"'')
+        (lib.concatStrings (lib.replicate 128 "é"))
+      ];
+    assert lib.all
+      (fields: rejected { scene.window.rules = [ ({ app_id = "org.example.Terminal"; } // fields) ]; })
+      [
+        { }
+        { opacity = 0; }
+        { radius = -1; }
+        { shadow_alpha = 256; }
+        {
+          ring = 1;
+          motion.reduced = true;
+        }
+      ];
     assert rejected { desktop.ipc_reload = "true"; };
     assert rejected { desktop.ipc_reload = 1; };
     assert rejected { desktop.xwayland = "true"; };
@@ -624,6 +703,7 @@ in
       base = tomllib.loads(Path("${base}").read_text())
       assert base["keyboard"]["bindings"][0]["action"] == "quit"
       assert base["keyboard"]["repeat_rate_hz"] == 31
+      assert base["scene"]["window"]["rules"] == [{"app_id": "from-settings", "radius": 200}]
       profile = tomllib.loads(Path("${profile}").read_text())
       assert profile["include"] == ["base.toml"]
       assert base["desktop"]["ipc_reload"] is True
@@ -639,8 +719,14 @@ in
           {"app_id": "org.example.Terminal", "output": "DP-1", "workspace": "new", "floating": True},
           {"app_id": "org.example.terminal", "floating": True},
       ]
+      assert placement["scene"]["window"] == {"radius": 9, "rules": [
+          {"app_id": "org.example.Terminal", "radius": 0, "ring": 255, "shadow": 12,
+           "opacity": 1, "inactive_dim": 32, "preview_dim": 48, "backdrop_dim": 64, "shadow_alpha": 80},
+          {"app_id": "org.example.terminal", "opacity": 255},
+      ]}
       cleared = tomllib.loads(Path("${clearPlacement}").read_text())
       assert cleared["include"] == ["placement.toml"] and cleared["desktop"]["rules"] == []
+      assert cleared["scene"]["window"] == {"rules": []}
       sharing = tomllib.loads(Path("${castProfile}").read_text())
       assert sharing["desktop"]["screencast"] is True
       assert sharing["keyboard"]["bindings"] == [
@@ -660,7 +746,7 @@ in
       assert profile["outputs"]["Virtual-1"]["scale"] == 1.5
       assert abs(profile["outputs"]["DP-2"]["scale"] - 121 / 120) <= math.ulp(121 / 120)
       assert profile["keyboard"] == {"repeat_delay_ms": 325}
-      assert profile["scene"]["window"]["radius"] == 8
+      assert profile["scene"]["window"] == {"radius": 8}
       lock = tomllib.loads(Path("${lockProfile}").read_text())
       assert lock["desktop"]["idle_lock_seconds"] == 86400
       assert lock["keyboard"]["bindings"] == [

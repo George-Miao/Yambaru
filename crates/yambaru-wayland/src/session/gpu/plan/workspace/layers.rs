@@ -2,7 +2,7 @@ use std::rc::Rc;
 
 use smithay::utils::{Logical, Physical, Point, Rectangle};
 use smithay::wayland::compositor::with_states;
-use yambaru_color::style::{Role, Style};
+use yambaru_color::style::Role;
 use yambaru_core::control::Lifetime;
 use yambaru_core::geometry::Rect;
 use yambaru_core::motion;
@@ -53,7 +53,6 @@ impl Fill {
 struct View {
     origin: Location,
     scale: f64,
-    style: Option<Style>,
     hook: bool,
 }
 
@@ -74,16 +73,17 @@ impl View {
         self,
         first: usize,
         count: usize,
-        fit: Fit,
+        projection: Projection,
         visual: Option<&Visual>,
         outer: Option<&Fit>,
         ghost: bool,
     ) -> Window {
+        let fit = projection.fit;
         let bounds = self.map(fit.bounds(), outer);
         let clip = projected::viewport(fit, self.origin, self.scale, outer);
         let scale = (self.scale * outer.map_or(1., Fit::scale)) as f32;
         let mut window = Window::plain(first, count, clip);
-        if let Some(style) = self.style {
+        if let Some(style) = projection.style {
             window.style = style;
             window.scale = scale;
             window.bounds = bounds;
@@ -192,7 +192,6 @@ impl Receipt {
         let view = View {
             origin,
             scale: self.scene.scale,
-            style: state.scene_profile().map(|p| p.style),
             hook: state.window_hook.is_some(),
         };
         for &(rect, color) in plan.preview_fills() {
@@ -269,9 +268,9 @@ impl Receipt {
         self.scene.members = members;
         let count = self.scene.samples.len() - first;
         if count > 0 {
-            let fit = projection(&plan.ghost_layers()[0]).fit;
+            let ghost = projection(&plan.ghost_layers()[0]);
             self.windows
-                .push(view.group(first, count, fit, None, None, true));
+                .push(view.group(first, count, ghost, None, None, true));
         }
         Ok(())
     }
@@ -312,10 +311,10 @@ impl Receipt {
         if count == 0 {
             return;
         }
-        let fit = projection(&tree[tree.len() - 1]).fit;
-        if view.style.is_some() {
+        let body = projection(&tree[tree.len() - 1]);
+        if body.style.is_some() {
             self.windows
-                .push(view.group(first, count, fit, visual, outer, false));
+                .push(view.group(first, count, body, visual, outer, false));
         }
         if let Some(visual) = visual {
             self.bodies.push(Body {
@@ -333,7 +332,7 @@ impl Receipt {
         private: bool,
     ) -> Option<Part> {
         let p = projection(layer);
-        let raster = if view.style.is_some() || self.scene.members.is_none() {
+        let raster = if p.style.is_some() || self.scene.members.is_none() {
             p.grouped(
                 layer.bounds,
                 view.origin,
@@ -385,6 +384,7 @@ impl Receipt {
         let p = Projection {
             target: visual.target,
             fit: visual.fit,
+            style: Some(visual.style),
             popup: false,
         };
         for part in &body.parts {
@@ -423,14 +423,8 @@ impl Receipt {
         }
         if !parts.is_empty() {
             *remaining = budget;
-            self.windows.push(view.group(
-                first,
-                parts.len(),
-                visual.fit,
-                Some(visual),
-                None,
-                false,
-            ));
+            self.windows
+                .push(view.group(first, parts.len(), p, Some(visual), None, false));
             self.bodies.push(Body {
                 lifetime: visual.lifetime,
                 parts,
