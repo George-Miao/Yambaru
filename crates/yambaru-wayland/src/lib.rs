@@ -10,8 +10,8 @@ pub use session::FrameMetrics;
 pub use session::{
     AppearanceRules, Background, Export, GrabOwner, GraphicsConfig, InitialPlacement, NativeOutput,
     NativeStatus, OutputConfig, PlacementEffect, PlacementOutput, PlacementRules,
-    PlacementWorkspace, SceneProfile, Session, Target, TestInput, WindowConfig, WorkspaceMode,
-    WorkspaceStatus, keyboard,
+    PlacementWorkspace, SceneProfile, Screenshot, Session, Target, TestInput, WindowConfig,
+    WorkspaceMode, WorkspaceStatus, keyboard,
 };
 pub use trackpad::{Trackpad, TrackpadError};
 pub use yambaru_color::style::Style;

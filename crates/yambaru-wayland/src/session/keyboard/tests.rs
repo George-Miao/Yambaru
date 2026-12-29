@@ -452,6 +452,12 @@ fn desktop_chords_own_one_pair_but_not_f12_or_inhibited_input() {
         (DESKTOP, 16, false, Route::Fire(Action::Close)),
         (DESKTOP, 16, true, Route::Fire(Action::Quit)),
         (DESKTOP, 31, true, Route::Fire(Action::StopSharing)),
+        (DESKTOP, 25, true, Route::Fire(Action::ScreenshotOutput)),
+        (OPEN, 25, true, Route::Forward),
+        (guarded, 25, true, Route::Consume),
+        (Gate::InhibitedDesktop, 25, true, Route::Forward),
+        (Gate::BlockedDesktop, 25, true, Route::Consume),
+        (Gate::Locker, 25, true, Route::Forward),
         (DESKTOP, 31, false, Route::Forward),
         (
             DESKTOP,
@@ -501,8 +507,9 @@ fn desktop_chords_own_one_pair_but_not_f12_or_inhibited_input() {
 }
 
 #[test]
-fn window_edits_only_fire_on_a_fresh_press_after_cooldown() {
+fn desktop_actions_only_fire_on_a_fresh_press_after_cooldown() {
     for action in [
+        Action::ScreenshotOutput,
         Action::MoveToPreviousWorkspace,
         Action::MoveToNextWorkspace,
         Action::ToggleFloating,

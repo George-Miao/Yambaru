@@ -171,6 +171,72 @@ fn cast_masks_the_confirmed_application_before_resolve_and_honors_cursor_opt_out
     });
 }
 
+async fn screenshot(session: &mut Session) -> (crate::Screenshot, crate::Export) {
+    for (index, code) in [125, 42, 25, 25, 42, 125].into_iter().enumerate() {
+        session.input(TestInput::Key(code, index < 3, 10 + index as u32));
+    }
+    loop {
+        session.dispatch().unwrap();
+        if let Some(image) = session.take_screenshot() {
+            return image;
+        }
+        if let Some(at) = session.deadline() {
+            if let Ok(result) = timeout_at(at, session.ready()).await {
+                result.unwrap();
+            }
+        } else {
+            session.ready().await.unwrap();
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires isolated Lavapipe"]
+fn desktop_screenshot_masks_private_pixels_and_excludes_the_cursor() {
+    workspace::render_desktop(async |session| {
+        session.install_keyboard(crate::keyboard::Profile::desktop().prepare().unwrap());
+        session.input(TestInput::Motion(540., 410., 1));
+        workspace::settle(session).await;
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(&[173; 16384]).unwrap();
+        let (conn, _queue, client, surface) = attach(session, &file);
+        client
+            .toplevel
+            .as_ref()
+            .unwrap()
+            .set_app_id("Private".into());
+        surface.commit();
+        conn.flush().unwrap();
+        position(session).await;
+        let (first, public) = screenshot(session).await;
+        assert_eq!((public.width, public.height), (640, 480));
+        assert!(public.bgra[(48 * 640 + 48) * 4] > 140);
+        assert_eq!(public.bgra.as_chunks::<4>().0[410 * 640 + 540], BLACK);
+        assert!(session.finish_screenshot(first));
+        assert!(session.take_export().is_none());
+
+        session
+            .configure_scene(
+                GraphicsConfig {
+                    private_apps: vec!["Private".into()],
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+        session.input(TestInput::Motion(520., 410., 20));
+        let fresh = wait(session, 0).await;
+        assert_eq!(pixel(session, 0, 48, 48), [173, 173, 173, 255]);
+        assert!(pixel(session, 0, 520, 410)[0] > 235);
+        assert!(session.flip(fresh, STAMP, fresh.frame));
+        let (second, hidden) = screenshot(session).await;
+        assert_eq!(hidden.bgra.as_chunks::<4>().0[48 * 640 + 48], BLACK);
+        assert_eq!(hidden.bgra.as_chunks::<4>().0[410 * 640 + 520], BLACK);
+        assert!(session.request_lock());
+        assert!(!session.finish_screenshot(second));
+    });
+}
+
 async fn capture(session: &mut Session) -> Vec<u8> {
     session.fixture_export(0).unwrap();
     export::ready(session).await;

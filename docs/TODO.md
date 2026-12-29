@@ -2,7 +2,7 @@
 
 The [handoff](HANDOFF.md) defines the requirements and test fixtures. The [changelog](../CHANGELOG.md) records what landed under the same item IDs. Check an item after review, integration and its checks. Keep the stage exit open until its evidence is available, including any required hardware runs.
 
-**In progress: S07.3.** Add a desktop shortcut to save a private SDR image of the active output. Check both renderers, protected windows and revocation on lock or output replacement. Region and window selection follow separately.
+**In progress: S07.3.** Add focused-window screenshots. Limit rendering to the chosen window before effects and crop to its displayed bounds. Then add interactive region, window and output selection with an optional cursor.
 
 ## S00
 
@@ -210,6 +210,10 @@ The NixOS [monitor sharing option](../README.md#optional-monitor-sharing) select
 **S07.3** Fullscreen hides ordinary top panels and idle labels on the controlling output. Overlay notifications and panels with exclusive keyboard access remain available. The headless checks cover a resize on another output and a fullscreen window with no drawable pixels. `yambaru-color` checks that a hidden panel's new buffer is presented only after a successful restore, even if the first display update fails. In `yambaru-shell-vm`, the pointer switches from Waybar to foot in fullscreen and back to the same panel on restore. A mako notification on Overlay stays clickable.
 
 `cargo xtask idle` exercises idle notification and inhibition. An inhibitor must belong to visible content to postpone the optional idle lock.
+
+[Desktop screenshots](../README.md#desktop-screenshots) use Super+Shift+P (`screenshot-output`) for the active output. The private PNG is temporary. Selection of a region or individual window and cursor inclusion remain open.
+
+`yambaru-desktop-vm` decoded two mode-0600 sRGB PNGs of the same terminal. After a privacy reload only the opaque mask remained. Pixman and `yambaru-color` checked permitted pixels, cursor exclusion and refusal to publish after lock. The software fixture also covered replacing the output and restoring a previous privacy policy during encoding. `yambaru-session`, `yambaru-export` and `yambaru-cast-vm` passed with the shortcut installed.
 
 **S07.4** The VKMS fixture checks both sides of the idle-lock deadline with an isolated runtime. If a lock becomes due during a settings reload, the lock wins and the previous privacy policy remains in force. The check also runs without a login session.
 

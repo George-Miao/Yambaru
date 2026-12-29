@@ -116,6 +116,7 @@ fn extra_bindings_cannot_shadow_a_chord_in_any_layout() {
         // Physical M on US produces a comma on French AZERTY.
         ("", "symbol='comma'\nmodifiers=['super']"),
         ("", "symbol='s'\nmodifiers=['shift','super']"),
+        ("", "code=25\nmodifiers=['shift','super']"),
         ("", "symbol='space'\nmodifiers=['shift','super']"),
         ("", "symbol='Page_Down'\nmodifiers=['shift','super']"),
         // Physical Y on US is Z on German.
@@ -167,6 +168,7 @@ fn native_rejects_desktop_commands_but_keeps_layout_switching() {
         "'toggle-floating'",
         "'toggle-maximized'",
         "'toggle-fullscreen'",
+        "'screenshot-output'",
         "'previous-workspace'",
         "'next-workspace'",
         "'move-to-previous-workspace'",
@@ -184,8 +186,13 @@ fn native_rejects_desktop_commands_but_keeps_layout_switching() {
 }
 
 #[test]
-fn window_toggles_require_a_press() {
-    for action in ["toggle-floating", "toggle-maximized", "toggle-fullscreen"] {
+fn toggles_and_screenshots_require_a_press() {
+    for action in [
+        "toggle-floating",
+        "toggle-maximized",
+        "toggle-fullscreen",
+        "screenshot-output",
+    ] {
         for list in ["bindings", "extra_bindings"] {
             for trigger in ["release", "repeat"] {
                 let text = format!(

@@ -210,6 +210,15 @@ impl Workspaces {
         self.displayed.get(&output)?.preview
     }
 
+    pub(super) fn capture_page(&self, head: usize) -> Option<(WorkspaceId, u64)> {
+        let output = self.heads.get(&head)?.0;
+        let shown = self.displayed.get(&output)?;
+        (shown.preview.is_none()
+            && !shown.targets.is_passive()
+            && self.scene.desktop().active(output) == Some(shown.workspace))
+        .then_some((shown.workspace, shown.switches))
+    }
+
     fn connect(&mut self, head: usize, connector: &str, output: Output) -> io::Result<OutputId> {
         let saved = SavedOutput::new(connector, None);
         let id = self

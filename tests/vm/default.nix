@@ -31,7 +31,7 @@ let
   checkInput = pkgs.writers.writePython3Bin "check-input" {
     libraries = [ pkgs.python3Packages.evdev ];
   } ./devices.py;
-  python = pkgs.python3.withPackages (p: [ p.evdev ]);
+  python = pkgs.python3.withPackages (p: [ p.evdev ] ++ pkgs.lib.optional desktop p.pillow);
   observer =
     name: input:
     pkgs.runCommand name

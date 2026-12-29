@@ -1,11 +1,12 @@
-//! A launcher-owned peer can request one monitor grant. Selection, indicator
-//! presentation and delivery to one particular buffer are separate lifetimes.
+//! One filtered monitor render at a time. A portal grant can write only to
+//! its own buffer; a local shortcut can send pixels only to the PNG encoder.
 
 mod display;
 mod feed;
 pub(super) mod paint;
 mod protocol;
 mod shm;
+mod shot;
 
 #[cfg(test)]
 pub(super) mod tests;
@@ -27,6 +28,9 @@ use wayland_server::{Client, Resource};
 pub(super) use self::display::Portal;
 pub(super) use self::paint::indicator;
 use self::shm::Size;
+pub use self::shot::Screenshot;
+use self::shot::Shot;
+use super::render::Head;
 use super::{Session, State, server};
 
 const PERIOD: Duration = Duration::from_nanos(1_000_000_000_u64.div_ceil(15));
@@ -38,6 +42,7 @@ pub(super) struct Cast {
     epoch: u64,
     revision: u64,
     grant: Option<Grant>,
+    shot: Option<Box<Shot>>,
     paint: Option<paint::Job>,
     next: Option<Instant>,
 }
@@ -60,6 +65,21 @@ struct Source {
 }
 
 impl Source {
+    fn new(state: &State, head: &Head) -> Option<Self> {
+        state.workspace_status(head.id)?;
+        let mode = head.output.current_mode()?;
+        Some(Self {
+            frame: Frame {
+                head: head.id,
+                revision: state.cast.revision + 1,
+            },
+            output: head.output.clone(),
+            mode,
+            scale: head.output.current_scale().fractional_scale(),
+            size: Size::new(mode.size.w, mode.size.h)?,
+        })
+    }
+
     fn current(&self, state: &State) -> bool {
         state
             .heads
@@ -88,9 +108,15 @@ struct Pending {
 }
 
 #[derive(Debug)]
+enum Recipient {
+    Portal(ObjectId),
+    Screenshot,
+}
+
+#[derive(Debug)]
 pub(super) struct Ticket {
     frame: Frame,
-    request: ObjectId,
+    recipient: Recipient,
     size: Size,
     cursor: bool,
 }
@@ -106,6 +132,10 @@ impl Ticket {
 
     pub(super) fn cursor(&self) -> bool {
         self.cursor
+    }
+
+    pub(super) fn local(&self) -> bool {
+        matches!(self.recipient, Recipient::Screenshot)
     }
 }
 
@@ -185,6 +215,7 @@ impl State {
             .as_ref()
             .is_some_and(|peer| peer.owns(client))
             || self.cast.grant.is_some()
+            || self.cast.shot.is_some()
             || !self.keyboard_active
             || self.locked()
         {
@@ -192,18 +223,7 @@ impl State {
         }
         let live = display::monitor(output)?;
         let head = self.heads.iter().find(|head| head.output == live)?;
-        self.workspace_status(head.id)?;
-        let mode = head.output.current_mode()?;
-        Some(Source {
-            frame: Frame {
-                head: head.id,
-                revision: self.cast.revision + 1,
-            },
-            output: head.output.clone(),
-            mode,
-            scale: head.output.current_scale().fractional_scale(),
-            size: Size::new(mode.size.w, mode.size.h)?,
-        })
+        Source::new(self, head)
     }
 
     fn start_cast(
@@ -219,6 +239,7 @@ impl State {
                 .as_ref()
                 .is_some_and(|peer| peer.owns(client))
                 && self.cast.grant.is_none()
+                && self.cast.shot.is_none()
                 && self.keyboard_active
                 && !self.locked()
                 && source.frame.revision == self.cast.revision + 1
@@ -269,6 +290,7 @@ impl State {
     // selection into a new grant after this boundary.
     pub(super) fn stop_sharing(&mut self) {
         self.cast.epoch += 1;
+        self.cancel_screenshot();
         self.end_cast();
         if let Some(peer) = self.cast.peer.take() {
             peer.disconnect();
@@ -324,6 +346,9 @@ impl State {
     }
 
     pub(super) fn cast_deadline(&self) -> Option<Instant> {
+        if let Some(shot) = &self.cast.shot {
+            return Some(shot.deadline());
+        }
         let grant = self.cast.grant.as_ref()?;
         let pending = grant.pending.as_ref()?;
         if grant.presented && !pending.rendering {
@@ -335,6 +360,9 @@ impl State {
 
     pub(super) fn next_cast(&mut self) -> Option<Ticket> {
         self.sync_cast();
+        if let Some(shot) = &mut self.cast.shot {
+            return shot.start();
+        }
         let grant = self.cast.grant.as_mut()?;
         let pending = grant.pending.as_mut()?;
         if !grant.presented
@@ -347,19 +375,26 @@ impl State {
         self.cast.next = Some(Instant::now() + PERIOD);
         Some(Ticket {
             frame: grant.source.frame,
-            request: pending.resource.id(),
+            recipient: Recipient::Portal(pending.resource.id()),
             size: grant.source.size,
             cursor: grant.cursor,
         })
     }
 
     pub(super) fn cast_current(&self, ticket: &Ticket) -> bool {
+        let Recipient::Portal(request) = &ticket.recipient else {
+            return self
+                .cast
+                .shot
+                .as_ref()
+                .is_some_and(|shot| shot.accepts(self, ticket.frame));
+        };
         self.cast_frame(ticket.head()) == Some(ticket.frame)
             && self.cast.grant.as_ref().is_some_and(|grant| {
                 grant.presented
                     && grant.pending.as_ref().is_some_and(|pending| {
                         pending.rendering
-                            && pending.resource.id() == ticket.request
+                            && pending.resource.id() == *request
                             && pending.resource.is_alive()
                             && pending.buffer.is_alive()
                             && Instant::now() < pending.expires
@@ -369,12 +404,20 @@ impl State {
 
     pub(super) fn fail_cast(&mut self, ticket: Ticket) {
         if self.cast_current(&ticket) {
-            self.end_cast();
+            if ticket.local() {
+                self.cancel_screenshot();
+            } else {
+                self.end_cast();
+            }
         }
     }
 
     pub(super) fn publish_cast(&mut self, ticket: Ticket, bgra: &[u8], presented: Duration) {
         if !self.cast_current(&ticket) {
+            return;
+        }
+        if ticket.local() {
+            self.cast.shot.as_mut().unwrap().complete(bgra);
             return;
         }
         let grant = self.cast.grant.as_mut().unwrap();

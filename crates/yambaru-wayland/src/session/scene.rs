@@ -555,8 +555,9 @@ impl State {
         }
         if let Some(frame) = cast {
             self.cast_presented(frame);
-            self.confirm_cast(id, stamp);
         }
+        // A local still, unlike a portal stream, has no sharing indicator.
+        self.confirm_cast(id, stamp);
         true
     }
 

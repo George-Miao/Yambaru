@@ -4,6 +4,7 @@ use std::os::unix::net::UnixStream;
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
+pub use cast::Screenshot;
 pub use gpu::Export;
 #[cfg(feature = "test-input")]
 pub use gpu::FrameMetrics;

@@ -48,7 +48,7 @@ impl Feed {
         if frame.size() != self.ticket.size()
             || frame.target.generation != head.generation
             || !state.cast_current(&self.ticket)
-            || !evidence.current(head, state)
+            || !evidence.current(head, state, &self.ticket)
         {
             return Err(io::ErrorKind::Interrupted.into());
         }

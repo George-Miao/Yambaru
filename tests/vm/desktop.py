@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import re
+import stat
 from subprocess import Popen, check_output, run
 import sys
 from time import monotonic
@@ -140,6 +141,39 @@ def empty_tail(last, *others, ready=lambda: True):
     retired = {identity(head["workspace"]) for head in (last, *others)}
     head = idle_head(last["presented_frame"], focused=False, ready=ready, retired=retired)
     return head["presented_frame"]
+
+
+def screenshots(keyboard):
+    from PIL import Image
+
+    head = idle_head(None, focused=True, ready=lambda: framed("startup"))
+    assert not list(RUNTIME.glob("yambaru-sdr-*.png"))
+
+    def capture():
+        offset = LOG.stat().st_size
+        chord(keyboard, e.KEY_LEFTSHIFT, e.KEY_P)
+        prefix = "yambaru: screenshot saved: "
+        path = Path(diagnostic(offset, prefix).split(prefix)[1].strip())
+        assert path.parent == RUNTIME and path.match("yambaru-sdr-*.png")
+        info = path.lstat()
+        assert stat.S_ISREG(info.st_mode) and stat.S_IMODE(info.st_mode) == 0o600
+        assert info.st_uid == 1000 and info.st_nlink == 1
+        with Image.open(path) as image:
+            assert image.format == "PNG" and image.mode == "RGBA"
+            assert image.size == (head["width"], head["height"]) and image.info["srgb"] in range(4)
+            assert image.getextrema()[3] == (255, 255)
+            return path, image.getextrema()[:3]
+
+    first, visible = capture()
+    assert any(high - low > 64 for low, high in visible), visible
+    stamp = first.stat().st_mtime_ns
+    reload_profile('\n[scene]\nprivate_apps = ["startup"]\n')
+    second, hidden = capture()
+    assert hidden == ((13, 13), (18, 18), (23, 23)), hidden
+    assert first != second and first.stat().st_mtime_ns == stamp
+    assert set(RUNTIME.glob("yambaru-sdr-*.png")) == {first, second}
+    reload_profile("")
+    print("desktop: private sRGB screenshots exclude protected terminals")
 
 
 def close_terminal(keyboard, name, after=None):
@@ -356,6 +390,7 @@ def quit_with_terminal(keyboard, frame):
 def main():
     with devices(keys=KEYS) as (keyboard, mouse), open_pad() as pad:
         start(export=False)
+        screenshots(keyboard)
         close_terminal(keyboard, "startup")
         lifecycle()
         origin = idle_head(None, focused=False)

@@ -135,6 +135,7 @@ let
         "move-to-next-workspace"
         "lock"
         "stop-sharing"
+        "screenshot-output"
         "close"
         "quit"
         "spawn"
@@ -234,6 +235,7 @@ let
         "toggle-floating"
         "toggle-maximized"
         "toggle-fullscreen"
+        "screenshot-output"
         "move-to-previous-workspace"
         "move-to-next-workspace"
       ])

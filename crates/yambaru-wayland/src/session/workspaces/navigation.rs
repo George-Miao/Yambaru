@@ -541,6 +541,11 @@ impl State {
                 self.request_lock();
             }
             Shortcut::StopSharing => self.stop_sharing(),
+            Shortcut::ScreenshotOutput => {
+                if let Some(output) = self.shortcut_output() {
+                    self.screenshot(output);
+                }
+            }
             Shortcut::Quit => {
                 if self.shortcut_output().is_some() {
                     self.keys.request(Request::Quit);

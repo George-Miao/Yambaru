@@ -232,6 +232,89 @@ fn two_tiles() -> Fixture {
     f
 }
 
+fn screenshot(f: &mut Fixture, frame: u64) -> (crate::Screenshot, crate::Export) {
+    shortcut(&mut f.session, Action::ScreenshotOutput);
+    f.session.state.paint_cast();
+    f.submit(1, frame);
+    f.session.state.paint_cast();
+    assert!(f.session.take_screenshot().is_none());
+    assert!(
+        f.session
+            .state
+            .flipped(1, frame, std::time::Duration::from_millis(frame * 10))
+    );
+    f.session.state.paint_cast();
+    let shot = f.session.take_screenshot().unwrap();
+    assert!(f.session.take_screenshot().is_none());
+    assert!(f.session.take_export().is_none());
+    shot
+}
+
+#[test]
+fn screenshot_requires_a_flip_and_rechecks_public_surfaces_until_publication() {
+    let mut f = two_tiles();
+    f.session.input(TestInput::Motion(24., 40., 1));
+    let (old, public) = screenshot(&mut f, 1);
+    assert_eq!((public.width, public.height), (96, 64));
+    let sample = |image: &crate::Export, x: usize| image.bgra.as_chunks::<4>().0[40 * 96 + x];
+    assert_eq!(sample(&public, 24), [73, 73, 73, 255]);
+    assert_eq!(sample(&public, 72), [185, 185, 185, 255]);
+
+    let protect = || GraphicsConfig {
+        private_apps: vec!["Right".into()],
+        ..Default::default()
+    };
+    f.session.configure_scene(protect(), None).unwrap();
+    f.session
+        .configure_scene(GraphicsConfig::default(), None)
+        .unwrap();
+    let (new, _) = screenshot(&mut f, 2);
+    assert!(!f.session.finish_screenshot(old));
+    assert!(f.session.finish_screenshot(new));
+
+    f.session.configure_scene(protect(), None).unwrap();
+    let (receipt, hidden) = screenshot(&mut f, 3);
+    assert_eq!(sample(&hidden, 24), [73, 73, 73, 255]);
+    assert_eq!(sample(&hidden, 72), [23, 18, 13, 255]);
+    assert!(f.session.request_lock());
+    assert!(!f.session.finish_screenshot(receipt));
+}
+
+#[test]
+fn replacing_the_screenshot_output_during_encoding_invalidates_its_receipt() {
+    let mut f = two_tiles();
+    let (receipt, _) = screenshot(&mut f, 1);
+    let session = &mut f.session;
+    session.input(TestInput::RemoveOutput(HEAD));
+    let replacement = session.state.virtual_output(HEAD, 0, 1.0, 96, 64).unwrap();
+    session
+        .state
+        .connect_workspace(HEAD, &replacement.head, "Virtual-1")
+        .unwrap();
+    session.outputs.push(replacement);
+    session.state.update_workspaces().unwrap();
+    session.present_workspaces().unwrap();
+    assert!(!session.finish_screenshot(receipt));
+}
+
+#[test]
+fn local_screenshot_cannot_consume_or_replace_a_portal_grant() {
+    let mut f = two_tiles();
+    let mut portal = Portal::new(&mut f.session);
+    portal.start(&mut f.session, HEAD, false);
+    portal.capture(&mut f.session);
+    shortcut(&mut f.session, Action::ScreenshotOutput);
+    f.submit(1, 1);
+    assert!(f.session.state.flipped(1, 1, ms(10)));
+    f.session.state.paint_cast();
+    f.submit(1, 2);
+    assert!(f.session.state.flipped(1, 2, ms(20)));
+    f.session.state.paint_cast();
+    assert!(portal.read(&mut f.session));
+    assert_eq!(portal.pixel(72, 40), [185, 185, 185, 255]);
+    assert!(f.session.take_screenshot().is_none());
+}
+
 #[test]
 fn changed_privacy_retires_a_submitted_cast_before_a_fresh_grant_can_present() {
     const MASK: [u8; 4] = [23, 18, 13, 255];

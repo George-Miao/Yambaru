@@ -248,9 +248,7 @@ pub(super) async fn run(
     let handle = server.handle();
     let fixed_apps = (!desktop && source.is_some()).then(|| config.graphics.private_apps.clone());
     let mut session = bind(socket, target, config, move || handle.binding())?;
-    let mut export = connector
-        .map(|name| export::Sink::new(name, &session))
-        .transpose()?;
+    let mut export = export::Outputs::new(connector, &session)?;
     if desktop {
         session.install_placement_rules(rules);
     }
@@ -396,9 +394,7 @@ pub(super) async fn run(
                     }
                 }
             }
-            if let Some(export) = &mut export {
-                export.dispatch(&mut session.borrow_mut(), event);
-            }
+            export.dispatch(&mut session.borrow_mut(), event);
             let deadline = session.borrow().deadline();
             let ready = poll_fn(|cx| {
                 if redispatch.replace(false) {
@@ -434,7 +430,7 @@ pub(super) async fn run(
                 bridge.wait().await?;
                 Ok(None)
             };
-            let image = async { export::wait(&mut export).await.map(Some) };
+            let image = async { export.wait().await.map(Some) };
             // Keep the same read across other wakes. Once ready, carry its
             // result through next's fairness yield to the next dispatch.
             let settings = async {

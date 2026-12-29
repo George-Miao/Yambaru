@@ -7,6 +7,7 @@ use crate::session::Session;
 
 impl Session {
     pub(in crate::session) fn dispatch_cast(&mut self) -> io::Result<()> {
+        self.sync_screenshot();
         if let Some(gpu) = &mut self.gpu {
             gpu.dispatch_cast(&mut self.state)
         } else {

@@ -312,12 +312,17 @@ let
     action = "toggle-floating";
     cooldown_ms = 250;
   };
-  toggles = [
+  screenshot = {
+    code = 99;
+    action = "screenshot-output";
+  };
+  pressActions = [
     maximize
     fullscreen
     floating
+    screenshot
   ];
-  remapped = file { keyboard.bindings = toggles; };
+  remapped = file { keyboard.bindings = pressActions; };
   spaceKey =
     modifier:
     file {
@@ -640,6 +645,12 @@ in
       keyboard.bindings = [ (floating // { trigger = "release"; }) ];
     };
     assert rejected {
+      keyboard.bindings = [ (screenshot // { trigger = "release"; }) ];
+    };
+    assert rejected {
+      keyboard.extra_bindings = [ (screenshot // { trigger = "repeat"; }) ];
+    };
+    assert rejected {
       keyboard.extra_bindings = [ (floating // { trigger = "repeat"; }) ];
     };
     assert rejected { desktop.idle_lock_seconds = 0; };
@@ -696,6 +707,7 @@ in
           {"code": 33, "modifiers": ["super"], "action": "toggle-maximized", "cooldown_ms": 150},
           {"symbol": "comma", "modifiers": ["super"], "action": "toggle-fullscreen", "trigger": "press"},
           {"symbol": "space", "modifiers": ["super", "ctrl"], "action": "toggle-floating", "cooldown_ms": 250},
+          {"code": 99, "action": "screenshot-output"},
       ]}
       cleared_moves = tomllib.loads(Path("${clearMoves}").read_text())
       assert cleared_moves["include"] == ["moves.toml"]
@@ -772,7 +784,7 @@ in
       # The offline checker deliberately reports the stage, not user input.
       # Vary only the binding list, modifier or second layout to isolate each collision.
       for good, bad in (
-          ("${remapped}", "${file { keyboard.extra_bindings = toggles; }}"),
+          ("${remapped}", "${file { keyboard.extra_bindings = pressActions; }}"),
           ("${commaKey "gb"}", "${commaKey "fr"}"),
           ("${spaceKey "ctrl"}", "${spaceKey "shift"}"),
           ("${pageKey "ctrl"}", "${pageKey "shift"}"),

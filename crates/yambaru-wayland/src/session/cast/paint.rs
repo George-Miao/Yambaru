@@ -158,7 +158,7 @@ impl Cursor {
     }
 }
 
-fn allowed(state: &State, layer: &Layer) -> Option<Target> {
+pub(super) fn allowed(state: &State, layer: &Layer) -> Option<Target> {
     let p = layer.projection?;
     (!p.popup
         && state.control()?.lifetime(p.target).is_some()

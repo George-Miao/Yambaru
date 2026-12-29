@@ -41,6 +41,10 @@ impl Action {
         )
     }
 
+    fn desktop_press(&self) -> bool {
+        self.edits_window() || matches!(self, Self::ScreenshotOutput)
+    }
+
     fn protective(&self) -> bool {
         matches!(self, Self::Lock | Self::StopSharing)
     }
@@ -209,8 +213,8 @@ impl Plan {
                     "lock and stop-sharing require a press without cooldown",
                 ));
             }
-            if binding.action.edits_window() && binding.trigger != Trigger::Press {
-                return Err(invalid("window changes require a press"));
+            if binding.action.desktop_press() && binding.trigger != Trigger::Press {
+                return Err(invalid("this desktop action requires a press"));
             }
             if binding.cooldown_ms > 60_000 {
                 return Err(invalid("keyboard cooldown exceeds 60000 ms"));
@@ -483,7 +487,7 @@ impl<I> Policy<I> {
             && exact
             && let Some(command) = self.bindings.commands.get(&chord)
             && !command.binding.action.protective()
-            && (scope == Scope::Desktop || !command.binding.action.edits_window())
+            && (scope == Scope::Desktop || !command.binding.action.desktop_press())
             && (scope != Scope::Plain || command.binding.action == Action::NextLayout)
         {
             if !gate.admits(&command.binding.action) {

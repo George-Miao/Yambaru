@@ -80,8 +80,8 @@ impl Owner {
 }
 
 impl Evidence {
-    pub fn current(&self, head: &Head, state: &State) -> bool {
-        head.cast_source(state).is_some()
+    pub fn current(&self, head: &Head, state: &State, ticket: &cast::Ticket) -> bool {
+        head.cast_source(state, ticket).is_some()
             && self.owners.iter().all(|owner| {
                 Owner::permitted(
                     state,
@@ -175,11 +175,14 @@ impl Head {
         )
     }
 
-    fn cast_source(&self, state: &State) -> Option<(&Workspace, &Receipt)> {
-        let grant = state.cast_frame(self.id)?;
+    fn cast_source(&self, state: &State, ticket: &cast::Ticket) -> Option<(&Workspace, &Receipt)> {
         let workspace = self.workspace.as_ref()?;
-        let shown = workspace.shown.as_ref()?;
-        (shown.current && shown.indicator.as_ref()?.0 == grant).then_some((workspace, shown))
+        let shown = workspace.shown.as_ref().filter(|shown| shown.current)?;
+        if ticket.local() {
+            return (!shown.passive && shown.indicator.is_none()).then_some((workspace, shown));
+        }
+        let grant = state.cast_frame(self.id)?;
+        (shown.indicator.as_ref()?.0 == grant).then_some((workspace, shown))
     }
 
     pub(in crate::session::gpu) fn capture_cast(
@@ -190,7 +193,7 @@ impl Head {
         cursor: &Texture,
         ticket: &cast::Ticket,
     ) -> Result<(Frame, Evidence), Error> {
-        let (workspace, shown) = self.cast_source(state).ok_or(Error::Busy)?;
+        let (workspace, shown) = self.cast_source(state, ticket).ok_or(Error::Busy)?;
         if target.generation != self.generation
             || self.destination.kind() != yambaru_color::Kind::Sdr
         {

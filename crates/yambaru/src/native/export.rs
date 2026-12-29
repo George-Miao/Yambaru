@@ -11,11 +11,83 @@ use futures_lite::future::or;
 use nix::sys::signal::{SIGUSR1, SigSet};
 use nix::sys::signalfd::{SfdFlags, SignalFd};
 use rustix::fs::{AtFlags, CWD, Mode, OFlags, linkat, open, openat};
-use yambaru_wayland::{Export, Session};
+use yambaru_wayland::{Export, Screenshot, Session};
+
+type Encoder = JoinHandle<io::Result<Image>>;
+
+/// Desktop input never arms the signal handler. Each destination owns at
+/// most one worker, and only the session thread can link a finished file.
+pub(super) struct Outputs {
+    signal: Option<Sink>,
+    screenshot: Option<(Screenshot, Encoder)>,
+}
+
+pub(super) enum Wake {
+    Signal(Event),
+    Screenshot(io::Result<Image>),
+}
+
+impl Outputs {
+    pub(super) fn new(connector: Option<String>, session: &Session) -> io::Result<Self> {
+        Ok(Self {
+            signal: connector.map(|name| Sink::new(name, session)).transpose()?,
+            screenshot: None,
+        })
+    }
+
+    pub(super) async fn wait(&mut self) -> io::Result<Wake> {
+        let signal = async { wait(&mut self.signal).await.map(Wake::Signal) };
+        let image = async {
+            let Some((_, task)) = &mut self.screenshot else {
+                return pending().await;
+            };
+            Ok(Wake::Screenshot(encoded(task).await))
+        };
+        or(signal, image).await
+    }
+
+    pub(super) fn dispatch(&mut self, session: &mut Session, event: Option<Wake>) {
+        let signal = match event {
+            None => None,
+            Some(Wake::Signal(event)) => Some(event),
+            Some(Wake::Screenshot(image)) => {
+                let (receipt, _) = self.screenshot.take().expect("completed PNG worker");
+                if session.finish_screenshot(receipt) {
+                    match image.and_then(|image| image.publish()) {
+                        Ok(path) => eprintln!("yambaru: screenshot saved: {}", path.display()),
+                        Err(error) => eprintln!("yambaru: screenshot failed: {error}"),
+                    }
+                }
+                None
+            }
+        };
+        if let Some(sink) = &mut self.signal {
+            sink.dispatch(session, signal);
+        }
+        if self.screenshot.is_none()
+            && let Some((receipt, frame)) = session.take_screenshot()
+        {
+            self.screenshot = Some((receipt, encode(frame)));
+        }
+    }
+}
+
+fn encode(frame: Export) -> Encoder {
+    spawn_blocking(move || {
+        let dir = env::var_os("XDG_RUNTIME_DIR")
+            .ok_or_else(|| io::Error::other("missing XDG_RUNTIME_DIR"))?;
+        Image::encode(Path::new(&dir), frame)
+    })
+}
+
+async fn encoded(task: &mut Encoder) -> io::Result<Image> {
+    task.await
+        .unwrap_or_else(|_| Err(io::Error::other("PNG worker failed")))
+}
 
 /// A single flight from signal receipt to publication. Never queue another
 /// generation's request behind a busy renderer or a slow filesystem.
-pub(super) struct Sink {
+struct Sink {
     signal: PollFd<SignalFd>,
     connector: String,
     permission: Option<Permission>,
@@ -69,7 +141,7 @@ enum State {
     Encoding {
         lease: Lease,
         revoked: Option<io::Error>,
-        task: JoinHandle<io::Result<Image>>,
+        task: Encoder,
     },
 }
 
@@ -78,7 +150,7 @@ pub(super) enum Event {
     Encoded(io::Result<Image>),
 }
 
-pub(super) async fn wait(sink: &mut Option<Sink>) -> io::Result<Event> {
+async fn wait(sink: &mut Option<Sink>) -> io::Result<Event> {
     let Some(sink) = sink else {
         return pending().await;
     };
@@ -86,10 +158,7 @@ pub(super) async fn wait(sink: &mut Option<Sink>) -> io::Result<Event> {
         let State::Encoding { task, .. } = &mut sink.state else {
             return pending().await;
         };
-        let image = task
-            .await
-            .unwrap_or_else(|_| Err(io::Error::other("PNG worker failed")));
-        Ok(Event::Encoded(image))
+        Ok(Event::Encoded(encoded(task).await))
     };
     let signal = async {
         loop {
@@ -103,7 +172,7 @@ pub(super) async fn wait(sink: &mut Option<Sink>) -> io::Result<Event> {
 }
 
 impl Sink {
-    pub(super) fn new(connector: String, session: &Session) -> io::Result<Self> {
+    fn new(connector: String, session: &Session) -> io::Result<Self> {
         Self::open(connector, Permission::current(session))
     }
 
@@ -134,7 +203,7 @@ impl Sink {
         event.filter(|event| !matches!(event, Event::Request))
     }
 
-    pub(super) fn dispatch(&mut self, session: &mut Session, event: Option<Event>) {
+    fn dispatch(&mut self, session: &mut Session, event: Option<Event>) {
         let event = self.ingress(Permission::current(session), event);
         let result = match self.state {
             State::Encoding { .. } => {
@@ -165,11 +234,7 @@ impl Sink {
             self.state = State::Encoding {
                 lease,
                 revoked: None,
-                task: spawn_blocking(move || {
-                    let dir = env::var_os("XDG_RUNTIME_DIR")
-                        .ok_or_else(|| io::Error::other("missing XDG_RUNTIME_DIR"))?;
-                    Image::encode(Path::new(&dir), frame)
-                }),
+                task: encode(frame),
             };
         }
         match event {
@@ -242,6 +307,8 @@ impl Image {
         )?);
         for pixel in frame.bgra.as_chunks_mut::<4>().0 {
             pixel.swap(0, 2);
+            // XRGB's unused byte need not be opaque on a software target.
+            pixel[3] = 255;
         }
         let mut encoder = png::Encoder::new(&mut file, frame.width, frame.height);
         encoder.set_color(png::ColorType::Rgba);
@@ -415,7 +482,7 @@ mod tests {
                 Export {
                     width: 1,
                     height: 1,
-                    bgra: vec![20, 42, 235, 255],
+                    bgra: vec![20, 42, 235, 0],
                 },
             )
         };

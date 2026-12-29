@@ -61,6 +61,27 @@ exact command and tty, then `kill -TERM PID` with its numeric process ID.
   **Super + F** uses the whole display. Press the same shortcut again to
   restore the window. If you entered fullscreen from maximized, Super + F
   returns to maximized. Super + M has no effect while fullscreen.
+- **Super + Shift + P** saves an [SDR screenshot](#desktop-screenshots) of
+  the active output without the pointer.
+
+### Desktop screenshots
+
+In `--desktop`, **Super + Shift + P** (`screenshot-output`) follows
+keyboard focus, not a pointer parked on another monitor. You can remap it
+to another press. Pixman and Vulkan both save a new sRGB PNG in
+`$XDG_RUNTIME_DIR/yambaru-sdr-*.png` (mode `0600`). The compositor log
+shows the saved path. Move the file elsewhere before logging out to keep it.
+
+The image contains the ordinary windows of the confirmed workspace.
+[Protected apps](#output-color-and-protected-windows), transient windows,
+popups, shell panels, workspace labels and the cursor are excluded.
+Wait for a stable desktop and stop any active monitor share first.
+Locking, leaving the seat, changing protection or losing the output
+cancels a pending save. The directory must support unnamed files.
+The maximum is 8192 pixels per side and 16,777,216 pixels in total.
+
+This shortcut neither arms [signal export](#one-shot-sdr-export) nor
+allows screen access from `yam` or ordinary Wayland clients.
 
 ### Desktop shortcuts
 
@@ -1070,8 +1091,9 @@ Each accepted request exports one independently rendered sRGB PNG to a new
 `$XDG_RUNTIME_DIR/yambaru-sdr-*.png` file (mode `0600`). Read the path or
 failure in the compositor log. Wait for that result before sending another
 signal. No capture is available over IPC. Without the option, SIGUSR1 does
-nothing. Neither the unarmed nor the software-only Pixman session writes an
-image. The runtime directory must support unnamed temporary files. Missing
+nothing. This signal cannot save an image on Pixman. For interactive use
+on either renderer, see [desktop screenshots](#desktop-screenshots).
+The runtime directory must support unnamed temporary files. Missing
 or replaced heads, write failures and unsupported sizes (over 8192 x 4320
 pixels in total) cannot publish a partial image. Use only non-sensitive test
 content and remove the image when finished.
