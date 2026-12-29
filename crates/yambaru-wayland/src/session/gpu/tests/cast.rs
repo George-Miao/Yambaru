@@ -14,7 +14,7 @@ use crate::{GraphicsConfig, OutputConfig, OutputRotation};
 const BLACK: [u8; 4] = [0, 0, 0, 255];
 const STAMP: Duration = Duration::new(19, 197_835_421);
 
-async fn receive(session: &mut Session, portal: &mut Portal) {
+pub(super) async fn receive(session: &mut Session, portal: &mut Portal) {
     loop {
         session.dispatch().unwrap();
         if portal.read(session) {
@@ -503,7 +503,7 @@ fn window_screenshot_redacts_the_backdrop_before_blending() {
     });
 }
 
-async fn capture(session: &mut Session) -> Vec<u8> {
+pub(super) async fn capture(session: &mut Session) -> Vec<u8> {
     session.fixture_export(0).unwrap();
     export::ready(session).await;
     let image = session.take_export().unwrap().unwrap();

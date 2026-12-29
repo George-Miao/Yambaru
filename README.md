@@ -151,9 +151,30 @@ exact command and tty, then `kill -TERM PID` with its numeric process ID.
   window on the keyboard workspace, even when nothing has focus. Its tile
   or floating bounds stay in place. Exit another window's maximized or
   fullscreen view first if it would cover the restored window.
+- **Super + F1** opens [searchable shortcut help](#shortcut-help).
 - **Super + P** opens the [SDR screenshot picker](#desktop-screenshots).
   **Super + Shift + P** saves the active output immediately.
   **Super + Ctrl + P** saves just the focused window.
+
+### Shortcut help
+
+Press **Super + F1** (`shortcut-help`) to see the shortcuts for the
+current keyboard layout. Type to filter by key, action, mode or trigger.
+For example, `shift window` finds rows containing both words. Backspace
+removes a character. Use Up, Down, Page Up, Page Down, Home and End to
+browse. Escape closes the list. Selecting a row never runs its action.
+
+The list follows keyboard focus, not the pointer. Search stays out of
+apps and input methods. Lock and stop-sharing shortcuts still work.
+Accepting a new profile closes the list. `yam snapshot` reports `help`
+only after the panel appears, without the query, labels or selection.
+Screenshots and shares omit the panel.
+
+To give a shortcut a searchable name, add `label = "Open notes"` to its
+binding. Use 1 to 96 UTF-8 bytes without control characters or surrounding
+whitespace. The guide never shows command arguments or scratchpad names
+as automatic labels. If you [replace the defaults](#desktop-shortcuts),
+keep a `shortcut-help` binding to make the list available.
 
 ### Switch recent windows
 
@@ -254,6 +275,7 @@ version = 1
 code = 49
 modifiers = ["super", "shift"]
 action = "move-to-next-workspace"
+label = "Move to the next workspace"
 ```
 
 With [Home Manager](#optional-wayland-login), set

@@ -327,7 +327,7 @@ impl State {
     pub(in crate::session) fn suspend_workspace_focus(
         &mut self,
     ) -> Option<(Window, Lifetime, u64)> {
-        self.cancel_recent();
+        self.cancel_dialog();
         self.invalidate_activation();
         let lab = self.workspaces.as_mut()?;
         lab.focus_revision += 1;

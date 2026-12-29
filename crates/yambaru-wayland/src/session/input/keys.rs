@@ -13,7 +13,7 @@ use crate::native;
 use crate::session::Session;
 use crate::session::ime::ImeKeyboard;
 use crate::session::keyboard::{
-    Action, Gate, Masks, Policy, Prepared, Request, Route, Scope, Status,
+    Action, Gate, Guide, Masks, Policy, Prepared, Request, Route, Scope, Status,
 };
 
 #[derive(Default)]
@@ -28,6 +28,10 @@ pub(in crate::session) struct Keys {
 impl Keys {
     pub(in crate::session) fn status(&self) -> Status<'_> {
         self.policy.status()
+    }
+
+    pub(in crate::session) fn active_guide(&self, group: u32) -> Option<Guide> {
+        (!self.policy.pending()).then(|| self.policy.guide(group))
     }
 
     pub(in crate::session) fn can_restore_minimized(&self) -> bool {
@@ -69,6 +73,7 @@ impl State {
     }
 
     pub(in crate::session) fn install_keyboard(&mut self, prepared: Prepared) {
+        self.cancel_help();
         // The replacement can remove the only shortcut for ending a pause.
         self.set_presenting(false);
         self.keys.policy.install(prepared);
@@ -174,7 +179,7 @@ impl State {
 
     pub(in crate::session) fn cancel_keys(&mut self) {
         self.cancel_corner();
-        self.cancel_recent();
+        self.cancel_dialog();
         self.keys.inhibition = Inhibition::None;
         self.keys.requests.clear();
         self.keys.releases.clear();
@@ -269,7 +274,7 @@ impl State {
             Route::Consume => {}
         }
         if cancelled {
-            self.cancel_recent();
+            self.cancel_dialog();
         } else if had_alt
             && !self.keys.policy.alt_held(&self.keyboard.modifier_state())
             && self.browsing_recent()

@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use smithay::input::keyboard::{ModifiersState, xkb};
 use yambaru_core::scene::valid_scratchpad_name;
 
+use super::catalog::Catalog;
 use super::{
     Action, Binding, ESC, F12, Key, Modifiers, Policy, SUPER, Trigger, invalid, validate_command,
     workspace_bindings,
@@ -67,7 +68,8 @@ impl Action {
         self.edits_window()
             || matches!(
                 self,
-                Self::SwitchWindow(_)
+                Self::ShortcutHelp
+                    | Self::SwitchWindow(_)
                     | Self::ToggleVertical
                     | Self::ToggleGrid
                     | Self::ToggleMonocle
@@ -79,7 +81,7 @@ impl Action {
             )
     }
 
-    fn protective(&self) -> bool {
+    pub(super) fn protective(&self) -> bool {
         matches!(self, Self::Lock | Self::StopSharing)
     }
 }
@@ -156,7 +158,7 @@ impl Release {
     }
 }
 
-type Chord = (u32, Modifiers, u32);
+pub(super) type Chord = (u32, Modifiers, u32);
 
 #[derive(Debug)]
 pub(super) struct Plan {
@@ -164,6 +166,7 @@ pub(super) struct Plan {
     pub(super) can_restore_minimized: bool,
     pub(super) can_recover_scratchpad: bool,
     commands: Vec<(Binding, Vec<Chord>)>,
+    catalog: Catalog,
     blocked: BTreeMap<(u32, u32), ModifiersState>,
 }
 
@@ -208,7 +211,7 @@ impl Modifiers {
 // Require a mapped evdev keyboard key, not a button, an XKB placeholder
 // or a modifier. Only count modifier keys that can form the exact chord
 // even during a grab, when the seat's XKB state is not updated.
-fn reachable(
+pub(super) fn reachable(
     map: &xkb::Keymap,
     blocked: &BTreeMap<(u32, u32), ModifiersState>,
     (code, required, group): Chord,
@@ -251,6 +254,7 @@ impl Plan {
             can_stop_sharing: false,
             can_restore_minimized: false,
             can_recover_scratchpad: false,
+            catalog: Catalog::default(),
             commands: workspace_bindings()
                 .map(|binding| {
                     let Key::Code(code) = binding.key else {
@@ -280,6 +284,15 @@ impl Plan {
         let explicit = commands.len();
         for (index, binding) in commands.into_iter().chain(defaults).enumerate() {
             let implicit = index >= explicit;
+            if let Some(label) = &binding.label
+                && (!(1..=96).contains(&label.len())
+                    || label.trim() != label.as_ref()
+                    || label.chars().any(char::is_control))
+            {
+                return Err(invalid(
+                    "shortcut label requires 1-96 bytes without controls or surrounding whitespace",
+                ));
+            }
             if binding.action.protective()
                 && (binding.trigger != Trigger::Press || binding.cooldown_ms != 0)
             {
@@ -387,6 +400,7 @@ impl Plan {
             can_stop_sharing: in_every_layout(Action::StopSharing),
             can_restore_minimized,
             can_recover_scratchpad: scratchpad,
+            catalog: Catalog::compile(map, &blocked, &resolved),
             commands: resolved,
             blocked,
         })
@@ -434,6 +448,7 @@ fn resolve(map: &xkb::Keymap, key: &Key) -> io::Result<Vec<(u32, u32)>> {
 pub(super) struct Bindings {
     pub(super) can_restore_minimized: bool,
     pub(super) can_recover_scratchpad: bool,
+    pub(super) catalog: Catalog,
     commands: BTreeMap<Chord, Rc<Command>>,
     blocked: BTreeMap<(u32, u32), ModifiersState>,
 }
@@ -441,7 +456,10 @@ pub(super) struct Bindings {
 impl Bindings {
     pub(super) fn install(&mut self, plan: Plan) {
         let mut resolved = BTreeMap::new();
-        for (binding, chords) in plan.commands {
+        for (mut binding, chords) in plan.commands {
+            // A label-only reload must not reset a command's shared cooldown.
+            // The prepared catalog already owns the presentation text.
+            binding.label = None;
             let command = self
                 .commands
                 .get(&chords[0])
@@ -460,6 +478,7 @@ impl Bindings {
         self.can_restore_minimized = plan.can_restore_minimized;
         self.can_recover_scratchpad = plan.can_recover_scratchpad;
         self.commands = resolved;
+        self.catalog = plan.catalog;
         self.blocked = plan.blocked;
     }
 }

@@ -37,6 +37,59 @@ fn bindings_replace_desktop_defaults_without_interpreting_arguments() {
 }
 
 #[test]
+fn shortcut_help_and_labels_survive_combining_desktop_bindings() {
+    let label = "é".repeat(48);
+    let text = format!(
+        r#"
+        version = 1
+        [[keyboard.bindings]]
+        code = 28
+        action = "spawn"
+        command = ["foot"]
+        trigger = "release"
+        label = "{label}"
+
+        [[keyboard.extra_bindings]]
+        symbol = "F1"
+        action = "shortcut-help"
+        label = "?"
+        "#
+    );
+    let file: File = toml::from_str(&text).unwrap();
+    let profile = file.keyboard.resolve(true).unwrap();
+    let bindings = profile.bindings.as_ref().unwrap();
+    assert_eq!(bindings[0].label.as_deref(), Some(label.as_str()));
+    assert_eq!(bindings[0].trigger, Trigger::Release);
+    assert_eq!(bindings[1].action, Action::ShortcutHelp);
+    assert_eq!(bindings[1].label.as_deref(), Some("?"));
+    profile.prepare().unwrap();
+}
+
+#[test]
+fn invalid_shortcut_labels_reject_the_profile_without_quoting_values() {
+    let oversized = format!("'private{}'", "é".repeat(45));
+    for label in [
+        "''",
+        "' private'",
+        r#""private\u00a0""#,
+        r#""pri\nvate""#,
+        r#""private\u0081text""#,
+        &oversized,
+        "123456789",
+    ] {
+        let text = format!(
+            "version=1\n[[keyboard.extra_bindings]]\ncode=59\naction='overview'\nlabel={label}"
+        );
+        for policy in [Policy::DesktopLogin, Policy::DesktopReload] {
+            let error = parse(text.as_bytes(), policy).err().unwrap();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+            let message = error.to_string();
+            assert!(!message.contains("private") && !message.contains("123456789"));
+        }
+    }
+}
+
+#[test]
 fn extra_bindings_extend_only_the_selected_desktop_shortcuts() {
     let extra = r#"
         [[keyboard.extra_bindings]]
@@ -183,6 +236,7 @@ fn extra_bindings_extend_only_the_selected_desktop_shortcuts() {
         key,
         modifiers,
         action,
+        label: None,
         trigger: Trigger::Press,
         cooldown_ms,
     };
@@ -419,6 +473,8 @@ fn extra_bindings_require_desktop_even_when_empty() {
 fn extra_bindings_cannot_shadow_a_chord_in_any_layout() {
     for (base, key) in [
         ("", "symbol='q'\nmodifiers=['super']"),
+        ("", "code=59\nmodifiers=['super']"),
+        ("", "symbol='F1'\nmodifiers=['super']"),
         ("", "code=20\nmodifiers=['super']"),
         ("", "symbol='t'\nmodifiers=['super']"),
         ("", "code=20\nmodifiers=['super','shift']"),
@@ -519,6 +575,8 @@ fn invalid_extra_bindings_reject_the_whole_profile() {
 #[test]
 fn native_rejects_desktop_commands_but_keeps_layout_switching() {
     for action in [
+        "'shortcut-help'",
+        "'overview'\nlabel='Show windows'",
         "'close'",
         "'quit'",
         "'spawn'\ncommand=['foot']",
@@ -566,6 +624,7 @@ fn native_rejects_desktop_commands_but_keeps_layout_switching() {
 #[test]
 fn desktop_press_actions_reject_release_and_repeat() {
     for action in [
+        "shortcut-help",
         "toggle-vertical",
         "toggle-grid",
         "toggle-monocle",
@@ -622,6 +681,8 @@ fn desktop_press_actions_reject_release_and_repeat() {
 #[test]
 fn invalid_commands_reject_the_whole_profile() {
     for action in [
+        "'shortcut-help'\ncommand=['foot']",
+        "'shortcut-help'\nname='notes'",
         "'spawn'",
         "'spawn'\ncommand='foot -e tool'",
         "'spawn'\ncommand=[]",

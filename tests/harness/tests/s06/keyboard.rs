@@ -29,6 +29,7 @@ fn next_layout(key: Match, trigger: Trigger) -> Binding {
         modifiers: Modifiers::default(),
         action: Action::NextLayout,
         cooldown_ms: 0,
+        label: None,
     }
 }
 

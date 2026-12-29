@@ -52,6 +52,7 @@ fn lock_retires_queued_commands_repeat_and_unsettled_source_release() {
             trigger,
             modifiers: Default::default(),
             cooldown_ms: 0,
+            label: None,
         };
         let profile = Profile {
             layouts: vec!["us".into(), "de".into()],

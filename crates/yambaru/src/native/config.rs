@@ -615,11 +615,22 @@ struct Binding {
     name: Option<String>,
     command: Option<Vec<String>>,
 
+    #[serde(default, deserialize_with = "parse_label")]
+    label: Option<Arc<str>>,
+
     #[serde(default = "press", with = "Edge")]
     trigger: Trigger,
 
     #[serde(default)]
     cooldown_ms: u32,
+}
+
+// A type error can quote the supplied value. Validate the text itself in
+// keyboard profile preparation, including bindings created without TOML.
+fn parse_label<'de, D: serde::Deserializer<'de>>(value: D) -> Result<Option<Arc<str>>, D::Error> {
+    String::deserialize(value)
+        .map(|label| Some(label.into()))
+        .map_err(|_| serde::de::Error::custom("expected a string for binding label"))
 }
 
 #[derive(Deserialize)]
@@ -640,6 +651,7 @@ enum Command {
     FocusUp,
     FocusDown,
     NextLayout,
+    ShortcutHelp,
     SwitchWindow,
     SwitchWindowOutput,
     SwitchWindowWorkspace,
@@ -706,6 +718,7 @@ impl Command {
             Self::FocusDown => Action::FocusDown,
             Self::NextLayout => Action::NextLayout,
             _ if !desktop => return Err(invalid("desktop binding requires --desktop")),
+            Self::ShortcutHelp => Action::ShortcutHelp,
             Self::SwitchWindow => Action::SwitchWindow(WindowScope::Global),
             Self::SwitchWindowOutput => Action::SwitchWindow(WindowScope::Output),
             Self::SwitchWindowWorkspace => Action::SwitchWindow(WindowScope::Workspace),
@@ -777,6 +790,9 @@ fn press() -> Trigger {
 
 impl Binding {
     fn resolve(self, desktop: bool) -> io::Result<keyboard::Binding> {
+        if !desktop && self.label.is_some() {
+            return Err(invalid("binding label requires --desktop"));
+        }
         let key = match (self.code, self.symbol) {
             (Some(code), None) => Key::Code(code),
             (None, Some(symbol)) => Key::Symbol(symbol),
@@ -799,6 +815,7 @@ impl Binding {
             key,
             modifiers,
             action: self.action.resolve(desktop, self.name, self.command)?,
+            label: self.label,
             trigger: self.trigger,
             cooldown_ms: self.cooldown_ms,
         })

@@ -20,6 +20,7 @@ fn with_keyboard(test: impl FnOnce(&mut State)) {
             action: Action::NextLayout,
             trigger: Trigger::Release,
             cooldown_ms: 60_000,
+            label: None,
         })
         .into();
     let profile = Profile {

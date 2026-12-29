@@ -22,6 +22,7 @@ use crate::session::State;
 use crate::session::tests::{Client as App, receive};
 use crate::{GraphicsConfig, SceneProfile, Style, Timing, WindowConfig, WorkspaceMode};
 
+mod help;
 mod jumps;
 mod recent;
 

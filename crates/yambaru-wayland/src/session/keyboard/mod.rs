@@ -2,19 +2,23 @@
 //! objects.
 
 mod bindings;
+mod catalog;
+mod guide;
 mod map;
 mod policy;
 
 #[cfg(test)]
 mod tests;
 
-use std::io;
 use std::sync::Arc;
+use std::{fmt, io};
 
 use yambaru_core::scene::WindowScope;
 
 use self::bindings::Plan;
 pub(super) use self::bindings::{Gate, Release, Route, Scope};
+pub(in crate::session) use self::catalog::search_char;
+pub(in crate::session) use self::guide::{Guide, GuideRow};
 pub(super) use self::policy::{Masks, Policy};
 
 const F12: u32 = 88;
@@ -72,13 +76,28 @@ pub enum Memory {
     PerWindow,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Binding {
     pub key: Key,
     pub modifiers: Modifiers,
     pub action: Action,
     pub trigger: Trigger,
     pub cooldown_ms: u32,
+
+    /// Optional text for the private shortcut guide, never a command preview.
+    pub label: Option<Arc<str>>,
+}
+
+impl fmt::Debug for Binding {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Binding")
+            .field("key", &self.key)
+            .field("modifiers", &self.modifiers)
+            .field("action", &self.action.title())
+            .field("trigger", &self.trigger)
+            .field("cooldown_ms", &self.cooldown_ms)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -100,6 +119,7 @@ pub struct Modifiers {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Action {
+    ShortcutHelp,
     Overview,
     SwitchWindow(WindowScope),
     FocusLeft,
@@ -240,7 +260,11 @@ impl Profile {
     pub fn desktop() -> Self {
         let bindings = workspace_bindings()
             .chain([
-                shortcut(28, Action::Spawn(Arc::from([String::from("foot")]))),
+                shortcut(59, Action::ShortcutHelp),
+                Binding {
+                    label: Some("Open terminal".into()),
+                    ..shortcut(28, Action::Spawn(Arc::from([String::from("foot")])))
+                },
                 shortcut(16, Action::Close),
                 shortcut(38, Action::Lock),
                 shifted(31, Action::StopSharing),
@@ -354,6 +378,7 @@ fn shortcut(code: u32, action: Action) -> Binding {
         action,
         trigger: Trigger::Press,
         cooldown_ms: 0,
+        label: None,
     }
 }
 

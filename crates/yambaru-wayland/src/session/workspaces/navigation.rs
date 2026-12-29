@@ -44,7 +44,7 @@ impl State {
     // A hot-unplug is not a seat reset. Keep consumed edges, Smithay
     // modifiers and captures on other heads intact through their releases.
     pub(in crate::session) fn retire_workspace_input(&mut self, head: usize) {
-        self.cancel_recent();
+        self.cancel_dialog();
         let output = self.workspaces.as_ref().expect("workspace output").heads[&head].0;
         self.drag_unplugged(output);
         if self.heads.len() == 1 {
@@ -129,7 +129,7 @@ impl State {
     }
 
     pub(in crate::session) fn reconcile_navigation(&mut self) {
-        self.reconcile_recent();
+        self.reconcile_dialog();
         if !self
             .workspaces
             .as_ref()
@@ -155,7 +155,7 @@ impl State {
     }
 
     pub(in crate::session) fn retire_navigation_device(&mut self, device: u64) {
-        self.cancel_recent();
+        self.cancel_dialog();
         if let Some(lab) = &mut self.workspaces
             && lab.navigation.active()
         {
@@ -167,7 +167,7 @@ impl State {
     }
 
     pub(in crate::session) fn cancel_navigation(&mut self) {
-        self.cancel_recent();
+        self.cancel_dialog();
         if let Some(lab) = &mut self.workspaces
             && lab.navigation.active()
         {
@@ -380,6 +380,9 @@ impl State {
             return Gate::BlockedDesktop;
         }
         if self.layer_exclusive() || (self.layer_grabbed() && self.layer_focused()) {
+            if self.dialog_blocks() {
+                return Gate::BlockedDesktop;
+            }
             // Preserve the compositor's emergency lock chord even when the
             // displayed shell owns every other keyboard command.
             return if self.desktop() {
@@ -448,7 +451,7 @@ impl State {
             return;
         }
         self.reconcile_navigation();
-        if self.recent_key(code, modifiers) {
+        if self.help_key(code, modifiers) || self.recent_key(code, modifiers) {
             return;
         }
         let Some(lab) = self.workspaces.as_deref_mut() else {
@@ -745,6 +748,7 @@ impl State {
                 action,
                 Shortcut::NextLayout
                     | Shortcut::Overview
+                    | Shortcut::ShortcutHelp
                     | Shortcut::StopSharing
                     | Shortcut::SwitchWindow(_)
             )
@@ -753,6 +757,7 @@ impl State {
             self.trigger = None;
         }
         match action {
+            Shortcut::ShortcutHelp => self.open_help(),
             Shortcut::SwitchWindow(scope) => {
                 self.open_recent(scope, press.expect("press-only window switcher"))
             }
@@ -882,6 +887,7 @@ impl State {
         let control = self.control_mut().expect("workspace navigation");
         if !control.consumed(code) {
             control.consume(code);
+            self.cancel_help();
             self.trigger = None;
             if code == BTN_LEFT
                 && self.pointer_inside

@@ -74,7 +74,7 @@ impl State {
     }
 
     pub(in crate::session) fn revoke_key(&mut self, device: u64, code: u32) {
-        self.cancel_recent();
+        self.cancel_dialog();
         self.keys.policy.revoke(device, code);
         self.keys
             .releases
@@ -105,7 +105,7 @@ impl State {
             if live(source) {
                 self.enter_switch();
             } else {
-                self.cancel_recent();
+                self.cancel_dialog();
             }
         }
         if let Some((due, source)) = self.recent_release()
@@ -114,7 +114,7 @@ impl State {
             if live(source) {
                 self.authorize_recent(Some(source));
             } else {
-                self.cancel_recent();
+                self.cancel_dialog();
             }
         }
         while self

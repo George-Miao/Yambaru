@@ -109,6 +109,7 @@ fn native_release_precedes_dependent_press_but_not_forwarded_up() {
         modifiers: Default::default(),
         action: Action::NextLayout,
         cooldown_ms: 0,
+        label: None,
     };
     let profile = Profile {
         layouts: vec!["us".into(), "de".into()],

@@ -67,6 +67,7 @@ fn workspace(status: WorkspaceStatus) -> Workspace {
             Mode::Pan => WorkspaceMode::Pan,
             Mode::Switch => WorkspaceMode::Switch,
             Mode::Overview => WorkspaceMode::Overview,
+            Mode::Help => WorkspaceMode::Help,
         },
         offset: status.offset,
         overview_number: status.overview_number,

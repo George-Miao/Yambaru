@@ -18,6 +18,8 @@ use super::hud::Canvas;
 use super::labels::Font;
 use super::{Hud, Targets, WorkspaceFrame, Workspaces};
 
+mod dialog;
+mod help;
 mod jumps;
 mod recent;
 mod shelf;
@@ -115,14 +117,14 @@ impl State {
         Ok(())
     }
 
-    pub(super) fn draw_recent(
+    pub(super) fn draw_dialog(
         &self,
         id: usize,
         output: &Output,
         image: &mut Image<'static, 'static>,
         plan: &mut WorkspaceFrame,
     ) -> io::Result<()> {
-        self.recent_hud(id, output, plan, Some(image))?;
+        self.dialog_hud(id, output, plan, Some(image))?;
         Ok(())
     }
 
@@ -141,8 +143,8 @@ impl State {
         if plan.preview.is_some() {
             return self.jump_hud(id, output, plan, None);
         }
-        if plan.recent().is_some() {
-            return self.recent_hud(id, output, plan, None);
+        if plan.dialog() {
+            return self.dialog_hud(id, output, plan, None);
         }
         let size = crate::session::render::upright_mode(output)
             .ok_or_else(|| io::Error::other("missing HUD mode"))?

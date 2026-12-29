@@ -84,7 +84,7 @@ let
 
   # Nix matches bytes. Spell out multibyte controls and boundary whitespace
   # as whole UTF-8 sequences to match Rust's char::is_control and str::trim.
-  ruleSelector =
+  validText =
     let
       c1 = lib.concatMapStringsSep "|" (n: builtins.fromJSON ''"\u00${lib.toHexString n}"'') (
         lib.range 128 159
@@ -92,7 +92,8 @@ let
       space = builtins.fromJSON ''"( |\u00a0|\u1680|\u2000|\u2001|\u2002|\u2003|\u2004|\u2005|\u2006|\u2007|\u2008|\u2009|\u200a|\u2028|\u2029|\u202f|\u205f|\u3000)"'';
       invalid = builtins.match ".*([[:cntrl:]]|${c1}).*|${space}.*|.*${space}";
     in
-    addCheck types.str (s: s != "" && builtins.stringLength s <= 255 && invalid s == null);
+    limit: s: s != "" && builtins.stringLength s <= limit && invalid s == null;
+  ruleSelector = addCheck types.str (validText 255);
   appId = mkOption {
     type = ruleSelector;
     description = "Exact case-sensitive app ID reported by the client, not a trusted identity.";
@@ -187,6 +188,7 @@ let
         windowSwitches
         ++ [
           "overview"
+          "shortcut-help"
           "focus-left"
           "focus-right"
           "focus-up"
@@ -235,6 +237,10 @@ let
       );
       description = "Desktop action to perform.";
     };
+    label = optional types.str ''
+      Searchable shortcut help label instead of the action description.
+      Use 1 to 96 UTF-8 bytes, with no control characters or surrounding whitespace.
+    '';
     name = optional (types.strMatching "[a-zA-Z0-9._-]{1,64}") "Case-sensitive name required only for scratchpad. Bindings with the same name must use identical commands.";
     command = optional argv "Argument vector required for spawn and scratchpad and forbidden otherwise.";
   };
@@ -318,6 +324,9 @@ let
     assert lib.assertMsg (
       (b.action == "spawn" || b.action == "scratchpad") == (b ? command)
     ) "Yambaru bindings must set command if and only if the action is spawn or scratchpad.";
+    assert lib.assertMsg (
+      !(b ? label) || validText 96 b.label
+    ) "Yambaru shortcut labels require 1 to 96 UTF-8 bytes without controls or surrounding whitespace.";
     assert lib.assertMsg (lib.allUnique (b.modifiers or [ ])) "Duplicate Yambaru shortcut modifier.";
     assert lib.assertMsg (
       !(lib.elem b.action windowSwitches)
@@ -333,6 +342,7 @@ let
     assert lib.assertMsg (
       b.trigger or "press" == "press"
       || !(lib.elem b.action [
+        "shortcut-help"
         "toggle-vertical"
         "toggle-grid"
         "toggle-monocle"

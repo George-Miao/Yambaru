@@ -568,7 +568,7 @@ impl Workspaces {
                             && self.follow.is_none()
                             && self.reveal.is_none()
                             && !self.navigation.active()
-                            && self.recent.is_none()
+                            && self.dialog.is_none()
                             && let Some(ScratchChange::Shown(placement)) =
                                 self.scene.toggle_named_scratchpad(workspace, &name)
                         {
@@ -577,7 +577,7 @@ impl Workspaces {
                     } else if client.registered == self.focus_revision
                         && self.scene.control().grab().is_none()
                         && !self.navigation.active()
-                        && self.recent.is_none()
+                        && self.dialog.is_none()
                         && self.pending_focus.is_none()
                         && self
                             .scene

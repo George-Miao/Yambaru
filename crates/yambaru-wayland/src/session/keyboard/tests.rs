@@ -14,6 +14,8 @@ use super::{
 };
 use crate::session::{Session, Target, TestInput};
 
+mod catalog;
+
 const OPEN: Gate = Gate::Open(Scope::Workspace);
 const DESKTOP: Gate = Gate::Open(Scope::Desktop);
 type Keys = Policy<Infallible>;
@@ -25,6 +27,7 @@ fn shortcut(key: Key, trigger: Trigger) -> Binding {
         action: Action::NextLayout,
         trigger,
         cooldown_ms: 0,
+        label: None,
     }
 }
 
@@ -575,6 +578,7 @@ fn desktop_chords_own_one_pair_but_not_f12_or_inhibited_input() {
         check(gate, code, ModifiersState { shift, ..logo }, expected);
     }
     for (code, shift, ctrl, action) in [
+        (59, false, false, Action::ShortcutHelp),
         (47, false, false, Action::ToggleVertical),
         (48, false, false, Action::ToggleSplit),
         (48, true, false, Action::RotateSplit),
@@ -774,6 +778,7 @@ fn column_keys_are_physical_but_symbolic_aliases_follow_the_active_group() {
 #[test]
 fn desktop_actions_only_fire_on_a_fresh_press_after_cooldown() {
     for action in [
+        Action::ShortcutHelp,
         Action::ToggleVertical,
         Action::ToggleGrid,
         Action::ToggleMonocle,

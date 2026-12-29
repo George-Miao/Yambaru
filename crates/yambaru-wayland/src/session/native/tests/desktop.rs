@@ -20,6 +20,7 @@ use crate::session::tests::attach_window;
 use crate::{GrabOwner, GraphicsConfig, OutputConfig, SceneProfile, SignalPolicy, WindowConfig};
 
 mod corners;
+mod help;
 mod picker;
 mod scratchpad;
 mod switch;
@@ -582,6 +583,7 @@ fn shortcut(session: &mut Session, action: Action) {
             modifiers: Default::default(),
             trigger: Trigger::Press,
             cooldown_ms: 0,
+            label: None,
         }]),
         ..Default::default()
     };

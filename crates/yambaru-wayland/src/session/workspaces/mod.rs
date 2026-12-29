@@ -39,6 +39,7 @@ mod app;
 mod background;
 mod client;
 mod corners;
+mod dialog;
 mod focus;
 mod hud;
 mod indicators;
@@ -59,6 +60,7 @@ pub enum WorkspaceMode {
     Pan,
     Switch,
     Overview,
+    Help,
 }
 
 /// Evidence from the last confirmed scanout, never the current gesture intent.
@@ -112,8 +114,8 @@ pub(super) struct Workspaces {
     reveal: Option<Reveal>,
     follow: Option<Target>,
     navigation: Navigation,
-    recent: Option<recent::Recent>,
-    recent_serial: u64,
+    dialog: Option<dialog::Dialog>,
+    dialog_serial: u64,
     parked: BTreeSet<OutputId>,
     input: navigation::Input,
     displayed: BTreeMap<OutputId, Displayed>,
@@ -191,8 +193,8 @@ impl Workspaces {
             follow: None,
             scene: Scene::new(NEXT_EPOCH.fetch_add(1, Ordering::Relaxed)),
             navigation: Navigation::default(),
-            recent: None,
-            recent_serial: 0,
+            dialog: None,
+            dialog_serial: 0,
             parked: BTreeSet::new(),
             input: navigation::Input::default(),
             displayed: BTreeMap::new(),
@@ -602,6 +604,13 @@ impl State {
         let lab = self.workspaces.as_ref()?;
         let shown = lab.displayed.get(&lab.heads.get(&head)?.0)?;
         let (mode, offset) = match shown.preview {
+            None if shown
+                .targets
+                .dialog
+                .is_some_and(|mark| mark.help && mark.painted) =>
+            {
+                (WorkspaceMode::Help, 0)
+            }
             None => (WorkspaceMode::Idle, 0),
             Some(Preview::Pan { delta, .. }) => (WorkspaceMode::Pan, delta),
             Some(Preview::Switch { delta, .. }) => (WorkspaceMode::Switch, delta),
@@ -674,17 +683,16 @@ impl State {
         };
         self.picker_blocks()
             || lab.navigation.active()
-            || lab.recent.is_some()
+            || lab.dialog.is_some()
             || lab.displayed.iter().any(|(&output, shown)| {
                 shown.preview.is_some()
-                    || shown.targets.recent.is_some()
+                    || shown.targets.dialog.is_some()
                     || shown.targets.is_passive()
                     || lab.scene.desktop().active(output) != Some(shown.workspace)
             })
             || self.heads.iter().any(|head| {
                 head.queued.workspace.as_ref().is_some_and(|plan| {
-                    !lab.parked.contains(&plan.output)
-                        && (plan.passive() || plan.recent().is_some())
+                    !lab.parked.contains(&plan.output) && (plan.passive() || plan.dialog())
                 })
             })
     }

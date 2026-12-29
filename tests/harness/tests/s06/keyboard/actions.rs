@@ -519,6 +519,7 @@ fn release_preserves_argv_but_not_revoked_authority() {
                     action,
                     trigger: Trigger::Release,
                     cooldown_ms: 0,
+                    label: None,
                 }]),
                 ..Profile::default()
             };

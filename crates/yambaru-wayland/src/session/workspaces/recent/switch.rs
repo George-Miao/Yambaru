@@ -2,6 +2,7 @@ use smithay::utils::Serial;
 use yambaru_core::scene::Visit;
 use yambaru_core::{OutputId, WindowId};
 
+use super::super::dialog::Anchor;
 use super::{Focus, Recent, Release, State, Workspaces, matches_app};
 
 // A solve can retire the selection or change a shared surface's owner. Neither
@@ -17,9 +18,9 @@ pub(in crate::session::workspaces) struct Switch {
 }
 
 impl Workspaces {
-    pub(super) fn accept(&mut self, recent: Recent, lease: Option<Release>) {
+    pub(super) fn accept(&mut self, anchor: Anchor, recent: Recent, lease: Option<Release>) {
         let choice = recent.choices[recent.selected];
-        if recent
+        if anchor
             .origin
             .is_some_and(|from| from.target() == choice.target())
         {
@@ -29,9 +30,9 @@ impl Workspaces {
             self.focus_revision += 1;
             self.pending_focus = Some(Focus::Switch(Box::new(Switch {
                 visit,
-                source: recent.output,
-                origin: recent.origin.map(|from| from.target().placement.window),
-                enter: recent.enter,
+                source: anchor.output,
+                origin: anchor.origin.map(|from| from.target().placement.window),
+                enter: anchor.enter,
                 app_id: recent.app_id,
                 lease,
                 presented: false,
@@ -39,7 +40,7 @@ impl Workspaces {
         }
     }
 
-    pub(super) fn cancel_switch(&mut self) -> bool {
+    pub(in crate::session::workspaces) fn cancel_switch(&mut self) -> bool {
         let Some(Focus::Switch(switch)) = self
             .pending_focus
             .take_if(|focus| matches!(focus, Focus::Switch(_)))
@@ -53,7 +54,11 @@ impl Workspaces {
 }
 
 impl Switch {
-    pub(super) fn current(&self, lab: &Workspaces, enter: Option<Serial>) -> bool {
+    pub(in crate::session::workspaces) fn current(
+        &self,
+        lab: &Workspaces,
+        enter: Option<Serial>,
+    ) -> bool {
         let choice = self.visit.choice();
         let target = choice.target();
         self.enter == enter
@@ -74,7 +79,7 @@ impl State {
         if let Some(Focus::Switch(switch)) = &mut lab.pending_focus
             && !lab.scene.project_visit(&mut switch.visit)
         {
-            self.cancel_recent();
+            self.cancel_dialog();
         }
     }
 
@@ -83,7 +88,7 @@ impl State {
         output: OutputId,
         revision: u64,
     ) {
-        self.reconcile_recent();
+        self.reconcile_dialog();
         if self.navigation_unsettled() {
             return;
         }
@@ -110,7 +115,7 @@ impl State {
     }
 
     pub(in crate::session) fn enter_switch(&mut self) {
-        self.reconcile_recent();
+        self.reconcile_dialog();
         let lab = self.workspaces.as_ref().unwrap();
         let Some(Focus::Switch(switch)) = &lab.pending_focus else {
             return;
@@ -128,7 +133,7 @@ impl State {
             self.focus(Some(&window));
             self.dirty = true;
         } else {
-            self.cancel_recent();
+            self.cancel_dialog();
         }
     }
 }

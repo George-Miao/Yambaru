@@ -32,6 +32,7 @@ fn run(name: &str, check: fn(&Path, &Server)) {
                     trigger: Trigger::Press,
                     action: Action::TogglePresentation,
                     cooldown_ms: 0,
+                    label: None,
                 });
                 let profile = profile.prepare().unwrap();
                 server.call(move |s| {

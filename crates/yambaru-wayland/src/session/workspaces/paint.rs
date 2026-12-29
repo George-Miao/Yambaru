@@ -27,11 +27,11 @@ use super::super::projected::{self, Projection};
 use super::super::scene::{self, Layer, Queued};
 use super::super::shell::{key, top};
 use super::super::{Session, State, buffer};
+use super::dialog::Mark;
 use super::indicators::Shelf;
 use super::interaction::Interaction;
 use super::motion::Picture;
 use super::preview::Pass;
-use super::recent::Mark;
 use super::{Displayed, Visual, Workspaces};
 
 #[path = "status.rs"]
@@ -48,7 +48,7 @@ pub(super) struct Targets {
     pub(super) fullscreen: Option<Target>,
     pub(super) picker: Option<crate::session::cast::Mark>,
     pub(super) labels: Option<Labels>,
-    pub(super) recent: Option<Mark>,
+    pub(super) dialog: Option<Mark>,
     pub(super) numbered: bool,
     pub(super) tiles: Vec<(View, Fit, Option<drag::Tile>)>,
     pub(super) indicators: Vec<(Rect, drag::Indicator)>,
@@ -339,19 +339,19 @@ impl WorkspaceFrame {
         self.targets.picker
     }
 
-    pub(in crate::session) fn switcher(&self) -> bool {
-        self.targets.recent.is_some()
+    pub(in crate::session) fn dialog(&self) -> bool {
+        self.targets.dialog.is_some()
     }
 
-    pub(super) fn recent(&self) -> Option<Mark> {
-        self.targets.recent
+    pub(super) fn help(&self) -> bool {
+        self.targets.dialog.is_some_and(|mark| mark.help)
     }
 
-    pub(super) fn show_recent(&mut self) {
+    pub(super) fn show_dialog(&mut self) {
         self.targets
-            .recent
+            .dialog
             .as_mut()
-            .expect("planned switcher")
+            .expect("planned dialog")
             .painted = true;
     }
 
@@ -427,7 +427,7 @@ impl WorkspaceFrame {
             || old.layout != new.layout
             || old.fullscreen != new.fullscreen
             || old.picker != new.picker
-            || old.recent != new.recent
+            || old.dialog != new.dialog
             || old.labels != new.labels
             || old.numbered != new.numbered
             || old.tiles != new.tiles
@@ -738,7 +738,7 @@ impl State {
             targets: Targets {
                 head: drag::Head::new(&lab.scene, output, lab.heads[&id].1),
                 picker: self.picker_mark(id),
-                recent: lab.recent_mark(output),
+                dialog: lab.dialog_mark(output),
                 layout: lab.scene.layout(workspace).map(|layout| layout.mode()),
                 ..Targets::default()
             },
@@ -831,7 +831,7 @@ impl State {
         }
         if plan.targets.labels.is_some() {
             self.draw_jumps(id, head, image, &mut plan)?;
-        } else if plan.recent().is_some() {
+        } else if plan.dialog() {
             plan.accepted(&queued.layers);
         } else if plan.preview.is_none() {
             plan.accepted(&queued.layers);
@@ -880,8 +880,8 @@ impl State {
             self.stage_cast(draft, &queued.layers, &overlays, renderer);
         }
         // Unbounded client cursor images must never obscure the selection.
-        if plan.switcher() {
-            self.draw_recent(id, head, image, &mut plan)?;
+        if plan.dialog() {
+            self.draw_dialog(id, head, image, &mut plan)?;
         }
         queued.workspace = Some(plan);
         Ok(())
@@ -936,16 +936,16 @@ impl State {
             .queued
             .workspace
             .as_ref()
-            .and_then(|plan| plan.recent());
+            .and_then(|plan| plan.targets.dialog);
         if let Some(lab) = &mut self.workspaces
             && let Some((output, _)) = lab.heads.get(&id)
             && let Some(shown) = lab.displayed.get_mut(output)
         {
             shown.targets.labels = None;
             shown.targets.numbered = false;
-            if let Some(mut mark) = rejected.or(shown.targets.recent) {
+            if let Some(mut mark) = rejected.or(shown.targets.dialog) {
                 mark.painted = false;
-                shown.targets.recent = Some(mark);
+                shown.targets.dialog = Some(mark);
             }
         }
     }
@@ -977,11 +977,11 @@ impl State {
             lab.callback_clock = super::background::VirtualClock::accepted(vblank, lab.manual);
         }
         let refresh = lab.shelf_changed(output, &plan.targets);
-        let cleared_recent = plan.recent().is_none()
+        let cleared_dialog = !plan.dialog()
             && lab
                 .displayed
                 .get(&output)
-                .is_some_and(|old| old.targets.recent.is_some());
+                .is_some_and(|old| old.targets.dialog.is_some());
         let picker = plan.picker();
         let swiping = lab.navigation.swipe_origin() == Some(plan.workspace);
         let align_insertion = publish
@@ -1030,11 +1030,11 @@ impl State {
             self.cancel_navigation();
         }
         if publish && !outgoing && !self.locked() && !self.layer_focused() {
-            self.confirm_recent(output);
+            self.confirm_dialog(output);
             self.confirm_workspace_focus(output, revision);
-            // A second head can flip before the switcher clears here. Ask
+            // A second head can flip before the dialog clears here. Ask
             // for a new focus receipt now that the barrier is gone.
-            if cleared_recent && self.workspaces.as_ref().unwrap().pending_focus.is_some() {
+            if cleared_dialog && self.workspaces.as_ref().unwrap().pending_focus.is_some() {
                 self.dirty = true;
             }
             // A late flip can hand the keyboard to a different tile. A
@@ -1081,7 +1081,7 @@ impl Workspaces {
     pub(in crate::session) fn revoke_scene(&mut self) {
         self.canvases.clear();
         self.displayed.clear();
-        self.recent = None;
+        self.dialog = None;
         self.pages.clear();
         self.ghost = None;
         self.methods.clear();

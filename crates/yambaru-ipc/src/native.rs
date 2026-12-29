@@ -150,6 +150,7 @@ pub enum WorkspaceMode {
     Pan,
     Switch,
     Overview,
+    Help,
 }
 
 /// Signal state for this output generation. A requested policy and even a

@@ -23,6 +23,7 @@ fn setup() -> Fixture {
         modifiers: Default::default(),
         trigger: Trigger::Press,
         cooldown_ms: 0,
+        label: None,
     });
     f.session.install_keyboard(profile.prepare().unwrap());
     f

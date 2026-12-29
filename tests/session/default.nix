@@ -393,6 +393,25 @@ let
         )
       ];
     };
+  shortcutHelp = {
+    code = 59;
+    modifiers = [ "super" ];
+    action = "shortcut-help";
+    label = "Aide clavier";
+  };
+  helpKey = extraKey shortcutHelp.action { symbol = "F1"; };
+  labeled = file {
+    keyboard.bindings = [ shortcutHelp ];
+    keyboard.extra_bindings = [
+      {
+        symbol = "Return";
+        action = "spawn";
+        command = [ "foot" ];
+        trigger = "release";
+        label = lib.concatStrings (lib.replicate 48 "é");
+      }
+    ];
+  };
   topCode = extraKey alwaysOnTop.action { code = 20; };
   topSymbol = extraKey alwaysOnTop.action { symbol = "t"; };
   stickyCode = extraKey sticky.action { code = 20; };
@@ -1004,6 +1023,16 @@ in
     assert lib.all (
       binding: rejected { keyboard.extra_bindings = [ (binding // { modifiers = [ "ctrl" ]; }) ]; }
     ) windowSwitches;
+    assert lib.all (fields: rejected { keyboard.extra_bindings = [ (shortcutHelp // fields) ]; }) [
+      { name = "notes"; }
+      { command = [ "foot" ]; }
+      { label = ""; }
+      { label = " leading"; }
+      { label = builtins.fromJSON ''"trailing\u00a0"''; }
+      { label = "line\nbreak"; }
+      { label = builtins.fromJSON ''"control\u0081inside"''; }
+      { label = (lib.concatStrings (lib.replicate 48 "é")) + "x"; }
+    ];
     assert rejected { desktop.ipc_reload = "true"; };
     assert rejected { desktop.ipc_reload = 1; };
     assert rejected { desktop.xwayland = "true"; };
@@ -1130,6 +1159,7 @@ in
             )
             (
               [
+                shortcutHelp
                 vertical
                 grid
                 monocle
@@ -1261,6 +1291,12 @@ in
           {"code": 104, "modifiers": ["super", "ctrl"], "action": "move-to-previous-workspace", "cooldown_ms": 150},
           {"code": 109, "modifiers": ["super", "ctrl"], "action": "move-to-next-workspace", "cooldown_ms": 150, "trigger": "press"},
       ]}
+      labeled = tomllib.loads(Path("${labeled}").read_text())
+      assert labeled["keyboard"] == {
+          "bindings": [{"code": 59, "modifiers": ["super"], "action": "shortcut-help", "label": "Aide clavier"}],
+          "extra_bindings": [{"symbol": "Return", "action": "spawn", "command": ["foot"],
+                              "trigger": "release", "label": "é" * 48}],
+      }
       remapped = tomllib.loads(Path("${remapped}").read_text())
       assert remapped["keyboard"] == {"bindings": [
           {"code": 33, "modifiers": ["super"], "action": "toggle-maximized", "cooldown_ms": 150},
@@ -1403,6 +1439,7 @@ in
       ]
       run([*check, notes_path], env={}, timeout=10, check=True)
       run([*check, "${sizing}"], env={}, timeout=10, check=True)
+      run([*check, "${labeled}"], env={}, timeout=10, check=True)
       alias_path = config.with_name("alias.toml")
       alias_path.symlink_to("${inheritedNotes alias}")
       conflict_path = config.with_name("conflict.toml")
@@ -1416,6 +1453,7 @@ in
           ("${file { keyboard.extra_bindings = [ simulated ]; }}", "${
             file { keyboard.extra_bindings = [ shiftedF ]; }
           }"),
+          ("${helpKey superCtrl}", "${helpKey [ "super" ]}"),
           ("${topSymbol alwaysOnTop.modifiers}", "${topSymbol [ "super" ]}"),
           ("${topCode alwaysOnTop.modifiers}", "${topCode [ "super" ]}"),
           ("${stickySymbol sticky.modifiers}", "${stickySymbol superShift}"),

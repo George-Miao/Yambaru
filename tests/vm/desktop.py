@@ -859,6 +859,79 @@ def switch_windows(pair, keyboard, head):
     return head
 
 
+def shortcut_help(pair, keyboard, head):
+    original = seat()["focus"]
+    assert original is not None
+    expected = dict(head["workspace"], mode="help")
+    pair.sync()
+    pair.events.clear()
+
+    def open_help(after, code):
+        chord(keyboard, code)
+        pair.wait("key", client="B", key=e.KEY_LEFTMETA, pressed=False)
+        shown, live = receipt(after, "help")
+        assert shown["generation"] == head["generation"] and shown["workspace"] == expected
+        assert live["focus"] == original
+        return shown["presented_frame"]
+
+    def private(record):
+        text = json.dumps(record).lower()
+        assert "jade" not in text and "lantern" not in text
+
+    reload_profile(f'''
+[[keyboard.extra_bindings]]
+code = {e.KEY_Y}
+modifiers = ["super"]
+action = "shortcut-help"
+label = "Jade lantern"
+''')
+    try:
+        opened = open_help(head["presented_frame"], e.KEY_F1)
+        for code in (e.KEY_J, e.KEY_A, e.KEY_D, e.KEY_E):
+            key(keyboard, code, True)
+            key(keyboard, code, False)
+        # Correct a typo. Two held keys distinguish this edit from any of
+        # the earlier taps. Require a repaint before asking A for a fence.
+        key(keyboard, e.KEY_X, True)
+        key(keyboard, e.KEY_BACKSPACE, True)
+        snapshot(lambda n: presented(n, opened) and n["seat"]["keys_down"] == 2)
+        key(keyboard, e.KEY_BACKSPACE, False)
+        key(keyboard, e.KEY_X, False)
+        idle(seat(lambda s: not s["keys_down"]))
+        pair.send("frame")
+        pair.wait("frame", client="A", id=0)
+        state = snapshot()
+        shown = single_head(state)
+        assert shown["generation"] == head["generation"] and shown["workspace"] == expected
+        assert state["seat"]["focus"] == original
+        private(state)
+        private(json.loads(check_output(["yam", "desktop"], timeout=3, **pilot())))
+
+        key(keyboard, e.KEY_ESC, True)
+        restored, held = receipt(shown["presented_frame"], key_held=True)
+        key(keyboard, e.KEY_ESC, False)
+        assert restored["workspace"] == head["workspace"] and held["focus"] == original
+        for down in (True, False):
+            key(keyboard, e.KEY_F, down)
+            pair.wait("key", client="B", key=e.KEY_F, pressed=down)
+        reopened = open_help(restored["presented_frame"], e.KEY_Y)
+    finally:
+        reload_profile("")
+
+    restored, live = receipt(reopened)
+    assert restored["generation"] == head["generation"] and restored["workspace"] == head["workspace"]
+    assert live["focus"] == original
+    pair.sync()
+    private(pair.events)
+    assert not pair.all("enter_key") and not pair.all("keyboard_leave")
+    assert [(ev["client"], ev["key"], ev["pressed"]) for ev in pair.all("key")] == [
+        ("B", code, down) for code in (e.KEY_LEFTMETA, e.KEY_F, e.KEY_LEFTMETA)
+        for down in (True, False)
+    ]
+    print("desktop: shortcut help kept search private, restored typing and closed on reload")
+    return restored
+
+
 def overview_corner(pair, keyboard, mouse, head):
     # Only A can request a fresh frame from the pair, so make it the game.
     def focus(code, client):
@@ -1010,15 +1083,16 @@ def picker(pair, keyboard, mouse, head):
 
 
 def shortcuts(keyboard, mouse, frame):
-    # A replaced default and the fixture's F12 must both reach an ordinary
+    # Replaced defaults and the fixture's F12 must reach an ordinary
     # focused application. Wait for actual key edges, not a quiet interval.
     reload_profile("[keyboard]\nbindings = []\n")
     with clients(devices=True) as pair:
         assert not any(event["available"] for event in pair.all("input_method_manager"))
         head = idle_head(frame, focused=True)
-        chord(keyboard, e.KEY_ENTER)
-        for down in (True, False):
-            pair.wait("key", client="B", key=e.KEY_ENTER, pressed=down)
+        for code in (e.KEY_ENTER, e.KEY_F1):
+            chord(keyboard, code)
+            for down in (True, False):
+                pair.wait("key", client="B", key=code, pressed=down)
         for down in (True, False):
             key(keyboard, e.KEY_F12, down)
             pair.wait("key", client="B", key=e.KEY_F12, pressed=down)
@@ -1026,6 +1100,7 @@ def shortcuts(keyboard, mouse, frame):
         head = window_states(pair, keyboard, epoch, owner)
         head = sticky_roundtrip(pair, keyboard, head, epoch, owner)
         head = switch_windows(pair, keyboard, head)
+        head = shortcut_help(pair, keyboard, head)
         head = overview_corner(pair, keyboard, mouse, head)
         picker(pair, keyboard, mouse, head)
     empty_tail(head)

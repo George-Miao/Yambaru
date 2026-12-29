@@ -4,7 +4,7 @@ Use the [delivery map](#delivery-map) to find a stage. Each checklist has expand
 
 See [AGENTS.md](../AGENTS.md) for ownership and review, and the README for the [target demo](../README.md#target-demo), [runtime contracts](../README.md#architecture) and [test fixtures](../README.md#test-pipeline).
 
-**In progress: S08.3.** Build searchable shortcut help from the current keyboard layout, user labels and navigation modes. Keep search private and preserve lock and stop-sharing controls. Gate B remains open for physical qualification.
+**In progress: S08.3.** Add named shortcut modes for keyboard-driven commands. Keep Escape, lock and stop-sharing available and require the chosen mode to appear on the intended display. Gate B remains open for physical qualification.
 
 ## Delivery map
 
@@ -481,6 +481,8 @@ The picker waits for its prompt to appear and keeps input away from apps until t
 **S08.3** [Scoped switching](../README.md#switch-recent-windows) follows recent focus across displays, within one display or workspace, or by committed application ID. Real clients checked reverse cycling, both Alt keys, inhibition, cancellation and paired key delivery. Two-head Pixman and Vulkan tests covered stale and rejected frames, failed signal readback, parked displays, unplug, grabs, lock, scratchpad rollback, disappearing targets and private captures. The installed desktop guest switched in both directions and kept focus on Escape and kernel reset. The session, device, lock, shell, cast and navigation checks also passed.
 
 **S08.3** [Per-display overview corners](../README.md#overview-corners) are off by default. The installed desktop guest opened the configured corner, cancelled with Escape, stayed closed on clipped motion and ignored a new entry in fullscreen. Client tests checked the pointed 150% display, reload beneath a parked pointer, shortcut inhibition, grabs and simulated fullscreen. Seat tests covered scroll, presentation, device loss, lock, screenshot selection and last-head unplug. The generated Home Manager profiles, navigation and lock guests passed.
+
+**S08.3** [Shortcut help](../README.md#shortcut-help) follows the effective XKB group and user labels. The desktop guest checked default and replacement keys, live reload and private editing. Client and native tests covered paired key delivery, inhibition, Escape, device loss, small outputs, lock and stop-sharing. Headless display frames showed the unfiltered, matching and empty lists. Validated Vulkan flips changed the displayed rows while the portal and export pixels stayed unchanged. Stale or rejected flips did not release typing. The module, device, lock, shell, cast and navigation checks also passed.
 
 ## S09
 
