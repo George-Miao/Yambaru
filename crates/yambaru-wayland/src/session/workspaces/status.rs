@@ -35,6 +35,12 @@ impl Workspaces {
         ))
     }
 
+    /// Axis-sensitive input must agree with both policy and the last flip.
+    pub(in crate::session::workspaces) fn current_mode(&self, output: OutputId) -> Option<Mode> {
+        let (workspace, mode, _) = self.view(output)?;
+        (self.scene.layout(workspace)?.mode() == mode).then_some(mode)
+    }
+
     pub(in crate::session::workspaces) fn displayed_tab(
         &self,
         target: Target,

@@ -383,21 +383,26 @@ impl Session {
     }
 
     pub fn workspace_layout(&mut self, workspace: WorkspaceId, mode: Mode) -> io::Result<()> {
-        let layout = self
-            .edit_workspaces()?
+        let lab = self.edit_workspaces()?;
+        let layout = lab
             .scene
             .layout_mut(workspace)
             .ok_or_else(|| invalid("unknown workspace"))?;
-        layout.set_mode(mode);
+        if mode != layout.mode() {
+            layout.set_mode(mode);
+            if lab.navigation.swipe_origin() == Some(workspace) {
+                self.state.cancel_navigation();
+            }
+        }
         Ok(())
     }
 
-    pub fn workspace_pan(&mut self, workspace: WorkspaceId, dx: i32) -> io::Result<()> {
+    pub fn workspace_pan(&mut self, workspace: WorkspaceId, delta: i32) -> io::Result<()> {
         self.edit_workspaces()?
             .scene
             .layout_mut(workspace)
             .ok_or_else(|| invalid("unknown workspace"))?
-            .pan(dx);
+            .pan(delta);
         Ok(())
     }
 
@@ -589,7 +594,7 @@ impl State {
         let (mode, offset) = match shown.preview {
             None => (WorkspaceMode::Idle, 0),
             Some(Preview::Pan { delta, .. }) => (WorkspaceMode::Pan, delta),
-            Some(Preview::Switch { dy, .. }) => (WorkspaceMode::Switch, dy),
+            Some(Preview::Switch { delta, .. }) => (WorkspaceMode::Switch, delta),
             Some(Preview::Overview { .. }) => (WorkspaceMode::Overview, 0),
         };
         Some(WorkspaceStatus {

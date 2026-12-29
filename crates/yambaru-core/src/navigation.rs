@@ -61,7 +61,8 @@ pub enum Preview {
         output: OutputId,
         origin: WorkspaceId,
         destination: WorkspaceId,
-        dy: i32,
+        axis: Axis,
+        delta: i32,
     },
     Overview {
         output: OutputId,
@@ -96,8 +97,9 @@ impl Cards {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
-enum Axis {
+/// Physical direction of a strip or a workspace slide. Fixed at gesture start.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Axis {
     Horizontal,
     Vertical,
 }
@@ -110,6 +112,13 @@ struct Motion {
 }
 
 impl Motion {
+    fn distance(self, axis: Axis) -> f64 {
+        match axis {
+            Axis::Horizontal => self.x,
+            Axis::Vertical => self.y,
+        }
+    }
+
     fn update(&mut self, dx: f64, dy: f64) {
         let limit = f64::from(i32::MAX);
         self.x = (self.x + dx).clamp(-limit, limit);
@@ -128,7 +137,7 @@ impl Motion {
 
 #[derive(Debug)]
 enum Mode {
-    Swipe(Sequence, Motion),
+    Swipe(Sequence, Axis, Motion),
     Pinch(Sequence, f64),
     Overview {
         device: Option<u64>,
@@ -184,30 +193,33 @@ impl Session {
                 selected: cards.center,
                 next: cards.next,
             }),
-            Mode::Swipe(_, motion) => match motion.axis? {
-                Axis::Horizontal => {
-                    let delta = -motion.x.round() as i32;
-                    (delta != 0).then_some(Preview::Pan {
+            Mode::Swipe(_, pan, motion) => {
+                let axis = motion.axis?;
+                let delta = motion.distance(axis).round() as i32;
+                if delta == 0 {
+                    return None;
+                }
+                if axis == pan {
+                    Some(Preview::Pan {
                         output,
                         workspace: origin,
-                        delta,
+                        delta: -delta,
                     })
-                }
-                Axis::Vertical => {
-                    let dy = motion.y.round() as i32;
-                    let destination = if dy < 0 {
+                } else {
+                    let destination = if delta < 0 {
                         self.origin.next
                     } else {
                         self.origin.previous
                     }?;
-                    (dy != 0).then_some(Preview::Switch {
+                    Some(Preview::Switch {
                         output,
                         origin,
                         destination,
-                        dy,
+                        axis,
+                        delta,
                     })
                 }
-            },
+            }
             Mode::Pinch(..) => None,
         }
     }
@@ -228,13 +240,18 @@ impl Navigation {
 
     pub fn sequence(&self) -> Option<Sequence> {
         match self.session.as_ref()?.mode {
-            Mode::Swipe(seq, _) | Mode::Pinch(seq, _) => Some(seq),
+            Mode::Swipe(seq, ..) | Mode::Pinch(seq, _) => Some(seq),
             Mode::Overview { .. } => None,
         }
     }
 
     pub fn preview(&self) -> Option<Preview> {
         self.session.as_ref()?.preview()
+    }
+
+    pub fn swipe_origin(&self) -> Option<WorkspaceId> {
+        let session = self.session.as_ref()?;
+        matches!(session.mode, Mode::Swipe(..)).then_some(session.origin.center)
     }
 
     /// Revalidate after desktop mutations, including before rendering. The
@@ -252,6 +269,7 @@ impl Navigation {
         output: OutputId,
         device: u64,
         kind: Kind,
+        pan: Axis,
         can_start: bool,
     ) -> Option<Sequence> {
         self.reconcile(desktop);
@@ -264,7 +282,7 @@ impl Navigation {
             serial: self.serial.checked_add(1)?,
         };
         let session = Session::start(desktop, output, |_| match kind {
-            Kind::Swipe => Mode::Swipe(seq, Motion::default()),
+            Kind::Swipe => Mode::Swipe(seq, pan, Motion::default()),
             Kind::Pinch => Mode::Pinch(seq, 1.),
         })?;
         self.serial = seq.serial;
@@ -272,12 +290,12 @@ impl Navigation {
         Some(seq)
     }
 
-    /// Direct logical finger motion. Left reveals the right side of a strip;
-    /// up brings in the next workspace from below.
+    /// Direct logical finger motion. The dominant physical axis locks once.
+    /// Negative motion reveals later members or the next workspace.
     pub fn swipe(&mut self, desktop: &Desktop, seq: Sequence, dx: f64, dy: f64) {
         self.reconcile(desktop);
         if let Some(Session {
-            mode: Mode::Swipe(owner, motion),
+            mode: Mode::Swipe(owner, _, motion),
             ..
         }) = &mut self.session
             && *owner == seq
@@ -327,7 +345,7 @@ impl Navigation {
                 self.session = Some(session);
                 None
             }
-            Mode::Swipe(_, motion) => match session.preview()? {
+            Mode::Swipe(_, _, motion) => match session.preview()? {
                 Preview::Pan {
                     output,
                     workspace,
@@ -340,8 +358,9 @@ impl Navigation {
                 Preview::Switch {
                     output,
                     destination,
+                    axis,
                     ..
-                } if motion.y.abs() >= SWITCH => Some(Action::Activate {
+                } if motion.distance(axis).abs() >= SWITCH => Some(Action::Activate {
                     output,
                     workspace: destination,
                 }),
@@ -420,7 +439,7 @@ impl Navigation {
     pub fn remove_device(&mut self, device: u64) {
         let Some(session) = &self.session else { return };
         let source = match session.mode {
-            Mode::Swipe(seq, _) | Mode::Pinch(seq, _) => Some(seq.device),
+            Mode::Swipe(seq, ..) | Mode::Pinch(seq, _) => Some(seq.device),
             Mode::Overview { device, .. } => device,
         };
         if source == Some(device) {

@@ -272,7 +272,7 @@ impl Grid {
             if tiled(id) {
                 Some(id)
             } else {
-                layout.successor(strip.column(id)?, &tiled)
+                strip.successor(strip.column(id)?, &tiled)
             }
         };
         let (id, focus) = strip
@@ -492,9 +492,11 @@ impl Layout {
         projection.view = Some(view);
         plan.slots.reserve(self.tiles.len());
         let mut grid = Grid::default();
+        let view = self.mode.rect(view);
+        let tiled = |id| tiled(id).map(|bounds| self.mode.limits(bounds));
         let width = view.size.width();
         let focus = match self.mode {
-            Mode::Scroll => {
+            Mode::Scroll | Mode::Vertical => {
                 grid.strip(self, width, Some(view.size.height()), tiled, edit)?;
                 self.strip.focus
             }
@@ -517,7 +519,7 @@ impl Layout {
             }
         };
         let mut offset = 0;
-        if self.mode == Mode::Scroll && !grid.bands.is_empty() {
+        if self.mode.is_strip() && !grid.bands.is_empty() {
             let (scroll, id) = grid.scroll(self, view, pan, |id| tiled(id).is_some(), edit)?;
             offset = scroll;
             projection.offset = offset;
@@ -596,7 +598,7 @@ impl Layout {
         let single = self.gaps.single.is_some()
             && match self.mode {
                 Mode::Monocle => true,
-                Mode::Scroll => {
+                Mode::Scroll | Mode::Vertical => {
                     self.strip
                         .columns
                         .iter()
@@ -640,11 +642,16 @@ impl Layout {
     /// Use the returned displacement, not the overshot request, for the next
     /// autoscroll tick. No plan, frame or anchor is published.
     pub fn clamp_pan(&self, output: Rect, delta: i32) -> Option<i32> {
-        if self.mode != Mode::Scroll || self.active_expansion().is_some() {
+        if !self.mode.is_strip() || self.active_expansion().is_some() {
             return None;
         }
-        let tiled = |id| self.tiled(id).then(|| self.tiles[&id].placement.limits);
-        let view = self.viewport(self.work(output)?, tiled).ok()?;
+        let tiled = |id| {
+            self.tiled(id)
+                .then(|| self.mode.limits(self.tiles[&id].placement.limits))
+        };
+        let view = self
+            .mode
+            .rect(self.viewport(self.work(output)?, tiled).ok()?);
         let mut grid = Grid::default();
         grid.strip(self, view.size.width(), None, tiled, Edit::Current)
             .ok()?;
@@ -772,7 +779,7 @@ impl Plan {
         view: Rect,
         mut mapped: impl FnMut(WindowId) -> bool,
     ) {
-        let tabs = self.mode == Mode::Scroll;
+        let tabs = self.mode.is_strip();
         let mut selected = None;
         let mut count = 0;
         for (window, limits) in members {
@@ -796,8 +803,8 @@ impl Plan {
                 window,
                 layer: Layer::Tile,
                 tab: (tabs && live).then_some(Tab::Hidden),
-                rect,
-                clip,
+                rect: self.mode.rect(rect),
+                clip: clip.map(|area| self.mode.rect(area)),
             });
         }
         if tabs && let Some((index, position)) = selected {
@@ -835,8 +842,8 @@ impl Plan {
                 window: row.id,
                 layer: Layer::Tile,
                 tab: None,
-                rect,
-                clip,
+                rect: self.mode.rect(rect),
+                clip: clip.map(|area| self.mode.rect(area)),
             });
             y += i64::from(cell) + i64::from(gap);
         }

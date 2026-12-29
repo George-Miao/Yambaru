@@ -1,5 +1,5 @@
 use yambaru_core::control::{Click, Control};
-use yambaru_core::navigation::{Action, Kind, Navigation, Preview, Sequence};
+use yambaru_core::navigation::{Action, Axis, Kind, Navigation, Preview, Sequence};
 use yambaru_core::{Desktop, OutputId, SavedOutput, WorkspaceId};
 
 // Three named workspaces followed by a real, unconsumed tail.
@@ -16,7 +16,8 @@ fn strip() -> (Desktop, OutputId, [WorkspaceId; 4]) {
 }
 
 fn start(nav: &mut Navigation, desktop: &Desktop, output: OutputId) -> Sequence {
-    nav.begin(desktop, output, 4, Kind::Swipe, true).unwrap()
+    nav.begin(desktop, output, 4, Kind::Swipe, Axis::Horizontal, true)
+        .unwrap()
 }
 
 #[test]
@@ -69,7 +70,8 @@ fn a_reversal_can_cross_the_origin_but_release_moves_at_most_one_neighbor() {
             output,
             origin,
             destination: next,
-            dy: -120
+            axis: Axis::Vertical,
+            delta: -120
         })
     );
     nav.swipe(&d, seq, 700., 120.);
@@ -81,7 +83,8 @@ fn a_reversal_can_cross_the_origin_but_release_moves_at_most_one_neighbor() {
             output,
             origin,
             destination: previous,
-            dy: 96
+            axis: Axis::Vertical,
+            delta: 96
         })
     );
     assert_eq!(
@@ -115,6 +118,64 @@ fn a_reversal_can_cross_the_origin_but_release_moves_at_most_one_neighbor() {
 }
 
 #[test]
+fn vertical_pan_keeps_a_separate_horizontal_switch_threshold() {
+    let (d, output, [_, origin, next, _]) = strip();
+    let mut nav = Navigation::default();
+    let begin = |nav: &mut Navigation| {
+        nav.begin(&d, output, 3, Kind::Swipe, Axis::Vertical, true)
+            .unwrap()
+    };
+    let seq = begin(&mut nav);
+    assert_eq!(nav.swipe_origin(), Some(origin));
+    nav.swipe(&d, seq, -1., -15.);
+    nav.swipe(&d, seq, -200., -6.5);
+    assert_eq!(
+        nav.preview(),
+        Some(Preview::Pan {
+            output,
+            workspace: origin,
+            delta: 22
+        })
+    );
+    assert_eq!(
+        nav.end(&d, seq, false),
+        Some(Action::Pan {
+            output,
+            workspace: origin,
+            delta: 22
+        })
+    );
+    assert_eq!(nav.swipe_origin(), None);
+
+    for (dx, cancelled, commit) in [
+        (-95.99, false, false),
+        (-96., true, false),
+        (-96., false, true),
+    ] {
+        let seq = begin(&mut nav);
+        nav.swipe(&d, seq, dx, 2.);
+        nav.swipe(&d, seq, 0., 140.);
+        assert_eq!(
+            nav.preview(),
+            Some(Preview::Switch {
+                output,
+                origin,
+                destination: next,
+                axis: Axis::Horizontal,
+                delta: -96,
+            })
+        );
+        assert_eq!(
+            nav.end(&d, seq, cancelled),
+            commit.then_some(Action::Activate {
+                output,
+                workspace: next
+            })
+        );
+    }
+}
+
+#[test]
 fn compositor_button_chords_block_entry_until_the_last_release() {
     let (d, output, _) = strip();
     let mut control = Control::default();
@@ -124,7 +185,14 @@ fn compositor_button_chords_block_entry_until_the_last_release() {
     assert_eq!(control.release(0x110), Click::Consume);
     assert_eq!(control.release(0x111), Click::Forward);
     assert_eq!(
-        nav.begin(&d, output, 4, Kind::Swipe, !control.has_consumed()),
+        nav.begin(
+            &d,
+            output,
+            4,
+            Kind::Swipe,
+            Axis::Horizontal,
+            !control.has_consumed()
+        ),
         None
     );
     assert!(!nav.overview(&d, output, !control.has_consumed()));
@@ -137,14 +205,23 @@ fn capture_and_foreign_sequences_cannot_steal_a_live_decision() {
     let (mut d, output, [_, workspace, _, _]) = strip();
     let other = d.connect(SavedOutput::new("dock", None)).unwrap();
     let mut nav = Navigation::default();
-    assert_eq!(nav.begin(&d, output, 4, Kind::Swipe, false), None);
+    assert_eq!(
+        nav.begin(&d, output, 4, Kind::Swipe, Axis::Horizontal, false),
+        None
+    );
     assert!(!nav.overview(&d, output, false));
     let late = start(&mut nav, &d, output);
     nav.remove_device(4);
     assert_eq!(nav.sequence(), None);
     let seq = start(&mut nav, &d, output);
-    assert_eq!(nav.begin(&d, other, 2, Kind::Swipe, true), None);
-    assert_eq!(nav.begin(&d, output, 4, Kind::Pinch, true), None);
+    assert_eq!(
+        nav.begin(&d, other, 2, Kind::Swipe, Axis::Vertical, true),
+        None
+    );
+    assert_eq!(
+        nav.begin(&d, output, 4, Kind::Pinch, Axis::Horizontal, true),
+        None
+    );
     assert!(!nav.overview(&d, output, true));
     nav.swipe(&d, late, 0., 140.);
     nav.pinch(&d, seq, 0.4);
@@ -185,7 +262,10 @@ fn output_generation_origin_and_neighbor_changes_invalidate_the_gesture() {
     assert_ne!(output, fresh);
     assert_eq!(d.active(fresh), Some(b));
     assert_eq!(nav.end(&d, seq, false), None);
-    assert_eq!(nav.begin(&d, output, 4, Kind::Swipe, true), None);
+    assert_eq!(
+        nav.begin(&d, output, 4, Kind::Swipe, Axis::Horizontal, true),
+        None
+    );
     assert!(!nav.active());
 }
 
@@ -194,13 +274,17 @@ fn pinch_is_reversible_and_uses_the_keyboard_selection_path() {
     let (d, output, [previous, origin, next, tail]) = strip();
     let mut nav = Navigation::default();
     for (scale, cancelled) in [(0.9, false), (0.55, true)] {
-        let seq = nav.begin(&d, output, 7, Kind::Pinch, true).unwrap();
+        let seq = nav
+            .begin(&d, output, 7, Kind::Pinch, Axis::Horizontal, true)
+            .unwrap();
         nav.pinch(&d, seq, 0.5);
         nav.pinch(&d, seq, scale);
         assert_eq!(nav.end(&d, seq, cancelled), None);
         assert!(!nav.active());
     }
-    let seq = nav.begin(&d, output, 7, Kind::Pinch, true).unwrap();
+    let seq = nav
+        .begin(&d, output, 7, Kind::Pinch, Axis::Horizontal, true)
+        .unwrap();
     nav.pinch(&d, seq, 0.8);
     assert_eq!(nav.end(&d, seq, false), None);
     assert_eq!(nav.sequence(), None);
@@ -307,7 +391,9 @@ fn extreme_displacement_saturates_and_invalid_input_cannot_publish() {
     );
     nav.swipe(&d, seq, 0., f64::NAN);
     assert_eq!(nav.end(&d, seq, false), None);
-    let seq = nav.begin(&d, output, 4, Kind::Pinch, true).unwrap();
+    let seq = nav
+        .begin(&d, output, 4, Kind::Pinch, Axis::Horizontal, true)
+        .unwrap();
     nav.pinch(&d, seq, f64::NEG_INFINITY);
     assert_eq!(nav.end(&d, seq, false), None);
     assert!(!nav.active());

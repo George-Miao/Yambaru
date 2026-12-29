@@ -64,6 +64,7 @@ impl Plan {
     pub fn neighbor(&self, window: WindowId, direction: Direction) -> Option<WindowId> {
         let index = self.slots.iter().position(|slot| slot.window == window)?;
         let source = self.slots[index];
+        let direction = self.mode.direction(direction);
         if source.tab == Some(Tab::Hidden) {
             return None;
         }
@@ -100,6 +101,7 @@ impl Plan {
             }
         }
         let axes = |r: Rect| {
+            let r = self.mode.rect(r);
             let x = i64::from(r.origin.x);
             let y = i64::from(r.origin.y);
             let cx = x + r.right();
@@ -112,15 +114,20 @@ impl Plan {
             }
         };
         let (center, low, high) = axes(source.rect);
-        let strip = self.mode == Mode::Scroll
-            && source.layer == Layer::Tile
-            && matches!(direction, Direction::Left | Direction::Right);
-        let adjacent = if strip {
-            let x = source.rect.origin.x;
+        let strip = self.mode.is_strip() && source.layer == Layer::Tile;
+        let leading = |slot: &Slot| self.mode.point(slot.rect.origin).x;
+        let x = leading(&source);
+        let band = if !strip {
+            None
+        } else if matches!(direction, Direction::Up | Direction::Down) {
+            // Size caps can put the center of another band farther along
+            // this axis even though the source is already the last row.
+            Some(x)
+        } else {
             self.slots
                 .iter()
                 .filter(|slot| slot.layer == Layer::Tile && slot.tab != Some(Tab::Hidden))
-                .map(|slot| slot.rect.origin.x)
+                .map(leading)
                 .filter(|&other| {
                     if direction == Direction::Left {
                         other < x
@@ -129,15 +136,11 @@ impl Plan {
                     }
                 })
                 .min_by_key(|other| x.abs_diff(*other))
-        } else {
-            None
         };
         self.slots
             .iter()
             .filter(|slot| slot.tab != Some(Tab::Hidden))
-            .filter(|slot| {
-                !strip || slot.layer != Layer::Tile || Some(slot.rect.origin.x) == adjacent
-            })
+            .filter(|slot| !strip || slot.layer != Layer::Tile || Some(leading(slot)) == band)
             .filter(|slot| self.mode != Mode::Monocle || slot.clip.is_some())
             .filter_map(|slot| {
                 let (other, start, end) = axes(slot.rect);
@@ -183,12 +186,14 @@ impl Slot {
         if self.layer != Layer::Tile || !clip.contains(point) {
             return None;
         }
+        let clip = mode.rect(clip);
+        let point = mode.point(point);
         let x = i64::from(point.x) - i64::from(clip.origin.x);
         let y = i64::from(point.y) - i64::from(clip.origin.y);
         let width = i64::from(clip.size.width());
-        let direction = if mode == Mode::Scroll && x * 4 < width {
+        let direction = if mode.is_strip() && x * 4 < width {
             Direction::Left
-        } else if mode == Mode::Scroll && x * 4 >= width * 3 {
+        } else if mode.is_strip() && x * 4 >= width * 3 {
             Direction::Right
         } else if y * 2 < i64::from(clip.size.height()) {
             Direction::Up
@@ -197,7 +202,7 @@ impl Slot {
         };
         Some(Target {
             window: self.window,
-            direction,
+            direction: mode.direction(direction),
         })
     }
 

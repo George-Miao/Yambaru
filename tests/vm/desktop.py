@@ -396,13 +396,15 @@ def close_terminal(keyboard, name, after=None):
     return empty_tail(head, ready=lambda: not process.exists())
 
 
-def inventory(head, *, at_home=True):
+def inventory(head, *, at_home=True, layout=None):
     record = json.loads(check_output(["yam", "desktop"], timeout=3, **pilot()))
     assert record["type"] == "desktop"
     state = record["state"]
     output, = state["outputs"]
     assert output["connector"] == head["connector"] and state["keyboard"] == output["key"]
     assert identity(output["displayed"]["workspace"]) == identity(head["workspace"])
+    if layout is not None:
+        assert output["displayed"]["layout"] == layout, output["displayed"]
     spaces = output["workspaces"]
     owner, = [p for space in spaces for p in space["placements"] if p["focused"]]
     assert owner["displayed"] and owner["controller"] and owner["home"] == at_home
@@ -465,17 +467,26 @@ action = "next-workspace"
     return epoch, moved
 
 
-def window_frames(pair, maximized, fullscreen, *clients):
+def window_frames(pair, maximized, fullscreen, *clients, closing=False):
     # A newer ack can supersede a buffer before its callback. Drain both
     # clients after the matching frame and follow any replacement through
     # that barrier, even when only the XDG state changed.
     deadline = monotonic() + 8
     commits = {}
-    completed = set()
-    syncing = False
+    # The closing sync also covers activation changes caused by typing.
+    # Replay through it before waiting for any superseding commits. A
+    # focus-only step can leave an already presented client unchanged.
+    index = 0 if closing else len(pair.events)
+    completed = set(clients) if closing else set()
+    syncing = closing
     while monotonic() < deadline:
-        event = pair.read(deadline)
+        if index == len(pair.events):
+            pair.read(deadline)
+        event = pair.events[index]
+        index += 1
         if event["event"] == "synced":
+            if index < len(pair.events):
+                continue
             if len(completed) == len(clients):
                 return commits
             syncing = False
@@ -509,42 +520,30 @@ def column_roundtrip(pair, keyboard, head, epoch, owner):
     half, wide = width // 2, width * 2 // 3
     row, tall, short = height // 2, height * 2 // 3, height // 3
     cycle_height = (e.KEY_LEFTSHIFT, e.KEY_R)
-    for codes, column, top, bottom in (
-        ((e.KEY_LEFTBRACE,), half, row, row),
-        ((e.KEY_R,), wide, row, row),
-        (cycle_height, wide, height - tall, tall),
-        # A hidden row has no frame. Restore the asymmetric height request.
-        ((e.KEY_TAB,), wide, None, height),
-        ((e.KEY_UP,), wide, height, None),
-        ((e.KEY_DOWN,), wide, None, height),
-        ((e.KEY_TAB,), wide, height - tall, tall),
-        ((e.KEY_W,), width, height - tall, tall),
-        ((e.KEY_W,), wide, height - tall, tall),
-        (cycle_height, wide, height - short, short),
-        (cycle_height, wide, height - row, row),
-        (cycle_height, wide, height - tall, tall),
-        ((e.KEY_LEFTCTRL, e.KEY_R), wide, row, row),
-        ((e.KEY_R,), width // 3, row, row),
-        ((e.KEY_R,), half, row, row),
-        ((e.KEY_RIGHTBRACE,), half, height, height),
-    ):
+
+    def step(codes, tile_width, height_a, height_b, *, layout="scroll", focused="B"):
+        nonlocal head
         pair.events.clear()
         chord(keyboard, *codes)
-        rows = {"A": top, "B": bottom}
-        visible = [client for client, size in rows.items() if size is not None]
-        commits = window_frames(pair, False, False, *visible)
-        for client, commit in commits.items():
-            assert (commit["width"], commit["height"]) == (column, rows[client]), (codes, commit)
-        focused = "A" if bottom is None else "B"
+        heights = {"A": height_a, "B": height_b}
+        visible = [client for client, size in heights.items() if size is not None]
         switching = codes[-1] in (e.KEY_UP, e.KEY_DOWN)
-        if switching and not pair.all("keyboard_enter"):
+        if switching and len(visible) == 2:
+            # Moving focus between visible bands need not resize either app.
+            # Request a callback on A only after the new owner gets focus.
             pair.wait("keyboard_enter", client=focused)
+            pair.send("frame")
+            pair.wait("frame", client="A", id=0)
+        else:
+            window_frames(pair, False, False, *visible)
+            if switching and not pair.all("keyboard_enter"):
+                pair.wait("keyboard_enter", client=focused)
         shown = idle_head(head["presented_frame"], focused=True)
         assert shown["generation"] == head["generation"] and shown["workspace"] == head["workspace"]
-        current, _, spaces, controller = inventory(shown)
+        current, _, spaces, controller = inventory(shown, layout=layout)
         assert current == epoch and controller == (peer if focused == "A" else owner)
         active, = [w for w in spaces if w["placements"]]
-        assert active["key"] == home["key"] and active["layout"] == "scroll"
+        assert active["key"] == home["key"] and active["layout"] == layout
         placements = active["placements"]
         assert len(placements) == 2
         for position, (client, window) in enumerate((("A", peer), ("B", owner)), 1):
@@ -558,6 +557,9 @@ def column_roundtrip(pair, keyboard, head, epoch, owner):
             key(keyboard, e.KEY_A, down)
             pair.wait("key", client=focused, key=e.KEY_A, pressed=down)
         pair.sync()
+        for client, commit in window_frames(pair, False, False, *visible, closing=True).items():
+            size = (tile_width, heights[client])
+            assert (commit["width"], commit["height"]) == size, (codes, commit)
         if switching:
             pair.one("keyboard_enter", focused)
             pair.one("keyboard_leave", "B" if focused == "A" else "A")
@@ -568,6 +570,34 @@ def column_roundtrip(pair, keyboard, head, epoch, owner):
         assert all(ev["client"] in visible for ev in pair.all("frame"))
         assert not any(ev["maximized"] or ev["fullscreen"] for ev in pair.all("commit"))
         head = shown
+
+    step((e.KEY_LEFTBRACE,), half, row, row)
+    step((e.KEY_R,), wide, row, row)
+    step(cycle_height, wide, height - tall, tall)
+
+    # A new vertical strip starts ungrouped despite the saved horizontal split.
+    step((e.KEY_V,), width, row, row, layout="vertical")
+    step((e.KEY_UP,), width, row, row, layout="vertical", focused="A")
+    step((e.KEY_DOWN,), width, row, row, layout="vertical")
+    step((e.KEY_LEFTBRACE,), half, row, row, layout="vertical")
+    step((e.KEY_R,), half, tall, tall, layout="vertical")
+    step((e.KEY_V,), wide, height - tall, tall)
+    print("desktop: vertical bands changed focus, grouped and resized, then restored the horizontal split and homes")
+
+    # A hidden row has no frame. Restore the asymmetric height request.
+    step((e.KEY_TAB,), wide, None, height)
+    step((e.KEY_UP,), wide, height, None, focused="A")
+    step((e.KEY_DOWN,), wide, None, height)
+    step((e.KEY_TAB,), wide, height - tall, tall)
+    step((e.KEY_W,), width, height - tall, tall)
+    step((e.KEY_W,), wide, height - tall, tall)
+    step(cycle_height, wide, height - short, short)
+    step(cycle_height, wide, height - row, row)
+    step(cycle_height, wide, height - tall, tall)
+    step((e.KEY_LEFTCTRL, e.KEY_R), wide, row, row)
+    step((e.KEY_R,), width // 3, row, row)
+    step((e.KEY_R,), half, row, row)
+    step((e.KEY_RIGHTBRACE,), half, height, height)
     print("desktop: tabs switched focus and typing, then restored both split frames and heights")
     print("desktop: column presets cycled, fit without expansion and restored automatic rows")
     print("desktop: stacked and separated both tiles without moving focus or home")

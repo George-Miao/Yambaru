@@ -54,6 +54,11 @@ exact command and tty, then `kill -TERM PID` with its numeric process ID.
 - **Super + Space** switches between scrolling columns and master-stack.
   **Super + arrow** focuses a neighbor. **Super + O** opens the overview.
   See [workspace controls](#workspace-lab-controls) for drag and resize.
+- **Super + V** (`toggle-vertical`) scrolls this workspace vertically.
+  New windows open below the current band. **Super + Up / Down** moves
+  between bands. **Super + Left / Right** moves within a band or cycles
+  its tabs. **Super + V** again or **Super + Space** returns to the
+  previous layout. Each strip remembers its groups, sizes and scroll position.
 - In scrolling columns, **Super + [** (`stack-left`) moves the focused
   tile to the bottom of the previous column. **Super + ]** (`unstack`)
   separates it into a new column on the right at its own saved width.
@@ -73,6 +78,10 @@ exact command and tty, then `kill -TERM PID` with its numeric process ID.
   **Super + Left / Right** still goes to the neighboring column. Press
   **Super + Tab** again to restore the split and its row heights.
   Window size limits still apply. Other columns keep their own layout.
+- In a vertical strip, **Super + [** joins the band above and **Super + ]**
+  separates below. **Super + R** and **Super + W** change the band's height.
+  **Super + Shift + R** sets a window's width within a split band and
+  **Super + Ctrl + R** restores automatic widths.
 - **Super + G** (`toggle-grid`) arranges the current workspace in a grid.
   Windows fill each column from top to bottom. Portrait displays favor
   taller columns. Drop on the top or bottom half of a tile to place a
@@ -190,7 +199,7 @@ With [Home Manager](#optional-wayland-login), set
 `wayland.windowManager.yambaru.settings.keyboard.extra_bindings` to a list
 of the same entries. Only the desktop accepts `extra_bindings`, even an
 empty list. The move actions, `stack-left`, `unstack`, `toggle-tabs`, `cycle-width`,
-`toggle-fit`, `cycle-height`, `reset-height`, `toggle-grid`, `toggle-monocle`,
+`toggle-fit`, `cycle-height`, `reset-height`, `toggle-vertical`, `toggle-grid`, `toggle-monocle`,
 `toggle-floating`, `toggle-always-on-top`, `toggle-sticky`, `toggle-maximized`, `toggle-fullscreen`,
 `toggle-simulated-fullscreen`, `minimize`, `restore-minimized`, `stash`,
 `toggle-scratchpad` and `cycle-scratchpad` are also desktop-only.
@@ -740,6 +749,8 @@ Only the displayed tab of a group has a `tab` field. For example,
 `{"position":2,"count":3}` denotes the second of three mapped tabs.
 The Waybar tooltip shows `Tab: 2/3` for the focused group. Hidden tabs
 and lone windows have no tab field. The stream omits titles and app IDs.
+A confirmed `vertical` layout is also labeled `vertical` in Waybar.
+Its tooltip describes the two swipe directions.
 
 ### Gesture and grab diagnostics
 
@@ -963,8 +974,12 @@ The [desktop](#desktop-quickstart) and the private
 passive view of the same window. An amber `!` signals that a window wants
 attention.
 
-- **Super + O** opens the overview. **Enter** or a click confirms the
-  selection. **Escape** cancels.
+- **Super + O** opens the overview. The arrow beside each scrolling
+  workspace shows its pan direction. Cards always run from top to bottom.
+  **Enter** or a click confirms the selection. **Escape** cancels.
+- Swipe with four fingers along the strip to pan, or across it to switch
+  workspaces. In scrolling columns, swipe up for the next workspace. In a
+  vertical strip, swipe left instead. Release to commit the preview.
 - **Super + arrow** focuses the neighboring window, scrolling it into view
   if needed.
 - **Super + primary drag** moves a window. Drop it on another workspace's
@@ -973,7 +988,8 @@ attention.
   home. Drop it on a tag the destination workspace subscribes to.
 - **Super + secondary drag** resizes from the nearest adjustable edge or
   divider.
-- **Super + middle drag** pans the scrolling strip.
+- **Super + middle drag** pans along the strip. When moving a tile, hold
+  it near the leading or trailing edge to scroll the destination.
 
 During Move or Share, use the wheel over the destination shelf to page
 through extra workspaces or tags. The drag badge names the operation.

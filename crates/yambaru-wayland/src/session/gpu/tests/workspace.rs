@@ -16,7 +16,7 @@ use yambaru_render::Renderer;
 
 use super::{Client, Session, TestInput, attach, pixel, sync, wait};
 use crate::keyboard::Profile;
-use crate::native::Event;
+use crate::native::{Event, Gesture, Owner as InputOwner, Phase};
 use crate::session::State;
 use crate::session::tests::{Client as App, receive};
 use crate::{GraphicsConfig, SceneProfile, Style, Timing, WindowConfig, WorkspaceMode};
@@ -426,7 +426,7 @@ fn rejected_monocle_frames_cannot_publish_layout_or_focus() {
     });
 }
 
-fn tab_shortcut(s: &mut Session, key: u32, time: u32) {
+fn layout_shortcut(s: &mut Session, key: u32, time: u32) {
     for (i, code) in [125, key, key, 125].into_iter().enumerate() {
         s.input(TestInput::Key(code, i < 2, time + i as u32));
     }
@@ -434,23 +434,283 @@ fn tab_shortcut(s: &mut Session, key: u32, time: u32) {
 
 #[test]
 #[ignore = "requires isolated Lavapipe"]
+fn rejected_vertical_toggles_keep_the_presented_strip_and_keyboard_owner() {
+    render_desktop(async |session| {
+        let [mut first, mut second] = columns(session).await;
+        let owner = second.owner;
+        let confirmed = |s: &Session, mode| {
+            assert_eq!(
+                s.displayed_workspace(owner.output),
+                Some((owner.placement.workspace, mode, false))
+            );
+            assert_eq!(s.workspace_keyboard(), Some((owner.output, Some(owner))));
+        };
+
+        let edges = [first.app.focus_edges, second.app.focus_edges];
+        for (time, from, to, arrow) in [
+            (10, Mode::Scroll, Mode::Vertical, 103),
+            (30, Mode::Vertical, Mode::Scroll, 105),
+        ] {
+            // Sample inside the aspect-fitted squares on both sides of the
+            // old split. Each pair must now belong to the same client.
+            let image = |s: &Session| {
+                if to == Mode::Vertical {
+                    for x in [260, 380] {
+                        gray(s, x, 120, 73);
+                        gray(s, x, 360, 185);
+                    }
+                } else {
+                    for y in [180, 300] {
+                        gray(s, 160, y, 73);
+                        gray(s, 480, y, 185);
+                    }
+                }
+            };
+
+            layout_shortcut(session, 47, time);
+            let rejected = wait(session, 0).await;
+            image(session);
+            confirmed(session, from);
+            // This direction would reach the first tile only in the
+            // proposed layout. A transient enter and leave also fails.
+            layout_shortcut(session, arrow, time + 4);
+            first.focus(session, false);
+            second.focus(session, true);
+            assert_eq!([first.app.focus_edges, second.app.focus_edges], edges);
+            assert!(session.fail(rejected));
+            confirmed(session, from);
+            let retry = wait(session, 0).await;
+            image(session);
+            first.focus(session, false);
+            second.focus(session, true);
+            assert_eq!([first.app.focus_edges, second.app.focus_edges], edges);
+            confirmed(session, from);
+            assert!(session.flip(retry, session.state.started.elapsed(), retry.frame));
+            confirmed(session, to);
+            settle(session).await;
+            first.focus(session, false);
+            second.focus(session, true);
+            assert_eq!([first.app.focus_edges, second.app.focus_edges], edges);
+        }
+    });
+}
+
+#[test]
+#[ignore = "requires isolated Lavapipe"]
+fn a_late_vertical_flip_cancels_a_horizontal_strips_swipe() {
+    render_desktop(async |session| {
+        let [first, _second] = columns(session).await;
+        let owner = first.owner;
+        let home = owner.placement.workspace;
+        layout_shortcut(session, 47, 10);
+        let late = wait(session, 0).await;
+        layout_shortcut(session, 47, 14);
+        let swipe = |s: &mut Session, phase, time| {
+            s.workspace_input(Event::Gesture {
+                device: 1,
+                kind: Gesture::Swipe,
+                phase,
+                fingers: 4,
+                time,
+                owner: InputOwner::Navigation,
+            });
+        };
+        assert!(!session.state.navigation_blocked());
+        swipe(session, Phase::Begin, 18);
+        assert!(session.state.navigation_blocked());
+        assert!(session.flip(late, session.state.started.elapsed(), late.frame));
+        assert_eq!(
+            session.displayed_workspace(owner.output),
+            Some((home, Mode::Vertical, false))
+        );
+        assert!(!session.state.navigation_blocked());
+        swipe(
+            session,
+            Phase::Update {
+                delta: (0., -120.),
+                scale: 1.,
+                rotation: 0.,
+            },
+            19,
+        );
+        swipe(session, Phase::End { cancelled: false }, 20);
+        settle(session).await;
+        assert_eq!(
+            session.displayed_workspace(owner.output),
+            Some((home, Mode::Scroll, false))
+        );
+    });
+}
+
+#[test]
+#[ignore = "requires isolated Lavapipe"]
+fn returning_to_a_strip_preserves_a_clipped_owner_and_its_saved_tab() {
+    render_desktop(async |session| {
+        let [mut first, mut second] = columns(session).await;
+        layout_shortcut(session, 26, 10);
+        settle(session).await;
+        layout_shortcut(session, 15, 14);
+        settle(session).await;
+        assert_eq!(session.displayed_tab(second.owner), Some((2, 2)));
+        layout_shortcut(session, 47, 18);
+        settle(session).await;
+        layout_shortcut(session, 103, 22);
+        settle(session).await;
+        first.focus(session, true);
+        second.focus(session, false);
+
+        layout_shortcut(session, 47, 26);
+        let returning = wait(session, 0).await;
+        gray(session, 160, 240, 185);
+        first.focus(session, true);
+        second.focus(session, false);
+        assert!(session.flip(returning, session.state.started.elapsed(), returning.frame));
+        settle(session).await;
+        first.focus(session, false);
+        second.focus(session, true);
+        assert_eq!(session.displayed_tab(second.owner), Some((2, 2)));
+
+        // Unstack and map another column. A pan leaves its rightmost
+        // 80 pixels offscreen but the keyboard owner is still reachable.
+        layout_shortcut(session, 27, 30);
+        settle(session).await;
+        let mut third = Tile::map(session, 220).await;
+        let home = third.owner.placement.workspace;
+        session.workspace_pan(home, -240).unwrap();
+        let clipped = async |s: &mut Session| {
+            let submitted = wait(s, 0).await;
+            gray(s, 380, 240, 185);
+            gray(s, 440, 240, 220);
+            assert!(s.flip(submitted, s.state.started.elapsed(), submitted.frame));
+            settle(s).await;
+        };
+        clipped(session).await;
+        third.focus(session, true);
+        layout_shortcut(session, 47, 34);
+        settle(session).await;
+        layout_shortcut(session, 47, 38);
+        clipped(session).await;
+        third.focus(session, true);
+    });
+}
+
+#[test]
+#[ignore = "requires isolated Lavapipe"]
+fn vertical_insertion_follows_the_visible_owner_on_return() {
+    render_desktop(async |session| {
+        let [mut first, mut second] = columns(session).await;
+        for (time, code) in [(10, 47), (14, 103), (18, 47), (22, 106), (26, 47)] {
+            layout_shortcut(session, code, time);
+            settle(session).await;
+        }
+        first.focus(session, false);
+        second.focus(session, true);
+        let mut third = Tile::map(session, 220).await;
+        third.focus(session, true);
+        layout_shortcut(session, 103, 30);
+        settle(session).await;
+        third.focus(session, false);
+        second.focus(session, true);
+        first.focus(session, false);
+    });
+}
+
+#[test]
+#[ignore = "requires isolated Lavapipe"]
+fn a_late_tab_flip_can_replace_the_retained_vertical_insertion_point() {
+    render_desktop(async |session| {
+        let [mut first, mut second] = columns(session).await;
+        for (time, code) in [(10, 26), (14, 15), (18, 47), (22, 103)] {
+            layout_shortcut(session, code, time);
+            settle(session).await;
+        }
+        first.focus(session, true);
+        layout_shortcut(session, 47, 26);
+        let tab = wait(session, 0).await;
+        // A's controller is already withdrawn. Its shortcuts are blocked,
+        // but an independent layout request can still supersede this frame.
+        let home = first.owner.placement.workspace;
+        layout_shortcut(session, 47, 30);
+        assert_eq!(
+            session
+                .workspace_scene()
+                .unwrap()
+                .layout(home)
+                .unwrap()
+                .mode(),
+            Mode::Scroll
+        );
+        session.workspace_layout(home, Mode::Vertical).unwrap();
+        assert!(session.flip(tab, session.state.started.elapsed(), tab.frame));
+        first.focus(session, false);
+        second.focus(session, true);
+        let edges = second.app.focus_edges;
+        settle(session).await;
+        second.focus(session, true);
+        assert_eq!(second.app.focus_edges, edges);
+        assert_eq!(
+            session.displayed_workspace(second.owner.output),
+            Some((second.owner.placement.workspace, Mode::Vertical, false))
+        );
+
+        let mut third = Tile::map(session, 220).await;
+        third.focus(session, true);
+        layout_shortcut(session, 103, 34);
+        settle(session).await;
+        second.focus(session, true);
+        first.focus(session, false);
+    });
+}
+
+#[test]
+#[ignore = "requires isolated Lavapipe"]
+fn closing_a_full_band_during_tab_restoration_recovers_only_after_the_flip() {
+    render_desktop(async |session| {
+        let [mut first, mut second] = columns(session).await;
+        for (time, code) in [(10, 26), (14, 15), (18, 47), (22, 103), (26, 17)] {
+            layout_shortcut(session, code, time);
+            settle(session).await;
+        }
+        first.focus(session, true);
+        second.focus(session, false);
+        assert_eq!(session.displayed_role(second.owner), None);
+
+        layout_shortcut(session, 47, 30);
+        let held = wait(session, 0).await;
+        gray(session, 160, 240, 185);
+        first.app.toplevel.take().unwrap().destroy();
+        first.conn.flush().unwrap();
+        second.focus(session, false);
+        assert!(session.flip(held, session.state.started.elapsed(), held.frame));
+        settle(session).await;
+        second.focus(session, true);
+        assert_eq!(session.displayed_tab(second.owner), None);
+        assert_eq!(
+            session.workspace_keyboard(),
+            Some((second.owner.output, Some(second.owner)))
+        );
+    });
+}
+
+#[test]
+#[ignore = "requires isolated Lavapipe"]
 fn rejected_tab_entry_cannot_reuse_a_split_or_strand_a_closing_destination() {
     render_desktop(async |session| {
         let [mut first, mut second] = columns(session).await;
-        tab_shortcut(session, 26, 10);
+        layout_shortcut(session, 26, 10);
         settle(session).await;
         let mut third = Tile::map(session, 220).await;
-        tab_shortcut(session, 26, 20);
+        layout_shortcut(session, 26, 20);
         settle(session).await;
         third.focus(session, true);
-        tab_shortcut(session, 15, 30);
+        layout_shortcut(session, 15, 30);
         let entry = wait(session, 0).await;
         gray(session, 160, 240, 220);
         assert!(session.fail(entry));
 
         // The first row is present in the old split. Its first image as a
         // selected tab must still land before the keyboard can follow.
-        tab_shortcut(session, 108, 40);
+        layout_shortcut(session, 108, 40);
         let first_tab = wait(session, 0).await;
         gray(session, 160, 240, 73);
         first.focus(session, false);
@@ -460,7 +720,7 @@ fn rejected_tab_entry_cannot_reuse_a_split_or_strand_a_closing_destination() {
         first.focus(session, true);
         assert_eq!(session.displayed_tab(first.owner), Some((1, 3)));
 
-        tab_shortcut(session, 108, 50);
+        layout_shortcut(session, 108, 50);
         let next = wait(session, 0).await;
         gray(session, 160, 240, 185);
         second.focus(session, false);
@@ -478,7 +738,7 @@ fn rejected_tab_entry_cannot_reuse_a_split_or_strand_a_closing_destination() {
 
         // Now close the still-presented outgoing role while the next
         // selection is in flight. Losing it must not cancel the handoff.
-        tab_shortcut(session, 108, 60);
+        layout_shortcut(session, 108, 60);
         let held = wait(session, 0).await;
         gray(session, 160, 240, 73);
         third.app.toplevel.take().unwrap().destroy();
@@ -533,7 +793,7 @@ fn rejected_tab_frames_cannot_publish_selection_or_focus() {
             }
         };
 
-        tab_shortcut(session, 26, 10);
+        layout_shortcut(session, 26, 10);
         settle(session).await;
         // Give the lower row a non-default height before hiding its sibling.
         for (i, code) in [125, 42, 19, 19, 42, 125].into_iter().enumerate() {
@@ -545,7 +805,7 @@ fn rejected_tab_frames_cannot_publish_selection_or_focus() {
         settle(session).await;
         assert_eq!(tabs(session), [None, None]);
 
-        tab_shortcut(session, 15, 30);
+        layout_shortcut(session, 15, 30);
         let rejected = wait(session, 0).await;
         column(session, 185, 185);
         assert_eq!(tabs(session), [None, None]);
@@ -562,7 +822,7 @@ fn rejected_tab_frames_cannot_publish_selection_or_focus() {
 
         // Super+Down wraps to the first row. Check the submitted image and
         // the first client's keyboard independently on both attempts.
-        tab_shortcut(session, 108, 40);
+        layout_shortcut(session, 108, 40);
         let rejected = wait(session, 0).await;
         column(session, 73, 73);
         first.focus(session, false);
@@ -579,7 +839,7 @@ fn rejected_tab_frames_cannot_publish_selection_or_focus() {
         second.focus(session, false);
         settle(session).await;
 
-        tab_shortcut(session, 15, 50);
+        layout_shortcut(session, 15, 50);
         let restored = wait(session, 0).await;
         column(session, 73, 185);
         assert_eq!(tabs(session), [Some((1, 2)), None]);

@@ -84,6 +84,12 @@ fn extra_bindings_extend_only_the_selected_desktop_shortcuts() {
         cooldown_ms = 200
 
         [[keyboard.extra_bindings]]
+        code = 47
+        modifiers = ["super", "ctrl"]
+        action = "toggle-vertical"
+        cooldown_ms = 100
+
+        [[keyboard.extra_bindings]]
         code = 34
         modifiers = ["super", "ctrl"]
         action = "toggle-grid"
@@ -175,6 +181,7 @@ fn extra_bindings_extend_only_the_selected_desktop_shortcuts() {
         press(symbol("space"), ctrl, Action::ToggleFloating, 250),
         press(symbol("t"), ctrl, Action::ToggleAlwaysOnTop, 225),
         press(Key::Code(20), ctrl_shift, Action::ToggleSticky, 200),
+        press(Key::Code(47), ctrl, Action::ToggleVertical, 100),
         press(Key::Code(34), ctrl, Action::ToggleGrid, 100),
         press(Key::Code(50), ctrl, Action::ToggleMonocle, 125),
         press(Key::Code(26), ctrl, Action::StackLeft, 150),
@@ -380,6 +387,8 @@ fn extra_bindings_cannot_shadow_a_chord_in_any_layout() {
         ("", "code=19\nmodifiers=['super','ctrl']"),
         ("", "symbol='r'\nmodifiers=['ctrl','super']"),
         ("", "symbol='m'\nmodifiers=['super']"),
+        ("", "code=47\nmodifiers=['super']"),
+        ("", "symbol='v'\nmodifiers=['super']"),
         ("", "code=50\nmodifiers=['super','shift']"),
         ("", "code=35\nmodifiers=['super']"),
         ("", "code=35\nmodifiers=['super','shift']"),
@@ -444,6 +453,7 @@ fn native_rejects_desktop_commands_but_keeps_layout_switching() {
         "'quit'",
         "'spawn'\ncommand=['foot']",
         "'toggle-layout'",
+        "'toggle-vertical'",
         "'toggle-grid'",
         "'toggle-monocle'",
         "'stack-left'",
@@ -483,6 +493,7 @@ fn native_rejects_desktop_commands_but_keeps_layout_switching() {
 #[test]
 fn desktop_press_actions_reject_release_and_repeat() {
     for action in [
+        "toggle-vertical",
         "toggle-grid",
         "toggle-monocle",
         "stack-left",

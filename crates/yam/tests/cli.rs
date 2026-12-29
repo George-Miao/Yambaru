@@ -142,7 +142,7 @@ fn desktop_reports_only_the_active_tabs_position_in_membership_order() {
             connector: "DP-1".into(),
             displayed: Some(View {
                 workspace: key(2),
-                layout: Layout::Scroll,
+                layout: Layout::Vertical,
                 overview: false,
             }),
             workspaces: vec![Workspace {
@@ -163,7 +163,10 @@ fn desktop_reports_only_the_active_tabs_position_in_membership_order() {
     server.join().unwrap();
     assert!(output.status.success(), "{output:?}");
     let reply: Value = serde_json::from_slice(&output.stdout).unwrap();
-    let members = &reply["state"]["outputs"][0]["workspaces"][0]["placements"];
+    let output = &reply["state"]["outputs"][0];
+    assert_eq!(output["displayed"]["layout"], "vertical");
+    assert_eq!(output["workspaces"][0]["layout"], "scroll");
+    let members = &output["workspaces"][0]["placements"];
     assert_eq!(members[0]["window"]["slot"], 3);
     assert!(members[0].get("tab").is_none());
     assert_eq!(members[1]["window"]["slot"], 4);

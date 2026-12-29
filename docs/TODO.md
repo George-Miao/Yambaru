@@ -4,7 +4,7 @@ Use the [delivery map](#delivery-map) to find a stage. Each checklist has expand
 
 See [AGENTS.md](../AGENTS.md) for ownership and review, and the README for the [target demo](../README.md#target-demo), [runtime contracts](../README.md#architecture) and [test fixtures](../README.md#test-pipeline).
 
-**In progress: S08.1.** Add vertical scrolling with independent layout state, matching gesture directions and visible orientation in the overview and bar. Gate B remains open for physical qualification.
+**In progress: S08.1.** Add recursive splits with editable orientation and ratio, divider grips and drop previews. Gate B remains open for physical qualification.
 
 ## Delivery map
 
@@ -452,7 +452,9 @@ The picker waits for its prompt to appear and keeps input away from apps until t
 
 **S08.1** [Sizing shortcuts](../README.md#desktop-quickstart) cycle width and height, fit one column to the work area and restore automatic row sizing. Geometry cases covered automatic centering versus manual pan, sibling size limits, one-pixel clips, gaps, hidden rows, reordering and leaving a group. Headless clients checked the painted edges, including after a layout change. `yambaru-desktop-vm` matched both clients' new frames, focus and XDG states through a full cycle, fit and reset.
 
-**S08.1** [Tabbed columns](../README.md#desktop-quickstart) show one member at a time and restore the previous row sizes. Headless clients checked hidden callbacks, hit testing and closing the selected window. With Vulkan, a rejected frame could not use the old split to transfer focus or publish a [new tab position](../README.md#desktop-status-and-waybar). Closing either side of an in-flight switch restored keyboard input on the surviving tab. `yambaru-desktop-vm` checked both clients' typing, focus and restored split frames. The installed profile, shell and lock checks passed. Vertical strips and recursive splits remain open.
+**S08.1** [Tabbed columns](../README.md#desktop-quickstart) show one member at a time and restore the previous row sizes. Headless clients checked hidden callbacks, hit testing and closing the selected window. With Vulkan, a rejected frame could not use the old split to transfer focus or publish a [new tab position](../README.md#desktop-status-and-waybar). Closing either side of an in-flight switch restored keyboard input on the surviving tab. `yambaru-desktop-vm` checked both clients' typing, focus and restored split frames. The installed profile, shell and lock checks passed.
+
+**S08.1** [Super+V](../README.md#desktop-quickstart) scrolls bands vertically and splits them left to right. Checks covered independent saved tabs, sizes and pan, constrained arrow focus, mixed-output drags, overview arrows and [four-finger navigation](../README.md#workspace-lab-controls). Held and rejected Vulkan frames covered axis reversal, closing the outgoing tile and insertion after the confirmed owner. `yambaru-desktop-vm` checked focus, grouping, resizing and restoration against both clients' presented frames. The installed profile, shell, lock and navigation checks passed. Recursive splits remain open.
 
 **S08.2** [Super+H and Super+Shift+H](../README.md#desktop-quickstart) minimize a family across all shared views and restore the latest eligible window on the keyboard workspace. Client checks covered focusless restore, fullscreen, dialogs, shared displays, denied background requests, grabs and a profile without a restore chord. A rejected Vulkan frame did not return the keyboard to the window. `yam desktop` and Waybar distinguish minimized and offscreen windows.
 

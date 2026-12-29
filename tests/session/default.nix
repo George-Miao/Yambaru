@@ -386,6 +386,14 @@ let
     "super"
     "ctrl"
   ];
+  vertical = {
+    code = 47;
+    modifiers = superCtrl;
+    action = "toggle-vertical";
+    cooldown_ms = 100;
+  };
+  verticalCode = extraKey vertical.action { code = 47; };
+  verticalSymbol = extraKey vertical.action { symbol = "v"; };
   grid = {
     code = 34;
     modifiers = [
@@ -581,6 +589,7 @@ let
     floating
     alwaysOnTop
     sticky
+    vertical
     grid
     monocle
     stackLeft
@@ -1025,6 +1034,7 @@ in
               rejected { keyboard.bindings = [ invalid ]; } && rejected { keyboard.extra_bindings = [ invalid ]; }
             )
             [
+              vertical
               grid
               monocle
               stackLeft
@@ -1158,6 +1168,7 @@ in
           {"symbol": "space", "modifiers": ["super", "ctrl"], "action": "toggle-floating", "cooldown_ms": 250},
           {"symbol": "t", "modifiers": ["super", "ctrl"], "action": "toggle-always-on-top", "cooldown_ms": 225},
           {"code": 20, "modifiers": ["super", "ctrl", "shift"], "action": "toggle-sticky", "cooldown_ms": 200},
+          {"code": 47, "modifiers": ["super", "ctrl"], "action": "toggle-vertical", "cooldown_ms": 100},
           {"code": 34, "modifiers": ["super", "ctrl"], "action": "toggle-grid", "cooldown_ms": 100},
           {"code": 50, "modifiers": ["super", "ctrl"], "action": "toggle-monocle", "cooldown_ms": 125},
           {"code": 26, "modifiers": ["super", "ctrl"], "action": "stack-left", "cooldown_ms": 150},
@@ -1294,6 +1305,8 @@ in
           ("${leftSymbol superCtrl}", "${leftSymbol [ "super" ]}"),
           ("${rightCode superCtrl}", "${rightCode [ "super" ]}"),
           ("${rightSymbol superCtrl}", "${rightSymbol [ "super" ]}"),
+          ("${verticalCode superCtrl}", "${verticalCode [ "super" ]}"),
+          ("${verticalSymbol superCtrl}", "${verticalSymbol [ "super" ]}"),
           ("${tabCode superCtrl}", "${tabCode [ "super" ]}"),
           ("${tabSymbol superCtrl}", "${tabSymbol [ "super" ]}"),
           ("${rCode [ "alt" ]}", "${rCode [ "super" ]}", "${rCode superShift}", "${rCode superCtrl}"),

@@ -70,6 +70,7 @@ pub struct View {
 #[serde(rename_all = "kebab-case")]
 pub enum Layout {
     Scroll,
+    Vertical,
     MasterStack,
     Grid,
     Monocle,
@@ -121,12 +122,12 @@ pub struct Placement {
     pub controller: bool,
     pub focused: bool,
 
-    /// Only the active placement in a displayed tabbed column.
+    /// Only the active placement in a displayed tabbed group.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tab: Option<Tab>,
 }
 
-/// One-based position among the column's mapped tiles.
+/// One-based position among the group's mapped tiles.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Tab {
     pub position: u32,
@@ -160,6 +161,9 @@ impl State {
                 return false;
             }
             let active = output.displayed.map(|view| view.workspace);
+            let strip = output
+                .displayed
+                .is_some_and(|view| matches!(view.layout, Layout::Scroll | Layout::Vertical));
             if active.is_some() && self.keyboard == Some(output.key) {
                 keyboard = self.keyboard;
             }
@@ -181,9 +185,7 @@ impl State {
                         || placement.displayed && !visible
                         || placement.tab.is_some_and(|tab| {
                             !placement.displayed
-                                || !output
-                                    .displayed
-                                    .is_some_and(|view| view.layout == Layout::Scroll)
+                                || !strip
                                 || !(2..=MAX_PLACEMENTS as u32).contains(&tab.count)
                                 || !(1..=tab.count).contains(&tab.position)
                         })

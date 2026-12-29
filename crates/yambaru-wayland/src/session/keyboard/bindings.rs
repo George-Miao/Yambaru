@@ -65,7 +65,8 @@ impl Action {
         self.edits_window()
             || matches!(
                 self,
-                Self::ToggleGrid
+                Self::ToggleVertical
+                    | Self::ToggleGrid
                     | Self::ToggleMonocle
                     | Self::TogglePresentation
                     | Self::Screenshot

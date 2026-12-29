@@ -6,7 +6,7 @@ use smithay::input::pointer::AxisFrame;
 use yambaru_core::control::{Lifetime, Role, Target};
 use yambaru_core::drag::Kind as Drag;
 use yambaru_core::layout::{ColumnEdit, Direction, Expansion, Mode};
-use yambaru_core::navigation::{Action, Kind, Preview};
+use yambaru_core::navigation::{Action, Axis, Kind, Preview};
 use yambaru_core::scene::ScratchChange;
 use yambaru_core::{OutputId, Placement, WorkspaceId};
 
@@ -203,9 +203,17 @@ impl State {
                 return;
             };
             let lab = self.workspaces.as_mut().unwrap();
+            let Some(mode) = lab.current_mode(output) else {
+                return;
+            };
+            let axis = if mode == Mode::Vertical {
+                Axis::Vertical
+            } else {
+                Axis::Horizontal
+            };
             if lab
                 .navigation
-                .begin(lab.scene.desktop(), output, device, kind, true)
+                .begin(lab.scene.desktop(), output, device, kind, axis, true)
                 .is_some()
             {
                 self.navigation_changed();
@@ -235,7 +243,7 @@ impl State {
                     && !lab
                         .scene
                         .layout(workspace)
-                        .is_some_and(|layout| layout.mode() == Mode::Scroll)
+                        .is_some_and(|layout| layout.mode().is_strip())
                 {
                     lab.navigation.cancel();
                 }
@@ -550,9 +558,11 @@ impl State {
             return;
         };
         let lab = self.workspaces.as_deref_mut().unwrap();
-        if lab.scene.edit_column(from, edit, |id| {
-            lab.clients[&lab.members[&id]].mapped_root()
-        }) {
+        if lab.current_mode(from.target().output).is_some()
+            && lab.scene.edit_column(from, edit, |id| {
+                lab.clients[&lab.members[&id]].mapped_root()
+            })
+        {
             self.navigation_changed();
         }
     }
@@ -707,7 +717,10 @@ impl State {
                     self.keys.request(Request::Spawn(argv));
                 }
             }
-            Shortcut::ToggleLayout | Shortcut::ToggleGrid | Shortcut::ToggleMonocle => {
+            Shortcut::ToggleLayout
+            | Shortcut::ToggleGrid
+            | Shortcut::ToggleMonocle
+            | Shortcut::ToggleVertical => {
                 if let Some(output) = self.shortcut_output() {
                     let owner = self.focused_target();
                     let lab = self.workspaces.as_mut().unwrap();
@@ -717,14 +730,13 @@ impl State {
                     layout.toggle_mode(match action {
                         Shortcut::ToggleGrid => Mode::Grid,
                         Shortcut::ToggleMonocle => Mode::Monocle,
+                        Shortcut::ToggleVertical => Mode::Vertical,
                         _ => previous,
                     });
-                    // Enter with the presented tile and keep a cycled tile
-                    // reachable when returning to a scrolled workspace.
-                    if (previous == Mode::Monocle || layout.mode() == Mode::Monocle)
-                        && let Some(owner) = owner.filter(|t| t.placement.workspace == workspace)
-                    {
-                        layout.reveal(owner.placement.window, 0);
+                    // A restored tab may hide the old owner. Only a
+                    // successful flip can transfer focus to its replacement.
+                    if let Some(owner) = owner.filter(|t| t.placement.workspace == workspace) {
+                        layout.resume(owner.placement.window);
                     }
                     self.dirty = true;
                 }

@@ -93,6 +93,7 @@ pub(super) struct Client {
     dialogs: Option<xdg_wm_dialog_v1::XdgWmDialogV1>,
     pub(super) seat: Option<wl_seat::WlSeat>,
     pub(super) focused: Option<wl_surface::WlSurface>,
+    pub(super) focus_edges: usize,
     pub(super) fullscreen: Option<bool>,
     proposed_fullscreen: Option<bool>,
     xdg: Option<xdg_surface::XdgSurface>,
@@ -204,8 +205,14 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for Client {
         _: &QueueHandle<Self>,
     ) {
         match event {
-            wl_keyboard::Event::Enter { surface, .. } => client.focused = Some(surface),
-            wl_keyboard::Event::Leave { .. } => client.focused = None,
+            wl_keyboard::Event::Enter { surface, .. } => {
+                client.focus_edges += 1;
+                client.focused = Some(surface);
+            }
+            wl_keyboard::Event::Leave { .. } => {
+                client.focus_edges += 1;
+                client.focused = None;
+            }
             wl_keyboard::Event::Key {
                 key,
                 state: WEnum::Value(state),

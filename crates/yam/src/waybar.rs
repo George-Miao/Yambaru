@@ -61,6 +61,7 @@ fn status(state: &State, connector: Option<&str>) -> Option<Value> {
         .find(|(_, w)| w.key == view.workspace)?;
     let layout = match view.layout {
         Layout::Scroll => "scroll",
+        Layout::Vertical => "vertical",
         Layout::MasterStack => "master-stack",
         Layout::Grid => "grid",
         Layout::Monocle => "monocle",
@@ -121,6 +122,9 @@ fn status(state: &State, connector: Option<&str>) -> Option<Value> {
     }
     if view.overview {
         tooltip.push_str(" · Overview");
+    }
+    if view.layout == Layout::Vertical {
+        tooltip.push_str(" · Four-finger swipes: vertical to pan, horizontal to switch workspaces");
     }
     tags(
         &mut tooltip,
@@ -357,6 +361,8 @@ mod tests {
             (Layout::MasterStack, "2 master-stack"),
             (Layout::Monocle, "2 monocle"),
             (Layout::MasterStack, "2 master-stack"),
+            (Layout::Vertical, "2 vertical"),
+            (Layout::Scroll, "2 scroll"),
         ] {
             out.clear();
             state.outputs[1].workspaces[1].layout = layout;
@@ -367,7 +373,13 @@ mod tests {
             bar.update(&mut out, Some(&state)).unwrap();
             let [shown]: [_; 1] = lines(&out).try_into().unwrap();
             assert_eq!(shown["text"], text);
-            assert_eq!(shown["tooltip"], before["tooltip"]);
+            if layout == Layout::Vertical {
+                assert!(shown["tooltip"].as_str().unwrap().contains(
+                    "Four-finger swipes: vertical to pan, horizontal to switch workspaces"
+                ));
+            } else {
+                assert_eq!(shown["tooltip"], before["tooltip"]);
+            }
         }
     }
 

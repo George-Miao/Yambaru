@@ -233,15 +233,56 @@ fn confirmed_tab_changes_replace_the_desktop_even_when_focus_stays_put() {
 }
 
 #[test]
+fn strip_changes_keep_the_confirmed_tab_until_the_replacement_is_displayed() {
+    exercise(async |path, handle, stop| {
+        let mut state = inventory(1);
+        let space = &mut state.outputs[0].workspaces[0];
+        space.layout = Layout::Scroll;
+        let tab = Some(Tab {
+            position: 1,
+            count: 2,
+        });
+        space.placements[0].tab = tab;
+        handle.publish_desktop(state.clone());
+        let mut events = Client::send(path, Request::new(1, Command::WatchDesktop))
+            .await
+            .unwrap();
+        let mut revision = read(&mut events).await.revision;
+        for (policy, displayed, active) in [
+            (Layout::Vertical, Layout::Scroll, tab),
+            (Layout::Vertical, Layout::Vertical, tab),
+            (Layout::Grid, Layout::Vertical, tab),
+            (Layout::Grid, Layout::Grid, None),
+        ] {
+            let output = &mut state.outputs[0];
+            output.workspaces[0].layout = policy;
+            output.displayed.as_mut().unwrap().layout = displayed;
+            output.workspaces[0].placements[0].tab = active;
+            handle.publish_desktop(state.clone());
+            let next = read(&mut events).await;
+            revision += 1;
+            assert_eq!(next.revision, revision);
+            assert_eq!(*next.state, state);
+        }
+        stop.send(()).unwrap();
+    });
+}
+
+#[test]
 fn invalid_or_hidden_tabs_revoke_the_desktop() {
     exercise(async |path, handle, stop| {
         let request = Request::new(1, Command::Desktop);
-        for layout in [Layout::Grid, Layout::MasterStack, Layout::Monocle] {
+        for (layout, policy) in [
+            (Layout::Grid, Layout::Scroll),
+            (Layout::MasterStack, Layout::Scroll),
+            (Layout::Monocle, Layout::Scroll),
+            (Layout::Grid, Layout::Vertical),
+        ] {
             handle.publish_desktop(inventory(1));
             let mut state = inventory(1);
             let output = &mut state.outputs[0];
             output.displayed.as_mut().unwrap().layout = layout;
-            output.workspaces[0].layout = Layout::Scroll;
+            output.workspaces[0].layout = policy;
             output.workspaces[0].placements[0].tab = Some(Tab {
                 position: 1,
                 count: 2,
@@ -286,7 +327,11 @@ fn full_desktop_with_tab_positions_and_escaped_labels_fits_one_frame() {
                     connector: "\0".into(),
                     displayed: Some(View {
                         workspace: key(i),
-                        layout: Layout::Scroll,
+                        layout: if i == 0 {
+                            Layout::Vertical
+                        } else {
+                            Layout::MasterStack
+                        },
                         overview: false,
                     }),
                     workspaces: Vec::new(),

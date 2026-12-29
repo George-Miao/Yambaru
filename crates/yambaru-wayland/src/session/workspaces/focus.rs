@@ -415,6 +415,9 @@ impl State {
             return;
         };
         let lab = self.workspaces.as_mut().unwrap();
+        if lab.current_mode(from.target().output).is_none() {
+            return;
+        }
         let Some((_, head)) = lab
             .heads
             .values()

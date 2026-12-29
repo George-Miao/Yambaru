@@ -642,6 +642,7 @@ enum Command {
     ScreenshotWindow,
     Spawn,
     ToggleLayout,
+    ToggleVertical,
     ToggleGrid,
     ToggleMonocle,
     StackLeft,
@@ -703,6 +704,7 @@ impl Command {
                 Action::Spawn(argv.into())
             }
             Self::ToggleLayout => Action::ToggleLayout,
+            Self::ToggleVertical => Action::ToggleVertical,
             Self::ToggleGrid => Action::ToggleGrid,
             Self::ToggleMonocle => Action::ToggleMonocle,
             Self::StackLeft => Action::StackLeft,

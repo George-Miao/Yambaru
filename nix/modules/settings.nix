@@ -174,6 +174,7 @@ let
         "focus-down"
         "next-layout"
         "toggle-layout"
+        "toggle-vertical"
         "toggle-grid"
         "toggle-monocle"
         "stack-left"
@@ -305,6 +306,7 @@ let
     assert lib.assertMsg (
       b.trigger or "press" == "press"
       || !(lib.elem b.action [
+        "toggle-vertical"
         "toggle-grid"
         "toggle-monocle"
         "stack-left"

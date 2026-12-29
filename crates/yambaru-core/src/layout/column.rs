@@ -1,4 +1,4 @@
-use super::{Direction, Layer, Layout, Mode, Preset, Ratio, Target, Width};
+use super::{Direction, Layer, Layout, Preset, Ratio, Target, Width};
 use crate::WindowId;
 
 /// Keyboard edits to an ordinary tile in the scrolling layout.
@@ -32,14 +32,14 @@ impl Layout {
     pub(super) fn resize_column(&mut self, index: usize, window: WindowId, width: Width) {
         let preset = Preset { width, fit: false };
         self.strip.columns[index].preset = preset;
-        self.tiles.get_mut(&window).unwrap().preset = preset;
+        self.tiles.get_mut(&window).unwrap().presets[self.mode.strip_index()] = preset;
     }
 
     pub(super) fn fit_column(&mut self, index: usize, window: WindowId) {
         let column = &mut self.strip.columns[index];
         column.preset.fit = !column.preset.fit;
         if column.rows.len() == 1 {
-            self.tiles.get_mut(&window).unwrap().preset = column.preset;
+            self.tiles.get_mut(&window).unwrap().presets[self.mode.strip_index()] = column.preset;
         }
     }
 
@@ -49,7 +49,7 @@ impl Layout {
         edit: ColumnEdit,
         mut mapped: impl FnMut(WindowId) -> bool,
     ) -> bool {
-        if self.mode != Mode::Scroll || self.layer(window) != Some(Layer::Tile) || !mapped(window) {
+        if !self.mode.is_strip() || self.layer(window) != Some(Layer::Tile) || !mapped(window) {
             return false;
         }
         let index = self.strip.column(window).expect("active tile");
@@ -72,7 +72,7 @@ impl Layout {
                 let Some(anchor) = anchor else { return false };
                 let target = Target {
                     window: anchor,
-                    direction,
+                    direction: self.mode.direction(direction),
                 };
                 assert!(self.place(window, target));
                 self.focus(window);
@@ -117,7 +117,7 @@ impl Layout {
         }
         // A size change is not a pan. Keep automatic centering active,
         // and only nudge a manual viewport if the width changed.
-        self.strip.focus = Some(window);
+        self.strip.focus(window);
         if self.strip.pan.is_some()
             && matches!(edit, ColumnEdit::CycleWidth | ColumnEdit::ToggleFit)
         {

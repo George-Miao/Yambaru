@@ -118,7 +118,7 @@ impl Drag {
         }
         let layout = scene.layout(origin.active.id)?;
         if kind == Kind::Pan {
-            if grab.kind() != Grab::Pan || layout.mode() != Mode::Scroll {
+            if grab.kind() != Grab::Pan || !layout.mode().is_strip() {
                 return None;
             }
         } else if grab.kind() != Grab::Drag || grab.target()? != source?.target {
@@ -182,9 +182,15 @@ impl Drag {
         }
     }
 
-    fn displacement(&self, scene: &Scene, x: f64) -> Option<Pan> {
+    fn displacement(&self, scene: &Scene, sample: Sample<'_>) -> Option<Pan> {
         let layout = scene.layout(self.origin.active.id)?;
-        let delta = layout.clamp_pan(self.origin.head.area, (self.press.0 - x).round() as i32)?;
+        // A pan stays on the pressed strip even across an output boundary.
+        let distance = if self.origin.active.mode == Mode::Vertical {
+            self.press.1 - sample.y
+        } else {
+            self.press.0 - sample.x
+        };
+        let delta = layout.clamp_pan(self.origin.head.area, distance.round() as i32)?;
         (delta != 0).then(|| self.pan(&self.origin, delta))
     }
 
@@ -216,7 +222,7 @@ impl Drag {
         let mut preview = Preview::default();
         match self.kind {
             Kind::Pan => {
-                preview.pan = self.displacement(scene, sample.x);
+                preview.pan = self.displacement(scene, sample);
                 preview.valid = preview.pan.is_some();
             }
             Kind::Resize => {
@@ -258,7 +264,7 @@ impl Drag {
         let point = self.validate(scene, sample)?;
         match self.kind {
             Kind::Pan => {
-                let pan = self.displacement(scene, sample.x)?;
+                let pan = self.displacement(scene, sample)?;
                 scene.layout_mut(pan.workspace)?.pan(pan.delta);
                 Some(Action::Panned(pan))
             }

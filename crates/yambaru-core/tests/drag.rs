@@ -477,6 +477,154 @@ fn passive_edge_dwell_is_bounded_reversible_and_exactly_cancellable() {
 }
 
 #[test]
+fn vertical_edge_dwell_uses_the_hovered_work_area_and_resets_between_heads() {
+    let (mut scene, a, b, w) = setup();
+    let neighbor = scene.desktop_mut().open(a.space).unwrap();
+    scene.desktop_mut().open(a.space).unwrap();
+    scene.layout_mut(a.space).unwrap().center = Center::Never;
+    for _ in 0..3 {
+        scene.desktop_mut().open(b.space).unwrap();
+    }
+    let layout = scene.layout_mut(b.space).unwrap();
+    layout.set_mode(Mode::Vertical);
+    layout.center = Center::Never;
+    layout.reserved.top = 100;
+    layout.reserved.bottom = 120;
+    layout.pan(20);
+    solve(&mut scene, a, b);
+    let before: Vec<_> = scene.views(b.id).collect();
+    let mut drag = start(&mut scene, a, w, Kind::Move);
+    let vertical = b.stamp(&scene);
+    // The work area spans y=0..80, so each dwell zone is 20 units deep.
+    let edge = |y, ms| Sample {
+        y,
+        ..sample(&vertical, Hit::Background, 599., ms)
+    };
+    for y in [-1., 20., 59.99, 80.] {
+        assert_eq!(drag.update(&scene, edge(y, 0)).unwrap().deadline, None);
+    }
+    let bottom = drag.update(&scene, edge(60., 1)).unwrap();
+    assert_eq!(bottom.deadline, Some(Duration::from_millis(17)));
+    assert_eq!(bottom.pan, None);
+    let end = drag.update(&scene, edge(60., 33)).unwrap();
+    assert_eq!(end.pan.unwrap().delta(), 20);
+    assert_eq!(end.deadline, None);
+    let top = |ms| edge(19.99, ms);
+    for (ms, delta) in [(100, 20), (116, 10), (148, -10), (180, -20)] {
+        let preview = drag.update(&scene, top(ms)).unwrap();
+        assert_eq!(preview.pan.unwrap().delta(), delta);
+        assert_eq!(preview.deadline.is_some(), delta != -20);
+    }
+
+    let horizontal = a.stamp(&scene);
+    let tile = a.tile(&scene, neighbor);
+    let right = |ms| sample(&horizontal, Hit::Window(&tile), -1., ms);
+    assert_eq!(drag.update(&scene, right(200)).unwrap().pan, None);
+    let pan = drag.update(&scene, right(216)).unwrap().pan.unwrap();
+    assert_eq!((pan.output(), pan.delta()), (a.id, 10));
+    assert_eq!(drag.update(&scene, top(240)).unwrap().pan, None);
+    let pan = drag.update(&scene, top(256)).unwrap().pan.unwrap();
+    assert_eq!((pan.output(), pan.delta()), (b.id, -10));
+
+    scene.layout_mut(b.space).unwrap().set_mode(Mode::Scroll);
+    assert_eq!(drag.update(&scene, top(272)), None);
+    scene.layout_mut(b.space).unwrap().set_mode(Mode::Vertical);
+    assert_eq!(drag.finish(&mut scene, top(288)), None);
+    solve(&mut scene, a, b);
+    assert!(scene.views(b.id).eq(before));
+    assert_eq!(a.view(&scene, w).slot.origin.x, -600);
+}
+
+#[test]
+fn vertical_drop_splits_the_presented_band_without_applying_newer_scroll() {
+    let (mut scene, a, b, w) = setup();
+    let first = scene.desktop_mut().open(b.space).unwrap();
+    let middle = scene.desktop_mut().open(b.space).unwrap();
+    scene.desktop_mut().open(b.space).unwrap();
+    let layout = scene.layout_mut(b.space).unwrap();
+    layout.set_mode(Mode::Vertical);
+    layout.center = Center::Never;
+    solve(&mut scene, a, b);
+    let mut drag = start(&mut scene, a, w, Kind::Move);
+    let head = b.stamp(&scene);
+    let canonical = b.tile(&scene, middle);
+    let edge = |ms| Sample {
+        y: 199.,
+        ..sample(&head, Hit::Window(&canonical), 300., ms)
+    };
+    let preview = drag.update(&scene, edge(0)).unwrap();
+    assert_eq!(preview.guides[0], Some(rect(0, 197, 600, 3)));
+    let shown = drag.update(&scene, edge(32)).unwrap().pan.unwrap();
+    let view = scene
+        .preview(b.id, b.space, b.head, Some(shown.delta()), client)
+        .unwrap()
+        .unwrap()
+        .into_iter()
+        .find(|v| v.target.placement.window == middle)
+        .unwrap();
+    let fit = Fit::new(client(middle).geometry.unwrap(), view.slot, view.clip).unwrap();
+    let tile = Tile::preview(&scene, view, fit, shown).unwrap();
+    let next = drag.update(&scene, edge(64)).unwrap().pan.unwrap();
+    assert!(next.delta() > shown.delta());
+    let hit = Sample {
+        y: 105.,
+        ..sample(&head, Hit::Window(&tile), 330., 70)
+    };
+    let preview = drag.update(&scene, hit).unwrap();
+    assert_eq!(preview.guides[0], Some(rect(597, 30, 3, 150)));
+    assert_eq!(preview.ghost, Some(rect(180, -45, 300, 300)));
+    assert_eq!(
+        drag.finish(&mut scene, hit),
+        Some(Action::Moved(b.placement(w)))
+    );
+    solve(&mut scene, a, b);
+    assert_eq!(b.view(&scene, first).slot.origin.y, -100 - shown.delta());
+    assert_eq!(b.view(&scene, middle).slot, rect(0, 30, 300, 150));
+    assert_eq!(b.view(&scene, w).slot, rect(300, 30, 300, 150));
+}
+
+#[test]
+fn vertical_band_drop_requires_the_original_anchor_through_release() {
+    let (mut scene, a, b, w) = setup();
+    let anchor = scene.desktop_mut().open(b.space).unwrap();
+    let replacement = scene.desktop_mut().open(b.space).unwrap();
+    scene.layout_mut(b.space).unwrap().set_mode(Mode::Vertical);
+    solve(&mut scene, a, b);
+    let mut drag = start(&mut scene, a, w, Kind::Move);
+    let head = b.stamp(&scene);
+    let tile = b.tile(&scene, anchor);
+    let above = Sample {
+        y: -95.,
+        ..sample(&head, Hit::Window(&tile), 300., 2)
+    };
+    assert_eq!(
+        drag.update(&scene, above).unwrap().guides[0],
+        Some(rect(0, -100, 600, 3))
+    );
+    scene.desktop_mut().close(anchor).unwrap();
+    solve(&mut scene, a, b);
+    let head = b.stamp(&scene);
+    let tile = b.tile(&scene, replacement);
+    let release = Sample {
+        head: &head,
+        hit: Hit::Window(&tile),
+        ..above
+    };
+    assert_eq!(drag.finish(&mut scene, release), None);
+    assert_eq!(scene.desktop().home(w), Some(a.space));
+    let id = scene.control().grab().unwrap();
+    scene.control_mut().end_grab(id);
+    let drag = start(&mut scene, a, w, Kind::Move);
+    assert_eq!(
+        drag.finish(&mut scene, release),
+        Some(Action::Moved(b.placement(w)))
+    );
+    solve(&mut scene, a, b);
+    assert_eq!(b.view(&scene, w).slot, rect(0, -100, 600, 150));
+    assert_eq!(b.view(&scene, replacement).slot, rect(0, 50, 600, 150));
+}
+
+#[test]
 fn only_the_confirmed_passive_anchor_may_receive_a_drop() {
     let (mut scene, a, b, w) = setup();
     let mut columns = Vec::new();
@@ -570,6 +718,44 @@ fn empty_strip_and_background_pan_do_not_need_a_window_grab() {
             .is_none()
         );
     }
+}
+
+#[test]
+fn vertical_pan_keeps_the_pressed_axis_across_heads_and_clamps_the_final_motion() {
+    let (mut scene, a, b, w) = setup();
+    let middle = scene.desktop_mut().open(a.space).unwrap();
+    scene.desktop_mut().open(a.space).unwrap();
+    let layout = scene.layout_mut(a.space).unwrap();
+    layout.set_mode(Mode::Vertical);
+    layout.center = Center::Never;
+    solve(&mut scene, a, b);
+    let id = scene.begin_pan(a.id).unwrap();
+    let head = a.stamp(&scene);
+    let tile = a.tile(&scene, middle);
+    let press = Sample {
+        y: 130.,
+        ..sample(&head, Hit::Window(&tile), -300., 0)
+    };
+    let mut drag = Drag::begin(&scene, id, Kind::Pan, press).unwrap();
+    let other = b.stamp(&scene);
+    let motion = |y, ms| Sample {
+        y,
+        ..sample(&other, Hit::Background, 500., ms)
+    };
+    assert_eq!(drag.update(&scene, motion(130., 1)).unwrap().pan, None);
+    let pan = drag.update(&scene, motion(85.5, 2)).unwrap().pan.unwrap();
+    assert_eq!(
+        (pan.output(), pan.workspace(), pan.delta()),
+        (a.id, a.space, 45)
+    );
+    assert_eq!(a.view(&scene, w).slot.origin.y, -100);
+    let Some(Action::Panned(pan)) = drag.finish(&mut scene, motion(-90., 3)) else {
+        panic!("release should commit the clamped vertical pan");
+    };
+    assert_eq!(pan.delta(), 150);
+    scene.control_mut().end_grab(id);
+    solve(&mut scene, a, b);
+    assert_eq!(a.view(&scene, middle).slot, rect(-600, -100, 600, 150));
 }
 
 #[test]

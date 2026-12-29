@@ -26,6 +26,7 @@ mod overview;
 mod scene;
 #[path = "../support/server.rs"]
 mod server;
+mod vertical;
 
 const RED: [u8; 3] = [255, 0, 0];
 const GREEN: [u8; 3] = [0, 255, 0];

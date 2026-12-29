@@ -6,7 +6,8 @@ use smithay::backend::renderer::Color32F;
 use smithay::utils::{Logical, Point};
 use yambaru_core::control::{Target, View};
 use yambaru_core::geometry::{Point as Origin, Rect, Size};
-use yambaru_core::navigation::Preview;
+use yambaru_core::layout::Mode;
+use yambaru_core::navigation::{Axis, Preview};
 use yambaru_core::presented::Fit;
 use yambaru_core::{OutputId, WorkspaceId, drag, scene};
 
@@ -108,12 +109,44 @@ fn cards(
 }
 
 impl Pass {
-    fn card(&mut self, card: Card, selected: bool, empty: bool) {
+    // A double-headed arrow in the gutter marks the pan axis. It belongs
+    // to the passive card, not to the client's pixels or its hit region.
+    fn pan_arrow(&mut self, vertical: bool, center: Origin, color: Color32F) {
+        let mut stroke = |x: i32, y: i32, width, height| {
+            let (x, y, width, height) = if vertical {
+                (y, x, height, width)
+            } else {
+                (x, y, width, height)
+            };
+            self.fills.push((
+                Rect {
+                    origin: Origin {
+                        x: center.x + x,
+                        y: center.y + y,
+                    },
+                    size: Size::new(width, height).unwrap(),
+                },
+                color,
+            ));
+        };
+        stroke(-10, -1, 20, 2);
+        for step in 0..4 {
+            let half = 1 + step;
+            for x in [-12 + 2 * step, 10 - 2 * step] {
+                stroke(x, -half, 2, 2 * half as u32);
+            }
+        }
+    }
+
+    fn card(&mut self, card: Card, selected: bool, empty: bool, arrow: Option<(Mode, Origin)>) {
         let border = if selected {
             Color32F::new(0.22, 0.90, 0.76, 1.)
         } else {
             Color32F::new(0.28, 0.35, 0.43, 1.)
         };
+        if let Some((mode, center)) = arrow {
+            self.pan_arrow(mode == Mode::Vertical, center, border);
+        }
         self.fills.push((card.frame, border));
         let area = card.content;
         self.fills.push((area, Color32F::new(0.10, 0.14, 0.19, 1.)));
@@ -151,17 +184,25 @@ impl Workspaces {
                 output: id,
                 origin,
                 destination,
-                dy,
+                axis,
+                delta,
             } if id == output => {
-                let height = area.size.height() as i32;
-                let delta = dy.clamp(-height, height);
-                let adjacent = delta - delta.signum() * height;
+                let extent = match axis {
+                    Axis::Horizontal => area.size.width(),
+                    Axis::Vertical => area.size.height(),
+                } as i32;
+                let delta = delta.clamp(-extent, extent);
+                let adjacent = delta - delta.signum() * extent;
                 for (workspace, offset) in [(origin, delta), (destination, adjacent)] {
-                    if offset.unsigned_abs() == area.size.height() {
+                    if offset.abs() == extent {
                         continue;
                     }
                     let mut slot = area;
-                    slot.origin.y = slot.origin.y.checked_add(offset)?;
+                    let coordinate = match axis {
+                        Axis::Horizontal => &mut slot.origin.x,
+                        Axis::Vertical => &mut slot.origin.y,
+                    };
+                    *coordinate = coordinate.checked_add(offset)?;
                     pass.fits.push((workspace, Fit::new(area, slot, area)?));
                     self.collect_preview(&mut pass, output, spec, workspace, None)?;
                 }
@@ -179,7 +220,31 @@ impl Workspaces {
                     pass.fits.push((workspace, fit));
                     let start = pass.layers.len();
                     self.collect_preview(&mut pass, output, spec, workspace, None)?;
-                    pass.card(card, workspace == selected, pass.layers.len() == start);
+                    let arrow = self
+                        .scene
+                        .layout(workspace)
+                        .map(|layout| layout.mode())
+                        .filter(|mode| {
+                            mode.is_strip()
+                                && card.content.size.height() >= 24
+                                && card.frame.origin.x.abs_diff(area.origin.x) >= 32
+                        })
+                        .map(|mode| {
+                            (
+                                mode,
+                                Origin {
+                                    x: card.frame.origin.x - 20,
+                                    y: card.content.origin.y
+                                        + (card.content.size.height() / 2) as i32,
+                                },
+                            )
+                        });
+                    pass.card(
+                        card,
+                        workspace == selected,
+                        pass.layers.len() == start,
+                        arrow,
+                    );
                 }
             }
             _ => return None,
@@ -285,7 +350,6 @@ fn cropped_commit_survives_passive_switch_and_overview_without_output_bleed() {
 
     use wayland_client::protocol::wl_output::Transform;
     use wayland_server::ListeningSocket;
-    use yambaru_core::layout::Mode;
     use yambaru_core::navigation::Kind;
 
     use crate::session::projected::tests::bind_viewporter;
@@ -359,7 +423,14 @@ fn cropped_commit_survives_passive_switch_and_overview_without_output_bleed() {
         lab.navigation.cancel();
         let sequence = lab
             .navigation
-            .begin(lab.scene.desktop(), output, 1, Kind::Swipe, true)
+            .begin(
+                lab.scene.desktop(),
+                output,
+                1,
+                Kind::Swipe,
+                Axis::Horizontal,
+                true,
+            )
             .unwrap();
         lab.navigation
             .swipe(lab.scene.desktop(), sequence, 0., -240.);

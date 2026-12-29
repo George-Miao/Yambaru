@@ -270,6 +270,7 @@ fn workspace_key(id: WorkspaceId) -> Key {
 fn layout(mode: Mode) -> Layout {
     match mode {
         Mode::Scroll => Layout::Scroll,
+        Mode::Vertical => Layout::Vertical,
         Mode::Master => Layout::MasterStack,
         Mode::Grid => Layout::Grid,
         Mode::Monocle => Layout::Monocle,

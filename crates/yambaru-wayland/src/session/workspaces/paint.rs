@@ -901,7 +901,18 @@ impl State {
         }
         let refresh = lab.shelf_changed(output, &plan.targets);
         let picker = plan.picker();
+        let swiping = lab.navigation.swipe_origin() == Some(plan.workspace);
+        let entering_strip = publish
+            && plan.targets.layout.is_some_and(Mode::is_strip)
+            && lab.displayed.get(&output).is_none_or(|old| {
+                old.workspace != plan.workspace
+                    || old.targets.layout != plan.targets.layout
+                    || old.targets.is_passive()
+            });
         lab.resolve(*plan, true);
+        // A queued frame can change the visible axis even after policy
+        // has returned to the mode under which this swipe started.
+        let cancel_swipe = swiping && lab.current_mode(output).is_none();
         let shell_changed = queued.present_shell(self.head(id));
         // An older queued image containing the outgoing owner cannot
         // stand in for the newer frame that actually replaces it.
@@ -930,8 +941,27 @@ impl State {
             }
             self.sync_layer_input();
         }
+        if cancel_swipe {
+            self.cancel_navigation();
+        }
         if publish && !outgoing && !self.locked() && !self.layer_focused() {
             self.confirm_workspace_focus(output, revision);
+            // An older in-flight layout can hand the keyboard to a
+            // different tile. The returning strip can retain it without
+            // a second keyboard.enter. Align insertion on this receipt.
+            if entering_strip
+                && let Some(target) = self.focused_target().filter(|t| t.output == output)
+                && self.focused().and_then(|w| self.visible_owner(w)) == Some(output)
+            {
+                let lab = self.workspaces.as_mut().unwrap();
+                if lab.current_mode(output).is_some() {
+                    let placement = target.placement;
+                    lab.scene
+                        .layout_mut(placement.workspace)
+                        .unwrap()
+                        .resume(placement.window);
+                }
+            }
         }
         self.sync_seat();
         self.confirm_methods(id, methods, time);

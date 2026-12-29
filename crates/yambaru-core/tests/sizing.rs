@@ -140,6 +140,95 @@ fn centered_group_respects_rows_keeps_opposite_edge_and_does_not_edit_master() {
 }
 
 #[test]
+fn vertical_leading_grip_keeps_the_split_band_bottom_and_respects_both_clients() {
+    let output = rect(-300, -100, 335, 641);
+    let mut state = layout();
+    state.reserved.left = 10;
+    state.reserved.top = 20;
+    state.gaps.outer = 10;
+    state.center = yambaru_core::layout::Center::Always;
+    state.placement_mut(A).unwrap().limits = limits(10, 150, 300, 380);
+    state.placement_mut(C).unwrap().limits = limits(20, 210, 550, 500);
+    let horizontal = state.solve(output).unwrap();
+    state.set_mode(Mode::Vertical);
+    state.place(
+        C,
+        Target {
+            window: A,
+            direction: Direction::Right,
+        },
+    );
+    let original = state.solve(output).unwrap();
+    let a = slot(&original, A);
+    assert_eq!(a.rect, rect(-280, 80, 153, 300));
+    let press = point(-128, 80);
+    let grip = state.begin_resize(output, a, press).unwrap();
+    assert_eq!(grip.edges(), (Direction::Up, None));
+    let max = state
+        .preview_resize(grip, point(i32::MAX, i32::MIN))
+        .unwrap();
+    assert_eq!(max.rect, rect(-280, 0, 153, 380));
+    let min = state
+        .preview_resize(grip, point(i32::MIN, i32::MAX))
+        .unwrap();
+    assert_eq!(min.rect, rect(-280, 170, 153, 210));
+    assert_eq!(state.preview_resize(grip, press), Some(a));
+    assert!(state.resize(grip, point(i32::MAX, 109)));
+    let applied = state.solve(output).unwrap();
+    assert_eq!(slot(&applied, A).rect, rect(-280, 109, 153, 271));
+    assert_eq!(slot(&applied, C).rect, rect(-127, 109, 152, 271));
+    assert_eq!(slot(&applied, B), slot(&original, B));
+    assert!(!state.resize(grip, press));
+
+    let c = slot(&applied, C);
+    let held = state.begin_resize(output, c, point(-127, 379)).unwrap();
+    assert_eq!(held.edges(), (Direction::Down, None));
+    state.set_mode(Mode::Scroll);
+    assert_eq!(state.preview_resize(held, point(-127, 420)), None);
+    assert!(!state.resize(held, point(-127, 420)));
+    assert_eq!(state.solve(output).unwrap(), horizontal);
+    state.set_mode(Mode::Vertical);
+    assert_eq!(state.solve(output).unwrap(), applied);
+}
+
+#[test]
+fn vertical_trailing_grip_uses_the_accepted_clip_and_reversal_keeps_the_fraction() {
+    let output = rect(-45, -85, 340, 660);
+    let mut state = layout();
+    state.set_mode(Mode::Vertical);
+    state.center = yambaru_core::layout::Center::Never;
+    state.reserved.left = 20;
+    state.reserved.top = 40;
+    state.reserved.bottom = 20;
+    let a = slot(&state.solve(output).unwrap(), A);
+    let cropped = Slot {
+        clip: Some(rect(50, -20, 25, 91)),
+        ..a
+    };
+    assert!(state.begin_resize(output, cropped, point(50, 71)).is_none());
+    let grip = state.begin_resize(output, cropped, point(50, 70)).unwrap();
+    assert_eq!(grip.edges(), (Direction::Down, None));
+    let max = state
+        .preview_resize(grip, point(i32::MIN, i32::MAX))
+        .unwrap();
+    assert_eq!(max.rect, rect(-25, -45, 320, 600));
+    let reversed = point(i32::MAX, 70);
+    assert_eq!(state.preview_resize(grip, reversed), Some(a));
+    assert!(state.resize(grip, reversed));
+    let taller = state.solve(rect(-45, -85, 340, 860)).unwrap();
+    assert_eq!(slot(&taller, A).rect, rect(-25, -45, 320, 400));
+
+    let original = state.solve(output).unwrap();
+    let grip = state
+        .begin_resize(output, slot(&original, A), point(50, 254))
+        .unwrap();
+    assert!(state.resize(grip, point(i32::MIN, 324)));
+    let applied = state.solve(output).unwrap();
+    assert_eq!(slot(&applied, A).rect, rect(-25, -45, 320, 370));
+    assert_eq!(slot(&applied, B).rect, rect(-25, 325, 320, 300));
+}
+
+#[test]
 fn master_split_moves_from_either_side_inside_both_clients_limits() {
     let mut state = layout();
     state.set_mode(Mode::Master);
@@ -198,17 +287,21 @@ fn floating_corner_and_side_preserve_the_opposite_edges_and_work_origin() {
         state.placement(A).unwrap().float_bounds(),
         Some(rect(30, 0, 260, 185))
     );
-    assert_eq!(slot(&state.solve(output).unwrap(), A), max);
-    let side = state.begin_resize(output, max, point(-107, 107)).unwrap();
-    assert_eq!(side.edges(), (Direction::Down, None));
-    let result = state.preview_resize(side, point(i32::MIN, 121)).unwrap();
-    assert_eq!(result.rect, rect(-257, -77, 260, 199));
-    state.expand(Some((A, Expansion::Fullscreen)));
-    assert!(!state.resize(side, point(-107, 121)));
-    assert_eq!(
-        state.placement(A).unwrap().float_bounds(),
-        Some(rect(30, 0, 260, 185))
-    );
+    for mode in [Mode::Scroll, Mode::Vertical] {
+        state.set_mode(mode);
+        assert_eq!(slot(&state.solve(output).unwrap(), A), max);
+        let side = state.begin_resize(output, max, point(-107, 107)).unwrap();
+        assert_eq!(side.edges(), (Direction::Down, None));
+        let result = state.preview_resize(side, point(i32::MIN, 121)).unwrap();
+        assert_eq!(result.rect, rect(-257, -77, 260, 199));
+        state.expand(Some((A, Expansion::Fullscreen)));
+        assert!(!state.resize(side, point(-107, 121)));
+        assert_eq!(
+            state.placement(A).unwrap().float_bounds(),
+            Some(rect(30, 0, 260, 185))
+        );
+        state.expand(None);
+    }
 }
 
 #[test]

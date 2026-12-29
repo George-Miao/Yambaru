@@ -145,8 +145,8 @@ impl Client {
 }
 
 impl State {
-    // Closing a workspace's final member or an active tab exposes a new
-    // owner. A client on another head isn't a substitute for that receipt.
+    // Closing a workspace's final member, an active tab or the outgoing
+    // owner during a layout change can expose a new owner on the next flip.
     pub(in crate::session) fn focus_after_replacement(
         &mut self,
         workspace: WorkspaceId,
@@ -206,21 +206,26 @@ impl Workspaces {
         // A submitted switch may already have withdrawn the outgoing
         // controller. Read its receipt before retiring the surface.
         let key = key(window);
-        let shown_tab = self.keyboard_output.and_then(|output| {
+        let outgoing = self.keyboard_output.and_then(|output| {
             let workspace = self.displayed.get(&output)?.workspace;
             let window = self.clients.get(&key)?.family()?;
             let target = Target {
                 output,
                 placement: Placement { window, workspace },
             };
-            self.displayed_tab(target).map(|_| target)
+            // The proposed mode may already have withdrawn this tile
+            // from Control. Its old frame can authorize waiting for the
+            // next flip, never keyboard delivery to the incoming tile.
+            (self.displayed_tab(target).is_some()
+                || (self.current_mode(output).is_none() && self.displayed_role(target).is_some()))
+            .then_some(target)
         });
         let Role::Member(id, _) = self.clients.remove(&key)?.role else {
             return None;
         };
         self.members.remove(&id);
         let control = self.scene.control();
-        let owner = shown_tab.or_else(|| control.owner(id)).filter(|target| {
+        let owner = outgoing.or_else(|| control.owner(id)).filter(|target| {
             self.keyboard_output == Some(target.output)
                 && self.scene.desktop().active(target.output) == Some(target.placement.workspace)
         });
@@ -282,7 +287,7 @@ impl Workspaces {
         (shown.workspace == owner.placement.workspace
             && shown.preview.is_none()
             && !shown.targets.is_passive()
-            && (shown_tab.is_some() || next != shown.workspace))
+            && (outgoing.is_some() || next != shown.workspace))
             .then_some(next)
     }
 

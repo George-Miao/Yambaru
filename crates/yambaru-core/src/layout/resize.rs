@@ -28,6 +28,8 @@ pub(super) enum Edit {
 
 /// Immutable press geometry; all subsequent positions are cumulative from
 /// this point. The seat separately validates identity and presentation life.
+/// Strip constraints and grips use the solver's axes. The accepted slot and
+/// pointer positions stay in display coordinates.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Resize {
     output: Rect,
@@ -42,15 +44,18 @@ pub struct Resize {
 }
 
 impl Resize {
-    /// A float corner has two grip edges. A tile adjusts only the native
-    /// column width or the single interior master-stack divider.
+    /// Physical edges for the resize guides. A float corner has two;
+    /// a tile adjusts only the strip extent or the master-stack divider.
     pub fn edges(self) -> (Direction, Option<Direction>) {
-        self.edges
+        if self.slot.layer == Layer::Tile {
+            (self.mode.direction(self.edges.0), None)
+        } else {
+            self.edges
+        }
     }
 
     fn edit(self, point: Point) -> Option<Edit> {
         let window = self.slot.window;
-        let rect = self.slot.rect;
         let dx = i64::from(point.x) - i64::from(self.press.x);
         let dy = i64::from(point.y) - i64::from(self.press.y);
         let min = self.limits.min;
@@ -60,6 +65,11 @@ impl Resize {
             let left = (i64::from(divider.left) + dx).clamp(1, i64::from(divider.space) - 1);
             return Some(Edit::Split(Ratio::new(left as u32, divider.space)?));
         }
+        let (rect, dx) = if self.slot.layer == Layer::Tile {
+            (self.mode.rect(self.slot.rect), self.mode.orient(dx, dy).0)
+        } else {
+            (self.slot.rect, dx)
+        };
         let width = match first {
             Direction::Left => i64::from(rect.size.width()) - dx,
             Direction::Right => i64::from(rect.size.width()) + dx,
@@ -143,17 +153,17 @@ impl Layout {
             return None;
         }
         let mut limits = self.placement(slot.window)?.limits;
-        let (horizontal, dx) = nearest(
-            press.x,
-            clip.origin.x,
-            clip.size.width(),
-            Direction::Left,
-            Direction::Right,
-        );
         let mut divider = None;
         let bounds;
         let edges = if slot.layer == Layer::Float {
             bounds = current.plan.work?;
+            let (horizontal, dx) = nearest(
+                press.x,
+                clip.origin.x,
+                clip.size.width(),
+                Direction::Left,
+                Direction::Right,
+            );
             let (vertical, dy) = nearest(
                 press.y,
                 clip.origin.y,
@@ -172,7 +182,7 @@ impl Layout {
                 (_, true) => (vertical, None),
                 _ => return None,
             }
-        } else if self.mode != Mode::Scroll {
+        } else if !self.mode.is_strip() {
             // Only a master-stack divider exposes a tiled grip outside the
             // strip, even when the inactive column has identical geometry.
             bounds = current.view?;
@@ -183,14 +193,20 @@ impl Layout {
                 (Direction::Left, None)
             }
         } else {
-            bounds = current.view?;
+            bounds = self.mode.rect(current.view?);
+            limits = self.mode.limits(limits);
             let column = &self.strip.columns[self.strip.column(slot.window)?];
             let min = column
                 .rows
                 .iter()
                 .copied()
                 .filter(|&id| self.tiled(id))
-                .map(|id| self.tiles[&id].placement.limits.min.width())
+                .map(|id| {
+                    self.mode
+                        .limits(self.tiles[&id].placement.limits)
+                        .min
+                        .width()
+                })
                 .max()?;
             let max = limits.max.width().min(bounds.size.width());
             if min >= max {
@@ -198,7 +214,16 @@ impl Layout {
             }
             limits.min = Size::new(min, limits.min.height())?;
             limits.max = Size::new(max, limits.max.height())?;
-            (horizontal, None)
+            let clip = self.mode.rect(clip);
+            let (position, _) = self.mode.orient(press.x, press.y);
+            let (edge, _) = nearest(
+                position,
+                clip.origin.x,
+                clip.size.width(),
+                Direction::Left,
+                Direction::Right,
+            );
+            (edge, None)
         };
         Some(Resize {
             output,

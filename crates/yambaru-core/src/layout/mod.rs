@@ -2,6 +2,7 @@
 //! every order; suppression changes `visible` without removing a placement.
 //! Solving never changes membership, remembered sizes or the inactive orders.
 
+mod axis;
 mod column;
 mod plan;
 mod resize;
@@ -22,6 +23,7 @@ use crate::geometry::{Point, Rect, Size};
 pub enum Mode {
     #[default]
     Scroll,
+    Vertical,
     Master,
     Grid,
     Monocle,
@@ -161,12 +163,17 @@ struct Tile {
     mapped: bool,
     // Work-relative request while tiled. Removing the placement retires it.
     last_float: Option<Rect>,
-    preset: Preset,
+    // Restored on expulsion, independently of the enclosing group's size.
+    presets: [Preset; 2],
     pinned_from: Option<UnderPin>,
     simulated_fullscreen: bool,
 }
 
 impl Tile {
+    fn tiled(&self) -> bool {
+        self.placement.visible && self.placement.floating.is_none()
+    }
+
     fn float_request(&self, work: Rect, committed: Size) -> Rect {
         self.placement
             .floating
@@ -219,7 +226,10 @@ struct Reveal {
 #[derive(Debug, Default)]
 struct Strip {
     columns: Vec<Column>,
+    // The viewport can still be centered on A when a restored layout
+    // keeps B as its visible keyboard owner. Open the next tile after B.
     focus: Option<WindowId>,
+    insert_after: Option<WindowId>,
 
     /// A surviving window and its column's leading edge relative to the view.
     anchor: Option<(WindowId, i64)>,
@@ -253,6 +263,62 @@ impl Strip {
 
     fn column(&self, id: WindowId) -> Option<usize> {
         self.columns.iter().position(|c| c.rows.contains(&id))
+    }
+
+    fn focus(&mut self, id: WindowId) {
+        self.focus = Some(id);
+        self.insert_after = Some(id);
+    }
+
+    fn insert(&mut self, id: WindowId, preset: Preset) {
+        let index = self
+            .insert_after
+            .and_then(|focus| self.column(focus))
+            .map_or(self.columns.len(), |i| i + 1);
+        self.columns.insert(index, Column::new(id, preset));
+    }
+
+    /// Prefer the same column, then the next visible column, then the previous.
+    fn successor(&self, index: usize, tiled: impl Fn(WindowId) -> bool) -> Option<WindowId> {
+        let (before, after) = self.columns.split_at(index);
+        after
+            .iter()
+            .chain(before.iter().rev())
+            .flat_map(|column| column.rows.iter().copied())
+            .find(|&id| tiled(id))
+    }
+
+    fn remove(&mut self, id: WindowId, tiled: impl Fn(WindowId) -> bool) {
+        let index = self
+            .column(id)
+            .expect("every placement belongs to a column");
+        self.detach(index, id);
+        if self.columns.is_empty() {
+            *self = Self::default();
+            return;
+        }
+        if let Some(reveal) = &mut self.reveal {
+            if reveal.window == id {
+                self.reveal = None;
+            } else if reveal.left == Some(id) {
+                reveal.left = None;
+            }
+        }
+        let focused = self.focus == Some(id);
+        let insertion = self.insert_after == Some(id);
+        let anchored = self.anchor.filter(|&(anchor, _)| anchor == id);
+        if focused || insertion || anchored.is_some() {
+            let successor = self.successor(index, tiled);
+            if focused {
+                self.focus = successor;
+            }
+            if insertion {
+                self.insert_after = successor;
+            }
+            if let Some((_, x)) = anchored {
+                self.anchor = successor.map(|w| (w, x));
+            }
+        }
     }
 
     fn select_tab(&mut self, window: WindowId) {
@@ -366,12 +432,14 @@ pub struct Layout {
     pub masters: NonZeroUsize,
     pub ratio: Ratio,
     tiles: BTreeMap<WindowId, Tile>,
+    // `strip` is vertical only in Vertical mode. Switching swaps the two
+    // orders and their anchors without touching individual placements.
     strip: Strip,
+    other_strip: Strip,
     master: Order,
     grid: Order,
     monocle: Order,
-    before_grid: Mode,
-    before_monocle: Mode,
+    history: Vec<Mode>,
     raised: Option<WindowId>,
     // Back to front, independent of which ordinary float was last raised.
     pins: Vec<WindowId>,
@@ -393,11 +461,11 @@ impl Default for Layout {
             ratio: Ratio::default(),
             tiles: BTreeMap::new(),
             strip: Strip::default(),
+            other_strip: Strip::default(),
             master: Order::default(),
             grid: Order::default(),
             monocle: Order::default(),
-            before_grid: Mode::Scroll,
-            before_monocle: Mode::Scroll,
+            history: Vec::new(),
             raised: None,
             pins: Vec::new(),
             scratchpad: None,
@@ -411,19 +479,22 @@ impl Layout {
         self.mode
     }
 
-    /// Keep the primary layout when visiting grid, and the entire grid
-    /// return path when visiting monocle from there.
+    /// Revisiting a layout unwinds nested toggles instead of creating a
+    /// cycle. The history contains each prior mode at most once.
     pub fn set_mode(&mut self, mode: Mode) {
         if self.mode == mode {
             return;
         }
-        if matches!(self.mode, Mode::Scroll | Mode::Master) {
-            self.before_grid = self.mode;
+        if matches!(mode, Mode::Scroll | Mode::Master) {
+            self.history.clear();
+        } else if let Some(index) = self.history.iter().position(|&prior| prior == mode) {
+            self.history.truncate(index);
+        } else {
+            self.history.push(self.mode);
         }
         if mode == Mode::Monocle {
-            self.before_monocle = self.mode;
             let active = match self.mode {
-                Mode::Scroll => self.strip.focus,
+                Mode::Scroll | Mode::Vertical => self.strip.focus,
                 Mode::Master => self.master.focus,
                 Mode::Grid => self.grid.focus,
                 Mode::Monocle => unreachable!(),
@@ -431,6 +502,9 @@ impl Layout {
             if let Some(id) = active.filter(|&id| self.tiled(id)) {
                 self.monocle.focus = Some(id);
             }
+        }
+        if (mode == Mode::Vertical) != (self.mode == Mode::Vertical) {
+            std::mem::swap(&mut self.strip, &mut self.other_strip);
         }
         self.mode = mode;
     }
@@ -444,8 +518,10 @@ impl Layout {
             match mode {
                 Mode::Scroll => Mode::Master,
                 Mode::Master => Mode::Scroll,
-                Mode::Grid => self.before_grid,
-                Mode::Monocle => self.before_monocle,
+                Mode::Grid | Mode::Monocle | Mode::Vertical => *self
+                    .history
+                    .last()
+                    .expect("secondary layout has a predecessor"),
             }
         });
     }
@@ -464,16 +540,12 @@ impl Layout {
                 floating: None,
             },
             last_float: None,
-            preset,
+            presets: [preset; 2],
             pinned_from: None,
             simulated_fullscreen: false,
         });
-        let index = self
-            .strip
-            .focus
-            .and_then(|focus| self.strip.column(focus))
-            .map_or(self.strip.columns.len(), |i| i + 1);
-        self.strip.columns.insert(index, Column::new(id, preset));
+        self.strip.insert(id, preset);
+        self.other_strip.insert(id, preset);
         self.master.insert(id);
         self.grid.insert(id);
         self.monocle.insert(id);
@@ -485,18 +557,7 @@ impl Layout {
     }
 
     fn tiled(&self, id: WindowId) -> bool {
-        let p = &self.tiles[&id].placement;
-        p.visible && p.floating.is_none() && !self.summoned(id)
-    }
-
-    /// Prefer the same column, then the next visible column, then the previous.
-    fn successor(&self, index: usize, tiled: impl Fn(WindowId) -> bool) -> Option<WindowId> {
-        let (before, after) = self.strip.columns.split_at(index);
-        after
-            .iter()
-            .chain(before.iter().rev())
-            .flat_map(|column| column.rows.iter().copied())
-            .find(|&id| tiled(id))
+        self.tiles[&id].tiled() && !self.summoned(id)
     }
 
     /// Retire missing placements through the same succession rules as a close.
@@ -517,36 +578,12 @@ impl Layout {
         if tile.pinned_from.is_some() {
             self.pins.retain(|&pin| pin != id);
         }
-        let index = self
-            .strip
-            .column(id)
-            .expect("every placement belongs to a column");
-        self.strip.detach(index, id);
-        if self.strip.columns.is_empty() {
-            self.strip.pan = None;
-            self.strip.offset = 0;
-            self.strip.pinned = false;
-        }
-        if let Some(reveal) = &mut self.strip.reveal {
-            if reveal.window == id {
-                self.strip.reveal = None;
-            } else if reveal.left == Some(id) {
-                reveal.left = None;
-            }
-        }
+        let summoned = self.scratchpad.map(|(window, _)| window);
+        let tiled = |window| self.tiles[&window].tiled() && Some(window) != summoned;
+        self.strip.remove(id, tiled);
+        self.other_strip.remove(id, tiled);
         if self.raised == Some(id) {
             self.raised = None;
-        }
-        let focused = self.strip.focus == Some(id);
-        let anchored = self.strip.anchor.filter(|&(anchor, _)| anchor == id);
-        if focused || anchored.is_some() {
-            let successor = self.successor(index, |id| self.tiled(id));
-            if focused {
-                self.strip.focus = successor;
-            }
-            if let Some((_, x)) = anchored {
-                self.strip.anchor = successor.map(|w| (w, x));
-            }
         }
         self.master.remove(id);
         self.grid.remove(id);
@@ -588,9 +625,9 @@ impl Layout {
             return true;
         }
         match self.mode {
-            Mode::Scroll => {
+            Mode::Scroll | Mode::Vertical => {
                 self.strip.select_tab(id);
-                self.strip.focus = Some(id);
+                self.strip.focus(id);
                 self.strip.pan = None;
                 self.strip.pinned = false;
                 self.strip.reveal = None;
@@ -733,10 +770,26 @@ impl Layout {
         self.focus(id)
     }
 
-    /// Positive logical deltas reveal the right side of the strip.
+    /// Positive logical deltas reveal later columns or bands.
     pub fn pan(&mut self, delta: i32) {
-        if self.mode == Mode::Scroll {
+        if self.mode.is_strip() {
             self.strip.pan = self.strip.panned(delta);
+        }
+    }
+
+    /// Follow the keyboard owner for insertion without changing a strip's
+    /// saved tab, centering target or scroll anchor.
+    pub fn resume(&mut self, owner: WindowId) {
+        if !self.tiles.contains_key(&owner) || !self.tiled(owner) {
+            return;
+        }
+        match self.mode {
+            Mode::Scroll | Mode::Vertical => {
+                self.strip.focus.get_or_insert(owner);
+                self.strip.insert_after = Some(owner);
+            }
+            Mode::Monocle => self.monocle.focus = Some(owner),
+            Mode::Master | Mode::Grid => {}
         }
     }
 
@@ -747,7 +800,7 @@ impl Layout {
             return;
         }
         match self.mode {
-            Mode::Scroll => {
+            Mode::Scroll | Mode::Vertical => {
                 self.strip.select_tab(window);
                 self.strip.expose(window, None, delta);
             }
@@ -756,7 +809,8 @@ impl Layout {
         }
     }
 
-    /// Resize the group and remember the preset for this member on expulsion.
+    /// Resize along the strip axis (height in a vertical strip) and remember
+    /// the preset for this member on expulsion.
     pub fn set_width(&mut self, id: WindowId, width: Width) -> bool {
         let Some(index) = self.strip.column(id) else {
             return false;
@@ -839,7 +893,8 @@ impl Layout {
     }
 
     /// Move a placement without changing its home or other layout orders.
-    /// Only the strip distinguishes new columns from vertical splits.
+    /// Strip targets are physical edges. Separate groups along the scroll
+    /// axis and split the hit group across it.
     pub fn place(&mut self, id: WindowId, target: Target) -> bool {
         let Some(tile) = self.tiles.get(&id) else {
             return false;
@@ -852,7 +907,19 @@ impl Layout {
             Direction::Right | Direction::Down
         ));
         match self.mode {
-            Mode::Scroll => self.strip.place(id, tile.preset, target, after),
+            Mode::Scroll | Mode::Vertical => {
+                let preset = tile.presets[self.mode.strip_index()];
+                let direction = self.mode.direction(target.direction);
+                self.strip.place(
+                    id,
+                    preset,
+                    Target {
+                        direction,
+                        ..target
+                    },
+                    after,
+                );
+            }
             Mode::Master => self.master.place(id, target.window, after),
             Mode::Grid => self.grid.place(id, target.window, after),
             Mode::Monocle => self.monocle.place(id, target.window, after),
@@ -863,7 +930,7 @@ impl Layout {
     /// Exchange whole columns in the strip or individual entries otherwise.
     pub fn swap_groups(&mut self, a: WindowId, b: WindowId) -> bool {
         match self.mode {
-            Mode::Scroll => {
+            Mode::Scroll | Mode::Vertical => {
                 let (Some(a), Some(b)) = (self.strip.column(a), self.strip.column(b)) else {
                     return false;
                 };

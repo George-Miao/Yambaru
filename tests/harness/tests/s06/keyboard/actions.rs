@@ -25,6 +25,7 @@ mod simulated;
 mod sizing;
 mod sticky;
 mod tabs;
+mod vertical;
 
 const Q: u32 = 16;
 const ENTER: u32 = 28;
@@ -440,14 +441,18 @@ fn resize_pair(windows: [(&mut Client, [u8; 3], i32); 2]) {
     resize_tiles(320, windows);
 }
 
-// Submit both resizes before waiting for either frame. A configure alone
-// does not show what the user actually saw.
 fn resize_tiles(width: i32, windows: [(&mut Client, [u8; 3], i32); 2]) {
-    let frames = windows.map(|(app, color, height)| {
+    resize(windows.map(|(app, color, height)| (app, color, width, height)));
+}
+
+// Submit all resizes before waiting for any frame. A configure alone
+// does not show what the user actually saw.
+fn resize<const N: usize>(windows: [(&mut Client, [u8; 3], i32, i32); N]) {
+    let frames = windows.map(|(app, color, width, height)| {
         // A client re-entering the strip can have an older activation
         // configure with the same dimensions. Only ack the matching serial.
         loop {
-            let Event::Configure { serial, .. } = app.take("paired resize", |event| {
+            let Event::Configure { serial, .. } = app.take("tile resize", |event| {
                 matches!(*event, Event::Configure { width: w, height: h, .. }
                      if (w, h) == (width, height))
             }) else {

@@ -10,6 +10,27 @@ const MAX_STEP: Duration = Duration::from_millis(32);
 const SPEED: u64 = 640;
 const UNITS: u64 = 1_000_000_000;
 
+// A move scrolls the destination strip, not the strip the grab came from.
+fn direction(sample: Sample<'_>, point: Point) -> i32 {
+    let work = sample.head.work;
+    if !work.contains(point) || matches!(sample.hit, Hit::Indicator(_) | Hit::Blocked) {
+        return 0;
+    }
+    let (offset, extent) = match sample.head.active.mode {
+        Mode::Scroll => (point.x.abs_diff(work.origin.x), work.size.width()),
+        Mode::Vertical => (point.y.abs_diff(work.origin.y), work.size.height()),
+        _ => return 0,
+    };
+    let margin = extent.div_ceil(4).min(32);
+    if offset < margin {
+        -1
+    } else if offset >= extent - margin {
+        1
+    } else {
+        0
+    }
+}
+
 /// Cumulative offset from the canonical strip, not the preceding projection.
 /// Dropping it needs no inverse pan, even after clamping at either endpoint.
 #[derive(Debug, Default)]
@@ -35,20 +56,7 @@ impl Scroll {
                 ..Self::default()
             };
         }
-        let work = head.work;
-        let margin = i64::from(work.size.width().div_ceil(4).min(32));
-        let direction = if layout.mode() != Mode::Scroll
-            || !work.contains(point)
-            || matches!(sample.hit, Hit::Indicator(_) | Hit::Blocked)
-        {
-            0
-        } else if i64::from(point.x) < i64::from(work.origin.x) + margin {
-            -1
-        } else if i64::from(point.x) >= work.right() - margin {
-            1
-        } else {
-            0
-        };
+        let direction = direction(sample, point);
         let dwelling = self.direction == direction;
         if !dwelling {
             self.direction = direction;
