@@ -663,6 +663,36 @@ frame reached scanout. If Yambaru returns to the default mode,
 `presentation` if the first desktop frame failed. The offline profile
 check cannot tell which timings a monitor accepts.
 
+### Frame rate
+
+The desktop has no counter by default. To show one in the lower left
+corner of each display, add this to your profile and reload:
+
+```toml
+[desktop]
+show_fps = true
+```
+
+The rate counts completed presentations, not application renders or the
+configured refresh rate. It uses up to 32 flips in the last second on that
+output. `-- FPS` means there is no recent pair to time. The counter updates
+on the next repaint, never wakes an idle desktop, and is not included in
+screenshots or screen shares. Set `show_fps = false` to hide it again.
+
+`yam snapshot` reports `backend` (`vulkan` or `pixman`), `fps` and the
+latest interval in microseconds (`last_frame_us`) in `native.outputs`, even
+when the counter is hidden. A one-second gap, a lock or an inactive session
+invalidates the timing. For a local trace, run this from a terminal in the
+session and stop with Ctrl+C. It records only output timing, not input or
+window details:
+
+```sh
+while sample=$(yam snapshot); do
+  printf '%s\n' "$sample" | jq -c '.native.outputs[] | {time: now, connector, backend, fps, last_frame_us}'
+  sleep 0.25
+done > fps.jsonl
+```
+
 ### Display rotation
 
 Set `rotation` per connector before login. Use `0` (the default), `90`,
@@ -1240,8 +1270,9 @@ display or touchpad.
 The [desktop](#desktop-quickstart) and the private
 [navigation checks](#build-and-check) share these controls.
 
-Yambaru adds no extra UI unless configuration verification fails. It does
-not stamp workspace numbers, tags or control status on your windows. Use
+Yambaru adds no automatic status UI. The [FPS counter](#frame-rate) is
+opt-in. Configuration errors remain visible. Workspace numbers, tags and
+control status are not stamped on windows. Use
 [`yam desktop` or a panel](#desktop-status-and-waybar) for workspace and
 attention status. Only the controlling view of a window accepts input.
 

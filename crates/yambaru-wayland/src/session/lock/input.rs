@@ -8,7 +8,7 @@ use smithay::utils::SERIAL_COUNTER;
 use wayland_server::Resource;
 use yambaru_core::control::Lifetime;
 
-use crate::session::State;
+use crate::session::{State, native};
 
 #[derive(Default)]
 pub(super) struct Input {
@@ -34,6 +34,9 @@ impl State {
     }
 
     pub(in crate::session) fn enter_lock(&mut self) {
+        for head in &self.heads {
+            native::reset_fps(&head.output);
+        }
         // Revoke even a pending chooser before tearing down the desktop.
         self.stop_sharing();
         self.set_presenting(false);

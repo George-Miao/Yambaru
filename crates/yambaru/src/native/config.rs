@@ -35,6 +35,7 @@ pub(super) struct ProfileSet {
     pub xwayland: bool,
     pub screencast: bool,
     pub screen_reader: bool,
+    pub show_fps: bool,
     pub ipc_reload: bool,
     pub ipc_pick: bool,
     pub ipc_pick_color: bool,
@@ -186,6 +187,9 @@ struct Desktop {
 
     #[serde(default)]
     screen_reader: bool,
+
+    #[serde(default)]
+    show_fps: bool,
 
     #[serde(default)]
     ipc_reload: bool,
@@ -1053,6 +1057,7 @@ fn resolve(file: File, policy: Policy, stage: &mut &'static str) -> io::Result<P
         xwayland: settings.xwayland,
         screencast: settings.screencast,
         screen_reader: settings.screen_reader,
+        show_fps: settings.show_fps,
         ipc_reload: settings.ipc_reload,
         ipc_pick: settings.ipc_pick,
         ipc_pick_color: settings.ipc_pick_color,

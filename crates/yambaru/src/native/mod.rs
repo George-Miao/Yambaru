@@ -376,6 +376,7 @@ pub(super) async fn run(
                         session.cancel_pick();
                         session.install_placement_rules(config.rules);
                         session.install_overview_corners(config.overview_corners);
+                        session.set_show_fps(config.show_fps);
                     }
                     redispatch.set(true);
                     Ok(())
@@ -644,6 +645,7 @@ fn bind(
             let mut session = Session::bind_desktop(socket, driver, config.pads, binding)?;
             session.set_idle_lock(config.idle_lock)?;
             session.set_lock_display_off(config.lock_display_off)?;
+            session.set_show_fps(config.show_fps);
             session
         }
 

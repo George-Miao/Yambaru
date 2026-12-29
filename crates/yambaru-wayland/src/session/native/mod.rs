@@ -17,16 +17,23 @@ use smithay::{
     wayland::pointer_gestures::PointerGesturesState,
 };
 use yambaru_color::Target as Destination;
-use super::OutputConfig;
 use yambaru_kms::{Display, Encoding, Event, OutputId, SignalFailure, SignalState, TimingFallback};
 use yambaru_render::{DrmNode, Frame, Renderer};
 
-use super::{GrabOwner, Session, State, WorkspaceStatus, gpu::Pipeline, keyboard, presentation::Stamp, server};
+#[cfg(all(test, feature = "test-input"))]
+pub(in crate::session) use rate::sample_fps;
+pub(in crate::session) use rate::{fps, reset_fps};
+
+use super::{
+    GrabOwner, OutputConfig, Session, State, WorkspaceStatus, gpu::Pipeline, keyboard,
+    presentation::Stamp, server,
+};
 use crate::native::{Config, Input, Mouse, Pad, Stats, Switches};
 
 mod input;
 mod power;
 mod present;
+mod rate;
 pub(super) mod slot;
 
 #[cfg(test)]
@@ -51,6 +58,12 @@ pub struct NativeOutput<'a> {
     /// Last confirmed flip in this generation, never a submitted frame.
     pub presented_frame: Option<u64>,
 
+    /// Measured over the latest 32 confirmed flips within one second.
+    pub fps: Option<u32>,
+
+    /// Microseconds between the two most recent flips in that sample.
+    pub last_frame_us: Option<u32>,
+
     /// Workspace shown by that flip when workspace policy is enabled.
     pub workspace: Option<WorkspaceStatus>,
 }
@@ -58,6 +71,10 @@ pub struct NativeOutput<'a> {
 /// A point-in-time view of native devices and the shared Wayland seat.
 pub struct NativeStatus<'a> {
     pub active: bool,
+
+    /// The active composition pipeline is Vulkan rather than Pixman.
+    pub vulkan: bool,
+
     screens: &'a [Screen],
     state: &'a State,
     pub pointer: [f64; 2],
@@ -76,20 +93,30 @@ pub struct NativeStatus<'a> {
 impl NativeStatus<'_> {
     /// In connection order. The first connected head is primary.
     pub fn outputs(&self) -> impl Iterator<Item = NativeOutput<'_>> {
-        self.screens.iter().map(|screen| NativeOutput {
-            generation: screen.mode.id.get(),
-            driver: &screen.mode.driver,
-            connector: &screen.mode.connector,
-            width: screen.mode.width,
-            height: screen.mode.height,
-            refresh_mhz: screen.mode.refresh_mhz,
-            timing_fallback: screen.mode.timing_fallback,
-            rotation: screen.head.current_transform().degrees(),
-            scale: screen.head.current_scale().fractional_scale(),
-            presented_frame: screen.presented,
-            workspace: self.state.workspace_status(screen.mode.id.get() as usize),
-            signal: screen.signal,
-            white_nits: screen.white_nits,
+        let measure = self.active && !self.state.locked();
+        self.screens.iter().map(move |screen| {
+            let sample = if measure && screen.ready() {
+                rate::current(&screen.head)
+            } else {
+                None
+            };
+            NativeOutput {
+                generation: screen.mode.id.get(),
+                driver: &screen.mode.driver,
+                connector: &screen.mode.connector,
+                width: screen.mode.width,
+                height: screen.mode.height,
+                refresh_mhz: screen.mode.refresh_mhz,
+                timing_fallback: screen.mode.timing_fallback,
+                rotation: screen.head.current_transform().degrees(),
+                scale: screen.head.current_scale().fractional_scale(),
+                presented_frame: screen.presented,
+                fps: sample.map(|s| s.fps),
+                last_frame_us: sample.map(|s| s.last_frame_us),
+                workspace: self.state.workspace_status(screen.mode.id.get() as usize),
+                signal: screen.signal,
+                white_nits: screen.white_nits,
+            }
         })
     }
 
@@ -290,6 +317,7 @@ impl Session {
         let visible = input.filter(|_| !locked);
         Some(NativeStatus {
             active: native.seat != Activation::Disabled,
+            vulkan: self.gpu.is_some(),
             screens: &native.screens,
             state,
             pointer,
@@ -379,6 +407,7 @@ impl Native {
                         .iter_mut()
                         .find(|s| s.mode.id == id)
                         .expect("retained native display");
+                    reset_fps(&screen.head);
                     screen.signal = self.display.signal(id)?;
                     screen.presented = None;
                     screen.dirty = true;
@@ -390,6 +419,7 @@ impl Native {
                     };
                     // Signal verification failed, even if the scene receipt
                     // for this generation has already been retired.
+                    reset_fps(&screen.head);
                     state.stop_sharing();
                     screen.signal = self.display.signal(id)?;
                     let discarded = match gpu {
@@ -431,8 +461,14 @@ impl Native {
                     let signal = self.display.signal(id)?;
                     if confirmed {
                         screen.presented = Some(frame);
-                    } else if signal != screen.signal {
-                        screen.presented = None;
+                        if !state.locked() {
+                            rate::record(&screen.head, stamp.time);
+                        }
+                    } else {
+                        reset_fps(&screen.head);
+                        if signal != screen.signal {
+                            screen.presented = None;
+                        }
                     }
                     if signal != screen.signal {
                         screen.signal = signal;
@@ -772,7 +808,7 @@ impl Native {
         let Some(index) = self.screens.iter().position(|s| s.mode.id == id) else {
             return;
         };
-        self.screens.remove(index);
+        reset_fps(&self.screens.remove(index).head);
         let head = id.get() as usize;
         if let Some(gpu) = gpu {
             gpu.remove(head);

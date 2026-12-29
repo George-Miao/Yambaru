@@ -92,6 +92,8 @@ fn parked_or_unverified_scanout_cannot_reuse_a_previous_flip() {
         },
         white_nits: 203,
         presented_frame: Some(3),
+        fps: None,
+        last_frame_us: None,
         workspace: None,
     };
     assert!(lock.scanouts([head].into_iter()));

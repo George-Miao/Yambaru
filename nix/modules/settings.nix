@@ -176,6 +176,10 @@ let
       ipc_pick and disabled by default. Set false to override an included
       profile. Changes require a new login.
     '';
+    show_fps = optional types.bool ''
+      Show each output's measured presentation rate in the lower left corner.
+      Disabled by default. Reload to show or hide the counter.
+    '';
     screen_reader = optional types.bool ''
       Announce workspace, focus, switcher and dialog changes to screen readers
       through AT-SPI. Requires system AT-SPI services and a running screen reader.

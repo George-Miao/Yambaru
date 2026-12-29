@@ -1,6 +1,7 @@
 //! Display-only workspace decorations. Record atlas coordinates, never client
 //! buffers or borrowed labels. The final crop stays out of the input receipt.
 
+use std::rc::Rc;
 use std::{io, slice};
 
 use smithay::reexports::pixman::{Box32, Color, FormatCode, Image, Operation};
@@ -13,11 +14,12 @@ type Sheet = Image<'static, 'static>;
 
 /// Output-local physical pixels, premultiplied encoded ARGB8888. The upload
 /// borrows the allocation directly; the image is immutable once exported.
+#[derive(Clone)]
 pub(in crate::session) struct Hud {
     pub origin: [i32; 2],
     pub size: [u32; 2],
     pub stride: u32,
-    image: Sheet,
+    image: Rc<Sheet>,
 }
 
 impl Hud {
@@ -35,7 +37,9 @@ impl Hud {
 
 impl PartialEq for Hud {
     fn eq(&self, other: &Self) -> bool {
-        self.origin == other.origin && self.size == other.size && self.pixels() == other.pixels()
+        self.origin == other.origin
+            && self.size == other.size
+            && (Rc::ptr_eq(&self.image, &other.image) || self.pixels() == other.pixels())
     }
 }
 
@@ -147,7 +151,7 @@ impl<'a> Canvas<'a> {
             origin,
             size: [width as u32, height as u32],
             stride: image.stride() as u32,
-            image,
+            image: Rc::new(image),
         }))
     }
 }

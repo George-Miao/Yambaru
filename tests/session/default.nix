@@ -1199,6 +1199,8 @@ in
     assert rejected { desktop.ipc_reload = 1; };
     assert rejected { desktop.ipc_pick = "true"; };
     assert rejected { desktop.ipc_pick_color = 1; };
+    assert rejected { desktop.show_fps = "true"; };
+    assert !(rejected { desktop.show_fps = true; });
     assert rejected { desktop.xwayland = "true"; };
     assert rejected { desktop.screen_reader = "true"; };
     assert rejected { desktop.screencast = "true"; };

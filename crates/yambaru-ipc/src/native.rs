@@ -52,6 +52,8 @@ impl Report {
         self.seat = Seat::default();
         for output in &mut self.outputs {
             output.presented_frame = None;
+            output.fps = None;
+            output.last_frame_us = None;
             output.workspace = None;
         }
     }
@@ -83,6 +85,8 @@ impl Report {
                 output.driver.len() <= MAX_NAME
                     && output.connector.len() <= MAX_NAME
                     && output.scale.is_finite()
+                    && ((self.active && self.lock.is_none())
+                        || (output.fps.is_none() && output.last_frame_us.is_none()))
             })
             && self.seat.pointer.iter().all(|v| v.is_finite())
     }
@@ -110,9 +114,29 @@ pub struct Output {
     /// output replacement, even if the connector name was reused.
     pub presented_frame: Option<u64>,
 
+    /// Confirmed flips per second, rounded to the nearest integer. Absent
+    /// while idle, protected or without two recent flips in this generation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fps: Option<u32>,
+
+    /// Most recent confirmed flip interval in microseconds, not GPU time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_frame_us: Option<u32>,
+
+    /// Composition backend, independent of the kernel display driver.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend: Option<Backend>,
+
     /// Present only when the completed frame displayed a workspace.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub workspace: Option<Workspace>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Backend {
+    Pixman,
+    Vulkan,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]

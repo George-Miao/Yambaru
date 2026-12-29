@@ -9,8 +9,8 @@ use compio::time::timeout;
 use futures_channel::oneshot;
 use futures_util::future::join;
 use yambaru_ipc::native::{
-    Acceleration, Encoding, Format, Gesture, GestureKind, GestureRoute, GestureState, GrabOwner,
-    Keyboard, LayoutMemory, Lock, MAX_MICE, MAX_OUTPUTS, MAX_PADS, Mouse, Output, Pad,
+    Acceleration, Backend, Encoding, Format, Gesture, GestureKind, GestureRoute, GestureState,
+    GrabOwner, Keyboard, LayoutMemory, Lock, MAX_MICE, MAX_OUTPUTS, MAX_PADS, Mouse, Output, Pad,
     PlacementEffect, PlacementOutput, PlacementWorkspace, Report, ResolutionSource, Seat, Setting,
     Signal, SignalFailure, SignalPolicy, Switches, Workspace, WorkspaceMode,
 };
@@ -92,6 +92,9 @@ fn output(generation: u64) -> Output {
         scale: 1.0,
         signal: SDR,
         presented_frame: None,
+        fps: None,
+        last_frame_us: None,
+        backend: None,
         workspace: None,
     }
 }
@@ -134,7 +137,9 @@ fn explicit_queries_sample_local_state_without_publishing_motion_revisions() {
             // A pre-extension v1 sample passed through both the server and
             // client. Missing reports must stay missing, not become "off".
             let mut legacy = serde_json::to_value(&before.native).unwrap();
-            assert!(legacy["outputs"][0].get("timing_fallback").is_none());
+            for key in ["timing_fallback", "fps", "last_frame_us", "backend"] {
+                assert!(legacy["outputs"][0].get(key).is_none());
+            }
             legacy["outputs"][0].as_object_mut().unwrap().remove("rotation");
             let original: Report = serde_json::from_value(legacy.clone()).unwrap();
             assert_eq!(original.outputs[0].rotation, 0);
@@ -151,6 +156,9 @@ fn explicit_queries_sample_local_state_without_publishing_motion_revisions() {
             {
                 let mut current = state.borrow_mut();
                 current.outputs[0].presented_frame = Some(8);
+                current.outputs[0].fps = Some(48);
+                current.outputs[0].last_frame_us = Some(16_667);
+                current.outputs[0].backend = Some(Backend::Pixman);
                 current.outputs[0].rotation = 90;
                 current.outputs[0].signal = PRESENTED_SDR;
                 current.keyboard = Some(Keyboard {
@@ -249,6 +257,9 @@ fn explicit_queries_sample_local_state_without_publishing_motion_revisions() {
                 assert_eq!(json["seat"], serde_json::to_value(Seat::default()).unwrap());
                 assert_eq!(json["outputs"][0]["connector"], "Virtual-1");
                 assert!(json["outputs"][0]["presented_frame"].is_null());
+                assert!(json["outputs"][0].get("fps").is_none());
+                assert!(json["outputs"][0].get("last_frame_us").is_none());
+                assert_eq!(json["outputs"][0]["backend"], "pixman");
                 assert!(json["outputs"][0].get("workspace").is_none());
                 assert_eq!(reply.result, pending.result);
             }
@@ -407,6 +418,20 @@ fn invalid_input_reports_are_rejected_without_truncating_the_next_sample() {
                 rejected().await;
             }
             state.borrow_mut().keyboard = Some(keyboard(3, &"日".repeat(85), 5000, 100));
+            {
+                let mut current = state.borrow_mut();
+                current.outputs.push(Output {
+                    fps: Some(60),
+                    last_frame_us: Some(16_667),
+                    ..output(1)
+                });
+                current.lock = Some(Lock::Ready);
+            }
+            rejected().await;
+            state.borrow_mut().lock = None;
+            state.borrow_mut().active = false;
+            rejected().await;
+            state.borrow_mut().active = true;
             let full = query(&path, Command::Snapshot, 0).await;
             assert_eq!(full.native.as_deref(), Some(&*state.borrow()));
             stop.send(()).unwrap();
@@ -548,6 +573,11 @@ fn snapshots_keep_independent_flip_histories_and_reject_partial_head_lists() {
             *heads.borrow_mut() = (0..=MAX_OUTPUTS)
                 .map(|i| Output {
                     connector: format!("Virtual-{}", i + 1),
+                    signal: PRESENTED_SDR,
+                    presented_frame: Some(10),
+                    fps: Some(59),
+                    last_frame_us: Some(16_667),
+                    backend: Some(Backend::Vulkan),
                     ..output(i as u64 + 4)
                 })
                 .collect();

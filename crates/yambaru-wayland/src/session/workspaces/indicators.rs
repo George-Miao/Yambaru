@@ -1,5 +1,5 @@
-//! Only interactive controls need a foreground. Keep the displayed drop
-//! targets and overview shortcuts in the same receipt as their pixels.
+//! Keep displayed drop targets and overview shortcuts in the same receipt
+//! as their pixels. Display-only counters never participate in hit testing.
 
 use std::io;
 
@@ -19,6 +19,7 @@ use super::{Hud, Targets, WorkspaceFrame, Workspaces};
 
 mod commands;
 mod dialog;
+mod fps;
 mod help;
 mod jumps;
 mod picker;
@@ -27,6 +28,7 @@ mod shelf;
 #[cfg(all(test, feature = "test-input"))]
 mod tests;
 
+pub(super) use self::fps::Counter;
 pub(super) use self::shelf::Shelf;
 
 const ACTIVE: u32 = 0x80b5ff;
@@ -92,12 +94,18 @@ impl State {
                 )?;
             }
         }
-        let canvas = if lab.profile.is_some() {
-            Canvas::record(image.width() as i32, image.height() as i32)
+        let size = [image.width() as i32, image.height() as i32];
+        let hud = if self.drag_active() {
+            let canvas = if self.scene_profile().is_some() {
+                Canvas::record(size[0], size[1])
+            } else {
+                Canvas::direct(image)
+            };
+            self.drag_hud(id, output, canvas, targets)?
         } else {
-            Canvas::direct(image)
+            self.fps_hud(id, output, size, targets)?
         };
-        if let Some(hud) = self.drag_hud(id, output, canvas, targets)? {
+        if let Some(hud) = hud {
             hud.blend(image)?;
         }
         Ok(())
@@ -129,28 +137,38 @@ impl State {
     /// client layers. Navigation previews replace the ordinary foreground.
     /// Ghost subtrees are rendered by the destination renderer.
     pub(in crate::session) fn workspace_hud(
-        &self,
+        &mut self,
         id: usize,
         output: &Output,
         plan: &mut WorkspaceFrame,
     ) -> io::Result<Option<Hud>> {
-        if self.workspaces.is_none() {
+        let Some(lab) = &self.workspaces else {
             return Ok(None);
-        }
+        };
         if plan.preview.is_some() {
             return self.jump_hud(id, output, plan, None);
         }
         if plan.dialog() {
             return self.dialog_hud(id, output, plan, None);
         }
+        if plan.picker().is_none() && !self.drag_active() && lab.fps.is_none() {
+            return Ok(None);
+        }
         let size = crate::session::render::upright_mode(output)
             .ok_or_else(|| io::Error::other("missing HUD mode"))?
             .size;
-        let canvas = Canvas::record(size.w, size.h);
         if let Some(mark) = plan.picker() {
-            return self.picker_hint(mark, output, canvas);
+            return self.picker_hint(mark, output, Canvas::record(size.w, size.h));
         }
-        self.drag_hud(id, output, canvas, &mut plan.targets)
+        if self.drag_active() {
+            return self.drag_hud(
+                id,
+                output,
+                Canvas::record(size.w, size.h),
+                &mut plan.targets,
+            );
+        }
+        self.fps_hud(id, output, [size.w, size.h], &plan.targets)
     }
 
     pub(super) fn draw_picker(

@@ -12,9 +12,9 @@ use futures_channel::oneshot;
 use serde_json::Value;
 use yambaru_ipc::desktop::{self, Key, Layout, Placement, State, Tab, View, Workspace};
 use yambaru_ipc::native::{
-    Acceleration, Encoding, Format, Gesture, GestureKind, GestureRoute, GestureState, GrabOwner,
-    Keyboard, LayoutMemory, Mouse, Output, Pad, Report, ResolutionSource, Seat, Setting, Signal,
-    SignalFailure, SignalPolicy, Switches, TimingFallback,
+    Acceleration, Backend, Encoding, Format, Gesture, GestureKind, GestureRoute, GestureState,
+    GrabOwner, Keyboard, LayoutMemory, Mouse, Output, Pad, Report, ResolutionSource, Seat, Setting,
+    Signal, SignalFailure, SignalPolicy, Switches, TimingFallback,
 };
 use yambaru_ipc::{Server, Stats};
 
@@ -281,6 +281,9 @@ fn snapshot_exposes_the_current_native_sample_at_the_top_level() {
                 errno: Some(22),
             },
             presented_frame: Some(9),
+            fps: Some(42),
+            last_frame_us: Some(33_333),
+            backend: Some(Backend::Vulkan),
             workspace: None,
         }],
         pads: vec![Pad {
@@ -370,6 +373,9 @@ fn snapshot_exposes_the_current_native_sample_at_the_top_level() {
     assert_eq!(outputs.len(), 1);
     assert_eq!(outputs[0]["generation"], 2);
     assert_eq!(outputs[0]["presented_frame"], 9);
+    assert_eq!(outputs[0]["fps"], 42);
+    assert_eq!(outputs[0]["last_frame_us"], 33_333);
+    assert_eq!(outputs[0]["backend"], "vulkan");
     assert_eq!(outputs[0]["timing_fallback"], "presentation");
     assert_eq!(outputs[0]["rotation"], 270);
     assert!(outputs[0].get("workspace").is_none());

@@ -101,6 +101,7 @@ pub(super) struct Workspaces {
     _dialogs: XdgDialogState,
     activation: activation::Activation,
     labels: labels::Labels,
+    fps: Option<BTreeMap<usize, indicators::Counter>>,
     profile: Option<SceneProfile>,
     appearance: AppearanceRules,
     background: background::Budget,
@@ -177,6 +178,7 @@ impl Workspaces {
         Ok(Self {
             policy,
             labels: labels::Labels::new()?,
+            fps: None,
             profile: None,
             appearance: AppearanceRules::default(),
             background: background::Budget::default(),
@@ -258,6 +260,9 @@ impl Workspaces {
 
     pub(super) fn disconnect(&mut self, head: usize) {
         let (id, _) = self.heads.remove(&head).expect("registered head");
+        if let Some(fps) = &mut self.fps {
+            fps.remove(&head);
+        }
         self.parked.remove(&id);
         self.displayed.remove(&id);
         self.canvases.remove(&id);
@@ -325,6 +330,16 @@ impl Session {
                 .connect_workspace(output.id, &output.head, &output.head.name())?;
         }
         Ok(self)
+    }
+
+    /// Show each output's presentation rate on the desktop, never in captures.
+    pub fn set_show_fps(&mut self, enabled: bool) {
+        if let Some(lab) = &mut self.state.workspaces
+            && lab.fps.is_some() != enabled
+        {
+            lab.fps = enabled.then(BTreeMap::new);
+            self.state.dirty = true;
+        }
     }
 
     pub fn workspace_scene(&self) -> Option<&Scene> {

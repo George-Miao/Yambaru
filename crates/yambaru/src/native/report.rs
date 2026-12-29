@@ -2,8 +2,8 @@ mod desktop;
 
 pub(super) use desktop::{picked, publish};
 use yambaru_ipc::native::{
-    Acceleration, Encoding, Format, Gesture, GestureKind, GestureRoute, GestureState, GrabOwner,
-    Keyboard, LayoutMemory, Lock, MAX_MICE, MAX_OUTPUTS, MAX_PADS, Mouse, Output, Pad,
+    Acceleration, Backend, Encoding, Format, Gesture, GestureKind, GestureRoute, GestureState,
+    GrabOwner, Keyboard, LayoutMemory, Lock, MAX_MICE, MAX_OUTPUTS, MAX_PADS, Mouse, Output, Pad,
     PlacementEffect, PlacementOutput, PlacementWorkspace, Report, ResolutionSource, Seat, Setting,
     Signal, SignalFailure, SignalPolicy, Switches, TimingFallback, Workspace, WorkspaceMode,
 };
@@ -129,6 +129,11 @@ fn grab(owner: yambaru_wayland::GrabOwner) -> GrabOwner {
 
 pub(super) fn sample(session: &Session) -> Report {
     let status = session.native_status().expect("bound native session");
+    let backend = if status.vulkan {
+        Backend::Vulkan
+    } else {
+        Backend::Pixman
+    };
     let stats = status.stats;
     let switches = status.switches();
     let locked = session.locked();
@@ -155,6 +160,9 @@ pub(super) fn sample(session: &Session) -> Report {
                 }),
                 scale: out.scale,
                 presented_frame: out.presented_frame,
+                fps: out.fps,
+                last_frame_us: out.last_frame_us,
+                backend: Some(backend),
                 workspace: out.workspace.map(workspace),
                 signal: signal(out.signal, out.white_nits),
             })

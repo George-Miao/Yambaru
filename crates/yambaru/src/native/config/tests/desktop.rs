@@ -1,6 +1,25 @@
 use super::*;
 
 #[test]
+fn presentation_counter_is_opt_in_and_desktop_only() {
+    let text = b"version=1\n[desktop]\nshow_fps=true";
+    assert!(parse(text, Policy::DesktopLogin).unwrap().show_fps);
+    assert!(parse(text, Policy::Native).is_err());
+    for profile in [
+        "version=1",
+        "version=1\n[desktop]",
+        "version=1\ndesktop.show_fps=false",
+    ] {
+        assert!(
+            !parse(profile.as_bytes(), Policy::DesktopLogin)
+                .unwrap()
+                .show_fps
+        );
+    }
+    assert!(parse(b"version=1\ndesktop.show_fps=1", Policy::DesktopLogin).is_err());
+}
+
+#[test]
 fn bindings_replace_desktop_defaults_without_interpreting_arguments() {
     let file: File = toml::from_str("version=1\n[keyboard]\nrepeat_rate_hz=0").unwrap();
     let profile = file.keyboard.resolve(true).unwrap();
