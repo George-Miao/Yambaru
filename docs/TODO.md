@@ -4,7 +4,7 @@ Use the [delivery map](#delivery-map) to find a stage. Each checklist has expand
 
 See [AGENTS.md](../AGENTS.md) for ownership and review, and the README for the [target demo](../README.md#target-demo), [runtime contracts](../README.md#architecture) and [test fixtures](../README.md#test-pipeline).
 
-**Next: Framework session test.** Feature work is paused. Try the current native desktop on a spare VT with niri kept as the fallback. Check keyboard focus, window and workspace changes, touchpad motion and a clean return. The [physical pad checks](../README.md#physical-qualification-pending) and HDR link measurement still need hardware evidence.
+**Paused after the Framework session test.** The production desktop presented a focused terminal and returned cleanly to niri. The [physical pad checks](../README.md#physical-qualification-pending) need operator feedback. HDR link measurement remains open.
 
 ## Delivery map
 
@@ -129,6 +129,8 @@ The [optional native smoke test](../README.md#optional-native-smoke-test-linux) 
 For basic scanout, use `arm --require-pad`. In either mode, `run` requests one trial and `verify` requests two without requiring desktop mode. Trials run without sudo after arming. Each has a 45-second limit. A successful pair returns to the original desktop twice and leaves the same runner armed. There is no idle timeout.
 
 The guest checks that a basic runner refuses `desktop-verify` without leaving the original login. In desktop mode it checks two trials with a focused `foot` window on a confirmed workspace across reloads. Require one `PASS desktop:` line in each report.
+
+**Interactive Framework trial.** The production build at `8e1779ff` ran unprivileged on a spare VT on the Framework Laptop 13 Pro (Linux 7.3.9, Intel `xe`). The internal `eDP-1` panel presented at 2880x1920 and 120 Hz. A temporary profile requested scale 1.5 and SDR. The displayed workspace reported the terminal as focused. Tap and native drag were enabled at 24 counts/mm. The compositor exited with status 0, the test login closed and the original niri login was active again. This did not measure link depth or establish how physical gestures felt.
 
 **Framework desktop pair.** On the Framework Laptop 13 Pro, both `desktop-verify` trials passed with `--desktop --require-pad`. Each presented frames 1, 3, 4, 5 and 6 on Intel `xe` (`eDP-1`, 2880x1920 at 120 Hz, SDR/XR24), kept `foot` focused on the same workspace across reloads and returned to the original niri login. The pad reported 24 counts/mm and speed `0.1`. Native drag stayed enabled as tapping switched off and back on. The trials used a temporary profile, not the user's desktop configuration. They did not test physical gestures.
 
