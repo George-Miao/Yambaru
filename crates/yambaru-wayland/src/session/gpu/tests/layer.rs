@@ -259,6 +259,17 @@ fn entirely_clipped_fullscreen_tree_leaves_the_panel_visible_on_pixman() {
         .connect_workspace(0, &session.outputs[0].head, "Virtual-1")
         .unwrap();
     session.workspace_time(Duration::ZERO).unwrap();
+    session.install_keyboard(Profile::desktop().prepare().unwrap());
+    session.input(TestInput::Motion(580., 410., 1));
+    let mut white = tempfile::tempfile().unwrap();
+    white.write_all(&[255; 16384]).unwrap();
+    let _pin = attach(&mut session, &white);
+    session.present_workspaces().unwrap();
+    for (i, key) in [125, 20, 20, 125].into_iter().enumerate() {
+        session.input(TestInput::Key(key, i < 2, 10 + i as u32));
+    }
+    session.present_workspaces().unwrap();
+
     let mut file = tempfile::tempfile().unwrap();
     file.write_all(&[173; 16384]).unwrap();
     let (conn, queue, app, root) = attach(&mut session, &file);
@@ -273,11 +284,20 @@ fn entirely_clipped_fullscreen_tree_leaves_the_panel_visible_on_pixman() {
     session.dispatch().unwrap();
     session.present_workspaces().unwrap();
     assert_eq!(session.workspace_pixel(0, 96, 15), Some([173; 3]));
+    assert_eq!(session.workspace_pixel(0, 320, 240), Some([255; 3]));
     app.crop_to_gap(&queue.handle(), &root, &file);
     conn.flush().unwrap();
     session.dispatch().unwrap();
     session.present_workspaces().unwrap();
     assert_eq!(session.workspace_pixel(0, 96, 15), Some([255, 0, 0]));
+    assert_eq!(session.workspace_pixel(0, 320, 240), Some([255; 3]));
+
+    let notice = shell.panel(Layer::Overlay, [640, 480]);
+    shell.sync(&mut session);
+    shell.paint(&notice, GREEN, None);
+    shell.sync(&mut session);
+    session.present_workspaces().unwrap();
+    assert_eq!(session.workspace_pixel(0, 320, 240), Some([0, 255, 0]));
 }
 
 #[test]

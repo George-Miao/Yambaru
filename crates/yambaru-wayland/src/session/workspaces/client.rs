@@ -306,13 +306,16 @@ impl Workspaces {
         {
             return false;
         }
-        self.set_expansion(placement, kind, current != Some((placement.window, kind)));
-        true
+        self.set_expansion(placement, kind, current != Some((placement.window, kind)))
     }
 
-    fn set_expansion(&mut self, placement: Placement, kind: Expansion, set: bool) {
+    fn set_expansion(&mut self, placement: Placement, kind: Expansion, set: bool) -> bool {
         let Placement { window, workspace } = placement;
         let layout = self.scene.layout_mut(workspace).expect("owner workspace");
+        // An overlay cannot steal a neighbor's expansion or its restore state.
+        if layout.always_on_top(window) {
+            return false;
+        }
         let current = layout.expansion();
         let maximized = Some((window, Expansion::Maximized));
         let fullscreen = Some((window, Expansion::Fullscreen));
@@ -344,6 +347,7 @@ impl Workspaces {
             }
             _ => {}
         }
+        true
     }
 
     pub(in crate::session) fn ack(&mut self, surface: &WlSurface, serial: u32) -> bool {

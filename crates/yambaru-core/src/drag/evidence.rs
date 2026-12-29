@@ -4,7 +4,7 @@ use std::time::Duration;
 use super::Pan;
 use crate::control::{Content, Lifetime, Role, Target, View};
 use crate::geometry::{Point, Rect};
-use crate::layout::{Layer, Mode, Slot};
+use crate::layout::{Mode, Slot};
 use crate::presented::{Fit, Frame};
 use crate::scene::{Output, Scene};
 use crate::{Desktop, OutputId, WorkspaceId};
@@ -133,6 +133,7 @@ enum Source {
 pub struct Tile {
     pub(super) target: Target,
     pub(super) slot: Slot,
+    pub(super) pinned: bool,
     fit: Fit,
     source: Source,
 }
@@ -164,7 +165,7 @@ impl Tile {
 
     fn capture(scene: &Scene, view: View, fit: Fit, source: Source) -> Option<Self> {
         let p = view.target.placement;
-        let placement = scene.layout(p.workspace)?.placement(p.window)?;
+        let layout = scene.layout(p.workspace)?;
         let [left, top, right, bottom] = fit.clip();
         if left >= right || top >= bottom {
             return None;
@@ -177,13 +178,10 @@ impl Tile {
         };
         let tile = Self {
             target: view.target,
+            pinned: layout.always_on_top(p.window),
             slot: Slot {
                 window: p.window,
-                layer: if placement.floating.is_some() {
-                    Layer::Float
-                } else {
-                    Layer::Tile
-                },
+                layer: layout.layer(p.window)?,
                 rect: slot,
                 clip: Some(clip),
             },
@@ -209,11 +207,8 @@ impl Tile {
         let Some(layout) = scene.layout(p.workspace) else {
             return false;
         };
-        layout.placement(p.window).is_some_and(|slot| {
-            slot.visible && slot.floating.is_some() == (self.slot.layer == Layer::Float)
-        }) && !layout
-            .expansion()
-            .is_some_and(|(id, _)| layout.placement(id).is_some_and(|p| p.visible))
+        layout.layer(p.window) == Some(self.slot.layer)
+            && layout.always_on_top(p.window) == self.pinned
             && match self.source {
                 Source::Presented(life, role) => {
                     life.current(scene.desktop())

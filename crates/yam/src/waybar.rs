@@ -74,10 +74,12 @@ fn status(state: &State, connector: Option<&str>) -> Option<Value> {
     }
     let mut count = 0;
     let mut minimized = 0;
+    let mut pinned = 0;
     let mut focused = false;
     let mut urgent = false;
     for placement in &workspace.placements {
         minimized += usize::from(placement.minimized);
+        pinned += usize::from(placement.always_on_top);
         if placement.displayed {
             count += 1;
             focused |= placement.focused;
@@ -87,6 +89,9 @@ fn status(state: &State, connector: Option<&str>) -> Option<Value> {
     write!(tooltip, " · Placements: {count}").unwrap();
     if minimized != 0 {
         write!(tooltip, " · Minimized: {minimized}").unwrap();
+    }
+    if pinned != 0 {
+        write!(tooltip, " · Always on top: {pinned}").unwrap();
     }
     if focused {
         tooltip.push_str(" · Focused");
@@ -198,6 +203,7 @@ mod tests {
                 tags: vec!["editor".into()],
                 urgent: false,
                 minimized: false,
+                always_on_top: false,
                 displayed: true,
                 controller: true,
                 focused: true,
@@ -208,6 +214,7 @@ mod tests {
                 tags: vec!["pending".into()],
                 urgent: true,
                 minimized: false,
+                always_on_top: false,
                 displayed: false,
                 controller: false,
                 focused: false,
@@ -326,6 +333,24 @@ mod tests {
         assert_eq!(hidden["class"], "active");
         let tooltip = hidden["tooltip"].as_str().unwrap();
         assert!(tooltip.contains("Placements: 1 · Minimized: 1 · Focused"));
+        assert!(!tooltip.contains("pending"));
+    }
+
+    #[test]
+    fn pin_count_includes_minimized_placements_without_revealing_hidden_tags() {
+        let mut bar = Bar::new(None);
+        let mut state = desktop();
+        let mut out = Vec::new();
+        state.outputs[1].workspaces[1].placements[1].minimized = true;
+        bar.update(&mut out, Some(&state)).unwrap();
+        for placement in &mut state.outputs[1].workspaces[1].placements {
+            placement.always_on_top = true;
+        }
+        bar.update(&mut out, Some(&state)).unwrap();
+        let [before, pinned]: [_; 2] = lines(&out).try_into().unwrap();
+        assert_eq!(before["text"], pinned["text"]);
+        let tooltip = pinned["tooltip"].as_str().unwrap();
+        assert!(tooltip.contains("Placements: 1 · Minimized: 1 · Always on top: 2"));
         assert!(!tooltip.contains("pending"));
     }
 

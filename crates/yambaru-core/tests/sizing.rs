@@ -176,9 +176,8 @@ fn floating_corner_and_side_preserve_the_opposite_edges_and_work_origin() {
     let mut state = layout();
     state.reserved.left = 13;
     state.reserved.top = 23;
-    let float = state.placement_mut(A).unwrap();
-    float.floating = Some(rect(90, 35, 200, 150));
-    float.limits = limits(135, 95, 260, 280);
+    assert!(state.set_float_bounds(A, Some(rect(90, 35, 200, 150))));
+    state.placement_mut(A).unwrap().limits = limits(135, 95, 260, 280);
     let original = state.solve(output).unwrap();
     let a = slot(&original, A);
     assert_eq!(a.rect, rect(-197, -42, 200, 150));
@@ -195,7 +194,7 @@ fn floating_corner_and_side_preserve_the_opposite_edges_and_work_origin() {
     assert_eq!(state.solve(output).unwrap(), original);
     assert!(state.resize(grip, point(i32::MIN, i32::MIN)));
     assert_eq!(
-        state.placement(A).unwrap().floating,
+        state.placement(A).unwrap().float_bounds(),
         Some(rect(30, 0, 260, 185))
     );
     assert_eq!(slot(&state.solve(output).unwrap(), A), max);
@@ -206,7 +205,7 @@ fn floating_corner_and_side_preserve_the_opposite_edges_and_work_origin() {
     state.expand(Some((A, Expansion::Fullscreen)));
     assert!(!state.resize(side, point(-107, 121)));
     assert_eq!(
-        state.placement(A).unwrap().floating,
+        state.placement(A).unwrap().float_bounds(),
         Some(rect(30, 0, 260, 185))
     );
 }

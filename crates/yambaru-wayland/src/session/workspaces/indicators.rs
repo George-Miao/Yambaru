@@ -259,7 +259,7 @@ impl State {
         targets: &mut Targets,
     ) -> io::Result<Option<Hud>> {
         let kind = self.drag_kind();
-        if targets.fullscreen && kind.is_none() {
+        if targets.fullscreen.is_some() && kind.is_none() {
             return Ok(None);
         }
         let lab = self.workspaces.as_deref().expect("workspace session");
@@ -283,10 +283,10 @@ impl State {
         foreground.feedback()?;
         // A resize on a different head must not bring back idle labels
         // here. Move and share still need their visible drop targets.
-        if !targets.fullscreen || matches!(kind, Some(Kind::Move | Kind::Share)) {
+        if targets.fullscreen.is_none() || matches!(kind, Some(Kind::Move | Kind::Share)) {
             foreground.destinations(targets)?;
         }
-        if !targets.fullscreen {
+        if targets.fullscreen.is_none() {
             if self.idle.presenting && kind.is_none() {
                 foreground.status(URGENT, "", "PRESENTING")?;
             }

@@ -72,6 +72,7 @@ fn inventory(generation: u32) -> State {
                     tags: vec!["work".into()],
                     urgent: false,
                     minimized: false,
+                    always_on_top: true,
                     displayed: true,
                     controller: true,
                     focused: true,
@@ -79,6 +80,17 @@ fn inventory(generation: u32) -> State {
             }],
         }],
     }
+}
+
+#[test]
+fn older_placements_without_pin_state_are_unpinned() {
+    let state = inventory(1);
+    let placement = &state.outputs[0].workspaces[0].placements[0];
+    let mut wire = serde_json::to_value(placement).unwrap();
+    assert_eq!(wire["always_on_top"], true);
+    wire.as_object_mut().unwrap().remove("always_on_top");
+    let decoded: Placement = serde_json::from_value(wire).unwrap();
+    assert!(!decoded.always_on_top);
 }
 
 async fn read(client: &mut Client) -> Snapshot {

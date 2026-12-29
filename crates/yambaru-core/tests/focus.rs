@@ -411,6 +411,48 @@ fn grabs_and_another_expansion_block_restore_without_consuming_it() {
 }
 
 #[test]
+fn only_the_pinned_join_can_cover_an_expanded_neighbor() {
+    let (mut scene, peer, home, copy) = shared();
+    let Placement { window, workspace } = copy.placement;
+    let area = head(copy.output).area;
+    let original = scene.control().view(home).unwrap();
+    let layout = scene.layout_mut(workspace).unwrap();
+    assert!(layout.toggle_always_on_top(window, area, area.size));
+    assert!(layout.expand(Some((peer.placement.window, Expansion::Fullscreen))));
+    scene.solve(head, mapped).unwrap();
+    assert!(!scene.covered(copy.placement));
+    assert!(
+        !scene
+            .layout(home.placement.workspace)
+            .unwrap()
+            .always_on_top(window)
+    );
+    assert_eq!(scene.control().view(home), Some(original));
+    assert_eq!(scene.control().view(peer).unwrap().slot, area);
+    assert_eq!(
+        scene.control().view(copy).unwrap().slot.size,
+        Size::new(600, 300).unwrap()
+    );
+    assert_eq!(scene.control_mut().keyboard(copy), Transfer::Applied);
+    assert!(scene.minimize(scene.control().lifetime(copy).unwrap()));
+    scene.solve(head, mapped).unwrap();
+    assert!(scene.control().view(copy).is_none());
+    assert_eq!(scene.restore_minimized(workspace), Some(copy.placement));
+    scene.solve(head, mapped).unwrap();
+    assert_eq!(scene.control().view(peer).unwrap().slot, area);
+    assert!(scene.control().view(copy).is_some());
+
+    // A rejoined copy must not bypass coverage even before the next solve.
+    scene.desktop_mut().unshare(window, "docs").unwrap();
+    scene.desktop_mut().share(window, "docs").unwrap();
+    assert!(scene.covered(copy.placement));
+    scene.solve(head, mapped).unwrap();
+    assert!(!scene.layout(workspace).unwrap().always_on_top(window));
+    assert!(scene.control().view(copy).is_none());
+    assert!(scene.control().view(home).is_some());
+}
+
+#[test]
 fn simulated_fullscreen_stays_on_the_controlling_placement_and_expires_on_rejoin() {
     let (mut scene, peer, home, copy) = shared();
     let Placement { workspace, window } = copy.placement;
@@ -464,7 +506,7 @@ fn minimizing_an_expanded_float_keeps_its_expansion_and_underlying_bounds() {
         size: Size::new(300, 180).unwrap(),
     };
     let layout = scene.layout_mut(workspace).unwrap();
-    layout.placement_mut(window).unwrap().floating = Some(bounds);
+    assert!(layout.set_float_bounds(window, Some(bounds)));
     let expansion = Some((window, Expansion::Fullscreen));
     layout.expand(expansion);
     scene.solve(head, mapped).unwrap();

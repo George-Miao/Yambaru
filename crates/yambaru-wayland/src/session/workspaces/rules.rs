@@ -194,14 +194,16 @@ impl Workspaces {
             if let Some(work) = layout.work(area) {
                 let width = size.width().min(work.size.width());
                 let height = size.height().min(work.size.height());
-                layout.placement_mut(id).expect("member").floating = Some(Rect {
-                    origin: Point {
-                        x: ((work.size.width() - width) / 2) as i32,
-                        y: ((work.size.height() - height) / 2) as i32,
-                    },
-                    size: Size::new(width, height).unwrap(),
-                });
-                true
+                layout.set_float_bounds(
+                    id,
+                    Some(Rect {
+                        origin: Point {
+                            x: ((work.size.width() - width) / 2) as i32,
+                            y: ((work.size.height() - height) / 2) as i32,
+                        },
+                        size: Size::new(width, height).unwrap(),
+                    }),
+                )
             } else {
                 false
             }

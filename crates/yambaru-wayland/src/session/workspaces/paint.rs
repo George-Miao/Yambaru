@@ -43,7 +43,7 @@ mod status;
 pub(super) struct Targets {
     head: Option<drag::Head>,
     layout: Option<Mode>,
-    pub(super) fullscreen: bool,
+    pub(super) fullscreen: Option<Target>,
     pub(super) picker: Option<crate::session::cast::Mark>,
     pub(super) tiles: Vec<(View, Fit, Option<drag::Tile>)>,
     pub(super) indicators: Vec<(Rect, drag::Indicator)>,
@@ -86,9 +86,11 @@ impl Targets {
                     .is_some_and(|p| !p.popup && p.target == view.target)
             })
         });
-        // Fullscreen is a one-slot layout. An entirely clipped tree,
-        // including one with only popup pixels, cannot cover the shell.
-        self.fullscreen &= !self.tiles.is_empty();
+        // Only the fullscreen tree itself can cover the shell. A visible
+        // pin or popup is not evidence that the underlying root was drawn.
+        self.fullscreen = self
+            .fullscreen
+            .filter(|root| self.tiles.iter().any(|(view, ..)| view.target == *root));
         for layer in layers
             .iter()
             .filter(|l| l.projection.is_some_and(|p| p.popup))
@@ -325,7 +327,7 @@ impl WorkspaceFrame {
     }
 
     pub(in crate::session) fn fullscreen(&self) -> bool {
-        self.targets.fullscreen
+        self.targets.fullscreen.is_some()
     }
 
     pub(in crate::session) fn picker(&self) -> Option<crate::session::cast::Mark> {
@@ -573,7 +575,7 @@ impl State {
                 && target.placement.workspace == plan.workspace
                 && expansion == Some((id, Expansion::Fullscreen))
             {
-                plan.targets.fullscreen = true;
+                plan.targets.fullscreen = Some(target);
             }
             if let (Some(pose), Some(style)) = (pose, style) {
                 let role = if !owner {

@@ -72,6 +72,12 @@ fn extra_bindings_extend_only_the_selected_desktop_shortcuts() {
         cooldown_ms = 250
 
         [[keyboard.extra_bindings]]
+        symbol = "t"
+        modifiers = ["super", "ctrl"]
+        action = "toggle-always-on-top"
+        cooldown_ms = 225
+
+        [[keyboard.extra_bindings]]
         code = 34
         modifiers = ["super", "ctrl"]
         action = "toggle-grid"
@@ -83,6 +89,31 @@ fn extra_bindings_extend_only_the_selected_desktop_shortcuts() {
         action = "toggle-monocle"
         cooldown_ms = 125
     "#;
+    let plain = Modifiers::default();
+    let logo = Modifiers {
+        logo: true,
+        ..plain
+    };
+    let ctrl = Modifiers { ctrl: true, ..logo };
+    let press = |key, modifiers, action, cooldown_ms| keyboard::Binding {
+        key,
+        modifiers,
+        action,
+        trigger: Trigger::Press,
+        cooldown_ms,
+    };
+    let symbol = |name: &str| Key::Symbol(name.into());
+    let extras = [
+        press(symbol("Home"), plain, Action::MoveToPreviousWorkspace, 200),
+        press(Key::Code(107), plain, Action::MoveToNextWorkspace, 0),
+        press(Key::Code(33), plain, Action::ToggleMaximized, 150),
+        press(symbol("comma"), logo, Action::ToggleFullscreen, 0),
+        press(symbol("f"), ctrl, Action::ToggleSimulatedFullscreen, 175),
+        press(symbol("space"), ctrl, Action::ToggleFloating, 250),
+        press(symbol("t"), ctrl, Action::ToggleAlwaysOnTop, 225),
+        press(Key::Code(34), ctrl, Action::ToggleGrid, 100),
+        press(Key::Code(50), ctrl, Action::ToggleMonocle, 125),
+    ];
     let defaults = keyboard::Profile::desktop().bindings.unwrap();
     for (base, expected) in [("", defaults.as_slice()), ("keyboard.bindings=[]", &[][..])] {
         let text = format!("version=1\n{base}\n{extra}");
@@ -90,43 +121,7 @@ fn extra_bindings_extend_only_the_selected_desktop_shortcuts() {
         let bindings = file.keyboard.resolve(true).unwrap().bindings.unwrap();
         let (base, additions) = bindings.split_at(expected.len());
         assert_eq!(base, expected);
-        let [
-            previous,
-            next,
-            maximize,
-            fullscreen,
-            simulated,
-            floating,
-            grid,
-            monocle,
-        ] = additions
-        else {
-            panic!("expected both moves and all toggles after the selected shortcuts");
-        };
-        assert_eq!(previous.action, Action::MoveToPreviousWorkspace);
-        assert_eq!(previous.key, Key::Symbol("Home".into()));
-        assert_eq!(previous.cooldown_ms, 200);
-        assert_eq!(next.action, Action::MoveToNextWorkspace);
-        assert_eq!(next.key, Key::Code(107));
-        assert_eq!(maximize.action, Action::ToggleMaximized);
-        assert_eq!(maximize.key, Key::Code(33));
-        assert_eq!(maximize.trigger, Trigger::Press);
-        assert_eq!(maximize.cooldown_ms, 150);
-        assert_eq!(fullscreen.action, Action::ToggleFullscreen);
-        assert_eq!(fullscreen.key, Key::Symbol("comma".into()));
-        assert!(fullscreen.modifiers.logo);
-        assert_eq!(simulated.action, Action::ToggleSimulatedFullscreen);
-        assert_eq!(simulated.trigger, Trigger::Press);
-        assert_eq!(simulated.cooldown_ms, 175);
-        assert_eq!(floating.action, Action::ToggleFloating);
-        assert_eq!(floating.trigger, Trigger::Press);
-        assert_eq!(floating.cooldown_ms, 250);
-        assert_eq!(grid.action, Action::ToggleGrid);
-        assert_eq!(grid.trigger, Trigger::Press);
-        assert_eq!(grid.cooldown_ms, 100);
-        assert_eq!(monocle.action, Action::ToggleMonocle);
-        assert_eq!(monocle.trigger, Trigger::Press);
-        assert_eq!(monocle.cooldown_ms, 125);
+        assert_eq!(additions, extras);
         parse(text.as_bytes(), Policy::DesktopLogin).unwrap();
     }
 }
@@ -185,6 +180,8 @@ fn extra_bindings_require_desktop_even_when_empty() {
 fn extra_bindings_cannot_shadow_a_chord_in_any_layout() {
     for (base, key) in [
         ("", "symbol='q'\nmodifiers=['super']"),
+        ("", "code=20\nmodifiers=['super']"),
+        ("", "symbol='t'\nmodifiers=['super']"),
         ("", "code=33\nmodifiers=['super']"),
         ("", "code=33\nmodifiers=['super','shift']"),
         ("", "symbol='f'\nmodifiers=['shift','super']"),
@@ -252,6 +249,7 @@ fn native_rejects_desktop_commands_but_keeps_layout_switching() {
         "'toggle-monocle'",
         "'toggle-presentation'",
         "'toggle-floating'",
+        "'toggle-always-on-top'",
         "'toggle-maximized'",
         "'toggle-fullscreen'",
         "'toggle-simulated-fullscreen'",
@@ -282,6 +280,7 @@ fn desktop_press_actions_reject_release_and_repeat() {
         "toggle-monocle",
         "toggle-presentation",
         "toggle-floating",
+        "toggle-always-on-top",
         "toggle-maximized",
         "toggle-fullscreen",
         "toggle-simulated-fullscreen",

@@ -433,14 +433,12 @@ impl Session {
         placement: Placement,
         bounds: Option<Rect>,
     ) -> io::Result<()> {
-        let tile = self
-            .edit_workspaces()?
+        self.edit_workspaces()?
             .scene
             .layout_mut(placement.workspace)
-            .and_then(|layout| layout.placement_mut(placement.window))
-            .ok_or_else(|| invalid("unknown workspace placement"))?;
-        tile.floating = bounds;
-        Ok(())
+            .is_some_and(|layout| layout.set_float_bounds(placement.window, bounds))
+            .then_some(())
+            .ok_or_else(|| invalid("unknown workspace placement"))
     }
 
     pub fn workspace_activate(&mut self, workspace: WorkspaceId) -> io::Result<()> {

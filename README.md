@@ -66,6 +66,12 @@ exact command and tty, then `kill -TERM PID` with its numeric process ID.
   app's limits. Move or resize it, retile it, then float it again on the
   same workspace to restore those bounds. Restore a maximized or
   fullscreen window before toggling floating.
+- **Super + T** (`toggle-always-on-top`) pins the focused window above
+  other windows on this workspace, even over a fullscreen app. Pinning a
+  tile floats it. Drag or resize it as usual. Press **Super + T** again
+  to return to the previous layer, or **Super + Shift + Space** to retile.
+  Unpin before maximizing or entering real fullscreen. A pin stays below
+  shell overlays and the lock screen and does not follow other shared copies.
 - **Super + Shift + M** (`toggle-monocle`) shows one tiled window at a
   time. Panels and floating windows stay in place. With a tile focused,
   **Super + Left / Right** cycles through the mapped tiles and wraps at
@@ -150,7 +156,7 @@ With [Home Manager](#optional-wayland-login), set
 `wayland.windowManager.yambaru.settings.keyboard.extra_bindings` to a list
 of the same entries. Only the desktop accepts `extra_bindings`, even an
 empty list. The move actions, `toggle-grid`, `toggle-monocle`,
-`toggle-floating`, `toggle-maximized`, `toggle-fullscreen`,
+`toggle-floating`, `toggle-always-on-top`, `toggle-maximized`, `toggle-fullscreen`,
 `toggle-simulated-fullscreen`, `minimize` and `restore-minimized` are
 also desktop-only. They run on press, not on release or repeat.
 
@@ -740,7 +746,8 @@ config directory. The custom module runs `yam waybar`, which reads the
 
 Leave out `interval`: the command emits changes without polling. It shows
 the keyboard output's one-based workspace number and layout, with placement
-count, minimized count, urgency and tags in the tooltip when available.
+count, minimized and always-on-top counts, urgency and tags in the tooltip
+when available.
 With default bindings,
 **Super + Space** switches layouts, **Super + G** toggles grid, and
 **Super + Page Up / Page Down** switches workspaces. To pin a connector,

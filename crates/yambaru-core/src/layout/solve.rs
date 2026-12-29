@@ -427,6 +427,7 @@ impl Layout {
                     clip: Some(rect),
                 });
             }
+            self.project_pins(plan, limits, edit)?;
             return Ok(projection);
         }
         let Some(work) = work else {
@@ -481,13 +482,10 @@ impl Layout {
         for (&window, tile) in &self.tiles {
             let p = &tile.placement;
             if let Some(request) = p.floating
+                && tile.pinned_from.is_none()
                 && let Some(limits) = limits(window, p)
             {
-                let request = match edit {
-                    Edit::Float { window: id, offset } if window == id => offset,
-                    _ => request,
-                };
-                let slot = floating(window, request, limits, work)?;
+                let slot = floating(window, request, limits, work, edit)?;
                 if Some(window) == self.raised {
                     raised = Some(slot);
                 } else {
@@ -496,7 +494,28 @@ impl Layout {
             }
         }
         plan.slots.extend(raised);
+        self.project_pins(plan, limits, edit)?;
         Ok(projection)
+    }
+
+    fn project_pins(
+        &self,
+        plan: &mut Plan,
+        limits: impl Fn(WindowId, &super::Placement) -> Option<Limits>,
+        edit: Edit,
+    ) -> Result<(), CoordinateOverflow> {
+        let Some(work) = plan.work else {
+            return Ok(());
+        };
+        for &window in &self.pins {
+            let placement = &self.tiles[&window].placement;
+            if let Some(limits) = limits(window, placement) {
+                let request = placement.floating.expect("pin has floating bounds");
+                plan.slots
+                    .push(floating(window, request, limits, work, edit)?);
+            }
+        }
+        Ok(())
     }
 
     fn viewport(
@@ -701,7 +720,12 @@ fn floating(
     request: Rect,
     limits: Limits,
     work: Rect,
+    edit: Edit,
 ) -> Result<Slot, CoordinateOverflow> {
+    let request = match edit {
+        Edit::Float { window: id, offset } if window == id => offset,
+        _ => request,
+    };
     let size = limits.constrain(request.size.width(), request.size.height());
     // Leave a reachable 32-unit title-bar handle, reduced for tiny windows or
     // outputs. Preserve the requested offset for a later, larger work area.

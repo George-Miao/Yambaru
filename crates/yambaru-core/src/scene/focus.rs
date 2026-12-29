@@ -42,11 +42,14 @@ impl Scene {
             return false;
         };
         let resident = Placement { window, workspace };
+        let current = |p| {
+            self.desktop
+                .joined(p)
+                .is_some_and(|join| join <= state.last_join)
+        };
         resident != placement
-            && self
-                .desktop
-                .joined(resident)
-                .is_some_and(|joined| joined <= state.last_join)
+            && !(state.layout.always_on_top(placement.window) && current(placement))
+            && current(resident)
             && self.desktop.allows(resident)
     }
 

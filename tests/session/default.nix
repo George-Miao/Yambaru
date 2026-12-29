@@ -343,6 +343,30 @@ let
     action = "toggle-floating";
     cooldown_ms = 250;
   };
+  alwaysOnTop = {
+    symbol = "t";
+    modifiers = [
+      "super"
+      "ctrl"
+    ];
+    action = "toggle-always-on-top";
+    cooldown_ms = 225;
+  };
+  topKey =
+    key: modifiers:
+    file {
+      keyboard.extra_bindings = [
+        (
+          key
+          // {
+            inherit modifiers;
+            action = "toggle-always-on-top";
+          }
+        )
+      ];
+    };
+  topCode = topKey { code = 20; };
+  topSymbol = topKey { symbol = "t"; };
   grid = {
     code = 34;
     modifiers = [
@@ -415,6 +439,7 @@ let
     fullscreen
     simulated
     floating
+    alwaysOnTop
     grid
     monocle
     minimize
@@ -784,6 +809,8 @@ in
         && rejected { keyboard.extra_bindings = [ (monocle // { inherit trigger; }) ]; }
         && rejected { keyboard.bindings = [ (simulated // { inherit trigger; }) ]; }
         && rejected { keyboard.extra_bindings = [ (simulated // { inherit trigger; }) ]; }
+        && rejected { keyboard.bindings = [ (alwaysOnTop // { inherit trigger; }) ]; }
+        && rejected { keyboard.extra_bindings = [ (alwaysOnTop // { inherit trigger; }) ]; }
       )
       [
         "release"
@@ -892,6 +919,7 @@ in
           {"symbol": "comma", "modifiers": ["super"], "action": "toggle-fullscreen", "trigger": "press"},
           {"symbol": "f", "modifiers": ["super", "ctrl"], "action": "toggle-simulated-fullscreen", "cooldown_ms": 175},
           {"symbol": "space", "modifiers": ["super", "ctrl"], "action": "toggle-floating", "cooldown_ms": 250},
+          {"symbol": "t", "modifiers": ["super", "ctrl"], "action": "toggle-always-on-top", "cooldown_ms": 225},
           {"code": 34, "modifiers": ["super", "ctrl"], "action": "toggle-grid", "cooldown_ms": 100},
           {"code": 50, "modifiers": ["super", "ctrl"], "action": "toggle-monocle", "cooldown_ms": 125},
           {"code": 49, "modifiers": ["super", "ctrl"], "action": "minimize", "cooldown_ms": 150},
@@ -991,6 +1019,8 @@ in
           ("${file { keyboard.extra_bindings = [ simulated ]; }}", "${
             file { keyboard.extra_bindings = [ shiftedF ]; }
           }"),
+          ("${topSymbol alwaysOnTop.modifiers}", "${topSymbol [ "super" ]}"),
+          ("${topCode alwaysOnTop.modifiers}", "${topCode [ "super" ]}"),
           ("${commaKey fullscreen "gb"}", "${commaKey fullscreen "fr"}"),
           ("${commaKey shiftedComma "gb"}", "${commaKey shiftedComma "fr"}"),
           ("${spaceKey "ctrl"}", "${spaceKey "shift"}"),

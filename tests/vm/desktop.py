@@ -372,6 +372,8 @@ def window_states(pair, keyboard, epoch, owner):
         ((e.KEY_F,), "fullscreen", "Super+F fullscreen over maximize"),
         ((e.KEY_F,), "maximized", "Super+F restored maximize"),
         ((e.KEY_M,), "tiled", "Super+M restored tile"),
+        ((e.KEY_T,), "pinned", "Super+T pinned a tile above its workspace"),
+        ((e.KEY_T,), "tiled", "Super+T restored the pinned column"),
         (toggle_float, "floating", "Super+Shift+Space floated"),
         (simulate, "simulated-float", "Super+Shift+F kept fullscreen inside a float"),
         ((e.KEY_F,), "fullscreen", "Super+F fullscreen over float"),
@@ -392,30 +394,35 @@ def window_states(pair, keyboard, epoch, owner):
         # Only real expansion and monocle remove the other tile.
         single = state in ("maximized", "fullscreen", "monocle")
         width = head["width"] if single else head["width"] // 2
-        floating = state in ("floating", "simulated-float")
+        floating = state in ("floating", "simulated-float", "pinned")
         height = head["height"] * 3 // 4 if floating else head["height"]
         assert (commit["width"], commit["height"]) == (width, height), (state, commit)
         shown = idle_head(head["presented_frame"], focused=True)
         assert shown["generation"] == head["generation"] and shown["workspace"] == head["workspace"]
         current, _, spaces, controller = inventory(shown)
         assert current == epoch and controller == owner
-        other, = [p for space in spaces for p in space["placements"] if p["window"] != owner]
+        placements = [p for space in spaces for p in space["placements"]]
+        other, = [p for p in placements if p["window"] != owner]
         assert other["displayed"] == (not single)
+        pinned = [p["window"] for p in placements if p.get("always_on_top")]
+        assert pinned == ([owner] if state == "pinned" else [])
 
         if state == "floating":
             _, colors = capture(keyboard, e.KEY_LEFTCTRL, (width, height))
             assert colors == ((0, 0), (0, 0), (0, 0)), colors
             print("desktop: focused screenshot matched the floating client")
         if state == "fullscreen":
-            # Neither press may leave fullscreen or change the restore target.
+            # None may leave fullscreen or change its restore target.
             chord(keyboard, e.KEY_M)
             chord(keyboard, *toggle_float)
+            chord(keyboard, e.KEY_T)
         for down in (True, False):
             key(keyboard, e.KEY_A, down)
             pair.wait("key", client="B", key=e.KEY_A, pressed=down)
         pair.sync()
         assert not pair.all("keyboard_leave")
-        assert not any(ev["key"] in (e.KEY_M, e.KEY_F, e.KEY_SPACE, e.KEY_P) for ev in pair.all("key"))
+        assert not any(ev["key"] in (e.KEY_M, e.KEY_F, e.KEY_SPACE, e.KEY_P, e.KEY_T)
+                       for ev in pair.all("key"))
         for event in pair.all("commit"):
             if event["client"] == "A":
                 assert not event["maximized"] and not event["fullscreen"]

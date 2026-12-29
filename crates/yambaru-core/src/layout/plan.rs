@@ -44,7 +44,7 @@ pub struct Plan {
     /// output.
     pub work: Option<Rect>,
 
-    /// Back to front. Only the expanded window participates during expansion.
+    /// Back to front. An expansion replaces all but the pinned floats.
     pub slots: Vec<Slot>,
 }
 

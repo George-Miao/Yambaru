@@ -16,8 +16,9 @@ use yambaru_color::Kind;
 use yambaru_render::Renderer;
 use yambaru_render::effects::Program;
 
-use super::{Client, Session, TestInput, attach, export, sync, wait, workspace};
+use super::{Client, Session, TestInput, attach, export, pixel, sync, wait, workspace};
 use crate::GraphicsConfig;
+use crate::keyboard::Profile;
 
 #[derive(Default)]
 pub(super) struct Locker {
@@ -137,6 +138,52 @@ fn frame_pixels(bytes: &[u8]) -> &[[u8; 4]] {
 fn black(session: &Session) {
     let (_, bytes) = session.resolved(0, Kind::Sdr).unwrap();
     assert!(frame_pixels(bytes).iter().all(|p| *p == [0, 0, 0, 255]));
+}
+
+#[test]
+#[ignore = "requires isolated Lavapipe"]
+fn pin_survives_another_clients_fullscreen_but_never_the_lock_cover() {
+    workspace::render_desktop(async |session| {
+        session.install_keyboard(Profile::desktop().prepare().unwrap());
+        workspace::unshaded(session);
+        session.input(TestInput::Motion(580., 410., 1));
+        let mut white = tempfile::tempfile().unwrap();
+        white.write_all(&[255; 16384]).unwrap();
+        let _pin = attach(session, &white);
+        workspace::settle(session).await;
+        for (i, code) in [125, 20, 20, 125].into_iter().enumerate() {
+            session.input(TestInput::Key(code, i < 2, 10 + i as u32));
+        }
+        workspace::settle(session).await;
+
+        let mut gray = tempfile::tempfile().unwrap();
+        gray.write_all(&[173; 16384]).unwrap();
+        let (conn, _queue, app, _root) = attach(session, &gray);
+        workspace::settle(session).await;
+        app.toplevel.as_ref().unwrap().set_fullscreen(None);
+        conn.flush().unwrap();
+        let full = wait(session, 0).await;
+        // The retained fullscreen square spans x=80..560. The centered
+        // 64x64 pin must occlude it without hiding either side.
+        for (x, expected) in [(160, 173), (320, 255), (480, 173)] {
+            let [b, g, r, a] = pixel(session, 0, x, 240);
+            assert_eq!([g, r, a], [b, b, 255]);
+            assert!(b.abs_diff(expected) <= 1, "x={x}: {b} vs {expected}");
+        }
+        assert!(session.flip(full, session.state.started.elapsed(), full.frame));
+
+        assert!(session.request_lock());
+        let rejected = wait(session, 0).await;
+        black(session);
+        assert!(session.fail(rejected));
+        assert!(!session.lock_covered());
+        blocked(session);
+        let retry = wait(session, 0).await;
+        black(session);
+        assert!(session.flip(retry, session.state.started.elapsed(), retry.frame));
+        assert!(session.lock_covered());
+        blocked(session);
+    });
 }
 
 #[test]

@@ -98,7 +98,7 @@ pub(super) async fn settle(session: &mut Session) {
 
 // A proposed owner is still inactive before the flip. Compare the actual
 // client buffer independently of focus and preview dimming on each head.
-fn unshaded(session: &mut Session) {
+pub(super) fn unshaded(session: &mut Session) {
     session
         .set_workspace_scene(SceneProfile {
             timing: Timing::REDUCED,

@@ -669,6 +669,43 @@ fn eligible_source_rejoining_the_same_reference_does_not_revive_a_grab() {
 }
 
 #[test]
+fn a_pin_can_move_across_an_expansion_without_making_the_expansion_draggable() {
+    let (mut scene, a, b, w) = setup();
+    let resident = scene.desktop_mut().open(a.space).unwrap();
+    let layout = scene.layout_mut(a.space).unwrap();
+    assert!(layout.toggle_always_on_top(w, a.head.area, Size::new(150, 150).unwrap()));
+    assert!(layout.expand(Some((resident, Expansion::Fullscreen))));
+    solve(&mut scene, a, b);
+    let head = a.stamp(&scene);
+    let full = a.tile(&scene, resident);
+    let release = sample(&head, Hit::Window(&full), -170., 5);
+    let id = grab(&mut scene, resident);
+    assert!(Drag::begin(&scene, id, Kind::Move, release).is_none());
+    scene.control_mut().end_grab(id);
+    let mut drag = start(&mut scene, a, w, Kind::Move);
+    let preview = drag.update(&scene, release).unwrap();
+    assert!(preview.valid);
+    assert_eq!(preview.ghost, Some(rect(-245, -25, 150, 150)));
+    assert_eq!(
+        drag.finish(&mut scene, release),
+        Some(Action::Moved(a.placement(w)))
+    );
+    let id = scene.control().grab().unwrap();
+    scene.control_mut().end_grab(id);
+    solve(&mut scene, a, b);
+    assert_eq!(a.view(&scene, w).slot, preview.ghost.unwrap());
+    assert_eq!(a.view(&scene, resident).slot, a.head.area);
+
+    let mut drag = start(&mut scene, a, w, Kind::Move);
+    let stale = sample(&head, Hit::Window(&full), -410., 12);
+    assert!(drag.update(&scene, stale).unwrap().valid);
+    scene.layout_mut(a.space).unwrap().expand(None);
+    assert!(!drag.current(&scene));
+    assert_eq!(drag.finish(&mut scene, stale), None);
+    assert_eq!(a.view(&scene, w).slot, preview.ghost.unwrap());
+}
+
+#[test]
 fn expanding_a_resident_cancels_a_move_but_still_allows_sharing() {
     let (mut scene, a, b, w) = setup();
     let resident = scene.desktop_mut().open(b.space).unwrap();
@@ -730,12 +767,12 @@ fn resize_feedback_is_constrained_and_mutates_only_on_release() {
     let (mut scene, a, b, w) = setup();
     let geometry = rect(0, 0, 150, 120);
     let limits = Limits::new(Size::new(90, 80).unwrap(), Size::new(200, 170).unwrap()).unwrap();
-    scene
-        .layout_mut(a.space)
-        .unwrap()
-        .placement_mut(w)
-        .unwrap()
-        .floating = Some(rect(60, 40, 150, 120));
+    assert!(
+        scene
+            .layout_mut(a.space)
+            .unwrap()
+            .set_float_bounds(w, Some(rect(60, 40, 150, 120)))
+    );
     let solve_float = |scene: &mut Scene| {
         scene
             .solve(

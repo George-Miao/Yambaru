@@ -489,7 +489,7 @@ impl State {
         }
     }
 
-    fn toggle_floating(&mut self) {
+    fn toggle_layer(&mut self, shortcut: Shortcut) {
         let Some(target) = self.shortcut_target() else {
             return;
         };
@@ -501,12 +501,17 @@ impl State {
             .find(|(id, _)| *id == target.output)
             .expect("presented output");
         let size = lab.clients[&lab.members[&window]].committed_size();
-        if lab
-            .scene
-            .layout_mut(workspace)
-            .expect("owner workspace")
-            .toggle_floating(window, head.area, size)
-        {
+        let layout = lab.scene.layout_mut(workspace).expect("owner workspace");
+        let changed = match shortcut {
+            Shortcut::ToggleFloating => layout.toggle_floating(window, head.area, size),
+            Shortcut::ToggleAlwaysOnTop => layout.toggle_always_on_top(window, head.area, size),
+            _ => unreachable!(),
+        };
+        if changed {
+            if lab.scene.covered(target.placement) {
+                // A returned pin may now be behind the fullscreen resident.
+                self.schedule_workspace_focus(workspace);
+            }
             self.navigation_changed();
         }
     }
@@ -641,7 +646,9 @@ impl State {
                     self.dirty = true;
                 }
             }
-            Shortcut::ToggleFloating => self.toggle_floating(),
+            action @ (Shortcut::ToggleFloating | Shortcut::ToggleAlwaysOnTop) => {
+                self.toggle_layer(action)
+            }
             Shortcut::ToggleMaximized => self.toggle_expansion(Expansion::Maximized),
             Shortcut::ToggleFullscreen => self.toggle_expansion(Expansion::Fullscreen),
             Shortcut::ToggleSimulatedFullscreen => self.toggle_simulated_fullscreen(),

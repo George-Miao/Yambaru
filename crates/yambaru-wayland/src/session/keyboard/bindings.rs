@@ -36,6 +36,7 @@ impl Action {
             Self::MoveToPreviousWorkspace
                 | Self::MoveToNextWorkspace
                 | Self::ToggleFloating
+                | Self::ToggleAlwaysOnTop
                 | Self::ToggleMaximized
                 | Self::ToggleFullscreen
                 | Self::ToggleSimulatedFullscreen

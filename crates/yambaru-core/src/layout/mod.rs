@@ -116,7 +116,13 @@ pub struct Placement {
 
     /// Remember the requested offset from the work area's top left, not its
     /// clamped projection on a particular monitor. None restores the tile.
-    pub floating: Option<Rect>,
+    floating: Option<Rect>,
+}
+
+impl Placement {
+    pub fn float_bounds(&self) -> Option<Rect> {
+        self.floating
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -140,12 +146,19 @@ impl Default for Preset {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+enum UnderPin {
+    Tile,
+    Float,
+}
+
 #[derive(Debug)]
 struct Tile {
     placement: Placement,
     // Work-relative request while tiled. Removing the placement retires it.
     last_float: Option<Rect>,
     preset: Preset,
+    pinned_from: Option<UnderPin>,
     simulated_fullscreen: bool,
 }
 
@@ -267,6 +280,8 @@ pub struct Layout {
     before_grid: Mode,
     before_monocle: Mode,
     raised: Option<WindowId>,
+    // Back to front, independent of which ordinary float was last raised.
+    pins: Vec<WindowId>,
     expansion: Option<(WindowId, Expansion)>,
 }
 
@@ -288,6 +303,7 @@ impl Default for Layout {
             before_grid: Mode::Scroll,
             before_monocle: Mode::Scroll,
             raised: None,
+            pins: Vec::new(),
             expansion: None,
         }
     }
@@ -351,6 +367,7 @@ impl Layout {
             },
             last_float: None,
             preset,
+            pinned_from: None,
             simulated_fullscreen: false,
         });
         let index = self
@@ -395,8 +412,11 @@ impl Layout {
     }
 
     pub fn remove(&mut self, id: WindowId) -> bool {
-        if self.tiles.remove(&id).is_none() {
+        let Some(tile) = self.tiles.remove(&id) else {
             return false;
+        };
+        if tile.pinned_from.is_some() {
+            self.pins.retain(|&pin| pin != id);
         }
         let index = self.strip.detach(id);
         if self.strip.columns.is_empty() {
@@ -440,6 +460,13 @@ impl Layout {
         let Some(tile) = self.tiles.get(&id).filter(|t| t.placement.visible) else {
             return false;
         };
+        if tile.pinned_from.is_some() {
+            if self.pins.last() != Some(&id) {
+                let index = self.pins.iter().position(|&pin| pin == id).unwrap();
+                self.pins[index..].rotate_left(1);
+            }
+            return true;
+        }
         if tile.placement.floating.is_some() {
             self.raised = Some(id);
             return true;
@@ -468,24 +495,109 @@ impl Layout {
         self.reserved.apply(output).ok()?
     }
 
+    pub fn always_on_top(&self, id: WindowId) -> bool {
+        self.tiles
+            .get(&id)
+            .is_some_and(|tile| tile.pinned_from.is_some())
+    }
+
+    /// Validate the layer on a drag receipt, including an expanded window
+    /// serving as the background for a pin. No geometry solve is needed.
+    pub(crate) fn layer(&self, id: WindowId) -> Option<Layer> {
+        let tile = self.tiles.get(&id).filter(|t| t.placement.visible)?;
+        if tile.pinned_from.is_some() {
+            return Some(Layer::Float);
+        }
+        if let Some((resident, kind)) = self.expansion
+            && self.tiles[&resident].placement.visible
+        {
+            return (resident == id).then_some(match kind {
+                Expansion::Maximized => Layer::Maximized,
+                Expansion::Fullscreen => Layer::Fullscreen,
+            });
+        }
+        Some(if tile.placement.floating.is_some() {
+            Layer::Float
+        } else {
+            Layer::Tile
+        })
+    }
+
+    /// Pins can leave their layer even while a different window is
+    /// fullscreen. Returning to an ordinary layer may then hide this window.
+    fn can_change_layer(&self, id: WindowId) -> bool {
+        matches!(self.layer(id), Some(Layer::Tile | Layer::Float))
+    }
+
+    fn unpin(&mut self, id: WindowId) {
+        if self
+            .tiles
+            .get_mut(&id)
+            .unwrap()
+            .pinned_from
+            .take()
+            .is_some()
+        {
+            self.pins.retain(|&pin| pin != id);
+        }
+    }
+
+    /// Pin the existing float or lift this tile without detaching it.
+    /// Preserve the original layer across resizes, suppression and reload.
+    pub fn toggle_always_on_top(&mut self, id: WindowId, output: Rect, committed: Size) -> bool {
+        if !self.can_change_layer(id) {
+            return false;
+        }
+        let tile = &self.tiles[&id];
+        match tile.pinned_from {
+            Some(UnderPin::Tile) => return self.toggle_floating(id, output, committed),
+            Some(UnderPin::Float) => {
+                self.unpin(id);
+                return self.focus(id);
+            }
+            None => {}
+        }
+        let origin = if tile.placement.floating.is_some() {
+            UnderPin::Float
+        } else if self.toggle_floating(id, output, committed) {
+            UnderPin::Tile
+        } else {
+            return false;
+        };
+        if self.raised == Some(id) {
+            self.raised = None;
+        }
+        self.tiles.get_mut(&id).unwrap().pinned_from = Some(origin);
+        self.pins.push(id);
+        true
+    }
+
+    /// An explicit return to tiling also leaves the pinned layer.
+    pub fn set_float_bounds(&mut self, id: WindowId, bounds: Option<Rect>) -> bool {
+        let Some(tile) = self.tiles.get_mut(&id) else {
+            return false;
+        };
+        tile.placement.floating = bounds;
+        if bounds.is_none() {
+            self.unpin(id);
+        }
+        true
+    }
+
     /// Toggle the focused placement without removing it from any tiled
     /// order. The first float leaves room around the committed client size.
     /// Later toggles restore the request, not a particular display's clip.
     pub fn toggle_floating(&mut self, id: WindowId, output: Rect, committed: Size) -> bool {
-        if self
-            .expansion
-            .is_some_and(|(w, _)| self.tiles[&w].placement.visible)
-        {
+        if !self.can_change_layer(id) {
             return false;
         }
         let Some(work) = self.work(output) else {
             return false;
         };
-        let Some(tile) = self.tiles.get_mut(&id).filter(|t| t.placement.visible) else {
-            return false;
-        };
+        let tile = self.tiles.get_mut(&id).unwrap();
         if let Some(rect) = tile.placement.floating.take() {
             tile.last_float = Some(rect);
+            self.unpin(id);
         } else {
             let rect = tile.last_float.take().unwrap_or_else(|| {
                 let cap = Ratio::new(3, 4).unwrap();
@@ -563,6 +675,9 @@ impl Layout {
             let Some(tile) = self.tiles.get_mut(&window) else {
                 return false;
             };
+            if tile.pinned_from.is_some() {
+                return false;
+            }
             tile.simulated_fullscreen = false;
         }
         self.expansion = request;

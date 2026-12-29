@@ -299,6 +299,64 @@ fn floating_preserves_both_layouts_and_restores_the_last_unclipped_request() {
 }
 
 #[test]
+fn pins_keep_their_own_stack_and_restore_their_underlying_layers() {
+    let mut state = layout(&[A, B, C, D]);
+    let output = rect(-300, 10, 800, 600);
+    state.reserved.top = 40;
+    let size = Size::new(400, 420).unwrap();
+    let bounds = rect(10, 20, 180, 160);
+    assert!(state.set_float_bounds(A, Some(bounds)));
+    assert!(state.toggle_floating(C, output, size));
+    assert!(state.toggle_always_on_top(A, output, size));
+    assert!(state.toggle_always_on_top(B, output, size));
+    state.focus(C);
+    let plan = state.solve(output).unwrap();
+    assert_eq!(order(&plan), [D, C, A, B]);
+    assert_eq!(slot(&plan, A).rect, rect(-290, 70, 180, 160));
+    assert_eq!(slot(&plan, B).rect, rect(-100, 120, 400, 420));
+    state.focus(A);
+    assert_eq!(order(&state.solve(output).unwrap()), [D, C, B, A]);
+
+    for kind in [Expansion::Maximized, Expansion::Fullscreen] {
+        assert!(state.expand(Some((D, kind))));
+        assert!(!state.expand(Some((B, kind))));
+        assert!(!state.toggle_always_on_top(D, output, size));
+        let expanded = state.solve(output).unwrap();
+        assert_eq!(order(&expanded), [D, B, A]);
+        assert_eq!(slot(&expanded, A), slot(&plan, A));
+        let b = slot(&expanded, B);
+        assert_eq!(b, slot(&plan, B));
+        let resize = state.begin_resize(output, b, b.rect.origin).unwrap();
+        assert_eq!(
+            state
+                .preview_resize(resize, Point { x: 0, y: 180 })
+                .unwrap()
+                .rect,
+            rect(0, 180, 300, 360)
+        );
+        assert_eq!(state.expansion(), Some((D, kind)));
+    }
+    state.placement_mut(A).unwrap().visible = false;
+    assert_eq!(order(&state.solve(output).unwrap()), [D, B]);
+    state.placement_mut(A).unwrap().visible = true;
+    assert!(state.toggle_always_on_top(B, output, size));
+    assert_eq!(order(&state.solve(output).unwrap()), [D, A]);
+    assert!(state.toggle_always_on_top(A, output, size));
+    state.expand(None);
+    assert_eq!(order(&state.solve(output).unwrap()), [B, D, C, A]);
+    assert_eq!(state.placement(A).unwrap().float_bounds(), Some(bounds));
+    assert_eq!(state.placement(B).unwrap().float_bounds(), None);
+    assert!(state.toggle_always_on_top(A, output, size));
+    assert!(state.toggle_floating(A, output, size));
+    assert!(!state.always_on_top(A));
+    assert_eq!(state.placement(A).unwrap().float_bounds(), None);
+    assert!(state.toggle_always_on_top(A, output, size));
+    assert_eq!(state.placement(A).unwrap().float_bounds(), Some(bounds));
+    assert!(state.set_float_bounds(A, None));
+    assert!(!state.always_on_top(A));
+}
+
+#[test]
 fn floating_respects_constraints_visibility_and_the_available_work_area() {
     let mut state = layout(&[A, B]);
     let output = rect(5, 30, 401, 201);

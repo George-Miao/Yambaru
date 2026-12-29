@@ -102,7 +102,13 @@ impl Drag {
             return None;
         }
         let source = match sample.hit {
-            Hit::Window(tile) if tile.owner() && tile.covers(sample, point) => Some(*tile),
+            Hit::Window(tile)
+                if matches!(tile.slot.layer, Layer::Tile | Layer::Float)
+                    && tile.owner()
+                    && tile.covers(sample, point) =>
+            {
+                Some(*tile)
+            }
             Hit::Background if kind == Kind::Pan => None,
             _ => return None,
         };

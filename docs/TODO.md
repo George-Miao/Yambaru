@@ -4,7 +4,7 @@ Use the [delivery map](#delivery-map) to find a stage. Each checklist has expand
 
 See [AGENTS.md](../AGENTS.md) for ownership and review, and the README for the [target demo](../README.md#target-demo), [runtime contracts](../README.md#architecture) and [test fixtures](../README.md#test-pipeline).
 
-**In progress: S08.2.** Keep a chosen window above its workspace, including over fullscreen, without letting it cover privileged shell controls or the lock screen. Gate B remains open for physical qualification.
+**In progress: S08.2.** Let a window follow workspace changes on one display without moving its home, duplicating a shared copy or keeping an empty workspace alive. Gate B remains open for physical qualification.
 
 ## Delivery map
 
@@ -452,7 +452,9 @@ The picker waits for its prompt to appear and keeps input away from apps until t
 
 `yambaru-session` checked the generated shortcuts. `yambaru-desktop-vm` restored the same foot window after a rejected keymap replacement, replug and VT return. The replacement succeeded after restore. Both that guest and `yambaru-navigation-vm` checked the cancelled and successful swipe against the current workspace generation and switch count. `yambaru-session-vm` also passed.
 
-**S08.2** [Super+Shift+F](../README.md#desktop-quickstart) keeps an app fullscreen inside its tile or float. Headless clients checked repeated fullscreen requests, maximize, exit, input to a neighbor and unchanged panel pixels and clicks. Switching control to a shared copy did not carry the fullscreen state across displays. `yambaru-session` checked key conflicts. `yambaru-desktop-vm` matched presented client frames to the original tile and floating bounds, including a return from actual fullscreen. Sticky windows, always-on-top and scratchpads remain open.
+**S08.2** [Super+Shift+F](../README.md#desktop-quickstart) keeps an app fullscreen inside its tile or float. Headless clients checked repeated fullscreen requests, maximize, exit, input to a neighbor and unchanged panel pixels and clicks. Switching control to a shared copy did not carry the fullscreen state across displays. `yambaru-session` checked key conflicts. `yambaru-desktop-vm` matched presented client frames to the original tile and floating bounds, including a return from actual fullscreen.
+
+**S08.2** [Super+T](../README.md#desktop-quickstart) pins a tile or float above ordinary and fullscreen windows on its workspace. Tests covered pin order, dragging over fullscreen, resizing, minimizing, rejoining a shared view and restoring keyboard focus when unpinning. Pixman showed the shell overlay above the pin. Vulkan showed the pin above fullscreen, then black lock covers and blocked exports even after a rejected flip. `yambaru-session` checked shortcuts, `yambaru-desktop-vm` matched the reported pin to the presented size and restored column, and `yambaru-lock-vm` restored input after manual and idle lock. Sticky windows and scratchpads remain open.
 
 ## S09
 

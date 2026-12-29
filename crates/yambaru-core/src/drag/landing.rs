@@ -51,7 +51,17 @@ impl Landing {
                 guide = item.bounds.intersection(head.head.area);
                 None
             }
-            Hit::Window(tile) if tile.covers(sample, point) => Some(*tile),
+            // An expansion is never a drop target for another tile.
+            // Its displayed pixels can back a local pinned move.
+            Hit::Window(tile)
+                if tile.covers(sample, point)
+                    && (matches!(tile.slot.layer, Layer::Float | Layer::Tile)
+                        || (source.pinned
+                            && kind == Kind::Move
+                            && origin.workspace == space.id)) =>
+            {
+                Some(*tile)
+            }
             Hit::Background
                 if head.work.contains(point)
                     && (space.empty
@@ -93,7 +103,7 @@ impl Landing {
                 scene
                     .layout(space.id)?
                     .placement(window)?
-                    .floating
+                    .float_bounds()
                     .is_some()
             } else {
                 source.slot.layer == Layer::Float
@@ -161,10 +171,10 @@ impl Landing {
                 layout.reveal(window, delta);
             }
             Change::Float(rect) => {
-                layout
-                    .placement_mut(window)
-                    .expect("materialized placement")
-                    .floating = Some(rect);
+                assert!(
+                    layout.set_float_bounds(window, Some(rect)),
+                    "materialized placement"
+                );
             }
             Change::Home => layout.reveal(window, 0),
             Change::Share { .. } => unreachable!(),
