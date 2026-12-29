@@ -728,6 +728,9 @@ fn split_arrows_wait_for_the_rotated_tiles_not_just_the_first_flip() {
         assert!(session.flip(turn, session.state.started.elapsed(), turn.frame));
         assert_eq!(session.workspace_scene_active(0), Some(true));
         layout_shortcut(session, 103, 30);
+        // Focus round trips can admit a second frame at the old pose on
+        // a slow device. Retire it before requesting the final sample.
+        settle(session).await;
         first.focus(session, false);
         second.focus(session, true);
         session.workspace_time(Duration::from_millis(200)).unwrap();
