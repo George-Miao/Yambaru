@@ -41,7 +41,7 @@ fn order(plan: &Plan) -> Vec<WindowId> {
 fn shared_placement_keeps_independent_widths_and_common_pixel_edges() {
     let mut first = layout(&[A, B]);
     let mut second = layout(&[C, A]);
-    second.mode = Mode::Master;
+    second.set_mode(Mode::Master);
     let output = rect(-500, 3, 1001, 701);
     let before = first.solve(output).unwrap();
     assert_eq!(slot(&before, A).rect, rect(-500, 3, 500, 701));
@@ -105,7 +105,7 @@ fn switching_keeps_orders_groups_and_anchor_by_surviving_identity() {
     state.pan(-55);
     let before = state.solve(output).unwrap();
     assert_eq!(slot(&before, B).rect.origin.x, 155);
-    state.mode = Mode::Master;
+    state.set_mode(Mode::Master);
     state.masters = NonZeroUsize::new(2).unwrap();
     state.ratio = Ratio::new(3, 5).unwrap();
     state.swap_groups(A, C);
@@ -116,20 +116,64 @@ fn switching_keeps_orders_groups_and_anchor_by_surviving_identity() {
     assert_eq!(order(&master), [C, D, B, A]);
     assert_eq!(slot(&master, C).rect, rect(0, 0, 300, 300));
     assert_eq!(slot(&master, B).rect, rect(300, 0, 200, 300));
-    state.mode = Mode::Scroll;
+    state.set_mode(Mode::Scroll);
     let restored = state.solve(output).unwrap();
     assert_eq!(order(&restored), [A, B, C, D]);
     assert_eq!(slot(&restored, B), slot(&before, B));
     assert_eq!(slot(&restored, C), slot(&before, C));
-    state.mode = Mode::Master;
+    state.set_mode(Mode::Master);
     assert_eq!(state.solve(output).unwrap(), master);
     state.remove(B);
-    state.mode = Mode::Scroll;
+    state.set_mode(Mode::Scroll);
     let after = state.solve(output).unwrap();
     assert_eq!(order(&after), [A, C, D]);
     assert_eq!(slot(&after, C).rect, rect(155, 0, 400, 600));
     assert!(!state.place(C, at(B, Direction::Down)));
     assert_eq!(state.solve(output).unwrap(), after);
+}
+
+#[test]
+fn monocle_preserves_the_grid_and_its_master_return_path() {
+    let mut state = layout(&[A, B, C, D]);
+    let output = rect(-10, 5, 600, 420);
+    state.reserved.top = 20;
+    state.gaps.outer = 9;
+    state.gaps.single = Some(4);
+    state.set_mode(Mode::Master);
+    state.swap_groups(A, B);
+    state.focus(A);
+    let master = state.solve(output).unwrap();
+    state.toggle_mode(Mode::Grid);
+    state.swap_groups(B, C);
+    state.focus(C);
+    let grid = state.solve(output).unwrap();
+
+    state.toggle_mode(Mode::Monocle);
+    state.swap_groups(A, D);
+    let stack = state.solve(output).unwrap();
+    assert_eq!(order(&stack), [D, B, C, A]);
+    assert_eq!(slot(&stack, C).clip, Some(rect(-6, 29, 592, 392)));
+    assert_eq!(stack.target_at(Point { x: 4, y: 96 }).unwrap().window, C);
+    assert_eq!(stack.neighbor(C, Direction::Left), Some(B));
+    assert_eq!(stack.neighbor(C, Direction::Right), Some(A));
+    assert_eq!(stack.neighbor(C, Direction::Down), None);
+    state.focus(A);
+    state.toggle_mode(Mode::Monocle);
+    assert_eq!(state.solve(output).unwrap(), grid);
+    state.toggle_mode(Mode::Grid);
+    assert_eq!(state.solve(output).unwrap(), master);
+
+    // Change membership while the stack is inactive. Its successor and
+    // insertion point need not agree with either other layout's.
+    state.remove(A);
+    state.insert(A, Limits::default());
+    state.toggle_mode(Mode::Monocle);
+    let reopened = state.solve(output).unwrap();
+    assert_eq!(order(&reopened), [D, B, C, A]);
+    assert_eq!(slot(&reopened, C).clip, Some(rect(-6, 29, 592, 392)));
+    assert_eq!(reopened.neighbor(C, Direction::Right), Some(A));
+    state.toggle_mode(Mode::Monocle);
+    assert_eq!(state.mode(), Mode::Master);
 }
 
 #[test]
@@ -214,10 +258,10 @@ fn floating_preserves_both_layouts_and_restores_the_last_unclipped_request() {
     state.reserved.left = 24;
     state.reserved.top = 31;
     let client = Size::new(321, 600).unwrap();
-    state.mode = Mode::Master;
+    state.set_mode(Mode::Master);
     state.focus(C);
     let master = state.solve(output).unwrap();
-    state.mode = Mode::Scroll;
+    state.set_mode(Mode::Scroll);
     state.set_width(A, logical(257));
     state.place(B, at(A, Direction::Down));
     state.focus(B);
@@ -237,7 +281,7 @@ fn floating_preserves_both_layouts_and_restores_the_last_unclipped_request() {
     assert_eq!(visible, rect(129, 49, 32, 32));
     assert!(state.toggle_floating(B, small, visible.size));
     assert_eq!(state.solve(output).unwrap(), grouped);
-    state.mode = Mode::Master;
+    state.set_mode(Mode::Master);
     assert_eq!(state.solve(output).unwrap(), master);
     assert!(state.toggle_floating(B, output, client));
     assert_eq!(
@@ -338,7 +382,7 @@ fn constrained_rows_redistribute_and_impossible_minima_clip_without_overlap() {
 #[test]
 fn extreme_master_ratio_and_constraints_do_not_cross_clips() {
     let mut state = layout(&[A, B]);
-    state.mode = Mode::Master;
+    state.set_mode(Mode::Master);
     state.ratio = Ratio::new(u32::MAX - 1, u32::MAX).unwrap();
     state.gaps.inner = u32::MAX;
     let size = Size::new(i32::MAX as u32, i32::MAX as u32).unwrap();
@@ -389,7 +433,7 @@ fn exchanged_groups_keep_rows_and_geometric_ties_use_stable_ids() {
     assert_eq!(order(&swapped), [C, B, A]);
     assert_eq!(swapped.neighbor(A, Direction::Left), Some(B));
     assert_eq!(swapped.neighbor(C, Direction::Down), Some(B));
-    state.mode = Mode::Master;
+    state.set_mode(Mode::Master);
     assert_eq!(order(&state.solve(output).unwrap()), [A, C, B]);
 }
 

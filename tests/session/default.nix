@@ -337,6 +337,15 @@ let
     action = "toggle-grid";
     cooldown_ms = 100;
   };
+  monocle = {
+    code = 50;
+    modifiers = [
+      "super"
+      "ctrl"
+    ];
+    action = "toggle-monocle";
+    cooldown_ms = 125;
+  };
   superG = [
     {
       code = 34;
@@ -391,6 +400,7 @@ let
     fullscreen
     floating
     grid
+    monocle
     minimize
     restore
     presentation
@@ -415,15 +425,21 @@ let
       ];
     };
   commaKey =
-    second:
+    binding: second:
     file {
       keyboard.layouts = [
         "us"
         second
       ];
       # French AZERTY puts comma on physical M.
-      keyboard.extra_bindings = [ fullscreen ];
+      keyboard.extra_bindings = [ binding ];
     };
+  shiftedComma = fullscreen // {
+    modifiers = [
+      "super"
+      "shift"
+    ];
+  };
   extraStop = file {
     desktop.screencast = true;
     keyboard.bindings = [ ];
@@ -748,6 +764,8 @@ in
         && rejected { keyboard.bindings = [ (restore // { inherit trigger; }) ]; }
         && rejected { keyboard.bindings = [ (grid // { inherit trigger; }) ]; }
         && rejected { keyboard.extra_bindings = [ (grid // { inherit trigger; }) ]; }
+        && rejected { keyboard.bindings = [ (monocle // { inherit trigger; }) ]; }
+        && rejected { keyboard.extra_bindings = [ (monocle // { inherit trigger; }) ]; }
       )
       [
         "release"
@@ -856,6 +874,7 @@ in
           {"symbol": "comma", "modifiers": ["super"], "action": "toggle-fullscreen", "trigger": "press"},
           {"symbol": "space", "modifiers": ["super", "ctrl"], "action": "toggle-floating", "cooldown_ms": 250},
           {"code": 34, "modifiers": ["super", "ctrl"], "action": "toggle-grid", "cooldown_ms": 100},
+          {"code": 50, "modifiers": ["super", "ctrl"], "action": "toggle-monocle", "cooldown_ms": 125},
           {"code": 49, "modifiers": ["super", "ctrl"], "action": "minimize", "cooldown_ms": 150},
           {"code": 49, "modifiers": ["super", "ctrl", "shift"], "action": "restore-minimized", "trigger": "press", "cooldown_ms": 200},
           {"code": 23, "modifiers": ["super", "shift"], "action": "toggle-presentation"},
@@ -950,7 +969,8 @@ in
       for good, bad in (
           ("${remapped}", "${file { keyboard.extra_bindings = pressActions; }}"),
           ("${file { keyboard.bindings = superG; }}", "${file { keyboard.extra_bindings = superG; }}"),
-          ("${commaKey "gb"}", "${commaKey "fr"}"),
+          ("${commaKey fullscreen "gb"}", "${commaKey fullscreen "fr"}"),
+          ("${commaKey shiftedComma "gb"}", "${commaKey shiftedComma "fr"}"),
           ("${spaceKey "ctrl"}", "${spaceKey "shift"}"),
           ("${pageKey "ctrl"}", "${pageKey "shift"}"),
           ("${layoutKeys "gb"}", "${layoutKeys "de"}"),

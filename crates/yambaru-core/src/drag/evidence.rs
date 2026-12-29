@@ -39,7 +39,7 @@ impl Space {
         }
         Some(Self {
             id,
-            mode: scene.layout(id)?.mode,
+            mode: scene.layout(id)?.mode(),
             empty: desktop.members(id).next().is_none(),
             joined: desktop.last_join(id),
         })

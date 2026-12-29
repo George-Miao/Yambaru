@@ -262,6 +262,94 @@ fn rejected_restore_cannot_authorize_keyboard_focus() {
 
 #[test]
 #[ignore = "requires isolated Lavapipe"]
+fn rejected_monocle_frames_cannot_publish_layout_or_focus() {
+    render_desktop(async |session| {
+        session.install_keyboard(Profile::desktop().prepare().unwrap());
+        unshaded(session);
+        session.input(TestInput::Motion(540., 410., 1));
+        let mut first = tempfile::tempfile().unwrap();
+        first.write_all(&[73; 16384]).unwrap();
+        let (conn, mut queue, mut app, root) = attach(session, &first);
+        app.seat.as_ref().unwrap().get_keyboard(&queue.handle(), ());
+        conn.flush().unwrap();
+        settle(session).await;
+        let (head, first_owner) = session.workspace_keyboard().unwrap();
+        let first_owner = first_owner.unwrap();
+        let workspace = first_owner.placement.workspace;
+
+        let mut second = tempfile::tempfile().unwrap();
+        second.write_all(&[185; 16384]).unwrap();
+        let _second = attach(session, &second);
+        settle(session).await;
+        receive(&mut queue, &mut app);
+        assert_eq!(app.focused, None);
+        let second_owner = session.workspace_keyboard().unwrap().1.unwrap();
+        assert_ne!(second_owner, first_owner);
+
+        let center = |s: &Session, gray: u8| {
+            let [b, g, r, a] = pixel(s, 0, 320, 240);
+            assert_eq!([g, r, a], [b, b, 255]);
+            assert!(b.abs_diff(gray) <= 1, "{b} vs {gray}");
+        };
+        for (i, code) in [125, 42, 50, 50, 42, 125].into_iter().enumerate() {
+            session.input(TestInput::Key(code, i < 3, 10 + i as u32));
+        }
+        let rejected = wait(session, 0).await;
+        center(session, 185);
+        assert!(session.fail(rejected));
+        let retry = wait(session, 0).await;
+        center(session, 185);
+        assert_eq!(
+            session.displayed_workspace(head),
+            Some((workspace, Mode::Scroll, false))
+        );
+        assert!(session.flip(retry, session.state.started.elapsed(), retry.frame));
+        settle(session).await;
+        let monocle = Some((workspace, Mode::Monocle, false));
+        assert_eq!(session.displayed_workspace(head), monocle);
+        assert_eq!(
+            session.workspace_keyboard(),
+            Some((head, Some(second_owner)))
+        );
+
+        // Super+Right wraps to the hidden first client. Neither submission
+        // nor rejection of its image may grant it a keyboard enter.
+        for (i, code) in [125, 106, 106, 125].into_iter().enumerate() {
+            session.input(TestInput::Key(code, i < 2, 20 + i as u32));
+        }
+        let rejected = wait(session, 0).await;
+        center(session, 73);
+        assert_ne!(
+            session.workspace_keyboard(),
+            Some((head, Some(first_owner)))
+        );
+        assert!(session.fail(rejected));
+        let retry = wait(session, 0).await;
+        center(session, 73);
+        conn.display().sync(&queue.handle(), ());
+        conn.flush().unwrap();
+        session.dispatch().unwrap();
+        receive(&mut queue, &mut app);
+        assert_eq!(app.focused, None);
+        assert_eq!(session.displayed_workspace(head), monocle);
+        assert_ne!(
+            session.workspace_keyboard(),
+            Some((head, Some(first_owner)))
+        );
+        assert!(session.flip(retry, session.state.started.elapsed(), retry.frame));
+        settle(session).await;
+        receive(&mut queue, &mut app);
+        assert_eq!(app.focused.as_ref(), Some(&root));
+        assert_eq!(
+            session.workspace_keyboard(),
+            Some((head, Some(first_owner)))
+        );
+        assert_eq!(session.displayed_workspace(head), monocle);
+    });
+}
+
+#[test]
+#[ignore = "requires isolated Lavapipe"]
 fn unanswered_resize_gates_only_the_affected_head() {
     exercise(async |session| {
         let view = |s: &Session, head| {

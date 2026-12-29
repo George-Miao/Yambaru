@@ -22,6 +22,7 @@ pub enum Mode {
     Scroll,
     Master,
     Grid,
+    Monocle,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -200,8 +201,8 @@ impl Strip {
     }
 }
 
-/// Master-stack and grid each group a flat order at solve time. Their
-/// insertion points survive independently of the visible grouping.
+/// Each non-scrolling layout groups its flat order at solve time. Its
+/// insertion point survives independently of the visible grouping.
 #[derive(Debug, Default)]
 struct Order {
     windows: Vec<WindowId>,
@@ -250,7 +251,7 @@ impl Order {
 
 #[derive(Debug)]
 pub struct Layout {
-    pub mode: Mode,
+    mode: Mode,
     pub reserved: Insets,
     pub gaps: Gaps,
     pub center: Center,
@@ -261,7 +262,9 @@ pub struct Layout {
     strip: Strip,
     master: Order,
     grid: Order,
+    monocle: Order,
     before_grid: Mode,
+    before_monocle: Mode,
     raised: Option<WindowId>,
     expansion: Option<(WindowId, Expansion)>,
 }
@@ -280,7 +283,9 @@ impl Default for Layout {
             strip: Strip::default(),
             master: Order::default(),
             grid: Order::default(),
+            monocle: Order::default(),
             before_grid: Mode::Scroll,
+            before_monocle: Mode::Scroll,
             raised: None,
             expansion: None,
         }
@@ -288,14 +293,47 @@ impl Default for Layout {
 }
 
 impl Layout {
-    /// Grid is a reversible visit, not a third step of the normal layout cycle.
-    pub fn toggle_grid(&mut self) {
-        if self.mode == Mode::Grid {
-            self.mode = self.before_grid;
-        } else {
-            self.before_grid = self.mode;
-            self.mode = Mode::Grid;
+    pub fn mode(&self) -> Mode {
+        self.mode
+    }
+
+    /// Keep the primary layout when visiting grid, and the entire grid
+    /// return path when visiting monocle from there.
+    pub fn set_mode(&mut self, mode: Mode) {
+        if self.mode == mode {
+            return;
         }
+        if matches!(self.mode, Mode::Scroll | Mode::Master) {
+            self.before_grid = self.mode;
+        }
+        if mode == Mode::Monocle {
+            self.before_monocle = self.mode;
+            let active = match self.mode {
+                Mode::Scroll => self.strip.focus,
+                Mode::Master => self.master.focus,
+                Mode::Grid => self.grid.focus,
+                Mode::Monocle => unreachable!(),
+            };
+            if let Some(id) = active.filter(|&id| self.tiled(id)) {
+                self.monocle.focus = Some(id);
+            }
+        }
+        self.mode = mode;
+    }
+
+    /// Asking for the current mode again returns to its predecessor.
+    /// Scrolling columns and master-stack toggle directly between each other.
+    pub fn toggle_mode(&mut self, mode: Mode) {
+        self.set_mode(if self.mode != mode {
+            mode
+        } else {
+            match mode {
+                Mode::Scroll => Mode::Master,
+                Mode::Master => Mode::Scroll,
+                Mode::Grid => self.before_grid,
+                Mode::Monocle => self.before_monocle,
+            }
+        });
     }
 
     /// Insert once beside each layout's own focus, or append if none is set.
@@ -327,6 +365,7 @@ impl Layout {
         );
         self.master.insert(id);
         self.grid.insert(id);
+        self.monocle.insert(id);
         true
     }
 
@@ -382,6 +421,7 @@ impl Layout {
         }
         self.master.remove(id);
         self.grid.remove(id);
+        self.monocle.remove(id);
         if self.expansion.is_some_and(|(w, _)| w == id) {
             self.expansion = None;
         }
@@ -411,6 +451,7 @@ impl Layout {
             }
             Mode::Master => self.master.focus = Some(id),
             Mode::Grid => self.grid.focus = Some(id),
+            Mode::Monocle => self.monocle.focus = Some(id),
         }
         true
     }
@@ -425,7 +466,7 @@ impl Layout {
         self.reserved.apply(output).ok()?
     }
 
-    /// Toggle the focused placement without removing it from either tiled
+    /// Toggle the focused placement without removing it from any tiled
     /// order. The first float leaves room around the committed client size.
     /// Later toggles restore the request, not a particular display's clip.
     pub fn toggle_floating(&mut self, id: WindowId, output: Rect, committed: Size) -> bool {
@@ -470,12 +511,19 @@ impl Layout {
         }
     }
 
-    /// After a confirmed drop, keep the last displayed pan and move only as
-    /// far as necessary to reveal the relocated column in its new order.
+    /// After a move, expose the destination tile. In a strip retain the
+    /// displayed pan and move only as far as needed to show its column.
     pub fn reveal(&mut self, window: WindowId, delta: i32) {
-        if self.mode == Mode::Scroll && self.tiles.contains_key(&window) && self.tiled(window) {
-            self.strip.pan = Some(self.strip.panned(delta).unwrap_or_default());
-            self.strip.reveal = Some(window);
+        if !self.tiles.contains_key(&window) || !self.tiled(window) {
+            return;
+        }
+        match self.mode {
+            Mode::Scroll => {
+                self.strip.pan = Some(self.strip.panned(delta).unwrap_or_default());
+                self.strip.reveal = Some(window);
+            }
+            Mode::Monocle => self.monocle.focus = Some(window),
+            Mode::Master | Mode::Grid => {}
         }
     }
 
@@ -551,6 +599,7 @@ impl Layout {
             }
             Mode::Master => self.master.place(id, target.window, after),
             Mode::Grid => self.grid.place(id, target.window, after),
+            Mode::Monocle => self.monocle.place(id, target.window, after),
         }
         true
     }
@@ -567,6 +616,7 @@ impl Layout {
             }
             Mode::Master => self.master.swap(a, b),
             Mode::Grid => self.grid.swap(a, b),
+            Mode::Monocle => self.monocle.swap(a, b),
         }
     }
 }

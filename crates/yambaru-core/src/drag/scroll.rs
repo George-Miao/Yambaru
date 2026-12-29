@@ -37,7 +37,7 @@ impl Scroll {
         }
         let work = head.work;
         let margin = i64::from(work.size.width().div_ceil(4).min(32));
-        let direction = if layout.mode != Mode::Scroll
+        let direction = if layout.mode() != Mode::Scroll
             || !work.contains(point)
             || matches!(sample.hit, Hit::Indicator(_) | Hit::Blocked)
         {

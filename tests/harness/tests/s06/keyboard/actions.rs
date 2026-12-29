@@ -17,6 +17,7 @@ mod expansion;
 mod floating;
 mod grid;
 mod minimize;
+mod monocle;
 
 const Q: u32 = 16;
 const ENTER: u32 = 28;

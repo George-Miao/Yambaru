@@ -160,7 +160,7 @@ fn direct_mixed_scale_release_moves_once_and_keeps_matching_placements() {
     assert_eq!(b.view(&scene, w).slot.origin.x, 0);
     assert_eq!(b.view(&scene, host).slot.origin.x, 300);
     assert_eq!(scene.control().owner(w).unwrap().placement, a.placement(w));
-    scene.layout_mut(b.space).unwrap().mode = Mode::Master;
+    scene.layout_mut(b.space).unwrap().set_mode(Mode::Master);
     solve(&mut scene, a, b);
     assert_eq!(b.view(&scene, host).slot.origin.x, 0);
 }
@@ -556,7 +556,7 @@ fn empty_strip_and_background_pan_do_not_need_a_window_grab() {
     scene.control_mut().end_grab(id);
     solve(&mut scene, a, b);
     assert_eq!(a.view(&scene, w).slot.origin.x, -700);
-    scene.layout_mut(a.space).unwrap().mode = Mode::Master;
+    scene.layout_mut(a.space).unwrap().set_mode(Mode::Master);
     solve(&mut scene, a, b);
     let master = a.stamp(&scene);
     if let Some(id) = scene.begin_pan(a.id) {

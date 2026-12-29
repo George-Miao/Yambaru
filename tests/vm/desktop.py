@@ -23,6 +23,7 @@ from session import (
 
 KEYS = {e.EV_KEY: [
     *KEYBOARD[e.EV_KEY], e.KEY_LEFTMETA, e.KEY_F12, e.KEY_PAGEUP, e.KEY_PAGEDOWN,
+    e.KEY_LEFT, e.KEY_RIGHT,
 ]}
 FORBIDDEN = ["touch", str(RUNTIME / "forbidden")]
 LAUNCHES = RUNTIME / "launches"
@@ -306,7 +307,7 @@ action = "next-workspace"
     return epoch, moved
 
 
-def window_frame(pair, maximized, fullscreen):
+def window_frame(pair, maximized, fullscreen, client="B"):
     # A newer ack can supersede a buffer before its callback. Drain both
     # clients after the matching frame and follow any replacement through
     # that barrier, even when only the XDG state changed.
@@ -318,7 +319,7 @@ def window_frame(pair, maximized, fullscreen):
             if commit and completed == commit["id"]:
                 return commit
             completed = None
-        elif event["client"] == "B":
+        elif event["client"] == client:
             if event["event"] == "commit":
                 commit = event
             elif (event["event"] == "frame" and commit and event["id"] == commit["id"]
@@ -329,6 +330,33 @@ def window_frame(pair, maximized, fullscreen):
     raise TimeoutError("desktop window state frame")
 
 
+def cycle_monocle(pair, keyboard, head, epoch, owner, peer):
+    for code, client, expected in ((e.KEY_RIGHT, "A", peer), (e.KEY_LEFT, "B", owner)):
+        pair.events.clear()
+        chord(keyboard, code)
+        commit = window_frame(pair, False, False, client)
+        assert (commit["width"], commit["height"]) == (head["width"], head["height"])
+        if not pair.all("keyboard_enter"):
+            pair.wait("keyboard_enter", client=client)
+        pair.one("keyboard_enter", client)
+        pair.one("keyboard_leave", "B" if client == "A" else "A")
+        shown = idle_head(head["presented_frame"], focused=True)
+        assert shown["generation"] == head["generation"] and shown["workspace"] == head["workspace"]
+        current, _, spaces, controller = inventory(shown)
+        assert current == epoch and controller == expected
+        active, = [w for w in spaces if w["placements"]]
+        assert active["layout"] == "monocle"
+        assert [p["window"] for p in active["placements"] if p["displayed"]] == [expected]
+        for down in (True, False):
+            key(keyboard, e.KEY_A, down)
+            pair.wait("key", client=client, key=e.KEY_A, pressed=down)
+        pair.sync()
+        assert not any(ev["key"] == code for ev in pair.all("key"))
+        head = shown
+    print("desktop: monocle cycled focus and full-size client frames without expansion")
+    return head
+
+
 def window_states(pair, keyboard, epoch, owner):
     pair.send("commits")
     pair.wait("synced")
@@ -336,6 +364,8 @@ def window_states(pair, keyboard, epoch, owner):
     previous = None
     toggle_float = (e.KEY_LEFTSHIFT, e.KEY_SPACE)
     for codes, state, label in (
+        ((e.KEY_LEFTSHIFT, e.KEY_M), "monocle", "Super+Shift+M selected the active tile"),
+        ((e.KEY_SPACE,), "tiled", "Super+Space restored scrolling columns"),
         ((e.KEY_M,), "maximized", "Super+M maximized"),
         ((e.KEY_F,), "fullscreen", "Super+F fullscreen over maximize"),
         ((e.KEY_F,), "maximized", "Super+F restored maximize"),
@@ -354,7 +384,8 @@ def window_states(pair, keyboard, epoch, owner):
             assert commit["serial"] != previous["serial"] and commit["id"] > previous["id"]
         previous = commit
         # No panel in this login: maximize and fullscreen are the same size.
-        width = head["width"] if maximized or fullscreen else head["width"] // 2
+        single = maximized or fullscreen or state == "monocle"
+        width = head["width"] if single else head["width"] // 2
         height = head["height"] * 3 // 4 if state == "floating" else head["height"]
         assert (commit["width"], commit["height"]) == (width, height), (state, commit)
         shown = idle_head(head["presented_frame"], focused=True)
@@ -362,7 +393,7 @@ def window_states(pair, keyboard, epoch, owner):
         current, _, spaces, controller = inventory(shown)
         assert current == epoch and controller == owner
         other, = [p for space in spaces for p in space["placements"] if p["window"] != owner]
-        assert other["displayed"] == (not maximized and not fullscreen)
+        assert other["displayed"] == (not single)
 
         if state == "floating":
             _, colors = capture(keyboard, e.KEY_LEFTCTRL, (width, height))
@@ -385,6 +416,8 @@ def window_states(pair, keyboard, epoch, owner):
                 assert (event["maximized"], event["fullscreen"]) == (maximized, fullscreen)
         head = shown
         print("desktop:", label)
+        if state == "monocle":
+            head = cycle_monocle(pair, keyboard, head, epoch, owner, other["window"])
     return head
 
 

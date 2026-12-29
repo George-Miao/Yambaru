@@ -72,6 +72,7 @@ pub enum Layout {
     Scroll,
     MasterStack,
     Grid,
+    Monocle,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]

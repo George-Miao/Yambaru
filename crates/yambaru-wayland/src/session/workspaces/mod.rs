@@ -385,11 +385,7 @@ impl Session {
             .scene
             .layout_mut(workspace)
             .ok_or_else(|| invalid("unknown workspace"))?;
-        if mode == Mode::Grid && layout.mode != mode {
-            layout.toggle_grid();
-        } else {
-            layout.mode = mode;
-        }
+        layout.set_mode(mode);
         Ok(())
     }
 

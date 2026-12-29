@@ -486,6 +486,14 @@ fn desktop_chords_own_one_pair_but_not_f12_or_inhibited_input() {
         (Gate::InhibitedDesktop, 57, true, Route::Forward),
         (Gate::BlockedDesktop, 57, true, Route::Consume),
         (DESKTOP, 50, false, Route::Fire(Action::ToggleMaximized)),
+        (DESKTOP, 50, true, Route::Fire(Action::ToggleMonocle)),
+        (OPEN, 50, true, Route::Forward),
+        (plain, 50, true, Route::Forward),
+        (guarded, 50, true, Route::Consume),
+        (Gate::InhibitedDesktop, 50, true, Route::Forward),
+        (Gate::BlockedDesktop, 50, true, Route::Consume),
+        (Gate::Locker, 50, true, Route::Forward),
+        (Gate::Block, 50, true, Route::Consume),
         (DESKTOP, 33, false, Route::Fire(Action::ToggleFullscreen)),
         (DESKTOP, 35, false, Route::Fire(Action::Minimize)),
         (DESKTOP, 35, true, Route::Fire(Action::RestoreMinimized)),
@@ -533,6 +541,7 @@ fn desktop_chords_own_one_pair_but_not_f12_or_inhibited_input() {
 fn desktop_actions_only_fire_on_a_fresh_press_after_cooldown() {
     for action in [
         Action::ToggleGrid,
+        Action::ToggleMonocle,
         Action::TogglePresentation,
         Action::Screenshot,
         Action::ScreenshotOutput,

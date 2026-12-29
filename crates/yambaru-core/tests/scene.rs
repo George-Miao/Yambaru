@@ -276,10 +276,10 @@ fn disconnected_workspaces_retain_layout_but_not_discarded_tail_or_closed_tiles(
     let keep = scene.desktop_mut().open(b).unwrap();
     let close = scene.desktop_mut().open(b).unwrap();
     let tail = *scene.desktop().list(dock).unwrap().last().unwrap();
-    scene.layout_mut(tail).unwrap().mode = Mode::Master;
+    scene.layout_mut(tail).unwrap().set_mode(Mode::Master);
     let layout = scene.layout_mut(b).unwrap();
     layout.set_width(keep, width(263));
-    layout.mode = Mode::Master;
+    layout.set_mode(Mode::Master);
     scene.solve(output, mapped).unwrap();
     scene.desktop_mut().disconnect(dock).unwrap();
     scene.solve(output, mapped).unwrap();
@@ -291,7 +291,7 @@ fn disconnected_workspaces_retain_layout_but_not_discarded_tail_or_closed_tiles(
         .solve(|_| panic!("no head"), |_| panic!("no target"))
         .unwrap();
     assert_eq!(scene.control().feedback(keep), None);
-    assert_eq!(scene.layout(b).unwrap().mode, Mode::Master);
+    assert_eq!(scene.layout(b).unwrap().mode(), Mode::Master);
     let (fresh, _) = connect(&mut scene, "dock");
     scene.desktop_mut().activate(fresh, b).unwrap();
     scene.solve(output, mapped).unwrap();
@@ -299,7 +299,7 @@ fn disconnected_workspaces_retain_layout_but_not_discarded_tail_or_closed_tiles(
         slots(&scene, fresh),
         [(keep, rect(0, 400, 400)), (new, rect(400, 400, 400))]
     );
-    scene.layout_mut(b).unwrap().mode = Mode::Scroll;
+    scene.layout_mut(b).unwrap().set_mode(Mode::Scroll);
     scene.solve(output, mapped).unwrap();
     assert_eq!(
         slots(&scene, fresh),

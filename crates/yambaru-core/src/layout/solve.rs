@@ -358,7 +358,16 @@ impl Layout {
     /// Project one logical output. No anchor or pan is consumed on failure.
     /// Use `Scale::pixels` on the resulting rectangles and clips per output.
     pub fn solve(&mut self, output: Rect) -> Result<Plan, CoordinateOverflow> {
-        let projection = self.project(output, None, |_, p| p.visible.then_some(p.limits))?;
+        self.solve_mapped(output, |_| true)
+    }
+
+    pub(crate) fn solve_mapped(
+        &mut self,
+        output: Rect,
+        mapped: impl Fn(WindowId) -> bool,
+    ) -> Result<Plan, CoordinateOverflow> {
+        let projection =
+            self.project(output, None, |_, p| p.visible.then_some(p.limits), mapped)?;
         if let Some(anchor) = projection.anchor {
             self.strip.anchor = Some(anchor);
             self.strip.offset = projection.offset;
@@ -377,8 +386,9 @@ impl Layout {
         output: Rect,
         pan: Option<i32>,
         limits: impl Fn(WindowId, &super::Placement) -> Option<Limits>,
+        mapped: impl Fn(WindowId) -> bool,
     ) -> Result<Projection, CoordinateOverflow> {
-        self.project_edit(output, pan, limits, Edit::Current)
+        self.project_edit(output, pan, limits, mapped, Edit::Current)
     }
 
     pub(super) fn project_edit(
@@ -386,6 +396,7 @@ impl Layout {
         output: Rect,
         pan: Option<i32>,
         limits: impl Fn(WindowId, &super::Placement) -> Option<Limits>,
+        mapped: impl Fn(WindowId) -> bool,
         edit: Edit,
     ) -> Result<Projection, CoordinateOverflow> {
         let work = self.reserved.apply(output)?;
@@ -431,6 +442,7 @@ impl Layout {
         };
         let view = self.viewport(work, tiled)?;
         projection.view = Some(view);
+        plan.slots.reserve(self.tiles.len());
         let mut grid = Grid::default();
         let width = view.size.width();
         let focus = match self.mode {
@@ -446,6 +458,10 @@ impl Layout {
                 grid.balanced(self, view, tiled);
                 self.grid.focus
             }
+            Mode::Monocle => {
+                plan.monocle(&self.monocle, view, tiled, mapped);
+                self.monocle.focus
+            }
         };
         let mut offset = 0;
         if self.mode == Mode::Scroll && !grid.bands.is_empty() {
@@ -454,7 +470,6 @@ impl Layout {
             projection.offset = offset;
             projection.anchor = Some((id, grid.band(id).unwrap().x - offset));
         }
-        plan.slots.reserve(self.tiles.len());
         for band in grid.bands {
             let x = (band.x - offset)
                 .checked_add(view.origin.x.into())
@@ -490,13 +505,14 @@ impl Layout {
         tiled: impl Fn(WindowId) -> Option<Limits>,
     ) -> Result<Rect, CoordinateOverflow> {
         let single = self.gaps.single.is_some()
-            && self
-                .tiles
-                .keys()
-                .filter(|&&id| tiled(id).is_some())
-                .take(2)
-                .count()
-                == 1;
+            && (self.mode == Mode::Monocle
+                || self
+                    .tiles
+                    .keys()
+                    .filter(|&&id| tiled(id).is_some())
+                    .take(2)
+                    .count()
+                    == 1);
         let outer = if single {
             self.gaps.single.unwrap()
         } else {
@@ -605,6 +621,43 @@ fn spans(
 }
 
 impl Plan {
+    /// Keep hidden tiles in navigation order, with no paint or hit area.
+    /// Proposals get a configure without displacing a mapped incumbent.
+    fn monocle(
+        &mut self,
+        order: &super::Order,
+        view: Rect,
+        tiled: impl Fn(WindowId) -> Option<Limits>,
+        mapped: impl Fn(WindowId) -> bool,
+    ) {
+        let mut selected = None;
+        for &window in &order.windows {
+            let Some(limits) = tiled(window) else {
+                continue;
+            };
+            let rect = Rect {
+                origin: view.origin,
+                size: limits.constrain(view.size.width(), view.size.height()),
+            };
+            let mut clip = rect.intersection(view);
+            if mapped(window) {
+                if selected.is_none() || Some(window) == order.focus {
+                    if let Some(previous) = selected.replace(self.slots.len()) {
+                        self.slots[previous].clip = None;
+                    }
+                } else {
+                    clip = None;
+                }
+            }
+            self.slots.push(Slot {
+                window,
+                layer: Layer::Tile,
+                rect,
+                clip,
+            });
+        }
+    }
+
     fn split(
         &mut self,
         rows: &[Row],

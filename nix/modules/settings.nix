@@ -175,6 +175,7 @@ let
         "next-layout"
         "toggle-layout"
         "toggle-grid"
+        "toggle-monocle"
         "toggle-presentation"
         "toggle-floating"
         "toggle-maximized"
@@ -287,6 +288,7 @@ let
       b.trigger or "press" == "press"
       || !(lib.elem b.action [
         "toggle-grid"
+        "toggle-monocle"
         "toggle-presentation"
         "toggle-floating"
         "toggle-maximized"

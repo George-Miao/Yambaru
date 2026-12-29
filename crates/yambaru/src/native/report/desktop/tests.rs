@@ -97,6 +97,14 @@ fn published_inventory() {
         assert_eq!(pending.outputs[i].displayed, Some(shown));
         assert_ne!(space.layout, shown.layout);
 
+        // Changing only the policy layout must publish a new inventory
+        // without promoting the pending view.
+        session.workspace_layout(workspace, Mode::Monocle).unwrap();
+        update(&handle, Some(&session));
+        let pending = handle.desktop().unwrap();
+        assert_eq!(pending.outputs[i].workspaces[0].layout, Layout::Monocle);
+        assert_eq!(pending.outputs[i].displayed, Some(shown));
+
         let long = "x".repeat(desktop::MAX_NAME + 1);
         session
             .workspace_subscribe(workspace, &long, Subscription::Temporary)

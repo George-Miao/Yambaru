@@ -48,6 +48,7 @@ impl Action {
             || matches!(
                 self,
                 Self::ToggleGrid
+                    | Self::ToggleMonocle
                     | Self::TogglePresentation
                     | Self::Screenshot
                     | Self::ScreenshotOutput

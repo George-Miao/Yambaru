@@ -124,7 +124,7 @@ impl Layout {
             return None;
         }
         let current = self
-            .project(output, None, |_, p| p.visible.then_some(p.limits))
+            .project(output, None, |_, p| p.visible.then_some(p.limits), |_| true)
             .ok()?;
         let actual = current
             .plan
@@ -168,8 +168,8 @@ impl Layout {
                 _ => return None,
             }
         } else if self.mode != Mode::Scroll {
-            // Grid cells have no manual divider. They must not expose a grip
-            // for a geometrically identical column in the inactive strip.
+            // Only a master-stack divider exposes a tiled grip outside the
+            // strip, even when the inactive column has identical geometry.
             bounds = current.view?;
             divider = Some(current.divider?);
             if slot.rect.origin.x == bounds.origin.x {
@@ -218,6 +218,7 @@ impl Layout {
                 drag.output,
                 None,
                 |_, p| p.visible.then_some(p.limits),
+                |_| true,
                 edit,
             )
             .ok()?;

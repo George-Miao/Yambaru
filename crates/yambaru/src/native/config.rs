@@ -642,6 +642,7 @@ enum Command {
     Spawn,
     ToggleLayout,
     ToggleGrid,
+    ToggleMonocle,
     ToggleFloating,
     ToggleMaximized,
     ToggleFullscreen,
@@ -680,6 +681,7 @@ impl Command {
             }
             Self::ToggleLayout => Action::ToggleLayout,
             Self::ToggleGrid => Action::ToggleGrid,
+            Self::ToggleMonocle => Action::ToggleMonocle,
             Self::ToggleFloating => Action::ToggleFloating,
             Self::ToggleMaximized => Action::ToggleMaximized,
             Self::ToggleFullscreen => Action::ToggleFullscreen,

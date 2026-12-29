@@ -3,7 +3,7 @@ use std::rc::Rc;
 use super::evidence::{Space, subscribed};
 use super::{Action, Hit, Kind, Sample, Tile};
 use crate::geometry::{Point, Rect};
-use crate::layout::{Layer, Mode, Target};
+use crate::layout::{Layer, Target};
 use crate::scene::Scene;
 use crate::{OutputId, Placement};
 
@@ -158,9 +158,7 @@ impl Landing {
         match self.change {
             Change::Insert(target, delta) => {
                 assert!(layout.place(window, target), "distinct live members");
-                if layout.mode == Mode::Scroll {
-                    layout.reveal(window, delta);
-                }
+                layout.reveal(window, delta);
             }
             Change::Float(rect) => {
                 layout
@@ -168,15 +166,7 @@ impl Landing {
                     .expect("materialized placement")
                     .floating = Some(rect);
             }
-            Change::Home => {
-                if layout.mode == Mode::Scroll
-                    && layout
-                        .placement(window)
-                        .is_some_and(|p| p.floating.is_none())
-                {
-                    layout.reveal(window, 0);
-                }
-            }
+            Change::Home => layout.reveal(window, 0),
             Change::Share { .. } => unreachable!(),
         }
         Some(Action::Moved(self.placement))

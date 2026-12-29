@@ -173,9 +173,12 @@ impl Scene {
             return Ok(None);
         }
         let clients: BTreeMap<_, _> = eligible.map(|id| (id, client(id))).collect();
-        let projection = state
-            .layout
-            .project(head.area, pan, |id, _| clients.get(&id).map(|c| c.limits))?;
+        let projection = state.layout.project(
+            head.area,
+            pan,
+            |id, _| clients.get(&id).map(|c| c.limits),
+            |id| clients[&id].geometry.is_some(),
+        )?;
         let views = project_views(projection.plan, workspace, output, head, &clients)
             .filter(|view| view.content == Content::Mapped)
             .collect();
@@ -219,14 +222,16 @@ impl Scene {
                     .expect("member has a slot")
                     .limits = state.limits;
             }
-            let plan = layout.solve(head.area).map_err(|source| {
-                self.order.clear();
-                self.revealing = None;
-                SolveError {
-                    source,
-                    changes: self.control.withdraw(desktop),
-                }
-            })?;
+            let plan = layout
+                .solve_mapped(head.area, |id| clients[&id].geometry.is_some())
+                .map_err(|source| {
+                    self.order.clear();
+                    self.revealing = None;
+                    SolveError {
+                        source,
+                        changes: self.control.withdraw(desktop),
+                    }
+                })?;
             views.extend(project_views(plan, workspace, id, head, &clients));
         }
         self.order.clear();

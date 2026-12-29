@@ -34,7 +34,7 @@ fn order(plan: &Plan) -> Vec<WindowId> {
 #[test]
 fn rotation_rebalances_columns_without_changing_membership() {
     let mut state = layout(&[A, B, C, D, E]);
-    state.toggle_grid();
+    state.toggle_mode(Mode::Grid);
     let wide = state.solve(rect(0, 0, 900, 600)).unwrap();
     assert_eq!(wide.mode, Mode::Grid);
     assert_eq!(order(&wide), [A, B, C, D, E]);
@@ -56,7 +56,7 @@ fn rotation_rebalances_columns_without_changing_membership() {
 #[test]
 fn odd_work_area_uses_every_unit_outside_gaps_and_redistributes_capped_height() {
     let mut state = layout(&[A, B, C]);
-    state.toggle_grid();
+    state.toggle_mode(Mode::Grid);
     state.reserved.left = 2;
     state.reserved.top = 8;
     state.gaps.outer = 5;
@@ -77,7 +77,7 @@ fn odd_work_area_uses_every_unit_outside_gaps_and_redistributes_capped_height() 
 #[test]
 fn capped_columns_yield_space_and_minima_take_precedence_over_gaps() {
     let mut state = layout(&[A, B, C]);
-    state.toggle_grid();
+    state.toggle_mode(Mode::Grid);
     state.gaps.inner = 20;
     let output = rect(0, 0, 640, 480);
     let min = Size::new(1, 1).unwrap();
@@ -101,7 +101,7 @@ fn capped_columns_yield_space_and_minima_take_precedence_over_gaps() {
 #[test]
 fn one_pixel_goes_to_the_focused_row_in_the_focused_column() {
     let mut state = layout(&[A, B, C, D]);
-    state.toggle_grid();
+    state.toggle_mode(Mode::Grid);
     state.gaps.inner = 7;
     state.gaps.outer = 4;
     let fixed = Size::new(80, 60).unwrap();
@@ -121,32 +121,32 @@ fn each_order_keeps_its_own_insertion_neighbor_through_close_and_hide() {
     let output = rect(0, 0, 640, 480);
     let mut state = layout(&[A, B, C, D]);
     assert!(state.focus(B));
-    state.mode = Mode::Master;
+    state.set_mode(Mode::Master);
     assert!(state.swap_groups(A, C));
     assert!(state.focus(A));
-    state.toggle_grid();
+    state.toggle_mode(Mode::Grid);
     assert!(state.swap_groups(A, D));
     assert!(state.focus(D));
     assert_eq!(order(&state.solve(output).unwrap()), [D, B, C, A]);
 
-    state.toggle_grid();
-    assert_eq!(state.mode, Mode::Master);
+    state.toggle_mode(Mode::Grid);
+    assert_eq!(state.mode(), Mode::Master);
     assert!(state.remove(C));
     assert!(state.insert(E, Limits::default()));
     assert!(!state.insert(E, Limits::default()));
     state.placement_mut(B).unwrap().visible = false;
     assert_eq!(order(&state.solve(output).unwrap()), [A, E, D]);
-    state.toggle_grid();
+    state.toggle_mode(Mode::Grid);
     assert_eq!(order(&state.solve(output).unwrap()), [D, E, A]);
     state.placement_mut(B).unwrap().visible = true;
     let restored = state.solve(output).unwrap();
     assert_eq!(order(&restored), [D, E, B, A]);
     assert_eq!(slot(&restored, B).rect, rect(320, 0, 320, 240));
-    state.toggle_grid();
+    state.toggle_mode(Mode::Grid);
     assert_eq!(order(&state.solve(output).unwrap()), [B, A, E, D]);
-    state.mode = Mode::Scroll;
+    state.set_mode(Mode::Scroll);
     assert_eq!(order(&state.solve(output).unwrap()), [A, B, E, D]);
-    state.toggle_grid();
+    state.toggle_mode(Mode::Grid);
     assert_eq!(state.solve(output).unwrap(), restored);
 }
 
@@ -154,7 +154,7 @@ fn each_order_keeps_its_own_insertion_neighbor_through_close_and_hide() {
 fn drops_near_side_edges_still_insert_before_or_after_the_hit_tile() {
     let output = rect(0, 0, 640, 480);
     let mut state = layout(&[A, B, C]);
-    state.toggle_grid();
+    state.toggle_mode(Mode::Grid);
     let plan = state.solve(output).unwrap();
     let before = plan.target_at(Point { x: 639, y: 239 }).unwrap();
     assert_eq!((before.window, before.direction), (C, Direction::Up));
@@ -174,7 +174,7 @@ fn grid_rejects_tile_and_stale_strip_grips_but_resizes_floats() {
     let strip = state.solve(output).unwrap();
     let press = Point { x: 319, y: 200 };
     let drag = state.begin_resize(output, slot(&strip, A), press).unwrap();
-    state.toggle_grid();
+    state.toggle_mode(Mode::Grid);
     let tile = slot(&state.solve(output).unwrap(), A);
     assert_eq!(tile, slot(&strip, A));
     assert!(state.begin_resize(output, tile, press).is_none());
@@ -193,6 +193,6 @@ fn grid_rejects_tile_and_stale_strip_grips_but_resizes_floats() {
     assert_eq!(slot(&resized, B).rect, output);
     assert!(state.toggle_floating(A, output, size));
     assert_eq!(slot(&state.solve(output).unwrap(), A), tile);
-    state.toggle_grid();
+    state.toggle_mode(Mode::Grid);
     assert_eq!(state.solve(output).unwrap(), strip);
 }

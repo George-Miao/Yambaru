@@ -694,7 +694,7 @@ impl State {
             targets: Targets {
                 head: drag::Head::new(&lab.scene, output, lab.heads[&id].1),
                 picker: self.picker_mark(id),
-                layout: lab.scene.layout(workspace).map(|layout| layout.mode),
+                layout: lab.scene.layout(workspace).map(|layout| layout.mode()),
                 ..Targets::default()
             },
             work: Vec::new(),

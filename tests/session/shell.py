@@ -142,19 +142,26 @@ def layer(path, level, anchor):
     return role, surface
 
 
-def painted(trace, surface, size=None):
+def painted(trace, surface, size=None, offset=0):
     # Require an attach and frame request on the same commit of this root.
     # Registry roundtrips, cursor buffers and callbacks on other roots don't count.
-    start = 0
-    for commit in re.finditer(rf"{surface}\.commit\(\)", trace):
-        batch = trace[start:commit.start()]
+    attachments = re.compile(rf"{surface}\.attach\((wl_buffer[@#]\d+),")
+    frames = re.compile(rf"{surface}\.frame\(new id (wl_callback[@#]\d+)\)")
+    start = offset
+    for commit in re.compile(rf"{surface}\.commit\(\)").finditer(trace, offset):
+        attach = attachments.search(trace, start, commit.start())
+        callback = frames.search(trace, start, commit.start())
         start = commit.end()
-        attach = re.search(rf"{surface}\.attach\((wl_buffer[@#]\d+),", batch)
-        callback = re.search(rf"{surface}\.frame\(new id (wl_callback[@#]\d+)\)", batch)
-        if not attach or not callback or f"{callback[1]}.done(" not in trace[start:]:
+        if not attach or not callback or trace.find(f"{callback[1]}.done(", start) < 0:
             continue
-        if size is None or re.search(
-                rf"\.create_buffer\(new id {attach[1]}, \d+, {size[0]}, {size[1]},", trace[:start]):
+        if size is None:
+            return True
+        # On restore, Waybar can reuse an earlier buffer. Its ID may also
+        # have been recycled, so use the last allocation before this attach.
+        prefix = f".create_buffer(new id {attach[1]}, "
+        allocation = trace.rfind(prefix, 0, attach.start())
+        if allocation >= 0 and re.compile(rf"\d+, {size[0]}, {size[1]},").match(
+                trace, allocation + len(prefix)):
             return True
     return False
 
@@ -245,33 +252,40 @@ def layouts(keyboard, head):
     previous = 32  # exclude the empty widget before the first JSON update
     frame = owner = None
     status = bar = foot = 0
-    for layout, key in (("scroll", None), ("master-stack", e.KEY_SPACE),
-                        ("grid", e.KEY_G), ("master-stack", e.KEY_G)):
-        if key is not None:
+    for layout, *codes in (
+        ("scroll",),
+        ("master-stack", e.KEY_SPACE),
+        ("grid", e.KEY_G),
+        ("master-stack", e.KEY_G),
+        ("monocle", e.KEY_LEFTSHIFT, e.KEY_M),
+        ("master-stack", e.KEY_LEFTSHIFT, e.KEY_M),
+    ):
+        if codes:
             status, bar, foot = (path.stat().st_size for path in (STATUS, BAR, FOOT))
-            chord(keyboard, key)
+            chord(keyboard, *codes)
         # Read the actual custom module's pipe, not a second yam waybar process.
         trace_event(STATUS, rf'(?=.*"text":"1 {layout}")(?=.*Focused)'.encode(), status)
-        state = json.loads(check_output(["yam", "desktop"], timeout=3, **pilot()))
+        event = json.loads(check_output(["yam", "desktop"], timeout=3, **pilot()))
+        assert event["state"]["outputs"][0]["displayed"]["layout"] == layout
         with STATUS.open("rb") as lines:
             lines.seek(status)
-            shown = Status([state], map(json.loads, lines), head["connector"]).shown(1, focused=True)
+            shown = Status([event], map(json.loads, lines), head["connector"]).shown(1, focused=True)
         assert owner is None or owner == shown
         owner = shown
 
         def changed():
             nonlocal previous
-            trace = BAR.read_text()[bar:]
-            zones = re.findall(rf"{role}\.set_exclusive_zone\((-?\d+)\)", trace)
+            trace = BAR.read_text()
+            zones = re.findall(rf"{role}\.set_exclusive_zone\((-?\d+)\)", trace[bar:])
             if not zones:
                 return False
             zone = int(zones[-1])
-            if layout == "grid":
+            if layout in ("grid", "monocle"):
                 if not 32 < zone < previous:
                     return False
             elif zone <= previous:
                 return False
-            if not painted(trace, surface, (head["width"], zone)):
+            if not painted(trace, surface, (head["width"], zone), bar):
                 return False
             if not resized(foot, head["height"] - zone):
                 return False

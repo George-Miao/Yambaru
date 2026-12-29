@@ -66,6 +66,12 @@ exact command and tty, then `kill -TERM PID` with its numeric process ID.
   app's limits. Move or resize it, retile it, then float it again on the
   same workspace to restore those bounds. Restore a maximized or
   fullscreen window before toggling floating.
+- **Super + Shift + M** (`toggle-monocle`) shows one tiled window at a
+  time. Panels and floating windows stay in place. With a tile focused,
+  **Super + Left / Right** cycles through the mapped tiles and wraps at
+  either end. Minimized windows stay out of the cycle. Press
+  **Super + Shift + M** again or **Super + Space** to return to your
+  previous layout. Monocle does not tell the app it is maximized or fullscreen.
 - **Super + M** maximizes the focused window within the work area.
   **Super + F** uses the whole display. Press the same shortcut again to
   restore the window. If you entered fullscreen from maximized, Super + F
@@ -136,9 +142,10 @@ action = "move-to-next-workspace"
 With [Home Manager](#optional-wayland-login), set
 `wayland.windowManager.yambaru.settings.keyboard.extra_bindings` to a list
 of the same entries. Only the desktop accepts `extra_bindings`, even an
-empty list. The move actions, `toggle-grid`, `toggle-floating`,
-`toggle-maximized`, `toggle-fullscreen`, `minimize` and `restore-minimized` are also
-desktop-only. They run on press, not on release or repeat.
+empty list. The move actions, `toggle-grid`, `toggle-monocle`,
+`toggle-floating`, `toggle-maximized`, `toggle-fullscreen`, `minimize`
+and `restore-minimized` are also desktop-only. They run on press, not on
+release or repeat.
 
 If you bind `minimize`, keep a reachable `restore-minimized` shortcut in
 every keyboard layout. Without a restore shortcut the desktop ignores

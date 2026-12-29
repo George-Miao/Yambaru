@@ -11,7 +11,7 @@ use wayland_protocols::xdg::shell::server::xdg_toplevel::State as XdgState;
 use yambaru_color::style::Style;
 use yambaru_core::control::Control;
 use yambaru_core::geometry::Size;
-use yambaru_core::layout::{Expansion, Limits};
+use yambaru_core::layout::{Expansion, Limits, Mode};
 use yambaru_core::presented::{Configures, Error, Surface};
 use yambaru_core::{OutputId, Placement, WindowId, WorkspaceId, scene};
 
@@ -344,6 +344,24 @@ impl Workspaces {
         }
     }
 
+    // Only an authorized first buffer may replace the tiled incumbent.
+    // A provisional configure or stale launch must not cover the keyboard.
+    pub(in crate::session) fn reveal_map(&mut self, window: &Window) {
+        if let Role::Member(id, _) = self.clients[&key(window)].role
+            && let Some(workspace) = self.scene.desktop().home(id)
+            && self.scene.desktop().is_visible(Placement {
+                window: id,
+                workspace,
+            })
+            && self
+                .scene
+                .layout(workspace)
+                .is_some_and(|l| l.mode() == Mode::Monocle)
+        {
+            self.scene.layout_mut(workspace).unwrap().reveal(id, 0);
+        }
+    }
+
     pub(in crate::session) fn commit(&mut self, window: &Window) {
         let geometry = rect(buffer::projected_geometry(window));
         let client = self.clients.get_mut(&key(window)).expect("configured role");
@@ -435,6 +453,10 @@ impl Workspaces {
                         && self.scene.control().grab().is_none()
                         && !self.navigation.active()
                         && self.pending_focus.is_none()
+                        && self
+                            .scene
+                            .layout(workspace)
+                            .is_none_or(|l| l.mode() != Mode::Monocle)
                     {
                         self.scene
                             .focus(Placement { window, workspace })

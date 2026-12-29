@@ -234,7 +234,7 @@ impl State {
                     && !lab
                         .scene
                         .layout(workspace)
-                        .is_some_and(|layout| layout.mode == Mode::Scroll)
+                        .is_some_and(|layout| layout.mode() == Mode::Scroll)
                 {
                     lab.navigation.cancel();
                 }
@@ -607,19 +607,24 @@ impl State {
                     self.keys.request(Request::Spawn(argv));
                 }
             }
-            Shortcut::ToggleLayout | Shortcut::ToggleGrid => {
+            Shortcut::ToggleLayout | Shortcut::ToggleGrid | Shortcut::ToggleMonocle => {
                 if let Some(output) = self.shortcut_output() {
+                    let owner = self.focused_target();
                     let lab = self.workspaces.as_mut().unwrap();
                     let workspace = lab.displayed[&output].workspace;
                     let layout = lab.scene.layout_mut(workspace).expect("active workspace");
-                    if matches!(action, Shortcut::ToggleGrid) || layout.mode == Mode::Grid {
-                        layout.toggle_grid();
-                    } else {
-                        layout.mode = if layout.mode == Mode::Scroll {
-                            Mode::Master
-                        } else {
-                            Mode::Scroll
-                        };
+                    let previous = layout.mode();
+                    layout.toggle_mode(match action {
+                        Shortcut::ToggleGrid => Mode::Grid,
+                        Shortcut::ToggleMonocle => Mode::Monocle,
+                        _ => previous,
+                    });
+                    // Enter with the presented tile and keep a cycled tile
+                    // reachable when returning to a scrolled workspace.
+                    if (previous == Mode::Monocle || layout.mode() == Mode::Monocle)
+                        && let Some(owner) = owner.filter(|t| t.placement.workspace == workspace)
+                    {
+                        layout.reveal(owner.placement.window, 0);
                     }
                     self.dirty = true;
                 }

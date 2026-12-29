@@ -108,7 +108,7 @@ impl Drag {
         };
         let layout = scene.layout(origin.active.id)?;
         if kind == Kind::Pan {
-            if grab.kind() != Grab::Pan || layout.mode != Mode::Scroll {
+            if grab.kind() != Grab::Pan || layout.mode() != Mode::Scroll {
                 return None;
             }
         } else if grab.kind() != Grab::Drag || grab.target()? != source?.target {

@@ -138,6 +138,104 @@ fn provisional_and_hidden_clients_do_not_mask_an_offscreen_committed_neighbor() 
     );
 }
 
+#[test]
+fn monocle_proposes_new_sizes_without_displacing_mapped_content() {
+    let (mut scene, [a, pending, hidden, b]) = strip();
+    let workspace = a.placement.workspace;
+    let clients = |id| {
+        if id == pending.placement.window {
+            Client::default()
+        } else {
+            mapped(id)
+        }
+    };
+    scene.desktop_mut().hide(hidden.placement).unwrap();
+    scene
+        .layout_mut(workspace)
+        .unwrap()
+        .set_mode(layout::Mode::Monocle);
+    scene.solve(head, clients).unwrap();
+    let area = head(a.output).area;
+    assert_eq!(scene.control().view(a).unwrap().clip, area);
+    assert_eq!(
+        scene
+            .control()
+            .feedback(pending.placement.window)
+            .unwrap()
+            .size,
+        area.size
+    );
+    assert_eq!(scene.control().lifetime(pending), None);
+    assert_eq!(scene.control().feedback(b.placement.window), None);
+    let preview = scene
+        .preview(a.output, workspace, head(a.output), None, clients)
+        .unwrap()
+        .unwrap();
+    assert_eq!(preview, [scene.control().view(a).unwrap()]);
+    let request = scene
+        .neighbor(
+            scene.control().lifetime(a).unwrap(),
+            Direction::Right,
+            head(a.output),
+            |id| clients(id).geometry.is_some(),
+        )
+        .unwrap();
+    let Some(Neighbor::Reveal(request)) = request else {
+        panic!("expected a mapped sibling")
+    };
+    assert!(scene.reveal(&request));
+    assert_eq!(scene.control_mut().keyboard(b), Transfer::Rejected);
+    scene.solve(head, clients).unwrap();
+    assert_eq!(scene.revealed(request), Some(b));
+    assert_eq!(scene.control().lifetime(a), None);
+    assert_eq!(scene.control_mut().keyboard(a), Transfer::Rejected);
+    assert_eq!(scene.control().view(b).unwrap().clip, area);
+    scene.solve(head, mapped).unwrap();
+    assert_eq!(scene.control().lifetime(pending), None);
+    assert_eq!(scene.control().view(b).unwrap().clip, area);
+}
+
+#[test]
+fn moving_into_monocle_reveals_the_arrival_instead_of_the_old_occupant() {
+    let (mut scene, [a, _]) = strip();
+    let output = a.output;
+    let tail = *scene.desktop().list(output).unwrap().last().unwrap();
+    let resident = scene.desktop_mut().open(tail).unwrap();
+    scene
+        .layout_mut(tail)
+        .unwrap()
+        .set_mode(layout::Mode::Monocle);
+    scene
+        .focus(Placement {
+            window: resident,
+            workspace: tail,
+        })
+        .unwrap();
+    let from = scene.control().lifetime(a).unwrap();
+    let arrival = scene.move_home(from, tail).unwrap();
+    scene.desktop_mut().activate(output, tail).unwrap();
+    scene.solve(head, mapped).unwrap();
+    let target = Target {
+        output,
+        placement: arrival,
+    };
+    assert_eq!(
+        scene.views(output).map(|v| v.target).collect::<Vec<_>>(),
+        [target]
+    );
+    assert_eq!(scene.control().owner(resident), None);
+    assert!(scene.minimize(scene.control().lifetime(target).unwrap()));
+    scene.solve(head, mapped).unwrap();
+    assert_eq!(
+        scene.control().owner(resident).unwrap().placement.workspace,
+        tail
+    );
+    assert_eq!(scene.restore_minimized(tail), Some(arrival));
+    scene.solve(head, mapped).unwrap();
+    assert_eq!(scene.control().owner(arrival.window), Some(target));
+    assert_eq!(scene.control().owner(resident), None);
+}
+
 fn shared() -> (Scene, Target, Target, Target) {
     let (mut scene, [origin]) = strip();
     let (output, workspace) = connect(&mut scene, "dock");

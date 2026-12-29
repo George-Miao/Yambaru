@@ -70,6 +70,12 @@ fn extra_bindings_extend_only_the_selected_desktop_shortcuts() {
         modifiers = ["super", "ctrl"]
         action = "toggle-grid"
         cooldown_ms = 100
+
+        [[keyboard.extra_bindings]]
+        code = 50
+        modifiers = ["super", "ctrl"]
+        action = "toggle-monocle"
+        cooldown_ms = 125
     "#;
     let defaults = keyboard::Profile::desktop().bindings.unwrap();
     for (base, expected) in [("", defaults.as_slice()), ("keyboard.bindings=[]", &[][..])] {
@@ -78,8 +84,17 @@ fn extra_bindings_extend_only_the_selected_desktop_shortcuts() {
         let bindings = file.keyboard.resolve(true).unwrap().bindings.unwrap();
         let (base, additions) = bindings.split_at(expected.len());
         assert_eq!(base, expected);
-        let [previous, next, maximize, fullscreen, floating, grid] = additions else {
-            panic!("expected both moves and all four toggles after the selected shortcuts");
+        let [
+            previous,
+            next,
+            maximize,
+            fullscreen,
+            floating,
+            grid,
+            monocle,
+        ] = additions
+        else {
+            panic!("expected both moves and all five toggles after the selected shortcuts");
         };
         assert_eq!(previous.action, Action::MoveToPreviousWorkspace);
         assert_eq!(previous.key, Key::Symbol("Home".into()));
@@ -99,6 +114,9 @@ fn extra_bindings_extend_only_the_selected_desktop_shortcuts() {
         assert_eq!(grid.action, Action::ToggleGrid);
         assert_eq!(grid.trigger, Trigger::Press);
         assert_eq!(grid.cooldown_ms, 100);
+        assert_eq!(monocle.action, Action::ToggleMonocle);
+        assert_eq!(monocle.trigger, Trigger::Press);
+        assert_eq!(monocle.cooldown_ms, 125);
         parse(text.as_bytes(), Policy::DesktopLogin).unwrap();
     }
 }
@@ -160,10 +178,12 @@ fn extra_bindings_cannot_shadow_a_chord_in_any_layout() {
         ("", "code=33\nmodifiers=['super']"),
         ("", "symbol='g'\nmodifiers=['super']"),
         ("", "symbol='m'\nmodifiers=['super']"),
+        ("", "code=50\nmodifiers=['super','shift']"),
         ("", "code=35\nmodifiers=['super']"),
         ("", "code=35\nmodifiers=['super','shift']"),
         // Physical M on US produces a comma on French AZERTY.
         ("", "symbol='comma'\nmodifiers=['super']"),
+        ("", "symbol='comma'\nmodifiers=['super','shift']"),
         ("", "symbol='s'\nmodifiers=['shift','super']"),
         ("", "code=25\nmodifiers=['super']"),
         ("", "code=25\nmodifiers=['shift','super']"),
@@ -217,6 +237,7 @@ fn native_rejects_desktop_commands_but_keeps_layout_switching() {
         "'spawn'\ncommand=['foot']",
         "'toggle-layout'",
         "'toggle-grid'",
+        "'toggle-monocle'",
         "'toggle-presentation'",
         "'toggle-floating'",
         "'toggle-maximized'",
@@ -245,6 +266,7 @@ fn native_rejects_desktop_commands_but_keeps_layout_switching() {
 fn desktop_press_actions_reject_release_and_repeat() {
     for action in [
         "toggle-grid",
+        "toggle-monocle",
         "toggle-presentation",
         "toggle-floating",
         "toggle-maximized",

@@ -53,6 +53,24 @@ impl Plan {
     /// Prefer candidates in the same lane, then nearest along the requested
     /// axis, then transverse distance and finally stable identity.
     pub fn neighbor(&self, window: WindowId, direction: Direction) -> Option<WindowId> {
+        let index = self.slots.iter().position(|slot| slot.window == window)?;
+        let source = self.slots[index];
+        if self.mode == Mode::Monocle && source.layer == Layer::Tile {
+            // No geometric distance separates the stacked tiles. Rotate
+            // around the presented source, ignoring floats and the source.
+            let mut others = self.slots[index + 1..]
+                .iter()
+                .chain(&self.slots[..index])
+                .filter(|slot| slot.layer == Layer::Tile);
+            let sibling = match direction {
+                Direction::Left => others.next_back(),
+                Direction::Right => others.next(),
+                Direction::Up | Direction::Down => None,
+            };
+            if let Some(slot) = sibling {
+                return Some(slot.window);
+            }
+        }
         let axes = |r: Rect| {
             let x = i64::from(r.origin.x);
             let y = i64::from(r.origin.y);
@@ -65,9 +83,10 @@ impl Plan {
                 Direction::Down => (cy, x, r.right()),
             }
         };
-        let (center, low, high) = axes(self.slots.iter().find(|s| s.window == window)?.rect);
+        let (center, low, high) = axes(source.rect);
         self.slots
             .iter()
+            .filter(|slot| self.mode != Mode::Monocle || slot.clip.is_some())
             .filter_map(|slot| {
                 let (other, start, end) = axes(slot.rect);
                 (other > center).then_some((
@@ -83,7 +102,7 @@ impl Plan {
 
     /// Insertion zones belong only to the frontmost visible tile at the point.
     /// In a strip the outer quarters create columns and the middle splits rows.
-    /// In master-stack and grid, top and bottom halves insert before and after.
+    /// In flat orders, top and bottom halves insert before and after.
     pub fn target_at(&self, point: Point) -> Option<Target> {
         self.slots
             .iter()

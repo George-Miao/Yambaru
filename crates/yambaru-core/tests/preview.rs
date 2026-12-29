@@ -152,7 +152,7 @@ fn adjacent_shared_content_uses_local_limits_without_authority_or_configures() {
             workspace: home,
         })
         .unwrap();
-    scene.layout_mut(other).unwrap().mode = Mode::Master;
+    scene.layout_mut(other).unwrap().set_mode(Mode::Master);
     let mut surface = Surface::new(shared, Duration::from_millis(200));
     scene.solve(output, |_| Client::default()).unwrap();
     let request = surface
@@ -266,7 +266,7 @@ fn empty_hidden_provisional_and_letterboxed_slots_publish_no_passive_pixels() {
     scene.desktop_mut().set_minimized(narrow, true).unwrap();
     assert!(preview(&scene, id, home, 0).is_empty());
     scene.desktop_mut().set_minimized(narrow, false).unwrap();
-    scene.layout_mut(home).unwrap().mode = Mode::Master;
+    scene.layout_mut(home).unwrap().set_mode(Mode::Master);
     let whole = preview(&scene, id, home, i32::MAX);
     assert_eq!(whole[0].slot, output(id).area);
 }

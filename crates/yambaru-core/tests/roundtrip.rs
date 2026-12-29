@@ -17,7 +17,7 @@ fn rect(x: i32, y: i32, width: u32, height: u32) -> Rect {
 
 fn tiles(desktop: &Desktop, workspace: WorkspaceId, mode: Mode) -> Layout {
     let mut layout = Layout::default();
-    layout.mode = mode;
+    layout.set_mode(mode);
     for window in desktop.eligible(workspace) {
         assert!(layout.insert(window, Limits::default()));
     }

@@ -61,7 +61,7 @@ impl<'a> Inventory<'a> {
         layout(
             self.scene
                 .layout(workspace)
-                .map(|l| l.mode)
+                .map(|l| l.mode())
                 .unwrap_or_default(),
         )
     }
@@ -256,6 +256,7 @@ fn layout(mode: Mode) -> Layout {
         Mode::Scroll => Layout::Scroll,
         Mode::Master => Layout::MasterStack,
         Mode::Grid => Layout::Grid,
+        Mode::Monocle => Layout::Monocle,
     }
 }
 

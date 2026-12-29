@@ -283,6 +283,9 @@ impl State {
                     focus = self.place_initial(window, focus);
                 }
                 if focus {
+                    if let Some(lab) = &mut self.workspaces {
+                        lab.reveal_map(window);
+                    }
                     self.focus(Some(window));
                 }
             }

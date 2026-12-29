@@ -99,9 +99,9 @@ fn actual_accepted_clip_defines_target_zones_and_inward_guides() {
 fn centered_group_respects_rows_keeps_opposite_edge_and_does_not_edit_master() {
     let output = rect(-100, 0, 601, 305);
     let mut state = layout();
-    state.mode = Mode::Master;
+    state.set_mode(Mode::Master);
     let master = state.solve(output).unwrap();
-    state.mode = Mode::Scroll;
+    state.set_mode(Mode::Scroll);
     state.center = yambaru_core::layout::Center::Always;
     state.place(
         C,
@@ -130,18 +130,18 @@ fn centered_group_respects_rows_keeps_opposite_edge_and_does_not_edit_master() {
     assert_eq!(slot(&applied, C).rect, rect(79, 153, 271, 152));
     assert_eq!(slot(&applied, B), slot(&initial, B));
     assert!(!state.resize(drag, press));
-    state.mode = Mode::Master;
+    state.set_mode(Mode::Master);
     state.placement_mut(A).unwrap().limits = Limits::default();
     state.placement_mut(C).unwrap().limits = Limits::default();
     assert_eq!(state.solve(output).unwrap(), master);
-    state.mode = Mode::Scroll;
+    state.set_mode(Mode::Scroll);
     assert_eq!(state.solve(output).unwrap(), applied);
 }
 
 #[test]
 fn master_split_moves_from_either_side_inside_both_clients_limits() {
     let mut state = layout();
-    state.mode = Mode::Master;
+    state.set_mode(Mode::Master);
     state.gaps.inner = 7;
     state.placement_mut(A).unwrap().limits = limits(150, 1, 421, 500);
     state.placement_mut(B).unwrap().limits = limits(201, 1, 340, 500);
@@ -341,9 +341,9 @@ fn autoscroll_clamps_to_actual_centered_edges_then_reverses_immediately() {
     assert_eq!(last.rect.right(), output.right());
     assert_eq!(state.clamp_pan(output, 1), Some(0));
     assert_eq!(state.clamp_pan(output, -1), Some(-1));
-    state.mode = Mode::Master;
+    state.set_mode(Mode::Master);
     assert_eq!(state.clamp_pan(output, 1), None);
-    state.mode = Mode::Scroll;
+    state.set_mode(Mode::Scroll);
     state.expand(Some((A, Expansion::Maximized)));
     assert_eq!(state.clamp_pan(output, -10), None);
 }

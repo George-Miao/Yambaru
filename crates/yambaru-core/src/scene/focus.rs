@@ -137,14 +137,19 @@ impl Scene {
         }
         let mut plan = state
             .layout
-            .project(head.area, None, |id, tile| {
-                self.desktop
-                    .is_visible(Placement {
-                        window: id,
-                        workspace,
-                    })
-                    .then_some(tile.limits)
-            })?
+            .project(
+                head.area,
+                None,
+                |id, tile| {
+                    self.desktop
+                        .is_visible(Placement {
+                            window: id,
+                            workspace,
+                        })
+                        .then_some(tile.limits)
+                },
+                |_| true,
+            )?
             .plan;
         // Provisional clients still consume geometry. Filtering them before
         // solving would change the lane and distance of their neighbors.
