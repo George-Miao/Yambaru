@@ -120,6 +120,8 @@ fn cancellation_drains_pointer_and_key_pairs_through_prompt_removal() {
         queue.dispatch_pending(&mut client).unwrap();
     }
     show(&mut f, 1);
+    let edge = 40 * 400 + 46 * 4;
+    assert_eq!(f.slot.0[edge..edge + 3], [255; 3]);
     f.session.input(TestInput::Button(0x110, true, 3));
     f.session.input(TestInput::Motion(52., 33., 4));
     press(&mut f.session, 1);
@@ -129,6 +131,9 @@ fn cancellation_drains_pointer_and_key_pairs_through_prompt_removal() {
     assert!(f.session.state.grab_owner().is_none());
     f.session.state.paint_cast();
     show(&mut f, 2);
+    // The reused slot must show the client again, not a retained outline.
+    assert_eq!(f.slot.0[edge..edge + 3], [73; 3]);
+    assert_eq!(&f.slot.0[20 * 400 + 24 * 4..][..3], [73; 3]);
     f.session.input(TestInput::Key(30, false, 8));
     f.session.input(TestInput::Button(0x110, false, 9));
     f.session.state.paint_cast();

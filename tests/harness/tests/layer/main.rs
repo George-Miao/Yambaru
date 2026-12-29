@@ -153,9 +153,8 @@ fn panel_reserves_only_while_mapped_on_its_head() {
             bar.show();
             resize(&mut right, 448);
             server.call(|s| {
-                // The panel occupies physical rows [6,48). At logical x=120
-                // the same point shows bare XDG content when the bar retires,
-                // outside the workspace label at x=[8,108).
+                // The panel occupies physical rows [6,48). The same points
+                // show bare XDG content when the bar retires.
                 assert_eq!(pixel(s, 1, 120, 30), GREEN);
                 assert_eq!(pixel(s, 1, 180, 30), GREEN);
                 assert_eq!(pixel(s, 1, 900, 30), GREEN);
@@ -269,8 +268,7 @@ fn composition(runtime: &Path, server: &Server) {
     resize(&mut app, 448);
     let child = bar.child();
     bar.sync();
-    // At logical y=36 the synced child extends below the panel (y=32)
-    // but does not overlap the CONTROL label starting at y=40.
+    // At logical y=36 the synced child extends below the panel (y=32).
     server.call(|s| assert_eq!(pixel(s, 1, 390, 54), BLUE));
     bar.show();
     let mut toast = notice(server, output);

@@ -1,5 +1,5 @@
-//! Display-only workspace foreground. The presentation receipt tracks visible
-//! drop affordances and overview shortcuts, never the glyphs as client layers.
+//! Only interactive controls need a foreground. Keep the displayed drop
+//! targets and overview shortcuts in the same receipt as their pixels.
 
 use std::io;
 
@@ -7,7 +7,6 @@ use smithay::backend::renderer::pixman::PixmanRenderer;
 use smithay::output::Output;
 use smithay::reexports::pixman::{Box32, Color, Image, Operation};
 use smithay::utils::Rectangle;
-use yambaru_core::control::Role;
 use yambaru_core::drag::{Kind, Preview};
 use yambaru_core::geometry::{Point, Rect, Size};
 use yambaru_core::{OutputId, scene};
@@ -33,7 +32,6 @@ pub(super) use self::shelf::Shelf;
 const ACTIVE: u32 = 0x80b5ff;
 const IDLE: u32 = 0x617186;
 const VIEW: u32 = 0xbf9bff;
-const URGENT: u32 = 0xffb642;
 const VALID: u32 = 0x4ce6c2;
 const INVALID: u32 = 0xff536b;
 
@@ -55,11 +53,8 @@ struct Foreground<'a> {
     spec: scene::Output,
     canvas: Canvas<'a>,
     font: Font<'a>,
-    kind: Option<Kind>,
-    preview: Option<&'a Preview>,
+    preview: &'a Preview,
     pointer: Point,
-    idle: Option<Rect>,
-    status: Option<Rect>,
 }
 
 impl State {
@@ -102,7 +97,7 @@ impl State {
         } else {
             Canvas::direct(image)
         };
-        if let Some(hud) = self.indicators(id, output, canvas, targets)? {
+        if let Some(hud) = self.drag_hud(id, output, canvas, targets)? {
             hud.blend(image)?;
         }
         Ok(())
@@ -155,7 +150,7 @@ impl State {
         if let Some(mark) = plan.picker() {
             return self.picker_hint(mark, output, canvas);
         }
-        self.indicators(id, output, canvas, &mut plan.targets)
+        self.drag_hud(id, output, canvas, &mut plan.targets)
     }
 
     pub(super) fn draw_picker(
@@ -187,17 +182,16 @@ impl State {
         Ok(())
     }
 
-    fn indicators(
+    fn drag_hud(
         &self,
         id: usize,
         output: &Output,
         canvas: Canvas<'_>,
         targets: &mut Targets,
     ) -> io::Result<Option<Hud>> {
-        let kind = self.drag_kind();
-        if targets.fullscreen.is_some() && kind.is_none() {
+        let Some(preview) = self.drag_preview() else {
             return Ok(None);
-        }
+        };
         let lab = self.workspaces.as_deref().expect("workspace session");
         let (head, spec) = lab.heads[&id];
         let pointer = self.pointer.current_location().to_i32_floor::<i32>();
@@ -207,26 +201,15 @@ impl State {
             spec,
             canvas,
             font: lab.labels.font(output.current_scale().fractional_scale()),
-            kind,
-            preview: self.drag_preview(),
-            idle: None,
-            status: None,
+            preview,
             pointer: Point {
                 x: pointer.x,
                 y: pointer.y,
             },
         };
         foreground.feedback()?;
-        // A resize on a different head must not bring back idle labels
-        // here. Move and share still need their visible drop targets.
-        if targets.fullscreen.is_none() || matches!(kind, Some(Kind::Move | Kind::Share)) {
-            foreground.destinations(targets)?;
-        }
-        if targets.fullscreen.is_none() {
-            if self.idle.presenting && kind.is_none() {
-                foreground.status(URGENT, "", "PRESENTING")?;
-            }
-            foreground.roles(targets)?;
+        if let Some(kind @ (Kind::Move | Kind::Share)) = self.drag_kind() {
+            foreground.destinations(targets, kind)?;
         }
         foreground.canvas.finish(foreground.font)
     }
@@ -285,9 +268,7 @@ impl Foreground<'_> {
     }
 
     fn feedback(&mut self) -> io::Result<()> {
-        let (Some(kind), Some(preview)) = (self.kind, self.preview) else {
-            return Ok(());
-        };
+        let preview = self.preview;
         let area = self.spec.area;
         if let Some(ghost) = preview.ghost.filter(|r| r.intersection(area).is_some()) {
             self.stroke(
@@ -309,38 +290,7 @@ impl Foreground<'_> {
                 }
             }
         }
-        if area.contains(self.pointer) && area.size.height() >= 120 && area.size.width() >= 116 {
-            let action = match kind {
-                Kind::Move => "MOVE",
-                Kind::Share => "SHARE",
-                Kind::Resize => "RESIZE",
-                Kind::Pan => "PAN",
-            };
-            let (color, prefix) = if preview.valid {
-                (VALID, "")
-            } else {
-                (INVALID, "NO ")
-            };
-            self.status(color, prefix, action)?;
-        }
         Ok(())
-    }
-
-    fn status(&mut self, color: u32, prefix: &str, text: &str) -> io::Result<()> {
-        let area = self.spec.area;
-        let width = self.width(prefix, text);
-        if area.size.height() < (HEIGHT + 2 * MARGIN) as u32
-            || area.size.width() < (width + 2 * MARGIN) as u32
-        {
-            return Ok(());
-        }
-        let bounds = badge(
-            area.origin.x + MARGIN,
-            (area.bottom() - i64::from(HEIGHT + MARGIN)) as i32,
-            width,
-        );
-        self.status = Some(bounds);
-        self.label(bounds, color, prefix, text)
     }
 
     fn width(&self, prefix: &str, text: &str) -> i32 {
@@ -352,56 +302,5 @@ impl Foreground<'_> {
             .div_ceil(u64::from(self.spec.scale.units()))
             .min((i32::MAX - 12) as u64) as i32
             + 12
-    }
-
-    fn roles(&mut self, targets: &Targets) -> io::Result<()> {
-        let passive = targets.is_passive();
-        for (i, (view, fit, _)) in targets.tiles.iter().enumerate() {
-            let [left, top, right, bottom] = fit.clip();
-            let owner = !passive && self.lab.scene.control().role(view.target) == Some(Role::Owner);
-            let urgent = self.lab.urgent(view.target.placement.window);
-            let color = if urgent {
-                URGENT
-            } else if owner {
-                VALID
-            } else {
-                VIEW
-            };
-            let text = if owner { "CONTROL" } else { "VIEW" };
-            let mark = if urgent { "!" } else { "" };
-            let width = self.width(mark, text);
-            if right.floor() - left.ceil() < f64::from(width + 2 * MARGIN)
-                || bottom.floor() - top.ceil() < f64::from(HEIGHT + 2 * MARGIN)
-            {
-                continue;
-            }
-            let x = right.floor() as i32 - width - MARGIN;
-            let y = top.ceil() as i32 + MARGIN;
-            for y in [y, bottom.floor() as i32 - HEIGHT - MARGIN] {
-                let rect = badge(x, y, width);
-                let covered = self.status.is_some_and(|r| r.intersection(rect).is_some())
-                    || self.idle.is_some_and(|r| r.intersection(rect).is_some())
-                    || targets
-                        .indicators
-                        .iter()
-                        .any(|(r, _)| r.intersection(rect).is_some())
-                    || targets
-                        .obstructions
-                        .iter()
-                        .any(|r| r.intersection(rect).is_some())
-                    || targets.tiles[..i].iter().any(|(_, fit, _)| {
-                        let [l, t, r, b] = fit.clip();
-                        l < rect.right() as f64
-                            && t < rect.bottom() as f64
-                            && r > f64::from(x)
-                            && b > f64::from(y)
-                    });
-                if !covered {
-                    self.label(rect, color, mark, text)?;
-                    break;
-                }
-            }
-        }
-        Ok(())
     }
 }

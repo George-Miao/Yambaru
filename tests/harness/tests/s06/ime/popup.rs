@@ -13,7 +13,6 @@ use super::{
     deactivated, editor, enable, left, provider, run,
 };
 
-const TAG: [u8; 3] = [0xbf, 0x9b, 0xff];
 const OTHER: [u8; 3] = [255, 255, 0];
 
 fn paint(ime: &mut Provider, popup: &mut Popup) -> [u64; 2] {
@@ -241,9 +240,7 @@ fn candidate_tree_follows_only_the_controlling_projection() {
             presented(&mut ime, ids);
             membership(&mut ime, &popup, &[]);
             server.call(|s| {
-                // The tag badge starts at this very row. Its border is
-                // visible immediately left of, but not above, the list.
-                assert_eq!(pixel(s, 1, 47, 54), TAG);
+                assert_eq!(pixel(s, 1, 47, 54), RED);
                 assert_eq!(pixel(s, 1, 48, 53), RED);
                 assert_eq!(pixel(s, 1, 48, 54), BLUE);
                 assert_eq!(pixel(s, 1, 66, 72), GREEN);
@@ -271,7 +268,7 @@ fn candidate_tree_follows_only_the_controlling_projection() {
                 [(popup.surface().clone(), (56, 32, 1, 12))]
             );
             server.call(|s| {
-                assert_eq!(pixel(s, 1, 48, 54), TAG);
+                assert_eq!(pixel(s, 1, 48, 54), RED);
                 assert_eq!(pixel(s, 1, 143, 101), RED);
                 assert_eq!(pixel(s, 1, 864, 648), BLUE);
                 assert_eq!(pixel(s, 1, 882, 666), GREEN);

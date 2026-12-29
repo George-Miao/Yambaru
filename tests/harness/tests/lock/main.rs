@@ -222,12 +222,9 @@ fn popup(server: &Server, app: &mut Client) {
     tap(server, 4);
     received(app, Surface::Popup, 4);
     server.call(|s| {
-        // The workspace badge covers y=8..32 over the black 50x50 child.
-        // Probe the badge, exposed child, red gap and grabbed popup at the
-        // same positions checked on the first black and subsequent UI frames.
-        let badge = pixel(s, 0, 20, 20);
-        assert_ne!(badge, BLACK, "badge indistinguishable from child");
-        assert_ne!(badge, RED, "badge indistinguishable from parent");
+        // Probe the child, red gap and grabbed popup at the same positions
+        // checked on the first black and subsequent lock frames.
+        assert_eq!(pixel(s, 0, 20, 20), BLACK);
         assert_eq!(pixel(s, 0, 20, 40), BLACK);
         assert_eq!(pixel(s, 0, 60, 60), RED);
         assert_eq!(pixel(s, 0, 70, 75), BLACK);
@@ -336,6 +333,8 @@ fn sole_head(runtime: &Path, server: &Server) {
         let (current, shown) = head(s, 0);
         assert_ne!(current, old);
         assert_eq!(shown, workspace);
+        assert_eq!(pixel(s, 0, 20, 20), RED);
+        assert_eq!(pixel(s, 0, 311, 9), RED);
         assert_eq!(pixel(s, 0, 210, 240), RED);
     });
     assert_eq!(app.output(), replacement);
@@ -533,6 +532,8 @@ fn recovery(runtime: &Path, server: &Server) {
         assert!(!s.lock_covered());
         assert_eq!(s.lock_interval(), None);
         assert_eq!(pixel(s, 0, 170, 240), YELLOW);
+        assert_eq!(pixel(s, 1, 30, 30), MAGENTA);
+        assert_eq!(pixel(s, 1, 466, 14), MAGENTA);
         assert_eq!(pixel(s, 1, 255, 360), MAGENTA);
     });
     server.input(Motion(200., 240., 21));

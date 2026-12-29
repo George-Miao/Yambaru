@@ -427,14 +427,18 @@ fn xdg_feedback_input_and_scanout_share_one_fractional_projection() {
     f.session.state.update_workspaces().unwrap();
     f.session.present_workspaces().unwrap();
     f.draw();
-    // The 8..32 logical window covers physical columns 12..48. Sample
-    // below the workspace badge at logical y=28 (physical row 42).
+    // The 8..32 logical window covers physical columns 12..48.
     // Physical x=39 is inside the red buffer; logical x=39 is outside.
-    let offset = 42 * 400 + 39 * 4;
-    assert_eq!(f.slot.0[offset..offset + 3], [0, 0, 255]);
     let state = &f.session.state;
-    assert_eq!(state.workspace_target_at((26., 28.).into()), Some(target));
-    assert_eq!(state.workspace_target_at((39., 28.).into()), None);
+    for y in [20, 28] {
+        let offset = y * 3 / 2 * 400 + 39 * 4;
+        assert_eq!(f.slot.0[offset..offset + 3], [0, 0, 255]);
+        assert_eq!(
+            state.workspace_target_at((26., y as f64).into()),
+            Some(target)
+        );
+        assert_eq!(state.workspace_target_at((39., y as f64).into()), None);
+    }
 
     f.session.state.enter_scanout();
     f.session

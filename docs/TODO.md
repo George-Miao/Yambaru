@@ -4,7 +4,7 @@ Use the [delivery map](#delivery-map) to find a stage. Each checklist has expand
 
 See [AGENTS.md](../AGENTS.md) for ownership and review, and the README for the [target demo](../README.md#target-demo), [runtime contracts](../README.md#architecture) and [test fixtures](../README.md#test-pipeline).
 
-**Paused after the Framework retest.** The fixed desktop ran at 170% scale and returned cleanly to niri. The 120 Hz mode is not a measurement of sustained presentation rate. Physical frame timing, [touchpad checks](../README.md#physical-qualification-pending) and HDR link measurement still need hardware evidence.
+**Desktop status.** The [workspace controls](../README.md#workspace-lab-controls) no longer cover applications with status labels. Physical frame timing, [touchpad checks](../README.md#physical-qualification-pending) and HDR signaling still need hardware evidence.
 
 ## Delivery map
 
@@ -263,7 +263,7 @@ Super+Shift+Space switches the focused window between floating and tiled. Its pl
 **Navigation, input and animation** | Navigation and window styling available with `--native --desktop`. The private input method and window hooks remain test-only. | Session, Policy, Graphics
 
 - [x] **S06.1** Pan or switch with four fingers. Open overview with an inward pinch or Super+O, browse with two fingers and confirm with Enter or a click. Escape cancels. Three fingers remain available for drag.
-- [x] **S06.2** Show workspaces, tags, control and attention. Focus or reveal a neighbor, respect popup and modal grabs, and move, share, resize or pan with drag guides, edge scrolling and cancellation.
+- [x] **S06.2** Expose workspace, tag, control and attention state without overlaying windows. Focus or reveal a neighbor, respect popup and modal grabs, and move, share, resize or pan with drag guides, edge scrolling and cancellation.
 - [x] **S06.3** Remember XKB layouts globally or per window. Set repeat and shortcut cooldowns, respect shortcut inhibition and pair releases across reload and unplug. Apply typing suppression, natural scroll and handedness. Handle lid and tablet switches. Keep input method popups with the active editor.
 - [x] **S06.4** Use the displayed window shape for painting and pointer input. Draw rounded corners, focus rings, shadows and opacity. Set transition timings or use reduced motion. Keep the last working effect when a replacement fails.
 - [x] **Exit** The integrated navigation checks passed mixed-scale transfers, cancelled gestures, modal grabs, IME focus, held keys across reload and unplug. In `yambaru-navigation-vm`, the completed four-finger swipe switched workspaces once. The cancelled swipe and three-finger file drag did not switch. This software result does not replace the [physical pad checks](#s02) or [Gate A](#s04).
@@ -275,7 +275,7 @@ Super+Shift+Space switches the focused window between floating and tiled. Its pl
 
 **S06.1 - Gestures.** Four fingers pan horizontally or switch workspaces vertically. Lock the axis after initial movement, track directly and settle on release. Roll back on cancellation. Four-finger pinch or Mod+O opens overview. Two fingers navigate there. Reserve three fingers for drag.
 
-**S06.2 - Focus.** Show workspaces, tags and control indicators. Support Mod-drag move, resize and pan, insertion guides, edge autoscroll and Escape. A drop moves home. Share adds a tag. Handle urgency, directional focus, modal chains and grab ownership.
+**S06.2 - Focus.** Keep workspace, tag and control status off the desktop. Show drop targets only during move and share operations. Support Mod-drag move, resize and pan, insertion guides, edge autoscroll and Escape. A drop moves home. Share adds a tag. Handle urgency, directional focus, modal chains and grab ownership.
 
 **S06.3 - Devices.** Implement XKB, layout memory, repeat, cooldown, shortcut inhibition and paired releases across reload. Support touchpad suppression while typing, natural scroll, handedness and lid or tablet changes. Keep IME popups with the active placement.
 
@@ -291,13 +291,15 @@ Super+Shift+Space switches the focused window between floating and tiled. Its pl
 
 **S06.1** Returning from the empty workspace in the installed guest now restores the original client’s keyboard focus with opening animations enabled. A real `wl_keyboard` observer received no enter on a fully transparent frame or a refused flip. The first visible presentation restored focus exactly once. Switching away before that presentation cancelled the return.
 
+**S06.2** On private 100% and 150% outputs, subscribed workspaces left the client pixels unobstructed. Releasing a Share drag removed its drop targets without changing which view accepted input. Headless clients checked attention state, presentation mode, fullscreen and unlock. Vulkan checks covered the restored pixels with synchronization validation enabled. The offline config checker still rejected an invalid version before creating a session.
+
 The placement checks compare drag guides with the final window size and position. Only the initiating button completes a drop. Escape cancels the drag, including edge scrolling. A move changes home. A Share drop adds the displayed tag without moving home. The checks cover narrow tag lists, client size limits and unplug during a focus change.
 
 **S06.2** Super+Shift+Page Up or Page Down moves the focused window's home to the adjacent workspace on its output and follows it. The order does not wrap. Tags stay attached. Keyboard and drag moves leave the window in place if another maximized or fullscreen window would hide it. Headless clients check key delivery after moving to a new workspace and back, including when a non-modal dialog is open.
 
 The same private clients verify that a popup keeps input when a modal dialog opens. Closing the popup or clicking outside transfers focus directly to the dialog without sending the dismissal click to another window. A live application can request attention without taking focus. A request from a withdrawn window does neither.
 
-The keyboard checks switch between US and German layouts, reload with AltGr latched and recover inhibited shortcuts with Super+Escape. Private clients compose Japanese text. Input method popups move to the controlling output above the workspace labels, then disappear on blur. A late frame cannot restore a detached popup. Edits for the previous editor never reach the new one.
+The keyboard checks switch between US and German layouts, reload with AltGr latched and recover inhibited shortcuts with Super+Escape. Private clients compose Japanese text. Input method popups follow the controlling output and disappear on blur. A late frame cannot restore a detached popup. Edits for the previous editor never reach the new one.
 
 **S06.3** Bind `move-to-previous-workspace` and `move-to-next-workspace` to a press, not a repeat or release. `yambaru-desktop-vm` checks home, focus and key delivery after moves in both directions. It also checks that a custom move shortcut and built-in navigation still work after a conflicting reload is rejected.
 
@@ -390,7 +392,7 @@ With no manager configured, `yambaru-apps-vm` waited for Firefox to confirm the 
 
 [Trusted panels and notifications](../README.md#trusted-panels-and-notifications) are opt-in. `cargo xtask layer` checks reserved space, popup grabs, keyboard handoff and lock isolation. A click on a panel must not select an overview card underneath it. A menu dismissed while locked must not reappear on unlock. `yambaru-shell-vm` runs Waybar and mako, changes the layout, dismisses a notification by clicking it and checks that foot regains its space when the panel closes.
 
-**S07.3** Fullscreen hides ordinary top panels and idle labels on the controlling output. Overlay notifications and panels with exclusive keyboard access remain available. The headless checks cover a resize on another output and a fullscreen window with no drawable pixels. `yambaru-color` checks that a hidden panel's new buffer is presented only after a successful restore, even if the first display update fails. In `yambaru-shell-vm`, the pointer switches from Waybar to foot in fullscreen and back to the same panel on restore. A mako notification on Overlay stays clickable.
+**S07.3** Fullscreen hides ordinary top panels on the controlling output. Overlay notifications and panels with exclusive keyboard access remain available. The headless checks cover a resize on another output and a fullscreen window with no drawable pixels. `yambaru-color` checks that a hidden panel's new buffer is presented only after a successful restore, even if the first display update fails. In `yambaru-shell-vm`, the pointer switches from Waybar to foot in fullscreen and back to the same panel on restore. A mako notification on Overlay stays clickable.
 
 [Display timing](../README.md#display-timing) is a startup setting, not a live mode switch. In `yambaru-session-vm` the generated 60001 mHz request fell back to 60000 mHz. A 1920x1080 mode at 60 Hz survived a rejected reload, unplug and VT return. The same terminal retained focus and its output capture was 1920x1080. KMS tests covered rejected submissions, fallback failure and device loss. The native input, desktop, lock, multihead and export guests passed. Check the Framework panel separately.
 

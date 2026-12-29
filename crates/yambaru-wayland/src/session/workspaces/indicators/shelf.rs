@@ -5,12 +5,12 @@ use std::io::{self, Write};
 
 use yambaru_core::control::GrabId;
 use yambaru_core::drag::{Indicator, Kind};
-use yambaru_core::geometry::{Point, Rect, Size};
+use yambaru_core::geometry::{Point, Rect};
 use yambaru_core::{Desktop, OutputId, WorkspaceId};
 
 use super::{
-    ACTIVE, Foreground, GAP, HEIGHT, IDLE, INVALID, MARGIN, State, Targets, URGENT, VALID, VIEW,
-    WIDTH, Workspaces, badge,
+    ACTIVE, Foreground, GAP, HEIGHT, IDLE, INVALID, MARGIN, State, Targets, VALID, VIEW, WIDTH,
+    Workspaces, badge,
 };
 
 #[derive(Clone, Copy)]
@@ -239,7 +239,10 @@ impl<'a> Caption<'a> {
 }
 
 impl Foreground<'_> {
-    pub(super) fn destinations(&mut self, targets: &mut Targets) -> io::Result<()> {
+    pub(super) fn destinations(&mut self, targets: &mut Targets, kind: Kind) -> io::Result<()> {
+        let Some(grab) = self.lab.scene.control().grab() else {
+            return Ok(());
+        };
         let desktop = self.lab.scene.desktop();
         let area = self.spec.area;
         let list = desktop.list(self.head).expect("connected head");
@@ -249,11 +252,7 @@ impl Foreground<'_> {
             .position(|&id| Some(id) == selected)
             .expect("active workspace");
         let capacity = Grid::tag_rows(area);
-        let rows = if self.kind == Some(Kind::Share) {
-            capacity
-        } else {
-            0
-        };
+        let rows = if kind == Kind::Share { capacity } else { 0 };
         // A cramped head can trade a column for additional ordinal digits.
         // Keep the width stable across pages, including the short last page.
         let mut max_number = list.len();
@@ -272,49 +271,22 @@ impl Foreground<'_> {
         let Some(grid) = Grid::new(area, active, minimum, capacity) else {
             return Ok(());
         };
-        let mut band = 0;
-        let mut group = 0;
-        if matches!(self.kind, Some(Kind::Move | Kind::Share))
-            && let Some(grab) = self.lab.scene.control().grab()
-        {
-            let request = self.lab.page(self.head, grab);
-            let pages;
-            (group, band, pages) = grid.page(desktop, list, request, rows);
-            targets.shelf = Some(Shelf {
-                grab,
-                page: request.min(pages - 1),
-                pages,
-                pager: None,
-            });
-        }
+        let request = self.lab.page(self.head, grab);
+        let (group, band, pages) = grid.page(desktop, list, request, rows);
+        let page = request.min(pages - 1);
         let mut column = 0;
         let mut detail = None;
         let mut bottom = grid.margin;
-        let inline = area.size.height() < (grid.margin + 3 * HEIGHT + 2 * GAP) as u32
-            && targets.shelf.is_some_and(|s| s.pages > 1);
+        let inline = area.size.height() < (grid.margin + 3 * HEIGHT + 2 * GAP) as u32 && pages > 1;
         for (i, &id) in list.iter().enumerate() {
             let current = i == active;
-            if targets.shelf.is_some() && !(grid.columns > 1 && current || grid.group(i) == group) {
+            if !(grid.columns > 1 && current || grid.group(i) == group) {
                 continue;
             }
-            let urgent = desktop.members(id).any(|window| self.lab.urgent(window));
-            if targets.shelf.is_none()
-                && !current
-                && (!urgent || column + 1 == grid.columns && i < active)
-            {
-                continue;
-            }
-            let color = if urgent {
-                URGENT
-            } else if current {
-                ACTIVE
-            } else {
-                IDLE
-            };
-            let mark = if urgent { "!" } else { "" };
+            let color = if current { ACTIVE } else { IDLE };
             let selected = if current { "*" } else { "" };
             let more = if inline { ">" } else { "" };
-            let number = format(&mut bytes, format_args!("{mark}{selected}{}{more} ", i + 1));
+            let number = format(&mut bytes, format_args!("{selected}{}{more} ", i + 1));
             let name = desktop.name(id).unwrap_or_else(|| {
                 if desktop.members(id).next().is_none() {
                     "+ Empty"
@@ -328,16 +300,11 @@ impl Foreground<'_> {
                 detail = Some(name);
             }
             bottom = bottom.max(grid.margin + HEIGHT);
-            let visible = if current && targets.shelf.is_none() {
-                capacity.min(1)
-            } else {
-                rows
-            };
             for (n, (tag, _)) in desktop
                 .subscriptions(id)
                 .enumerate()
                 .skip(band * rows)
-                .take(visible)
+                .take(rows)
             {
                 bounds.origin.y += HEIGHT + GAP;
                 let prefix = format(&mut bytes, format_args!("#{} ", n + 1));
@@ -351,33 +318,27 @@ impl Foreground<'_> {
                 break;
             }
         }
-        let Some(shelf) = &mut targets.shelf else {
-            let right = grid.margin + column as i32 * (grid.width + GAP) - GAP;
-            self.idle = Size::new(right as u32, bottom as u32).map(|size| Rect {
-                origin: area.origin,
-                size,
-            });
-            return Ok(());
-        };
         let y = area.origin.y + bottom + GAP;
         let mut x = area.origin.x + grid.margin;
-        if i64::from(y + HEIGHT) > area.bottom() {
-            return Ok(());
-        }
-        if shelf.pages > 1 {
+        let room = i64::from(y + HEIGHT) <= area.bottom();
+        let mut pager = None;
+        if room && pages > 1 {
             let hint = if grid.width >= WIDTH { "Wheel " } else { "" };
-            let label = format(
-                &mut bytes,
-                format_args!("{hint}{}/{}", shelf.page + 1, shelf.pages),
-            );
+            let label = format(&mut bytes, format_args!("{hint}{}/{pages}", page + 1));
             let width = self.width("", label).min(grid.width);
             let rect = badge(x, y, width);
             self.label(rect, IDLE, "", label)?;
-            shelf.pager = Some(rect);
+            pager = Some(rect);
             targets.obstructions.push(rect);
             x += width + GAP;
         }
-        if let Some(text) = detail {
+        targets.shelf = Some(Shelf {
+            grab,
+            page,
+            pages,
+            pager,
+        });
+        if room && let Some(text) = detail {
             let width = self
                 .width("", text)
                 .min((area.right() - i64::from(x + grid.margin)) as i32);
@@ -411,34 +372,23 @@ impl Foreground<'_> {
         if pixels.y2 - pixels.y1 < self.font.height() {
             return Ok(false);
         }
-        let mut expand = false;
-        if targets.shelf.is_some() {
-            let Some(item) = Indicator::new(&self.lab.scene, self.head, id, bounds, tag) else {
-                return Ok(false);
-            };
-            if bounds.contains(self.pointer) {
-                expand = self.width(prefix, text) > bounds.size.width() as i32;
-                if let Some(preview) = self.preview
-                    && self
-                        .lab
-                        .displayed_targets(self.head)
-                        .is_some_and(|old| old.indicators.iter().any(|(_, i)| i == &item))
-                {
-                    accent = if preview.valid && preview.guides.contains(&Some(bounds)) {
-                        VALID
-                    } else {
-                        INVALID
-                    };
-                }
-            }
-            targets.indicators.push((bounds, item));
-        } else if targets
-            .obstructions
-            .iter()
-            .any(|r| r.intersection(bounds).is_some())
-        {
+        let Some(item) = Indicator::new(&self.lab.scene, self.head, id, bounds, tag) else {
             return Ok(false);
+        };
+        let hovered = bounds.contains(self.pointer);
+        if hovered
+            && self
+                .lab
+                .displayed_targets(self.head)
+                .is_some_and(|old| old.indicators.iter().any(|(_, i)| i == &item))
+        {
+            accent = if self.preview.valid && self.preview.guides.contains(&Some(bounds)) {
+                VALID
+            } else {
+                INVALID
+            };
         }
+        targets.indicators.push((bounds, item));
         self.label(bounds, accent, prefix, text)?;
         if prefix.is_empty() {
             // A literal may itself look like a numbered label. Mark the
@@ -456,6 +406,6 @@ impl Foreground<'_> {
                 [mark],
             )?;
         }
-        Ok(expand)
+        Ok(hovered && self.width(prefix, text) > bounds.size.width() as i32)
     }
 }

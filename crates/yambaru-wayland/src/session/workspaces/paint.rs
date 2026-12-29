@@ -850,8 +850,8 @@ impl State {
                 plan.methods = MethodFrame::plan(self, &queued.layers, head);
             }
             self.draw_foreground(id, renderer, head, image, &mut plan.targets)?;
-            // Input methods are above passive labels, below the cursor and
-            // outside the editor's input/capture list. Pace only drawn nodes.
+            // Input methods stay below the cursor and outside the editor's
+            // input/capture list. Pace only drawn nodes.
             for frame in plan.methods.iter_mut().rev() {
                 if !frame.queued.layers.is_empty() {
                     projected::compose(

@@ -18,7 +18,6 @@ const MIDDLE: u32 = 0x112;
 
 const GUIDE: [u8; 3] = [0x4c, 0xe6, 0xc2];
 const INVALID: [u8; 3] = [0xff, 0x53, 0x6b];
-const ACTIVE: [u8; 3] = [0x80, 0xb5, 0xff];
 const PASSIVE: [u8; 3] = [0xbf, 0x9b, 0xff];
 
 // Release all modifiers before the first drag motion: neither the operation
@@ -83,8 +82,8 @@ fn share_then_move(runtime: &Path, server: &Server) {
     let mut app = window(runtime, server, 0, "Source", RED);
     app.expect(Event::KeyboardFocus(true));
     let ((panel, home), (dock, other), window) = server.call(|s| {
-        assert_eq!(pixel(s, 0, 8, 18), ACTIVE);
-        assert_eq!(pixel(s, 1, 12, 27), ACTIVE);
+        assert_eq!(pixel(s, 0, 8, 18), RED);
+        assert_eq!(pixel(s, 1, 12, 27), pixel(s, 1, 720, 27));
         let desktop = s.workspace_scene().unwrap().desktop();
         (head(s, 0), head(s, 1), desktop.windows().next().unwrap())
     });
@@ -116,6 +115,7 @@ fn share_then_move(runtime: &Path, server: &Server) {
     hover(server, 696., 74., 17);
     server.call(move |s| {
         assert_eq!(pixel(s, 1, 12, 111), GUIDE);
+        assert_eq!(pixel(s, 1, 12, 672), pixel(s, 1, 720, 672));
         assert_eq!(
             s.workspace_scene().unwrap().desktop().tags(window).next(),
             None
@@ -142,8 +142,9 @@ fn share_then_move(runtime: &Path, server: &Server) {
         assert!(d.tags(window).eq(["mail"]));
         assert!(d.members(other).eq([window]));
         assert_eq!(scene.control().owner(window).unwrap().output, panel);
-        assert_eq!(pixel(s, 0, 311, 9), GUIDE);
-        assert_eq!(pixel(s, 1, 466, 14), PASSIVE);
+        assert_eq!(pixel(s, 0, 311, 9), RED);
+        assert_eq!(pixel(s, 1, 466, 14), RED);
+        assert_eq!(pixel(s, 1, 12, 111), RED);
         assert_eq!(pixel(s, 1, 220, 360), RED);
         d.list(dock).unwrap()[1]
     });
@@ -197,11 +198,13 @@ fn share_then_move(runtime: &Path, server: &Server) {
         assert_eq!(owner.output, dock);
         assert_eq!(owner.placement.workspace, tail);
         assert_eq!(pixel(s, 1, 220, 360), RED);
-        assert_eq!(pixel(s, 1, 466, 14), GUIDE);
+        assert_eq!(pixel(s, 1, 466, 14), RED);
+        assert_eq!(pixel(s, 1, 168, 36), RED);
         assert_ne!(pixel(s, 0, 180, 240), RED);
     });
     no_shell_edges(&mut app);
-    server.input(Motion(810., 240., 36));
+    // The retired shelf must leave the client clickable at the drop point.
+    server.input(Motion(800., 18., 36));
     client_click(server, &mut app, 37);
 }
 
@@ -314,7 +317,12 @@ fn move_window(runtime: &Path, server: &Server) {
     // insertion over a different live tile.
     press(server, BTN_LEFT, 160., 240., 1);
     hover(server, 704., 240., 5);
-    server.call(|s| assert_eq!(pixel(s, 1, 334, 180), INVALID));
+    server.call(|s| {
+        // The rejected ghost ends at physical x=336.
+        assert_eq!(pixel(s, 1, 334, 180), INVALID);
+        assert_eq!(pixel(s, 1, 336, 180), GREEN);
+        assert_eq!(pixel(s, 1, 12, 672), pixel(s, 1, 180, 270));
+    });
     release(server, BTN_LEFT, 6);
     server.call(unchanged);
     server.refresh(move |s| {
@@ -324,6 +332,7 @@ fn move_window(runtime: &Path, server: &Server) {
     let guide = |s: &mut yambaru_wayland::Session| {
         assert_eq!(pixel(s, 1, 1, 180), GUIDE);
         let [r, g, b] = pixel(s, 1, 180, 270);
+        assert_eq!(pixel(s, 1, 12, 672), [r, g, b]);
         assert!(
             r.abs_diff(140) <= 2 && g.abs_diff(115) <= 2 && b == 0,
             "55% red ghost over green: {r} {g} {b}"

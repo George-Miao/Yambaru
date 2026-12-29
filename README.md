@@ -31,7 +31,7 @@ nix build .#yambaru
 ./result/bin/yambaru --native --desktop --socket yambaru-0
 ```
 
-The package provides foot and workspace labels. Nothing launches by default.
+The package provides foot. Nothing launches by default.
 Press **Super + Return** to open a terminal. **Super + Q** asks the focused
 window to close; **Super + Shift + Q** exits the compositor. If necessary,
 use `ps -u "$USER" -o pid,tty,args` from your second login to identify this
@@ -306,7 +306,7 @@ shows the saved path. Move the file elsewhere before logging out to keep it.
 
 The image contains the ordinary windows of the confirmed workspace.
 [Protected apps](#output-color-and-protected-windows), transient windows,
-popups, shell panels, workspace labels and client cursors are excluded.
+popups, shell panels and client cursors are excluded.
 Wait for a stable desktop and stop any active monitor share first.
 Locking, leaving the seat, changing protection or losing the output
 cancels a pending save. The directory must support unnamed files.
@@ -794,11 +794,9 @@ modifiers = ["super", "shift"]
 action = "toggle-presentation"
 ```
 
-Press once to start and again to stop. The desktop shows `PRESENTING`
-near the lower left, except in fullscreen, navigation previews and other
-temporary overlays. `yam waybar` adds `Presenting` to the layout and
-`yam desktop` includes `"presenting":true` in `state` only while active.
-The reminder is not part of screenshots or monitor shares.
+Press once to start and again to stop. There is no on-screen reminder.
+`yam waybar` adds `Presenting` to the layout and `yam desktop` includes
+`"presenting":true` in `state` only while active.
 
 **Lock manually before walking away.** Super + L and `yam lock` still
 work. Locking, losing the last active display or successfully reloading
@@ -1031,7 +1029,7 @@ cannot lock the session or capture the screen through this permission.
 The [session lock](#session-lock) hides them and blocks their input.
 
 Maximized windows leave room for panels. Fullscreen hides ordinary
-top-layer panels and idle workspace labels on that display only.
+top-layer panels on that display only.
 Overlays such as notifications and panels with exclusive keyboard access
 stay above fullscreen. Leaving fullscreen restores the panel and its
 reserved space without restarting it.
@@ -1209,9 +1207,10 @@ display or touchpad.
 The [desktop](#desktop-quickstart) and the private
 [navigation checks](#build-and-check) share these controls.
 
-`CONTROL` marks the view that accepts input for a window. `VIEW` marks a
-passive view of the same window. An amber `!` signals that a window wants
-attention.
+Yambaru adds no extra UI unless configuration verification fails. It does
+not stamp workspace numbers, tags or control status on your windows. Use
+[`yam desktop` or a panel](#desktop-status-and-waybar) for workspace and
+attention status. Only the controlling view of a window accepts input.
 
 - **Super + O** opens the overview. The arrow beside each scrolling
   workspace shows its pan direction. Cards always run from top to bottom.
@@ -1232,7 +1231,7 @@ attention.
 - **Super + arrow** focuses the neighboring window, scrolling it into view
   if needed.
 - **Super + primary drag** moves a window. Drop it on another workspace's
-  badge to change its home.
+  drop target to change its home.
 - **Shift + Super + primary drag** shares a window without changing its
   home. Drop it on a tag the destination workspace subscribes to.
 - **Super + secondary drag** resizes from the nearest adjustable edge or
@@ -1241,9 +1240,9 @@ attention.
   it near the leading or trailing edge to scroll the destination.
 
 During Move or Share, use the wheel over the destination shelf to page
-through extra workspaces or tags. The drag badge names the operation.
-A red border and `NO` prefix mark an invalid target. Release the button
-that started the drag to apply a valid preview, or press **Escape** to cancel.
+through extra workspaces or tags. A red border marks an invalid target.
+Release the button that started the drag to apply a valid preview, or press
+**Escape** to cancel.
 
 If the focused app inhibits shortcuts, **Super + Escape** with no other
 modifiers restores them until keyboard focus changes.

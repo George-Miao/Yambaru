@@ -1,4 +1,3 @@
-use std::ops::Range;
 use std::path::Path;
 
 use yambaru_wayland::keyboard::Profile;
@@ -19,11 +18,11 @@ fn tap(s: &mut Session, code: u32, time: u32) {
 }
 
 // Compare the white ink of one 12x27 atlas cell, not its padding, tinted
-// background or highlight. The ordinary workspace chip reads "*1", "*2".
-fn digit(s: &Session, columns: Range<usize>, center: usize) -> [u32; 12] {
+// background or highlight.
+fn digit(s: &Session, center: usize) -> [u32; 12] {
     let mut ink = [0; 12];
     let mut left = None;
-    for x in columns {
+    for x in 646..686 {
         let bits = (center - 15..center + 15).fold(0, |bits, y| {
             bits << 1 | u32::from(pixel(s, 1, x, y) == [255; 3])
         });
@@ -46,7 +45,7 @@ fn card(s: &Session, y: usize, color: [u8; 3]) -> ([u8; 3], [u32; 12]) {
     assert_ne!(accent, pixel(s, 1, 648, y));
     assert_eq!(accent, pixel(s, 1, 689, y));
     assert_ne!(accent, pixel(s, 1, 690, y));
-    (border, digit(s, 646..686, y))
+    (border, digit(s, y))
 }
 
 #[test]
@@ -73,17 +72,16 @@ fn jump(runtime: &Path, server: &Server) {
     let other = status(server, 0);
     reset(&mut right);
     server.input(Motion(742., 168., 1));
-    let one = server.call(|s| digit(s, 33..45, 30));
+    server.call(|s| assert_eq!(pixel(s, 1, 36, 30), RED));
     pinch(server, 2);
-    let (selected, neighbor, two) = server.call(move |s| {
+    let (selected, neighbor, one, two) = server.call(|s| {
         let (selected, first) = card(s, 360, RED);
         let (neighbor, second) = card(s, 600, GREEN);
-        assert_eq!(first, one);
         assert_ne!(first, second);
         assert_ne!(selected, neighbor);
         assert_eq!(pixel(s, 1, 642, 120), pixel(s, 1, 641, 120));
         assert_eq!(pixel(s, 0, 444, 240), BLUE);
-        (selected, neighbor, second)
+        (selected, neighbor, first, second)
     });
 
     // The empty third workspace exists but is offscreen. Neither it, Up at
@@ -107,7 +105,7 @@ fn jump(runtime: &Path, server: &Server) {
     server.call(move |s| {
         assert_eq!(card(s, 120, RED), (neighbor, one));
         assert_eq!(card(s, 360, GREEN), (selected, two));
-        let three = digit(s, 646..686, 600);
+        let three = digit(s, 600);
         assert_ne!(three, one);
         assert_ne!(three, two);
     });
@@ -136,7 +134,7 @@ fn jump(runtime: &Path, server: &Server) {
     pages.green.expect(Event::KeyboardFocus(true));
     server.call(move |s| {
         assert_eq!(pixel(s, 1, 150, 300), GREEN);
-        assert_eq!(digit(s, 33..45, 30), two);
+        assert_eq!(pixel(s, 1, 36, 30), GREEN);
         assert_eq!(pixel(s, 0, 444, 240), BLUE);
         tap(s, TWO, 23);
     });

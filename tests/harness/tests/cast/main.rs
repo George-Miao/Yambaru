@@ -394,10 +394,7 @@ fn lock_revokes_a_live_grant_even_under_a_popup_grab() {
                 assert_eq!(masked.pixel(x, y), MASK);
             }
             server.call(|s| {
-                // The workspace badge covers y=8..32 of the 50x50 child.
-                let badge = pixel(s, 0, 20, 20);
-                assert_ne!(badge, [0; 3], "badge indistinguishable from child");
-                assert_ne!(badge, GREEN, "badge indistinguishable from parent");
+                assert_eq!(pixel(s, 0, 20, 20), [0; 3]);
                 assert_eq!(pixel(s, 0, 20, 40), [0; 3]);
                 assert_eq!(pixel(s, 0, 70, 75), [0; 3]);
                 assert_eq!(pixel(s, 0, 140, 240), GREEN);

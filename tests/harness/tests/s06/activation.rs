@@ -75,9 +75,9 @@ fn revoke(runtime: &Path, server: &Server) {
     a.expect(Event::KeyboardFocus(true));
     quiet(&mut b, None);
     b.client.activate(grant).unwrap();
-    indicator(server, &mut b, false);
+    attention(server, &mut b, false);
     key(server, &mut a, 6);
-    indicator(server, &mut b, false);
+    attention(server, &mut b, false);
     quiet(&mut a, Some(Surface::Toplevel));
     quiet(&mut b, None);
     quiet(&mut issuer, None);
@@ -146,13 +146,21 @@ fn quiet(client: &mut Client, focus: Option<Surface>) {
 // Pace with a real target frame after the activation request. This also
 // checks that a passive redraw neither grants keyboard focus nor clears
 // attention. The samples straddle two independent tiled owners.
-fn indicator(server: &Server, target: &mut Client, urgent: bool) {
+fn attention(server: &Server, target: &mut Client, urgent: bool) {
     attach(target, 320, RED);
     server.call(move |s| {
         assert_eq!(pixel(s, 0, 140, 200), RED);
         assert_eq!(pixel(s, 0, 490, 200), GREEN);
-        assert_eq!(pixel(s, 0, 8, 9) == [255, 182, 66], urgent);
-        assert_eq!(s.workspace_scene().unwrap().control().pending(), None);
+        assert_eq!(pixel(s, 0, 8, 9), RED);
+        assert_eq!(pixel(s, 0, 311, 9), RED);
+        let scene = s.workspace_scene().unwrap();
+        let target = scene
+            .views(head(s, 0).0)
+            .find(|view| view.slot.origin.x == 0)
+            .unwrap()
+            .target;
+        assert_eq!(s.workspace_urgent(target.placement.window), urgent);
+        assert_eq!(scene.control().pending(), None);
     });
 }
 
@@ -177,13 +185,13 @@ fn activation(runtime: &Path, server: &Server) {
     b.expect(Event::KeyboardFocus(true));
     a.expect(Event::KeyboardFocus(false));
     key(server, &mut b, 3);
-    indicator(server, &mut b, false);
+    attention(server, &mut b, false);
     click(server, &mut b, &mut a, 490., 5);
 
     // Replay is tested with B unfocused, not immediately after its success.
     for invalid in [grant, "unissued".to_owned()] {
         b.client.activate(invalid).unwrap();
-        indicator(server, &mut b, false);
+        attention(server, &mut b, false);
         quiet(&mut a, Some(Surface::Toplevel));
         quiet(&mut b, None);
     }
@@ -201,17 +209,17 @@ fn activation(runtime: &Path, server: &Server) {
             _ => token(&mut b, Some(press)),
         };
         b.client.activate(claim.clone()).unwrap();
-        indicator(server, &mut b, true);
+        attention(server, &mut b, true);
         server.input(Motion(140., 230., time));
-        indicator(server, &mut b, true);
+        attention(server, &mut b, true);
         quiet(&mut a, Some(Surface::Toplevel));
         quiet(&mut b, None);
         assert_eq!(membership(), original);
         click(server, &mut a, &mut b, 140., time + 1);
-        indicator(server, &mut b, false);
+        attention(server, &mut b, false);
         click(server, &mut b, &mut a, 490., time + 4);
         b.client.activate(claim).unwrap();
-        indicator(server, &mut b, false);
+        attention(server, &mut b, false);
         quiet(&mut a, Some(Surface::Toplevel));
         quiet(&mut b, None);
     }
@@ -224,7 +232,7 @@ fn activation(runtime: &Path, server: &Server) {
     c.expect(Event::KeyboardFocus(true));
     a.expect(Event::KeyboardFocus(false));
     b.client.activate(stale).unwrap();
-    indicator(server, &mut b, true);
+    attention(server, &mut b, true);
     key(server, &mut c, 64);
     quiet(&mut c, Some(Surface::Toplevel));
     quiet(&mut b, None);
@@ -238,18 +246,18 @@ fn grabs(runtime: &Path, server: &Server) {
     let serial = a.left_button(true, 2);
     let permit = token(&mut a, Some(serial));
     b.client.activate(permit.clone()).unwrap();
-    indicator(server, &mut b, true);
+    attention(server, &mut b, true);
     server.input(Motion(140., 230., 3));
     server.input(Button(BTN_LEFT, false, 4));
     a.left_button(false, 4);
-    indicator(server, &mut b, true);
+    attention(server, &mut b, true);
     b.client.activate(permit).unwrap();
-    indicator(server, &mut b, true);
+    attention(server, &mut b, true);
     quiet(&mut a, Some(Surface::Toplevel));
     quiet(&mut b, None);
     click(server, &mut a, &mut b, 140., 5);
     click(server, &mut b, &mut a, 490., 8);
-    indicator(server, &mut b, false);
+    attention(server, &mut b, false);
 
     server.input(Button(BTN_LEFT, true, 12));
     let serial = a.left_button(true, 12);
@@ -260,7 +268,7 @@ fn grabs(runtime: &Path, server: &Server) {
     a.left_button(false, 13);
     reset(&mut a);
     b.client.activate(permit).unwrap();
-    indicator(server, &mut b, true);
+    attention(server, &mut b, true);
     let mut newcomer = window(runtime, server, 1, "Newcomer", BLUE);
     server.input(Motion(401., 81., 14));
     a.expect(Event::PointerFocus(Some(Surface::Popup)));
@@ -271,7 +279,7 @@ fn grabs(runtime: &Path, server: &Server) {
     quiet(&mut newcomer, None);
     a.client.dismiss_popup().unwrap();
     a.sync();
-    indicator(server, &mut b, true);
+    attention(server, &mut b, true);
     key(server, &mut a, 18);
     quiet(&mut b, None);
     quiet(&mut newcomer, None);

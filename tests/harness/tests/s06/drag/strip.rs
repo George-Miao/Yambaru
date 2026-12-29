@@ -61,6 +61,7 @@ fn dwell(runtime: &Path, server: &Server) {
     press(server, MIDDLE, 520., 240., 1);
     hover(server, 560., 240., 5);
     boundary(server, 200);
+    server.call(|s| assert_eq!(pixel(s, 0, 8, 448), GREEN));
     apps.iter_mut().for_each(passive);
     release(server, MIDDLE, 6);
     boundary(server, 200);
@@ -134,6 +135,7 @@ fn resizing_on_another_output_keeps_fullscreen_clear() {
             hover(server, 994., 240., 5);
             server.call(|s| {
                 assert_eq!(pixel(s, 1, 536, 210), GUIDE);
+                assert_eq!(pixel(s, 1, 12, 672), GREEN);
                 assert_eq!(pixel(s, 0, 15, 15), RED);
                 assert_eq!(pixel(s, 0, 630, 15), RED);
             });

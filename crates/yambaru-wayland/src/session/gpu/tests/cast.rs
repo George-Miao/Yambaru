@@ -420,15 +420,17 @@ fn desktop_screenshot_masks_private_pixels_and_excludes_the_cursor() {
         conn.flush().unwrap();
         position(session).await;
         session.state.set_presenting(true);
-        let badge = wait(session, 0).await;
-        let [blue, green, red, _] = pixel(session, 0, 8, 448);
-        assert!(red > 240 && green > 150 && blue < 100);
-        assert!(session.flip(badge, STAMP, badge.frame));
+        // Move the cursor to submit a frame independently of the inhibitor.
+        session.input(TestInput::Motion(530., 410., 2));
+        let desktop = wait(session, 0).await;
+        assert_eq!(pixel(session, 0, 8, 448), BLACK);
+        assert_eq!(pixel(session, 0, 32, 24), [173, 173, 173, 255]);
+        assert!(session.flip(desktop, STAMP, desktop.frame));
         let (first, public) = screenshot(session, 42).await;
         assert_eq!(public.bgra.as_chunks::<4>().0[448 * 640 + 8], BLACK);
         assert_eq!((public.width, public.height), (640, 480));
         assert!(public.bgra[(48 * 640 + 48) * 4] > 140);
-        assert_eq!(public.bgra.as_chunks::<4>().0[410 * 640 + 540], BLACK);
+        assert_eq!(public.bgra.as_chunks::<4>().0[410 * 640 + 530], BLACK);
         assert!(session.finish_screenshot(first));
         assert!(session.take_export().is_none());
         let (window, body) = screenshot(session, 29).await;
@@ -452,6 +454,7 @@ fn desktop_screenshot_masks_private_pixels_and_excludes_the_cursor() {
         session.input(TestInput::Motion(520., 410., 20));
         let fresh = wait(session, 0).await;
         assert_eq!(pixel(session, 0, 48, 48), [173, 173, 173, 255]);
+        assert_eq!(pixel(session, 0, 32, 24), [173, 173, 173, 255]);
         assert!(pixel(session, 0, 520, 410)[0] > 235);
         assert!(session.flip(fresh, STAMP, fresh.frame));
         let (second, hidden) = screenshot(session, 42).await;

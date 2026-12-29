@@ -36,6 +36,7 @@ Some paths below are reserved for future work, not required crates.
 
 ## Implementation
 
+- **Do not add extra UI unless configuration verification fails.** Keep status and diagnostics in IPC and logs. This applies to production and test sessions alike.
 - Use the pinned Nix dev shell, stable Rust and the project's nightly rustfmt with `Module` import grouping. Declare shared crates once in `[workspace.dependencies]` and inherit them with `workspace = true`; keep feature choices in the consuming crate.
 - Keep deterministic policy separate from Wayland and DRM handling. A requested layout or submitted frame is not proof of presentation. Base focus, input and capture decisions on confirmed state, including after cancellation, hotplug and lock.
 - Keep test input out of production sessions. Exercise real client-visible behavior with isolated fixtures, not assertions about source text. Synchronize on client events, revisions or completed frames with bounded deadlines, not sleeps.

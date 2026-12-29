@@ -520,7 +520,7 @@ fn changed_privacy_retires_a_submitted_cast_before_a_fresh_grant_can_present() {
     assert_eq!(fresh.pixel(72, 40), [185, 185, 185, 255]);
     assert_eq!(old.pixel(24, 40), BLACK);
 
-    // No new client buffer: both interiors below the badges remain visible
+    // No new client buffer: both window interiors remain visible
     // on the pitched scanout, including the newly protected left tile.
     for (x, value) in [(24, 73), (72, 185)] {
         let offset = 40 * 400 + x * 4;

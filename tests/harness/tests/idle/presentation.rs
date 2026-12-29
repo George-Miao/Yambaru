@@ -14,7 +14,6 @@ use super::{
 const DELAY: Duration = Duration::from_secs(120);
 const SUPER: u32 = 125;
 const I: u32 = 23;
-const AMBER: [u8; 3] = [255, 182, 66];
 
 fn run(name: &str, check: fn(&Path, &Server)) {
     isolated(
@@ -73,23 +72,26 @@ fn seat_pause_and_visible_inhibitor_are_independent() {
             let mut probe = Probe::bind(&mut app);
             let _watch = probe.watch(0);
             probe.expect(&mut app, &[Idle(0)]);
-            server.refresh(toggle);
+            let background = server.call(|s| pixel(s, 1, 12, 672));
+            server.call(toggle);
             probe.expect(&mut app, &[Resumed(0)]);
-            server.call(|s| {
+            attach(&mut app, 320, RED);
+            server.call(move |s| {
                 assert!(s.presenting());
                 assert!(s.idle_lock_deadline().is_none());
-                assert_eq!(pixel(s, 0, 8, 448), AMBER);
-                assert_eq!(pixel(s, 1, 12, 672), AMBER);
+                assert_eq!(pixel(s, 0, 8, 448), RED);
+                assert_eq!(pixel(s, 1, 12, 672), background);
             });
             let inhibitor = probe.inhibit(&app);
             probe.expect(&mut app, &[]);
-            server.refresh(toggle);
+            server.call(toggle);
             probe.expect(&mut app, &[]);
-            server.call(|s| {
+            attach(&mut app, 320, RED);
+            server.call(move |s| {
                 assert!(!s.presenting());
                 assert!(s.idle_lock_deadline().is_none());
                 assert_eq!(pixel(s, 0, 8, 448), RED);
-                assert_ne!(pixel(s, 1, 12, 672), AMBER);
+                assert_eq!(pixel(s, 1, 12, 672), background);
             });
             let start = Instant::now();
             inhibitor.destroy();
@@ -100,7 +102,7 @@ fn seat_pause_and_visible_inhibitor_are_independent() {
                     .any(|event| matches!(event, ClientEvent::Key { key: I, .. }))
             );
             server.call(move |s| assert!(s.idle_lock_deadline().unwrap() >= start + DELAY));
-            server.refresh(toggle);
+            server.call(toggle);
             server.call(|s| {
                 assert!(s.request_lock());
                 assert!(s.locked());
@@ -118,7 +120,7 @@ fn removing_the_last_display_or_shortcut_cannot_strand_a_pause() {
         |runtime, server| {
             let mut app = Client::configured(runtime, "Slides", 320, 480);
             app.present(320, 480);
-            server.refresh(toggle);
+            server.call(toggle);
             server.input(RemoveOutput(1));
             server.call(|s| assert!(s.presenting()));
             server.input(RemoveOutput(0));
@@ -127,14 +129,14 @@ fn removing_the_last_display_or_shortcut_cannot_strand_a_pause() {
                 s.workspace_replug(0).unwrap();
             });
             server.call(|s| assert!(s.idle_lock_deadline().is_some()));
-            server.refresh(toggle);
+            server.call(toggle);
             let replacement = Profile {
                 layouts: vec!["de".into()],
                 ..Profile::desktop()
             }
             .prepare()
             .unwrap();
-            server.refresh(move |s| {
+            server.call(move |s| {
                 assert!(s.presenting());
                 edge(s, SUPER, true, 10);
                 s.install_keyboard(replacement);

@@ -336,13 +336,12 @@ fn fullscreen_restores_the_latest_panel_only_on_a_confirmed_flip() {
         shell.conn.flush().unwrap();
         let normal = wait(session, 0).await;
         assert_primary(pixel(session, 0, 96, 15), RED);
-        let badge = pixel(session, 0, 8, 448);
-        assert!(badge[2] > 240 && badge[0] < 100);
+        let lower_left = pixel(session, 0, 8, 448);
         assert!(session.flip(normal, Duration::from_millis(20), 1));
         shell.sync(session);
 
         // Leave the resize unanswered. The retained square buffer fits
-        // x=80..560. Both the panel and the idle badges must be gone.
+        // x=80..560. The panel must be gone but the overlay stays visible.
         top.set_fullscreen(None);
         conn.flush().unwrap();
         let full = wait(session, 0).await;
@@ -350,7 +349,7 @@ fn fullscreen_restores_the_latest_panel_only_on_a_confirmed_flip() {
             assert_primary(pixel(session, 0, x, 15), [173, 173, 173, 255]);
         }
         assert_primary(pixel(session, 0, 220, 15), GREEN);
-        assert_ne!(pixel(session, 0, 8, 448), badge);
+        assert_primary(pixel(session, 0, 8, 448), [0, 0, 0, 255]);
         assert!(session.presenting());
         assert!(session.flip(full, Duration::from_millis(100), 2));
 
@@ -373,7 +372,8 @@ fn fullscreen_restores_the_latest_panel_only_on_a_confirmed_flip() {
         assert!(!shell.client.feedback.iter().any(|&(id, _)| id == 3));
         let restored = wait(session, 0).await;
         assert_primary(pixel(session, 0, 96, 15), BLUE);
-        assert_eq!(pixel(session, 0, 8, 448), badge);
+        assert_eq!(pixel(session, 0, 8, 448), lower_left);
+        assert!(session.presenting());
         assert!(session.flip(restored, Duration::from_millis(220), 4));
         assert_eq!(shell.sync(session), [(3, 220)]);
         assert!(shell.client.feedback.contains(&(3, Some(4))));
@@ -525,12 +525,12 @@ fn covered_or_revoked_overview_cannot_redeem_a_previous_number() {
 fn confirmed_damage_replaces_both_positions_and_retires_revoked_shell_flips() {
     workspace::render(1, async |session| {
         session.input(TestInput::Motion(580., 410., 1));
-        // Both probes lie on the workspace badge. Record the displayed
-        // backdrop before admitting the shell; an export omits the badge.
+        // Record the backdrop at both panel positions before mapping it.
         let desktop = wait(session, 0).await;
         let original = pixel(session, 0, 15, 15);
         let destination = pixel(session, 0, 105, 25);
-        assert_eq!([original[3], destination[3]], [255, 255]);
+        assert_primary(original, [0, 0, 0, 255]);
+        assert_primary(destination, [0, 0, 0, 255]);
         assert!(session.flip(desktop, Duration::ZERO, 0));
         workspace::settle(session).await;
         let mut shell = Peer::new(session);

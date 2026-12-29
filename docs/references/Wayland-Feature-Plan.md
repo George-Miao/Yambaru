@@ -78,7 +78,7 @@ The gate marks where work on a feature starts. Several rows describe the same su
 | Feature | Gate | Proposed behavior | Prior art |
 |---|:---:|---|---|
 | Overview | B | Zoom out from the current arrangement. Keep normal navigation bindings useful. | [M][s22] · [N][s12] |
-| Workspace previews | B | Preview nearby workspaces in order with names, tags and control-owner indicators. | [M][s22] · [N][s12] |
+| Workspace previews | B | Preview nearby workspaces in order. Expose names, tags and control ownership to shell clients without overlaying window contents. | [M][s22] · [N][s12] |
 | Drag between workspaces | B | Drag to move home. A separate share operation adds a tag without changing home. | [M][s22] · [N][s12] |
 | Keyboard jump labels | C | Assign stable labels during an overview session. Keep labels out of text input. | [M][s22] · [N][s12] |
 | Carousel | X | Omit an additional carousel. The overview and recent-window switcher cover this navigation task. | [M][s22] · [N][s23] |

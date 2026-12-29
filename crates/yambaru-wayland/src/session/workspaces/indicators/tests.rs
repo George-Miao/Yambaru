@@ -100,7 +100,7 @@ fn pixel(hud: &Hud, x: i32, y: i32) -> u32 {
 }
 
 #[test]
-fn cropped_chips_keep_physical_ink_and_leave_unpainted_pixels_transparent() {
+fn subscribed_workspaces_leave_both_outputs_clear_without_a_drag() {
     let dir = tempfile::tempdir().unwrap();
     let listener = ListeningSocket::bind_absolute(dir.path().join("display")).unwrap();
     let mut session = Session::new(listener, Target::Headless, || {}).unwrap();
@@ -125,32 +125,15 @@ fn cropped_chips_keep_physical_ink_and_leave_unpainted_pixels_transparent() {
     }
     session.state.update_workspaces().unwrap();
     session.present_workspaces().unwrap();
-    for (id, edge, width, height, gap) in [(0, 8, 100, 24, 4), (1, 12, 150, 36, 6)] {
-        let (Some(hud), queued) = stage(&mut session, id) else {
-            panic!("missing idle shelf");
-        };
-        assert_eq!(hud.origin, [edge, edge]);
-        assert_eq!(hud.size, [width as u32, (2 * height + gap) as u32]);
-        assert_eq!(pixel(&hud, edge, edge), 0xff80b5ff);
-        assert_eq!(pixel(&hud, edge, edge + height), 0);
-        assert_eq!(pixel(&hud, edge, edge + height + gap), 0xffbf9bff);
-        assert!(queued.workspace.unwrap().targets.indicators.is_empty());
-        let mut ink = 0;
-        for x in edge..edge + width {
-            for y in edge + height + gap..edge + 2 * height + gap {
-                let [a, r, g, b] = pixel(&hud, x, y).to_be_bytes();
-                assert!(r <= a && g <= a && b <= a);
-                if [r, g, b] == [255; 3] {
-                    assert_eq!(
-                        session.workspace_pixel(id, x as usize, y as usize),
-                        Some([255; 3])
-                    );
-                    ink += 1;
-                }
-            }
+    for (id, edge, tag) in [(0, 8, 36), (1, 12, 54)] {
+        let (hud, queued) = stage(&mut session, id);
+        assert!(hud.is_none());
+        let targets = queued.workspace.unwrap().targets;
+        assert!(targets.shelf.is_none() && targets.indicators.is_empty());
+        for y in [edge, tag] {
+            let background = session.workspace_pixel(id, edge - 1, y).unwrap();
+            assert_eq!(session.workspace_pixel(id, edge, y), Some(background));
         }
-        assert!(ink > 0);
-        assert!(stage(&mut session, id).0.as_ref() == Some(&hud));
     }
 }
 
@@ -200,7 +183,7 @@ fn fractional_head_blends_the_live_ghost_without_granting_control() {
         .unwrap()
         .target;
     let id = owner.placement.window;
-    assert_eq!(session.workspace_pixel(0, 551, 9), Some([76, 230, 194]));
+    assert_eq!(session.workspace_pixel(0, 551, 9), Some([0, 255, 0]));
     session.input(Motion(320., 240., 1));
     session.input(Key(125, true, 2));
     session.input(Key(42, true, 3));
@@ -253,7 +236,10 @@ fn fractional_head_blends_the_live_ghost_without_granting_control() {
     session.input(Button(LEFT, false, 7));
     session.state.update_workspaces().unwrap();
     session.present_workspaces().unwrap();
-    assert_eq!(session.workspace_pixel(1, 827, 13), Some([191, 155, 255]));
+    assert_eq!(session.workspace_pixel(1, 827, 13), Some([0, 255, 0]));
+    let (hud, queued) = stage(&mut session, 1);
+    assert!(hud.is_none());
+    assert!(queued.workspace.unwrap().targets.indicators.is_empty());
     let scene = session.workspace_scene().unwrap();
     assert_eq!(scene.control().owner(id), Some(owner));
     assert_eq!(scene.desktop().tags(id).collect::<Vec<_>>(), ["studio"]);
