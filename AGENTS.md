@@ -4,13 +4,15 @@ Yambaru is a Rust Wayland compositor for Linux.
 
 ## Start here
 
-1. **This checkout on `main` is the source of truth.** Work here, including uncommitted changes. Check the branch and existing edits before starting. Do not maintain a parallel implementation, verification branch or copy of the trackers.
+1. **This checkout on `main` is the source of truth.** Check the branch and existing edits before starting. Keep the live trackers, integration checks and commits here. Do not maintain a separate verification branch.
 2. Match the task to an item in [docs/TODO.md](docs/TODO.md). Read the stage requirements and exit criteria before editing. Check the [delivery map](docs/TODO.md#delivery-map) for dependencies. Keep unmet prerequisites visible when working ahead of a gate.
 3. Use [README.md](README.md) for supported interfaces and checks. Consult [architecture](README.md#architecture) for runtime contracts and [test fixtures](README.md#test-pipeline) for integration, replay or device work.
 
 ## Ownership
 
-Assign one writer per path. Agree on shared interfaces and fixtures first. Coordinate changes outside an assignment with its owner. Some paths below are reserved for future work, not required crates.
+Split independent changes among subagents in temporary Git worktrees. Agree on interfaces and fixtures first. Assign one writer per path and coordinate exceptions with the owner. Return each change to `main` for verification against the combined working files. Subagents leave the trackers and commits to the integrator.
+
+Some paths below are reserved for future work, not required crates.
 
 | Implementor | Exclusive paths | Responsibility |
 |---|---|---|
@@ -26,7 +28,7 @@ Assign one writer per path. Agree on shared interfaces and fixtures first. Coord
 ## Work and review
 
 - Lead: coordinate dependencies, paths and exit checks. Select the next eligible item using the review verdict. For example, assign S00.4 to Session in `crates/yambaru-wayland/` with independent review of slow motion and both gain transitions against the reference.
-- Implement: read the relevant code and tests. Work in this checkout, then report the affected paths, focused checks and remaining gaps.
+- Implement: read the relevant code and tests in the assigned checkout. Report affected paths, focused checks and remaining gaps.
 - Review: inspect the assigned changes here without editing. Check ownership, the success case, a meaningful failure case and the stage exit. Report `approve` or `changes requested` with actionable findings. Review corrections against the current files.
 - Integrate: verify the combined working files, including new files. Repeat affected checks after corrections. Temporary test inputs are disposable, never a development base. Preserve unrelated edits and commit only intended paths and hunks.
 - **Commit each logical change separately as soon as its checks pass.** Include its tests and relevant documentation. Leave unrelated edits untouched.
