@@ -2,7 +2,7 @@
 
 The [handoff](HANDOFF.md) defines the requirements and test fixtures. The [changelog](../CHANGELOG.md) records what landed under the same item IDs. Check an item after review, integration and its checks. Keep the stage exit open until its evidence is available, including any required hardware runs.
 
-**In progress: S07.3.** Add focused-window screenshots. Limit rendering to the chosen window before effects and crop to its displayed bounds. Then add interactive region, window and output selection with an optional cursor.
+**In progress: S07.3.** Add interactive region, window and output selection with an optional cursor. Verify the visible selection, input isolation, explicit cancellation and revocation on lock or display loss.
 
 ## S00
 
@@ -211,9 +211,11 @@ The NixOS [monitor sharing option](../README.md#optional-monitor-sharing) select
 
 `cargo xtask idle` exercises idle notification and inhibition. An inhibitor must belong to visible content to postpone the optional idle lock.
 
-[Desktop screenshots](../README.md#desktop-screenshots) use Super+Shift+P (`screenshot-output`) for the active output. The private PNG is temporary. Selection of a region or individual window and cursor inclusion remain open.
+[Desktop screenshots](../README.md#desktop-screenshots) use Super+Shift+P (`screenshot-output`) for the active output and Super+Ctrl+P (`screenshot-window`) for the visible body of the focused window. The private PNG is temporary. Interactive selection and cursor inclusion remain open.
 
 `yambaru-desktop-vm` decoded two mode-0600 sRGB PNGs of the same terminal. After a privacy reload only the opaque mask remained. Pixman and `yambaru-color` checked permitted pixels, cursor exclusion and refusal to publish after lock. The software fixture also covered replacing the output and restoring a previous privacy policy during encoding. `yambaru-session`, `yambaru-export` and `yambaru-cast-vm` passed with the shortcut installed.
+
+For a window capture, both renderers excluded a second visible app behind rounded corners and translucent pixels. Pixman also checked 150% scale, denied a protected target and cancelled a pending save when the window moved. `yambaru-desktop-vm` matched the PNG to the floating client's dimensions and pixels before and after fullscreen. `yambaru-session` checked the remapped action.
 
 **S07.4** The VKMS fixture checks both sides of the idle-lock deadline with an isolated runtime. If a lock becomes due during a settings reload, the lock wins and the previous privacy policy remains in force. The check also runs without a login session.
 

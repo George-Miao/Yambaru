@@ -608,6 +608,7 @@ enum Command {
     Lock,
     StopSharing,
     ScreenshotOutput,
+    ScreenshotWindow,
     Spawn,
     ToggleLayout,
     ToggleFloating,
@@ -637,6 +638,7 @@ impl Command {
             Self::Lock => Action::Lock,
             Self::StopSharing => Action::StopSharing,
             Self::ScreenshotOutput => Action::ScreenshotOutput,
+            Self::ScreenshotWindow => Action::ScreenshotWindow,
             Self::Spawn => {
                 let argv = argv.ok_or_else(|| invalid("spawn binding requires command"))?;
                 Action::Spawn(argv.into())

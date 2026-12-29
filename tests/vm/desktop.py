@@ -143,32 +143,33 @@ def empty_tail(last, *others, ready=lambda: True):
     return head["presented_frame"]
 
 
-def screenshots(keyboard):
+def capture(keyboard, modifier, size):
     from PIL import Image
 
+    offset = LOG.stat().st_size
+    chord(keyboard, modifier, e.KEY_P)
+    prefix = "yambaru: screenshot saved: "
+    path = Path(diagnostic(offset, prefix).split(prefix)[1].strip())
+    assert path.parent == RUNTIME and path.match("yambaru-sdr-*.png")
+    info = path.lstat()
+    assert stat.S_ISREG(info.st_mode) and stat.S_IMODE(info.st_mode) == 0o600
+    assert info.st_uid == 1000 and info.st_nlink == 1
+    with Image.open(path) as image:
+        assert image.format == "PNG" and image.mode == "RGBA"
+        assert image.size == size and image.info["srgb"] in range(4), (image.size, size)
+        assert image.getextrema()[3] == (255, 255)
+        return path, image.getextrema()[:3]
+
+
+def screenshots(keyboard):
     head = idle_head(None, focused=True, ready=lambda: framed("startup"))
     assert not list(RUNTIME.glob("yambaru-sdr-*.png"))
-
-    def capture():
-        offset = LOG.stat().st_size
-        chord(keyboard, e.KEY_LEFTSHIFT, e.KEY_P)
-        prefix = "yambaru: screenshot saved: "
-        path = Path(diagnostic(offset, prefix).split(prefix)[1].strip())
-        assert path.parent == RUNTIME and path.match("yambaru-sdr-*.png")
-        info = path.lstat()
-        assert stat.S_ISREG(info.st_mode) and stat.S_IMODE(info.st_mode) == 0o600
-        assert info.st_uid == 1000 and info.st_nlink == 1
-        with Image.open(path) as image:
-            assert image.format == "PNG" and image.mode == "RGBA"
-            assert image.size == (head["width"], head["height"]) and image.info["srgb"] in range(4)
-            assert image.getextrema()[3] == (255, 255)
-            return path, image.getextrema()[:3]
-
-    first, visible = capture()
+    size = (head["width"], head["height"])
+    first, visible = capture(keyboard, e.KEY_LEFTSHIFT, size)
     assert any(high - low > 64 for low, high in visible), visible
     stamp = first.stat().st_mtime_ns
     reload_profile('\n[scene]\nprivate_apps = ["startup"]\n')
-    second, hidden = capture()
+    second, hidden = capture(keyboard, e.KEY_LEFTSHIFT, size)
     assert hidden == ((13, 13), (18, 18), (23, 23)), hidden
     assert first != second and first.stat().st_mtime_ns == stamp
     assert set(RUNTIME.glob("yambaru-sdr-*.png")) == {first, second}
@@ -316,6 +317,10 @@ def window_states(pair, keyboard, epoch, owner):
         other, = [p for space in spaces for p in space["placements"] if p["window"] != owner]
         assert other["displayed"] == (not maximized and not fullscreen)
 
+        if state == "floating":
+            _, colors = capture(keyboard, e.KEY_LEFTCTRL, (width, height))
+            assert colors == ((0, 0), (0, 0), (0, 0)), colors
+            print("desktop: focused screenshot matched the floating client")
         if fullscreen:
             # Neither press may leave fullscreen or change the restore target.
             chord(keyboard, e.KEY_M)
@@ -325,7 +330,7 @@ def window_states(pair, keyboard, epoch, owner):
             pair.wait("key", client="B", key=e.KEY_A, pressed=down)
         pair.sync()
         assert not pair.all("keyboard_leave")
-        assert not any(ev["key"] in (e.KEY_M, e.KEY_F, e.KEY_SPACE) for ev in pair.all("key"))
+        assert not any(ev["key"] in (e.KEY_M, e.KEY_F, e.KEY_SPACE, e.KEY_P) for ev in pair.all("key"))
         for event in pair.all("commit"):
             if event["client"] == "A":
                 assert not event["maximized"] and not event["fullscreen"]

@@ -316,11 +316,17 @@ let
     code = 99;
     action = "screenshot-output";
   };
+  screenshotWindow = {
+    code = 99;
+    modifiers = [ "ctrl" ];
+    action = "screenshot-window";
+  };
   pressActions = [
     maximize
     fullscreen
     floating
     screenshot
+    screenshotWindow
   ];
   remapped = file { keyboard.bindings = pressActions; };
   spaceKey =
@@ -651,6 +657,9 @@ in
       keyboard.extra_bindings = [ (screenshot // { trigger = "repeat"; }) ];
     };
     assert rejected {
+      keyboard.bindings = [ (screenshotWindow // { trigger = "release"; }) ];
+    };
+    assert rejected {
       keyboard.extra_bindings = [ (floating // { trigger = "repeat"; }) ];
     };
     assert rejected { desktop.idle_lock_seconds = 0; };
@@ -708,6 +717,7 @@ in
           {"symbol": "comma", "modifiers": ["super"], "action": "toggle-fullscreen", "trigger": "press"},
           {"symbol": "space", "modifiers": ["super", "ctrl"], "action": "toggle-floating", "cooldown_ms": 250},
           {"code": 99, "action": "screenshot-output"},
+          {"code": 99, "modifiers": ["ctrl"], "action": "screenshot-window"},
       ]}
       cleared_moves = tomllib.loads(Path("${clearMoves}").read_text())
       assert cleared_moves["include"] == ["moves.toml"]

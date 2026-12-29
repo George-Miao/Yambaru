@@ -113,6 +113,7 @@ pub enum Action {
     Lock,
     StopSharing,
     ScreenshotOutput,
+    ScreenshotWindow,
     Quit,
     Spawn(Arc<[String]>),
 }
@@ -196,6 +197,13 @@ impl Profile {
                 shortcut(38, Action::Lock),
                 shifted(31, Action::StopSharing),
                 shifted(25, Action::ScreenshotOutput),
+                Binding {
+                    modifiers: Modifiers {
+                        ctrl: true,
+                        ..SUPER
+                    },
+                    ..shortcut(25, Action::ScreenshotWindow)
+                },
                 shifted(16, Action::Quit),
                 shortcut(57, Action::ToggleLayout),
                 shifted(57, Action::ToggleFloating),

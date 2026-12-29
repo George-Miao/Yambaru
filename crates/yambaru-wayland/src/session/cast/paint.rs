@@ -158,14 +158,18 @@ impl Cursor {
     }
 }
 
-pub(super) fn allowed(state: &State, layer: &Layer) -> Option<Target> {
+pub(super) fn allowed(state: &State, layer: &Layer) -> Option<Lifetime> {
     let p = layer.projection?;
-    (!p.popup
-        && state.control()?.lifetime(p.target).is_some()
-        && layer.surface.is_alive()
-        && !state.private_window(&layer.window)
-        && !state.transient_window(&layer.window))
-    .then_some(p.target)
+    if p.popup
+        || !layer.surface.is_alive()
+        || state.private_window(&layer.window)
+        || state.transient_window(&layer.window)
+    {
+        return None;
+    }
+    // New layers acquire their presentation lifetime only after a successful
+    // paint. Resolve it from the same control state used to stage the draw.
+    state.control()?.lifetime(p.target)
 }
 
 impl Draft {
@@ -205,7 +209,7 @@ impl Draft {
                 .find(|layer| layer.surface == *surface && layer.lifetime == Some(*lifetime))
                 .is_some_and(|layer| {
                     layer.current(state)
-                        && allowed(state, layer) == Some(lifetime.target())
+                        && allowed(state, layer) == Some(*lifetime)
                         && mapped_under(surface, layer.window.toplevel().unwrap().wl_surface())
                 })
         }) && self
@@ -252,9 +256,13 @@ impl State {
         // A workspace preview or displaced drag strip is an entirely passive
         // scene. Never substitute layers from the previous canonical frame.
         if !passive {
-            draft
-                .allowed
-                .extend(layers.iter().filter_map(|layer| allowed(self, layer)));
+            draft.allowed.extend(
+                layers
+                    .iter()
+                    .filter_map(|layer| allowed(self, layer))
+                    .filter(|&id| job.ticket.includes(id))
+                    .map(|id| id.target()),
+            );
         }
         Some(draft)
     }

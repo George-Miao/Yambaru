@@ -136,6 +136,7 @@ let
         "lock"
         "stop-sharing"
         "screenshot-output"
+        "screenshot-window"
         "close"
         "quit"
         "spawn"
@@ -236,6 +237,7 @@ let
         "toggle-maximized"
         "toggle-fullscreen"
         "screenshot-output"
+        "screenshot-window"
         "move-to-previous-workspace"
         "move-to-next-workspace"
       ])

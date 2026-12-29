@@ -9,6 +9,7 @@ use wayland_client::protocol::{wl_keyboard, wl_registry, wl_seat};
 use wayland_client::{Connection, Dispatch, QueueHandle, WEnum, delegate_noop};
 use yambaru_core::Subscription;
 use yambaru_core::control::Transfer;
+use yambaru_core::geometry::{Point, Rect, Size};
 use yambaru_core::layout::Mode;
 use yambaru_render::effects::Program;
 
@@ -234,6 +235,10 @@ fn two_tiles() -> Fixture {
 
 fn screenshot(f: &mut Fixture, frame: u64) -> (crate::Screenshot, crate::Export) {
     shortcut(&mut f.session, Action::ScreenshotOutput);
+    render_screenshot(f, frame)
+}
+
+pub(super) fn render_screenshot(f: &mut Fixture, frame: u64) -> (crate::Screenshot, crate::Export) {
     f.session.state.paint_cast();
     f.submit(1, frame);
     f.session.state.paint_cast();
@@ -278,6 +283,103 @@ fn screenshot_requires_a_flip_and_rechecks_public_surfaces_until_publication() {
     assert_eq!(sample(&hidden, 72), [23, 18, 13, 255]);
     assert!(f.session.request_lock());
     assert!(!f.session.finish_screenshot(receipt));
+}
+
+#[test]
+fn window_screenshot_tracks_the_focused_body_not_the_pointer_or_its_slot() {
+    let mut f = two_tiles();
+    f.session.input(TestInput::Motion(24., 40., 1));
+    let focused = f.session.state.focused_target().unwrap();
+    assert_eq!(
+        f.session.state.workspace_target_at((72., 40.).into()),
+        Some(focused)
+    );
+    shortcut(&mut f.session, Action::ScreenshotWindow);
+    let (receipt, image) = render_screenshot(&mut f, 1);
+    // The square client is fitted into a taller tile. No matte bars, UI or
+    // samples from the other visible client belong in the result.
+    assert_eq!((image.width, image.height), (48, 48));
+    assert_eq!(image.bgra.len(), 48 * 48 * 4);
+    assert!(
+        image
+            .bgra
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|p| *p == [185, 185, 185, 255])
+    );
+    f.session
+        .workspace_float(
+            focused.placement,
+            Some(Rect {
+                origin: Point { x: 24, y: 8 },
+                size: Size::new(40, 40).unwrap(),
+            }),
+        )
+        .unwrap();
+    f.session.state.update_workspaces().unwrap();
+    f.session.present_workspaces().unwrap();
+    assert!(!f.session.finish_screenshot(receipt));
+
+    f.session
+        .configure_scene(
+            GraphicsConfig {
+                private_apps: vec!["Right".into()],
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+    shortcut(&mut f.session, Action::ScreenshotWindow);
+    f.session.state.paint_cast();
+    f.submit(1, 2);
+    assert!(f.session.state.flipped(1, 2, ms(20)));
+    f.session.state.paint_cast();
+    // A private selection is a refusal, not permission to capture the head.
+    assert!(f.session.take_screenshot().is_none());
+    let (public, image) = screenshot(&mut f, 3);
+    assert_eq!((image.width, image.height), (96, 64));
+    assert!(f.session.finish_screenshot(public));
+}
+
+#[test]
+fn translucent_window_screenshot_cannot_sample_its_public_neighbor() {
+    let mut f = two_tiles();
+    let focused = f.session.state.focused_target().unwrap();
+    f.session
+        .workspace_float(
+            focused.placement,
+            Some(Rect {
+                origin: Point { x: 24, y: 8 },
+                size: Size::new(40, 40).unwrap(),
+            }),
+        )
+        .unwrap();
+    f.session.state.update_workspaces().unwrap();
+    f.session.present_workspaces().unwrap();
+    f.session
+        .set_workspace_scene(SceneProfile {
+            timing: crate::Timing::REDUCED,
+            style: crate::Style {
+                opacity: 128,
+                radius: 12,
+                shadow: 0,
+                ..Default::default()
+            },
+        })
+        .unwrap();
+    f.session.present_workspaces().unwrap();
+    let (all, scene) = screenshot(&mut f, 1);
+    assert!(f.session.finish_screenshot(all));
+    shortcut(&mut f.session, Action::ScreenshotWindow);
+    let (only, window) = render_screenshot(&mut f, 2);
+    assert!(f.session.finish_screenshot(only));
+    assert_eq!((window.width, window.height), (40, 40));
+    let corner = window.bgra.as_chunks::<4>().0[0];
+    let center = window.bgra.as_chunks::<4>().0[20 * 40 + 20];
+    assert_ne!(corner, scene.bgra.as_chunks::<4>().0[8 * 96 + 24]);
+    assert_ne!(center, scene.bgra.as_chunks::<4>().0[28 * 96 + 44]);
+    assert!(center[0] > 100 && corner[0] < 30);
 }
 
 #[test]

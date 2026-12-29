@@ -102,15 +102,15 @@ impl Receipt {
         &self,
         state: &State,
         head: &Head,
-        mut portal: Option<(&mut Evidence, bool)>,
+        mut capture: Option<(&mut Evidence, &cast::Ticket)>,
     ) -> Vec<bool> {
         let mut denied = Vec::with_capacity(self.scene.samples.len());
         for (index, (commit, _)) in self.scene.image.surfaces.iter().enumerate() {
             let sample = &self.scene.samples[index];
-            let omit = portal.as_ref().is_some_and(|(_, cursor)| {
+            let omit = capture.as_ref().is_some_and(|(_, ticket)| {
                 sample.transient
                     || (index < self.cursor && (self.passive || index >= self.scene.overlays))
-                    || (index >= self.cursor && !*cursor)
+                    || (index >= self.cursor && !ticket.cursor())
             });
             let owner = if sample.private || omit {
                 None
@@ -121,11 +121,16 @@ impl Receipt {
                     head.id,
                     commit.generation,
                     index >= self.foreground,
-                    portal.is_some(),
+                    capture.is_some(),
                 )
+                .filter(|owner| {
+                    capture.as_ref().is_none_or(|(_, ticket)| {
+                        owner.window.is_none_or(|window| ticket.includes(window))
+                    })
+                })
             };
             denied.push(owner.is_none());
-            if let Some((evidence, _)) = &mut portal
+            if let Some((evidence, _)) = &mut capture
                 && let Some(owner) = owner
             {
                 evidence.owners.push(owner);
@@ -203,7 +208,7 @@ impl Head {
             presented: workspace.presented,
             owners: Vec::new(),
         };
-        let denied = shown.mask(state, self, Some((&mut evidence, ticket.cursor())));
+        let denied = shown.mask(state, self, Some((&mut evidence, ticket)));
         let pass = Pass {
             target,
             deadline,

@@ -62,13 +62,20 @@ exact command and tty, then `kill -TERM PID` with its numeric process ID.
   restore the window. If you entered fullscreen from maximized, Super + F
   returns to maximized. Super + M has no effect while fullscreen.
 - **Super + Shift + P** saves an [SDR screenshot](#desktop-screenshots) of
-  the active output without the pointer.
+  the active output. **Super + Ctrl + P** saves just the focused window.
 
 ### Desktop screenshots
 
-In `--desktop`, **Super + Shift + P** (`screenshot-output`) follows
-keyboard focus, not a pointer parked on another monitor. You can remap it
-to another press. Pixman and Vulkan both save a new sRGB PNG in
+In `--desktop`, both shortcuts follow keyboard focus, not a pointer parked
+on another monitor. You can remap either to another press:
+
+- `screenshot-output` saves the active output.
+- `screenshot-window` saves the visible bounds of the focused window
+  without letterboxing. No other app shows through its rounded corners
+  or translucent areas. A protected window, dialog or missing focus
+  produces no file, never a fallback capture of the whole output.
+
+Pixman and Vulkan both save a new sRGB PNG in
 `$XDG_RUNTIME_DIR/yambaru-sdr-*.png` (mode `0600`). The compositor log
 shows the saved path. Move the file elsewhere before logging out to keep it.
 

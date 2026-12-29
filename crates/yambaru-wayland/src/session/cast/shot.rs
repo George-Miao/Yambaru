@@ -4,13 +4,22 @@
 use std::mem;
 use std::time::Instant;
 
+use smithay::utils::{Physical, Rectangle};
 use wayland_server::protocol::wl_surface::WlSurface;
-use yambaru_core::control::Lifetime;
+use yambaru_core::control::{Lifetime, Target};
 use yambaru_core::{OutputId, WorkspaceId};
 
 use super::{Frame, Recipient, Session, Source, State, TIMEOUT, Ticket, paint};
 use crate::session::Export;
-use crate::session::scene::mapped_under;
+use crate::session::projected::pixel;
+use crate::session::scene::{Layer, mapped_under};
+
+type Pixels = Rectangle<i32, Physical>;
+
+pub(in crate::session) enum Selection {
+    Output(OutputId),
+    Window(Target),
+}
 
 /// Single-use permission to publish an encoded file in the originating session.
 #[must_use]
@@ -19,6 +28,8 @@ pub struct Screenshot(Frame, WorkspaceId);
 pub(super) struct Shot {
     source: Source,
     page: (WorkspaceId, u64),
+    window: Option<Lifetime>,
+    area: Pixels,
     visible: Vec<(WlSurface, Lifetime)>,
     expires: Instant,
     phase: Phase,
@@ -33,15 +44,61 @@ enum Phase {
 
 // A subsequent presentation may update a client's pixels, but it cannot
 // substitute another placement, uncover protected content or add a new root.
-fn visible(state: &State, head: usize) -> impl Iterator<Item = (&WlSurface, Lifetime)> {
+fn visible(
+    state: &State,
+    head: usize,
+    window: Option<Lifetime>,
+) -> impl Iterator<Item = (&Layer, Lifetime)> {
     state.layers.iter().filter_map(move |layer| {
-        if layer.output != Some(head) || !layer.current(state) {
+        if layer.output != Some(head)
+            || window.is_some_and(|id| layer.lifetime != Some(id))
+            || !layer.current(state)
+        {
             return None;
         }
-        paint::allowed(state, layer)?;
+        let lifetime = paint::allowed(state, layer)?;
         let root = layer.window.toplevel()?.wl_surface();
-        mapped_under(&layer.surface, root).then_some((&layer.surface, layer.lifetime?))
+        mapped_under(&layer.surface, root).then_some((layer, lifetime))
     })
+}
+
+impl Source {
+    fn window_area(&self, state: &State, window: Lifetime) -> Option<Pixels> {
+        let (layer, _) = visible(state, self.frame.head, Some(window)).next()?;
+        let [left, top, right, bottom] = layer.projection?.fit.clip();
+        let origin = self.output.current_location().to_f64();
+        let snap = |point| pixel(point, origin, self.scale).to_i32_round::<i32>();
+        let a = snap((left, top).into());
+        let b = snap((right, bottom).into());
+        if a.x >= b.x || a.y >= b.y {
+            return None;
+        }
+        Pixels::from_extremities(a, b).intersection(Pixels::from_size(self.mode.size))
+    }
+
+    // The render pass already rejected every other placement. Transfer only
+    // this crop, never the rest of the output, to the asynchronous encoder.
+    fn extract(&self, area: Pixels, bytes: &[u8]) -> Export {
+        let stride = self.size.0[0] as usize * 4;
+        let row = area.size.w as usize * 4;
+        let len = row * area.size.h as usize;
+        let left = area.loc.x as usize * 4;
+        let rows = &bytes[area.loc.y as usize * stride..][..area.size.h as usize * stride];
+        let bgra = if stride == row {
+            rows.to_vec()
+        } else {
+            let mut pixels = Vec::with_capacity(len);
+            for line in rows.chunks_exact(stride) {
+                pixels.extend_from_slice(&line[left..left + row]);
+            }
+            pixels
+        };
+        Export {
+            width: area.size.w as u32,
+            height: area.size.h as u32,
+            bgra,
+        }
+    }
 }
 
 impl Shot {
@@ -56,7 +113,12 @@ impl Shot {
                 .as_ref()
                 .and_then(|lab| lab.capture_page(head))
                 == Some(self.page)
-            && visible(state, head).eq(self.visible.iter().map(|(surface, role)| (surface, *role)))
+            && self
+                .window
+                .is_none_or(|window| self.source.window_area(state, window) == Some(self.area))
+            && visible(state, head, self.window)
+                .map(|(layer, role)| (&layer.surface, role))
+                .eq(self.visible.iter().map(|(surface, role)| (surface, *role)))
     }
 
     pub(super) fn deadline(&self) -> Instant {
@@ -74,7 +136,7 @@ impl Shot {
         self.phase = Phase::Rendering;
         Some(Ticket {
             frame: self.source.frame,
-            recipient: Recipient::Screenshot,
+            recipient: Recipient::Screenshot(self.window),
             size: self.source.size,
             cursor: false,
         })
@@ -85,17 +147,12 @@ impl Shot {
     }
 
     pub(super) fn complete(&mut self, bgra: &[u8]) {
-        let [width, height] = self.source.size.0;
-        self.phase = Phase::Ready(Export {
-            width,
-            height,
-            bgra: bgra.to_vec(),
-        });
+        self.phase = Phase::Ready(self.source.extract(self.area, bgra));
     }
 }
 
 impl State {
-    pub(in crate::session) fn screenshot(&mut self, output: OutputId) {
+    pub(in crate::session) fn screenshot(&mut self, selection: Selection) {
         if !self.desktop()
             || !self.keyboard_active
             || self.locked()
@@ -104,6 +161,16 @@ impl State {
         {
             return;
         }
+        let (output, window) = match selection {
+            Selection::Output(output) => (output, None),
+            Selection::Window(target) => {
+                let Some(window) = self.control().and_then(|control| control.lifetime(target))
+                else {
+                    return;
+                };
+                (target.output, Some(window))
+            }
+        };
         let lab = self.workspaces.as_ref().unwrap();
         let Some(head) = self
             .heads
@@ -118,13 +185,23 @@ impl State {
         let Some(source) = Source::new(self, head) else {
             return;
         };
+        let area = if let Some(window) = window {
+            let Some(area) = source.window_area(self, window) else {
+                return;
+            };
+            area
+        } else {
+            Pixels::from_size(source.mode.size)
+        };
         // Invalidate any competing chooser source for this same interval.
         self.cast.revision = source.frame.revision;
         self.cast.shot = Some(Box::new(Shot {
             source,
             page,
-            visible: visible(self, head.id)
-                .map(|(surface, role)| (surface.clone(), role))
+            window,
+            area,
+            visible: visible(self, head.id, window)
+                .map(|(layer, role)| (layer.surface.clone(), role))
                 .collect(),
             expires: Instant::now() + TIMEOUT,
             phase: Phase::Requested,

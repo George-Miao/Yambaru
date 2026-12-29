@@ -8,7 +8,8 @@ use wayland_protocols::wp::fractional_scale::v1::client::wp_fractional_scale_man
 use wayland_protocols::wp::fractional_scale::v1::client::wp_fractional_scale_v1;
 use yambaru_core::geometry::{Point, Rect, Scale, Size};
 
-use super::{Fixture, HEAD, Session, TestInput};
+use super::{Fixture, HEAD, Session, TestInput, desktop};
+use crate::keyboard::Profile;
 use crate::session::render::VirtualOutput;
 use crate::{GraphicsConfig, OutputConfig};
 
@@ -235,4 +236,23 @@ fn xdg_feedback_input_and_scanout_share_one_fractional_projection() {
     let state = &f.session.state;
     assert_eq!(state.workspace_target_at((26., 28.).into()), Some(target));
     assert_eq!(state.workspace_target_at((39., 28.).into()), None);
+
+    f.session.state.enter_scanout();
+    f.session
+        .install_keyboard(Profile::desktop().prepare().unwrap());
+    for (index, code) in [125, 29, 25, 25, 29, 125].into_iter().enumerate() {
+        f.session
+            .input(TestInput::Key(code, index < 3, index as u32 + 1));
+    }
+    let (receipt, image) = desktop::render_screenshot(&mut f, 1);
+    assert_eq!((image.width, image.height), (36, 36));
+    assert!(
+        image
+            .bgra
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|p| *p == [0, 0, 255, 255])
+    );
+    assert!(f.session.finish_screenshot(receipt));
 }

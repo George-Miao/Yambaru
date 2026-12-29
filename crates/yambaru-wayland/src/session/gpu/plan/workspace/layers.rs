@@ -291,7 +291,9 @@ impl Receipt {
             let p = projection(layer);
             let private = self.scene.members.is_none() || state.private_window(&layer.window);
             let part = self.project(view, layer, outer, private);
-            if self.indicator.is_some()
+            // A local shortcut can select this receipt later without ever
+            // starting a portal stream. Preserve its original restrictions.
+            if (state.desktop() || self.indicator.is_some())
                 && !private
                 && let Some(part) = &part
             {

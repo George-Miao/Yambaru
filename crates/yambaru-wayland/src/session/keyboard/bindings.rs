@@ -42,7 +42,7 @@ impl Action {
     }
 
     fn desktop_press(&self) -> bool {
-        self.edits_window() || matches!(self, Self::ScreenshotOutput)
+        self.edits_window() || matches!(self, Self::ScreenshotOutput | Self::ScreenshotWindow)
     }
 
     fn protective(&self) -> bool {

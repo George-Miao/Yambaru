@@ -11,6 +11,7 @@ use yambaru_core::{OutputId, Placement, WorkspaceId};
 
 use super::State;
 use crate::native::{Gesture, Owner, Phase};
+use crate::session::cast::Selection;
 use crate::session::keyboard::{Action as Shortcut, Gate, Request, Scope};
 use crate::session::scene::mapped_under;
 use crate::session::shell::top;
@@ -543,7 +544,12 @@ impl State {
             Shortcut::StopSharing => self.stop_sharing(),
             Shortcut::ScreenshotOutput => {
                 if let Some(output) = self.shortcut_output() {
-                    self.screenshot(output);
+                    self.screenshot(Selection::Output(output));
+                }
+            }
+            Shortcut::ScreenshotWindow => {
+                if let Some(target) = self.shortcut_target() {
+                    self.screenshot(Selection::Window(target));
                 }
             }
             Shortcut::Quit => {

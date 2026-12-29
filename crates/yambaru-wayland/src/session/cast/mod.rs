@@ -24,11 +24,13 @@ use wayland_protocols::ext::image_copy_capture::v1::server::ext_image_copy_captu
 use wayland_server::backend::ObjectId;
 use wayland_server::protocol::{wl_buffer::WlBuffer, wl_output, wl_shm};
 use wayland_server::{Client, Resource};
+use yambaru_core::control::Lifetime;
 
 pub(super) use self::display::Portal;
 pub(super) use self::paint::indicator;
 use self::shm::Size;
 pub use self::shot::Screenshot;
+pub(super) use self::shot::Selection;
 use self::shot::Shot;
 use super::render::Head;
 use super::{Session, State, server};
@@ -110,7 +112,7 @@ struct Pending {
 #[derive(Debug)]
 enum Recipient {
     Portal(ObjectId),
-    Screenshot,
+    Screenshot(Option<Lifetime>),
 }
 
 #[derive(Debug)]
@@ -135,7 +137,14 @@ impl Ticket {
     }
 
     pub(super) fn local(&self) -> bool {
-        matches!(self.recipient, Recipient::Screenshot)
+        matches!(self.recipient, Recipient::Screenshot(_))
+    }
+
+    pub(super) fn includes(&self, window: Lifetime) -> bool {
+        match self.recipient {
+            Recipient::Screenshot(Some(selected)) => selected == window,
+            _ => true,
+        }
     }
 }
 

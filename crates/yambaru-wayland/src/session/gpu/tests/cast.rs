@@ -171,8 +171,11 @@ fn cast_masks_the_confirmed_application_before_resolve_and_honors_cursor_opt_out
     });
 }
 
-async fn screenshot(session: &mut Session) -> (crate::Screenshot, crate::Export) {
-    for (index, code) in [125, 42, 25, 25, 42, 125].into_iter().enumerate() {
+async fn screenshot(session: &mut Session, modifier: u32) -> (crate::Screenshot, crate::Export) {
+    for (index, code) in [125, modifier, 25, 25, modifier, 125]
+        .into_iter()
+        .enumerate()
+    {
         session.input(TestInput::Key(code, index < 3, 10 + index as u32));
     }
     loop {
@@ -208,12 +211,20 @@ fn desktop_screenshot_masks_private_pixels_and_excludes_the_cursor() {
         surface.commit();
         conn.flush().unwrap();
         position(session).await;
-        let (first, public) = screenshot(session).await;
+        let (first, public) = screenshot(session, 42).await;
         assert_eq!((public.width, public.height), (640, 480));
         assert!(public.bgra[(48 * 640 + 48) * 4] > 140);
         assert_eq!(public.bgra.as_chunks::<4>().0[410 * 640 + 540], BLACK);
         assert!(session.finish_screenshot(first));
         assert!(session.take_export().is_none());
+        let (window, body) = screenshot(session, 29).await;
+        assert_eq!((body.width, body.height), (64, 64));
+        assert_eq!(body.bgra.len(), 64 * 64 * 4);
+        for (y, row) in body.bgra.as_chunks::<{ 64 * 4 }>().0.iter().enumerate() {
+            let start = ((y + 16) * 640 + 16) * 4;
+            assert_eq!(row, &public.bgra[start..start + 64 * 4]);
+        }
+        assert!(session.finish_screenshot(window));
 
         session
             .configure_scene(
@@ -229,11 +240,66 @@ fn desktop_screenshot_masks_private_pixels_and_excludes_the_cursor() {
         assert_eq!(pixel(session, 0, 48, 48), [173, 173, 173, 255]);
         assert!(pixel(session, 0, 520, 410)[0] > 235);
         assert!(session.flip(fresh, STAMP, fresh.frame));
-        let (second, hidden) = screenshot(session).await;
+        let (second, hidden) = screenshot(session, 42).await;
         assert_eq!(hidden.bgra.as_chunks::<4>().0[48 * 640 + 48], BLACK);
         assert_eq!(hidden.bgra.as_chunks::<4>().0[410 * 640 + 520], BLACK);
         assert!(session.request_lock());
         assert!(!session.finish_screenshot(second));
+    });
+}
+
+#[test]
+#[ignore = "requires isolated Lavapipe"]
+fn window_screenshot_redacts_the_backdrop_before_blending() {
+    workspace::render_desktop(async |session| {
+        session.install_keyboard(crate::keyboard::Profile::desktop().prepare().unwrap());
+        session
+            .configure_scene(
+                GraphicsConfig::default(),
+                Some(crate::WindowConfig {
+                    profile: crate::SceneProfile {
+                        timing: crate::Timing::REDUCED,
+                        style: crate::Style {
+                            opacity: 128,
+                            shadow: 0,
+                            ..Default::default()
+                        },
+                    },
+                    ..Default::default()
+                }),
+            )
+            .unwrap();
+        workspace::settle(session).await;
+        let mut base = tempfile::tempfile().unwrap();
+        base.write_all(&[238; 16384]).unwrap();
+        let _under = attach(session, &base);
+        workspace::settle(session).await;
+        let mut top = tempfile::tempfile().unwrap();
+        top.write_all(&[96; 16384]).unwrap();
+        let _over = attach(session, &top);
+        workspace::settle(session).await;
+        let selected = session.state.focused_target().unwrap();
+        session
+            .workspace_float(
+                selected.placement,
+                Some(Rect {
+                    // Center the float over the remaining half-width column.
+                    // x=320 would be just outside its half-open right edge.
+                    origin: Point { x: 128, y: 208 },
+                    size: Size::new(64, 64).unwrap(),
+                }),
+            )
+            .unwrap();
+        workspace::settle(session).await;
+        let (all, display) = screenshot(session, 42).await;
+        assert!(session.finish_screenshot(all));
+        let (only, window) = screenshot(session, 29).await;
+        assert!(session.finish_screenshot(only));
+        assert_eq!((window.width, window.height), (64, 64));
+        assert!(display.bgra[(208 * 640 + 128) * 4] > 100);
+        assert!(display.bgra[(240 * 640 + 160) * 4] > 100);
+        assert_eq!(window.bgra.as_chunks::<4>().0[0], BLACK);
+        assert!((50..=80).contains(&window.bgra[(32 * 64 + 32) * 4]));
     });
 }
 
