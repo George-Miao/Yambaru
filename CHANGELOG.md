@@ -33,6 +33,7 @@ Changes are grouped by [delivery stage](docs/TODO.md) and use the same item IDs 
 - **S07.3** Start [trusted panels and notification daemons](README.md#trusted-panels-and-notifications) with `desktop.shell`. Only these clients get layer-shell access. Panels above the overview remain clickable. Use `desktop.autostart` for ordinary apps. Wayland applications can exchange clipboard and primary selections, negotiate client-side window decorations and inhibit automatic locking while visible.
 - **S07.4** Super+L requests a [session lock](README.md#session-lock). Set `desktop.idle_lock_seconds` to enable automatic locking. The NixOS module configures swaylock PAM. Input and capture stay blocked if the locker exits, and the session retries. After a display reconnects, unlocking restores typing to the same window if it is still visible and in control. Check PAM before use. Locking on suspend is not automatic.
   [`yam lock`](README.md#lock-command-and-optional-sleep-hook) exits successfully only after the active desktop confirms an opaque cover on every display. An optional swayidle hook can request this before sleep. Check that logind granted the delay inhibitor. The system can still suspend if the hook fails or the delay expires.
+  The idle-lock check no longer needs a logged-in desktop or opens a listener in the caller's runtime directory.
 
 ## [S06](docs/TODO.md#s06) - Navigation, input and animation
 

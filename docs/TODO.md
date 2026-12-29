@@ -193,6 +193,8 @@ The NixOS [monitor sharing option](../README.md#optional-monitor-sharing) select
 
 `cargo xtask idle` exercises idle notification and inhibition. An inhibitor must belong to visible content to postpone the optional idle lock.
 
+**S07.4** The VKMS fixture checks both sides of the idle-lock deadline with an isolated runtime. If a lock becomes due during a settings reload, the lock wins and the previous privacy policy remains in force. The check also runs without a login session.
+
 **S07.4** The [session lock](../README.md#session-lock) needs a working swaylock PAM service. `cargo xtask lock` checks private locker admission, opaque coverage and input isolation. An ordinary application must stay connected when it processes a display announcement after a quick unplug and replug under lock. While locked, only a confirmed lock surface can receive keys. A black screen is not evidence that authentication is ready. While locked, both live status feeds must clear. Recovery must show the current workspace, not the view cached before locking. After a display reconnects, unlock and type without clicking. The same window must receive the input if it is still in control. Closing it while locked must not send keys to its neighbor.
 
 `yambaru-lock-vm` exercises manual and idle locking, loss and return of a display, locker replacement and authenticated unlock in a disposable login. Check lock coverage and recovery on the physical Framework before relying on it. Do not assume suspend triggers locking.

@@ -211,11 +211,35 @@ mod tests {
     fn due_idle_lock_preempts_a_prepared_reload() {
         use std::cell::RefCell;
         use std::time::Instant;
+        use std::{env, process};
 
         use yambaru_wayland::Session;
 
         use crate::native::{Turn, dispatch, update};
 
+        // This test binds a real Wayland listener. Give it its own runtime
+        // without mutating the parallel test runner's environment.
+        const RUNTIME: &str = "YAMBARU_IDLE_RELOAD_RUNTIME";
+        let Some(runtime) = env::var_os(RUNTIME) else {
+            let dir = private_dir();
+            let status = process::Command::new(env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "native::config::watch::tests::due_idle_lock_preempts_a_prepared_reload",
+                    "--nocapture",
+                ])
+                .env(RUNTIME, dir.path())
+                .env("XDG_RUNTIME_DIR", dir.path())
+                .env_remove("YAMBARU_SOCKET")
+                .env_remove("WAYLAND_DISPLAY")
+                .env_remove("WAYLAND_SOCKET")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            assert!(dir.path().join("complete").is_file());
+            return;
+        };
+        assert_eq!(env::var_os("XDG_RUNTIME_DIR").as_ref(), Some(&runtime));
         let mask = SigSet::thread_get_mask().unwrap();
         for due in [true, false] {
             let dir = private_dir();
@@ -228,8 +252,7 @@ mod tests {
             let source = Source::new(path.clone(), true).unwrap();
             Driver::Polling.runtime().unwrap().block_on(async {
                 let login = source.load().await.unwrap();
-                let name = format!("reload-idle-{}", std::process::id());
-                let mut session = Session::bind_desktop_headless(&name, || {}).unwrap();
+                let mut session = Session::bind_desktop_headless("reload-idle", || {}).unwrap();
                 session.set_idle_lock(login.idle_lock).unwrap();
                 session.dispatch().unwrap();
                 let privacy = session.privacy_revision();
@@ -307,6 +330,7 @@ mod tests {
             });
         }
         mask.thread_set_mask().unwrap();
+        fs::File::create_new(Path::new(&runtime).join("complete")).unwrap();
     }
 
     #[test]
