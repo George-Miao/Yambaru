@@ -4,7 +4,7 @@ Use the [delivery map](#delivery-map) to find a stage. Each checklist has expand
 
 See [AGENTS.md](../AGENTS.md) for ownership and review, and the README for the [target demo](../README.md#target-demo), [runtime contracts](../README.md#architecture) and [test fixtures](../README.md#test-pipeline).
 
-**Next: verify frame pacing on the Framework desktop.** The offscreen Intel test isolated a slow copy and verified the fix, but it did not measure physical flips. The [physical pad checks](../README.md#physical-qualification-pending) still need operator feedback. HDR link measurement remains open. Other feature work is paused.
+**Paused after the Framework retest.** The fixed desktop ran at 170% scale and returned cleanly to niri. The 120 Hz mode is not a measurement of sustained presentation rate. Physical frame timing, [touchpad checks](../README.md#physical-qualification-pending) and HDR link measurement still need hardware evidence.
 
 ## Delivery map
 
@@ -556,6 +556,8 @@ Changing which applications are protected cancels both pending prompts and activ
 **Framework frame-copy check.** The Framework Laptop 13 Pro reported a 120 Hz panel mode, not 120 completed frames per second. A separate offscreen check on Intel `xe` (Linux 7.3.9, Mesa 26.3.2) moved a synthetic cursor over a styled SDR window. The compositor repainted 28x24 pixels but copied the complete resolved image. The first compatible Vulkan memory type was coherent but uncached. A later compatible type was also host-cached.
 
 After four warmups at 1440x960, changing only that memory choice cut the median CPU copy from 18.82 ms to 0.67 ms over 12 frames. GPU time stayed at 0.56 ms. The full render and copy missed an 8.33 ms budget on 12 of 12 frames before and none after. The fixed renderer at 2880x1920 took 3.19 ms median, 5.33 ms maximum, for 16 offscreen frames. Both cursor positions were checked. The destination was ordinary RAM, not a mapped scanout buffer. Confirm sustained desktop cadence separately on the panel, including the KMS copy and actual flip intervals.
+
+**Physical retest.** The Framework ran `763f2591` on a separate VT with a temporary home and an operator-specific test profile. Intel `xe` reported `eDP-1` at 2880x1920, 120 Hz and scale 1.7. The workspace presented a focused terminal. The touchpad reported tapping and native drag enabled at 24 counts/mm. Yambaru exited with status 0 and returned to the original niri login. This run did not record per-flip timing or independently measure signal depth.
 
 **S10.1 baseline from S03.** KVM, validated Lavapipe, one session thread, four warm-up rounds, then 100 synthetic pointer samples and 100 client commits per output. Each output submitted 100 measured frames. Values are p50/p99 in microseconds. Input timestamps have millisecond resolution. GPU durations use Vulkan timestamp queries.
 
