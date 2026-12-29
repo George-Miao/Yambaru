@@ -63,8 +63,9 @@ pub enum Event {
 
     Added(Output),
 
-    /// Same output, freshly probed. Submit a new complete frame to reactivate
-    /// the CRTC. The old presentation no longer authorizes input.
+    /// Same output, freshly probed. Render a new complete frame for the
+    /// retained signal target. Only a verified wake or SDR recovery can
+    /// authorize input again.
     Waking(OutputId),
 
     /// Discard any pending frame. A new mode gets a new generation.
@@ -388,8 +389,9 @@ impl Display {
         }
     }
 
-    /// Stop scanout on all connected, stable SDR heads without disconnecting
-    /// their modes. The caller must first present an opaque cover on each.
+    /// Stop scanout together without disconnecting the modes. Each head
+    /// must have a settled signal (PQ, SDR or verified SDR fallback), an
+    /// opaque cover presented by the caller and no pending flip.
     pub fn standby(&mut self) -> io::Result<()> {
         let heads = self.heads.as_mut().ok_or(io::ErrorKind::NotConnected)?;
         if self.hotplug.more || heads.sleeping() {
@@ -441,6 +443,8 @@ impl Display {
     }
 
     /// Read cached state for this generation without probing devices.
+    /// Use [`SignalState::settled`] to distinguish an active signal from
+    /// the previous image while a change or recovery is pending.
     pub fn signal(&self, id: OutputId) -> io::Result<SignalState> {
         self.heads
             .as_ref()
@@ -468,7 +472,8 @@ impl Display {
 
     /// Submit only a frame encoded for the current target. A declined
     /// submission may have changed the target: discard the rejected work
-    /// and render a fresh SDR image. `Restore` parks this generation.
+    /// and render a fresh SDR image, including on wake. `Restore` parks
+    /// this generation. A failed re-enable requires a new black generation.
     pub fn present_encoded(
         &mut self,
         id: OutputId,

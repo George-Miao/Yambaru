@@ -75,8 +75,13 @@ pub struct SignalState {
     /// Render the next complete frame with this encoding.
     pub target: Encoding,
 
-    /// Confirmed by a matching flip and KMS state, not physical wire depth.
+    /// Last encoding confirmed by a matching flip and KMS state, not physical
+    /// wire depth. A rejected submission can leave this image on screen.
     pub presented: Option<Encoding>,
+
+    /// A verified signal is active and no transition or recovery is pending.
+    /// Equality of `target` and `presented` alone does not prove this.
+    pub settled: bool,
 
     /// Target mastering peak for PQ, rounded to whole cd/m².
     pub peak_nits: Option<u16>,
@@ -97,12 +102,15 @@ enum Phase {
     Restoring,
     Waking,
     Stable,
-    Blocked,
+    Blocked {
+        wake: bool,
+        errno: Option<i32>,
+    },
 }
 
 #[derive(Default)]
 pub(super) struct Signal {
-    pub state: SignalState,
+    state: SignalState,
     phase: Phase,
 }
 
@@ -120,24 +128,42 @@ impl Signal {
         }
         self.phase = Phase::Priming;
         self.state.policy = policy;
-        if policy != SignalPolicy::Sdr {
+        if policy == SignalPolicy::Sdr {
+            self.state.failure = None;
+            self.state.errno = None;
+        } else {
             match sink::peak(edid.unwrap_or_default(), white) {
-                Err(failure) => self.state.failure = Some(failure),
+                Err(failure) => {
+                    self.state.failure = Some(failure);
+                    self.state.errno = None;
+                }
                 Ok(peak) => {
                     self.state.peak_nits = Some(peak);
-                    self.state.failure = if renderer_pq {
-                        pipeline.err()
-                    } else {
-                        Some(SignalFailure::Renderer)
-                    };
+                    if self.state.failure.is_none() {
+                        self.state.failure = if renderer_pq {
+                            pipeline.err()
+                        } else {
+                            Some(SignalFailure::Renderer)
+                        };
+                    }
                 }
             }
         }
-        Ok(self.state)
+        Ok(self.snapshot())
+    }
+
+    pub fn snapshot(&self) -> SignalState {
+        let mut state = self.state;
+        state.settled = self.phase == Phase::Stable;
+        if let Phase::Blocked { errno, .. } = self.phase {
+            state.failure = Some(SignalFailure::Restore);
+            state.errno = errno;
+        }
+        state
     }
 
     pub fn accepts(&self, encoding: Encoding) -> bool {
-        self.phase != Phase::Blocked && self.state.target == encoding
+        !matches!(self.phase, Phase::Blocked { .. }) && self.state.target == encoding
     }
 
     pub fn peak(&self) -> Option<u16> {
@@ -146,18 +172,29 @@ impl Signal {
             .filter(|_| self.state.target == Encoding::Pq)
     }
 
-    pub fn suspendible(&self) -> bool {
-        self.phase == Phase::Stable && self.state.policy == SignalPolicy::Sdr
-    }
-
-    pub fn resume(&mut self) {
-        debug_assert!(self.suspendible());
+    pub fn suspended(&mut self) {
+        debug_assert!(self.snapshot().settled);
         self.state.presented = None;
         self.phase = Phase::Waking;
     }
 
-    pub fn waking(&self) -> bool {
-        self.phase == Phase::Waking
+    // A failed wake may leave the CRTC inactive. Reacquire black even at
+    // the default timing. Other blocked heads stay parked unless there is a
+    // custom mode to roll back. On the same link a new black generation is
+    // not permission to retry a rejected PQ target.
+    pub fn rollback(&self, custom: impl FnOnce() -> bool) -> Option<Self> {
+        let Phase::Blocked { wake, .. } = self.phase else {
+            return None;
+        };
+        (wake || custom()).then(|| Self {
+            state: SignalState {
+                policy: self.state.policy,
+                failure: self.state.failure,
+                errno: self.state.errno,
+                ..SignalState::default()
+            },
+            phase: Phase::New,
+        })
     }
 
     pub fn transition(&self) -> bool {
@@ -168,18 +205,20 @@ impl Signal {
     }
 
     pub fn reject(&mut self, failure: SignalFailure, errno: Option<i32>) {
-        self.state.errno = errno;
+        let wake = self.phase == Phase::Waking;
         if self.state.target == Encoding::Pq {
-            // Even if TEST_ONLY failed and the old SDR image is still live,
-            // require a fresh SDR render and explicit connector restoration.
-            self.phase = Phase::Restoring;
+            // Even a rejected test requires fresh SDR. During wake this is
+            // still a re-enable, not a reason to retire the retained route.
+            if !wake {
+                self.phase = Phase::Restoring;
+            }
             self.state.failure = Some(failure);
+            self.state.errno = errno;
             self.state.target = Encoding::Sdr;
         } else {
-            // A failed restoration must not spin, kill a sibling, or publish
-            // an unverified frame. A new connection gets a fresh attempt.
-            self.phase = Phase::Blocked;
-            self.state.failure = Some(SignalFailure::Restore);
+            // Report Restore on this generation without losing the original
+            // PQ rejection if the same link needs a black replacement.
+            self.phase = Phase::Blocked { wake, errno };
         }
     }
 
@@ -223,10 +262,12 @@ mod tests {
             )
             .unwrap();
         assert_eq!(state.presented, None);
+        assert!(!state.settled);
         assert_eq!(state.peak_nits, Some(800));
         assert!(!signal.accepts(Encoding::Pq));
         assert!(signal.flipped(|| Ok(())));
-        assert_eq!(signal.state.presented, Some(Encoding::Sdr));
+        assert_eq!(signal.snapshot().presented, Some(Encoding::Sdr));
+        assert!(!signal.snapshot().settled);
         assert!(signal.accepts(Encoding::Pq));
         signal
     }
@@ -250,7 +291,8 @@ mod tests {
                 .unwrap();
             assert_eq!(state.failure, Some(failure));
             assert!(head.flipped(|| Ok(())));
-            assert_eq!(head.state.presented, Some(Encoding::Sdr));
+            assert_eq!(head.snapshot().presented, Some(Encoding::Sdr));
+            assert!(head.snapshot().settled);
             assert!(head.accepts(Encoding::Sdr));
             assert!(!head.accepts(Encoding::Pq));
         }
@@ -261,15 +303,18 @@ mod tests {
         let mut head = activating();
         let mut other = activating();
         assert!(!head.flipped(|| Err(io::ErrorKind::InvalidData.into())));
-        assert_eq!(head.state.presented, None);
+        assert_eq!(head.snapshot().presented, None);
+        assert!(!head.snapshot().settled);
         assert!(head.transition());
         assert!(!head.accepts(Encoding::Pq));
         assert!(other.flipped(|| Ok(())));
-        assert_eq!(other.state.presented, Some(Encoding::Pq));
-        assert_eq!(other.state.link_bpc, None);
+        assert_eq!(other.snapshot().presented, Some(Encoding::Pq));
+        assert!(other.snapshot().settled);
+        assert_eq!(other.snapshot().link_bpc, None);
         assert!(head.flipped(|| Ok(())));
-        assert_eq!(head.state.failure, Some(SignalFailure::Verification));
-        assert_eq!(head.state.presented, Some(Encoding::Sdr));
+        assert_eq!(head.snapshot().failure, Some(SignalFailure::Verification));
+        assert_eq!(head.snapshot().presented, Some(Encoding::Sdr));
+        assert!(head.snapshot().settled);
         assert!(!head.transition());
         assert!(head.accepts(Encoding::Sdr));
     }
@@ -278,13 +323,33 @@ mod tests {
     fn rejected_hdr_preserves_previous_frame_and_failed_recovery_parks_only_that_head() {
         let mut head = activating();
         head.reject(SignalFailure::Commit, Some(28));
-        assert_eq!(head.state.presented, Some(Encoding::Sdr));
-        assert_eq!(head.state.errno, Some(28));
+        assert_eq!(head.snapshot().presented, Some(Encoding::Sdr));
+        assert_eq!(head.snapshot().errno, Some(28));
+        assert!(!head.snapshot().settled);
         assert!(head.transition());
         assert!(head.accepts(Encoding::Sdr));
         head.reject(SignalFailure::Test, Some(22));
-        assert_eq!(head.state.failure, Some(SignalFailure::Restore));
+        assert_eq!(head.snapshot().failure, Some(SignalFailure::Restore));
+        assert_eq!(head.snapshot().errno, Some(22));
+        assert!(!head.snapshot().settled);
         assert!(!head.accepts(Encoding::Sdr));
         assert!(!head.accepts(Encoding::Pq));
+        assert!(head.rollback(|| false).is_none());
+        let mut replacement = head.rollback(|| true).unwrap();
+        let state = replacement
+            .configure(
+                SignalPolicy::Auto,
+                203,
+                true,
+                Some(&sink::tests::display()),
+                Ok(()),
+            )
+            .unwrap();
+        assert_eq!(state.presented, None);
+        assert_eq!(state.failure, Some(SignalFailure::Commit));
+        assert_eq!(state.errno, Some(28));
+        assert!(replacement.flipped(|| Ok(())));
+        assert!(replacement.snapshot().settled);
+        assert!(replacement.accepts(Encoding::Sdr));
     }
 }

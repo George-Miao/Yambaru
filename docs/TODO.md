@@ -183,7 +183,7 @@ On Linux 7.3.9, five client presentation receipts matched real flips on two 1280
 
 - [x] **S04.1** Latch color, intent, alpha and damage with each buffer. Blend premultiplied linear BT.2020 with 203-nit SDR white.
 - [x] **S04.2** Exclude private content before blur, effects and caching. Validate WGSL and map each output and SDR capture separately.
-- [ ] **S04.3** On the Radeon RX 6900 XT, confirm an actual PQ flip and measure the active link independently. Require RGB at 10 or more bits per component, BT.2020, ST 2084 and type 1 metadata. Force a failed transition and verify a fresh SDR frame with restored connector settings.
+- [ ] **S04.3** On an authorized HDR setup, confirm an actual PQ flip and measure the active link independently. Require RGB at 10 or more bits per component, BT.2020, ST 2084 and type 1 metadata. Force a failed transition and verify a fresh SDR frame with restored connector settings. Skip the RX 6900 XT.
 - [ ] **Exit** Pass the [S02 physical pad checks](#s02) on the Framework and the [mixed display procedure](../README.md#physical-hdr-and-mixed-displays-pending). Start with one PQ display, then add SDR output and SDR capture. Require editor white stable within one output code, distinct highlights below peak and clean fallback and recovery after reconnect.
 
 <details>
@@ -212,6 +212,8 @@ On Linux 7.3.9, five client presentation receipts matched real flips on two 1280
 With animation time and dithering fixed, changing protected pixels under blur left permitted captures byte-identical. Export left both display buffers unchanged. In the VKMS guest, `yambaru-patches` kept the editor at 244-245 in the 8-bit SDR PNG before, during and after the tagged PQ ramp. These are capture values, not panel measurements.
 
 The complete atomic request passed simulated TEST_ONLY and commit checks. Injecting `ENOSPC` at either step required fresh SDR recovery. VKMS confirmed only SDR/XR24 flips, including after replug. Neither the framebuffer format nor `max bpc` proves link depth.
+
+**S04.3** The KMS transaction tests checked that waking a PQ output resubmits metadata and a new framebuffer before enabling scanout. A rejected request or failed readback requires fresh SDR on that connector. If SDR wake fails too, the next acquisition starts black without repeating the failed PQ request. Another head can finish waking independently. `signal.settled` distinguishes a verified policy from the last visible frame. These are software checks, not a physical HDR result.
 
 ## S05
 

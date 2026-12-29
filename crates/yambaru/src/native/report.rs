@@ -23,6 +23,7 @@ fn signal(state: kms::SignalState, sdr_white_nits: u16) -> Signal {
         },
         target: encoding(state.target),
         presented: state.presented.map(encoding),
+        settled: Some(state.settled),
         format: state.presented.map(|value| match value {
             kms::Encoding::Sdr => Format::Xr24,
             kms::Encoding::Pq => Format::Xr30,

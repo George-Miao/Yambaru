@@ -63,6 +63,7 @@ const SDR: Signal = Signal {
     requested: SignalPolicy::Sdr,
     target: Encoding::Sdr,
     presented: None,
+    settled: None,
     format: None,
     sdr_white_nits: 203,
     peak_nits: None,
@@ -73,6 +74,7 @@ const SDR: Signal = Signal {
 
 const PRESENTED_SDR: Signal = Signal {
     presented: Some(Encoding::Sdr),
+    settled: Some(true),
     format: Some(Format::Xr24),
     ..SDR
 };
@@ -136,6 +138,7 @@ fn explicit_queries_sample_local_state_without_publishing_motion_revisions() {
             legacy["outputs"][0].as_object_mut().unwrap().remove("rotation");
             let original: Report = serde_json::from_value(legacy.clone()).unwrap();
             assert_eq!(original.outputs[0].rotation, 0);
+            assert_eq!(original.outputs[0].signal.settled, None);
             for key in ["initial_placement", "grab_owner", "last_gesture"] {
                 assert!(legacy["seat"].get(key).is_none());
             }
@@ -437,6 +440,7 @@ fn snapshots_keep_independent_flip_histories_and_reject_partial_head_lists() {
                     requested: SignalPolicy::Auto,
                     target: Encoding::Pq,
                     presented: Some(Encoding::Pq),
+                    settled: Some(true),
                     format: Some(Format::Xr30),
                     peak_nits: Some(1000),
                     sdr_white_nits: 230,
@@ -494,6 +498,7 @@ fn snapshots_keep_independent_flip_histories_and_reject_partial_head_lists() {
                 current[1].signal = Signal {
                     requested: SignalPolicy::Auto,
                     fallback_reason: Some(SignalFailure::Verification),
+                    settled: Some(false),
                     sdr_white_nits: 230,
                     ..SDR
                 };
@@ -503,6 +508,7 @@ fn snapshots_keep_independent_flip_histories_and_reject_partial_head_lists() {
             let pending = &unverified.outputs[1];
             assert_eq!(pending.presented_frame, Some(8));
             assert_eq!(pending.signal.presented, None);
+            assert_eq!(pending.signal.settled, Some(false));
             assert_eq!(pending.signal.format, None);
             assert_eq!(pending.signal.link_bpc, None);
             assert_eq!(
@@ -513,11 +519,13 @@ fn snapshots_keep_independent_flip_histories_and_reject_partial_head_lists() {
                 let mut current = heads.borrow_mut();
                 current[1].presented_frame = Some(9);
                 current[1].signal.presented = Some(Encoding::Sdr);
+                current[1].signal.settled = Some(true);
                 current[1].signal.format = Some(Format::Xr24);
             }
             let restored = query(&path, Command::Snapshot, 0).await.native.unwrap();
             assert_eq!(restored.outputs[1].signal.requested, SignalPolicy::Auto);
             assert_eq!(restored.outputs[1].signal.presented, Some(Encoding::Sdr));
+            assert_eq!(restored.outputs[1].signal.settled, Some(true));
             assert_eq!(
                 restored.outputs[1].signal.fallback_reason,
                 Some(SignalFailure::Verification)

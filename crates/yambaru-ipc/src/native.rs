@@ -164,6 +164,11 @@ pub struct Signal {
     /// FourCC of that presentation, not a measurement of the display link.
     pub format: Option<Format>,
 
+    /// A verified signal with no activation or rollback pending. Older
+    /// providers expose only the last flip, which may predate a rejection.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub settled: Option<bool>,
+
     pub sdr_white_nits: u16,
     pub peak_nits: Option<u16>,
 

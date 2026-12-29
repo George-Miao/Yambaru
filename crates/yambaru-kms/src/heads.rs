@@ -88,7 +88,12 @@ impl Heads {
                 arrays.submit(&self.card, flags, cookie)
             })
             .map_err(|(_, error)| error)?;
+        // Every signal needs a fresh cover from the moment the card-wide
+        // disable commits, even if the first readback fails.
         self.power = Power::Waking;
+        for head in &mut self.active {
+            head.suspended();
+        }
         for head in &self.active {
             request.verify(&self.card, head.route().crtc)?;
         }
@@ -132,15 +137,16 @@ impl Heads {
             |head: &Scanout| !head.lost && links.iter().any(|link| head.link.matches(link));
         let ambiguous = change == Change::Ambiguous
             || (hotplug && self.active.len() == links.len() && self.active.iter().all(unchanged));
-        // Roll back a failed first flip only for the same monitor and
-        // candidates. A replacement gets its own attempt.
+        // A failed timing or re-enable can require a fresh black generation.
+        // Only inherit rejections on the same monitor and candidates. A real
+        // or ambiguous reconnect gets independent signal negotiation.
         let mut rollback = Vec::new();
         let previous = self.active.len();
         self.active.retain(|head| {
-            if unchanged(head) {
-                if head.needs_rollback() {
-                    rollback.push(head.link.connector.handle());
-                } else if !ambiguous {
+            if !ambiguous && unchanged(head) {
+                if let Some(retry) = head.rollback() {
+                    rollback.push((head.link.connector.handle(), retry));
+                } else {
                     return true;
                 }
             }
@@ -174,7 +180,10 @@ impl Heads {
                 });
                 continue;
             }
-            let restore = rollback.contains(&link.connector.handle());
+            let restore = rollback
+                .iter()
+                .position(|(handle, _)| *handle == link.connector.handle())
+                .map(|index| rollback.swap_remove(index).1);
             match Scanout::start(self.card.clone(), link, &routes, restore) {
                 Ok(head) => {
                     events.push(Event::Added(head.output(&self.nodes)));
@@ -192,8 +201,7 @@ impl Heads {
             || (self.sleeping() && (retained != previous || self.active.len() != retained))
         {
             self.power = Power::On;
-            for head in &mut self.active[..retained] {
-                head.resume();
+            for head in &self.active[..retained] {
                 events.push(Event::Waking(head.id()));
             }
         }
@@ -246,7 +254,7 @@ impl Heads {
             || self
                 .active
                 .iter()
-                .any(|head| head.lost || head.needs_rollback())
+                .any(|head| head.lost || head.rollback().is_some())
     }
 
     pub fn poll_ready(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {

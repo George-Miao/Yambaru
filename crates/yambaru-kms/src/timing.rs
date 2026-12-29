@@ -35,7 +35,7 @@ pub enum TimingFallback {
     Unavailable,
     /// Could not prepare, program or verify the requested black scanout.
     Rejected,
-    /// Submitting or verifying the first composed frame failed.
+    /// Submitting or verifying the first composed frame or re-enable failed.
     Presentation,
 }
 
@@ -89,9 +89,9 @@ impl Timings {
         mode != self.normal
     }
 
-    /// A retry after a failed first presentation starts a new generation.
-    /// Never retry the rejected mode, synthesize a timing or advertise a
-    /// default whose own modeset failed.
+    /// A retry after a failed first presentation or wake starts a new
+    /// generation. Never retry the rejected mode, synthesize a timing or
+    /// advertise a default whose own modeset failed.
     pub fn start<T>(
         &self,
         rollback: bool,

@@ -186,10 +186,20 @@ pub(super) struct Scanout {
     pub link: Link,
 }
 
+pub(super) struct Rollback {
+    signal: Signal,
+    timing: Option<TimingFallback>,
+}
+
 impl Scanout {
-    pub fn start(card: Rc<Card>, link: Link, routes: &[Route], rollback: bool) -> io::Result<Self> {
+    pub fn start(
+        card: Rc<Card>,
+        link: Link,
+        routes: &[Route],
+        rollback: Option<Rollback>,
+    ) -> io::Result<Self> {
         let ((modeset, front, back), mode, timing_fallback) =
-            link.timings.start(rollback, |mode| {
+            link.timings.start(rollback.is_some(), |mode| {
                 let (width, height) = mode.size();
                 let size = (u32::from(width), u32::from(height));
                 let mut front = Surface::new(card.clone(), size, DrmFourcc::Xrgb8888)?;
@@ -216,12 +226,14 @@ impl Scanout {
             lost: false,
             modeset,
             mode,
-            timing_fallback,
+            // A failed wake of an already downgraded mode does not change
+            // the original reason for choosing that timing.
+            timing_fallback: rollback.as_ref().and_then(|r| r.timing).or(timing_fallback),
             buffers: Buffers {
                 sdr: [front, back],
                 hdr: None,
             },
-            signal: Signal::default(),
+            signal: rollback.map(|r| r.signal).unwrap_or_default(),
             flips,
             card,
             link,
@@ -237,20 +249,25 @@ impl Scanout {
     }
 
     pub fn standby(&self, request: &mut Request) -> io::Result<()> {
-        if self.lost || self.flips.pending.is_some() || !self.signal.suspendible() {
+        if self.flips.pending.is_some() || !self.signal().settled {
             return Err(io::ErrorKind::WouldBlock.into());
         }
         self.modeset.standby(request);
         Ok(())
     }
 
-    pub fn resume(&mut self) {
-        self.signal.resume();
+    pub fn suspended(&mut self) {
+        self.signal.suspended();
     }
 
-    pub fn needs_rollback(&self) -> bool {
-        self.signal.state.failure == Some(SignalFailure::Restore)
-            && self.link.timings.custom(self.mode)
+    pub fn rollback(&self) -> Option<Rollback> {
+        let signal = self
+            .signal
+            .rollback(|| self.link.timings.custom(self.mode))?;
+        Some(Rollback {
+            signal,
+            timing: self.timing_fallback,
+        })
     }
 
     pub fn output(&self, nodes: &Nodes) -> Output {
@@ -288,7 +305,9 @@ impl Scanout {
     }
 
     pub fn signal(&self) -> SignalState {
-        self.signal.state
+        let mut state = self.signal.snapshot();
+        state.settled &= !self.lost;
+        state
     }
 
     pub fn reject_hdr(&mut self) -> io::Result<SignalState> {
@@ -298,7 +317,7 @@ impl Scanout {
         if self.signal.accepts(Encoding::Pq) {
             self.signal.reject(SignalFailure::Renderer, None);
         }
-        Ok(self.signal.state)
+        Ok(self.signal())
     }
 
     pub fn present(
@@ -334,30 +353,20 @@ impl Scanout {
             *next_cookie = cookie;
             Ok(cookie)
         });
-        let trial = self.signal.state.presented.is_none() && self.link.timings.custom(self.mode);
-        let waking = self.signal.waking();
-        let accepted = submitted(&mut self.signal, result, trial, |error| {
+        let trial =
+            self.signal.snapshot().presented.is_none() && self.link.timings.custom(self.mode);
+        submitted(&mut self.signal, result, trial, |error| {
             self.card.lost(error)
-        })?;
-        if waking && !accepted && !self.signal.waking() {
-            // A failed re-enable cannot be left parked on an inactive CRTC.
-            // Reacquire the route with a fresh black scanout on the next turn.
-            self.lost = true;
-        }
-        Ok(accepted)
+        })
     }
 
     pub fn complete(&mut self, cookie: u64, flip: PageFlipEvent) -> Option<Event> {
-        let waking = self.signal.waking();
         let event = self
             .flips
             .verified(&mut self.signal, cookie, flip, |peak| {
                 self.modeset.verify(&self.card, peak)
             })?;
-        if waking && matches!(event, Event::Discarded { .. }) {
-            self.lost = true;
-        }
-        if self.signal.state.presented == Some(Encoding::Sdr) {
+        if self.signal.snapshot().presented == Some(Encoding::Sdr) {
             self.buffers.hdr = None;
         }
         Some(event)
@@ -375,7 +384,7 @@ fn submitted(
         Err(PresentError::Device(error)) => (SignalFailure::Allocation, error),
         other => return other,
     };
-    if lost(&error) || (!trial && signal.state.target == Encoding::Sdr && !signal.transition()) {
+    if lost(&error) || (!trial && signal.accepts(Encoding::Sdr) && !signal.transition()) {
         return Err(PresentError::Device(error));
     }
     signal.reject(failure, error.raw_os_error());
