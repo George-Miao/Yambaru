@@ -28,6 +28,9 @@ def client_pinch(pair, pad):
     assert all(ev["phase"] == "update" for ev in updates)
     assert updates and updates[-1]["scale"] > 1, updates
     assert last["phase"] == "end" and not last["cancelled"], last
+    assert seat()["last_gesture"] == {
+        "kind": "pinch", "fingers": 2, "route": "client", "state": "ended",
+    }
     pair.gestures.clear()
 
 
@@ -98,6 +101,11 @@ def overview(pair, keyboard, pad, head, initial):
     assert shown["generation"] == head["generation"]
     assert shown["workspace"] == dict(head["workspace"], mode="overview"), shown
     assert live["focus"] == initial["focus"]
+    # The preview may already have presented before the last lift was read.
+    finished = seat(lambda s: s["last_gesture"]["state"] != "active")
+    assert finished["last_gesture"] == {
+        "kind": "pinch", "fingers": 4, "route": "navigation", "state": "ended",
+    }
     idle(live)
     pair.sync()
     assert not pair.gestures, pair.gestures
@@ -137,6 +145,9 @@ def navigate(pair, pad, frame):
             assert tracking["workspace"]["switches"] == 0
             assert live["focus"] == initial["focus"]
             assert live["swipes_4"] == initial["swipes_4"] + count, live
+            assert live["last_gesture"] == {
+                "kind": "swipe", "fingers": 4, "route": "navigation", "state": "active",
+            }
             if count == 1:
                 interrupt(pad)
             else:
@@ -146,6 +157,9 @@ def navigate(pair, pad, frame):
             for field in ("presses", "releases", "swipes_3", "pad_motions"):
                 assert settled[field] == initial[field], settled
             assert settled["swipes_4"] == live["swipes_4"]
+            assert settled["last_gesture"] == dict(
+                live["last_gesture"], state="cancelled" if count == 1 else "ended"
+            )
             pair.sync()
             assert not pair.gestures, pair.gestures
             assert not pair.all("button") and not pair.all("relative")
@@ -154,6 +168,7 @@ def navigate(pair, pad, frame):
                 assert settled["focus"] == initial["focus"]
                 assert not pair.all("keyboard_leave")
         check_trace(events(witness), *strokes, lift)
+        print("navigation: client pinch and active, cancelled and ended gesture reports matched")
     destination = previous["workspace"]
     assert identity(destination) != identity(origin) and destination["switches"] == 1
     assert settled["focus"] is None, settled

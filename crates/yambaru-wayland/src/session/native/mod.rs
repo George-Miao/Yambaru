@@ -20,7 +20,7 @@ use yambaru_core::geometry::Scale;
 use yambaru_kms::{Display, Encoding, Event, OutputId, SignalFailure, SignalPolicy, SignalState};
 use yambaru_render::{DrmNode, Frame, Renderer};
 
-use super::{Session, State, WorkspaceStatus, gpu::Pipeline, keyboard, presentation::Stamp, server};
+use super::{GrabOwner, Session, State, WorkspaceStatus, gpu::Pipeline, keyboard, presentation::Stamp, server};
 use crate::native::{Config, Input, Mouse, Pad, Stats, Switches};
 
 mod input;
@@ -99,6 +99,15 @@ impl NativeStatus<'_> {
 
     pub fn keyboard(&self) -> keyboard::Status<'_> {
         self.state.keys.status()
+    }
+
+    /// Includes compositor-owned interactions outside the wl_pointer grab.
+    pub fn grab_owner(&self) -> Option<GrabOwner> {
+        if self.active && self.state.keyboard_active && !self.state.locked() {
+            self.state.grab_owner()
+        } else {
+            None
+        }
     }
 
     /// Currently admitted keyboard devices, independent of keys held.

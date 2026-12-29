@@ -29,7 +29,7 @@ pub use pointer::{Mouse, MouseProfile, Setting};
 use rustix::time::{ClockId, clock_gettime};
 pub(crate) use seat::FingerScroll;
 use seat::Seat;
-pub use seat::{Event, Gesture, Owner, Phase, Stats};
+pub use seat::{Event, Gesture, GestureInfo, GestureState, Owner, Phase, Stats};
 pub use switches::Switches;
 
 use crate::TrackpadError;

@@ -19,6 +19,7 @@ from evdev import ecodes as e
 from desktop import KEYS, PID, chord, startup
 from login import CONFIG, INSTALLED, check_environment, launch
 from native import devices, key
+from navigation import spread
 from pad import open_pad
 from session import (
     LOG, RUNTIME, check_login, diagnostic, pilot, presented, single_head, start, vkms_port,
@@ -264,6 +265,7 @@ def covered(status, *, disconnected=False):
     def confirmed():
         state = native()
         assert state["lock"] in ("covering", "ready") and state.get("keyboard") is None
+        assert {"last_gesture", "grab_owner"}.isdisjoint(state["seat"])
         if disconnected:
             return not state["outputs"] and state["lock"] == "covering"
         if state["lock"] == "ready":
@@ -404,7 +406,12 @@ def authenticate(keyboard, password, status):
     DENIED.rmdir()
 
 
-def exercise(keyboard, status):
+def exercise(keyboard, pad, status):
+    # Establish a public gesture before typing suppression can take effect.
+    spread(pad)
+    wait_for(lambda: native()["seat"].get("last_gesture") == {
+        "kind": "pinch", "fingers": 2, "route": "client", "state": "ended",
+    })
     status.shown(probe(keyboard, e.KEY_A, "ready", "before"))
     # Disposable account only. No fixture, argv, environment, shell or output
     # contains this value. Use the ordinary guest shadow/PAM path.
@@ -417,6 +424,7 @@ def exercise(keyboard, status):
     authenticate(keyboard, password, status)
 
     visible = probe(keyboard, e.KEY_B, "before", "manual")
+    assert "last_gesture" not in native()["seat"]
     status.shown(visible)
     offset = LOG.stat().st_size
     daemon = os.pidfd_open(int(PID.read_text()))
@@ -454,10 +462,10 @@ if __name__ == "__main__":
     elif sys.argv[1:] == ["--reader"]:
         reader()
     elif len(sys.argv) == 1 and os.getuid() == os.geteuid() == 0:
-        with devices(keys=KEYS) as (keyboard, _), open_pad():
+        with devices(keys=KEYS) as (keyboard, _), open_pad() as pad:
             start(export=False)
             check_environment()
             with stream("desktop", "--watch") as watch, stream("waybar") as bar:
-                exercise(keyboard, Status(watch, bar))
+                exercise(keyboard, pad, Status(watch, bar))
     else:
         raise SystemExit("invalid lock guest invocation")

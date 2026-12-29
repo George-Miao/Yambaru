@@ -78,6 +78,25 @@ pub enum Owner {
     Navigation,
 }
 
+/// The most recently begun libinput gesture, not a delivery or display
+/// receipt. An older gesture ending on a different device cannot replace it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GestureInfo {
+    device: u64,
+    pub kind: Gesture,
+    pub fingers: u32,
+    /// None for residual three-finger swipes reserved for native drag.
+    pub owner: Option<Owner>,
+    pub state: GestureState,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GestureState {
+    Active,
+    Ended,
+    Cancelled,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Stats {
     pub motions: u64,
@@ -85,6 +104,7 @@ pub struct Stats {
     pub gain_applications: u64,
     pub swipes_3: u64,
     pub swipes_4: u64,
+    pub last_gesture: Option<GestureInfo>,
 
     /// Logical BTN_LEFT edges, including balancing releases.
     pub presses: u64,
@@ -135,6 +155,19 @@ struct Sequence {
 }
 
 impl Sequence {
+    fn finish(self, stats: &mut Stats, cancelled: bool) {
+        if let Some(last) = &mut stats.last_gesture
+            && last.device == self.device
+            && last.kind == self.kind
+        {
+            last.state = if cancelled {
+                GestureState::Cancelled
+            } else {
+                GestureState::Ended
+            };
+        }
+    }
+
     fn event(self, phase: Phase, time: u32) -> Option<Event> {
         Some(Event::Gesture {
             device: self.device,
@@ -311,6 +344,7 @@ impl Seat {
         self.private = !enabled;
         if self.private {
             self.awaiting_motion = None;
+            self.stats.last_gesture = None;
         }
     }
 
@@ -507,6 +541,15 @@ impl Seat {
                     owner,
                 };
                 self.sequences.push(sequence);
+                if !self.private {
+                    self.stats.last_gesture = Some(GestureInfo {
+                        device,
+                        kind,
+                        fingers,
+                        owner,
+                        state: GestureState::Active,
+                    });
+                }
                 sequence
             }
             Phase::Update { .. } | Phase::End { .. } => {
@@ -514,8 +557,10 @@ impl Seat {
                     .sequences
                     .iter()
                     .position(|s| s.device == device && s.kind == kind)?;
-                if matches!(phase, Phase::End { .. }) {
-                    self.sequences.swap_remove(index)
+                if let Phase::End { cancelled } = phase {
+                    let sequence = self.sequences.swap_remove(index);
+                    sequence.finish(&mut self.stats, cancelled);
+                    sequence
                 } else {
                     self.sequences[index]
                 }
@@ -532,6 +577,7 @@ impl Seat {
             if sequence.device != device {
                 return true;
             }
+            sequence.finish(&mut self.stats, true);
             if let Some(event) =
                 sequence.event(Phase::End { cancelled: true }, (time_us / 1_000) as u32)
             {

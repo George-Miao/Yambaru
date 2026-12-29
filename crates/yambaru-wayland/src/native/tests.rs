@@ -6,7 +6,8 @@ use smithay::input::pointer::AxisFrame;
 use super::pad::{calibration, filter};
 use super::seat::{Control, Motion, Seat};
 use super::{
-    BATCH, Config, Event, Gesture, MouseProfile, Owner, Phase, Profile, Queue, ResolutionSource,
+    BATCH, Config, Event, Gesture, GestureState, MouseProfile, Owner, Phase, Profile, Queue,
+    ResolutionSource,
 };
 use crate::Trackpad;
 
@@ -264,6 +265,16 @@ fn residual_swipes_are_consumed_and_other_sequences_keep_their_owner() {
         assert!(seat.gesture(1, Gesture::Swipe, 3, phase, 1).is_none());
     }
     assert_eq!(seat.stats.swipes_3, 1);
+    let reserved = seat.stats.last_gesture.unwrap();
+    assert_eq!(
+        (
+            reserved.kind,
+            reserved.fingers,
+            reserved.owner,
+            reserved.state
+        ),
+        (Gesture::Swipe, 3, None, GestureState::Ended)
+    );
     assert_eq!(seat.stats.presses, 0);
     assert!(!seat.busy());
     for phase in [Phase::Begin, update] {
@@ -279,6 +290,11 @@ fn residual_swipes_are_consumed_and_other_sequences_keep_their_owner() {
         );
     }
     assert_eq!(seat.stats.swipes_4, 1);
+    let pinch = seat.stats.last_gesture.unwrap();
+    assert_eq!(
+        (pinch.kind, pinch.fingers, pinch.owner, pinch.state),
+        (Gesture::Pinch, 2, Some(Owner::Client), GestureState::Active)
+    );
     seat.reload(Config::default(), Queue::Drained).unwrap();
     let mut events = Vec::new();
     seat.cancel(2, 4_000, &mut |event| events.push(event));
@@ -294,6 +310,36 @@ fn residual_swipes_are_consumed_and_other_sequences_keep_their_owner() {
     assert!(!seat.settle());
     seat.gesture(1, Gesture::Swipe, 4, Phase::End { cancelled: false }, 6);
     assert!(seat.settle());
+    let latest = seat.stats.last_gesture.unwrap();
+    assert_eq!(
+        (latest.kind, latest.state),
+        (Gesture::Pinch, GestureState::Cancelled)
+    );
+}
+
+#[test]
+fn latest_begin_survives_overlapping_devices_but_not_a_private_interval() {
+    let mut seat = Seat::default();
+    seat.gesture(1, Gesture::Pinch, 2, Phase::Begin, 1);
+    seat.gesture(2, Gesture::Pinch, 4, Phase::Begin, 2);
+    seat.cancel(1, 3_000, &mut drop);
+    let active = seat.stats.last_gesture.unwrap();
+    assert_eq!(
+        (active.fingers, active.owner, active.state),
+        (4, Some(Owner::Navigation), GestureState::Active)
+    );
+    seat.gesture(2, Gesture::Pinch, 2, Phase::End { cancelled: true }, 4);
+    let latest = seat.stats.last_gesture.unwrap();
+    assert_eq!((latest.fingers, latest.state), (4, GestureState::Cancelled));
+
+    seat.measure(false);
+    seat.gesture(1, Gesture::Hold, 2, Phase::Begin, 5);
+    seat.cancel(1, 6_000, &mut drop);
+    seat.measure(true);
+    assert!(seat.stats.last_gesture.is_none());
+    seat.gesture(1, Gesture::Swipe, 4, Phase::Begin, 7);
+    seat.gesture(1, Gesture::Swipe, 4, Phase::End { cancelled: false }, 8);
+    assert_eq!(seat.stats.last_gesture.unwrap().state, GestureState::Ended);
 }
 
 #[test]

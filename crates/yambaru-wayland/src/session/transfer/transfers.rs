@@ -10,7 +10,7 @@ use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_ba
 use wayland_server::ListeningSocket;
 
 use crate::session::TestInput::*;
-use crate::session::{Session, Target};
+use crate::session::{GrabOwner, Session, Target};
 
 const LEFT: u32 = 0x110;
 
@@ -269,15 +269,19 @@ fn destroying_the_origin_during_a_drag_does_not_release_into_the_destination() {
         session.input(Motion(10., 12., 1));
         session.input(Button(LEFT, true, 2));
         client.sync(session);
+        assert_eq!(session.state.grab_owner(), Some(GrabOwner::Implicit));
         device.start_drag(None, &a, None, client.events.presses[0]);
         client.sync(session);
         assert!(session.state.dragging());
+        assert_eq!(session.state.grab_owner(), Some(GrabOwner::DataDevice));
         session.input(Motion(90., 12., 3));
         top.destroy();
         client.sync(session);
         assert!(!session.state.dragging());
+        assert_eq!(session.state.grab_owner(), Some(GrabOwner::Draining));
         session.input(Button(LEFT, false, 4));
         client.sync(session);
+        assert_eq!(session.state.grab_owner(), None);
         assert_eq!(client.events.releases, 0);
         assert_eq!(client.events.enters.last(), Some(&(26., 12.)));
         assert!(!session.state.grabbed());
@@ -351,7 +355,9 @@ fn mod_move_ends_on_the_initiating_release_and_drains_the_chord() {
             session.input(Motion(35., 12., 4));
             session.input(Button(0x111, true, 5));
             client.sync(session);
+            assert_eq!(session.state.grab_owner(), Some(GrabOwner::Window));
             session.input(release);
+            assert_eq!(session.state.grab_owner(), Some(GrabOwner::Draining));
             session.input(Motion(80., 12., 7));
             client.sync(session);
             assert!(session.state.grabbed());
@@ -389,7 +395,9 @@ fn resize_anchors_committed_geometry_and_mod_move_consumes_the_click() {
         );
         client.sync(session);
         assert_eq!(client.events.configured, Some((32, 64, true)));
+        assert_eq!(session.state.grab_owner(), Some(GrabOwner::Window));
         session.input(Button(LEFT, false, 4));
+        assert_eq!(session.state.grab_owner(), None);
         client.sync(session);
         assert_eq!(client.events.configured, Some((32, 64, false)));
         client.attach(session, &surface, 40);

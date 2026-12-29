@@ -9,10 +9,10 @@ use compio::time::timeout;
 use futures_channel::oneshot;
 use futures_util::future::join;
 use yambaru_ipc::native::{
-    Acceleration, Encoding, Format, Keyboard, LayoutMemory, Lock, MAX_MICE, MAX_OUTPUTS, MAX_PADS,
-    Mouse, Output, Pad, PlacementEffect, PlacementOutput, PlacementWorkspace, Report,
-    ResolutionSource, Seat, Setting, Signal, SignalFailure, SignalPolicy, Switches, Workspace,
-    WorkspaceMode,
+    Acceleration, Encoding, Format, Gesture, GestureKind, GestureRoute, GestureState, GrabOwner,
+    Keyboard, LayoutMemory, Lock, MAX_MICE, MAX_OUTPUTS, MAX_PADS, Mouse, Output, Pad,
+    PlacementEffect, PlacementOutput, PlacementWorkspace, Report, ResolutionSource, Seat, Setting,
+    Signal, SignalFailure, SignalPolicy, Switches, Workspace, WorkspaceMode,
 };
 use yambaru_ipc::{Client, Command, Failure, Outcome, Reply, Request, Server};
 
@@ -130,7 +130,9 @@ fn explicit_queries_sample_local_state_without_publishing_motion_revisions() {
             // A pre-extension v1 sample passed through both the server and
             // client. Missing reports must stay missing, not become "off".
             let legacy = serde_json::to_value(&before.native).unwrap();
-            assert!(legacy["seat"].get("initial_placement").is_none());
+            for key in ["initial_placement", "grab_owner", "last_gesture"] {
+                assert!(legacy["seat"].get(key).is_none());
+            }
             for key in ["lock", "keyboard", "switches", "mice"] {
                 assert!(legacy.get(key).is_none());
             }
@@ -173,7 +175,14 @@ fn explicit_queries_sample_local_state_without_publishing_motion_revisions() {
                     presses: 1,
                     buttons_down: 1,
                     grabbed: true,
+                    grab_owner: Some(GrabOwner::DataDevice),
                     drag: true,
+                    last_gesture: Some(Gesture {
+                        kind: GestureKind::Pinch,
+                        fingers: 2,
+                        route: GestureRoute::Client,
+                        state: GestureState::Ended,
+                    }),
                     last_press_us: Some(1_234_567),
                     first_motion_after_press_us: Some(1_234_567),
                     ..Seat::default()
@@ -184,6 +193,11 @@ fn explicit_queries_sample_local_state_without_publishing_motion_revisions() {
             assert_eq!(before.native.unwrap().outputs[0].presented_frame, None);
             assert_eq!(before.result, during.result);
             let legacy = serde_json::to_value(&during.native).unwrap();
+            assert_eq!(legacy["seat"]["grab_owner"], "data_device");
+            assert_eq!(
+                legacy["seat"]["last_gesture"],
+                serde_json::json!({"kind": "pinch", "fingers": 2, "route": "client", "state": "ended"})
+            );
             assert_eq!(
                 legacy["seat"]["initial_placement"],
                 serde_json::json!({
@@ -244,6 +258,8 @@ fn explicit_queries_sample_local_state_without_publishing_motion_revisions() {
                 });
                 current.seat.buttons_down = 0;
                 current.seat.grabbed = false;
+                current.seat.grab_owner = None;
+                current.seat.last_gesture = None;
                 current.seat.drag = false;
                 current.seat.releases += 1;
             }

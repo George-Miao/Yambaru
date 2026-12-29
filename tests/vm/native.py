@@ -67,6 +67,7 @@ def settled(pair, before, clicks=1):
                  and not s["grabbed"] and not s["drag"])
     pair.sync()
     idle(after)
+    assert "grab_owner" not in after
     assert after["presses"] == before["presses"] + clicks
     assert after["pad_motions"] > before["pad_motions"]
     assert after["gain_applications"] == after["pad_motions"], after
@@ -133,6 +134,9 @@ def begin(pair, before, pad, pending=True):
     assert down["last_press_us"] == frames[0], down
     assert down["first_motion_after_press_us"] == motions[0], down
     assert down["buttons_down"] == 1 and down["grabbed"], down
+    # The data-device request may already have promoted the press by the
+    # time of our first snapshot. Both fields must describe the same grab.
+    assert down["grab_owner"] == ("data_device" if down["drag"] else "implicit")
     return motions
 
 
@@ -196,6 +200,7 @@ def drag(pair, mouse, pad, *, column=400):
     pair.sync()
     assert pair.all("drag_enter")[-1]["client"] == "B"
     assert state["drag"] and state["pointer"][0] < column + 300, state
+    assert state["grab_owner"] == "data_device"
     return before
 
 

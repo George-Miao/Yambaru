@@ -8,7 +8,7 @@ mod trackpad;
 #[cfg(feature = "test-input")]
 pub use session::FrameMetrics;
 pub use session::{
-    AppearanceRules, Background, Export, GraphicsConfig, InitialPlacement, NativeOutput,
+    AppearanceRules, Background, Export, GrabOwner, GraphicsConfig, InitialPlacement, NativeOutput,
     NativeStatus, OutputConfig, PlacementEffect, PlacementOutput, PlacementRules,
     PlacementWorkspace, SceneProfile, Session, Target, TestInput, WindowConfig, WorkspaceMode,
     WorkspaceStatus, keyboard,

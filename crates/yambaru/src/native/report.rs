@@ -2,10 +2,10 @@ mod desktop;
 
 pub(super) use desktop::publish;
 use yambaru_ipc::native::{
-    Acceleration, Encoding, Format, Keyboard, LayoutMemory, Lock, MAX_MICE, MAX_OUTPUTS, MAX_PADS,
-    Mouse, Output, Pad, PlacementEffect, PlacementOutput, PlacementWorkspace, Report,
-    ResolutionSource, Seat, Setting, Signal, SignalFailure, SignalPolicy, Switches, Workspace,
-    WorkspaceMode,
+    Acceleration, Encoding, Format, Gesture, GestureKind, GestureRoute, GestureState, GrabOwner,
+    Keyboard, LayoutMemory, Lock, MAX_MICE, MAX_OUTPUTS, MAX_PADS, Mouse, Output, Pad,
+    PlacementEffect, PlacementOutput, PlacementWorkspace, Report, ResolutionSource, Seat, Setting,
+    Signal, SignalFailure, SignalPolicy, Switches, Workspace, WorkspaceMode,
 };
 use yambaru_kms as kms;
 use yambaru_wayland::{Session, WorkspaceMode as Mode, WorkspaceStatus, keyboard, native};
@@ -89,6 +89,40 @@ fn placement(effect: yambaru_wayland::PlacementEffect) -> PlacementEffect {
     }
 }
 
+fn gesture(info: native::GestureInfo) -> Gesture {
+    Gesture {
+        kind: match info.kind {
+            native::Gesture::Swipe => GestureKind::Swipe,
+            native::Gesture::Pinch => GestureKind::Pinch,
+            native::Gesture::Hold => GestureKind::Hold,
+        },
+        fingers: info.fingers,
+        route: match info.owner {
+            Some(native::Owner::Navigation) => GestureRoute::Navigation,
+            Some(native::Owner::Client) => GestureRoute::Client,
+            None => GestureRoute::Reserved,
+        },
+        state: match info.state {
+            native::GestureState::Active => GestureState::Active,
+            native::GestureState::Ended => GestureState::Ended,
+            native::GestureState::Cancelled => GestureState::Cancelled,
+        },
+    }
+}
+
+fn grab(owner: yambaru_wayland::GrabOwner) -> GrabOwner {
+    use yambaru_wayland::GrabOwner as Owner;
+
+    match owner {
+        Owner::Implicit => GrabOwner::Implicit,
+        Owner::Popup => GrabOwner::Popup,
+        Owner::DataDevice => GrabOwner::DataDevice,
+        Owner::Window => GrabOwner::Window,
+        Owner::Workspace => GrabOwner::Workspace,
+        Owner::Draining => GrabOwner::Draining,
+    }
+}
+
 pub(super) fn sample(session: &Session) -> Report {
     let status = session.native_status().expect("bound native session");
     let stats = status.stats;
@@ -147,6 +181,7 @@ pub(super) fn sample(session: &Session) -> Report {
             buttons_down: status.buttons_down,
             keys_down: status.keys_down,
             grabbed: status.grabbed,
+            grab_owner: status.grab_owner().map(grab),
             drag: status.drag,
             motions: stats.motions,
             pad_motions: stats.pad_motions,
@@ -155,6 +190,7 @@ pub(super) fn sample(session: &Session) -> Report {
             releases: stats.releases,
             swipes_3: stats.swipes_3,
             swipes_4: stats.swipes_4,
+            last_gesture: stats.last_gesture.filter(|_| status.active).map(gesture),
             last_press_us: stats.last_press_us,
             first_motion_after_press_us: stats.first_motion_after_press_us,
         },

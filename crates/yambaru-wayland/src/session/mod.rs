@@ -30,6 +30,7 @@ use smithay::wayland::shell::xdg::XdgShellState;
 use smithay::wayland::shell::xdg::decoration::XdgDecorationState;
 use smithay::wayland::shm::ShmState;
 use smithay::wayland::viewporter::ViewporterState;
+pub use transfer::GrabOwner;
 pub use workspaces::{
     AppearanceRules, Background, InitialPlacement, PlacementEffect, PlacementOutput,
     PlacementRules, PlacementWorkspace, SceneProfile, WorkspaceMode, WorkspaceStatus,

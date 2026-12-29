@@ -483,6 +483,29 @@ describe policy, not visibility. A placement's `displayed`, `controller` and
 `focused` flags distinguish a visible copy from the one receiving input.
 The stream omits window titles and application IDs.
 
+### Gesture and grab diagnostics
+
+Use `yam snapshot` in the same login to inspect `native.seat`. These
+observations appear only on explicit requests, not in `yam subscribe`.
+
+- `last_gesture` reports the most recently started `swipe`, `pinch` or
+  `hold`, its `fingers`, its `route` at the start and its current `state`
+  (`active`, `ended` or `cancelled`). Four fingers route to `navigation`.
+  Residual three-finger swipes are `reserved` for native drag; other
+  gestures route to `client`. A three-finger drag itself produces button
+  and motion events, not a swipe. Classification does not prove that an
+  app received the gesture or that a workspace switched. Check the
+  displayed workspace and its `switches` counter for the latter.
+- `grab_owner` distinguishes an `implicit` pointer press, a `popup`,
+  a file or other `data_device` drag, a freeform `window` operation or
+  a `workspace` interaction such as Super+drag. `draining` means the
+  compositor is consuming remaining releases. A workspace drag can own
+  the pointer even when the protocol-level `grabbed` flag is false.
+
+A missing value means no observation is available. Neither field names a
+client or a surface. Both are hidden during lock. Unlocking does not
+restore the previous gesture.
+
 ### Trusted panels and notifications
 
 No panel or notification daemon starts by default. For Waybar and mako,

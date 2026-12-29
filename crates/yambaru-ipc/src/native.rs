@@ -319,6 +319,52 @@ pub enum PlacementWorkspace {
     New,
 }
 
+/// Classification at gesture begin. The route does not imply delivery to
+/// a client or a completed navigation action.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct Gesture {
+    pub kind: GestureKind,
+    pub fingers: u32,
+    pub route: GestureRoute,
+    pub state: GestureState,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GestureKind {
+    Swipe,
+    Pinch,
+    Hold,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GestureRoute {
+    Client,
+    Navigation,
+    Reserved,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GestureState {
+    Active,
+    Ended,
+    Cancelled,
+}
+
+/// Pointer routing only. Never names the client or the pressed surface.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GrabOwner {
+    Implicit,
+    Popup,
+    DataDevice,
+    Window,
+    Workspace,
+    Draining,
+}
+
 /// Session totals, current seat state and monotonic libinput timestamps.
 /// Do not expose key identities, application names or transferred data.
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Serialize)]
@@ -333,6 +379,10 @@ pub struct Seat {
     pub buttons_down: usize,
     pub keys_down: usize,
     pub grabbed: bool,
+    /// Includes compositor grabs that consume the initiating press before
+    /// the pointer protocol sees it. Absent if idle or unavailable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grab_owner: Option<GrabOwner>,
     /// Whether a data-device drag is active.
     pub drag: bool,
     pub motions: u64,
@@ -343,6 +393,9 @@ pub struct Seat {
     pub releases: u64,
     pub swipes_3: u64,
     pub swipes_4: u64,
+    /// Most recently started sequence, including cancellation on unplug.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_gesture: Option<Gesture>,
     pub last_press_us: Option<u64>,
     /// First nonzero motion after that press, retained across release.
     pub first_motion_after_press_us: Option<u64>,

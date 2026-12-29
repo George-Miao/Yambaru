@@ -16,7 +16,7 @@ use super::{Event, Fixture, HEAD, Session, Target, TestInput, attach, ms};
 use crate::keyboard::{Action, Binding, Key, Profile, Request, Trigger};
 use crate::session::cast::tests::Portal;
 use crate::session::tests::attach_window;
-use crate::{GraphicsConfig, OutputConfig, SceneProfile, SignalPolicy, WindowConfig};
+use crate::{GrabOwner, GraphicsConfig, OutputConfig, SceneProfile, SignalPolicy, WindowConfig};
 
 // Use the desktop policy and a real XDG client on a local software output.
 // Only the guest binds a native seat and provides actual DRM flips.
@@ -139,6 +139,25 @@ fn desktop_exposes_activation_and_forwards_f12_without_ime_admission() {
         client.keys,
         [(88, KeyState::Pressed), (88, KeyState::Released)]
     );
+}
+
+#[test]
+fn modifier_drag_owns_the_pointer_without_an_implicit_client_grab() {
+    let mut f = desktop();
+    let session = &mut f.session;
+    session.input(TestInput::Motion(32., 32., 1));
+    session.input(TestInput::Key(125, true, 2));
+    session.input(TestInput::Button(0x110, true, 3));
+    assert_eq!(session.state.grab_owner(), Some(GrabOwner::Workspace));
+    assert!(!session.state.grabbed());
+    session.input(TestInput::Key(125, false, 4));
+    assert_eq!(session.state.grab_owner(), Some(GrabOwner::Workspace));
+    session.input(TestInput::CancelButton(0x110, 5));
+    assert_eq!(session.state.grab_owner(), None);
+    session.input(TestInput::Button(0x110, true, 6));
+    assert_eq!(session.state.grab_owner(), Some(GrabOwner::Implicit));
+    session.input(TestInput::Button(0x110, false, 7));
+    assert_eq!(session.state.grab_owner(), None);
 }
 
 #[test]

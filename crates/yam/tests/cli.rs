@@ -11,8 +11,9 @@ use compio::time::timeout;
 use futures_channel::oneshot;
 use serde_json::Value;
 use yambaru_ipc::native::{
-    Acceleration, Encoding, Format, Keyboard, LayoutMemory, Mouse, Output, Pad, Report,
-    ResolutionSource, Seat, Setting, Signal, SignalFailure, SignalPolicy, Switches,
+    Acceleration, Encoding, Format, Gesture, GestureKind, GestureRoute, GestureState, GrabOwner,
+    Keyboard, LayoutMemory, Mouse, Output, Pad, Report, ResolutionSource, Seat, Setting, Signal,
+    SignalFailure, SignalPolicy, Switches,
 };
 use yambaru_ipc::{Server, Stats};
 
@@ -223,6 +224,14 @@ fn snapshot_exposes_the_current_native_sample_at_the_top_level() {
         }]),
         seat: Seat {
             focus: Some(77),
+            grab_owner: Some(GrabOwner::Workspace),
+            buttons_down: 1,
+            last_gesture: Some(Gesture {
+                kind: GestureKind::Swipe,
+                fingers: 4,
+                route: GestureRoute::Navigation,
+                state: GestureState::Cancelled,
+            }),
             presses: 1,
             releases: 1,
             last_press_us: Some(13_557),
@@ -306,5 +315,12 @@ fn snapshot_exposes_the_current_native_sample_at_the_top_level() {
         }])
     );
     assert_eq!(native["seat"]["focus"], 77);
+    assert_eq!(native["seat"]["grab_owner"], "workspace");
+    assert_eq!(
+        native["seat"]["last_gesture"],
+        serde_json::json!({
+            "kind": "swipe", "fingers": 4, "route": "navigation", "state": "cancelled"
+        })
+    );
     assert_eq!(native["seat"]["first_motion_after_press_us"], 13_557);
 }

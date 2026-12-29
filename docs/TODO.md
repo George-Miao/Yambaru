@@ -2,6 +2,8 @@
 
 The [handoff](HANDOFF.md) defines the requirements and test fixtures. The [changelog](../CHANGELOG.md) records what landed under the same item IDs. Check an item after review, integration and its checks. Keep the stage exit open until its evidence is available, including any required hardware runs.
 
+**In progress: S07.2.** Expose ordinary workspaces to trusted panels through `ext-workspace-v1`. Keep tags and placements in `yam desktop`. Check confirmed switches, output replacement and lock redaction.
+
 ## S00
 
 **Build and contracts** | Passed | Integration, Session, Test infrastructure
@@ -190,6 +192,10 @@ The SDR desktop can reload [protected application IDs](../README.md#output-color
 The NixOS [monitor sharing option](../README.md#optional-monitor-sharing) selects a separate package and a ScreenCast backend for Yambaru. It requires D-Bus, desktop portals, WirePlumber and a PipeWire server running version 1.6 or later. The session profile must opt in separately and keep a stop shortcut available in every keyboard layout.
 
 [Desktop status](../README.md#desktop-status-and-waybar) separates the ordered workspace list from what each output actually displayed. `yam desktop --watch` sends complete snapshots, so a slow reader can skip intermediate revisions. `yam waybar` formats the confirmed view for a custom module.
+
+[Gesture and grab diagnostics](../README.md#gesture-and-grab-diagnostics) are available in explicit native snapshots. A gesture's route stays with its original finger count. The pointer owner can change during a press, for example when a file drag starts. Neither field identifies the receiving window.
+
+`yambaru-vm` checked the handoff from a press to a file drag and the end of the grab. `yambaru-navigation-vm` compared a client pinch and active, cancelled and completed workspace swipes with the reported routes. `yambaru-lock-vm` checked that a gesture observed before manual lock disappeared on lock and stayed absent after authenticated unlock. These use virtual input, not the Framework touchpad.
 
 **S07.3** `nix develop -c cargo xtask desktop` exercises clipboard and primary selection between Wayland clients, loss of focus, and negotiation of client-side decorations. These checks do not grant background access to selections.
 

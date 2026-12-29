@@ -29,6 +29,17 @@ mod window;
 #[cfg(test)]
 mod transfers;
 
+/// Current pointer routing, without identifying the client or its surfaces.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum GrabOwner {
+    Implicit,
+    Popup,
+    DataDevice,
+    Window,
+    Workspace,
+    Draining,
+}
+
 #[derive(Default)]
 pub(super) struct Transfer {
     pub presses: Vec<(u32, Option<Serial>)>,
@@ -61,6 +72,37 @@ fn belongs_to(surface: &WlSurface, root: &WlSurface) -> bool {
 impl State {
     pub(super) fn grabbed(&self) -> bool {
         !self.transfer.presses.is_empty() || self.pointer.is_grabbed()
+    }
+
+    // Read live ownership. A modifier drag consumes the press in workspace
+    // policy, while a data-device drag replaces an earlier implicit grab.
+    pub(super) fn grab_owner(&self) -> Option<GrabOwner> {
+        if self.drag_active() {
+            return Some(GrabOwner::Workspace);
+        }
+        if self.dragging() {
+            return Some(GrabOwner::DataDevice);
+        }
+        if self.layer_grabbed()
+            || self
+                .popup_grab
+                .as_ref()
+                .is_some_and(|grab| !grab.has_ended())
+        {
+            return Some(GrabOwner::Popup);
+        }
+        self.pointer
+            .with_grab(|_, grab| {
+                match grab
+                    .downcast_ref::<Capture>()
+                    .map(|capture| &capture.action)
+                {
+                    Some(Action::Window(_)) => GrabOwner::Window,
+                    Some(Action::Drain) => GrabOwner::Draining,
+                    Some(Action::Click) | None => GrabOwner::Implicit,
+                }
+            })
+            .or_else(|| (!self.transfer.presses.is_empty()).then_some(GrabOwner::Draining))
     }
 
     pub(super) fn dragging(&self) -> bool {
