@@ -10,6 +10,8 @@ use yambaru_core::{OutputId, Placement, SavedOutput, Subscription, WindowId, Wor
 
 #[path = "focus/columns.rs"]
 mod columns;
+#[path = "focus/split.rs"]
+mod split;
 
 fn head(output: OutputId) -> Output {
     let dock = output.slot() != 0;

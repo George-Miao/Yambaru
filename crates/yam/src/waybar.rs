@@ -65,6 +65,7 @@ fn status(state: &State, connector: Option<&str>) -> Option<Value> {
         Layout::MasterStack => "master-stack",
         Layout::Grid => "grid",
         Layout::Monocle => "monocle",
+        Layout::Split => "split",
     };
 
     let mut tooltip = String::from("Output: ");
@@ -361,6 +362,8 @@ mod tests {
             (Layout::MasterStack, "2 master-stack"),
             (Layout::Monocle, "2 monocle"),
             (Layout::MasterStack, "2 master-stack"),
+            (Layout::Vertical, "2 vertical"),
+            (Layout::Split, "2 split"),
             (Layout::Vertical, "2 vertical"),
             (Layout::Scroll, "2 scroll"),
         ] {

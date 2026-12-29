@@ -38,7 +38,39 @@ impl Workspaces {
     /// Axis-sensitive input must agree with both policy and the last flip.
     pub(in crate::session::workspaces) fn current_mode(&self, output: OutputId) -> Option<Mode> {
         let (workspace, mode, _) = self.view(output)?;
+        if mode == Mode::Split
+            && !self.displayed[&output]
+                .targets
+                .head
+                .as_ref()?
+                .current(&self.scene)
+        {
+            return None;
+        }
         (self.scene.layout(workspace)?.mode() == mode).then_some(mode)
+    }
+
+    /// A split revision can arrive on the first animation frame, before
+    /// the tiles reach their final positions. Do not navigate that solve.
+    pub(in crate::session::workspaces) fn navigation_mode(&self, output: OutputId) -> Option<Mode> {
+        let mode = self.current_mode(output)?;
+        if mode == Mode::Split
+            && self.displayed[&output]
+                .targets
+                .tiles
+                .iter()
+                .any(|(view, fit, _)| {
+                    fit.slot() != view.slot
+                        || self
+                            .scene
+                            .control()
+                            .view(view.target)
+                            .is_none_or(|live| live.slot != view.slot || live.clip != view.clip)
+                })
+        {
+            return None;
+        }
+        Some(mode)
     }
 
     pub(in crate::session::workspaces) fn displayed_tab(

@@ -102,6 +102,21 @@ fn extra_bindings_extend_only_the_selected_desktop_shortcuts() {
         cooldown_ms = 125
 
         [[keyboard.extra_bindings]]
+        code = 48
+        action = "toggle-split"
+        cooldown_ms = 150
+
+        [[keyboard.extra_bindings]]
+        symbol = "b"
+        modifiers = ["shift"]
+        action = "rotate-split"
+
+        [[keyboard.extra_bindings]]
+        code = 48
+        modifiers = ["ctrl"]
+        action = "cycle-split"
+
+        [[keyboard.extra_bindings]]
         code = 26
         modifiers = ["super", "ctrl"]
         action = "stack-left"
@@ -184,6 +199,25 @@ fn extra_bindings_extend_only_the_selected_desktop_shortcuts() {
         press(Key::Code(47), ctrl, Action::ToggleVertical, 100),
         press(Key::Code(34), ctrl, Action::ToggleGrid, 100),
         press(Key::Code(50), ctrl, Action::ToggleMonocle, 125),
+        press(Key::Code(48), plain, Action::ToggleSplit, 150),
+        press(
+            symbol("b"),
+            Modifiers {
+                shift: true,
+                ..plain
+            },
+            Action::RotateSplit,
+            0,
+        ),
+        press(
+            Key::Code(48),
+            Modifiers {
+                ctrl: true,
+                ..plain
+            },
+            Action::CycleSplit,
+            0,
+        ),
         press(Key::Code(26), ctrl, Action::StackLeft, 150),
         press(Key::Code(27), ctrl, Action::Unstack, 0),
         press(symbol("Tab"), ctrl, Action::ToggleTabs, 125),
@@ -367,6 +401,12 @@ fn extra_bindings_cannot_shadow_a_chord_in_any_layout() {
         ("", "code=33\nmodifiers=['super','shift']"),
         ("", "symbol='f'\nmodifiers=['shift','super']"),
         ("", "symbol='g'\nmodifiers=['super']"),
+        ("", "code=48\nmodifiers=['super']"),
+        ("", "symbol='b'\nmodifiers=['super']"),
+        ("", "code=48\nmodifiers=['super','shift']"),
+        ("", "symbol='b'\nmodifiers=['shift','super']"),
+        ("", "code=48\nmodifiers=['super','ctrl']"),
+        ("", "symbol='b'\nmodifiers=['ctrl','super']"),
         ("", "code=26\nmodifiers=['super']"),
         ("", "code=27\nmodifiers=['super']"),
         ("", "symbol='bracketleft'\nmodifiers=['super']"),
@@ -456,6 +496,9 @@ fn native_rejects_desktop_commands_but_keeps_layout_switching() {
         "'toggle-vertical'",
         "'toggle-grid'",
         "'toggle-monocle'",
+        "'toggle-split'",
+        "'rotate-split'",
+        "'cycle-split'",
         "'stack-left'",
         "'unstack'",
         "'toggle-tabs'",
@@ -496,6 +539,9 @@ fn desktop_press_actions_reject_release_and_repeat() {
         "toggle-vertical",
         "toggle-grid",
         "toggle-monocle",
+        "toggle-split",
+        "rotate-split",
+        "cycle-split",
         "stack-left",
         "unstack",
         "toggle-tabs",

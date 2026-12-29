@@ -113,7 +113,16 @@ impl Plan {
                 Direction::Down => (cy, x, r.right()),
             }
         };
-        let (center, low, high) = axes(source.rect);
+        // A split clips oversized clients to disjoint cells. Their raw
+        // requested centers can extend beyond the next sibling's center.
+        let bounds = |slot: &Slot| {
+            if self.mode == Mode::Split {
+                slot.clip
+            } else {
+                Some(slot.rect)
+            }
+        };
+        let (center, low, high) = axes(bounds(&source)?);
         let strip = self.mode.is_strip() && source.layer == Layer::Tile;
         let leading = |slot: &Slot| self.mode.point(slot.rect.origin).x;
         let x = leading(&source);
@@ -143,7 +152,7 @@ impl Plan {
             .filter(|slot| !strip || slot.layer != Layer::Tile || Some(leading(slot)) == band)
             .filter(|slot| self.mode != Mode::Monocle || slot.clip.is_some())
             .filter_map(|slot| {
-                let (other, start, end) = axes(slot.rect);
+                let (other, start, end) = axes(bounds(slot)?);
                 (other > center).then_some((
                     start >= high || end <= low,
                     other - center,
@@ -157,7 +166,8 @@ impl Plan {
 
     /// Insertion zones belong only to the frontmost visible tile at the point.
     /// In a strip the outer quarters create columns and the middle splits rows.
-    /// In flat orders, top and bottom halves insert before and after.
+    /// Recursive splits use the nearest edge. In flat orders, top and bottom
+    /// halves insert before and after.
     pub fn target_at(&self, point: Point) -> Option<Target> {
         self.slots
             .iter()
@@ -182,7 +192,17 @@ impl Slot {
     /// Resolve the same insertion zones on a single accepted, possibly
     /// transformed or partially cropped, presentation.
     pub fn target_at(self, mode: Mode, point: Point) -> Option<Target> {
+        self.target_in(mode, point, self.visible()?)
+    }
+
+    pub(crate) fn drop_at(self, mode: Mode, point: Point) -> Option<(Target, Rect)> {
         let clip = self.visible()?;
+        let target = self.target_in(mode, point, clip)?;
+        let guide = Self::edge(clip, target.direction, mode == Mode::Split)?;
+        Some((target, guide))
+    }
+
+    fn target_in(self, mode: Mode, point: Point, clip: Rect) -> Option<Target> {
         if self.layer != Layer::Tile || !clip.contains(point) {
             return None;
         }
@@ -191,11 +211,24 @@ impl Slot {
         let x = i64::from(point.x) - i64::from(clip.origin.x);
         let y = i64::from(point.y) - i64::from(clip.origin.y);
         let width = i64::from(clip.size.width());
-        let direction = if mode.is_strip() && x * 4 < width {
+        let height = i64::from(clip.size.height());
+        let direction = if mode == Mode::Split {
+            // Measure to the last included unit, as for resize grips.
+            // Ties prefer the horizontal axis, then its leading edge.
+            [
+                (x, Direction::Left),
+                (width - 1 - x, Direction::Right),
+                (y, Direction::Up),
+                (height - 1 - y, Direction::Down),
+            ]
+            .into_iter()
+            .min_by_key(|&(distance, _)| distance)?
+            .1
+        } else if mode.is_strip() && x * 4 < width {
             Direction::Left
         } else if mode.is_strip() && x * 4 >= width * 3 {
             Direction::Right
-        } else if y * 2 < i64::from(clip.size.height()) {
+        } else if y * 2 < height {
             Direction::Up
         } else {
             Direction::Down
@@ -212,12 +245,20 @@ impl Slot {
         if !matches!(self.layer, Layer::Tile | Layer::Float) {
             return None;
         }
-        let mut area = self.visible()?;
+        Self::edge(self.visible()?, direction, false)
+    }
+
+    pub(super) fn edge(mut area: Rect, direction: Direction, split: bool) -> Option<Rect> {
         let width = area.size.width();
         let height = area.size.height();
+        let extent = |span: u32| match (split, direction) {
+            (false, _) => span.min(3),
+            (true, Direction::Left | Direction::Up) => (span / 2).max(1),
+            (true, Direction::Right | Direction::Down) => span.div_ceil(2),
+        };
         let (w, h) = match direction {
-            Direction::Left | Direction::Right => (width.min(3), height),
-            Direction::Up | Direction::Down => (width, height.min(3)),
+            Direction::Left | Direction::Right => (extent(width), height),
+            Direction::Up | Direction::Down => (width, extent(height)),
         };
         match direction {
             Direction::Right => area.origin.x = (area.right() - i64::from(w)).try_into().ok()?,

@@ -117,7 +117,9 @@ impl Fit {
         }
     }
 
-    pub(crate) fn slot(&self) -> Rect {
+    /// Logical placement at this animation sample, before fitting content.
+    /// The target layout may already have moved to a different rectangle.
+    pub fn slot(&self) -> Rect {
         Rect {
             origin: self.projection.origin,
             size: self.size,

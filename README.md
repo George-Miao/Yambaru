@@ -82,6 +82,16 @@ exact command and tty, then `kill -TERM PID` with its numeric process ID.
   separates below. **Super + R** and **Super + W** change the band's height.
   **Super + Shift + R** sets a window's width within a split band and
   **Super + Ctrl + R** restores automatic widths.
+- **Super + B** (`toggle-split`) tiles windows in recursive splits. The
+  first two sit side by side. Each new window splits the focused tile,
+  alternating between side by side and top to bottom. **Super + Shift + B**
+  (`rotate-split`) changes the direction of the nearest visible split.
+  **Super + Ctrl + B** (`cycle-split`) gives the focused side two thirds,
+  one third or half of that space, subject to app size limits.
+  Drop a window near another tile's edge to split it on that side. The
+  highlighted half previews the direction. Drag with **Super + secondary**
+  to resize a divider. Press **Super + B** or **Super + Space** to return
+  to the previous layout. Switching back restores the surviving splits.
 - **Super + G** (`toggle-grid`) arranges the current workspace in a grid.
   Windows fill each column from top to bottom. Portrait displays favor
   taller columns. Drop on the top or bottom half of a tile to place a
@@ -199,7 +209,8 @@ With [Home Manager](#optional-wayland-login), set
 `wayland.windowManager.yambaru.settings.keyboard.extra_bindings` to a list
 of the same entries. Only the desktop accepts `extra_bindings`, even an
 empty list. The move actions, `stack-left`, `unstack`, `toggle-tabs`, `cycle-width`,
-`toggle-fit`, `cycle-height`, `reset-height`, `toggle-vertical`, `toggle-grid`, `toggle-monocle`,
+`toggle-fit`, `cycle-height`, `reset-height`, `toggle-vertical`, `toggle-grid`,
+`toggle-split`, `rotate-split`, `cycle-split`, `toggle-monocle`,
 `toggle-floating`, `toggle-always-on-top`, `toggle-sticky`, `toggle-maximized`, `toggle-fullscreen`,
 `toggle-simulated-fullscreen`, `minimize`, `restore-minimized`, `stash`,
 `toggle-scratchpad` and `cycle-scratchpad` are also desktop-only.
@@ -749,8 +760,8 @@ Only the displayed tab of a group has a `tab` field. For example,
 `{"position":2,"count":3}` denotes the second of three mapped tabs.
 The Waybar tooltip shows `Tab: 2/3` for the focused group. Hidden tabs
 and lone windows have no tab field. The stream omits titles and app IDs.
-A confirmed `vertical` layout is also labeled `vertical` in Waybar.
-Its tooltip describes the two swipe directions.
+Waybar labels vertical strips `vertical` and recursive splits `split` once displayed.
+For vertical strips its tooltip describes the two swipe directions.
 
 ### Gesture and grab diagnostics
 

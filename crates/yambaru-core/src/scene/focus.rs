@@ -2,9 +2,9 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use super::{Client, Output, Scene};
-use crate::control::{Lifetime, Role, Target};
+use crate::control::{Control, Lifetime, Role, Target};
 use crate::geometry::{Point, Rect, Size};
-use crate::layout::{ColumnEdit, CoordinateOverflow, Direction};
+use crate::layout::{ColumnEdit, CoordinateOverflow, Direction, Layout, SplitEdit};
 use crate::{Placement, WindowId, WorkspaceId};
 
 /// `Visible` can go straight to the ordinary keyboard-transfer path. A
@@ -249,15 +249,44 @@ impl Scene {
         edit: ColumnEdit,
         mapped: impl FnMut(WindowId) -> bool,
     ) -> bool {
+        self.edit_tile(from, |layout, _, id| layout.edit_column(id, edit, mapped))
+    }
+
+    /// Rotate or resize the nearest split with a sibling in the accepted
+    /// image. A mapped surface with no visible cell cannot take the edit.
+    pub fn edit_split(
+        &mut self,
+        from: Lifetime,
+        edit: SplitEdit,
+        mut displayed: impl FnMut(WindowId) -> bool,
+    ) -> bool {
+        let Target { placement, output } = from.target();
+        self.edit_tile(from, |layout, control, id| {
+            layout.edit_split(id, edit, |window| {
+                let target = Target {
+                    placement: Placement {
+                        window,
+                        ..placement
+                    },
+                    output,
+                };
+                control.view(target).is_some() && displayed(window)
+            })
+        })
+    }
+
+    fn edit_tile(
+        &mut self,
+        from: Lifetime,
+        apply: impl FnOnce(&mut Layout, &Control, WindowId) -> bool,
+    ) -> bool {
         if self.control.grab().is_some() || !self.anchored(from) {
             return false;
         }
         let p = from.target().placement;
-        if !self
-            .layout_mut(p.workspace)
-            .expect("live owner")
-            .edit_column(p.window, edit, mapped)
-        {
+        let state = self.layouts.get_mut(&p.workspace).expect("live owner");
+        state.sync_members(&self.desktop, p.workspace);
+        if !apply(&mut state.layout, &self.control, p.window) {
             return false;
         }
         self.desktop.focus(p).expect("unchanged membership");

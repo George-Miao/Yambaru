@@ -29,6 +29,16 @@ fn layout() -> Layout {
     state
 }
 
+fn split() -> Layout {
+    let mut state = Layout::default();
+    state.set_mode(Mode::Split);
+    for id in [A, B, C] {
+        assert!(state.insert(id, Limits::default()));
+        assert!(state.focus(id));
+    }
+    state
+}
+
 fn slot(plan: &Plan, id: WindowId) -> Slot {
     *plan.slots.iter().find(|slot| slot.window == id).unwrap()
 }
@@ -261,6 +271,147 @@ fn master_split_moves_from_either_side_inside_both_clients_limits() {
 }
 
 #[test]
+fn split_grips_move_the_nearest_touching_fork_on_its_own_axis() {
+    let mut state = split();
+    state.gaps.inner = 7;
+    let output = rect(-40, -30, 607, 407);
+    let initial = state.solve(output).unwrap();
+    let b = slot(&initial, B);
+    assert_eq!(b.rect, rect(267, -30, 300, 200));
+    assert!(state.begin_resize(output, b, point(266, 80)).is_none());
+    let left = state.begin_resize(output, b, point(269, 80)).unwrap();
+    let bottom = state.begin_resize(output, b, point(440, 169)).unwrap();
+    assert_eq!(left.edges(), (Direction::Left, None));
+    assert_eq!(bottom.edges(), (Direction::Down, None));
+    let wider = state.preview_resize(left, point(219, i32::MAX)).unwrap();
+    assert_eq!(wider.rect, rect(217, -30, 350, 200));
+    let narrower = state.preview_resize(left, point(309, i32::MIN)).unwrap();
+    assert_eq!(narrower.rect, rect(307, -30, 260, 200));
+    assert_eq!(state.solve(output).unwrap(), initial);
+    assert!(state.resize(left, point(309, i32::MIN)));
+    let moved = state.solve(output).unwrap();
+    assert_eq!(slot(&moved, A).rect, rect(-40, -30, 340, 407));
+    assert_eq!(slot(&moved, B), narrower);
+    let c = slot(&moved, C);
+    assert_eq!(c.rect, rect(307, 177, 260, 200));
+
+    let top = state.begin_resize(output, c, point(451, 180)).unwrap();
+    assert_eq!(top.edges(), (Direction::Up, None));
+    let next = point(i32::MAX, 130);
+    let preview = state.preview_resize(top, next).unwrap();
+    assert_eq!(preview.rect, rect(307, 127, 260, 250));
+    assert!(state.resize(top, next));
+    let applied = state.solve(output).unwrap();
+    assert_eq!(slot(&applied, A), slot(&moved, A));
+    assert_eq!(slot(&applied, B).rect, rect(307, -30, 260, 150));
+    assert_eq!(slot(&applied, C), preview);
+}
+
+#[test]
+fn split_preview_rejects_a_changed_row_even_if_its_width_is_identical() {
+    let mut state = split();
+    let output = rect(0, 0, 640, 480);
+    let before = slot(&state.solve(output).unwrap(), B);
+    let grip = state.begin_resize(output, before, point(321, 100)).unwrap();
+    assert_eq!(grip.edges(), (Direction::Left, None));
+    state.placement_mut(C).unwrap().limits = limits(1, 300, 900, 900);
+    let live = state.solve(output).unwrap();
+    assert_eq!(slot(&live, B).rect, rect(320, 0, 320, 180));
+    let next = point(410, 100);
+    assert_eq!(state.preview_resize(grip, next), None);
+    assert!(!state.resize(grip, next));
+    assert_eq!(state.solve(output).unwrap(), live);
+}
+
+#[test]
+fn split_grips_ignore_forks_separated_by_client_caps_or_accepted_crops() {
+    let mut state = split();
+    let output = rect(0, 0, 640, 480);
+    assert!(state.place(
+        C,
+        Target {
+            window: A,
+            direction: Direction::Down
+        }
+    ));
+    let mut a = slot(&state.solve(output).unwrap(), A);
+    assert_eq!(a.rect, rect(0, 0, 320, 240));
+    let press = point(98, 10);
+    a.clip = Some(rect(0, 0, 100, 240));
+    assert_eq!(
+        state.begin_resize(output, a, press).unwrap().edges(),
+        (Direction::Down, None)
+    );
+    state.placement_mut(A).unwrap().limits = limits(1, 1, 100, 900);
+    let a = slot(&state.solve(output).unwrap(), A);
+    let grip = state.begin_resize(output, a, press).unwrap();
+    assert_eq!(grip.edges(), (Direction::Down, None));
+    assert!(state.resize(grip, point(500, 40)));
+    let plan = state.solve(output).unwrap();
+    assert_eq!(slot(&plan, A).rect, rect(0, 0, 100, 270));
+    assert_eq!(slot(&plan, C).rect, rect(0, 270, 320, 210));
+    assert_eq!(slot(&plan, B).rect, rect(320, 0, 320, 480));
+}
+
+#[test]
+fn split_reversal_preserves_half_and_release_saves_only_the_constrained_ratio() {
+    let mut state = split();
+    state.gaps.inner = 5;
+    state.placement_mut(B).unwrap().limits = limits(1, 80, 900, 900);
+    state.placement_mut(C).unwrap().limits = limits(1, 110, 900, 900);
+    let output = rect(0, 0, 606, 406);
+    let taller = rect(0, 0, 606, 807);
+    let b = slot(&state.solve(output).unwrap(), B);
+    let press = point(440, 199);
+    let grip = state.begin_resize(output, b, press).unwrap();
+    let shortest = state
+        .preview_resize(grip, point(i32::MAX, i32::MIN))
+        .unwrap();
+    assert_eq!(shortest.rect, rect(305, 0, 301, 80));
+    let end = point(i32::MIN, i32::MAX);
+    let tallest = state.preview_resize(grip, end).unwrap();
+    assert_eq!(tallest.rect, rect(305, 0, 301, 291));
+    assert_eq!(state.preview_resize(grip, press), Some(b));
+    assert!(state.resize(grip, press));
+    assert_eq!(
+        slot(&state.solve(taller).unwrap(), B).rect.size.height(),
+        401
+    );
+
+    let b = slot(&state.solve(output).unwrap(), B);
+    let grip = state.begin_resize(output, b, press).unwrap();
+    assert!(state.resize(grip, end));
+    assert_eq!(slot(&state.solve(output).unwrap(), B), tallest);
+    state.placement_mut(C).unwrap().limits = Limits::default();
+    let stretched = state.solve(taller).unwrap();
+    assert_eq!(slot(&stretched, B).rect, rect(305, 0, 301, 582));
+    assert_eq!(slot(&stretched, C).rect, rect(305, 587, 301, 220));
+}
+
+#[test]
+fn split_rejects_a_replaced_fork_even_when_the_pressed_tile_has_not_moved() {
+    const D: WindowId = WindowId::new(4, 4, 1);
+    let mut state = split();
+    let output = rect(0, 0, 640, 480);
+    let b = slot(&state.solve(output).unwrap(), B);
+    let grip = state.begin_resize(output, b, point(480, 239)).unwrap();
+    assert!(state.remove(C));
+    assert!(state.focus(B));
+    assert!(state.insert(D, Limits::default()));
+    let replaced = state.solve(output).unwrap();
+    assert_eq!(slot(&replaced, B), b);
+    let next = point(480, 300);
+    assert_eq!(state.preview_resize(grip, next), None);
+    assert!(!state.resize(grip, next));
+    assert_eq!(state.solve(output).unwrap(), replaced);
+
+    state.placement_mut(A).unwrap().visible = false;
+    state.placement_mut(D).unwrap().visible = false;
+    let only = slot(&state.solve(output).unwrap(), B);
+    assert!(state.begin_resize(output, only, next).is_none());
+}
+
+#[test]
 fn floating_corner_and_side_preserve_the_opposite_edges_and_work_origin() {
     let output = rect(-300, -100, 600, 401);
     let mut state = layout();
@@ -287,7 +438,7 @@ fn floating_corner_and_side_preserve_the_opposite_edges_and_work_origin() {
         state.placement(A).unwrap().float_bounds(),
         Some(rect(30, 0, 260, 185))
     );
-    for mode in [Mode::Scroll, Mode::Vertical] {
+    for mode in [Mode::Scroll, Mode::Vertical, Mode::Split] {
         state.set_mode(mode);
         assert_eq!(slot(&state.solve(output).unwrap(), A), max);
         let side = state.begin_resize(output, max, point(-107, 107)).unwrap();

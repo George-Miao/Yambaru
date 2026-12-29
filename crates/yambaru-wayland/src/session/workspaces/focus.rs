@@ -8,7 +8,7 @@ use smithay::wayland::compositor::with_states;
 use smithay::wayland::shell::xdg::dialog::XdgDialogHandler;
 use smithay::wayland::shell::xdg::{ToplevelSurface, XdgToplevelSurfaceData};
 use yambaru_core::control::{Lifetime, Target, Transfer};
-use yambaru_core::layout::Direction;
+use yambaru_core::layout::{Direction, Mode};
 use yambaru_core::scene::Neighbor;
 use yambaru_core::{Placement, WindowId};
 
@@ -179,16 +179,22 @@ impl State {
         if self.visible_owner(window).is_none() || !self.modal_allows(window) {
             return;
         }
-        let lab = self.workspaces.as_ref().unwrap();
-        let member = lab.members[&lab.family(window).unwrap()];
-        let client = self
-            .workspaces
-            .as_mut()
-            .unwrap()
-            .clients
-            .get_mut(&member)
-            .unwrap();
+        let id = self.workspaces.as_ref().unwrap().family(window).unwrap();
+        let lab = self.workspaces.as_mut().unwrap();
+        let client = lab.clients.get_mut(&lab.members[&id]).unwrap();
         self.dirty |= std::mem::take(&mut client.urgent);
+        // A close can give the keyboard to a still-visible survivor before
+        // the next flip. A minimize can do so on that flip. Both take
+        // precedence over the tree's structural successor for insertion.
+        let owner = lab.scene.control().owner(id).unwrap();
+        let workspace = owner.placement.workspace;
+        if lab
+            .scene
+            .layout(workspace)
+            .is_some_and(|l| l.mode() == Mode::Split)
+        {
+            lab.scene.layout_mut(workspace).unwrap().resume(id);
+        }
     }
 
     pub(in crate::session) fn activation_source(&self, source: &WlSurface) -> Option<Lifetime> {
@@ -415,7 +421,7 @@ impl State {
             return;
         };
         let lab = self.workspaces.as_mut().unwrap();
-        if lab.current_mode(from.target().output).is_none() {
+        if lab.navigation_mode(from.target().output).is_none() {
             return;
         }
         let Some((_, head)) = lab

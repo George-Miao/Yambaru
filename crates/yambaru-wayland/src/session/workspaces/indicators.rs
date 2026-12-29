@@ -361,7 +361,16 @@ impl Foreground<'_> {
         }
         for &guide in preview.guides.iter().flatten() {
             if guide.intersection(area).is_some() {
-                self.stroke(self.pixels(guide), VALID)?;
+                let bounds = self.pixels(guide);
+                if preview.fill_guides {
+                    self.canvas.fill(
+                        Operation::Src,
+                        Color::from_u32(0xff000000 | VALID),
+                        [bounds],
+                    )?;
+                } else {
+                    self.stroke(bounds, VALID)?;
+                }
             }
         }
         if area.contains(self.pointer) && area.size.height() >= 120 && area.size.width() >= 116 {

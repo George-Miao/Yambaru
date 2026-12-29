@@ -251,6 +251,10 @@ fn strip_changes_keep_the_confirmed_tab_until_the_replacement_is_displayed() {
         for (policy, displayed, active) in [
             (Layout::Vertical, Layout::Scroll, tab),
             (Layout::Vertical, Layout::Vertical, tab),
+            (Layout::Split, Layout::Vertical, tab),
+            (Layout::Split, Layout::Split, None),
+            (Layout::Vertical, Layout::Split, None),
+            (Layout::Vertical, Layout::Vertical, tab),
             (Layout::Grid, Layout::Vertical, tab),
             (Layout::Grid, Layout::Grid, None),
         ] {
@@ -276,6 +280,7 @@ fn invalid_or_hidden_tabs_revoke_the_desktop() {
             (Layout::Grid, Layout::Scroll),
             (Layout::MasterStack, Layout::Scroll),
             (Layout::Monocle, Layout::Scroll),
+            (Layout::Split, Layout::Scroll),
             (Layout::Grid, Layout::Vertical),
         ] {
             handle.publish_desktop(inventory(1));

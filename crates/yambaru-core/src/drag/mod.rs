@@ -58,6 +58,8 @@ impl Pan {
 pub struct Preview {
     pub ghost: Option<Rect>,
     pub guides: [Option<Rect>; 2],
+    /// Split drops mark an entire destination half instead of its outline.
+    pub fill_guides: bool,
     pub pan: Option<Pan>,
     pub valid: bool,
     pub deadline: Option<Duration>,
@@ -148,6 +150,18 @@ impl Drag {
 
     /// Revalidate on scene reconciliation even if the pointer is stationary.
     pub fn current(&self, scene: &Scene) -> bool {
+        self.live(scene)
+            && self.resize.is_none_or(|drag| {
+                self.origin.active.mode != Mode::Split
+                    || scene
+                        .layout(self.origin.active.id)
+                        .is_some_and(|layout| layout.still_pressed(drag))
+            })
+    }
+
+    // Resize motion and release validate the press while computing their
+    // own projection. Only a stationary grab needs the extra check above.
+    fn live(&self, scene: &Scene) -> bool {
         !self.cancelled
             && scene.control().grab() == Some(self.grab)
             && self.origin.current(scene)
@@ -162,7 +176,7 @@ impl Drag {
     }
 
     fn validate(&self, scene: &Scene, sample: Sample<'_>) -> Option<Point> {
-        if sample.at < self.last || !self.current(scene) {
+        if sample.at < self.last || !self.live(scene) {
             return None;
         }
         for old in self.hover.iter().chain([&self.origin]) {
@@ -228,10 +242,9 @@ impl Drag {
             Kind::Resize => {
                 let resize = self.resize?;
                 let layout = scene.layout(self.origin.active.id)?;
-                let slot = layout.preview_resize(resize, point)?;
-                let (edge, corner) = resize.edges();
-                preview.guides = [slot.guide(edge), corner.and_then(|other| slot.guide(other))];
-                preview.ghost = Some(slot.rect);
+                let (ghost, guides) = layout.resize_feedback(resize, point)?;
+                preview.guides = guides;
+                preview.ghost = Some(ghost);
                 preview.valid = true;
             }
             Kind::Move | Kind::Share => {
@@ -250,6 +263,9 @@ impl Drag {
                 self.landing = Landing::select(scene, source, self.kind, sample, point, ghost);
                 if let Some(landing) = &self.landing {
                     preview.guides[0] = landing.guide;
+                    preview.fill_guides = self.kind == Kind::Move
+                        && head.active.mode == Mode::Split
+                        && matches!(sample.hit, Hit::Window(_));
                     preview.valid = true;
                 }
             }

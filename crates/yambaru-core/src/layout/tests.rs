@@ -2,6 +2,7 @@ use super::*;
 use crate::geometry::{Point, Scale};
 
 mod heights;
+mod split;
 mod tabs;
 mod vertical;
 

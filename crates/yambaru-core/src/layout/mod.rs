@@ -7,6 +7,7 @@ mod column;
 mod plan;
 mod resize;
 mod solve;
+mod split;
 
 use std::collections::BTreeMap;
 use std::num::{NonZeroU32, NonZeroUsize};
@@ -15,6 +16,7 @@ pub use column::ColumnEdit;
 pub use plan::{Direction, Layer, Plan, Slot, Tab, Target};
 pub use resize::Resize;
 pub use solve::CoordinateOverflow;
+pub use split::SplitEdit;
 
 use crate::WindowId;
 use crate::geometry::{Point, Rect, Size};
@@ -26,6 +28,7 @@ pub enum Mode {
     Vertical,
     Master,
     Grid,
+    Split,
     Monocle,
 }
 
@@ -370,7 +373,7 @@ impl Strip {
     }
 }
 
-/// Each non-scrolling layout groups its flat order at solve time. Its
+/// Master, grid and monocle group their flat order at solve time. Each
 /// insertion point survives independently of the visible grouping.
 #[derive(Debug, Default)]
 struct Order {
@@ -438,6 +441,7 @@ pub struct Layout {
     other_strip: Strip,
     master: Order,
     grid: Order,
+    split: split::Tree,
     monocle: Order,
     history: Vec<Mode>,
     raised: Option<WindowId>,
@@ -464,6 +468,7 @@ impl Default for Layout {
             other_strip: Strip::default(),
             master: Order::default(),
             grid: Order::default(),
+            split: split::Tree::default(),
             monocle: Order::default(),
             history: Vec::new(),
             raised: None,
@@ -497,6 +502,7 @@ impl Layout {
                 Mode::Scroll | Mode::Vertical => self.strip.focus,
                 Mode::Master => self.master.focus,
                 Mode::Grid => self.grid.focus,
+                Mode::Split => self.split.focus,
                 Mode::Monocle => unreachable!(),
             };
             if let Some(id) = active.filter(|&id| self.tiled(id)) {
@@ -518,7 +524,7 @@ impl Layout {
             match mode {
                 Mode::Scroll => Mode::Master,
                 Mode::Master => Mode::Scroll,
-                Mode::Grid | Mode::Monocle | Mode::Vertical => *self
+                Mode::Grid | Mode::Monocle | Mode::Split | Mode::Vertical => *self
                     .history
                     .last()
                     .expect("secondary layout has a predecessor"),
@@ -548,6 +554,7 @@ impl Layout {
         self.other_strip.insert(id, preset);
         self.master.insert(id);
         self.grid.insert(id);
+        self.split.insert(id);
         self.monocle.insert(id);
         true
     }
@@ -587,6 +594,7 @@ impl Layout {
         }
         self.master.remove(id);
         self.grid.remove(id);
+        self.split.remove(id);
         self.monocle.remove(id);
         if self.expansion.is_some_and(|(w, _)| w == id) {
             self.expansion = None;
@@ -634,6 +642,7 @@ impl Layout {
             }
             Mode::Master => self.master.focus = Some(id),
             Mode::Grid => self.grid.focus = Some(id),
+            Mode::Split => self.split.focus = Some(id),
             Mode::Monocle => self.monocle.focus = Some(id),
         }
         true
@@ -788,6 +797,7 @@ impl Layout {
                 self.strip.focus.get_or_insert(owner);
                 self.strip.insert_after = Some(owner);
             }
+            Mode::Split => self.split.focus = Some(owner),
             Mode::Monocle => self.monocle.focus = Some(owner),
             Mode::Master | Mode::Grid => {}
         }
@@ -804,6 +814,7 @@ impl Layout {
                 self.strip.select_tab(window);
                 self.strip.expose(window, None, delta);
             }
+            Mode::Split => self.split.focus = Some(window),
             Mode::Monocle => self.monocle.focus = Some(window),
             Mode::Master | Mode::Grid => {}
         }
@@ -922,6 +933,7 @@ impl Layout {
             }
             Mode::Master => self.master.place(id, target.window, after),
             Mode::Grid => self.grid.place(id, target.window, after),
+            Mode::Split => self.split.place(id, target),
             Mode::Monocle => self.monocle.place(id, target.window, after),
         }
         true
@@ -939,6 +951,7 @@ impl Layout {
             }
             Mode::Master => self.master.swap(a, b),
             Mode::Grid => self.grid.swap(a, b),
+            Mode::Split => self.split.swap(a, b),
             Mode::Monocle => self.monocle.swap(a, b),
         }
     }

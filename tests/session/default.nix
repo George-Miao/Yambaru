@@ -412,6 +412,30 @@ let
     action = "toggle-monocle";
     cooldown_ms = 125;
   };
+  toggleSplit = {
+    code = 48;
+    modifiers = [ "alt" ];
+    action = "toggle-split";
+    cooldown_ms = 150;
+  };
+  rotateSplit = {
+    symbol = "b";
+    modifiers = [
+      "alt"
+      "shift"
+    ];
+    action = "rotate-split";
+  };
+  cycleSplit = {
+    code = 48;
+    modifiers = [
+      "alt"
+      "ctrl"
+    ];
+    action = "cycle-split";
+  };
+  bCode = extraKey toggleSplit.action { code = 48; };
+  bSymbol = extraKey rotateSplit.action { symbol = "b"; };
   stackLeft = {
     code = 26;
     modifiers = superCtrl;
@@ -592,6 +616,9 @@ let
     vertical
     grid
     monocle
+    toggleSplit
+    rotateSplit
+    cycleSplit
     stackLeft
     unstack
     toggleTabs
@@ -1037,6 +1064,9 @@ in
               vertical
               grid
               monocle
+              toggleSplit
+              rotateSplit
+              cycleSplit
               stackLeft
               unstack
               toggleTabs
@@ -1171,6 +1201,9 @@ in
           {"code": 47, "modifiers": ["super", "ctrl"], "action": "toggle-vertical", "cooldown_ms": 100},
           {"code": 34, "modifiers": ["super", "ctrl"], "action": "toggle-grid", "cooldown_ms": 100},
           {"code": 50, "modifiers": ["super", "ctrl"], "action": "toggle-monocle", "cooldown_ms": 125},
+          {"code": 48, "modifiers": ["alt"], "action": "toggle-split", "cooldown_ms": 150},
+          {"symbol": "b", "modifiers": ["alt", "shift"], "action": "rotate-split"},
+          {"code": 48, "modifiers": ["alt", "ctrl"], "action": "cycle-split"},
           {"code": 26, "modifiers": ["super", "ctrl"], "action": "stack-left", "cooldown_ms": 150},
           {"symbol": "bracketright", "modifiers": ["super", "ctrl"], "action": "unstack", "trigger": "press"},
           {"symbol": "Tab", "modifiers": ["super", "ctrl"], "action": "toggle-tabs", "cooldown_ms": 150},
@@ -1307,6 +1340,8 @@ in
           ("${rightSymbol superCtrl}", "${rightSymbol [ "super" ]}"),
           ("${verticalCode superCtrl}", "${verticalCode [ "super" ]}"),
           ("${verticalSymbol superCtrl}", "${verticalSymbol [ "super" ]}"),
+          ("${bCode [ "alt" ]}", "${bCode [ "super" ]}", "${bCode superShift}", "${bCode superCtrl}"),
+          ("${bSymbol [ "alt" ]}", "${bSymbol [ "super" ]}", "${bSymbol superShift}", "${bSymbol superCtrl}"),
           ("${tabCode superCtrl}", "${tabCode [ "super" ]}"),
           ("${tabSymbol superCtrl}", "${tabSymbol [ "super" ]}"),
           ("${rCode [ "alt" ]}", "${rCode [ "super" ]}", "${rCode superShift}", "${rCode superCtrl}"),

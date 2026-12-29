@@ -2,6 +2,7 @@ use std::fmt;
 use std::ops::Range;
 
 use super::resize::{Divider, Edit};
+use super::split::Cut;
 use super::{
     Center, Expansion, Insets, Layer, Layout, Limits, Mode, Plan, Preset, Ratio, Slot, Tab, Width,
 };
@@ -85,6 +86,50 @@ struct Band {
 struct Grid {
     rows: Vec<Row>,
     bands: Vec<Band>,
+}
+
+/// A finite split with optional padding. The leading size and the grip
+/// bounds are derived from the same pair of client or subtree limits.
+pub(super) struct Partition {
+    pub before: u32,
+    pub gap: u32,
+    pub space: u32,
+    pub range: (u32, u32),
+}
+
+impl Partition {
+    pub(super) fn new(
+        extent: u32,
+        inner: u32,
+        (min_a, max_a): (u32, u32),
+        (min_b, max_b): (u32, u32),
+        ratio: Ratio,
+        trailing_focus: bool,
+    ) -> Self {
+        let gap = inner.min(extent.saturating_sub(min_a + min_b));
+        let space = extent - gap;
+        let range = if space < 2 {
+            let chosen = u32::from(!trailing_focus);
+            (chosen, chosen)
+        } else {
+            // When both minima cannot fit, clip clients but never waste
+            // scarce space beyond one child's maximum.
+            let (a, b) = if min_a + min_b > space {
+                (1, 1)
+            } else {
+                (min_a, min_b)
+            };
+            let lower = a.max(space.saturating_sub(max_b));
+            let upper = max_a.min(space - b);
+            (lower.min(upper), upper)
+        };
+        Self {
+            before: ratio.of(space).clamp(range.0, range.1),
+            gap,
+            space,
+            range,
+        }
+    }
 }
 
 impl Grid {
@@ -172,26 +217,23 @@ impl Grid {
             return None;
         }
         let (left, right) = self.rows.split_at(split);
-        let (min_a, max_a) = widths(left);
-        let (min_b, max_b) = widths(right);
-        let gap = layout.gaps.inner.min(width.saturating_sub(min_a + min_b));
-        let space = width - gap;
-        let desired = match edit {
+        let ratio = match edit {
             Edit::Split(ratio) => ratio,
             _ => layout.ratio,
-        }
-        .of(space);
-        let a = if space < 2 {
-            u32::from(!right.iter().any(|r| Some(r.id) == layout.master.focus))
-        } else if min_a + min_b > space {
-            desired.clamp(1, space - 1)
-        } else {
-            // Honor both maxima when feasible, leaving spare space only if
-            // neither side can use it.
-            let lower = min_a.max(space.saturating_sub(max_b));
-            let upper = max_a.min(space - min_b);
-            desired.clamp(lower.min(upper), upper)
         };
+        let Partition {
+            before: a,
+            gap,
+            space,
+            ..
+        } = Partition::new(
+            width,
+            layout.gaps.inner,
+            widths(left),
+            widths(right),
+            ratio,
+            width < 2 && right.iter().any(|r| Some(r.id) == layout.master.focus),
+        );
         self.bands.push(Band {
             rows: 0..split,
             x: 0,
@@ -401,6 +443,7 @@ pub(crate) struct Projection {
     offset: i64,
     pub(super) view: Option<Rect>,
     pub(super) divider: Option<Divider>,
+    pub(super) cut: Option<Cut>,
 }
 
 impl Layout {
@@ -455,6 +498,7 @@ impl Layout {
             offset: 0,
             view: None,
             divider: None,
+            cut: None,
         };
         let plan = &mut projection.plan;
         if let Some((window, expansion)) = self.expansion
@@ -507,6 +551,12 @@ impl Layout {
             Mode::Grid => {
                 grid.balanced(self, view, tiled);
                 self.grid.focus
+            }
+            Mode::Split => {
+                projection.cut =
+                    self.split
+                        .project(&mut plan.slots, view, self.gaps.inner, tiled, edit)?;
+                self.split.focus
             }
             Mode::Monocle => {
                 let members = self
@@ -612,7 +662,7 @@ impl Layout {
                         .count()
                         == 1
                 }
-                Mode::Master | Mode::Grid => {
+                Mode::Master | Mode::Grid | Mode::Split => {
                     self.tiles
                         .keys()
                         .filter(|&&id| tiled(id).is_some())

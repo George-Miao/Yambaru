@@ -4,7 +4,7 @@ use std::time::Duration;
 use yambaru_core::control::{ColorKey, Grab, GrabId, Transfer, View};
 use yambaru_core::drag::{Action, Drag, Head, Hit, Indicator, Kind, Sample, Tile};
 use yambaru_core::geometry::{Point, Rect, Scale, Size};
-use yambaru_core::layout::{Center, Expansion, Limits, Mode, Width};
+use yambaru_core::layout::{Center, Direction, Expansion, Limits, Mode, Target, Width};
 use yambaru_core::presented::{Fit, Surface};
 use yambaru_core::scene::{Client, Output, Scene, ScratchChange};
 use yambaru_core::{OutputId, Placement, SavedOutput, Subscription, WindowId, WorkspaceId};
@@ -128,6 +128,106 @@ fn start(scene: &mut Scene, display: Display, window: WindowId, kind: Kind) -> D
         sample(&display.stamp(scene), Hit::Window(&tile), x, 0),
     )
     .unwrap()
+}
+
+#[test]
+fn a_sibling_commit_retires_a_stationary_split_guide_before_the_next_motion() {
+    let (mut scene, a, b, first) = setup();
+    let pressed = scene.desktop_mut().open(a.space).unwrap();
+    let below = scene.desktop_mut().open(a.space).unwrap();
+    scene.layout_mut(a.space).unwrap().set_mode(Mode::Split);
+    solve(&mut scene, a, b);
+    let head = a.stamp(&scene);
+    let tile = a.tile(&scene, pressed);
+    let grab = grab(&mut scene, pressed);
+    // Press just inside the fitted square, not the left letterbox.
+    let start = Sample {
+        y: -95.,
+        ..sample(&head, Hit::Window(&tile), -213., 0)
+    };
+    let mut drag = Drag::begin(&scene, grab, Kind::Resize, start).unwrap();
+    let moved = Sample {
+        x: -163.,
+        at: Duration::from_millis(5),
+        ..start
+    };
+    assert_eq!(
+        drag.update(&scene, moved).unwrap().guides[0],
+        Some(rect(-250, -100, 3, 300))
+    );
+    assert!(drag.current(&scene));
+    scene
+        .solve(
+            |id| if id == a.id { a.head } else { b.head },
+            |id| {
+                let mut app = client(id);
+                if id == below {
+                    app.limits =
+                        Limits::new(Size::new(1, 200).unwrap(), Size::new(1000, 1000).unwrap())
+                            .unwrap();
+                }
+                app
+            },
+        )
+        .unwrap();
+    assert_eq!(scene.control().grab(), Some(grab));
+    assert!(!drag.current(&scene));
+    assert_eq!(drag.finish(&mut scene, moved), None);
+    assert_eq!(a.view(&scene, first).slot, rect(-600, -100, 300, 300));
+}
+
+#[test]
+fn split_drag_can_reverse_after_the_pressed_leaf_loses_its_last_pixel() {
+    let (mut scene, mut a, b, left) = setup();
+    a.head.area = rect(-640, -100, 640, 300);
+    let right = scene.desktop_mut().open(a.space).unwrap();
+    let middle = scene.desktop_mut().open(a.space).unwrap();
+    let layout = scene.layout_mut(a.space).unwrap();
+    layout.set_mode(Mode::Split);
+    assert!(layout.place(
+        middle,
+        Target {
+            window: left,
+            direction: Direction::Right
+        }
+    ));
+    scene.focus(a.placement(left)).unwrap();
+    let clients = |id| {
+        let mut app = client(id);
+        if id == right {
+            app.limits =
+                Limits::new(Size::new(639, 1).unwrap(), Size::new(1000, 1000).unwrap()).unwrap();
+        }
+        app
+    };
+    let output = |id| if id == a.id { a.head } else { b.head };
+    scene.solve(output, clients).unwrap();
+    let head = a.stamp(&scene);
+    let tile = a.tile(&scene, middle);
+    let grab = grab(&mut scene, middle);
+    let mut drag = Drag::begin(
+        &scene,
+        grab,
+        Kind::Resize,
+        sample(&head, Hit::Window(&tile), -321., 0),
+    )
+    .unwrap();
+    let tiny = drag
+        .update(&scene, sample(&head, Hit::Background, -640., 5))
+        .unwrap();
+    assert_eq!(tiny.guides, [Some(rect(-640, -100, 1, 300)), None]);
+    let next = sample(&head, Hit::Background, -381., 10);
+    let back = drag.update(&scene, next).unwrap();
+    assert_eq!(back.guides, [Some(rect(-383, -100, 3, 300)), None]);
+    assert_eq!(a.view(&scene, middle).slot, rect(-480, -100, 160, 300));
+    assert_eq!(
+        drag.finish(&mut scene, next),
+        Some(Action::Resized(a.placement(middle)))
+    );
+    scene.control_mut().end_grab(grab);
+    scene.solve(output, clients).unwrap();
+    assert_eq!(a.view(&scene, middle).slot, rect(-510, -100, 130, 300));
+    assert_eq!(a.view(&scene, right).clip, rect(-380, -100, 380, 300));
 }
 
 #[test]
@@ -533,6 +633,105 @@ fn vertical_edge_dwell_uses_the_hovered_work_area_and_resets_between_heads() {
     solve(&mut scene, a, b);
     assert!(scene.views(b.id).eq(before));
     assert_eq!(a.view(&scene, w).slot.origin.x, -600);
+}
+
+#[test]
+fn split_drop_detaches_the_source_and_pairs_it_only_with_the_hit_tile() {
+    let left = rect(-600, -100, 149, 251);
+    let right = rect(-451, -100, 150, 251);
+    let above = rect(-600, -100, 299, 125);
+    let below = rect(-600, 25, 299, 126);
+    // The right hit ties the top, and the bottom beats the left by one
+    // pixel. The top wins by distance, not by fraction of the shorter axis.
+    for (x, y, moved, kept) in [
+        (-560.25, -60., left, right),
+        (-341.25, -60., right, left),
+        (-554.5, -60., above, below),
+        (-559.25, 111.5, below, above),
+    ] {
+        let (mut scene, mut a, b, anchor) = setup();
+        a.head.area = rect(-600, -100, 598, 251);
+        let sibling = scene.desktop_mut().open(a.space).unwrap();
+        scene.layout_mut(a.space).unwrap().set_mode(Mode::Split);
+        scene.focus(a.placement(sibling)).unwrap();
+        let source = scene.desktop_mut().open(a.space).unwrap();
+        solve(&mut scene, a, b);
+
+        let head = a.stamp(&scene);
+        let tile = a.tile(&scene, anchor);
+        let mut drag = start(&mut scene, a, source, Kind::Move);
+        let hit = Sample {
+            y,
+            ..sample(&head, Hit::Window(&tile), x, 5)
+        };
+        let preview = drag.update(&scene, hit).unwrap();
+        assert_eq!(preview.guides, [Some(moved), None]);
+        assert_eq!(
+            drag.finish(&mut scene, hit),
+            Some(Action::Moved(a.placement(source)))
+        );
+        solve(&mut scene, a, b);
+        assert_eq!(a.view(&scene, source).slot, moved);
+        assert_eq!(a.view(&scene, anchor).slot, kept);
+        assert_eq!(a.view(&scene, sibling).slot, rect(-301, -100, 299, 251));
+    }
+}
+
+#[test]
+fn split_preview_uses_the_accepted_crop_and_cannot_commit_after_cancel_or_replacement() {
+    let (mut scene, mut a, b, anchor) = setup();
+    a.head.area = rect(-600, -100, 299, 251);
+    let source = scene.desktop_mut().open(b.space).unwrap();
+    scene.layout_mut(a.space).unwrap().set_mode(Mode::Split);
+    let geometry = rect(0, 0, 401, 353);
+    let solve_cropped = |scene: &mut Scene| {
+        scene
+            .solve(
+                |id| if id == a.id { a.head } else { b.head },
+                |id| {
+                    if id == anchor {
+                        Client {
+                            geometry: Some(geometry),
+                            limits: Limits::new(geometry.size, geometry.size).unwrap(),
+                        }
+                    } else {
+                        client(id)
+                    }
+                },
+            )
+            .unwrap();
+    };
+    solve_cropped(&mut scene);
+    let before = a.view(&scene, anchor);
+    let tile = present(&scene, before, geometry);
+    let head = a.stamp(&scene);
+    let hit = Sample {
+        y: -55.,
+        ..sample(&head, Hit::Window(&tile), -305., 5)
+    };
+    let mut drag = start(&mut scene, b, source, Kind::Move);
+    let id = scene.control().grab().unwrap();
+    assert_eq!(
+        drag.update(&scene, hit).unwrap().guides[0],
+        Some(rect(-451, -100, 150, 251))
+    );
+    drop(drag);
+    scene.control_mut().end_grab(id);
+    solve_cropped(&mut scene);
+    assert_eq!(a.view(&scene, anchor), before);
+    assert_eq!(scene.desktop().home(source), Some(b.space));
+
+    let mut drag = start(&mut scene, b, source, Kind::Move);
+    assert!(drag.update(&scene, hit).unwrap().valid);
+    scene.layout_mut(a.space).unwrap().gaps.outer = 2;
+    solve_cropped(&mut scene);
+    let replacement = present(&scene, a.view(&scene, anchor), geometry);
+    let release = Sample {
+        hit: Hit::Window(&replacement),
+        ..hit
+    };
+    assert_eq!(drag.finish(&mut scene, release), None);
+    assert_eq!(scene.desktop().home(source), Some(b.space));
 }
 
 #[test]

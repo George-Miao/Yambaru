@@ -36,6 +36,8 @@ impl Action {
             self,
             Self::MoveToPreviousWorkspace
                 | Self::MoveToNextWorkspace
+                | Self::RotateSplit
+                | Self::CycleSplit
                 | Self::StackLeft
                 | Self::Unstack
                 | Self::ToggleTabs
@@ -68,6 +70,7 @@ impl Action {
                 Self::ToggleVertical
                     | Self::ToggleGrid
                     | Self::ToggleMonocle
+                    | Self::ToggleSplit
                     | Self::TogglePresentation
                     | Self::Screenshot
                     | Self::ScreenshotOutput

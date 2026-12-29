@@ -1,5 +1,6 @@
 use std::num::NonZeroU32;
 
+use super::split::Cut;
 use super::{Direction, Layer, Layout, Limits, Mode, Ratio, Slot, Width};
 use crate::WindowId;
 use crate::geometry::{Point, Rect, Size};
@@ -20,10 +21,27 @@ pub(super) enum Edit {
         x: i64,
     },
     Split(Ratio),
+    Grip {
+        window: WindowId,
+        press: Point,
+        clip: Rect,
+    },
+    Fork {
+        index: usize,
+        ratio: Ratio,
+    },
     Float {
         window: WindowId,
         offset: Rect,
     },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Grip {
+    Float(Direction, Option<Direction>),
+    Strip(Direction),
+    Master(Divider),
+    Fork(Cut),
 }
 
 /// Immutable press geometry; all subsequent positions are cumulative from
@@ -39,18 +57,21 @@ pub struct Resize {
     mode: Mode,
     bounds: Rect,
     limits: Limits,
-    divider: Option<Divider>,
-    edges: (Direction, Option<Direction>),
+    grip: Grip,
 }
 
 impl Resize {
     /// Physical edges for the resize guides. A float corner has two;
-    /// a tile adjusts only the strip extent or the master-stack divider.
+    /// a tile adjusts one strip extent or one visible divider.
     pub fn edges(self) -> (Direction, Option<Direction>) {
-        if self.slot.layer == Layer::Tile {
-            (self.mode.direction(self.edges.0), None)
-        } else {
-            self.edges
+        match self.grip {
+            Grip::Float(first, second) => (first, second),
+            Grip::Strip(edge) => (self.mode.direction(edge), None),
+            Grip::Master(_) if self.slot.rect.origin.x == self.bounds.origin.x => {
+                (Direction::Right, None)
+            }
+            Grip::Master(_) => (Direction::Left, None),
+            Grip::Fork(cut) => (cut.edge, None),
         }
     }
 
@@ -58,18 +79,31 @@ impl Resize {
         let window = self.slot.window;
         let dx = i64::from(point.x) - i64::from(self.press.x);
         let dy = i64::from(point.y) - i64::from(self.press.y);
+        let (rect, dx, first, second) = match self.grip {
+            Grip::Master(divider) => {
+                return Some(Edit::Split(shifted(divider.left, divider.space, dx)?));
+            }
+            Grip::Fork(cut) => {
+                let next = cut.shifted(self.press, point);
+                return Some(if cut.before == next.before {
+                    Edit::Current
+                } else {
+                    Edit::Fork {
+                        index: cut.index,
+                        ratio: Ratio::new(next.before, cut.space)?,
+                    }
+                });
+            }
+            Grip::Strip(edge) => (
+                self.mode.rect(self.slot.rect),
+                self.mode.orient(dx, dy).0,
+                edge,
+                None,
+            ),
+            Grip::Float(first, second) => (self.slot.rect, dx, first, second),
+        };
         let min = self.limits.min;
         let max = self.limits.max;
-        let (first, second) = self.edges;
-        if let Some(divider) = self.divider {
-            let left = (i64::from(divider.left) + dx).clamp(1, i64::from(divider.space) - 1);
-            return Some(Edit::Split(Ratio::new(left as u32, divider.space)?));
-        }
-        let (rect, dx) = if self.slot.layer == Layer::Tile {
-            (self.mode.rect(self.slot.rect), self.mode.orient(dx, dy).0)
-        } else {
-            (self.slot.rect, dx)
-        };
         let width = match first {
             Direction::Left => i64::from(rect.size.width()) - dx,
             Direction::Right => i64::from(rect.size.width()) + dx,
@@ -111,6 +145,11 @@ impl Resize {
     }
 }
 
+fn shifted(before: u32, space: u32, delta: i64) -> Option<Ratio> {
+    let next = (i64::from(before) + delta).clamp(1, i64::from(space) - 1);
+    Ratio::new(next as u32, space)
+}
+
 /// Distances use the last included unit, so both sides of an odd-sized
 /// window have symmetric grip zones. Prefer the leading edge on exact ties.
 fn nearest(
@@ -127,18 +166,28 @@ fn nearest(
 
 impl Layout {
     /// Start on the accepted visible subset of a current placement. Reject
-    /// stale geometry, expansion, and master layouts with no divider.
+    /// stale geometry, expansion, and tiles with no adjustable edge.
     pub fn begin_resize(&self, output: Rect, slot: Slot, press: Point) -> Option<Resize> {
         let clip = slot.clip?;
         if !clip.contains(press) || !matches!(slot.layer, Layer::Tile | Layer::Float) {
             return None;
         }
+        let edit = if self.mode == Mode::Split && slot.layer == Layer::Tile {
+            Edit::Grip {
+                window: slot.window,
+                press,
+                clip,
+            }
+        } else {
+            Edit::Current
+        };
         let current = self
-            .project(
+            .project_edit(
                 output,
                 None,
                 |_, p| p.visible.then_some(p.limits),
                 |id| self.tiles[&id].mapped,
+                edit,
             )
             .ok()?;
         let actual = current
@@ -153,9 +202,8 @@ impl Layout {
             return None;
         }
         let mut limits = self.placement(slot.window)?.limits;
-        let mut divider = None;
         let bounds;
-        let edges = if slot.layer == Layer::Float {
+        let grip = if slot.layer == Layer::Float {
             bounds = current.plan.work?;
             let (horizontal, dx) = nearest(
                 press.x,
@@ -176,21 +224,17 @@ impl Layout {
             let corner = dx < clip.size.width().div_ceil(4).min(32)
                 && dy < clip.size.height().div_ceil(4).min(32);
             match (x, y) {
-                (true, true) if corner => (horizontal, Some(vertical)),
-                (true, true) if dy < dx => (vertical, None),
-                (true, _) => (horizontal, None),
-                (_, true) => (vertical, None),
+                (true, true) if corner => Grip::Float(horizontal, Some(vertical)),
+                (true, true) if dy < dx => Grip::Float(vertical, None),
+                (true, _) => Grip::Float(horizontal, None),
+                (_, true) => Grip::Float(vertical, None),
                 _ => return None,
             }
         } else if !self.mode.is_strip() {
-            // Only a master-stack divider exposes a tiled grip outside the
-            // strip, even when the inactive column has identical geometry.
             bounds = current.view?;
-            divider = Some(current.divider?);
-            if slot.rect.origin.x == bounds.origin.x {
-                (Direction::Right, None)
-            } else {
-                (Direction::Left, None)
+            match current.cut {
+                Some(cut) => Grip::Fork(cut),
+                None => Grip::Master(current.divider?),
             }
         } else {
             bounds = self.mode.rect(current.view?);
@@ -223,7 +267,7 @@ impl Layout {
                 Direction::Left,
                 Direction::Right,
             );
-            (edge, None)
+            Grip::Strip(edge)
         };
         Some(Resize {
             output,
@@ -233,9 +277,34 @@ impl Layout {
             mode: self.mode,
             bounds,
             limits,
-            divider,
-            edges,
+            grip,
         })
+    }
+
+    pub(crate) fn still_pressed(&self, drag: Resize) -> bool {
+        self.begin_resize(drag.output, drag.slot, drag.press) == Some(drag)
+    }
+
+    /// The divider belongs to an entire branch. Its pressed descendant can
+    /// hit a maximum or lose its last pixel without losing the grab.
+    pub(crate) fn resize_feedback(
+        &self,
+        drag: Resize,
+        point: Point,
+    ) -> Option<(Rect, [Option<Rect>; 2])> {
+        let (edge, corner) = drag.edges();
+        if let Grip::Fork(cut) = drag.grip {
+            if !self.still_pressed(drag) {
+                return None;
+            }
+            let side = cut.shifted(drag.press, point).side()?;
+            return Some((side, [Slot::edge(side, edge, false), None]));
+        }
+        let slot = self.preview_resize(drag, point)?;
+        Some((
+            slot.rect,
+            [slot.guide(edge), corner.and_then(|other| slot.guide(other))],
+        ))
     }
 
     fn resized(&self, drag: Resize, point: Point) -> Option<(Slot, Edit)> {
@@ -257,8 +326,10 @@ impl Layout {
             .slots
             .into_iter()
             .find(|s| s.window == drag.slot.window && s.layer == drag.slot.layer)?;
-        slot.clip?;
-        if matches!(edit, Edit::Split(_)) {
+        if !matches!(drag.grip, Grip::Fork(_)) {
+            slot.clip?;
+        }
+        if let Grip::Master(_) = drag.grip {
             let divider = projected.divider?;
             edit = Edit::Split(Ratio::new(divider.left, divider.space)?);
         }
@@ -268,22 +339,27 @@ impl Layout {
     /// Return the solver's constrained result, not unconstrained pointer
     /// geometry.
     pub fn preview_resize(&self, drag: Resize, point: Point) -> Option<Slot> {
+        if matches!(drag.grip, Grip::Fork(_)) && !self.still_pressed(drag) {
+            return None;
+        }
         Some(self.resized(drag, point)?.0)
     }
 
     /// Apply only a still-current press. Reversal to the original dimensions
     /// preserves fractional presets, fit mode, float requests and split ratio.
     pub fn resize(&mut self, drag: Resize, point: Point) -> bool {
-        if self.begin_resize(drag.output, drag.slot, drag.press) != Some(drag) {
+        if !self.still_pressed(drag) {
             return false;
         }
         let Some((slot, edit)) = self.resized(drag, point) else {
             return false;
         };
-        if slot.rect == drag.slot.rect && slot.clip == Some(drag.canonical_clip) {
-            return true;
-        }
         match edit {
+            // A constrained descendant may keep its size while its fork moves.
+            Edit::Fork { index, ratio } => return self.split.set_ratio(index, ratio),
+            _ if slot.rect == drag.slot.rect && slot.clip == Some(drag.canonical_clip) => {
+                return true;
+            }
             Edit::Column { window, width, x } => {
                 self.set_width(window, Width::Logical(NonZeroU32::new(width).unwrap()));
                 self.strip.anchor = Some((window, x));
@@ -297,7 +373,7 @@ impl Layout {
             Edit::Float { window, offset } => {
                 self.placement_mut(window).unwrap().floating = Some(offset)
             }
-            Edit::Current => return false,
+            Edit::Current | Edit::Grip { .. } => return false,
         }
         true
     }

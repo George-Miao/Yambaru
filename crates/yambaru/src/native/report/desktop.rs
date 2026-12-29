@@ -274,6 +274,7 @@ fn layout(mode: Mode) -> Layout {
         Mode::Master => Layout::MasterStack,
         Mode::Grid => Layout::Grid,
         Mode::Monocle => Layout::Monocle,
+        Mode::Split => Layout::Split,
     }
 }
 

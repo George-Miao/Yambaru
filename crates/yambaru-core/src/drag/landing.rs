@@ -123,8 +123,8 @@ impl Landing {
                     size: ghost.size,
                 })
             } else if let Some(tile) = anchor.filter(|tile| tile.slot.window != window) {
-                let target = tile.slot.target_at(space.mode, point)?;
-                guide = Some(tile.slot.guide(target.direction)?);
+                let (target, bounds) = tile.slot.drop_at(space.mode, point)?;
+                guide = Some(bounds);
                 Change::Insert(target, tile.displacement())
             } else if !local {
                 Change::Home

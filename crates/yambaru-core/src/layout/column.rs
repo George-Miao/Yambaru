@@ -14,16 +14,16 @@ pub enum ColumnEdit {
 }
 
 impl Ratio {
-    fn next_preset(self) -> Self {
-        let half = Self::default();
-        let third = Self::new(1, 3).unwrap();
-        let wide = Self::new(2, 3).unwrap();
-        if self == half {
-            wide
-        } else if self == wide {
-            third
+    pub(super) fn next_preset(self) -> Self {
+        // A pointer-sized divider can encode the same share at any extent.
+        let n = u64::from(self.numerator);
+        let d = u64::from(self.denominator);
+        if n * 2 == d {
+            Self::new(2, 3).unwrap()
+        } else if n * 3 == d * 2 {
+            Self::new(1, 3).unwrap()
         } else {
-            half
+            Self::default()
         }
     }
 }

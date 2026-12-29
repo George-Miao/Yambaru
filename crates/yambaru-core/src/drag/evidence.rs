@@ -27,6 +27,7 @@ fn tag(desktop: &Desktop, workspace: WorkspaceId, indicated: Option<&str>) -> Op
 pub(super) struct Space {
     pub id: WorkspaceId,
     pub mode: Mode,
+    split_revision: u64,
     pub empty: bool,
     joined: u64,
 }
@@ -37,9 +38,11 @@ impl Space {
         if desktop.sleeping() || desktop.output(id) != Some(output) {
             return None;
         }
+        let layout = scene.layout(id)?;
         Some(Self {
             id,
-            mode: scene.layout(id)?.mode(),
+            mode: layout.mode(),
+            split_revision: layout.split_revision(),
             empty: desktop.members(id).next().is_none(),
             joined: desktop.last_join(id),
         })
@@ -74,7 +77,9 @@ impl Head {
         })
     }
 
-    pub(super) fn current(&self, scene: &Scene) -> bool {
+    /// A live workspace may have a different recursive split even though
+    /// its workspace ID, membership, output and layout name still match.
+    pub fn current(&self, scene: &Scene) -> bool {
         self.active.current(scene, self.output)
             && scene.desktop().active(self.output) == Some(self.active.id)
             && scene

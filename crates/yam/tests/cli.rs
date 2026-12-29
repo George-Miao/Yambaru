@@ -116,7 +116,7 @@ fn desktop_reports_only_the_active_tabs_position_in_membership_order() {
         slot,
         generation: 1,
     };
-    let placement = |slot, displayed: bool| Placement {
+    let placement = |slot, displayed, tab: Option<Tab>| Placement {
         window: key(slot),
         home: true,
         tags: Vec::new(),
@@ -128,30 +128,54 @@ fn desktop_reports_only_the_active_tabs_position_in_membership_order() {
         summoned: false,
         displayed,
         controller: displayed,
-        focused: displayed,
-        tab: displayed.then_some(Tab {
-            position: 2,
-            count: 2,
-        }),
+        focused: tab.is_some(),
+        tab,
     };
     let state = State {
         keyboard: Some(key(1)),
         presenting: false,
-        outputs: vec![desktop::Output {
-            key: key(1),
-            connector: "DP-1".into(),
-            displayed: Some(View {
-                workspace: key(2),
-                layout: Layout::Vertical,
-                overview: false,
-            }),
-            workspaces: vec![Workspace {
-                key: key(2),
-                layout: Layout::Scroll,
-                subscriptions: Vec::new(),
-                placements: vec![placement(3, false), placement(4, true)],
-            }],
-        }],
+        outputs: vec![
+            desktop::Output {
+                key: key(1),
+                connector: "DP-1".into(),
+                displayed: Some(View {
+                    workspace: key(2),
+                    layout: Layout::Vertical,
+                    overview: false,
+                }),
+                workspaces: vec![Workspace {
+                    key: key(2),
+                    layout: Layout::Split,
+                    subscriptions: Vec::new(),
+                    placements: vec![
+                        placement(3, false, None),
+                        placement(
+                            4,
+                            true,
+                            Some(Tab {
+                                position: 2,
+                                count: 2,
+                            }),
+                        ),
+                    ],
+                }],
+            },
+            desktop::Output {
+                key: key(5),
+                connector: "DP-2".into(),
+                displayed: Some(View {
+                    workspace: key(6),
+                    layout: Layout::Split,
+                    overview: false,
+                }),
+                workspaces: vec![Workspace {
+                    key: key(6),
+                    layout: Layout::Scroll,
+                    subscriptions: Vec::new(),
+                    placements: vec![placement(7, true, None), placement(8, true, None)],
+                }],
+            },
+        ],
     };
     let (stop, server) = start(&socket, None, Some(state));
     let output = Command::new(env!("CARGO_BIN_EXE_yam"))
@@ -165,7 +189,7 @@ fn desktop_reports_only_the_active_tabs_position_in_membership_order() {
     let reply: Value = serde_json::from_slice(&output.stdout).unwrap();
     let output = &reply["state"]["outputs"][0];
     assert_eq!(output["displayed"]["layout"], "vertical");
-    assert_eq!(output["workspaces"][0]["layout"], "scroll");
+    assert_eq!(output["workspaces"][0]["layout"], "split");
     let members = &output["workspaces"][0]["placements"];
     assert_eq!(members[0]["window"]["slot"], 3);
     assert!(members[0].get("tab").is_none());
@@ -174,6 +198,16 @@ fn desktop_reports_only_the_active_tabs_position_in_membership_order() {
         members[1]["tab"],
         serde_json::json!({"position": 2, "count": 2})
     );
+
+    let output = &reply["state"]["outputs"][1];
+    assert_eq!(output["displayed"]["layout"], "split");
+    assert_eq!(output["workspaces"][0]["layout"], "scroll");
+    let members = &output["workspaces"][0]["placements"];
+    for (index, slot) in [7, 8].into_iter().enumerate() {
+        assert_eq!(members[index]["window"]["slot"], slot);
+        assert_eq!(members[index]["displayed"], true);
+        assert!(members[index].get("tab").is_none());
+    }
 }
 
 #[test]

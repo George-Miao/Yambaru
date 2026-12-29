@@ -23,6 +23,7 @@ mod pin;
 mod scratchpad;
 mod simulated;
 mod sizing;
+mod split;
 mod sticky;
 mod tabs;
 mod vertical;

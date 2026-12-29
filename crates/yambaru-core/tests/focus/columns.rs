@@ -89,7 +89,7 @@ fn unstack_restores_the_controlling_copy_at_its_previous_width() {
     assert_eq!(scene.control().view(home).unwrap().slot, original);
     assert_eq!(scene.desktop().home(window), Some(home.placement.workspace));
     assert!(scene.desktop().tags(window).eq(["docs"]));
-    for mode in [Mode::Master, Mode::Grid, Mode::Monocle] {
+    for mode in [Mode::Master, Mode::Grid, Mode::Split, Mode::Monocle] {
         scene.layout_mut(workspace).unwrap().set_mode(mode);
         assert!(!scene.edit_column(source, ColumnEdit::Unstack, |_| true));
     }

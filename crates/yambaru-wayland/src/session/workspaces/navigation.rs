@@ -5,7 +5,7 @@ use smithay::backend::input::AxisSource;
 use smithay::input::pointer::AxisFrame;
 use yambaru_core::control::{Lifetime, Role, Target};
 use yambaru_core::drag::Kind as Drag;
-use yambaru_core::layout::{ColumnEdit, Direction, Expansion, Mode};
+use yambaru_core::layout::{ColumnEdit, Direction, Expansion, Mode, SplitEdit};
 use yambaru_core::navigation::{Action, Axis, Kind, Preview};
 use yambaru_core::scene::ScratchChange;
 use yambaru_core::{OutputId, Placement, WorkspaceId};
@@ -567,6 +567,26 @@ impl State {
         }
     }
 
+    fn edit_split(&mut self, edit: SplitEdit) {
+        let Some(from) = self.shortcut_source() else {
+            return;
+        };
+        let lab = self.workspaces.as_deref_mut().unwrap();
+        let output = from.target().output;
+        if lab.navigation_mode(output) != Some(Mode::Split) {
+            return;
+        }
+        let tiles = &lab.displayed[&output].targets.tiles;
+        if lab.scene.edit_split(from, edit, |id| {
+            tiles
+                .iter()
+                .any(|(view, ..)| view.target.placement.window == id)
+                && lab.clients[&lab.members[&id]].mapped_root()
+        }) {
+            self.navigation_changed();
+        }
+    }
+
     fn toggle_layer(&mut self, shortcut: Shortcut) {
         let Some(from) = self.shortcut_source() else {
             return;
@@ -719,6 +739,7 @@ impl State {
             }
             Shortcut::ToggleLayout
             | Shortcut::ToggleGrid
+            | Shortcut::ToggleSplit
             | Shortcut::ToggleMonocle
             | Shortcut::ToggleVertical => {
                 if let Some(output) = self.shortcut_output() {
@@ -729,6 +750,7 @@ impl State {
                     let previous = layout.mode();
                     layout.toggle_mode(match action {
                         Shortcut::ToggleGrid => Mode::Grid,
+                        Shortcut::ToggleSplit => Mode::Split,
                         Shortcut::ToggleMonocle => Mode::Monocle,
                         Shortcut::ToggleVertical => Mode::Vertical,
                         _ => previous,
@@ -755,6 +777,8 @@ impl State {
             Shortcut::ToggleFit => self.edit_column(ColumnEdit::ToggleFit),
             Shortcut::CycleHeight => self.edit_column(ColumnEdit::CycleHeight),
             Shortcut::ResetHeight => self.edit_column(ColumnEdit::ResetHeight),
+            Shortcut::RotateSplit => self.edit_split(SplitEdit::Rotate),
+            Shortcut::CycleSplit => self.edit_split(SplitEdit::CycleRatio),
             Shortcut::ToggleMaximized => self.toggle_expansion(Expansion::Maximized),
             Shortcut::ToggleFullscreen => self.toggle_expansion(Expansion::Fullscreen),
             Shortcut::ToggleSimulatedFullscreen => self.toggle_simulated_fullscreen(),

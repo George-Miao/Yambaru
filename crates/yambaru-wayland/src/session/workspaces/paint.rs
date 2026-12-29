@@ -902,8 +902,11 @@ impl State {
         let refresh = lab.shelf_changed(output, &plan.targets);
         let picker = plan.picker();
         let swiping = lab.navigation.swipe_origin() == Some(plan.workspace);
-        let entering_strip = publish
-            && plan.targets.layout.is_some_and(Mode::is_strip)
+        let align_insertion = publish
+            && plan
+                .targets
+                .layout
+                .is_some_and(|mode| mode.is_strip() || mode == Mode::Split)
             && lab.displayed.get(&output).is_none_or(|old| {
                 old.workspace != plan.workspace
                     || old.targets.layout != plan.targets.layout
@@ -946,10 +949,9 @@ impl State {
         }
         if publish && !outgoing && !self.locked() && !self.layer_focused() {
             self.confirm_workspace_focus(output, revision);
-            // An older in-flight layout can hand the keyboard to a
-            // different tile. The returning strip can retain it without
-            // a second keyboard.enter. Align insertion on this receipt.
-            if entering_strip
+            // A late flip can hand the keyboard to a different tile. A
+            // returning layout can retain it without a second keyboard.enter.
+            if align_insertion
                 && let Some(target) = self.focused_target().filter(|t| t.output == output)
                 && self.focused().and_then(|w| self.visible_owner(w)) == Some(output)
             {

@@ -5,8 +5,9 @@ use compio::runtime::Runtime;
 use compio::time::{sleep_until, timeout, timeout_at};
 use smithay::backend::input::{Axis, AxisSource};
 use smithay::input::pointer::AxisFrame;
+use wayland_client::protocol::wl_pointer;
 use wayland_client::protocol::wl_surface::WlSurface;
-use wayland_client::{Connection, EventQueue};
+use wayland_client::{Connection, Dispatch, EventQueue, QueueHandle, WEnum};
 use wayland_server::ListeningSocket;
 use yambaru_color::{Kind, Target};
 use yambaru_core::Subscription;
@@ -311,6 +312,30 @@ fn rejected_switch_cannot_publish_the_sticky_copy_or_its_keyboard_focus() {
     });
 }
 
+#[derive(Default)]
+struct Buttons(Vec<wl_pointer::ButtonState>);
+
+impl Dispatch<wl_pointer::WlPointer, ()> for Buttons {
+    fn event(
+        buttons: &mut Self,
+        _: &wl_pointer::WlPointer,
+        event: wl_pointer::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wl_pointer::Event::Button {
+            button,
+            state: WEnum::Value(state),
+            ..
+        } = event
+        {
+            assert_eq!(button, 0x110);
+            buttons.0.push(state);
+        }
+    }
+}
+
 struct Tile {
     conn: Connection,
     queue: EventQueue<App>,
@@ -337,6 +362,17 @@ impl Tile {
         }
     }
 
+    fn pointer(&self) -> EventQueue<Buttons> {
+        let queue = self.conn.new_event_queue();
+        self.app
+            .seat
+            .as_ref()
+            .unwrap()
+            .get_pointer(&queue.handle(), ());
+        self.conn.flush().unwrap();
+        queue
+    }
+
     fn focus(&mut self, session: &mut Session, expected: bool) {
         self.conn.display().sync(&self.queue.handle(), ());
         self.conn.flush().unwrap();
@@ -356,6 +392,25 @@ async fn columns(session: &mut Session) -> [Tile; 2] {
     first.focus(session, false);
     second.focus(session, true);
     [first, second]
+}
+
+// Measure client pixels right up to the shared edge. The adjacent
+// window's shadow normally darkens the last few pixels of a row.
+fn plain_tiles(session: &mut Session) {
+    session
+        .set_workspace_scene(SceneProfile {
+            timing: Timing::REDUCED,
+            style: Style {
+                radius: 0,
+                ring: 0,
+                shadow: 0,
+                shadow_alpha: 0,
+                preview_dim: 0,
+                inactive_dim: 0,
+                ..Style::default()
+            },
+        })
+        .unwrap();
 }
 
 fn gray(session: &Session, x: u32, y: u32, expected: u8) {
@@ -430,6 +485,266 @@ fn layout_shortcut(s: &mut Session, key: u32, time: u32) {
     for (i, code) in [125, key, key, 125].into_iter().enumerate() {
         s.input(TestInput::Key(code, i < 2, time + i as u32));
     }
+}
+
+#[test]
+#[ignore = "requires isolated Lavapipe"]
+fn rejected_split_toggles_keep_the_presented_layout_and_selected_tab() {
+    render_desktop(async |session| {
+        let [mut first, mut second] = columns(session).await;
+        for (time, key) in [(10, 26), (14, 15)] {
+            layout_shortcut(session, key, time);
+            settle(session).await;
+        }
+
+        let owner = second.owner;
+        let head = owner.output;
+        let home = owner.placement.workspace;
+        let edges = [first.app.focus_edges, second.app.focus_edges];
+        let mut confirmed = |s: &mut Session, mode| {
+            first.focus(s, false);
+            second.focus(s, true);
+            assert_eq!([first.app.focus_edges, second.app.focus_edges], edges);
+            assert_eq!(s.workspace_keyboard(), Some((head, Some(owner))));
+            assert_eq!(s.displayed_workspace(head), Some((home, mode, false)));
+            assert_eq!(s.displayed_tab(first.owner), None);
+            assert_eq!(
+                s.displayed_tab(owner),
+                (mode == Mode::Scroll).then_some((2, 2))
+            );
+        };
+        confirmed(session, Mode::Scroll);
+        for (time, key, from, to) in [
+            (20, 48, Mode::Scroll, Mode::Split),
+            (30, 57, Mode::Split, Mode::Scroll),
+        ] {
+            layout_shortcut(session, key, time);
+            let image = |s: &Session| {
+                assert_eq!(
+                    s.workspace_scene().unwrap().layout(home).unwrap().mode(),
+                    to
+                );
+                // The tab occupies the first 320-wide column. Split restores
+                // both 320px squares centered vertically in their own slots.
+                if to == Mode::Split {
+                    gray(s, 160, 240, 73);
+                    gray(s, 480, 240, 185);
+                } else {
+                    gray(s, 160, 240, 185);
+                    assert!(pixel(s, 0, 480, 240)[0].abs_diff(185) > 1);
+                }
+            };
+            let rejected = wait(session, 0).await;
+            image(session);
+            confirmed(session, from);
+            assert!(session.fail(rejected));
+            confirmed(session, from);
+            let retry = wait(session, 0).await;
+            image(session);
+            confirmed(session, from);
+            assert!(session.flip(retry, session.state.started.elapsed(), retry.frame));
+            confirmed(session, to);
+            settle(session).await;
+            confirmed(session, to);
+        }
+    });
+}
+
+#[test]
+#[ignore = "requires isolated Lavapipe"]
+fn rejected_split_edits_keep_arrows_and_clicks_on_the_presented_fork() {
+    use wl_pointer::ButtonState::{Pressed, Released};
+
+    render_desktop(async |session| {
+        let mut tiles = columns(session).await;
+        let [a, b] = tiles.each_ref().map(|tile| tile.owner);
+        let edges = tiles.each_ref().map(|tile| tile.app.focus_edges);
+        let mut pointers = tiles.each_ref().map(Tile::pointer);
+        plain_tiles(session);
+        layout_shortcut(session, 48, 10);
+        settle(session).await;
+
+        let mut confirmed = |s: &mut Session, owner, changes: usize, clicked| {
+            assert_eq!(
+                s.displayed_workspace(b.output),
+                Some((b.placement.workspace, Mode::Split, false))
+            );
+            assert_eq!(s.workspace_keyboard(), Some((b.output, Some(owner))));
+            for ((tile, pointer), baseline) in tiles.iter_mut().zip(&mut pointers).zip(edges) {
+                assert_eq!(s.displayed_tab(tile.owner), None);
+                // The keyboard round trip reads the pointer queue on the
+                // same connection, including both edges of any click.
+                tile.focus(s, tile.owner == owner);
+                assert_eq!(tile.app.focus_edges, baseline + changes);
+                let mut buttons = Buttons::default();
+                pointer.dispatch_pending(&mut buttons).unwrap();
+                if clicked == Some(tile.owner) {
+                    assert_eq!(buttons.0, [Pressed, Released]);
+                } else {
+                    assert!(buttons.0.is_empty());
+                }
+            }
+        };
+        let edit = |s: &mut Session, modifier, time| {
+            for (i, code) in [125, modifier, 48, 48, modifier, 125]
+                .into_iter()
+                .enumerate()
+            {
+                s.input(TestInput::Key(code, i < 3, time + i as u32));
+            }
+        };
+        let rows = |s: &Session, divider| {
+            // Both samples stay inside even the 160px square centered on
+            // x=320. The precise boundary distinguishes half from thirds.
+            for x in [260, 360] {
+                gray(s, x, divider - 1, 73);
+                gray(s, x, divider, 185);
+            }
+        };
+        let click = |s: &mut Session, time| {
+            s.input(TestInput::Motion(380., 120., time));
+            s.input(TestInput::Button(0x110, true, time + 1));
+            s.input(TestInput::Button(0x110, false, time + 2));
+        };
+        confirmed(session, b, 0, None);
+        edit(session, 42, 20);
+        let rejected = wait(session, 0).await;
+        rows(session, 240);
+        gray(session, 380, 120, 73);
+        // Only the proposed rotation puts A above B and under this point.
+        // Neither an arrow nor a real client press may use that image yet.
+        layout_shortcut(session, 103, 30);
+        confirmed(session, b, 0, None);
+        click(session, 34);
+        confirmed(session, b, 0, Some(b));
+        assert!(session.fail(rejected));
+        confirmed(session, b, 0, None);
+        let retry = wait(session, 0).await;
+        rows(session, 240);
+        confirmed(session, b, 0, None);
+        assert!(session.flip(retry, session.state.started.elapsed(), retry.frame));
+        confirmed(session, b, 0, None);
+        click(session, 40);
+        confirmed(session, a, 1, Some(a));
+        layout_shortcut(session, 108, 44);
+        settle(session).await;
+        confirmed(session, b, 2, None);
+
+        // Growing B to two thirds moves this hit from A to B without
+        // changing the mode, the keyboard owner or either client buffer.
+        let hit = |s: &Session| s.state.workspace_target_at((320., 200.).into());
+        edit(session, 29, 50);
+        let rejected = wait(session, 0).await;
+        rows(session, 160);
+        assert_eq!(hit(session), Some(a));
+        confirmed(session, b, 2, None);
+        assert!(session.fail(rejected));
+        assert_eq!(hit(session), Some(a));
+        let retry = wait(session, 0).await;
+        rows(session, 160);
+        assert_eq!(hit(session), Some(a));
+        confirmed(session, b, 2, None);
+        assert!(session.flip(retry, session.state.started.elapsed(), retry.frame));
+        assert_eq!(hit(session), Some(b));
+        confirmed(session, b, 2, None);
+        layout_shortcut(session, 103, 60);
+        settle(session).await;
+        confirmed(session, a, 3, None);
+    });
+}
+
+#[test]
+#[ignore = "requires isolated Lavapipe"]
+fn split_arrows_wait_for_the_rotated_tiles_not_just_the_first_flip() {
+    render_desktop(async |session| {
+        let [mut first, mut second] = columns(session).await;
+        layout_shortcut(session, 48, 10);
+        settle(session).await;
+        session
+            .set_workspace_scene(SceneProfile {
+                timing: Timing::new(0, 200, 200, 0, 0).unwrap(),
+                style: Style {
+                    inactive_dim: 0,
+                    ..Style::default()
+                },
+            })
+            .unwrap();
+        settle(session).await;
+        for (i, code) in [125, 42, 48, 48, 42, 125].into_iter().enumerate() {
+            session.input(TestInput::Key(code, i < 3, 20 + i as u32));
+        }
+        let turn = wait(session, 0).await;
+        gray(session, 160, 240, 73);
+        gray(session, 480, 240, 185);
+        assert!(session.flip(turn, session.state.started.elapsed(), turn.frame));
+        assert_eq!(session.workspace_scene_active(0), Some(true));
+        layout_shortcut(session, 103, 30);
+        first.focus(session, false);
+        second.focus(session, true);
+        session.workspace_time(Duration::from_millis(200)).unwrap();
+        let done = wait(session, 0).await;
+        gray(session, 320, 120, 73);
+        gray(session, 320, 360, 185);
+        assert!(session.flip(done, session.state.started.elapsed(), done.frame));
+        layout_shortcut(session, 103, 34);
+        settle(session).await;
+        first.focus(session, true);
+        second.focus(session, false);
+    });
+}
+
+#[test]
+#[ignore = "requires isolated Lavapipe"]
+fn split_insertion_follows_the_visible_survivor_after_close() {
+    render_desktop(async |session| {
+        let [mut first, mut second] = columns(session).await;
+        layout_shortcut(session, 48, 10);
+        settle(session).await;
+        let mut third = Tile::map(session, 220).await;
+        third.focus(session, true);
+        for (time, x, y) in [(20, 160., 240.), (25, 480., 120.)] {
+            session.input(TestInput::Motion(x, y, time));
+            session.input(TestInput::Button(0x110, true, time + 1));
+            session.input(TestInput::Button(0x110, false, time + 2));
+            settle(session).await;
+        }
+        second.focus(session, true);
+        second.app.toplevel.take().unwrap().destroy();
+        second.conn.flush().unwrap();
+        settle(session).await;
+        first.focus(session, true);
+        third.focus(session, false);
+        let mut fourth = Tile::map(session, 155).await;
+        fourth.focus(session, true);
+        let at = |x, y| session.state.workspace_target_at((x, y).into());
+        assert_eq!(at(160., 120.), Some(first.owner));
+        assert_eq!(at(160., 360.), Some(fourth.owner));
+        assert_eq!(at(480., 240.), Some(third.owner));
+    });
+}
+
+#[test]
+#[ignore = "requires isolated Lavapipe"]
+fn split_insertion_follows_the_confirmed_owner_after_minimize() {
+    render_desktop(async |session| {
+        let [mut first, mut second] = columns(session).await;
+        for (time, key) in [(10, 48), (14, 35)] {
+            layout_shortcut(session, key, time);
+            settle(session).await;
+        }
+        second.focus(session, false);
+        first.focus(session, true);
+        let mut third = Tile::map(session, 220).await;
+        first.focus(session, false);
+        third.focus(session, true);
+        let at = |x, y| session.state.workspace_target_at((x, y).into());
+        assert_eq!(at(320., 120.), Some(first.owner));
+        assert_eq!(at(320., 360.), Some(third.owner));
+        layout_shortcut(session, 103, 18);
+        settle(session).await;
+        third.focus(session, false);
+        first.focus(session, true);
+    });
 }
 
 #[test]
@@ -760,22 +1075,7 @@ fn rejected_tab_entry_cannot_reuse_a_split_or_strand_a_closing_destination() {
 fn rejected_tab_frames_cannot_publish_selection_or_focus() {
     render_desktop(async |session| {
         let [mut first, mut second] = columns(session).await;
-        // Measure client pixels right up to the shared edge. The adjacent
-        // window's shadow normally darkens the last few pixels of a row.
-        session
-            .set_workspace_scene(SceneProfile {
-                timing: Timing::REDUCED,
-                style: Style {
-                    radius: 0,
-                    ring: 0,
-                    shadow: 0,
-                    shadow_alpha: 0,
-                    preview_dim: 0,
-                    inactive_dim: 0,
-                    ..Style::default()
-                },
-            })
-            .unwrap();
+        plain_tiles(session);
         let owners = [first.owner, second.owner];
         let tabs = |s: &Session| owners.map(|owner| s.displayed_tab(owner));
         let column = |s: &Session, top, bottom| {

@@ -575,6 +575,9 @@ fn desktop_chords_own_one_pair_but_not_f12_or_inhibited_input() {
     }
     for (code, shift, ctrl, action) in [
         (47, false, false, Action::ToggleVertical),
+        (48, false, false, Action::ToggleSplit),
+        (48, true, false, Action::RotateSplit),
+        (48, false, true, Action::CycleSplit),
         (26, false, false, Action::StackLeft),
         (27, false, false, Action::Unstack),
         (15, false, false, Action::ToggleTabs),
@@ -611,6 +614,9 @@ fn column_keys_are_physical_but_symbolic_aliases_follow_the_active_group() {
     let mut bindings = Profile::desktop().bindings.unwrap();
     let chords = [
         (47, "v", false, false, Action::ToggleVertical),
+        (48, "b", false, false, Action::ToggleSplit),
+        (48, "b", true, false, Action::RotateSplit),
+        (48, "b", false, true, Action::CycleSplit),
         (26, "bracketleft", false, false, Action::StackLeft),
         (27, "bracketright", false, false, Action::Unstack),
         (15, "Tab", false, false, Action::ToggleTabs),
@@ -667,6 +673,9 @@ fn desktop_actions_only_fire_on_a_fresh_press_after_cooldown() {
         Action::ToggleVertical,
         Action::ToggleGrid,
         Action::ToggleMonocle,
+        Action::ToggleSplit,
+        Action::RotateSplit,
+        Action::CycleSplit,
         Action::TogglePresentation,
         Action::Screenshot,
         Action::ScreenshotOutput,

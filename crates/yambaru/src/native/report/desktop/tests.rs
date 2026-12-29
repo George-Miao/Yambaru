@@ -3,6 +3,7 @@ use std::fs::Permissions;
 use std::os::unix::fs::PermissionsExt;
 use std::process::Command;
 
+use compio::time::sleep_until;
 use yambaru_core::Subscription;
 use yambaru_ipc::Server;
 
@@ -105,6 +106,12 @@ fn published_inventory() {
         assert_eq!(pending.outputs[i].workspaces[0].layout, Layout::Monocle);
         assert_eq!(pending.outputs[i].displayed, Some(shown));
 
+        session.workspace_layout(workspace, Mode::Split).unwrap();
+        update(&handle, Some(&session));
+        let pending = handle.desktop().unwrap();
+        assert_eq!(pending.outputs[i].workspaces[0].layout, Layout::Split);
+        assert_eq!(pending.outputs[i].displayed, Some(shown));
+
         let long = "x".repeat(desktop::MAX_NAME + 1);
         session
             .workspace_subscribe(workspace, &long, Subscription::Temporary)
@@ -118,6 +125,19 @@ fn published_inventory() {
         assert_eq!(handle.desktop().as_deref(), Some(&State::default()));
         update(&handle, Some(&session));
         assert_eq!(handle.desktop().as_deref(), Some(pending.as_ref()));
+
+        // A second dispatch in the same refresh interval need not paint.
+        sleep_until(session.deadline().expect("pending layout frame")).await;
+        session.dispatch().unwrap();
+        update(&handle, Some(&session));
+        let accepted = handle.desktop().unwrap();
+        assert_eq!(
+            accepted.outputs[i].displayed,
+            Some(View {
+                layout: Layout::Split,
+                ..shown
+            })
+        );
     });
     let runtime = std::path::PathBuf::from(env::var_os("XDG_RUNTIME_DIR").unwrap());
     std::fs::write(runtime.join("complete"), []).unwrap();

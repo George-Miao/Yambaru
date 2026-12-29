@@ -521,15 +521,16 @@ def column_roundtrip(pair, keyboard, head, epoch, owner):
     row, tall, short = height // 2, height * 2 // 3, height // 3
     cycle_height = (e.KEY_LEFTSHIFT, e.KEY_R)
 
-    def step(codes, tile_width, height_a, height_b, *, layout="scroll", focused="B"):
+    def step(codes, tile_width, height_a, height_b, *, width_b=None, layout="scroll", focused="B"):
         nonlocal head
         pair.events.clear()
         chord(keyboard, *codes)
+        widths = {"A": tile_width, "B": tile_width if width_b is None else width_b}
         heights = {"A": height_a, "B": height_b}
         visible = [client for client, size in heights.items() if size is not None]
-        switching = codes[-1] in (e.KEY_UP, e.KEY_DOWN)
+        switching = codes[-1] in (e.KEY_LEFT, e.KEY_RIGHT, e.KEY_UP, e.KEY_DOWN)
         if switching and len(visible) == 2:
-            # Moving focus between visible bands need not resize either app.
+            # Moving focus between visible tiles need not resize either app.
             # Request a callback on A only after the new owner gets focus.
             pair.wait("keyboard_enter", client=focused)
             pair.send("frame")
@@ -558,7 +559,7 @@ def column_roundtrip(pair, keyboard, head, epoch, owner):
             pair.wait("key", client=focused, key=e.KEY_A, pressed=down)
         pair.sync()
         for client, commit in window_frames(pair, False, False, *visible, closing=True).items():
-            size = (tile_width, heights[client])
+            size = (widths[client], heights[client])
             assert (commit["width"], commit["height"]) == size, (codes, commit)
         if switching:
             pair.one("keyboard_enter", focused)
@@ -581,6 +582,27 @@ def column_roundtrip(pair, keyboard, head, epoch, owner):
     step((e.KEY_DOWN,), width, row, row, layout="vertical")
     step((e.KEY_LEFTBRACE,), half, row, row, layout="vertical")
     step((e.KEY_R,), half, tall, tall, layout="vertical")
+
+    # Enter from a resized band so even the initial equal split resizes both apps.
+    toggle = (e.KEY_B,)
+    rotate = (e.KEY_LEFTSHIFT, e.KEY_B)
+    cycle = (e.KEY_LEFTCTRL, e.KEY_B)
+    step(toggle, half, height, height, width_b=width - half, layout="split")
+    step(rotate, width, row, height - row, layout="split")
+    step(cycle, width, short, height - short, layout="split")
+    step(cycle, width, tall, height - tall, layout="split")
+    step(cycle, width, row, height - row, layout="split")
+    step((e.KEY_UP,), width, row, height - row, layout="split", focused="A")
+    step(cycle, width, tall, height - tall, layout="split", focused="A")
+
+    # Rotation keeps A's larger share. The trailing client takes the odd pixel.
+    step(rotate, wide, height, height, width_b=width - wide, layout="split", focused="A")
+    step((e.KEY_RIGHT,), wide, height, height, width_b=width - wide, layout="split")
+    step(toggle, half, tall, tall, layout="vertical")
+    step(toggle, wide, height, height, width_b=width - wide, layout="split")
+    step((e.KEY_SPACE,), half, tall, tall, layout="vertical")
+    print("desktop: recursive splits rotated, cycled both sides, changed focus and restored the band and homes")
+
     step((e.KEY_V,), wide, height - tall, tall)
     print("desktop: vertical bands changed focus, grouped and resized, then restored the horizontal split and homes")
 

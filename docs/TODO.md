@@ -4,7 +4,7 @@ Use the [delivery map](#delivery-map) to find a stage. Each checklist has expand
 
 See [AGENTS.md](../AGENTS.md) for ownership and review, and the README for the [target demo](../README.md#target-demo), [runtime contracts](../README.md#architecture) and [test fixtures](../README.md#test-pipeline).
 
-**In progress: S08.1.** Add recursive splits with editable orientation and ratio, divider grips and drop previews. Gate B remains open for physical qualification.
+**In progress: S08.3.** Add stable keyboard jump labels to the overview. Verify both renderers, confirmed selection, keyboard and input-method isolation, and installed navigation. Gate B remains open for physical qualification.
 
 ## Delivery map
 
@@ -422,7 +422,7 @@ The picker waits for its prompt to appear and keeps input away from apps until t
 
 **Extended layouts and workflows** | Needs gate B, parallel with S09 | Policy, Session
 
-- [ ] **S08.1** Add strips, tabs, grids, monocle, recursive splits and height presets with stable restoration.
+- [x] **S08.1** Add strips, tabs, grids, monocle, recursive splits and height presets with stable restoration.
 - [x] **S08.2** Add simulated fullscreen, minimize, sticky and always-on-top states and scratchpads with failed-launch recovery.
 - [ ] **S08.3** Add jump labels, scoped switching, hot corners, shortcut help, accessibility, modes, touch and pickers.
 - [ ] **Exit** Round-trip layouts under client churn. Exercise launch failures, rapid toggles, keyboard access and privacy changes during transitions.
@@ -454,7 +454,9 @@ The picker waits for its prompt to appear and keeps input away from apps until t
 
 **S08.1** [Tabbed columns](../README.md#desktop-quickstart) show one member at a time and restore the previous row sizes. Headless clients checked hidden callbacks, hit testing and closing the selected window. With Vulkan, a rejected frame could not use the old split to transfer focus or publish a [new tab position](../README.md#desktop-status-and-waybar). Closing either side of an in-flight switch restored keyboard input on the surviving tab. `yambaru-desktop-vm` checked both clients' typing, focus and restored split frames. The installed profile, shell and lock checks passed.
 
-**S08.1** [Super+V](../README.md#desktop-quickstart) scrolls bands vertically and splits them left to right. Checks covered independent saved tabs, sizes and pan, constrained arrow focus, mixed-output drags, overview arrows and [four-finger navigation](../README.md#workspace-lab-controls). Held and rejected Vulkan frames covered axis reversal, closing the outgoing tile and insertion after the confirmed owner. `yambaru-desktop-vm` checked focus, grouping, resizing and restoration against both clients' presented frames. The installed profile, shell, lock and navigation checks passed. Recursive splits remain open.
+**S08.1** [Super+V](../README.md#desktop-quickstart) scrolls bands vertically and splits them left to right. Checks covered independent saved tabs, sizes and pan, constrained arrow focus, mixed-output drags, overview arrows and [four-finger navigation](../README.md#workspace-lab-controls). Held and rejected Vulkan frames covered axis reversal, closing the outgoing tile and insertion after the confirmed owner. `yambaru-desktop-vm` checked focus, grouping, resizing and restoration against both clients' presented frames. The installed profile, shell, lock and navigation checks passed.
+
+**S08.1** [Super+B](../README.md#desktop-quickstart) tiles the workspace in recursive splits. Checks covered nested drops, constrained dividers, stationary grabs, one-pixel clips, hidden branches and tab restoration. Vulkan tests checked clicks and arrows during rejected and animated rotations, plus insertion after a close or minimize. `yambaru-desktop-vm` rotated and resized both sides, moved focus and restored the previous band and homes. The installed profile, shell, lock and navigation checks passed.
 
 **S08.2** [Super+H and Super+Shift+H](../README.md#desktop-quickstart) minimize a family across all shared views and restore the latest eligible window on the keyboard workspace. Client checks covered focusless restore, fullscreen, dialogs, shared displays, denied background requests, grabs and a profile without a restore chord. A rejected Vulkan frame did not return the keyboard to the window. `yam desktop` and Waybar distinguish minimized and offscreen windows.
 
