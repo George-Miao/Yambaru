@@ -573,10 +573,12 @@ fn desktop_chords_own_one_pair_but_not_f12_or_inhibited_input() {
     ] {
         check(gate, code, ModifiersState { shift, ..logo }, expected);
     }
-    for (shift, ctrl, action) in [
-        (true, false, Action::Stash),
-        (false, false, Action::ToggleScratchpad),
-        (false, true, Action::CycleScratchpad),
+    for (code, shift, ctrl, action) in [
+        (26, false, false, Action::StackLeft),
+        (27, false, false, Action::Unstack),
+        (12, true, false, Action::Stash),
+        (12, false, false, Action::ToggleScratchpad),
+        (12, false, true, Action::CycleScratchpad),
     ] {
         let mods = ModifiersState {
             shift,
@@ -593,7 +595,44 @@ fn desktop_chords_own_one_pair_but_not_f12_or_inhibited_input() {
             (Gate::Locker, Route::Forward),
             (Gate::Block, Route::Consume),
         ] {
-            check(gate, 12, mods, expected);
+            check(gate, code, mods, expected);
+        }
+    }
+}
+
+#[test]
+fn column_keys_are_physical_but_symbolic_aliases_follow_the_active_group() {
+    let mut bindings = Profile::desktop().bindings.unwrap();
+    for (symbol, action) in [
+        ("bracketleft", Action::StackLeft),
+        ("bracketright", Action::Unstack),
+    ] {
+        bindings.push(Binding {
+            action,
+            ..shortcut(Key::Symbol(symbol.into()), Trigger::Press)
+        });
+    }
+    let mut keys = keys(profile(bindings));
+    let now = Instant::now();
+    for (code, action) in [(26, Action::StackLeft), (27, Action::Unstack)] {
+        for (group, logo, fire) in [
+            (0, true, true),
+            (1, true, true),
+            (0, false, true),
+            (1, false, false),
+        ] {
+            let mut mods = ModifiersState {
+                logo,
+                ..Default::default()
+            };
+            mods.serialized.layout_effective = group;
+            let (down, up) = if fire {
+                (Route::Fire(action.clone()), Route::Consume)
+            } else {
+                (Route::Forward, Route::Forward)
+            };
+            assert_eq!(keys.press(1, code, DESKTOP, mods, None, now), down);
+            assert_eq!(keys.release(1, code, false, DESKTOP, now), up);
         }
     }
 }
@@ -609,6 +648,8 @@ fn desktop_actions_only_fire_on_a_fresh_press_after_cooldown() {
         Action::ScreenshotWindow,
         Action::MoveToPreviousWorkspace,
         Action::MoveToNextWorkspace,
+        Action::StackLeft,
+        Action::Unstack,
         Action::ToggleFloating,
         Action::ToggleAlwaysOnTop,
         Action::ToggleSticky,

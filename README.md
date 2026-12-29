@@ -54,6 +54,11 @@ exact command and tty, then `kill -TERM PID` with its numeric process ID.
 - **Super + Space** switches between scrolling columns and master-stack.
   **Super + arrow** focuses a neighbor. **Super + O** opens the overview.
   See [workspace controls](#workspace-lab-controls) for drag and resize.
+- In scrolling columns, **Super + [** (`stack-left`) moves the focused
+  tile to the bottom of the previous column. **Super + ]** (`unstack`)
+  separates it into a new column on the right at its own saved width.
+  Both follow the tile without moving its home or any shared copies.
+  Hidden rows, floating windows and apps still starting up are skipped.
 - **Super + G** (`toggle-grid`) arranges the current workspace in a grid.
   Windows fill each column from top to bottom. Portrait displays favor
   taller columns. Drop on the top or bottom half of a tile to place a
@@ -170,7 +175,7 @@ action = "move-to-next-workspace"
 With [Home Manager](#optional-wayland-login), set
 `wayland.windowManager.yambaru.settings.keyboard.extra_bindings` to a list
 of the same entries. Only the desktop accepts `extra_bindings`, even an
-empty list. The move actions, `toggle-grid`, `toggle-monocle`,
+empty list. The move actions, `stack-left`, `unstack`, `toggle-grid`, `toggle-monocle`,
 `toggle-floating`, `toggle-always-on-top`, `toggle-sticky`, `toggle-maximized`, `toggle-fullscreen`,
 `toggle-simulated-fullscreen`, `minimize`, `restore-minimized`, `stash`,
 `toggle-scratchpad` and `cycle-scratchpad` are also desktop-only.

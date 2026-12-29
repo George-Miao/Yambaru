@@ -51,6 +51,11 @@ impl Client {
         }
     }
 
+    pub(super) fn mapped_root(&self) -> bool {
+        self.surface()
+            .is_some_and(|surface| surface.committed().is_some())
+    }
+
     pub(super) fn committed_size(&self) -> Size {
         match &self.role {
             Role::Attached(_, history) => history.committed(),

@@ -93,6 +93,35 @@ fn split_expel_and_fit_recover_each_members_preset() {
 }
 
 #[test]
+fn unstack_after_pan_shows_both_columns_when_their_resolved_widths_fit() {
+    let output = rect(0, 0, 800, 400);
+    for width in [400, 690, 800] {
+        let mut state = layout(&[A, B, C, D]);
+        state.center = Center::Never;
+        state.gaps.inner = 10;
+        state.placement_mut(A).unwrap().limits =
+            Limits::new(Size::new(1, 1).unwrap(), Size::new(100, 400).unwrap()).unwrap();
+        state.set_width(B, logical(width));
+        state.place(B, at(A, Direction::Down));
+        state.focus(B);
+        state.pan(200);
+        let before = state.solve(output).unwrap();
+        assert_eq!(slot(&before, B).rect.origin.x, -200);
+
+        assert!(state.edit_column(B, ColumnEdit::Unstack, |_| true));
+        let plan = state.solve(output).unwrap();
+        if width == 800 {
+            assert_eq!(slot(&plan, B).clip, Some(output));
+            assert_eq!(slot(&plan, A).clip, None);
+        } else {
+            assert_eq!(slot(&plan, A).clip, Some(rect(0, 0, 100, 400)));
+            assert_eq!(slot(&plan, B).clip, Some(rect(110, 0, width, 400)));
+        }
+        assert_eq!(state.solve(output).unwrap(), plan);
+    }
+}
+
+#[test]
 fn switching_keeps_orders_groups_and_anchor_by_surviving_identity() {
     let mut state = layout(&[A, B, C]);
     let output = rect(0, 0, 500, 600);

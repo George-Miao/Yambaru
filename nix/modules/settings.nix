@@ -176,6 +176,8 @@ let
         "toggle-layout"
         "toggle-grid"
         "toggle-monocle"
+        "stack-left"
+        "unstack"
         "toggle-presentation"
         "toggle-floating"
         "toggle-always-on-top"
@@ -300,6 +302,8 @@ let
       || !(lib.elem b.action [
         "toggle-grid"
         "toggle-monocle"
+        "stack-left"
+        "unstack"
         "toggle-presentation"
         "toggle-floating"
         "toggle-always-on-top"

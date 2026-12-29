@@ -16,6 +16,7 @@ use crate::{BLUE, BTN_LEFT, head, isolated, reset, server, status};
 mod expansion;
 mod floating;
 mod grid;
+mod grouping;
 mod minimize;
 mod monocle;
 mod pin;

@@ -404,6 +404,22 @@ let
     action = "toggle-monocle";
     cooldown_ms = 125;
   };
+  stackLeft = {
+    code = 26;
+    modifiers = superCtrl;
+    action = "stack-left";
+    cooldown_ms = 150;
+  };
+  unstack = {
+    symbol = "bracketright";
+    modifiers = superCtrl;
+    action = "unstack";
+    trigger = "press";
+  };
+  leftCode = extraKey stackLeft.action { code = 26; };
+  leftSymbol = extraKey stackLeft.action { symbol = "bracketleft"; };
+  rightCode = extraKey unstack.action { code = 27; };
+  rightSymbol = extraKey unstack.action { symbol = "bracketright"; };
   superG = [
     {
       code = 34;
@@ -519,6 +535,8 @@ let
     sticky
     grid
     monocle
+    stackLeft
+    unstack
     minimize
     restore
     stash
@@ -942,16 +960,26 @@ in
         trigger:
         rejected { keyboard.extra_bindings = [ (minimize // { inherit trigger; }) ]; }
         && rejected { keyboard.bindings = [ (restore // { inherit trigger; }) ]; }
-        && rejected { keyboard.bindings = [ (grid // { inherit trigger; }) ]; }
-        && rejected { keyboard.extra_bindings = [ (grid // { inherit trigger; }) ]; }
-        && rejected { keyboard.bindings = [ (monocle // { inherit trigger; }) ]; }
-        && rejected { keyboard.extra_bindings = [ (monocle // { inherit trigger; }) ]; }
-        && rejected { keyboard.bindings = [ (simulated // { inherit trigger; }) ]; }
-        && rejected { keyboard.extra_bindings = [ (simulated // { inherit trigger; }) ]; }
-        && rejected { keyboard.bindings = [ (alwaysOnTop // { inherit trigger; }) ]; }
-        && rejected { keyboard.extra_bindings = [ (alwaysOnTop // { inherit trigger; }) ]; }
-        && rejected { keyboard.bindings = [ (sticky // { inherit trigger; }) ]; }
-        && rejected { keyboard.extra_bindings = [ (sticky // { inherit trigger; }) ]; }
+        &&
+          lib.all
+            (
+              binding:
+              let
+                invalid = binding // {
+                  inherit trigger;
+                };
+              in
+              rejected { keyboard.bindings = [ invalid ]; } && rejected { keyboard.extra_bindings = [ invalid ]; }
+            )
+            [
+              grid
+              monocle
+              stackLeft
+              unstack
+              simulated
+              alwaysOnTop
+              sticky
+            ]
         && lib.all (
           binding:
           let
@@ -1074,6 +1102,8 @@ in
           {"code": 20, "modifiers": ["super", "ctrl", "shift"], "action": "toggle-sticky", "cooldown_ms": 200},
           {"code": 34, "modifiers": ["super", "ctrl"], "action": "toggle-grid", "cooldown_ms": 100},
           {"code": 50, "modifiers": ["super", "ctrl"], "action": "toggle-monocle", "cooldown_ms": 125},
+          {"code": 26, "modifiers": ["super", "ctrl"], "action": "stack-left", "cooldown_ms": 150},
+          {"symbol": "bracketright", "modifiers": ["super", "ctrl"], "action": "unstack", "trigger": "press"},
           {"code": 49, "modifiers": ["super", "ctrl"], "action": "minimize", "cooldown_ms": 150},
           {"code": 49, "modifiers": ["super", "ctrl", "shift"], "action": "restore-minimized", "trigger": "press", "cooldown_ms": 200},
           {"code": 13, "modifiers": ["super", "shift"], "action": "stash", "cooldown_ms": 200},
@@ -1196,6 +1226,10 @@ in
           ("${topCode alwaysOnTop.modifiers}", "${topCode [ "super" ]}"),
           ("${stickySymbol sticky.modifiers}", "${stickySymbol superShift}"),
           ("${stickyCode sticky.modifiers}", "${stickyCode superShift}"),
+          ("${leftCode superCtrl}", "${leftCode [ "super" ]}"),
+          ("${leftSymbol superCtrl}", "${leftSymbol [ "super" ]}"),
+          ("${rightCode superCtrl}", "${rightCode [ "super" ]}"),
+          ("${rightSymbol superCtrl}", "${rightSymbol [ "super" ]}"),
           ("${minusCode [ "alt" ]}", "${minusCode [ "super" ]}", "${minusCode superShift}", "${minusCode superCtrl}"),
           ("${minusSymbol [ "alt" ]}", "${minusSymbol [ "super" ]}", "${minusSymbol superShift}", "${minusSymbol superCtrl}"),
           ("${commaKey fullscreen "gb"}", "${commaKey fullscreen "fr"}"),

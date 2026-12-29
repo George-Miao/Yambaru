@@ -2,6 +2,7 @@
 //! every order; suppression changes `visible` without removing a placement.
 //! Solving never changes membership, remembered sizes or the inactive orders.
 
+mod column;
 mod plan;
 mod resize;
 mod solve;
@@ -9,6 +10,7 @@ mod solve;
 use std::collections::BTreeMap;
 use std::num::{NonZeroU32, NonZeroUsize};
 
+pub use column::ColumnEdit;
 pub use plan::{Direction, Layer, Plan, Slot, Target};
 pub use resize::Resize;
 pub use solve::CoordinateOverflow;
@@ -190,6 +192,13 @@ struct Column {
     preset: Preset,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct Reveal {
+    window: WindowId,
+    // After unstacking, show the old group too if both columns fit.
+    left: Option<WindowId>,
+}
+
 #[derive(Debug, Default)]
 struct Strip {
     columns: Vec<Column>,
@@ -207,8 +216,8 @@ struct Strip {
     /// Manual sizing may pin the opposite edge beyond ordinary centering.
     pinned: bool,
 
-    /// Queued drop visibility; consumed only by a successful strip solve.
-    reveal: Option<WindowId>,
+    /// Consume an edit's visibility request only on a successful solve.
+    reveal: Option<Reveal>,
 }
 
 impl Strip {
@@ -218,6 +227,11 @@ impl Strip {
         } else {
             Some(self.pan.unwrap_or(0).saturating_add(delta.into()))
         }
+    }
+
+    fn expose(&mut self, window: WindowId, left: Option<WindowId>, delta: i32) {
+        self.pan = Some(self.panned(delta).unwrap_or_default());
+        self.reveal = Some(Reveal { window, left });
     }
 
     fn column(&self, id: WindowId) -> Option<usize> {
@@ -457,8 +471,12 @@ impl Layout {
             self.strip.offset = 0;
             self.strip.pinned = false;
         }
-        if self.strip.reveal == Some(id) {
-            self.strip.reveal = None;
+        if let Some(reveal) = &mut self.strip.reveal {
+            if reveal.window == id {
+                self.strip.reveal = None;
+            } else if reveal.left == Some(id) {
+                reveal.left = None;
+            }
         }
         if self.raised == Some(id) {
             self.raised = None;
@@ -666,10 +684,7 @@ impl Layout {
             return;
         }
         match self.mode {
-            Mode::Scroll => {
-                self.strip.pan = Some(self.strip.panned(delta).unwrap_or_default());
-                self.strip.reveal = Some(window);
-            }
+            Mode::Scroll => self.strip.expose(window, None, delta),
             Mode::Monocle => self.monocle.focus = Some(window),
             Mode::Master | Mode::Grid => {}
         }

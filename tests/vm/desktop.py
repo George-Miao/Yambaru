@@ -465,27 +465,70 @@ action = "next-workspace"
     return epoch, moved
 
 
-def window_frame(pair, maximized, fullscreen, client="B"):
+def window_frames(pair, maximized, fullscreen, *clients):
     # A newer ack can supersede a buffer before its callback. Drain both
     # clients after the matching frame and follow any replacement through
     # that barrier, even when only the XDG state changed.
     deadline = monotonic() + 8
-    commit = completed = None
+    commits = {}
+    completed = set()
+    syncing = False
     while monotonic() < deadline:
         event = pair.read(deadline)
         if event["event"] == "synced":
-            if commit and completed == commit["id"]:
-                return commit
-            completed = None
-        elif event["client"] == client:
-            if event["event"] == "commit":
-                commit = event
-            elif (event["event"] == "frame" and commit and event["id"] == commit["id"]
-                  and (commit["maximized"], commit["fullscreen"]) == (maximized, fullscreen)):
-                if completed is None:
+            if len(completed) == len(clients):
+                return commits
+            syncing = False
+            continue
+        client = event["client"]
+        if client not in clients:
+            continue
+        if event["event"] == "commit":
+            commits[client] = event
+            completed.discard(client)
+        elif event["event"] == "frame" and client in commits:
+            commit = commits[client]
+            if (event["id"] == commit["id"] and
+                    (commit["maximized"], commit["fullscreen"]) == (maximized, fullscreen)):
+                completed.add(client)
+                if not syncing and len(completed) == len(clients):
                     pair.send("sync")
-                completed = event["id"]
+                    syncing = True
     raise TimeoutError("desktop window state frame")
+
+
+def window_frame(pair, maximized, fullscreen, client="B"):
+    return window_frames(pair, maximized, fullscreen, client)[client]
+
+
+def column_roundtrip(pair, keyboard, head, epoch, owner):
+    _, _, spaces, _ = inventory(head)
+    home, = [w for w in spaces if w["placements"]]
+    peer, = [p["window"] for p in home["placements"] if p["window"] != owner]
+    width, height = head["width"] // 2, head["height"]
+    for code, rows in ((e.KEY_LEFTBRACE, 2), (e.KEY_RIGHTBRACE, 1)):
+        pair.events.clear()
+        chord(keyboard, code)
+        commits = window_frames(pair, False, False, "A", "B")
+        for commit in commits.values():
+            assert (commit["width"], commit["height"]) == (width, height // rows), commit
+        shown = idle_head(head["presented_frame"], focused=True)
+        assert shown["generation"] == head["generation"] and shown["workspace"] == head["workspace"]
+        current, _, spaces, controller = inventory(shown)
+        assert current == epoch and controller == owner
+        active, = [w for w in spaces if w["placements"]]
+        assert active["key"] == home["key"] and active["layout"] == "scroll"
+        assert all(p["home"] and p["displayed"] for p in active["placements"])
+        assert [p["window"] for p in active["placements"] if not p["focused"]] == [peer]
+        for down in (True, False):
+            key(keyboard, e.KEY_A, down)
+            pair.wait("key", client="B", key=e.KEY_A, pressed=down)
+        pair.sync()
+        assert not pair.all("keyboard_leave")
+        assert not any(ev["key"] == code for ev in pair.all("key"))
+        head = shown
+    print("desktop: stacked and separated both tiles without moving focus or home")
+    return head
 
 
 def cycle_monocle(pair, keyboard, head, epoch, owner, peer):
@@ -518,7 +561,7 @@ def cycle_monocle(pair, keyboard, head, epoch, owner, peer):
 def window_states(pair, keyboard, epoch, owner):
     pair.send("commits")
     pair.wait("synced")
-    head = idle_head(None, focused=True)
+    head = column_roundtrip(pair, keyboard, idle_head(None, focused=True), epoch, owner)
     previous = None
     toggle_float = (e.KEY_LEFTSHIFT, e.KEY_SPACE)
     simulate = (e.KEY_LEFTSHIFT, e.KEY_F)

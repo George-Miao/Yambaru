@@ -8,6 +8,9 @@ use yambaru_core::presented::{Hit, Surface};
 use yambaru_core::scene::{Client, Neighbor, Output, Reveal, Scene, ScratchChange};
 use yambaru_core::{OutputId, Placement, SavedOutput, Subscription, WindowId, WorkspaceId};
 
+#[path = "focus/columns.rs"]
+mod columns;
+
 fn head(output: OutputId) -> Output {
     let dock = output.slot() != 0;
     Output {

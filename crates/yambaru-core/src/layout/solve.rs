@@ -310,10 +310,20 @@ impl Grid {
                 return Err(CoordinateOverflow);
             }
             let mut offset = prior.saturating_add(delta).clamp(start, end);
-            if let Some(band) = strip.reveal.and_then(|id| self.band(id)) {
+            if let Some(request) = strip.reveal
+                && let Some(band) = self.band(request.window)
+            {
                 let flush = band.x + i64::from(band.width) - width;
+                // Compare the actual edges after constraints and gaps. If
+                // both won't fit, give the edited window the whole view.
+                let leading = request
+                    .left
+                    .and_then(|id| self.band(id))
+                    .map(|left| left.x)
+                    .filter(|x| (flush..=band.x).contains(x))
+                    .unwrap_or(band.x);
                 offset = offset
-                    .clamp(flush.min(band.x), flush.max(band.x))
+                    .clamp(flush.min(leading), flush.max(leading))
                     .clamp(start, end);
             }
             let anchor = self

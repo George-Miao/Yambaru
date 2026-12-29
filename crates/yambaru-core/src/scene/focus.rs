@@ -4,7 +4,7 @@ use std::sync::Arc;
 use super::{Client, Output, Scene};
 use crate::control::{Lifetime, Role, Target};
 use crate::geometry::{Point, Rect, Size};
-use crate::layout::{CoordinateOverflow, Direction};
+use crate::layout::{ColumnEdit, CoordinateOverflow, Direction};
 use crate::{Placement, WindowId, WorkspaceId};
 
 /// `Visible` can go straight to the ordinary keyboard-transfer path. A
@@ -239,6 +239,30 @@ impl Scene {
             .expect("restored member is not hidden");
         self.control.command();
         Some(placement)
+    }
+
+    /// Change only the controlling placement. Neighbors need a live
+    /// buffer, not a visible clip: the strip follows the edited member.
+    pub fn edit_column(
+        &mut self,
+        from: Lifetime,
+        edit: ColumnEdit,
+        mapped: impl FnMut(WindowId) -> bool,
+    ) -> bool {
+        if self.control.grab().is_some() || !self.anchored(from) {
+            return false;
+        }
+        let p = from.target().placement;
+        if !self
+            .layout_mut(p.workspace)
+            .expect("live owner")
+            .edit_column(p.window, edit, mapped)
+        {
+            return false;
+        }
+        self.desktop.focus(p).expect("unchanged membership");
+        self.control.command();
+        true
     }
 
     /// Relocate the presented keyboard owner's home on its controlling head.

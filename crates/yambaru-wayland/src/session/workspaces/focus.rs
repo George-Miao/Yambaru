@@ -414,9 +414,7 @@ impl State {
             return;
         };
         let next = lab.scene.neighbor(from, direction, *head, |id| {
-            lab.clients[&lab.members[&id]]
-                .surface()
-                .is_some_and(|surface| surface.committed().is_some())
+            lab.clients[&lab.members[&id]].mapped_root()
         });
         match next {
             Ok(Some(Neighbor::Visible(target))) => {

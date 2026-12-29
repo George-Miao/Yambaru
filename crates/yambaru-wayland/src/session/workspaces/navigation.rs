@@ -5,7 +5,7 @@ use smithay::backend::input::AxisSource;
 use smithay::input::pointer::AxisFrame;
 use yambaru_core::control::{Lifetime, Role, Target};
 use yambaru_core::drag::Kind as Drag;
-use yambaru_core::layout::{Direction, Expansion, Mode};
+use yambaru_core::layout::{ColumnEdit, Direction, Expansion, Mode};
 use yambaru_core::navigation::{Action, Kind, Preview};
 use yambaru_core::scene::ScratchChange;
 use yambaru_core::{OutputId, Placement, WorkspaceId};
@@ -545,6 +545,18 @@ impl State {
         self.navigation_changed();
     }
 
+    fn edit_column(&mut self, edit: ColumnEdit) {
+        let Some(from) = self.shortcut_source() else {
+            return;
+        };
+        let lab = self.workspaces.as_deref_mut().unwrap();
+        if lab.scene.edit_column(from, edit, |id| {
+            lab.clients[&lab.members[&id]].mapped_root()
+        }) {
+            self.navigation_changed();
+        }
+    }
+
     fn toggle_layer(&mut self, shortcut: Shortcut) {
         let Some(from) = self.shortcut_source() else {
             return;
@@ -724,6 +736,8 @@ impl State {
             action @ (Shortcut::ToggleScratchpad
             | Shortcut::CycleScratchpad
             | Shortcut::Scratchpad { .. }) => self.toggle_scratchpad(action),
+            Shortcut::StackLeft => self.edit_column(ColumnEdit::StackLeft),
+            Shortcut::Unstack => self.edit_column(ColumnEdit::Unstack),
             Shortcut::ToggleMaximized => self.toggle_expansion(Expansion::Maximized),
             Shortcut::ToggleFullscreen => self.toggle_expansion(Expansion::Fullscreen),
             Shortcut::ToggleSimulatedFullscreen => self.toggle_simulated_fullscreen(),

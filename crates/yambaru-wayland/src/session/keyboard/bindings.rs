@@ -36,6 +36,8 @@ impl Action {
             self,
             Self::MoveToPreviousWorkspace
                 | Self::MoveToNextWorkspace
+                | Self::StackLeft
+                | Self::Unstack
                 | Self::ToggleFloating
                 | Self::ToggleAlwaysOnTop
                 | Self::ToggleSticky

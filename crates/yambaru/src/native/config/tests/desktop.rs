@@ -96,6 +96,17 @@ fn extra_bindings_extend_only_the_selected_desktop_shortcuts() {
         cooldown_ms = 125
 
         [[keyboard.extra_bindings]]
+        code = 26
+        modifiers = ["super", "ctrl"]
+        action = "stack-left"
+        cooldown_ms = 150
+
+        [[keyboard.extra_bindings]]
+        code = 27
+        modifiers = ["super", "ctrl"]
+        action = "unstack"
+
+        [[keyboard.extra_bindings]]
         code = 13
         modifiers = ["super", "ctrl", "shift"]
         action = "stash"
@@ -141,6 +152,8 @@ fn extra_bindings_extend_only_the_selected_desktop_shortcuts() {
         press(Key::Code(20), ctrl_shift, Action::ToggleSticky, 200),
         press(Key::Code(34), ctrl, Action::ToggleGrid, 100),
         press(Key::Code(50), ctrl, Action::ToggleMonocle, 125),
+        press(Key::Code(26), ctrl, Action::StackLeft, 150),
+        press(Key::Code(27), ctrl, Action::Unstack, 0),
         press(Key::Code(13), ctrl_shift, Action::Stash, 200),
         press(symbol("equal"), logo, Action::ToggleScratchpad, 0),
         press(Key::Code(13), ctrl, Action::CycleScratchpad, 100),
@@ -317,6 +330,13 @@ fn extra_bindings_cannot_shadow_a_chord_in_any_layout() {
         ("", "code=33\nmodifiers=['super','shift']"),
         ("", "symbol='f'\nmodifiers=['shift','super']"),
         ("", "symbol='g'\nmodifiers=['super']"),
+        ("", "code=26\nmodifiers=['super']"),
+        ("", "code=27\nmodifiers=['super']"),
+        ("", "symbol='bracketleft'\nmodifiers=['super']"),
+        ("", "symbol='bracketright'\nmodifiers=['super']"),
+        // The same two physical keys on German.
+        ("", "symbol='udiaeresis'\nmodifiers=['super']"),
+        ("", "symbol='plus'\nmodifiers=['super']"),
         ("", "symbol='m'\nmodifiers=['super']"),
         ("", "code=50\nmodifiers=['super','shift']"),
         ("", "code=35\nmodifiers=['super']"),
@@ -384,6 +404,8 @@ fn native_rejects_desktop_commands_but_keeps_layout_switching() {
         "'toggle-layout'",
         "'toggle-grid'",
         "'toggle-monocle'",
+        "'stack-left'",
+        "'unstack'",
         "'toggle-presentation'",
         "'toggle-floating'",
         "'toggle-always-on-top'",
@@ -416,6 +438,8 @@ fn desktop_press_actions_reject_release_and_repeat() {
     for action in [
         "toggle-grid",
         "toggle-monocle",
+        "stack-left",
+        "unstack",
         "toggle-presentation",
         "toggle-floating",
         "toggle-always-on-top",
