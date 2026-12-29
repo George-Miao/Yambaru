@@ -1,8 +1,35 @@
-# Yambaru delivery checklist
+# Yambaru implementation plan and checklist
 
-The [handoff](HANDOFF.md) defines the requirements and test fixtures. The [changelog](../CHANGELOG.md) records what landed under the same item IDs. Check an item after review, integration and its checks. Keep the stage exit open until its evidence is available, including any required hardware runs.
+Use the [delivery map](#delivery-map) to find a stage. Each checklist has expandable requirements, references and exit criteria followed by the evidence so far. Check an item after review, integration and passing checks. Leave the stage exit open for missing evidence, including required hardware runs. The [changelog](../CHANGELOG.md) uses the same item IDs.
+
+See [AGENTS.md](../AGENTS.md) for ownership and review, and the README for the [target demo](../README.md#target-demo), [runtime contracts](../README.md#architecture) and [test fixtures](../README.md#test-pipeline).
 
 **In progress: S07.3.** Support startup rotation per connector. Keep the physical timing, logical layout, pointer, lock surface and upright screenshots in agreement across VT return and hotplug.
+
+**Next: S04.3 and S07.3.** Accept opt-in HDR in the desktop, with per-output verification and independent SDR capture. Leave physical HDR qualification open and skip the RX 6900 XT.
+
+## Delivery map
+
+The gates group S00-S04 (input and graphics), S05-S07 (first usable desktop), S08-S10 (daily use and compatibility) and S11 (independently qualified specialist features). S00 establishes the shared contracts. S01.1, S01.2 and S03.1 can then run in parallel. S08 and S09 can run in parallel after Gate B.
+
+| Stage | Depends on | Exit target |
+|---|---|---|
+| [S00](#s00) | New or existing checkout | Default devshell, Rust trackpad acceleration, replay and VM boot |
+| [S01](#s01) | S00 | Two headless clients, relative motion, nested session and Compio IPC |
+| [S02](#s02) | S01 seat and test client | Native SDR, calibrated libinput motion and VM drag |
+| [S03](#s03) | S00 contracts, S01 client for integration | Vulkan composition and safe buffer retirement |
+| [S04](#s04) · A | S02 + S03 | Verified mixed HDR, SDR capture and effects |
+| [S05](#s05) | Gate A | Dynamic workspaces, tags and two layouts |
+| [S06](#s06) | S05 | Navigation, overview, input and animation |
+| [S07](#s07) · B | S05 + S06 | Installable desktop with lock, rules and Waybar |
+| [S08](#s08) | Gate B | Extended layouts, window tools and accessibility |
+| [S09](#s09) | Gate B | XWayland, portal sharing and remote input policy |
+| [S10](#s10) · C | S08 + S09 | Tested gaming and presentation optimizations |
+| [S11](#s11) · D | Gate C | Individually qualified specialist features |
+
+Use [Wayland-Feature-Plan.md](references/Wayland-Feature-Plan.md) for the 155 inventory rows, [Wayland-Compositor-RFC.md](references/Wayland-Compositor-RFC.md) for ownership and color math, and [Smithay-Feature-Survey.md](references/Smithay-Feature-Survey.md) for design precedents.
+
+See the [inventory index](#feature-inventory-index) for row assignments and [deferred scope](#deferred-scope) for work outside the gates.
 
 ## S00
 
@@ -13,6 +40,25 @@ The [handoff](HANDOFF.md) defines the requirements and test fixtures. The [chang
 - [x] **S00.3** Wire the Rust workspace, CI and `cargo xtask` to seeded replay, a manual clock, XDG clients, simulated outputs, delayed GPU completion and a bootable VM.
 - [x] **S00.4** Apply analytic gain once per pad to timestamped raw motion. Test fractional motion, both joins, the tail, calibration and history resets.
 - [x] **Exit** `nix develop -c cargo xtask verify S00` reproduced seed 721 twice. Equivalent motion matched at two resolutions. `nix flake check -L` booted a KVM guest with VKMS and an internal 31 units/mm pad reporting native drag support.
+
+<details>
+<summary>S00 requirements: Create the build and contracts</summary>
+
+**Implementors** Integration, Session and Test infrastructure. **Read** RFC §§1 and 4, [Anvil’s backend guide](https://github.com/Smithay/smithay/blob/master/anvil/README.md) and the [Compio workspace](https://github.com/compio-rs/compio).
+
+**S00.1 - Default development shell.** Pin nixpkgs and `github:numtide/devshell` in `flake.nix`. Apply `devshell.overlays.default` and use `pkgs.devshell.mkShell` for [`devShells.<system>.default`](https://nix.dev/manual/nix/latest/command-ref/new-cli/nix3-develop.html). Commit `flake.lock` and `Cargo.lock`. Use the same dependency definitions for the shell, packages and CI.
+
+**Temporary libinput override.** Integration copies only the [three-finger drag hunk](https://github.com/George-Miao/nix-config/blob/main/unit/sys/niri/macbook-touchpad.patch#L1-L15) for `src/evdev-mt-touchpad-gestures.c` into `nix/patches/libinput-3fg-drag.patch`. Append it to existing patches with `pkgs.libinput.overrideAttrs`. Scope the result to Yambaru’s package, default devshell and tests. Verify the packaged compositor loads that build. Keep acceleration in Rust under S00.4. Retire the override when upstream passes the S02 fast-start regression.
+
+**S00.2 - Dependencies and probes.** Supply Rust, Cargo, rustfmt, Clippy, the C toolchain, pkg-config, Wayland tools, libinput, XKB, udev, libseat, GBM, libdrm, Vulkan loader, validation layers, Mesa Lavapipe, XWayland, PipeWire, foot, libinput tools, WLCS, QEMU and guest test dependencies through the flake. Probe native drag, unaccelerated motion, axis resolution, color protocols, DMA-BUF import, fences and KMS properties. Emit capabilities and shim requirements as test output.
+
+**S00.3 - Test harness.** Integration wires the workspace, CI, `cargo xtask verify <stage>` and `cargo xtask replay <trace>`. Test infrastructure owns XDG clients, a manual clock, seeded event replay, fake connectors, delayed GPU completions and the [bootable VM](../README.md#vm-fixture-and-first-regression). Record the submitting thread ID.
+
+**S00.4 - Trackpad acceleration.** Session owns a pure Rust filter per pad. Use [the analytic MacBook gain](https://github.com/George-Miao/nix-config/blob/main/unit/sys/niri/macbook-touchpad.patch#L25-L55) from the first motion test. Estimate physical speed from unaccelerated deltas and event timestamps in µs. Apply the [speed factor and DPI normalization](https://github.com/mix-mirror/libinput/blob/1.32.0/src/filter-touchpad.c#L93-L137) once, with speed setting `0.1` by default. Preserve fractional `f64` motion with zero dead zone. Use the finite rest gain on the first event, after idle and on non-increasing timestamps. Reset history on resume, recalibration or removal.
+
+**Acceptance.** From a clean worktree, `nix develop -c cargo xtask verify S00` replays identical traces twice. Check gain near zero, at both joins and in the square-root tail against reference values. Repeat equivalent physical motion at two device resolutions. `nix flake check` boots the VM and confirms VKMS plus a recognized virtual touchpad.
+
+</details>
 
 Physical drag and fast-start tests belong to S02. The VM confirmed device recognition only.
 
@@ -25,6 +71,23 @@ Physical drag and fast-start tests belong to S02. The VM confirmed device recogn
 - [x] **S01.3** Order snapshots and deltas by revision, resync gaps and settle all admitted requests on failure or shutdown.
 - [x] **S01.4** Direct Compio readiness passed on io_uring and polling, including quiet timers, heavy traffic, shutdown and descriptor cleanup. No calloop adapter was needed.
 - [x] **Exit** `cargo xtask verify S01` mapped, resized and closed two headless clients and two nested `foot` clients. With 24 IPC clients, input and timers progressed and each accepted action yielded one matching event. Separate shutdown tests confirmed that all admitted requests settled.
+
+<details>
+<summary>S01 requirements: Run a Wayland client and IPC on Compio</summary>
+
+**Implementors** Session, Services and Test infrastructure. **Needs** S00. **Read** [Wayland core](https://wayland.app/protocols/wayland), [XDG shell](https://wayland.app/protocols/xdg-shell), [UnixListener](https://docs.rs/compio/latest/compio/net/struct.UnixListener.html) and [Compio filesystem operations](https://docs.rs/compio/latest/compio/fs/index.html).
+
+**S01.1 - Nested session.** Use [PollFd](https://docs.rs/compio-runtime/latest/compio_runtime/fd/struct.PollFd.html) for the [listener](https://docs.rs/wayland-server/latest/wayland_server/struct.ListeningSocket.html) and [display](https://docs.rs/wayland-server/latest/wayland_server/struct.Display.html). Accept, dispatch and flush on each relevant turn. Support XDG configure, SHM, seats, cursor, popups, subsurfaces and callbacks on nested SDR and headless targets. Feed synthetic pad events through S00.4. Use nested host cursor positions directly. For [relative pointers](https://wayland.app/protocols/relative-pointer-unstable-v1), send the computed delta alongside the original unaccelerated vector and timestamp, including during pointer lock.
+
+**S01.2 - IPC.** Implement `yam version`, `yam snapshot`, `yam subscribe` and a test action. Use a private Unix socket, peer credentials, versioned length-prefixed JSON, a 1 MiB frame cap and bounded subscriber queues.
+
+**S01.3 - Ordering.** Send a snapshot at revision R and subsequent deltas in order. Resync on gaps. Use one reducer for IPC and bindings. Exercise failed tasks, one-slot queues and shutdown.
+
+**S01.4 - Optional shim.** Test io_uring and polling with quiet timers, queued input, nested idles, earlier deadlines, removal, heavy IPC and shutdown. Confirm timely wakes, idle sleep and descriptor cleanup.
+
+**Acceptance.** Two headless clients map, resize and close. Repeat with `foot` nested. Each accepted `yam` action yields one revision and one matching subscription event. Seat input and timers progress under load. Every admitted request settles on shutdown.
+
+</details>
 
 The 108 selected WLCS cases passed with test-only fixes to the pinned 1.8.1 fixtures for XDG commits, stacking assertions and release-build file sizing. This is not a pass against unmodified upstream WLCS.
 
@@ -39,6 +102,23 @@ On the Framework Laptop 13 Pro, the packaged nested session on niri 26.04 displa
 - [x] **S02.3** Deliver the first fast drag frame, preserve tap and recontact semantics, reserve four fingers and balance buttons on interruption.
 - [x] **S02.4** Calibrate both axes from X resolution, filter pointing and dragging before clipping, and report calibration fallback.
 - [ ] **Exit** On a physical internal pad with tapping enabled, verify that a fast three-finger drag delivers its first motion in the press frame. With tapping both on and off, check fine pointing and dragging from rest, selection, tab and title-bar moves, Mod-drag and cross-app file drops. Require continuous motion, balanced buttons and no unintended workspace switches.
+
+<details>
+<summary>S02 requirements: Native display and trackpad</summary>
+
+**Implementors** Display, Session and Test infrastructure. **Needs** S01 seat and client. **Read** RFC §3, [libinput three-finger drag](https://wayland.freedesktop.org/libinput/doc/latest/drag-3fg.html), [Rust device configuration](https://docs.rs/input/latest/input/struct.Device.html) and [fast swipe behavior](https://www.mail-archive.com/wayland-devel@lists.freedesktop.org/msg44047.html).
+
+**S02.1 - Native session.** Acquire a seat, enumerate devices and select a primary plane and known SDR mode. Start with CPU copies into DRM dumb buffers for VKMS and native SDR. Match connectors and EDIDs. Test suspend, unplug, zero outputs, resume and replug. Verify source ownership for libseat, udev, libinput and DRM.
+
+**S02.2 - Native three-finger drag.** Enable it per capable pad on add, resume and reload. Feed libinput’s button and motion events into normal pointer grabs, XDG moves and data-device drags. Validate the initiating serial and transfer a test URI between clients. Keep tap, tap-drag and drag lock independent. Defer changes during grabs.
+
+**S02.3 - Gestures.** With tap-to-click and three-finger drag enabled on an internal pad, start dragging at the first drag-or-swipe decision. Libinput emits the left press and pending motion in that frame, even for fast starts. Preserve upstream behavior for other configurations, lift and recontact. Reserve four fingers for navigation. Consume residual three-finger swipes and balance button state on cancellation, lock or unplug.
+
+**S02.4 - Native motion.** Feed [Smithay’s libinput deltas](https://smithay.github.io/smithay/src/smithay/backend/libinput/mod.rs.html#264-290) from `delta_unaccel()` into S00.4 before clipping or coalescing. Both axes use the [pad’s X resolution](https://github.com/mix-mirror/libinput/blob/1.32.0/src/libinput.h#L1364-L1386). Read it on device add, allow a per-pad override and report a libinput fallback if calibration is unavailable. Use the same curve for pointing and three-finger dragging. Keep scroll, swipe, pinch and mouse events on their own paths.
+
+**Acceptance.** Pass the VM drag suite. On a physical internal pad check fine pointing and dragging from rest, fast starts with first-frame motion when tapping is enabled, selection, tab and title-bar moves, Mod-drag and cross-app file drops with tap on and off. Require continuous motion, balanced buttons and zero workspace switches.
+
+</details>
 
 `cargo xtask verify S02` ran the compositor as an unprivileged tty user on Linux 6.18.68 with VKMS at 1280x720, 60 Hz and scale 1. The guest observed 72 gain applications for 72 pad motions, seven balanced presses and releases, two text selections and one URI transfer. Removing the pad during another drag canceled it without a drop. Reload deferred changes during a grab. Output replug and VT resume presented fresh frames.
 
@@ -80,6 +160,21 @@ An independent guest run used `python3 -I -B tests/host/runner.py` from a read-o
 - [x] **S03.3** Schedule per-output deadlines, coalesce unsent work and separate flip feedback from pacing.
 - [x] **Exit** `cargo xtask verify S03` and `nix flake check -L` passed. Lavapipe completed 1,000 submissions from 250 shared DMA-BUF commits with exactly 250 final releases. Input, timers and the other output progressed during a stall. See [S10.1](#s10) for the single-thread baseline.
 
+<details>
+<summary>S03 requirements: Render and retire buffers correctly</summary>
+
+**Implementors** Graphics with Display. **Needs** S00 to start offscreen, S01 for clients and S02 for the native flip. **Read** [ash](https://docs.rs/ash/latest/ash/), [Vulkan threading](https://docs.vulkan.org/guide/latest/threading.html), [Linux DMA-BUF](https://wayland.app/protocols/linux-dmabuf-v1), [DRM syncobj](https://wayland.app/protocols/linux-drm-syncobj-v1) and [presentation feedback](https://wayland.app/protocols/presentation-time).
+
+**S03.1 - Compose.** Match DRM and Vulkan devices. Intersect formats and modifiers, validate plane offsets, strides and FD ownership. Import SHM and DMA-BUF. Record and submit on the session thread. Render in linear RGBA16F with a software cursor. Return the frame and fence.
+
+**S03.2 - Retire.** Track leases by commit and consumer. Honor explicit acquire points or implicit synchronization. Release after the final GPU read and any active scanout. Drain superseded frames and failed submissions exactly once.
+
+**S03.3 - Present.** Compio schedules per-output deadlines. Coalesce unsent frames. Defer busy outputs until a fence wake. Pass ready frames or fences to KMS. Retire previous scanout on flip and report presentation or discard separately from pacing.
+
+**Acceptance.** Delay acquire, reuse across outputs and capture, destroy a client and fail a commit. Run 1,000 offscreen frames with Mesa Lavapipe and fake flips. Require zero early reads, duplicate releases or leaked leases. Stall one display and verify input, timers and the other display progress. Trace the single-thread baseline.
+
+</details>
+
 The Wayland guest exercised implicit synchronization and a separate producer's explicit fence while the consumer buffer was already readable. Delayed acquisition, client destruction, failed submissions and supersession produced no early reads, duplicate releases or leaked leases. The guest kernel could not identify separate exports of the same DRM timeline. The production timeline manager stayed hidden; a private fixture tested timeline points.
 
 On Linux 7.3.9, five client presentation receipts matched real flips on two 1280x720, 60 Hz VKMS outputs. One continued presenting while the other disconnected and returned with a new identity. This verifies virtual scanout and submitted pixels, not a physical display link.
@@ -92,6 +187,27 @@ On Linux 7.3.9, five client presentation receipts matched real flips on two 1280
 - [x] **S04.2** Exclude private content before blur, effects and caching. Validate WGSL and map each output and SDR capture separately.
 - [ ] **S04.3** On the Radeon RX 6900 XT, confirm an actual PQ flip and measure the active link independently. Require RGB at 10 or more bits per component, BT.2020, ST 2084 and type 1 metadata. Force a failed transition and verify a fresh SDR frame with restored connector settings.
 - [ ] **Exit** Pass the [S02 physical pad checks](#s02) on the Framework and the [mixed display procedure](../README.md#physical-hdr-and-mixed-displays-pending). Start with one PQ display, then add SDR output and SDR capture. Require editor white stable within one output code, distinct highlights below peak and clean fallback and recovery after reconnect.
+
+<details>
+<summary>S04 requirements: Prove native HDR with custom effects and SDR capture</summary>
+
+**Implementors** Graphics and Display. **Needs** S02 and S03. **Read** RFC §5, [Wayland color management](https://wayland.app/protocols/color-management-v1), [color representation](https://wayland.app/protocols/color-representation-v1), [BT.2100](https://www.itu.int/rec/R-REC-BT.2100/en), [DRM/KMS](https://docs.kernel.org/gpu/drm-kms.html) and [atomic userspace API](https://docs.kernel.org/gpu/drm-uapi.html).
+
+**S04.1 - Color.** Latch color, intent, alpha and damage with each buffer. Decode untagged sRGB and tagged PQ to linear BT.2020 D65. Handle encoded premultiplication before decoding and blend premultiplied linear RGB. Set one unit to 100 cd/m² and SDR white to 203 cd/m². Preserve highlights until target mapping.
+
+**S04.2 - Effects.** Filter private surfaces and transients per destination before blur, sampling and caching. Verify a translucent panel and a local WGSL effect through [Naga](https://docs.rs/naga/latest/naga/). Tone-map, gamut-map, encode and dither once per target. Export SDR separately.
+
+**S04.3 - Signal.** Prove the composed primary plane first. Test and commit the complete mode, planes, colorspace, PQ metadata and 10-bit path. Check actual link depth independently. After failure restore a working SDR frame, metadata and connector properties.
+
+**Acceptance · Gate A.** Pass the S02 VM and physical trackpad checks. Run color and privacy fixtures offscreen against an independent CPU reference, then verify the real display path.
+
+- **Math.** Before mapping or dithering, full-range PQ10 neutral inputs of 0, 100, 203, 400 and 1,000 cd/m² should encode to 0, 520, 594, 668 and 769 within one code. A half-opaque 203-nit patch over black yields 101.5 cd/m² before output mapping.
+
+- **Privacy.** Change every pixel under a protected surface while the blur and animation run. With deterministic timing and dithering, the permitted capture stays identical. Confirm that enabling capture leaves the physical target’s render values unchanged.
+
+- **Hardware.** Exercise one PQ display first, then a simultaneous SDR output and SDR capture. Compare an SDR editor patch before and after opening a tagged HDR client. Require stable SDR values within one output code under a fixed transform, visible highlight separation below the chosen peak and clean fallback after forced failure and reconnect.
+
+</details>
 
 `nix develop -c cargo xtask verify S04` and `nix flake check -L` passed. The independent CPU reference encoded 0, 100, 203, 400 and 1,000 nits as PQ10 codes 0, 520, 594, 668 and 769. Lavapipe preserved input codes 0 through 769 within one code. Before mapping, its half-opaque SDR white over black was within 0.1 nit of 101.5 nits.
 
@@ -108,6 +224,27 @@ The complete atomic request passed simulated TEST_ONLY and commit checks. Inject
 - [x] **S05.3** Solve scrolling and master-stack layouts with stable geometry, shared edges, floating and fullscreen states.
 - [x] **S05.4** Separate requested and committed geometry. Hit-test presented content through delayed commits and scrolling.
 - [ ] **Exit** After gate A, repeat the set-model and mixed-scale checks on the integrated desktop build.
+
+<details>
+<summary>S05 requirements: Give windows a home and project placements</summary>
+
+**Implementor** Policy. **Needs** Gate A for integration. **Read** RFC §2, inventory §§1-3, [fractional scaling](https://wayland.app/protocols/fractional-scale-v1) and [viewporter](https://wayland.app/protocols/viewporter).
+
+**S05.1 - Membership.** Union home windows with matching tags. Deduplicate by window ID and store placements by window/workspace pair. Apply hiding and minimization next. Keep move, share, hide and close separate.
+
+- Maintain one empty tail per output. New home windows consume it. Names and saved subscriptions retain workspaces.
+
+- Restore order and output affinity on replug, honoring manual moves. Preserve state across sleep and periods with zero displays.
+
+**S05.2 - Control.** Keep the visible owner, then prefer visible home, recency and stable ID. Only the owner sets size, scale and color feedback. Fit previews to their slots. Consume both halves of the transfer click. Defer transfers during grabs. Report actual output membership.
+
+**S05.3 - Layout.** Solve scrolling columns and master-stack from work area, constraints and prior state. Return geometry, clips, neighbors and drop targets. Restore widths, groups and scroll anchors per layout. Support floats, maximize and fullscreen. Round shared edges once.
+
+**S05.4 - Configure.** Track requested size, serial and committed geometry separately. Hit-test the presented transform. Fit the last buffer through delayed commits and bound layout waits. Scrolling updates transforms. Popups follow the parent.
+
+**Acceptance.** Compare generated actions with a set model. In the headless suite, delay a client commit across 100% and 150% scales. Transfer A→B→A, remove a tag and unplug the owner. Verify unique placements, at most one controller and stable geometry.
+
+</details>
 
 `nix develop -c cargo xtask workspaces` runs without a physical display or KVM. A 768-action replay checks membership, focus and ownership against an independent set model. Real XDG clients on private 100% and 150% outputs keep the last buffer visible through a delayed commit and transfer control from A to B and back. Removing a tag or unplugging the owner changes the input target without delivering an unmatched release.
 
@@ -126,6 +263,23 @@ Super+Shift+Space switches the focused window between floating and tiled. Its pl
 - [x] **S06.3** Remember XKB layouts globally or per window. Set repeat and shortcut cooldowns, respect shortcut inhibition and pair releases across reload and unplug. Apply typing suppression, natural scroll and handedness. Handle lid and tablet switches. Keep input method popups with the active editor.
 - [x] **S06.4** Use the displayed window shape for painting and pointer input. Draw rounded corners, focus rings, shadows and opacity. Set transition timings or use reduced motion. Keep the last working effect when a replacement fails.
 - [x] **Exit** The integrated navigation checks passed mixed-scale transfers, cancelled gestures, modal grabs, IME focus, held keys across reload and unplug. In `yambaru-navigation-vm`, the completed four-finger swipe switched workspaces once. The cancelled swipe and three-finger file drag did not switch. This software result does not replace the [physical pad checks](#s02) or [Gate A](#s04).
+
+<details>
+<summary>S06 requirements: Make navigation, input and animation coherent</summary>
+
+**Implementors** Session and Policy, with Graphics for animation. **Needs** S05. **Read** RFC §§2-3, [XDG activation](https://wayland.app/protocols/xdg-activation-v1), [text input](https://wayland.app/protocols/text-input-unstable-v3) and [input method](https://wayland.app/protocols/input-method-unstable-v2).
+
+**S06.1 - Gestures.** Four fingers pan horizontally or switch workspaces vertically. Lock the axis after initial movement, track directly and settle on release. Roll back on cancellation. Four-finger pinch or Mod+O opens overview. Two fingers navigate there. Reserve three fingers for drag.
+
+**S06.2 - Focus.** Show workspaces, tags and control indicators. Support Mod-drag move, resize and pan, insertion guides, edge autoscroll and Escape. A drop moves home. Share adds a tag. Handle urgency, directional focus, modal chains and grab ownership.
+
+**S06.3 - Devices.** Implement XKB, layout memory, repeat, cooldown, shortcut inhibition and paired releases across reload. Support touchpad suppression while typing, natural scroll, handedness and lid or tablet changes. Keep IME popups with the active placement.
+
+**S06.4 - Scene.** Share transforms across paint and hit testing. Draw rounded clips, focus rings, linear shadows and opacity. Expand damage for blur. Support springs, reduced motion and bounded WGSL hooks. Retain the last good pipeline.
+
+**Acceptance.** Replay cancelled gestures, mixed-scale drops, modal grabs, IME focus, held keys across reload and unplug. In the VM, verify a four-finger swipe changes workspace once and three-finger drag leaves it unchanged.
+
+</details>
 
 **S06.4** After unplug during a resize, the surviving display needs no extra animation frames. The headless check verifies that advancing animation time leaves only the withdrawn display's five-second Wayland cleanup timer, with its original deadline.
 
@@ -164,6 +318,23 @@ The [window scene lab](../README.md#window-scene-lab) uses the last displayed fr
 - [ ] **S07.3** Provide panels, decorations, selection, restricted data control, output controls, idle handling and SDR screenshots.
 - [ ] **S07.4** Authorize privileged protocols and keep all outputs covered through hotplug and locker failure.
 - [ ] **Exit** Exercise login, rollback, reload under grab, slow subscribers, lock and recovery, hotplug and resume. Run the native demo.
+
+<details>
+<summary>S07 requirements: Install a safe login session</summary>
+
+**Implementors** Services and Integration, with Session for privileged protocols. **Needs** S05 and S06. **Read** RFC §6, [layer shell](https://wayland.app/protocols/wlr-layer-shell-unstable-v1), [session lock](https://wayland.app/protocols/ext-session-lock-v1), [workspace](https://wayland.app/protocols/ext-workspace-v1) and [toplevel list](https://wayland.app/protocols/ext-foreign-toplevel-list-v1).
+
+**S07.1 - Configuration.** Validate versioned TOML and matching Nix options, including per-pad drag, acceleration speed and resolution overrides. Resolve includes, reject cycles and apply atomically. Restore the last good revision on failure. Apply initial placement once, then reconcile dynamic privacy and appearance rules.
+
+**S07.2 - Controls.** Package `yambaru` and `yam` together. Report the active acceleration source, speed, pad resolution, gestures, outputs, color, tags, focus, placements and fallback reasons. Supply Waybar JSON, shell clients, portal configuration, session entry, NixOS and Home Manager modules.
+
+**S07.3 - Desktop.** Add decorations, panels, selection, restricted data control, output power, mode rollback, rotation and idle inhibition. Revalidate on resume. Export SDR screenshots by region, window or output.
+
+**S07.4 - Lock.** Authorize privileged protocols through trusted session context. Revoke input and capture, invalidate cached previews and cover every display before confirming lock. Keep the cover through hotplug and locker failure.
+
+**Acceptance · Gate B.** Exercise a clean login, invalid configuration, reload during a grab, a slow subscriber, lock during a popup, locker restart and unlock in the VM. Test hotplug and resume with simulated outputs and hardware. Verify rollback and complete lock coverage. Run the [target demo](../README.md#target-demo) on a native setup.
+
+</details>
 
 **S07.1** The [desktop profile](../README.md#desktop-quickstart) accepts startup programs and configurable shortcuts as literal argument lists. The private Wayland checks cover close requests, inhibited shortcuts, switching layouts, launching on an empty workspace and reloading during a held key. A release keeps its original command but loses permission to run if its input source is revoked.
 
@@ -246,6 +417,21 @@ The picker waits for its prompt to appear and keeps input away from apps until t
 - [ ] **S08.3** Add jump labels, scoped switching, hot corners, shortcut help, accessibility, modes, touch and pickers.
 - [ ] **Exit** Round-trip layouts under client churn. Exercise launch failures, rapid toggles, keyboard access and privacy changes during transitions.
 
+<details>
+<summary>S08 requirements: Extend layouts and window workflows</summary>
+
+**Implementors** Policy with Session. **Needs** Gate B. **Read** Inventory §§1-8 and the S05 layout and S06 interaction fixtures.
+
+**S08.1 - Layouts.** Add vertical strips, tabs, grids, monocle, recursive splits and height presets. Restore surviving members in layout order and insert newcomers once.
+
+**S08.2 - Window states.** Add simulated fullscreen, minimize, sticky placements, always-on-top and scratchpads. Deduplicate launches and reclaim empty workspaces on launch failure.
+
+**S08.3 - Navigation.** Add jump labels, scoped switching, optional hot corners, shortcut help, screen-reader feedback, modes, touchscreens and pickers. Respect privacy across blur and transitions.
+
+**Acceptance.** Round-trip each layout while clients change. Test failed launches, rapid scratchpad toggles, keyboard navigation, accessibility and privacy changes mid-transition.
+
+</details>
+
 ## S09
 
 **Compatibility and authorized sharing** | Opt-in SDR compatibility preview. Gate B remains open. | Compatibility, Services
@@ -254,6 +440,21 @@ The picker waits for its prompt to appear and keeps input away from apps until t
 - [ ] **S09.2** Bind SDR PipeWire streams to grants with bounded buffers, indicators, source switching and immediate revocation.
 - [ ] **S09.3** Authorize virtual devices and shortcuts separately, restrict targets and release held inputs on loss of access.
 - [ ] **Exit** Test XWayland association, mixed scales and restart, then share, switch and revoke a tagged window through OBS or a browser.
+
+<details>
+<summary>S09 requirements: Connect X11 applications and authorized sharing</summary>
+
+**Implementors** Compatibility and Services. **Needs** Gate B. Can run alongside S08. **Read** [XWayland shell](https://wayland.app/protocols/xwayland-shell-v1), [ScreenCast backend](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.impl.portal.ScreenCast.html), [PipeWire streams](https://docs.pipewire.org/page_streams.html) and [image copy capture](https://wayland.app/protocols/ext-image-copy-capture-v1).
+
+**S09.1 - XWayland.** Associate rootless X11 and Wayland surfaces by serial in either order. Reuse focus, selection, privacy and drag policy. Preserve menu stacking and test mixed scales and restart. Route calloop dependencies through S01.4.
+
+**S09.2 - Sharing.** Bind grants to source and lifetime. Provide bounded SDR PipeWire streams for windows and outputs, visible indicators, authorized source switching, redacted metadata and immediate blanking on loss or revocation.
+
+**S09.3 - Remote control.** Authorize virtual devices and background shortcuts independently of screen sharing. Validate every request against the current grant, restrict its target and balance held inputs on revocation, lock or disconnect. Expose only the protocol versions covered by tests.
+
+**Acceptance.** Exercise both association orders, menus and XWayland restart. Share a tagged window through OBS or a browser, switch outputs and revoke access. Verify blanking, bounded buffers and released inputs.
+
+</details>
 
 **S09.1** The [optional X11 bridge](../README.md#optional-x11-applications) starts on demand for ordinary desktop applications. `yambaru-x11-vm` exercises native and X11 applications at 150%, selection transfer and bridge restart in a disposable login. This does not qualify mixed-scale displays, both association orders, menus or drag and drop.
 
@@ -268,6 +469,23 @@ Changing which applications are protected cancels both pending prompts and activ
 - [ ] **S10.1** From S03, trace median and p99 input latency, CPU preparation, Vulkan recording and submission, GPU time and missed deadlines per output. Bound background frame rates. Repeat the scrolling, SDR capture and slow-subscriber workload on mixed-refresh HDR and SDR hardware. Trial a render thread only if traces justify it.
 - [ ] **S10.2** Qualify direct scanout against composition. Add opt-in VRR, temperature controls and escapable pointer confinement.
 - [ ] **Exit** Attach timing distributions and the thread decision. Verify independent refresh, equivalent output, immediate fallback and safe retirement.
+
+<details>
+<summary>S10 requirements: Qualify performance and gaming paths</summary>
+
+**Implementors** Display and Graphics. **Needs** S08 and S09 for final qualification. **Read** RFC §§4-5 and the S03 retirement and S04 color fixtures.
+
+**S10.1 - Profile.** From S03, measure median and p99 input latency, CPU frame preparation, Vulkan recording and submission, GPU time and missed deadlines per output. Repeat mixed-refresh HDR with SDR capture, scrolling and a slow subscriber. Bound background frame rates.
+
+**Render thread decision.** Keep the inline renderer unless repeated traces attribute input delay or missed presentations to CPU rendering or driver stalls. Fix blocking waits first. Compare the same workload on the same hardware.
+
+**Conditional trial.** Give one render thread bounded immutable plans and return tagged frames with fences. Keep policy, input and KMS on Compio. Retain the split only for repeatable latency or pacing gains that preserve buffer safety, color and privacy.
+
+**S10.2 - Optimizations.** Require equivalent geometry, color, synchronization, cursor and privacy before direct scanout. Recompose atomically for capture, overlays, previews and effects. Add opt-in VRR, temperature controls and escapable pointer confinement.
+
+**Acceptance · Gate C.** Compare with fully composited output. Verify independent refresh, immediate fallback, correct overlays and safe buffer retirement. Attach timing distributions and the rendering decision to the review.
+
+</details>
 
 **S10.1 baseline from S03.** KVM, validated Lavapipe, one session thread, four warm-up rounds, then 100 synthetic pointer samples and 100 client commits per output. Each output submitted 100 measured frames. Values are p50/p99 in microseconds. Input timestamps have millisecond resolution. GPU durations use Vulkan timestamp queries.
 
@@ -301,4 +519,52 @@ Keep rendering on the session thread. The misses include software rendering and 
 - [ ] **S11.4** Display: exercise multi-GPU import or copy, asynchronous flips, DRM leases, revocation and session recovery.
 - [ ] **Exit** Enable only tested device combinations, each with a verified fallback.
 
-L01-L15 remain deferred. The two inventory rows marked X are excluded.
+<details>
+<summary>S11 requirements: Extend only the supported paths</summary>
+
+**Needs** Gate C. **Read** Inventory D rows, [DRM leasing](https://wayland.app/protocols/drm-lease-v1) and the S10 reference measurements. Validate each capability independently.
+
+| Assignment | Implementation | Exit evidence |
+|---|---|---|
+| S11.1 · Policy | Deck layout, synchronized output groups, temporary tiled scratch workspace and explicit terminal-to-child replacement | Restore layouts, prior focus and the original terminal slot after child exit, a failed launch and hotplug. Ungrouped outputs remain independent. |
+| S11.2 · Session | Magnification and tablet mapping to a fixed output, active output or placement | Verify coordinate round trips under zoom, rotation, scaling and output removal. |
+| S11.3 · Graphics | Per-display ICC calibration, independent mirror targets and virtual displays with explicit refresh and permissions | Compare calibrated patches, isolate each target’s transform and prove that mirrored capture obeys its own privacy policy. |
+| S11.4 · Display | Multi-GPU import or synchronized copy, optional asynchronous flips and leasing eligible non-desktop connectors | Exercise incompatible modifiers, copy fallback, lease revocation and full desktop recovery after session loss. |
+
+**Acceptance · Gate D.** Enable each qualified feature for the device combinations that passed. Include a tested fallback for unavailable capabilities.
+
+</details>
+
+## Deferred scope
+
+Keep L01-L15 deferred until the project owner selects one.
+
+| Area | Later goals |
+|---|---|
+| Rearrangement | L01 live layout previews, L02 keyboard swaps, L03 bookmark jumps while moving, L04 detachable columns, L05 temporary fullscreen workspaces |
+| Persistence and viewing | L06 parked applications, L10 live miniature views, L13 floating snap groups, L15 remote application reconnection |
+| Graphics and diagnostics | L07 per-app color grading, L08 hardware overlay planes, L11 relative app scaling, L12 frame inspector |
+| Extensibility and shell | L09 external Rust layout engines, L14 notification deferral while typing |
+
+**Scope.** Use the overview and switcher for navigation, and the flake for packaging. The inventory marks the extra carousel and distribution-specific package as X.
+
+## Feature inventory index
+
+Count feature rows from one within each section of the feature plan. For example, §5 (1-3, 12) covers the three drag rows and per-device configuration. S00.4 defines the acceleration curve and S02.4 connects it to libinput.
+
+| Stage | Rows | Inventory section and row numbers |
+|---|---:|---|
+| S00 | 1 | §11 (1) |
+| S01 | 1 | §12 (1) |
+| S02 | 8 | §5 (1-3, 12) · §9 (1-2) · §12 (4, 6) |
+| S03 | 3 | §5 (15) · §9 (8) · §12 (8) |
+| S04 | 5 | §8 (6, 12) · §9 (9-10) · §10 (7) |
+| S05 | 25 | §1 (1-2, 4, 6, 11-12, 14-16) · §2 (1-8, 10-11) · §3 (1-3, 12-13) · §9 (3) |
+| S06 | 28 | §3 (14-15) · §4 (1-3) · §5 (4-8, 10-11) · §6 (1-4, 7-9, 12-13) · §8 (1, 3-5, 8, 10-11) |
+| S07 | 29 | §6 (10) · §7 (1-7, 10) · §8 (9) · §9 (14, 18) · §10 (3) · §11 (2-10, 12-14) · §12 (2-3, 7, 9) |
+| S08 | 27 | §1 (3, 5, 7, 9-10, 13) · §3 (4-9) · §4 (4, 6-7, 9-10) · §5 (9, 13) · §6 (5-6) · §7 (8-9) · §8 (2, 7, 13) · §11 (11) |
+| S09 | 9 | §6 (11) · §10 (1-2, 4-6, 8, 10) · §12 (5) |
+| S10 | 5 | §9 (5-6, 12, 16-17) |
+| S11 | 12 | §1 (8) · §2 (9) · §3 (10-11) · §4 (8) · §5 (14) · §9 (4, 7, 11, 13, 15) · §10 (9) |
+| Excluded | 2 | §4 (5) · §11 (15) |
+| **Total** | **155** | **153 assigned and 2 excluded** |

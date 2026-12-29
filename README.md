@@ -4,7 +4,8 @@ Yambaru is a Wayland compositor for Linux. Run it headless, in a nested SDR
 window on an existing Wayland desktop, or on an active seat with DRM and
 libinput. Automated checks use VKMS. The optional native smoke test uses a
 physical display.
-See [milestones](docs/TODO.md) and the [changelog](CHANGELOG.md).
+See the [implementation plan and checklist](docs/TODO.md), [changelog](CHANGELOG.md),
+[target demo](#target-demo), [architecture](#architecture) and [test pipeline](#test-pipeline).
 
 ## Desktop quickstart
 
@@ -1619,3 +1620,103 @@ pass the saved trace path to the same command at the recorded commit. For raw
 device failures, use the VM check instead. Its log in `target/ci/verify.log`
 includes the client events and session snapshots with revisions and frames.
 The artifact also includes the guest device definitions and lockfile hashes.
+
+## Target demo
+
+The goal is precise trackpad control, mixed HDR and SDR, and custom effects in one desktop. The design combines [niri’s scrolling workspaces](https://niri-wm.github.io/niri/Workspaces.html) with [Mango’s layouts](https://mangowm.github.io/docs/wm/window-management/layouts/) and [tags](https://mangowm.github.io/docs/wm/window-management/rules/). Each window has one home, optional tags and a placement in each matching workspace.
+
+| Layer | Stack |
+|---|---|
+| Session | `yambaru` · Rust, [Smithay](https://github.com/Smithay/smithay), Wayland, libseat, udev |
+| Runtime | [Compio](https://docs.rs/compio/latest/compio/runtime/struct.Runtime.html) on one thread · io_uring with polling fallback · optional `compio-calloop` |
+| Trackpad | Unaccelerated libinput motion · Yambaru’s analytic MacBook curve in Rust · native three-finger drag with a local Nix override · four-finger navigation |
+| Graphics | Vulkan via ash · linear RGBA16F · WGSL via Naga · DMA-BUF · atomic DRM/KMS · HDR10 |
+| Desktop | `yam` CLI · Unix socket IPC · TOML · Waybar · XWayland · PipeWire and portals |
+| Build | `flake.nix` · default [numtide/devshell](https://github.com/numtide/devshell/blob/main/flake.nix) · NixOS and Home Manager |
+| Tests | Rust replay · headless Wayland · NixOS QEMU/KVM · VKMS · uinput · Mesa Lavapipe |
+
+**Qualification scenario, not a claim of hardware support.** Select text and drag a browser tab and a file with three fingers. Use four fingers to switch projects. Share a browser across two monitors through a tag, transfer control, unplug one display and restore both layouts on reconnect. Play HDR video beside an SDR editor. Apply a custom panel effect and capture an SDR image. The editor’s white level stays stable.
+
+## Architecture
+
+```mermaid
+flowchart TD
+    WL["Wayland display and listener"] --> EVT
+    SRC["Smithay event sources"] -->|Direct readiness| EVT
+    SRC -.->|If required| SHIM["compio-calloop"]
+    SHIM -.-> EVT
+    subgraph SESSION["Single session thread"]
+        EVT["Compio main loop"] <--> IO["Local IPC and file tasks"]
+        EVT --> CORE["Policy and layout"]
+        CORE -->|Immutable frame plan| RENDER["Record and submit Vulkan commands"]
+    end
+    RENDER --> GPU["GPU execution"]
+    GPU -->|Fence readiness| EVT
+    EVT -->|Atomic commit| KMS["DRM and KMS"]
+    KMS -->|Flip or failure| EVT
+    GPU --> CAP["Permitted capture"]
+```
+
+**Main loop.** One Compio thread owns Smithay, policy, Vulkan recording and submission, and KMS commits. Publish a revision after each validated action batch. Release state borrows before awaiting. Use local tasks for sockets and files. Observe GPU completion asynchronously. S10.1 defines the evidence required for a render thread.
+
+**Contracts.** Use a session epoch and generation-checked IDs. Keep policy types independent of Smithay and Vulkan.
+
+| Contract | Minimum fields | Consumer rule |
+|---|---|---|
+| Action request | Request ID, principal, target, expected revision, action | Validate authority and current identity before mutation. Derive the principal at ingress. |
+| Policy result | Revision, changes, focus intent, configure requests, effects | Publish once. Dispatch side effects only after success. |
+| Surface commit | Surface ID, commit ID, buffer lease, crop, damage, color, acquire and release points | Latch as one unit. A late buffer cannot change the current owner. |
+| Frame plan | Output generation, frame ID, deadline, scene revision, permitted draws, target transform | Discard obsolete unsent work and release its leases. |
+| Frame ready | Output generation, frame ID, framebuffer handle, render fence, used leases | Reject stale output generations. Complete GPU accounting even on rejection. |
+| Service result | Request ID, relevant generations, outcome or cancellation | Apply only to the intended live target. Resolve every admitted request once. |
+
+**Frame budget.** Cache shader pipelines. For isolated blocking work such as image encoding, bound [spawn_blocking](https://docs.rs/compio/latest/compio/runtime/fn.spawn_blocking.html) calls and pass owned data.
+
+**Fairness.** Start with 64 inbox slots, 32 active jobs and 16 messages per turn. Return `Busy` at capacity. Reserve replies, coalesce replaceable telemetry and check input and frame deadlines between batches.
+
+**Shutdown.** Wake the session independently of the inbox. Stop admission, settle requests, unregister sources, cancel waits and retire GPU and scanout uses before releasing resources.
+
+### Compatibility shims
+
+Use direct Compio readiness first. For a proven gap, reuse a maintained adapter or isolate it in `compio-<dependency>`. Keep each source under one dispatcher. Remove the shim when the direct path passes its tests.
+
+For `compio-calloop`, watch a persistent duplicate of the [poller FD](https://docs.rs/calloop/latest/calloop/struct.EventLoop.html). Run `dispatch(Duration::ZERO, state)` initially and on readiness, deadlines or deferred work. Bound each batch.
+
+Schedule explicit wakes for [calloop timers](https://docs.rs/calloop/latest/src/calloop/sys.rs.html), [queued libinput events](https://smithay.github.io/smithay/src/smithay/backend/libinput/mod.rs.html) and idles. Recompute the earliest wake on every scheduling change. Adapt the source or expose a narrow prepare-and-dispatch hook when needed.
+
+## Test pipeline
+
+### Integration checks
+
+Use [Build and check](#build-and-check) for the stage commands. Integration covers formatting, Clippy, locked workspace tests and stage checks, with seeded replay from S00, headless clients from S01 and the VM drag suite from S02. Run the VM on a Linux KVM builder. Expand seeds nightly.
+
+```sh
+nix develop -c cargo xtask verify S02
+nix build -L .#checks.x86_64-linux.yambaru-headless
+nix build -L .#checks.x86_64-linux.yambaru-vm
+nix flake check -L
+```
+
+| Check | Fixture | Pass condition |
+|---|---|---|
+| Rust replay | Manual clock, fixed seed and ordered actions. Replay timestamped unaccelerated pad deltas. | Identical state and effects on replay. Check focus, ownership and placements against an independent model. Test both sides of timing boundaries. |
+| Headless Wayland | Manual clock, private runtime directory, two [Wayland clients](https://docs.rs/wayland-client/latest/wayland_client/) with XDG and SHM, test-only input channel and virtual outputs at 100% and 150%. | Delay a configure acknowledgement, destroy a surface and unplug an output. Check both relative deltas, pointer lock, focus, geometry and buffer release. Run supported [WLCS](https://github.com/canonical/wlcs) cases. |
+| Offscreen Vulkan | Lavapipe, fixed clock, fixed dither seed and synthetic patches. | Compare color against the S04 reference within tolerance. Check privacy and buffer lifetime. |
+| NixOS VM | Real seat, kernel input, udev, libinput, Wayland and DRM. | Prove input delivery, selection, cross-client drag and a completed page flip. Match observable outcomes and causal order across runs. |
+| Native qualification | Framework touchpad and a separately authorized HDR test system with HDR and SDR displays. The Radeon RX 6900 XT trial is skipped. | Verify S02 feel, S04 link depth and HDR signaling, and S10 latency on the actual devices. |
+
+### VM fixture and first regression
+
+1. **Boot.** Define `tests/vm/default.nix` with [`pkgs.testers.runNixOSTest`](https://nix.dev/tutorials/nixos/integration-testing-using-virtual-machines.html). Pin the guest through `flake.lock`. Load [VKMS](https://docs.kernel.org/gpu/vkms.html) with `boot.kernelModules = [ "vkms" ];` and set `hardware.uinput.enable = true;`. From S02, run Yambaru as the active unprivileged tty user. Select DRM by driver name and fix the SDR mode, scale and locale.
+
+2. **Create devices.** Give a guest helper access to [uinput](https://docs.kernel.org/input/uinput.html). Create a keyboard, mouse and [Type B touchpad](https://docs.kernel.org/input/multi-touch-protocol.html) with four or more slots, realistic axis ranges, resolutions, `BTN_TOUCH` and finger-count keys. Base the descriptor on a sanitized [libinput recording](https://wayland.freedesktop.org/libinput/doc/latest/tools.html). Assert [udev classification](https://wayland.freedesktop.org/libinput/doc/latest/device-configuration-via-udev.html) as `ID_INPUT_TOUCHPAD=1`. Set [`ID_INTEGRATION=internal`](https://github.com/mix-mirror/libinput/blob/1.32.0/src/evdev-mt-touchpad.c#L2751-L2766) on the guest test pad before libinput opens it.
+
+3. **Synchronize.** Wait for `yam snapshot` to report native drag, Yambaru acceleration, the expected speed and pad resolution. Map clients A and B at fixed positions and wait for a flip. Verify mouse focus and key delivery to A, then reset the seat before the touchpad cases. Pace input inside the guest. Advance assertions on client events, `yam` revisions or presented frame IDs with a timeout.
+
+4. **Drive the pad.** Emit slot, tracking ID and X/Y changes, ending each frame with `SYN_REPORT`. Lift with tracking ID `-1`. Verify fine pointing, text selection and one application of gain per motion event in both pointing and drag traces. With tapping enabled, replay a fast start that stock libinput classifies as a swipe. Require a left press and the first nonzero motion from the same input frame, with zero swipe events. Drag a known file URI from A to B with three fingers, continue with two, then lift. Assert one logical press and release, one matching payload at B, unchanged workspace and an idle seat.
+
+5. **Exercise failure paths.** Check the same fast trace with tapping disabled and on an external pad against stock behavior. Test immediate three-finger recontact, 3→1 release and device removal during drag. Removal must cancel the drag, clear grabs and deliver zero drops. Recreate the pad and verify its profile. Add four-finger navigation in S06 and lock during drag in S07.
+
+### Reproduce a failure
+
+On failure, save the seed, minimized trace, commit, lockfile hash, device descriptor, client events, `yam` revisions and frame IDs in CI. Use synthetic images for pixel diffs. `nix develop -c cargo xtask replay <trace>` replays policy events locally. Rerun raw device traces in the VM. Debug interactively with the nested backend and `WAYLAND_DISPLAY="$test_socket" foot`.
