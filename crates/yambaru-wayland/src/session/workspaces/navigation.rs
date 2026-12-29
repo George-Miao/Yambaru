@@ -548,6 +548,11 @@ impl State {
                 self.request_lock();
             }
             Shortcut::StopSharing => self.stop_sharing(),
+            Shortcut::TogglePresentation => {
+                if self.shortcut_output().is_some() {
+                    self.set_presenting(!self.idle.presenting);
+                }
+            }
             Shortcut::Screenshot => {
                 if let Some(output) = self.shortcut_output() {
                     self.start_picker(output);

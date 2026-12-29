@@ -519,6 +519,16 @@ impl State {
             .is_some_and(|lab| lab.policy == Policy::Desktop)
     }
 
+    // A newly probed head alone is not evidence of an active desktop.
+    pub(super) fn desktop_visible(&self) -> bool {
+        self.keyboard_active
+            && !self.locked()
+            && self
+                .workspaces
+                .as_ref()
+                .is_some_and(|lab| !lab.displayed.is_empty())
+    }
+
     fn start_workspaces(&mut self, policy: Policy) -> io::Result<()> {
         self.workspaces = Some(Box::new(Workspaces::new(&self.display, policy)?));
         self.shortcuts = Some(KeyboardShortcutsInhibitState::new::<State>(&self.display));

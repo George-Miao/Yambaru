@@ -77,7 +77,7 @@ impl Session {
         state.selections.access = Some(Box::new(Access {
             client,
             devices: Vec::new(),
-            open: state.control_available(),
+            open: state.desktop_visible(),
             epoch: 0,
         }));
         Ok(())
@@ -105,25 +105,16 @@ impl Session {
 }
 
 impl State {
-    fn control_available(&self) -> bool {
-        self.keyboard_active
-            && !self.locked()
-            && self
-                .heads
-                .iter()
-                .any(|head| self.workspace_status(head.id).is_some())
-    }
-
     fn manager_epoch(&self) -> Option<u64> {
         let access = self.selections.access.as_ref()?;
-        (access.open && self.control_available()).then_some(access.epoch)
+        (access.open && self.desktop_visible()).then_some(access.epoch)
     }
 
     pub(in crate::session) fn sync_data_control(&mut self) {
         let Some(access) = &self.selections.access else {
             return;
         };
-        let open = self.control_available();
+        let open = self.desktop_visible();
         if open == access.open {
             return;
         }

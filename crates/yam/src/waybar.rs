@@ -95,8 +95,14 @@ fn status(state: &State, connector: Option<&str>) -> Option<Value> {
         workspace.subscriptions.iter(),
     );
     tags(&mut tooltip, "Policy tags", displayed.flat_map(|p| &p.tags));
+    let mode = if state.presenting {
+        tooltip.push_str(" · Automatic lock paused");
+        " · Presenting"
+    } else {
+        ""
+    };
     Some(json!({
-        "text": format!("{} {layout}", index + 1),
+        "text": format!("{} {layout}{mode}", index + 1),
         "tooltip": tooltip,
         "class": if urgent { "urgent" } else { "active" },
     }))
@@ -220,6 +226,7 @@ mod tests {
                 },
             ],
             keyboard: Some(key(11)),
+            presenting: false,
         }
     }
 
@@ -263,6 +270,31 @@ mod tests {
                 json!({"text": "", "tooltip": "", "class": ""}),
             ]
         );
+    }
+
+    #[test]
+    fn presenting_updates_a_pinned_output_without_losing_urgency() {
+        let mut bar = Bar::new(Some("DP-2".into()));
+        let mut state = desktop();
+        let mut out = Vec::new();
+        state.outputs[1].workspaces[1].placements[0].urgent = true;
+        bar.update(&mut out, Some(&state)).unwrap();
+        state.presenting = true;
+        bar.update(&mut out, Some(&state)).unwrap();
+        bar.update(&mut out, Some(&State::default())).unwrap();
+        state.presenting = false;
+        bar.update(&mut out, Some(&state)).unwrap();
+        let [normal, paused, clear, restored]: [_; 4] = lines(&out).try_into().unwrap();
+        assert_eq!(paused["text"], "2 master-stack · Presenting");
+        assert_eq!(paused["class"], "urgent");
+        assert!(
+            paused["tooltip"]
+                .as_str()
+                .unwrap()
+                .contains("Automatic lock paused")
+        );
+        assert_eq!(clear, json!({"text": "", "tooltip": "", "class": ""}));
+        assert_eq!(restored, normal);
     }
 
     #[test]

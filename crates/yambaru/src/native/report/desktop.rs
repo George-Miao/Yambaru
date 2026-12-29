@@ -98,7 +98,9 @@ impl<'a> Inventory<'a> {
         };
         let mut workspaces = desktop::MAX_WORKSPACES;
         let mut placements = desktop::MAX_PLACEMENTS;
-        let mut changed = previous.is_none_or(|state| state.keyboard != self.keyboard);
+        let mut changed = previous.is_none_or(|state| {
+            state.keyboard != self.keyboard || state.presenting != self.session.presenting()
+        });
         let mut outputs = previous.into_iter().flat_map(|state| &state.outputs);
         for (index, output) in desktop.outputs().enumerate() {
             if index == desktop::MAX_OUTPUTS {
@@ -198,6 +200,7 @@ impl<'a> Inventory<'a> {
         State {
             outputs,
             keyboard: self.keyboard,
+            presenting: self.session.presenting(),
         }
     }
 }

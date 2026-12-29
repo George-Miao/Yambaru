@@ -45,7 +45,10 @@ impl Action {
         self.edits_window()
             || matches!(
                 self,
-                Self::Screenshot | Self::ScreenshotOutput | Self::ScreenshotWindow
+                Self::TogglePresentation
+                    | Self::Screenshot
+                    | Self::ScreenshotOutput
+                    | Self::ScreenshotWindow
             )
     }
 

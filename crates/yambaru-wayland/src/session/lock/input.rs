@@ -36,6 +36,7 @@ impl State {
     pub(in crate::session) fn enter_lock(&mut self) {
         // Revoke even a pending chooser before tearing down the desktop.
         self.stop_sharing();
+        self.set_presenting(false);
         self.sync_data_control();
         let saved = self.clear_layer_input();
         let focus = self.suspend_workspace_focus().or(saved);

@@ -112,6 +112,7 @@ pub enum Action {
     Close,
     Lock,
     StopSharing,
+    TogglePresentation,
     Screenshot,
     ScreenshotOutput,
     ScreenshotWindow,

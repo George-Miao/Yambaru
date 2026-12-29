@@ -17,6 +17,7 @@ pub(super) struct Idle {
     phase: Phase,
     watches: HashMap<Notification, Timer>,
     inhibitors: usize,
+    pub(super) presenting: bool,
     lock: Option<Timer>,
 }
 
@@ -51,6 +52,11 @@ impl Timer {
 }
 
 impl Session {
+    /// Explicit seat-wide pause, independent of visible app inhibitors.
+    pub fn presenting(&self) -> bool {
+        self.state.idle.presenting
+    }
+
     /// Set the trusted desktop's automatic lock delay. Disabling it does not
     /// release a lock or cancel any client's independent idle notification.
     /// A configured delay must be positive and fit within `u32::MAX` seconds.
@@ -116,6 +122,13 @@ impl State {
     pub(super) fn enable_idle(&mut self) {
         protocol::install(&self.display);
         self.idle.phase = Phase::Paused;
+    }
+
+    pub(super) fn set_presenting(&mut self, presenting: bool) {
+        if self.idle.presenting != presenting {
+            self.idle.presenting = presenting;
+            self.dirty = true;
+        }
     }
 
     fn idle_active(&self) -> bool {

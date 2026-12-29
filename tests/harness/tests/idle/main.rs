@@ -17,6 +17,7 @@ use yambaru_wayland::native::Event;
 mod client;
 #[path = "../support/common.rs"]
 mod common;
+mod presentation;
 #[path = "../support/server.rs"]
 mod server;
 

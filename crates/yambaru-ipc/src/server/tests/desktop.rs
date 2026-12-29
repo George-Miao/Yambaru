@@ -50,6 +50,7 @@ fn inventory(generation: u32) -> State {
     };
     State {
         keyboard: Some(output),
+        presenting: false,
         outputs: vec![Output {
             key: output,
             connector: "DP-1".into(),
@@ -143,10 +144,15 @@ fn lag_replaces_the_whole_model_and_redaction_supersedes_pending_publications() 
         assert_eq!(reset.revision, first.revision + 99);
         assert_eq!(*reset.state, inventory(100));
         let mut changed = inventory(100);
+        changed.presenting = true;
+        handle.publish_desktop(changed.clone());
+        let pause = read(&mut events).await;
+        assert_eq!(pause.revision, reset.revision + 1);
+        assert_eq!(*pause.state, changed);
         changed.outputs[0].workspaces[0].placements[0].urgent = true;
         handle.publish_desktop(changed.clone());
         let next = read(&mut events).await;
-        assert_eq!(next.revision, reset.revision + 1);
+        assert_eq!(next.revision, pause.revision + 1);
         assert_eq!(*next.state, changed);
         assert_eq!(handle.snapshot().counter, 2);
 

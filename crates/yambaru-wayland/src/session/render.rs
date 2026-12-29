@@ -242,6 +242,9 @@ impl State {
             .withdraw(&self.display, head.global, Instant::now());
         if let Some(lab) = &mut self.workspaces {
             lab.disconnect(id);
+            if self.idle.presenting && !self.desktop_visible() {
+                self.set_presenting(false);
+            }
             self.sync_data_control();
             self.reconcile_navigation();
             self.dirty = true;

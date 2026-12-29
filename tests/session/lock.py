@@ -54,6 +54,12 @@ def login(connector):
     entry.read(INSTALLED / "yambaru.desktop")
     settings = (RUNTIME / "output.toml").read_text()
     assert connector in settings
+    settings += f'''
+[[keyboard.extra_bindings]]
+code = {e.KEY_I}
+modifiers = ["super", "shift"]
+action = "toggle-presentation"
+'''
     settings += startup(["foot", "--app-id=probe", "--", sys.executable, __file__, "--reader"])
     PROFILE.parent.mkdir(parents=True)
     PROFILE.write_text(settings)
@@ -193,8 +199,10 @@ class Status:
             if not target["state"]["outputs"]:
                 assert event["state"]["outputs"]
 
-    def shown(self, target):
+    def shown(self, target, *, presenting=False):
         self.match(target)
+        assert target["state"].get("presenting", False) is presenting
+        suffix = " · Presenting" if presenting else ""
         head, = target["state"]["outputs"]
         view = head["displayed"]
         number, workspace = next((i, w) for i, w in enumerate(head["workspaces"], 1)
@@ -205,11 +213,12 @@ class Status:
         while True:
             line = self.bar.read(deadline)
             fields = line["tooltip"].split(" · ")
-            if (line["text"] == f"{number} {view['layout']}" and
+            if (line["text"] == f"{number} {view['layout']}{suffix}" and
                     f"Output: {head['connector']}" in fields and
                     f"Keyboard: {head['connector']}" in fields and
                     "Placements: 1" in fields and "Focused" in fields):
                 assert line["class"] in ("active", "urgent")
+                assert ("Automatic lock paused" in fields) is presenting
                 assert self.watch.process.poll() is None and self.bar.process.poll() is None
                 return
 
@@ -413,6 +422,14 @@ def exercise(keyboard, pad, status):
         "kind": "pinch", "fingers": 2, "route": "client", "state": "ended",
     })
     status.shown(probe(keyboard, e.KEY_A, "ready", "before"))
+
+    def presenting():
+        event = inventory()
+        if event["state"].get("presenting") and not native()["seat"]["keys_down"]:
+            return event
+
+    chord(keyboard, e.KEY_LEFTSHIFT, e.KEY_I)
+    status.shown(wait_for(presenting), presenting=True)
     # Disposable account only. No fixture, argv, environment, shell or output
     # contains this value. Use the ordinary guest shadow/PAM path.
     password = bytes(ord("1") + secrets.randbelow(9) for _ in range(14))
@@ -426,6 +443,7 @@ def exercise(keyboard, pad, status):
     visible = probe(keyboard, e.KEY_B, "before", "manual")
     assert "last_gesture" not in native()["seat"]
     status.shown(visible)
+    print("lock: manual lock ended presentation on both status feeds")
     offset = LOG.stat().st_size
     daemon = os.pidfd_open(int(PID.read_text()))
     try:

@@ -263,7 +263,13 @@ fn desktop_screenshot_masks_private_pixels_and_excludes_the_cursor() {
         surface.commit();
         conn.flush().unwrap();
         position(session).await;
+        session.state.set_presenting(true);
+        let badge = wait(session, 0).await;
+        let [blue, green, red, _] = pixel(session, 0, 8, 448);
+        assert!(red > 240 && green > 150 && blue < 100);
+        assert!(session.flip(badge, STAMP, badge.frame));
         let (first, public) = screenshot(session, 42).await;
+        assert_eq!(public.bgra.as_chunks::<4>().0[448 * 640 + 8], BLACK);
         assert_eq!((public.width, public.height), (640, 480));
         assert!(public.bgra[(48 * 640 + 48) * 4] > 140);
         assert_eq!(public.bgra.as_chunks::<4>().0[410 * 640 + 540], BLACK);

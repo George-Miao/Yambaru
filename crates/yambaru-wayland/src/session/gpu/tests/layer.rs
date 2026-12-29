@@ -296,11 +296,14 @@ fn fullscreen_restores_the_latest_panel_only_on_a_confirmed_flip() {
         let notice = shell.panel(Layer::Overlay, [40, 40]);
         shell.sync(session);
         notice.role.set_margin(0, 0, 0, 200);
+        session.state.set_presenting(true);
         shell.map(&panel, RED, 1);
         shell.map(&notice, GREEN, 2);
         shell.conn.flush().unwrap();
         let normal = wait(session, 0).await;
         assert_primary(pixel(session, 0, 96, 15), RED);
+        let badge = pixel(session, 0, 8, 448);
+        assert!(badge[2] > 240 && badge[0] < 100);
         assert!(session.flip(normal, Duration::from_millis(20), 1));
         shell.sync(session);
 
@@ -313,6 +316,8 @@ fn fullscreen_restores_the_latest_panel_only_on_a_confirmed_flip() {
             assert_primary(pixel(session, 0, x, 15), [173, 173, 173, 255]);
         }
         assert_primary(pixel(session, 0, 220, 15), GREEN);
+        assert_ne!(pixel(session, 0, 8, 448), badge);
+        assert!(session.presenting());
         assert!(session.flip(full, Duration::from_millis(100), 2));
 
         // Changing a hidden panel does not present it. Force a fresh
@@ -334,6 +339,7 @@ fn fullscreen_restores_the_latest_panel_only_on_a_confirmed_flip() {
         assert!(!shell.client.feedback.iter().any(|&(id, _)| id == 3));
         let restored = wait(session, 0).await;
         assert_primary(pixel(session, 0, 96, 15), BLUE);
+        assert_eq!(pixel(session, 0, 8, 448), badge);
         assert!(session.flip(restored, Duration::from_millis(220), 4));
         assert_eq!(shell.sync(session), [(3, 220)]);
         assert!(shell.client.feedback.contains(&(3, Some(4))));

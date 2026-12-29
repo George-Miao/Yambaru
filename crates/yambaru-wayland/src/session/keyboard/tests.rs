@@ -515,6 +515,7 @@ fn desktop_chords_own_one_pair_but_not_f12_or_inhibited_input() {
 #[test]
 fn desktop_actions_only_fire_on_a_fresh_press_after_cooldown() {
     for action in [
+        Action::TogglePresentation,
         Action::Screenshot,
         Action::ScreenshotOutput,
         Action::ScreenshotWindow,

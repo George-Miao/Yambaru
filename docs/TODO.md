@@ -2,7 +2,7 @@
 
 The [handoff](HANDOFF.md) defines the requirements and test fixtures. The [changelog](../CHANGELOG.md) records what landed under the same item IDs. Check an item after review, integration and its checks. Keep the stage exit open until its evidence is available, including any required hardware runs.
 
-**In progress: S07.3.** Add an opt-in presentation shortcut that pauses idle notifications and automatic locking. Show its state, keep manual locking available and cancel the pause on lock, reload or loss of the last active display.
+**In progress: S07.3.** Select an advertised display timing at login, fall back safely, report the result and recheck on reconnect and VT return.
 
 ## S00
 
@@ -212,6 +212,8 @@ With no manager configured, `yambaru-apps-vm` waited for Firefox to confirm the 
 **S07.3** Fullscreen hides ordinary top panels and idle labels on the controlling output. Overlay notifications and panels with exclusive keyboard access remain available. The headless checks cover a resize on another output and a fullscreen window with no drawable pixels. `yambaru-color` checks that a hidden panel's new buffer is presented only after a successful restore, even if the first display update fails. In `yambaru-shell-vm`, the pointer switches from Waybar to foot in fullscreen and back to the same panel on restore. A mako notification on Overlay stays clickable.
 
 `cargo xtask idle` exercises idle notification and inhibition. An inhibitor must belong to visible content to postpone the optional idle lock.
+
+[Presentation mode](../README.md#presentation-mode) is an explicit exception to automatic locking, with no default shortcut. `cargo xtask idle` checked two displays, the independent lifetime of an app's inhibitor, reload and loss of the last display. The Vulkan tests saw the reminder outside fullscreen but not in the screenshot. In `yambaru-lock-vm`, manual lock cleared the pause on both status feeds. PAM restored the application and the next idle lock still fired. The session, desktop, color, shell, sleep hook and sharing checks passed.
 
 [Desktop screenshots](../README.md#desktop-screenshots) use Super+Shift+P (`screenshot-output`) for the active output and Super+Ctrl+P (`screenshot-window`) for the visible body of the focused window. Super+P (`screenshot`) lets you drag a region, click an outlined window or press Enter for the output under the pointer. C toggles the crosshair. The private PNG is temporary.
 

@@ -286,6 +286,9 @@ impl State {
             foreground.destinations(targets)?;
         }
         if !targets.fullscreen {
+            if self.idle.presenting && kind.is_none() {
+                foreground.status(URGENT, "", "PRESENTING")?;
+            }
             foreground.roles(targets)?;
         }
         foreground.canvas.finish(foreground.font)
@@ -372,15 +375,26 @@ impl Foreground<'_> {
             } else {
                 (INVALID, "NO ")
             };
-            let bounds = badge(
-                area.origin.x + MARGIN,
-                (area.bottom() - i64::from(HEIGHT + MARGIN)) as i32,
-                self.width(prefix, action),
-            );
-            self.status = Some(bounds);
-            self.label(bounds, color, prefix, action)?;
+            self.status(color, prefix, action)?;
         }
         Ok(())
+    }
+
+    fn status(&mut self, color: u32, prefix: &str, text: &str) -> io::Result<()> {
+        let area = self.spec.area;
+        let width = self.width(prefix, text);
+        if area.size.height() < (HEIGHT + 2 * MARGIN) as u32
+            || area.size.width() < (width + 2 * MARGIN) as u32
+        {
+            return Ok(());
+        }
+        let bounds = badge(
+            area.origin.x + MARGIN,
+            (area.bottom() - i64::from(HEIGHT + MARGIN)) as i32,
+            width,
+        );
+        self.status = Some(bounds);
+        self.label(bounds, color, prefix, text)
     }
 
     fn width(&self, prefix: &str, text: &str) -> i32 {

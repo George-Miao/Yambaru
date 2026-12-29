@@ -41,6 +41,10 @@ pub struct State {
 
     /// Confirmed keyboard output, never inferred from output order.
     pub keyboard: Option<Key>,
+
+    /// Manual idle suppression, not a claim about application inhibitors.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub presenting: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -98,7 +102,7 @@ impl State {
     // for bounded arrays, keys and the reply envelope. Never serialize a
     // partial or internally inconsistent inventory.
     pub(crate) fn fits(&self) -> bool {
-        if self.outputs.len() > MAX_OUTPUTS {
+        if self.outputs.len() > MAX_OUTPUTS || self.presenting && self.outputs.is_empty() {
             return false;
         }
         let mut outputs = HashSet::new();

@@ -167,6 +167,7 @@ fn native_rejects_desktop_commands_but_keeps_layout_switching() {
         "'quit'",
         "'spawn'\ncommand=['foot']",
         "'toggle-layout'",
+        "'toggle-presentation'",
         "'toggle-floating'",
         "'toggle-maximized'",
         "'toggle-fullscreen'",
@@ -192,6 +193,7 @@ fn native_rejects_desktop_commands_but_keeps_layout_switching() {
 #[test]
 fn toggles_and_screenshots_require_a_press() {
     for action in [
+        "toggle-presentation",
         "toggle-floating",
         "toggle-maximized",
         "toggle-fullscreen",

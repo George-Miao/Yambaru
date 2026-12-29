@@ -12,7 +12,7 @@ use super::{State, Trigger};
 use crate::native;
 use crate::session::Session;
 use crate::session::ime::ImeKeyboard;
-use crate::session::keyboard::{Gate, Masks, Policy, Prepared, Request, Route, Status};
+use crate::session::keyboard::{Action, Gate, Masks, Policy, Prepared, Request, Route, Status};
 
 #[derive(Default)]
 pub(in crate::session) struct Keys {
@@ -59,6 +59,8 @@ impl State {
     }
 
     pub(in crate::session) fn install_keyboard(&mut self, prepared: Prepared) {
+        // The replacement can remove the only shortcut for ending a pause.
+        self.set_presenting(false);
         self.keys.policy.install(prepared);
         self.sync_keyboard();
     }
@@ -217,6 +219,8 @@ impl State {
             Route::Forward => self.deliver_key(code, down, time, None),
             Route::Ime(target) => self.deliver_key(code, down, time, Some(target)),
             Route::Callback => (self.binding)(),
+            // Held modifiers can keep the old keymap live across a reload.
+            Route::Fire(Action::TogglePresentation) if self.keys.policy.pending() => {}
             Route::Fire(action) => self.shortcut(action),
             Route::Release(command) => {
                 if let Some(source) = terminal {

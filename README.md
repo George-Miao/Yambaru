@@ -433,6 +433,31 @@ authenticates and requests unlock, input returns only after the desktop
 has been redrawn. Release keys held across the transition before using them
 again.
 
+### Presentation mode
+
+To pause automatic locking and idle notifications across all displays,
+add an explicit shortcut to your [desktop profile](#desktop-shortcuts).
+There is no default binding. For **Super + Shift + I**:
+
+```toml
+[[keyboard.extra_bindings]]
+code = 23
+modifiers = ["super", "shift"]
+action = "toggle-presentation"
+```
+
+Press once to start and again to stop. The desktop shows `PRESENTING`
+near the lower left, except in fullscreen, navigation previews and other
+temporary overlays. `yam waybar` adds `Presenting` to the layout and
+`yam desktop` includes `"presenting":true` in `state` only while active.
+The reminder is not part of screenshots or monitor shares.
+
+**Lock manually before walking away.** Super + L and `yam lock` still
+work. Locking, losing the last active display or successfully reloading
+the profile ends presentation mode. Normal idle timeouts start afresh
+once no visible app is inhibiting idle. This setting does not prevent
+system suspend.
+
 ### Lock command and optional sleep hook
 
 From the same `--native --desktop` login, `yam lock` requests the same
