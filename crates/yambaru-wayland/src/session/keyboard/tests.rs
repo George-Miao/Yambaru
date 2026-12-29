@@ -480,6 +480,16 @@ fn desktop_chords_own_one_pair_but_not_f12_or_inhibited_input() {
         (Gate::BlockedDesktop, 57, true, Route::Consume),
         (DESKTOP, 50, false, Route::Fire(Action::ToggleMaximized)),
         (DESKTOP, 33, false, Route::Fire(Action::ToggleFullscreen)),
+        (DESKTOP, 35, false, Route::Fire(Action::Minimize)),
+        (DESKTOP, 35, true, Route::Fire(Action::RestoreMinimized)),
+        (OPEN, 35, false, Route::Forward),
+        (OPEN, 35, true, Route::Forward),
+        (guarded, 35, false, Route::Consume),
+        (guarded, 35, true, Route::Consume),
+        (Gate::InhibitedDesktop, 35, false, Route::Forward),
+        (Gate::InhibitedDesktop, 35, true, Route::Forward),
+        (Gate::BlockedDesktop, 35, false, Route::Consume),
+        (Gate::BlockedDesktop, 35, true, Route::Consume),
         (OPEN, 50, false, Route::Forward),
         (guarded, 33, false, Route::Consume),
         (Gate::InhibitedDesktop, 33, false, Route::Forward),
@@ -524,13 +534,19 @@ fn desktop_actions_only_fire_on_a_fresh_press_after_cooldown() {
         Action::ToggleFloating,
         Action::ToggleMaximized,
         Action::ToggleFullscreen,
+        Action::Minimize,
+        Action::RestoreMinimized,
     ] {
         let config = |trigger| {
-            profile(vec![Binding {
+            let mut bindings = vec![Binding {
                 action: action.clone(),
                 cooldown_ms: 100,
                 ..shortcut(Key::Code(30), trigger)
-            }])
+            }];
+            if action == Action::Minimize {
+                bindings.push(super::shifted(35, Action::RestoreMinimized));
+            }
+            profile(bindings)
         };
         assert!(config(Trigger::Repeat).prepare().is_err());
         assert!(config(Trigger::Release).prepare().is_err());
@@ -666,6 +682,65 @@ fn protective_chord_is_immediate_and_uses_the_configured_modifiers() {
 }
 
 #[test]
+fn minimize_requires_reachable_restore_in_every_layout_without_protective_bindings() {
+    let minimize = super::shortcut(35, Action::Minimize);
+    let restore = |name: &str| Binding {
+        action: Action::RestoreMinimized,
+        modifiers: SUPER,
+        ..shortcut(Key::Symbol(name.into()), Trigger::Press)
+    };
+    let mut bindings = vec![minimize];
+    assert!(profile(bindings.clone()).prepare().is_err());
+    bindings.push(restore("udiaeresis"));
+    assert!(profile(bindings.clone()).prepare().is_err());
+    bindings.push(restore("semicolon"));
+    assert!(profile(bindings).prepare().unwrap().can_restore_minimized());
+
+    let missing_super = Profile {
+        options: vec!["altwin:alt_win".into()],
+        ..profile(vec![
+            Binding {
+                action: Action::Minimize,
+                ..shortcut(Key::Code(35), Trigger::Press)
+            },
+            super::shifted(35, Action::RestoreMinimized),
+        ])
+    };
+    assert!(missing_super.prepare().is_err());
+}
+
+#[test]
+fn restore_must_survive_a_deferred_keymap_replacement() {
+    let restore = || {
+        profile(vec![super::shifted(35, Action::RestoreMinimized)])
+            .prepare()
+            .unwrap()
+    };
+    let mut keys = keys(Profile {
+        layouts: vec!["us".into()],
+        ..Profile::desktop()
+    });
+    assert!(keys.can_restore_minimized());
+    let now = Instant::now();
+    keys.press(1, 30, DESKTOP, Default::default(), None, now);
+    keys.install(profile(Vec::new()).prepare().unwrap());
+    assert!(keys.apply(true, Masks::default()).is_none());
+    assert!(keys.pending());
+    assert!(!keys.can_restore_minimized());
+    keys.install(restore());
+    assert!(keys.can_restore_minimized());
+    keys.release(1, 30, false, DESKTOP, now);
+    keys.apply(true, Masks::default()).unwrap();
+
+    keys.install(profile(Vec::new()).prepare().unwrap());
+    keys.apply(true, Masks::default());
+    keys.install(restore());
+    assert!(!keys.can_restore_minimized());
+    keys.apply(true, Masks::default());
+    assert!(keys.can_restore_minimized());
+}
+
+#[test]
 fn stop_sharing_requires_reachable_keys_in_each_layout() {
     let stop = |name: &str| Binding {
         action: Action::StopSharing,
@@ -683,7 +758,8 @@ fn stop_sharing_requires_reachable_keys_in_each_layout() {
     let missing_super = Profile {
         layouts: vec!["us".into()],
         options: vec!["altwin:alt_win".into()],
-        ..Profile::desktop()
+        bindings: Some(vec![super::shifted(31, Action::StopSharing)]),
+        ..Profile::default()
     };
     assert!(!missing_super.prepare().unwrap().can_stop_sharing());
     assert!(profile(vec![stop("Shift_L")]).prepare().is_err());

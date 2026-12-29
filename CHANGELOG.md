@@ -16,6 +16,12 @@ Changes are grouped by [delivery stage](docs/TODO.md) and use the same item IDs 
 - **S09.2** [Share one monitor](README.md#optional-monitor-sharing) over PipeWire at up to 15 fps in SDR. A red border marks the monitor before video starts. Newly opened windows can appear in the stream. A paused stream can resume. To end sharing or cancel a prompt, press Super+Shift+S by default. Locking, leaving the seat or changing displays also cancels sharing.
   Changing which applications are protected cancels the prompt or stream. A new share requires fresh approval. This cannot recall frames already delivered.
 
+## [S08](docs/TODO.md#s08) - Layouts and window workflows
+
+### Unreleased
+
+- **S08.2** [Super+H](README.md#desktop-quickstart) minimizes the focused window and its shared copies. Super+Shift+H restores the latest one on the current workspace. `yam desktop` marks minimized placements and Waybar shows their count. Reloading cannot remove the last restore shortcut while windows are minimized.
+
 ## [S07](docs/TODO.md#s07) - Desktop session
 
 ### Unreleased

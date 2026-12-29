@@ -38,6 +38,8 @@ impl Action {
                 | Self::ToggleFloating
                 | Self::ToggleMaximized
                 | Self::ToggleFullscreen
+                | Self::Minimize
+                | Self::RestoreMinimized
         )
     }
 
@@ -112,13 +114,15 @@ type Chord = (u32, Modifiers, u32);
 #[derive(Debug)]
 pub(super) struct Plan {
     pub(super) can_stop_sharing: bool,
+    pub(super) can_restore_minimized: bool,
     commands: Vec<(Binding, Vec<Chord>)>,
     blocked: BTreeMap<(u32, u32), ModifiersState>,
 }
 
 // A navigation or drag consumes both edges without touching the seat's XKB
 // state. Resolve held modifiers against this profile (including remapped
-// Super), solely for protective chords. Never publish them to a client.
+// Super) for chord validation and protective shortcuts during a grab.
+// Never publish them to a client.
 fn blocked_modifiers(map: &xkb::Keymap) -> BTreeMap<(u32, u32), ModifiersState> {
     let mut modifiers = BTreeMap::new();
     let mut state = xkb::State::new(map);
@@ -196,6 +200,7 @@ impl Plan {
     pub(super) fn workspace(groups: u32) -> Self {
         Self {
             can_stop_sharing: false,
+            can_restore_minimized: false,
             commands: workspace_bindings()
                 .map(|binding| {
                     let Key::Code(code) = binding.key else {
@@ -271,26 +276,36 @@ impl Plan {
             }
             resolved.push((binding, chords));
         }
-        let blocked = if resolved
+        let protective = resolved
             .iter()
-            .any(|(binding, _)| binding.action.protective())
-        {
+            .any(|(binding, _)| binding.action.protective());
+        let binds = |action| resolved.iter().any(|(binding, _)| binding.action == action);
+        let blocked = if protective || binds(Action::RestoreMinimized) {
             blocked_modifiers(map)
         } else {
             BTreeMap::new()
         };
-        let can_stop_sharing = (0..map.num_layouts()).all(|group| {
-            resolved.iter().any(|(binding, chords)| {
-                binding.action == Action::StopSharing
-                    && chords
-                        .iter()
-                        .any(|&chord| chord.2 == group && reachable(map, &blocked, chord))
+        let in_every_layout = |action| {
+            (0..map.num_layouts()).all(|group| {
+                resolved.iter().any(|(binding, chords)| {
+                    binding.action == action
+                        && chords
+                            .iter()
+                            .any(|&chord| chord.2 == group && reachable(map, &blocked, chord))
+                })
             })
-        });
+        };
+        let can_restore_minimized = in_every_layout(Action::RestoreMinimized);
+        if !can_restore_minimized && binds(Action::Minimize) {
+            return Err(invalid(
+                "minimize requires a reachable restore-minimized shortcut in every layout",
+            ));
+        }
         Ok(Self {
-            can_stop_sharing,
+            can_stop_sharing: in_every_layout(Action::StopSharing),
+            can_restore_minimized,
             commands: resolved,
-            blocked,
+            blocked: if protective { blocked } else { BTreeMap::new() },
         })
     }
 }
@@ -334,6 +349,7 @@ fn resolve(map: &xkb::Keymap, key: &Key) -> io::Result<Vec<(u32, u32)>> {
 // its command through reload, including when the new map no longer binds it.
 #[derive(Default)]
 pub(super) struct Bindings {
+    pub(super) can_restore_minimized: bool,
     commands: BTreeMap<Chord, Rc<Command>>,
     blocked: BTreeMap<(u32, u32), ModifiersState>,
 }
@@ -357,6 +373,7 @@ impl Bindings {
                 resolved.insert(chord, command.clone());
             }
         }
+        self.can_restore_minimized = plan.can_restore_minimized;
         self.commands = resolved;
         self.blocked = plan.blocked;
     }

@@ -1,4 +1,5 @@
 use std::collections::BTreeSet;
+use std::num::NonZeroU64;
 use std::rc::Rc;
 
 use super::{Desktop, Error, Membership, Subscription, Window, Workspace, label, remember};
@@ -43,8 +44,12 @@ impl Workspace {
         }
     }
 
+    fn hides(&self, id: WindowId, window: &Window) -> bool {
+        window.hidden || self.hidden.contains(&id)
+    }
+
     fn allows(&self, id: WindowId, window: &Window) -> bool {
-        !window.minimized && !window.hidden && !self.hidden.contains(&id)
+        window.minimized.is_none() && !self.hides(id, window)
     }
 }
 
@@ -150,13 +155,16 @@ impl Desktop {
             })
     }
 
+    fn visible_space(&self, workspace: WorkspaceId) -> Option<&Workspace> {
+        let space = self.spaces.get(&workspace)?;
+        (!self.sleeping() && self.active(space.output?) == Some(workspace)).then_some(space)
+    }
+
     pub fn is_visible(&self, p: Placement) -> bool {
-        !self.sleeping()
-            && self.spaces.get(&p.workspace).is_some_and(|space| {
-                space.reasons.contains_key(&p.window)
-                    && space.output.and_then(|id| self.active(id)) == Some(p.workspace)
-            })
-            && self.allows(p)
+        self.visible_space(p.workspace).is_some_and(|space| {
+            space.reasons.contains_key(&p.window)
+                && space.allows(p.window, &self.windows[&p.window])
+        })
     }
 
     pub fn open(&mut self, home: WorkspaceId) -> Result<WindowId, Error> {
@@ -168,7 +176,7 @@ impl Desktop {
             Window {
                 home,
                 tags: BTreeSet::new(),
-                minimized: false,
+                minimized: None,
                 hidden: false,
                 urgent: false,
             },
@@ -375,9 +383,44 @@ impl Desktop {
         Ok(())
     }
 
+    pub fn is_minimized(&self, window: WindowId) -> bool {
+        self.windows
+            .get(&window)
+            .is_some_and(|window| window.minimized.is_some())
+    }
+
+    /// Includes minimized windows on inactive or detached workspaces.
+    pub fn has_minimized(&self) -> bool {
+        self.windows
+            .values()
+            .any(|window| window.minimized.is_some())
+    }
+
+    /// The serial belongs to the live window, independent of local focus and
+    /// membership changes. Repeating a request does not move it up the stack.
     pub fn set_minimized(&mut self, id: WindowId, minimized: bool) -> Result<(), Error> {
-        self.window(id)?.minimized = minimized;
+        let window = self.windows.get_mut(&id).ok_or(Error::Window(id))?;
+        if !minimized {
+            window.minimized = None;
+        } else if window.minimized.is_none() {
+            self.last_minimize = self.last_minimize.checked_add(1).ok_or(Error::Exhausted)?;
+            window.minimized = NonZeroU64::new(self.last_minimize);
+        }
         Ok(())
+    }
+
+    pub(crate) fn restorable(&self, workspace: WorkspaceId) -> Option<Placement> {
+        let space = self.visible_space(workspace)?;
+        let (_, window) = space
+            .order
+            .iter()
+            .filter_map(|&id| {
+                let window = &self.windows[&id];
+                let serial = window.minimized?;
+                (!space.hides(id, window)).then_some((serial, id))
+            })
+            .max()?;
+        Some(Placement { window, workspace })
     }
 
     /// Remember local focus without switching outputs or transferring control.

@@ -31,6 +31,7 @@ use smithay::{delegate_fractional_scale, delegate_shm, delegate_viewporter};
 use yambaru_core::layout::Expansion;
 
 pub(super) use super::buffer::mapped;
+use super::keyboard::{Gate, Scope};
 use super::{State, buffer, configure, server, subsurface};
 
 struct Identity {
@@ -531,6 +532,17 @@ impl XdgShellHandler for State {
             self.dirty = true;
         }
         configure::set_acknowledged(&surface, true);
+    }
+
+    fn minimize_request(&mut self, surface: ToplevelSurface) {
+        // An application can dismiss its own focused root, not an attached
+        // dialog's parent or a window underneath a shell grab.
+        if surface.parent().is_none()
+            && self.focused().is_some_and(|window| top(window) == &surface)
+            && self.keyboard_gate(false) == Gate::Open(Scope::Desktop)
+        {
+            self.minimize_focused();
+        }
     }
 
     fn maximize_request(&mut self, surface: ToplevelSurface) {

@@ -178,6 +178,8 @@ let
         "toggle-floating"
         "toggle-maximized"
         "toggle-fullscreen"
+        "minimize"
+        "restore-minimized"
         "previous-workspace"
         "next-workspace"
         "move-to-previous-workspace"
@@ -287,6 +289,8 @@ let
         "toggle-floating"
         "toggle-maximized"
         "toggle-fullscreen"
+        "minimize"
+        "restore-minimized"
         "screenshot"
         "screenshot-output"
         "screenshot-window"
@@ -313,6 +317,10 @@ let
     let
       keys = settings.keyboard or { };
       shortcuts = (keys.bindings or [ ]) ++ (keys.extra_bindings or [ ]);
+      hasAction = action: lib.any (binding: binding.action == action) shortcuts;
+      # Defaults supply both recovery shortcuts. Either list can inherit one
+      # from an include. The compositor checks reachability after merging.
+      replaced = keys ? bindings && (!(settings ? include) || keys ? extra_bindings);
       layouts = keys.layouts or [ ];
       variants = keys.variants or [ ];
       inheritedLayouts = settings ? include && !(keys ? layouts);
@@ -343,14 +351,12 @@ let
         variants == [ ] || builtins.length variants == builtins.length layouts
     ) "Yambaru keyboard variants must align with layouts.";
     assert lib.all checkBinding shortcuts;
-    # Either list can independently inherit a stop key. The compositor checks
-    # the merged shortcuts against every effective layout.
     assert lib.assertMsg (
-      !(settings.desktop.screencast or false)
-      || !(keys ? bindings)
-      || (settings ? include && !(keys ? extra_bindings))
-      || lib.any (binding: binding.action == "stop-sharing") shortcuts
+      !replaced || !(settings.desktop.screencast or false) || hasAction "stop-sharing"
     ) "Yambaru monitor sharing requires a stop-sharing shortcut when replacing the default bindings.";
+    assert lib.assertMsg (
+      !replaced || !(hasAction "minimize") || hasAction "restore-minimized"
+    ) "Yambaru minimize requires a restore-minimized shortcut when replacing the default bindings.";
     settings;
 in
 mkOption {

@@ -4,7 +4,7 @@ Use the [delivery map](#delivery-map) to find a stage. Each checklist has expand
 
 See [AGENTS.md](../AGENTS.md) for ownership and review, and the README for the [target demo](../README.md#target-demo), [runtime contracts](../README.md#architecture) and [test fixtures](../README.md#test-pipeline).
 
-**In progress: S08.2.** Minimize and restore desktop windows with the keyboard and honor focused XDG minimize requests. Keep placement order, shared views and focus tied to confirmed frames. Gate B remains open for physical qualification.
+**In progress: S08.1.** Add a grid alongside scrolling columns and master-stack. Keep the three orders independent across client churn and report the confirmed layout to panels. Gate B remains open for physical qualification.
 
 ## Delivery map
 
@@ -441,6 +441,10 @@ The picker waits for its prompt to appear and keeps input away from apps until t
 **Acceptance.** Round-trip each layout while clients change. Test failed launches, rapid scratchpad toggles, keyboard navigation, accessibility and privacy changes mid-transition.
 
 </details>
+
+**S08.2** [Super+H and Super+Shift+H](../README.md#desktop-quickstart) minimize a family across all shared views and restore the latest eligible window on the keyboard workspace. Client checks covered focusless restore, fullscreen, dialogs, shared displays, denied background requests, grabs and a profile without a restore chord. A rejected Vulkan frame did not return the keyboard to the window. `yam desktop` and Waybar distinguish minimized and offscreen windows.
+
+`yambaru-session` checked the generated shortcuts. `yambaru-desktop-vm` restored the same foot window after a rejected keymap replacement, replug and VT return. The replacement succeeded after restore. Both that guest and `yambaru-navigation-vm` checked the cancelled and successful swipe against the current workspace generation and switch count. `yambaru-session-vm` also passed. Simulated fullscreen, sticky windows, always-on-top and scratchpads remain open.
 
 ## S09
 

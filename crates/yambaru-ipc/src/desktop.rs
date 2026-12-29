@@ -92,6 +92,12 @@ pub struct Placement {
     pub home: bool,
     pub tags: Vec<String>,
     pub urgent: bool,
+
+    /// Policy state shared by all copies. The previous image can still be
+    /// on screen until the replacement frame is presented.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub minimized: bool,
+
     pub displayed: bool,
     pub controller: bool,
     pub focused: bool,

@@ -192,6 +192,7 @@ fn rejects_bad_files_and_unsafe_desktop_settings_without_dumping_commands() {
         "outputs.Panel.mode='auto'\noutputs.Panel.white_nits=0",
         "outputs.Panel.timing={width=1920,height=1080,refresh_mhz=0}",
         "desktop.screencast=true\nkeyboard.bindings=[]",
+        "keyboard.bindings=[{code=49, action='minimize'}]",
     ] {
         fs::write(dir.join("desktop.toml"), format!("version=1\n{setting}")).unwrap();
         check(dir, &CHECK, 1);

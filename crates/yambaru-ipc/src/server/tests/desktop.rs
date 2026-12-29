@@ -71,6 +71,7 @@ fn inventory(generation: u32) -> State {
                     home: true,
                     tags: vec!["work".into()],
                     urgent: false,
+                    minimized: false,
                     displayed: true,
                     controller: true,
                     focused: true,

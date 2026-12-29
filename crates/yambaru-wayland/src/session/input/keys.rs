@@ -28,6 +28,10 @@ impl Keys {
         self.policy.status()
     }
 
+    pub(in crate::session) fn can_restore_minimized(&self) -> bool {
+        self.policy.can_restore_minimized()
+    }
+
     pub(in crate::session) fn request(&mut self, request: Request) -> bool {
         // Limit the work between dispatches, reserving a final quit even
         // when a burst of presses has exhausted the spawn budget.

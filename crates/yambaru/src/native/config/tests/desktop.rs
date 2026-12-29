@@ -95,6 +95,43 @@ fn extra_bindings_extend_only_the_selected_desktop_shortcuts() {
 }
 
 #[test]
+fn minimize_requires_restore_after_combining_desktop_bindings() {
+    let minimize = "{code=49, action='minimize', cooldown_ms=150}";
+    let restore = "{code=50, action='restore-minimized', cooldown_ms=200}";
+    let base = "version=1\n[keyboard]\nlayouts=['us','ru']";
+    let native = format!("{base}\nbindings=[{minimize}]");
+    let error = parse(native.as_bytes(), Policy::Native).err().unwrap();
+    assert!(error.to_string().contains("requires --desktop"), "{error}");
+
+    for shortcuts in [
+        format!("extra_bindings=[{minimize}]"),
+        format!("bindings=[{restore}]"),
+        format!("bindings=[{restore}]\nextra_bindings=[{minimize}]"),
+    ] {
+        let text = format!("{base}\n{shortcuts}");
+        parse(text.as_bytes(), Policy::DesktopLogin).unwrap();
+    }
+
+    let text = format!("{base}\nbindings=[{minimize}]\nextra_bindings=[{restore}]");
+    let file: File = toml::from_str(&text).unwrap();
+    let bindings = file.keyboard.resolve(true).unwrap().bindings.unwrap();
+    assert_eq!(bindings[0].action, Action::Minimize);
+    assert_eq!(bindings[1].action, Action::RestoreMinimized);
+    parse(text.as_bytes(), Policy::DesktopLogin).unwrap();
+
+    for shortcuts in [
+        format!("bindings=[{minimize}]"),
+        format!("bindings=[]\nextra_bindings=[{minimize}]"),
+        format!("bindings=[{minimize}, {{symbol='h', action='restore-minimized'}}]"),
+    ] {
+        let text = format!("{base}\n{shortcuts}");
+        for policy in [Policy::DesktopLogin, Policy::DesktopReload] {
+            assert!(parse(text.as_bytes(), policy).is_err(), "accepted {text}");
+        }
+    }
+}
+
+#[test]
 fn extra_bindings_require_desktop_even_when_empty() {
     for extra in [
         "keyboard.extra_bindings=[]",
@@ -113,6 +150,8 @@ fn extra_bindings_cannot_shadow_a_chord_in_any_layout() {
         ("", "symbol='q'\nmodifiers=['super']"),
         ("", "code=33\nmodifiers=['super']"),
         ("", "symbol='m'\nmodifiers=['super']"),
+        ("", "code=35\nmodifiers=['super']"),
+        ("", "code=35\nmodifiers=['super','shift']"),
         // Physical M on US produces a comma on French AZERTY.
         ("", "symbol='comma'\nmodifiers=['super']"),
         ("", "symbol='s'\nmodifiers=['shift','super']"),
@@ -171,6 +210,7 @@ fn native_rejects_desktop_commands_but_keeps_layout_switching() {
         "'toggle-floating'",
         "'toggle-maximized'",
         "'toggle-fullscreen'",
+        "'restore-minimized'",
         "'screenshot'",
         "'screenshot-output'",
         "'screenshot-window'",
@@ -191,22 +231,27 @@ fn native_rejects_desktop_commands_but_keeps_layout_switching() {
 }
 
 #[test]
-fn toggles_and_screenshots_require_a_press() {
+fn window_edits_presentation_and_screenshots_require_a_press() {
     for action in [
         "toggle-presentation",
         "toggle-floating",
         "toggle-maximized",
         "toggle-fullscreen",
+        "minimize",
+        "restore-minimized",
         "screenshot",
         "screenshot-output",
         "screenshot-window",
     ] {
         for list in ["bindings", "extra_bindings"] {
+            let restore = if action == "minimize" && list == "bindings" {
+                "keyboard.extra_bindings=[{code=50, action='restore-minimized'}]"
+            } else {
+                ""
+            };
             for trigger in ["release", "repeat"] {
-                let text = format!(
-                    "version=1\n[[keyboard.{list}]]\ncode=33\naction='{action}'\ntrigger='\
-                     {trigger}'"
-                );
+                let binding = format!("code=33, action='{action}', trigger='{trigger}'");
+                let text = format!("version=1\n{restore}\nkeyboard.{list}=[{{{binding}}}]");
                 let error = parse(text.as_bytes(), Policy::DesktopLogin).err().unwrap();
                 assert!(
                     error.to_string().contains("press"),

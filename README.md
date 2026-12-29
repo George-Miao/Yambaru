@@ -64,6 +64,11 @@ exact command and tty, then `kill -TERM PID` with its numeric process ID.
   **Super + F** uses the whole display. Press the same shortcut again to
   restore the window. If you entered fullscreen from maximized, Super + F
   returns to maximized. Super + M has no effect while fullscreen.
+- **Super + H** minimizes the focused window, including its dialogs and
+  shared copies. **Super + Shift + H** restores the most recently minimized
+  window on the keyboard workspace, even when nothing has focus. Its tile
+  or floating bounds stay in place. Exit another window's maximized or
+  fullscreen view first if it would cover the restored window.
 - **Super + P** opens the [SDR screenshot picker](#desktop-screenshots).
   **Super + Shift + P** saves the active output immediately.
   **Super + Ctrl + P** saves just the focused window.
@@ -125,9 +130,15 @@ action = "move-to-next-workspace"
 With [Home Manager](#optional-wayland-login), set
 `wayland.windowManager.yambaru.settings.keyboard.extra_bindings` to a list
 of the same entries. Only the desktop accepts `extra_bindings`, even an
-empty list. The move actions, `toggle-floating`, `toggle-maximized` and
-`toggle-fullscreen` are also desktop-only. They run on press, not on
-release or repeat.
+empty list. The move actions, `toggle-floating`, `toggle-maximized`,
+`toggle-fullscreen`, `minimize` and `restore-minimized` are also
+desktop-only. They run on press, not on release or repeat.
+
+If you bind `minimize`, keep a reachable `restore-minimized` shortcut in
+every keyboard layout. Without a restore shortcut the desktop ignores
+app requests to minimize. Only the focused top-level window can request
+it, outside a grab. Restore minimized windows before reloading a profile
+that removes the last restore shortcut.
 
 **Explicit `keyboard.bindings` replaces all defaults.** Omit it to keep
 them or set `bindings = []` under `[keyboard]` to clear them. After includes
@@ -628,7 +639,8 @@ its transfer, discard stale and partial data and request a fresh snapshot.
 On each entry in `state.outputs`,
 `displayed` gives the confirmed workspace, layout and overview, or `null`
 before presentation. The ordered `workspaces` list, subscriptions and tags
-describe policy, not visibility. A placement's `displayed`, `controller` and
+describe policy, not visibility. `minimized` is present and true on each
+copy of a minimized window. A placement's `displayed`, `controller` and
 `focused` flags distinguish a visible copy from the one receiving input.
 The stream omits window titles and application IDs.
 
@@ -708,7 +720,8 @@ config directory. The custom module runs `yam waybar`, which reads the
 
 Leave out `interval`: the command emits changes without polling. It shows
 the keyboard output's one-based workspace number and layout, with placement
-count, urgency and tags in the tooltip when available. With default bindings,
+count, minimized count, urgency and tags in the tooltip when available.
+With default bindings,
 **Super + Space** changes the layout and **Super + Page Up / Page Down**
 switches workspaces. To pin a connector,
 use e.g. `yam waybar --output eDP-1`. A missing, ambiguous or not yet

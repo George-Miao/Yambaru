@@ -161,6 +161,185 @@ fn shared() -> (Scene, Target, Target, Target) {
 }
 
 #[test]
+fn restore_minimized_uses_suppression_order_not_focus_or_membership_order() {
+    let (mut scene, [a, b, c]) = strip();
+    let workspace = a.placement.workspace;
+    for target in [b, a, c] {
+        let from = scene.control().lifetime(target).unwrap();
+        assert!(scene.minimize(from));
+        assert!(!scene.minimize(from));
+        scene.solve(head, mapped).unwrap();
+    }
+    assert_eq!(scene.desktop().focused(workspace), None);
+    scene
+        .desktop_mut()
+        .set_minimized(b.placement.window, true)
+        .unwrap();
+    for target in [c, a, b] {
+        assert!(scene.desktop().has_minimized());
+        assert_eq!(scene.restore_minimized(workspace), Some(target.placement));
+        assert_eq!(
+            scene.desktop().focused(workspace),
+            Some(target.placement.window)
+        );
+        assert_eq!(scene.control_mut().keyboard(target), Transfer::Rejected);
+        scene.solve(head, mapped).unwrap();
+        assert_eq!(scene.control().role(target), Some(Role::Owner));
+    }
+    assert!(!scene.desktop().has_minimized());
+    assert_eq!(scene.restore_minimized(workspace), None);
+}
+
+#[test]
+fn minimize_withdraws_both_heads_and_restore_reveals_the_subscribed_column() {
+    let (mut scene, first, home, copy) = shared();
+    let workspace = copy.placement.workspace;
+    let window = home.placement.window;
+    let preview = scene.control().lifetime(copy).unwrap();
+    assert!(!scene.minimize(preview));
+    let from = scene.control().lifetime(home).unwrap();
+    assert!(scene.minimize(from));
+    let changes = scene.solve(head, mapped).unwrap();
+    for target in [home, copy] {
+        assert!(changes.contains(&Change::Leave(window, target.output)));
+        assert!(scene.desktop().is_member(target.placement));
+        assert!(!scene.desktop().is_visible(target.placement));
+    }
+
+    // The restored column is beyond the right edge until it is focused.
+    scene.layout_mut(workspace).unwrap().set_width(
+        first.placement.window,
+        Width::Logical(NonZeroU32::new(800).unwrap()),
+    );
+    assert_eq!(scene.restore_minimized(workspace), Some(copy.placement));
+    assert_eq!(scene.desktop().home(window), Some(home.placement.workspace));
+    assert_eq!(scene.desktop().focused(workspace), Some(window));
+    assert_eq!(scene.control().owner(window), None);
+    scene.solve(head, mapped).unwrap();
+    assert_eq!(scene.control().role(home), Some(Role::Owner));
+    assert_eq!(scene.control().role(copy), Some(Role::Preview));
+    assert_eq!(scene.control().view(copy).unwrap().slot.origin.x, 400);
+    assert_eq!(scene.restore_minimized(home.placement.workspace), None);
+}
+
+#[test]
+fn restore_minimized_skips_hidden_and_departed_members_without_forgetting_them() {
+    let (mut scene, [a, b, c]) = strip();
+    let workspace = a.placement.workspace;
+    let desktop = scene.desktop_mut();
+    for target in [a, b, c] {
+        desktop
+            .set_minimized(target.placement.window, true)
+            .unwrap();
+    }
+    desktop.hide(b.placement).unwrap();
+    desktop.set_hidden(c.placement.window, true).unwrap();
+    assert_eq!(scene.restore_minimized(workspace), Some(a.placement));
+    assert_eq!(scene.restore_minimized(workspace), None);
+    scene.desktop_mut().unhide(b.placement).unwrap();
+    assert_eq!(scene.restore_minimized(workspace), Some(b.placement));
+
+    let window = c.placement.window;
+    let desktop = scene.desktop_mut();
+    let other = *desktop.list(c.output).unwrap().last().unwrap();
+    desktop.move_home(window, other).unwrap();
+    desktop.set_hidden(window, false).unwrap();
+    assert_eq!(scene.restore_minimized(workspace), None);
+    assert_eq!(scene.restore_minimized(other), None);
+    scene.desktop_mut().activate(c.output, other).unwrap();
+    scene.desktop_mut().set_sleeping(true);
+    assert_eq!(scene.restore_minimized(other), None);
+    scene.desktop_mut().set_sleeping(false);
+    assert_eq!(
+        scene.restore_minimized(other),
+        Some(Placement {
+            window,
+            workspace: other,
+        })
+    );
+}
+
+#[test]
+fn minimize_cannot_follow_a_rejoined_copy_or_a_recycled_window_slot() {
+    let (mut scene, _, home, copy) = shared();
+    let window = home.placement.window;
+    assert_eq!(scene.control_mut().keyboard(copy), Transfer::Applied);
+    let stale = scene.control().lifetime(copy).unwrap();
+    scene.desktop_mut().unshare(window, "docs").unwrap();
+    scene.desktop_mut().share(window, "docs").unwrap();
+    assert!(!scene.minimize(stale));
+    scene.solve(head, mapped).unwrap();
+
+    let from = scene.control().lifetime(home).unwrap();
+    assert!(scene.minimize(from));
+    assert!(scene.desktop().is_minimized(window));
+    scene.desktop_mut().close(window).unwrap();
+    let workspace = copy.placement.workspace;
+    let replacement = scene.desktop_mut().open(workspace).unwrap();
+    assert_eq!(window.slot(), replacement.slot());
+    assert_ne!(window, replacement);
+    assert!(!scene.minimize(from));
+    assert!(!scene.desktop().is_minimized(window));
+    assert!(!scene.desktop().is_minimized(replacement));
+    assert!(!scene.desktop().has_minimized());
+    assert_eq!(scene.restore_minimized(workspace), None);
+}
+
+#[test]
+fn grabs_and_another_expansion_block_restore_without_consuming_it() {
+    let (mut scene, [a, b]) = strip();
+    let workspace = a.placement.workspace;
+    let from = scene.control().lifetime(a).unwrap();
+    scene
+        .desktop_mut()
+        .set_minimized(b.placement.window, true)
+        .unwrap();
+    scene.solve(head, mapped).unwrap();
+    let grab = scene.control_mut().begin_grab(a, Grab::Modal).unwrap();
+    assert!(!scene.minimize(from));
+    assert_eq!(scene.restore_minimized(workspace), None);
+    scene.control_mut().end_grab(grab);
+    let pan = scene.begin_pan(a.output).unwrap();
+    assert_eq!(scene.restore_minimized(workspace), None);
+    scene.control_mut().end_grab(pan);
+    for kind in [Expansion::Maximized, Expansion::Fullscreen] {
+        let expansion = Some((a.placement.window, kind));
+        scene.layout_mut(workspace).unwrap().expand(expansion);
+        assert_eq!(scene.restore_minimized(workspace), None);
+        assert_eq!(scene.layout(workspace).unwrap().expansion(), expansion);
+    }
+    scene.layout_mut(workspace).unwrap().expand(None);
+    assert_eq!(scene.restore_minimized(workspace), Some(b.placement));
+}
+
+#[test]
+fn minimizing_an_expanded_float_keeps_its_expansion_and_underlying_bounds() {
+    let (mut scene, [a, b]) = strip();
+    let Placement { workspace, window } = a.placement;
+    let bounds = Rect {
+        origin: Point { x: 17, y: 29 },
+        size: Size::new(300, 180).unwrap(),
+    };
+    let layout = scene.layout_mut(workspace).unwrap();
+    layout.placement_mut(window).unwrap().floating = Some(bounds);
+    let expansion = Some((window, Expansion::Fullscreen));
+    layout.expand(expansion);
+    scene.solve(head, mapped).unwrap();
+    let from = scene.control().lifetime(a).unwrap();
+    assert!(scene.minimize(from));
+    scene.solve(head, mapped).unwrap();
+    assert_eq!(scene.control().role(b), Some(Role::Owner));
+    assert_eq!(scene.restore_minimized(workspace), Some(a.placement));
+    scene.solve(head, mapped).unwrap();
+    assert_eq!(scene.layout(workspace).unwrap().expansion(), expansion);
+    assert_eq!(scene.control().view(a).unwrap().slot, head(a.output).area);
+    assert_eq!(scene.control().view(b), None);
+    scene.layout_mut(workspace).unwrap().expand(None);
+    scene.solve(head, mapped).unwrap();
+    assert_eq!(scene.control().view(a).unwrap().slot, bounds);
+}
+
+#[test]
 fn moving_home_rejects_a_preview_grab_and_rejoined_source() {
     let (mut scene, origin, home, preview) = shared();
     let window = home.placement.window;

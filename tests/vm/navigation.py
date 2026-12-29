@@ -94,7 +94,7 @@ def receipt(after, mode="idle", *, escape_held=False):
 
 
 def overview(pair, keyboard, pad, head, initial):
-    assert initial["focus"] is not None and head["workspace"]["switches"] == 1
+    assert initial["focus"] is not None
     pair.mode("observe")
     pinch_in(pad)
     shown, live = receipt(head["presented_frame"], "overview")
@@ -129,10 +129,13 @@ def overview(pair, keyboard, pad, head, initial):
     assert final["workspace"] == head["workspace"], final
 
 
-def navigate(pair, pad, frame):
-    head, initial = receipt(frame)
+def navigate(pair, pad, baseline):
+    head, initial = receipt(baseline["presented_frame"])
     origin = head["workspace"]
-    assert origin["switches"] == 0 and initial["focus"] is not None
+    # Pruning a closed terminal can already have replaced a workspace on
+    # this head. Opening the pair must not count as another switch.
+    assert head["generation"] == baseline["generation"]
+    assert origin == baseline["workspace"] and initial["focus"] is not None
     pair.mode("observe")
     strokes = []
     previous = head
@@ -142,7 +145,7 @@ def navigate(pair, pad, frame):
             tracking, live = receipt(previous["presented_frame"], "switch")
             assert tracking["generation"] == head["generation"]
             assert identity(tracking["workspace"]) == identity(origin)
-            assert tracking["workspace"]["switches"] == 0
+            assert tracking["workspace"]["switches"] == origin["switches"]
             assert live["focus"] == initial["focus"]
             assert live["swipes_4"] == initial["swipes_4"] + count, live
             assert live["last_gesture"] == {
@@ -170,7 +173,8 @@ def navigate(pair, pad, frame):
         check_trace(events(witness), *strokes, lift)
         print("navigation: client pinch and active, cancelled and ended gesture reports matched")
     destination = previous["workspace"]
-    assert identity(destination) != identity(origin) and destination["switches"] == 1
+    assert identity(destination) != identity(origin)
+    assert destination["switches"] == origin["switches"] + 1
     assert settled["focus"] is None, settled
     pair.one("keyboard_leave", "B")
     return previous
@@ -223,14 +227,14 @@ def transfer(pair, mouse, pad, destination):
     return final, state
 
 
-def exercise(keyboard, mouse, pad, frame):
+def exercise(keyboard, mouse, pad, baseline):
     with clients(gestures=True) as original:
         assert {ev["client"] for ev in original.all("frame")} == {"A", "B"}
         identity = profile(snapshot())
         center_y(mouse)
         aim(mouse)
         client_pinch(original, pad)
-        destination = navigate(original, pad, frame)
+        destination = navigate(original, pad, baseline)
         with clients(gestures=True) as pair:
             head, state = transfer(pair, mouse, pad, destination)
             overview(pair, keyboard, pad, head, state)
@@ -246,7 +250,10 @@ def exercise(keyboard, mouse, pad, frame):
 
 def main():
     with devices() as (keyboard, mouse), open_pad() as pad:
-        exercise(keyboard, mouse, pad, start(export=False))
+        start(export=False)
+        baseline, _ = receipt(None)
+        assert baseline["workspace"]["switches"] == 0
+        exercise(keyboard, mouse, pad, baseline)
 
 
 if __name__ == "__main__":

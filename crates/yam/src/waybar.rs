@@ -70,16 +70,22 @@ fn status(state: &State, connector: Option<&str>) -> Option<Value> {
         tooltip.push_str(" · Keyboard: ");
         label(&mut tooltip, &keyboard.connector);
     }
-    let displayed = workspace.placements.iter().filter(|p| p.displayed);
     let mut count = 0;
+    let mut minimized = 0;
     let mut focused = false;
     let mut urgent = false;
-    for placement in displayed.clone() {
-        count += 1;
-        focused |= placement.focused;
-        urgent |= placement.urgent;
+    for placement in &workspace.placements {
+        minimized += usize::from(placement.minimized);
+        if placement.displayed {
+            count += 1;
+            focused |= placement.focused;
+            urgent |= placement.urgent;
+        }
     }
     write!(tooltip, " · Placements: {count}").unwrap();
+    if minimized != 0 {
+        write!(tooltip, " · Minimized: {minimized}").unwrap();
+    }
     if focused {
         tooltip.push_str(" · Focused");
     }
@@ -94,6 +100,7 @@ fn status(state: &State, connector: Option<&str>) -> Option<Value> {
         "Policy subscriptions",
         workspace.subscriptions.iter(),
     );
+    let displayed = workspace.placements.iter().filter(|p| p.displayed);
     tags(&mut tooltip, "Policy tags", displayed.flat_map(|p| &p.tags));
     let mode = if state.presenting {
         tooltip.push_str(" · Automatic lock paused");
@@ -188,6 +195,7 @@ mod tests {
                 home: true,
                 tags: vec!["editor".into()],
                 urgent: false,
+                minimized: false,
                 displayed: true,
                 controller: true,
                 focused: true,
@@ -197,6 +205,7 @@ mod tests {
                 home: true,
                 tags: vec!["pending".into()],
                 urgent: true,
+                minimized: false,
                 displayed: false,
                 controller: false,
                 focused: false,
@@ -270,6 +279,24 @@ mod tests {
                 json!({"text": "", "tooltip": "", "class": ""}),
             ]
         );
+    }
+
+    #[test]
+    fn minimized_count_distinguishes_hidden_windows_without_showing_their_tags() {
+        let mut bar = Bar::new(None);
+        let mut state = desktop();
+        let mut out = Vec::new();
+        bar.update(&mut out, Some(&state)).unwrap();
+        state.outputs[1].workspaces[1].placements[1].minimized = true;
+        bar.update(&mut out, Some(&state)).unwrap();
+        state.outputs[1].workspaces[1].placements[1].minimized = false;
+        bar.update(&mut out, Some(&state)).unwrap();
+        let [before, hidden, restored]: [_; 3] = lines(&out).try_into().unwrap();
+        assert_eq!(restored, before);
+        assert_eq!(hidden["class"], "active");
+        let tooltip = hidden["tooltip"].as_str().unwrap();
+        assert!(tooltip.contains("Placements: 1 · Minimized: 1 · Focused"));
+        assert!(!tooltip.contains("pending"));
     }
 
     #[test]

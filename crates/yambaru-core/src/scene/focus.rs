@@ -50,6 +50,43 @@ impl Scene {
             && self.desktop.allows(resident)
     }
 
+    /// Suppress every placement of the presented keyboard owner. The next
+    /// solve withdraws its views without retiring any layout slots.
+    pub fn minimize(&mut self, from: Lifetime) -> bool {
+        if self.control.grab().is_some() || !self.anchored(from) {
+            return false;
+        }
+        if self
+            .desktop
+            .set_minimized(from.target().placement.window, true)
+            .is_err()
+        {
+            return false;
+        }
+        self.control.command();
+        true
+    }
+
+    /// Undo the latest eligible minimize here, including a tag match. Reveal
+    /// locally but leave control and keyboard transfer to solve and
+    /// presentation.
+    pub fn restore_minimized(&mut self, workspace: WorkspaceId) -> Option<Placement> {
+        if self.control.grab().is_some() {
+            return None;
+        }
+        let placement = self.desktop.restorable(workspace)?;
+        if self.covered(placement) {
+            return None;
+        }
+        self.desktop
+            .set_minimized(placement.window, false)
+            .expect("restorable window is live");
+        self.focus(placement)
+            .expect("restored member is not hidden");
+        self.control.command();
+        Some(placement)
+    }
+
     /// Relocate the presented keyboard owner's home on its controlling head.
     /// Like a drop, this reveals a clipped column but does not switch the
     /// workspace or grant input. The caller follows the placement after solve.

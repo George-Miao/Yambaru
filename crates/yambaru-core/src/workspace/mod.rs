@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::num::NonZeroU64;
 use std::rc::Rc;
 
 use crate::id::Ids;
@@ -77,6 +78,7 @@ pub struct Desktop {
     space_ids: Ids<WorkspaceId>,
     output_ids: Ids<OutputId>,
     windows: BTreeMap<WindowId, Window>,
+    last_minimize: u64,
     spaces: BTreeMap<WorkspaceId, Workspace>,
     tags: BTreeMap<Rc<str>, Tag>,
     outputs: BTreeMap<OutputId, Head>,
@@ -88,7 +90,7 @@ pub struct Desktop {
 struct Window {
     home: WorkspaceId,
     tags: BTreeSet<Rc<str>>,
-    minimized: bool,
+    minimized: Option<NonZeroU64>,
     hidden: bool,
     urgent: bool,
 }
@@ -136,6 +138,7 @@ impl Desktop {
             space_ids: Ids::new(epoch),
             output_ids: Ids::new(epoch),
             windows: BTreeMap::new(),
+            last_minimize: 0,
             spaces: BTreeMap::new(),
             tags: BTreeMap::new(),
             outputs: BTreeMap::new(),

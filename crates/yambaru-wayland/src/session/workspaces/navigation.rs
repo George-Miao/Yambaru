@@ -460,6 +460,35 @@ impl State {
         (lab.members.get(&target.placement.window) == Some(&self.focus_id()?)).then_some(target)
     }
 
+    pub(in crate::session) fn minimize_focused(&mut self) {
+        if self.keys.can_restore_minimized()
+            && let Some(from) = self.window_source()
+            && self.workspaces.as_mut().unwrap().scene.minimize(from)
+        {
+            // Preserve the confirmed keyboard head even if this was its
+            // last window. Never redirect input before the replacement flip.
+            self.schedule_workspace_focus(from.target().placement.workspace);
+            self.navigation_changed();
+        }
+    }
+
+    fn restore_minimized(&mut self) {
+        let Some(output) = self.shortcut_output() else {
+            return;
+        };
+        let lab = self.workspaces.as_mut().unwrap();
+        if lab.pending_focus.is_some() || lab.reveal.is_some() || lab.follow.is_some() {
+            return;
+        }
+        let workspace = lab.displayed[&output].workspace;
+        if let Some(placement) = lab.scene.restore_minimized(workspace) {
+            // As with a move, wait for the solve to find a live placement,
+            // then require presentation before granting the keyboard.
+            lab.follow = Some(Target { output, placement });
+            self.navigation_changed();
+        }
+    }
+
     fn toggle_floating(&mut self) {
         let Some(target) = self.shortcut_target() else {
             return;
@@ -593,6 +622,8 @@ impl State {
             Shortcut::ToggleFloating => self.toggle_floating(),
             Shortcut::ToggleMaximized => self.toggle_expansion(Expansion::Maximized),
             Shortcut::ToggleFullscreen => self.toggle_expansion(Expansion::Fullscreen),
+            Shortcut::Minimize => self.minimize_focused(),
+            Shortcut::RestoreMinimized => self.restore_minimized(),
             Shortcut::PreviousWorkspace => self.step_workspace(-1),
             Shortcut::NextWorkspace => self.step_workspace(1),
             Shortcut::MoveToPreviousWorkspace => self.move_focused(-1),

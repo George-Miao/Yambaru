@@ -81,6 +81,7 @@ impl<'a> Inventory<'a> {
             home: self.scene.desktop().home(window) == Some(workspace),
             tags: Vec::new(),
             urgent: self.session.workspace_urgent(window),
+            minimized: self.scene.desktop().is_minimized(window),
             displayed: role.is_some(),
             controller: role == Some(Role::Owner),
             focused: self.focus == Some(target),
@@ -145,6 +146,7 @@ impl<'a> Inventory<'a> {
                             old.window != p.window
                                 || old.home != p.home
                                 || old.urgent != p.urgent
+                                || old.minimized != p.minimized
                                 || old.displayed != p.displayed
                                 || old.controller != p.controller
                                 || old.focused != p.focused

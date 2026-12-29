@@ -117,6 +117,15 @@ impl<I> Policy<I> {
         self.pending.is_some()
     }
 
+    // A deferred keymap can take effect as soon as the minimize chord is up.
+    pub(in crate::session) fn can_restore_minimized(&self) -> bool {
+        self.bindings.can_restore_minimized
+            && self
+                .pending
+                .as_ref()
+                .is_none_or(|(next, _)| next.can_restore_minimized())
+    }
+
     pub(in crate::session) fn apply(&mut self, allowed: bool, masks: Masks) -> Option<Update> {
         let (next, replace) = self.pending.as_ref()?;
         let locks = Locks {

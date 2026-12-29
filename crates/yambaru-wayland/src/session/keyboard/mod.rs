@@ -105,6 +105,8 @@ pub enum Action {
     ToggleFloating,
     ToggleMaximized,
     ToggleFullscreen,
+    Minimize,
+    RestoreMinimized,
     PreviousWorkspace,
     NextWorkspace,
     MoveToPreviousWorkspace,
@@ -186,6 +188,11 @@ impl Prepared {
     pub fn can_stop_sharing(&self) -> bool {
         self.bindings.can_stop_sharing
     }
+
+    /// Every effective layout has a reachable restore shortcut.
+    pub fn can_restore_minimized(&self) -> bool {
+        self.bindings.can_restore_minimized
+    }
 }
 
 impl Profile {
@@ -212,6 +219,8 @@ impl Profile {
                 shifted(57, Action::ToggleFloating),
                 shortcut(50, Action::ToggleMaximized),
                 shortcut(33, Action::ToggleFullscreen),
+                shortcut(35, Action::Minimize),
+                shifted(35, Action::RestoreMinimized),
                 shortcut(104, Action::PreviousWorkspace),
                 shortcut(109, Action::NextWorkspace),
                 shifted(104, Action::MoveToPreviousWorkspace),

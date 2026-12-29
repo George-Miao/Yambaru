@@ -188,6 +188,42 @@ def screenshots(keyboard):
     print("desktop: private sRGB screenshots exclude protected terminals")
 
 
+def minimize(keyboard):
+    before = idle_head(None, focused=True, ready=lambda: framed("startup"))
+    epoch, revision, _, owner = inventory(before)
+    chord(keyboard, e.KEY_H)
+    hidden = idle_head(before["presented_frame"], focused=False)
+    assert hidden["workspace"] == before["workspace"]
+
+    def minimized():
+        record = json.loads(check_output(["yam", "desktop"], timeout=3, **pilot()))
+        assert record["epoch"] == epoch and record["revision"] > revision
+        output, = record["state"]["outputs"]
+        active = output["displayed"]["workspace"]
+        assert identity(active) == identity(before["workspace"])
+        window, = [p for ws in output["workspaces"] for p in ws["placements"]]
+        assert window["window"] == owner and window["home"] and window["minimized"]
+        assert not any(window[name] for name in ("displayed", "controller", "focused"))
+
+    minimized()
+    # An otherwise valid replacement must not strand the only application.
+    no_keys = "[keyboard]\nbindings = []\n"
+    offset = LOG.stat().st_size
+    reload_profile(no_keys, valid=False)
+    diagnostic(offset, "yambaru: config reload rejected: restore minimized windows")
+    lifecycle()
+    resumed = idle_head(None, focused=False)
+    minimized()
+    chord(keyboard, e.KEY_LEFTSHIFT, e.KEY_H)
+    restored = idle_head(resumed["presented_frame"], focused=True)
+    current, _, spaces, focused = inventory(restored)
+    assert current == epoch and focused == owner
+    assert all(not p.get("minimized") for ws in spaces for p in ws["placements"])
+    reload_profile(no_keys)
+    reload_profile("")
+    print("desktop: minimized terminal survived rejected reload, hotplug and VT return")
+
+
 def close_terminal(keyboard, name, after=None):
     head = idle_head(after, focused=True, ready=lambda: framed(name))
     line, = [row for row in LAUNCHES.read_text().splitlines() if row.startswith(name + " ")]
@@ -497,10 +533,10 @@ def main():
         print("desktop: HDR request settled on verified SDR without an EDID")
         clipboard_access()
         screenshots(keyboard)
+        minimize(keyboard)
         close_terminal(keyboard, "startup")
-        lifecycle()
         origin = idle_head(None, focused=False)
-        destination = exercise(keyboard, mouse, pad, origin["presented_frame"])
+        destination = exercise(keyboard, mouse, pad, origin)
         blank = empty_tail(destination, origin)
         quit_with_terminal(keyboard, shortcuts(keyboard, mouse, blank))
 

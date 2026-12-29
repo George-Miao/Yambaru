@@ -328,6 +328,26 @@ let
     action = "toggle-floating";
     cooldown_ms = 250;
   };
+  minimize = {
+    code = 49;
+    modifiers = [
+      "super"
+      "ctrl"
+    ];
+    action = "minimize";
+    cooldown_ms = 150;
+  };
+  restore = {
+    code = 49;
+    modifiers = [
+      "super"
+      "ctrl"
+      "shift"
+    ];
+    action = "restore-minimized";
+    trigger = "press";
+    cooldown_ms = 200;
+  };
   presentation = {
     code = 23;
     modifiers = [
@@ -354,6 +374,8 @@ let
     maximize
     fullscreen
     floating
+    minimize
+    restore
     presentation
     picker
     screenshot
@@ -680,6 +702,38 @@ in
       keyboard.extra_bindings = [ moveNext ];
     };
     assert rejected (lib.recursiveUpdate inheritedStop { keyboard.extra_bindings = [ ]; });
+    assert !(rejected { keyboard.extra_bindings = [ minimize ]; });
+    assert !(rejected { keyboard.bindings = [ restore ]; });
+    assert
+      !(rejected {
+        keyboard.bindings = [ minimize ];
+        keyboard.extra_bindings = [ restore ];
+      });
+    assert
+      !(rejected {
+        include = [ "shortcuts.toml" ];
+        keyboard.bindings = [ minimize ];
+      });
+    assert rejected { keyboard.bindings = [ minimize ]; };
+    assert rejected {
+      keyboard.bindings = [ ];
+      keyboard.extra_bindings = [ minimize ];
+    };
+    assert rejected {
+      include = [ "shortcuts.toml" ];
+      keyboard.bindings = [ minimize ];
+      keyboard.extra_bindings = [ ];
+    };
+    assert lib.all
+      (
+        trigger:
+        rejected { keyboard.extra_bindings = [ (minimize // { inherit trigger; }) ]; }
+        && rejected { keyboard.bindings = [ (restore // { inherit trigger; }) ]; }
+      )
+      [
+        "release"
+        "repeat"
+      ];
     assert rejected {
       keyboard.extra_bindings = (stopBinding { cooldown_ms = 1; }).keyboard.bindings;
     };
@@ -782,6 +836,8 @@ in
           {"code": 33, "modifiers": ["super"], "action": "toggle-maximized", "cooldown_ms": 150},
           {"symbol": "comma", "modifiers": ["super"], "action": "toggle-fullscreen", "trigger": "press"},
           {"symbol": "space", "modifiers": ["super", "ctrl"], "action": "toggle-floating", "cooldown_ms": 250},
+          {"code": 49, "modifiers": ["super", "ctrl"], "action": "minimize", "cooldown_ms": 150},
+          {"code": 49, "modifiers": ["super", "ctrl", "shift"], "action": "restore-minimized", "trigger": "press", "cooldown_ms": 200},
           {"code": 23, "modifiers": ["super", "shift"], "action": "toggle-presentation"},
           {"code": 99, "modifiers": ["shift"], "action": "screenshot"},
           {"code": 99, "action": "screenshot-output"},

@@ -314,6 +314,18 @@ pub(super) async fn run(
                     // the serialized keymap. Commit the scene and both
                     // pipelines together before either input profile can
                     // change.
+                    if config
+                        .keyboard
+                        .as_ref()
+                        .is_some_and(|keys| !keys.can_restore_minimized())
+                        && session
+                            .workspace_scene()
+                            .is_some_and(|scene| scene.desktop().has_minimized())
+                    {
+                        return Err(io::Error::other(
+                            "restore minimized windows before removing their restore shortcut",
+                        ));
+                    }
                     session.configure_scene(config.graphics, config.window)?;
                     session.reload_native(config.pads)?;
                     if let Some(keyboard) = config.keyboard {

@@ -12,8 +12,10 @@ use yambaru_core::layout::Mode;
 use yambaru_render::Renderer;
 
 use super::{Client, Session, TestInput, attach, pixel, sync, wait};
+use crate::keyboard::Profile;
 use crate::native::Event;
 use crate::session::State;
+use crate::session::tests::receive;
 use crate::{GraphicsConfig, SceneProfile, Style, Timing, WindowConfig, WorkspaceMode};
 
 pub(super) fn render(heads: usize, test: impl AsyncFnOnce(&mut Session)) {
@@ -94,21 +96,26 @@ pub(super) async fn settle(session: &mut Session) {
     }
 }
 
+// A proposed owner is still inactive before the flip. Compare the actual
+// client buffer independently of focus and preview dimming on each head.
+fn unshaded(session: &mut Session) {
+    session
+        .set_workspace_scene(SceneProfile {
+            timing: Timing::REDUCED,
+            style: Style {
+                preview_dim: 0,
+                inactive_dim: 0,
+                ..Style::default()
+            },
+        })
+        .unwrap();
+}
+
 #[test]
 #[ignore = "requires isolated Lavapipe"]
 fn desktop_shared_window_keeps_sdr_while_its_primary_switches_to_pq_and_back() {
     run(2, State::enable_desktop, async |session| {
-        // Compare the same untagged client pixels, without preview dimming.
-        session
-            .set_workspace_scene(SceneProfile {
-                timing: Timing::REDUCED,
-                style: Style {
-                    preview_dim: 0,
-                    inactive_dim: 0,
-                    ..Style::default()
-                },
-            })
-            .unwrap();
+        unshaded(session);
         session.input(TestInput::Motion(540., 410., 1));
         let patches = |gray| {
             let mut file = tempfile::tempfile().unwrap();
@@ -204,6 +211,52 @@ fn desktop_shared_window_keeps_sdr_while_its_primary_switches_to_pq_and_back() {
         sync(session, &conn, &mut events, &mut client);
         assert_eq!(client.color_changes.len(), 2);
         assert_ne!(client.color_changes[0], client.color_changes[1]);
+    });
+}
+
+#[test]
+#[ignore = "requires isolated Lavapipe"]
+fn rejected_restore_cannot_authorize_keyboard_focus() {
+    render_desktop(async |session| {
+        session.install_keyboard(Profile::desktop().prepare().unwrap());
+        unshaded(session);
+        session.input(TestInput::Motion(540., 410., 1));
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(&[173; 16384]).unwrap();
+        let (conn, mut queue, mut app, root) = attach(session, &file);
+        app.seat.as_ref().unwrap().get_keyboard(&queue.handle(), ());
+        conn.flush().unwrap();
+        settle(session).await;
+        receive(&mut queue, &mut app);
+        assert_eq!(app.focused.as_ref(), Some(&root));
+        let (head, owner) = session.workspace_keyboard().unwrap();
+        let owner = owner.unwrap();
+
+        app.toplevel.as_ref().unwrap().set_minimized();
+        conn.flush().unwrap();
+        let hidden = wait(session, 0).await;
+        assert_eq!(pixel(session, 0, 160, 240), pixel(session, 0, 480, 240));
+        assert!(session.flip(hidden, session.state.started.elapsed(), hidden.frame));
+        settle(session).await;
+        receive(&mut queue, &mut app);
+        assert_eq!(app.focused, None);
+        assert_eq!(session.workspace_keyboard(), Some((head, None)));
+
+        for (i, code) in [125, 42, 35, 35, 42, 125].into_iter().enumerate() {
+            session.input(TestInput::Key(code, i < 3, 10 + i as u32));
+        }
+        let rejected = wait(session, 0).await;
+        assert_eq!(pixel(session, 0, 160, 240), [173, 173, 173, 255]);
+        assert_eq!(session.workspace_keyboard(), Some((head, None)));
+        assert!(session.fail(rejected));
+        let retry = wait(session, 0).await;
+        assert_eq!(pixel(session, 0, 160, 240), [173, 173, 173, 255]);
+        assert_eq!(session.workspace_keyboard(), Some((head, None)));
+        assert!(session.flip(retry, session.state.started.elapsed(), retry.frame));
+        settle(session).await;
+        receive(&mut queue, &mut app);
+        assert_eq!(app.focused.as_ref(), Some(&root));
+        assert_eq!(session.workspace_keyboard(), Some((head, Some(owner))));
     });
 }
 
