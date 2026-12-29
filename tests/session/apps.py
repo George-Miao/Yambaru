@@ -232,15 +232,18 @@ def close(keyboard, path):
 def workflow(keyboard, status, frame):
     first, _ = status.shown(1, focused=False)
     chord(keyboard, e.KEY_F)
-    trace_event(FIREFOX, rb'xdg_toplevel[@#]\d+\.set_title\(".*Yambaru clipboard test', timeout=25)
+    trace_event(FIREFOX, rb'xdg_toplevel[@#]\d+\.set_title\(".*Yambaru clipboard ready', timeout=25)
     trace_event(FIREFOX, rb"wl_keyboard[@#]\d+\.enter\(")
     firefox = running(FIREFOX)
     print("apps: guest pid firefox", firefox.name, flush=True)
     frame = desktop(frame, focused=True)
     browser = status.shown(1, focused=True)
     assert browser[0] == first
-    # Let Firefox process the selection and present it before Ctrl+C.
+    # A newer frame can still belong to page loading. Require the focused
+    # Firefox field to report the whole selection before asking it to copy.
+    offset = FIREFOX.stat().st_size
     ctrl(keyboard, e.KEY_A)
+    trace_event(FIREFOX, rb'xdg_toplevel[@#]\d+\.set_title\(".*Yambaru selection complete', offset)
     frame = desktop(frame, focused=True)
     offset = FIREFOX.stat().st_size
     ctrl(keyboard, e.KEY_C)

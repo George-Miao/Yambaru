@@ -2,3 +2,15 @@
 <meta charset="utf-8">
 <title>Yambaru clipboard test</title>
 <textarea autofocus readonly cols="40">Yambaru: Firefox → foot</textarea>
+<script>
+  // Observe actual browser input. Never select text or touch the clipboard here.
+  const field = document.querySelector("textarea");
+  function report() {
+    if (!document.hasFocus() || document.activeElement !== field) return;
+    document.title = field.selectionStart === 0 && field.selectionEnd === field.value.length
+      ? "Yambaru selection complete" : "Yambaru clipboard ready";
+  }
+  window.addEventListener("focus", report, true);
+  field.addEventListener("select", report);
+  report();
+</script>
