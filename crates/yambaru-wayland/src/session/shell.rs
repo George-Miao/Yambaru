@@ -6,6 +6,7 @@ use smithay::desktop::{
 };
 use smithay::input::Seat;
 use smithay::input::pointer::{CursorImageStatus, Focus};
+use smithay::output::Output;
 use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::ResizeEdge;
 use smithay::reexports::wayland_server::protocol::wl_buffer::WlBuffer;
 use smithay::reexports::wayland_server::protocol::wl_output::WlOutput;
@@ -734,7 +735,11 @@ impl ShmHandler for State {
     }
 }
 
-impl OutputHandler for State {}
+impl OutputHandler for State {
+    fn output_bound(&mut self, _: Output, output: WlOutput) {
+        self.workspace_lists.bound(&output);
+    }
+}
 impl FractionalScaleHandler for State {}
 
 delegate_fractional_scale!(State);

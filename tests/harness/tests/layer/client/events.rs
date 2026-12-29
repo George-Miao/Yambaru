@@ -13,6 +13,7 @@ use super::{ExtSessionLockManagerV1, ExtSessionLockV1, ZwlrLayerShellV1, ZwlrLay
 
 #[derive(Default)]
 pub(super) struct Events {
+    pub(super) workspaces: super::workspaces::Catalog,
     pub(super) configure: Option<(u32, u32, u32)>,
     pub(super) closed: bool,
     pub(super) frame: bool,

@@ -2,7 +2,7 @@
 
 The [handoff](HANDOFF.md) defines the requirements and test fixtures. The [changelog](../CHANGELOG.md) records what landed under the same item IDs. Check an item after review, integration and its checks. Keep the stage exit open until its evidence is available, including any required hardware runs.
 
-**In progress: S07.2.** Expose ordinary workspaces to trusted panels through `ext-workspace-v1`. Keep tags and placements in `yam desktop`. Check confirmed switches, output replacement and lock redaction.
+**In progress: S07.3.** Add a desktop shortcut to save a private SDR image of the active output. Check both renderers, protected windows and revocation on lock or output replacement. Region and window selection follow separately.
 
 ## S00
 
@@ -160,7 +160,7 @@ The [window scene lab](../README.md#window-scene-lab) uses the last displayed fr
 **Gate B: installable desktop** | Opt-in SDR preview. Keep the existing login as a fallback. | Services, Integration, Session
 
 - [x] **S07.1** Validate TOML and Nix settings, resolve includes and reload rules atomically with rollback.
-- [ ] **S07.2** Package the session and CLI, status reporting, Waybar, portals, NixOS and Home Manager modules.
+- [x] **S07.2** Package the session and CLI, status reporting, Waybar, portals, NixOS and Home Manager modules.
 - [ ] **S07.3** Provide panels, decorations, selection, restricted data control, output controls, idle handling and SDR screenshots.
 - [ ] **S07.4** Authorize privileged protocols and keep all outputs covered through hotplug and locker failure.
 - [ ] **Exit** Exercise login, rollback, reload under grab, slow subscribers, lock and recovery, hotplug and resume. Run the native demo.
@@ -192,6 +192,10 @@ The SDR desktop can reload [protected application IDs](../README.md#output-color
 The NixOS [monitor sharing option](../README.md#optional-monitor-sharing) selects a separate package and a ScreenCast backend for Yambaru. It requires D-Bus, desktop portals, WirePlumber and a PipeWire server running version 1.6 or later. The session profile must opt in separately and keep a stop shortcut available in every keyboard layout.
 
 [Desktop status](../README.md#desktop-status-and-waybar) separates the ordered workspace list from what each output actually displayed. `yam desktop --watch` sends complete snapshots, so a slow reader can skip intermediate revisions. `yam waybar` formats the confirmed view for a custom module.
+
+[Standard workspace lists](../README.md#standard-workspace-lists) give trusted shell clients one read-only `ext-workspace-v1` group per output. The active flag uses the same presentation evidence as `yam desktop`. Workspace numbers follow list order and are not permanent identities.
+
+`cargo xtask layer` checked late output binds, migration and return of a workspace on unplug and replug, urgency, child destruction and revocation on lock. In `yambaru-shell-vm`, Waybar received both active flag changes together on each switch to the empty workspace and back. Its custom `yam waybar` module still followed the layout. This completes the controls item, not the physical Gate B checks.
 
 [Gesture and grab diagnostics](../README.md#gesture-and-grab-diagnostics) are available in explicit native snapshots. A gesture's route stays with its original finger count. The pointer owner can change during a press, for example when a file drag starts. Neither field identifies the receiving window.
 

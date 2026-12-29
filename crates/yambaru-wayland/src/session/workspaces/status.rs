@@ -20,6 +20,21 @@ impl Workspaces {
             .or(self.keyboard_output)
     }
 
+    pub(in crate::session::workspaces) fn view(
+        &self,
+        output: OutputId,
+    ) -> Option<(WorkspaceId, Mode, bool)> {
+        let shown = self.displayed.get(&output)?;
+        if self.scene.desktop().output(shown.workspace) != Some(output) {
+            return None;
+        }
+        Some((
+            shown.workspace,
+            shown.targets.layout?,
+            matches!(shown.preview, Some(Preview::Overview { .. })),
+        ))
+    }
+
     pub(in crate::session::workspaces) fn displayed_role(&self, target: Target) -> Option<Role> {
         let shown = self.displayed.get(&target.output)?;
         if shown.workspace != target.placement.workspace
@@ -42,16 +57,7 @@ impl Session {
     /// Workspace, layout and overview from the last successful flip. An
     /// unpresented head or a destination no longer on that head has no view.
     pub fn displayed_workspace(&self, output: OutputId) -> Option<(WorkspaceId, Mode, bool)> {
-        let lab = self.state.workspaces.as_ref()?;
-        let shown = lab.displayed.get(&output)?;
-        if lab.scene.desktop().output(shown.workspace) != Some(output) {
-            return None;
-        }
-        Some((
-            shown.workspace,
-            shown.targets.layout?,
-            matches!(shown.preview, Some(Preview::Overview { .. })),
-        ))
+        self.state.workspaces.as_ref()?.view(output)
     }
 
     /// Canonical placement on the confirmed image. Passive navigation and

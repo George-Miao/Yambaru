@@ -566,6 +566,19 @@ use e.g. `yam waybar --output eDP-1`. A missing, ambiguous or not yet
 displayed output clears the module. Disconnect clears it and ends the
 command; restart it to reconnect.
 
+### Standard workspace lists
+
+A panel started via `desktop.shell` can also use `ext-workspace-v1`.
+For example, add `"ext/workspaces"` to `modules-left` in Waybar and set
+`"ext/workspaces": {"disable-scroll": true}`. This module is read-only.
+Switch with **Super + Page Up / Page Down**.
+
+Each output has its own numbered list, including the empty last workspace.
+The active marker follows presentation, not a requested switch. An urgent
+window marks its workspaces for attention. Locking or leaving the seat
+withdraws the lists. Ordinary application connections cannot read them.
+Use `yam waybar` or `yam desktop --watch` for layouts, tags and placements.
+
 ## Build and check
 
 Use x86_64 Linux with Nix and the `nix-command` and `flakes` experimental

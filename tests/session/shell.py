@@ -49,10 +49,12 @@ def login(connector):
 shell = {json.dumps(shell)}
 autostart = {json.dumps([[*SCRIPT, "--client", "foot"]])}
 ''')
-    # The only label is vertical. Changing its text from '1 scroll' to
-    # '1 master-stack' must grow the strip, irrespective of font metrics.
+    # The vertical label determines the height. Changing its text from
+    # '1 scroll' to '1 master-stack' must grow the strip.
     (SETTINGS / "waybar.json").write_text(json.dumps({
         "layer": "top", "position": "top", "exclusive": True,
+        "modules-left": ["ext/workspaces"],
+        "ext/workspaces": {"disable-scroll": True},
         "modules-center": ["custom/yam"],
         "custom/yam": {
             "exec": 'yam waybar | tee "$XDG_RUNTIME_DIR/waybar.jsonl"',
@@ -79,6 +81,8 @@ on-button-left=dismiss
 WIRE = (
     r"(zwlr_layer_shell_v1[@#][0-9]+\.get_layer_surface|"
     r"zwlr_layer_surface_v1[@#][0-9]+\.(set_anchor|set_exclusive_zone|ack_configure|destroy)|"
+    r"ext_workspace_handle_v1[@#][0-9]+\.(name|state)|ext_workspace_manager_v1[@#][0-9]+\.done|"
+    r"ext_workspace_group_handle_v1[@#][0-9]+\.(output_enter|workspace_enter)|"
     r"wl_shm_pool[@#][0-9]+\.create_buffer|wl_callback[@#][0-9]+\.done|"
     r"wl_buffer[@#][0-9]+\.destroy|"
     r"wl_surface[@#][0-9]+\.(frame|attach|commit|destroy|set_buffer_scale|set_buffer_transform)|"
@@ -279,6 +283,29 @@ def layouts(keyboard, head):
     return frame, previous, surface
 
 
+def workspace_list(keyboard, frame):
+    # Check the standard Wayland module independently of the custom module's
+    # JSON pipe. Both handles must change in one batch on each real switch.
+    trace_event(BAR, rb"ext_workspace_group_handle_v1[@#]\d+\.output_enter\(")
+    trace_event(BAR, rb'ext_workspace_handle_v1[@#]\d+\.name\("2"\)')
+    trace = BAR.read_text()
+    home, tail = [re.search(rf'(ext_workspace_handle_v1[@#]\d+)\.name\("{n}"\)', trace)[1]
+                  for n in (1, 2)]
+    assert home != tail
+    for handle in (home, tail):
+        trace_event(BAR, rf"ext_workspace_group_handle_v1[@#]\d+\.workspace_enter\({handle}\)".encode())
+    for keycode, source, target in ((e.KEY_PAGEDOWN, home, tail), (e.KEY_PAGEUP, tail, home)):
+        offset = BAR.stat().st_size
+        chord(keyboard, keycode)
+        frame = desktop(frame, focused=target == home)
+        trace_event(BAR, rf"{target}\.state\(1\)".encode(), offset)
+        trace_event(BAR, rb"ext_workspace_manager_v1[@#]\d+\.done\(\)", offset)
+        batch, _ = re.split(r"ext_workspace_manager_v1[@#]\d+\.done\(\)", BAR.read_text()[offset:], 1)
+        assert f"{source}.state(0)" in batch and f"{target}.state(1)" in batch
+    print("shell: Waybar tracked both workspace switches through the workspace protocol")
+    return frame
+
+
 def top_strip(mouse, zone):
     # Move from the client into the top strip, staying inside the bar's
     # horizontal span. Do not move again until the new frame has presented.
@@ -406,6 +433,8 @@ def main():
         assert running(BAR) == bar and running(FOOT) == foot
         assert seat()["pointer"] == point and seat()["focus"] == focused
         print("shell: fullscreen retained notifications and restored Waybar space")
+        frame = workspace_list(keyboard, frame)
+        assert seat()["focus"] == focused
         offset = FOOT.stat().st_size
         options = pilot()
         options["env"]["PYTHONPATH"] = os.environ["PYTHONPATH"]

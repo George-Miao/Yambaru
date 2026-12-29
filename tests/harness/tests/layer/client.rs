@@ -34,6 +34,7 @@ use super::common::{DISPLAY, TIMEOUT};
 use super::{Client, Server};
 
 mod events;
+mod workspaces;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Authority {
@@ -45,7 +46,7 @@ enum Authority {
 impl Authority {
     fn check(self, interface: &str) {
         match interface {
-            "zwlr_layer_shell_v1" => assert_eq!(self, Self::Shell),
+            "zwlr_layer_shell_v1" | "ext_workspace_manager_v1" => assert_eq!(self, Self::Shell),
             "ext_session_lock_manager_v1" => assert_eq!(self, Self::Lock),
             "zwp_input_method_manager_v2"
             | "zwlr_data_control_manager_v1"

@@ -154,6 +154,7 @@ struct State {
     selections: selection::Selections,
     idle: idle::Idle,
     layer: layer::Layers,
+    workspace_lists: workspaces::Lists,
     lock: lock::Lock,
     cast: cast::Cast,
     seats: SeatState<Self>,
@@ -480,6 +481,7 @@ impl Session {
         if !self.state.locked() {
             self.state.pace_background();
         }
+        self.state.publish_workspace_lists();
         self.server.flush(&mut self.state)?;
         Ok(true)
     }
@@ -563,6 +565,7 @@ impl State {
             selections: selection::Selections::new(&display),
             idle: idle::Idle::default(),
             layer: layer::Layers::new(&display),
+            workspace_lists: workspaces::Lists::new(&display),
             lock: lock::Lock::new(&display),
             cast: cast::Cast::default(),
             display,

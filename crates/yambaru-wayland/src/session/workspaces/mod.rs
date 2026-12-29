@@ -25,6 +25,7 @@ pub use self::motion::SceneProfile;
 pub(super) use self::motion::Visual;
 use self::paint::Targets;
 pub(super) use self::paint::WorkspaceFrame;
+pub(super) use self::protocol::Lists;
 pub use self::rules::{
     AppearanceRules, InitialPlacement, PlacementEffect, PlacementOutput, PlacementRules,
     PlacementWorkspace,
@@ -45,6 +46,7 @@ mod motion;
 mod navigation;
 mod paint;
 mod preview;
+mod protocol;
 mod rules;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
