@@ -44,6 +44,7 @@ pub(super) struct Targets {
     head: Option<drag::Head>,
     layout: Option<Mode>,
     pub(super) fullscreen: bool,
+    pub(super) picker: Option<crate::session::cast::Mark>,
     pub(super) tiles: Vec<(View, Fit, Option<drag::Tile>)>,
     pub(super) indicators: Vec<(Rect, drag::Indicator)>,
     pub(super) shelf: Option<Shelf>,
@@ -327,6 +328,10 @@ impl WorkspaceFrame {
         self.targets.fullscreen
     }
 
+    pub(in crate::session) fn picker(&self) -> Option<crate::session::cast::Mark> {
+        self.targets.picker
+    }
+
     pub(in crate::session) fn accepted(&mut self, layers: &[Layer]) {
         self.targets.accepted(layers);
     }
@@ -381,6 +386,7 @@ impl WorkspaceFrame {
             || old.head != new.head
             || old.layout != new.layout
             || old.fullscreen != new.fullscreen
+            || old.picker != new.picker
             || old.tiles != new.tiles
             || old.indicators != new.indicators
             || old.obstructions != new.obstructions
@@ -687,6 +693,7 @@ impl State {
             ghost: Vec::new(),
             targets: Targets {
                 head: drag::Head::new(&lab.scene, output, lab.heads[&id].1),
+                picker: self.picker_mark(id),
                 layout: lab.scene.layout(workspace).map(|layout| layout.mode),
                 ..Targets::default()
             },
@@ -809,6 +816,9 @@ impl State {
             self.scene_profile().is_some(),
         )?;
         queued.painted_panels(&above, &below);
+        if let Some(mark) = plan.picker() {
+            self.draw_picker(mark, head, image)?;
+        }
         let overlays = self.finish_layers(renderer, head, image, None)?;
         if !plan.passive() {
             queued.overlays(self, &overlays);
@@ -886,6 +896,7 @@ impl State {
             lab.callback_clock = super::background::VirtualClock::accepted(vblank, lab.manual);
         }
         let refresh = lab.shelf_changed(output, &plan.targets);
+        let picker = plan.picker();
         lab.resolve(*plan, true);
         let shell_changed = queued.present_shell(self.head(id));
         // An older queued image containing the outgoing owner cannot
@@ -920,6 +931,11 @@ impl State {
         }
         self.sync_seat();
         self.confirm_methods(id, methods, time);
+        // Hover uses the presented layers. A window can move under a
+        // stationary pointer, or the prompt can be dismissed mid-flight.
+        if (picker.is_some() || self.picking()) && picker != self.picker_mark(id) {
+            self.dirty = true;
+        }
         if refresh
             && !self.locked()
             && self.pointer_inside

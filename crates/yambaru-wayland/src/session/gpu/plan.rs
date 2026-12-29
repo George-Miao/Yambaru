@@ -16,6 +16,7 @@ use yambaru_render::{
 };
 
 use super::super::presentation::Feedback;
+use super::super::render::crosshair;
 use super::super::scene::Queued;
 use super::super::{State, buffer, cast, subsurface};
 use super::Head;
@@ -211,7 +212,7 @@ impl Head {
             }
             CursorImageStatus::Named(_) => {
                 let hot = pointer.to_physical(scene.scale).to_i32_round();
-                if cross(hot).iter().any(|rect| rect.overlaps(scene.clip)) {
+                if crosshair(hot).iter().any(|rect| rect.overlaps(scene.clip)) {
                     scene.image.cross = Some(hot);
                 }
             }
@@ -262,11 +263,6 @@ fn panel(size: [u32; 2], seconds: f32) -> Panel {
     }
 }
 
-fn cross(hot: Point<i32, Physical>) -> [Pixels; 2] {
-    [(13, 3), (3, 13)]
-        .map(|(w, h)| Rectangle::new(hot - Point::from((w / 2, h / 2)), (w, h).into()))
-}
-
 impl Scene {
     fn draw<'a>(&'a self, index: usize, blank: &'a Texture, private: bool) -> Draw<'a> {
         let destination = self.image.surfaces[index].1;
@@ -295,7 +291,7 @@ impl Scene {
 
     fn crosshair<'a>(&self, draws: &mut Vec<Draw<'a>>, cursor: &'a Texture) {
         if let Some(hot) = self.image.cross {
-            for rect in cross(hot) {
+            for rect in crosshair(hot) {
                 draws.push(Draw {
                     size: [rect.size.w as u32, rect.size.h as u32],
                     overlay: true,
@@ -330,7 +326,7 @@ impl Scene {
             });
         }
         if let Some(hot) = self.image.cross {
-            for rect in cross(hot) {
+            for rect in crosshair(hot) {
                 covered = union_rect(&covered, rect);
             }
         }

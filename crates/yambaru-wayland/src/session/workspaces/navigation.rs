@@ -95,7 +95,7 @@ impl State {
             .or_else(|| Some(self.focused_target()?.output))
     }
 
-    pub(super) fn pointer_output(&self) -> Option<OutputId> {
+    pub(in crate::session) fn pointer_output(&self) -> Option<OutputId> {
         let lab = self.workspaces.as_ref()?;
         if self.pointer_inside
             && let Some(output) = self
@@ -328,6 +328,9 @@ impl State {
         if !self.keyboard_active || self.locked() {
             return Gate::Block;
         }
+        if self.picker_blocks() {
+            return Gate::BlockedDesktop;
+        }
         if self.layer_exclusive() || (self.layer_grabbed() && self.layer_focused()) {
             // Preserve the compositor's emergency lock chord even when the
             // displayed shell owns every other keyboard command.
@@ -378,6 +381,9 @@ impl State {
 
     // Only the first down of a blocked pair can cancel or confirm a preview.
     pub(in crate::session) fn navigation_key(&mut self, code: u32) {
+        if self.picker_key(code) {
+            return;
+        }
         if self.drag_active() {
             if code == KEY_ESC {
                 self.cancel_drag();
@@ -542,14 +548,19 @@ impl State {
                 self.request_lock();
             }
             Shortcut::StopSharing => self.stop_sharing(),
+            Shortcut::Screenshot => {
+                if let Some(output) = self.shortcut_output() {
+                    self.start_picker(output);
+                }
+            }
             Shortcut::ScreenshotOutput => {
                 if let Some(output) = self.shortcut_output() {
-                    self.screenshot(Selection::Output(output));
+                    self.screenshot(Selection::Output(output), false);
                 }
             }
             Shortcut::ScreenshotWindow => {
                 if let Some(target) = self.shortcut_target() {
-                    self.screenshot(Selection::Window(target));
+                    self.screenshot(Selection::Window(target), false);
                 }
             }
             Shortcut::Quit => {

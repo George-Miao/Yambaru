@@ -186,6 +186,30 @@ impl Dispatch<wp_fractional_scale_v1::WpFractionalScaleV1, ()> for Client {
 }
 
 #[test]
+fn picker_snaps_both_endpoints_and_clamps_at_the_last_physical_pixel() {
+    let mut f = scaled();
+    f.session.present_workspaces().unwrap();
+    f.session.state.enter_scanout();
+    f.session
+        .install_keyboard(Profile::desktop().prepare().unwrap());
+    f.session.input(TestInput::Motion(39., 31., 1));
+    for (index, code) in [125, 25, 25, 125].into_iter().enumerate() {
+        f.session
+            .input(TestInput::Key(code, index < 2, 2 + index as u32));
+    }
+    f.submit(1, 1);
+    assert!(f.session.state.flipped(1, 1, super::ms(10)));
+    f.session.input(TestInput::Button(0x110, true, 6));
+    f.session.input(TestInput::Motion(150., 150., 7));
+    f.session.input(TestInput::Button(0x110, false, 8));
+    // 95 x 63 physical, from (58.5,46.5) rounded to (59,47) through (94,62).
+    let (receipt, image) = desktop::render_screenshot(&mut f, 2);
+    assert_eq!((image.width, image.height), (36, 16));
+    assert_eq!(image.bgra.len(), 36 * 16 * 4);
+    assert!(f.session.finish_screenshot(receipt));
+}
+
+#[test]
 fn xdg_feedback_input_and_scanout_share_one_fractional_projection() {
     let mut f = scaled();
     let mut queue = f.conn.new_event_queue();

@@ -61,14 +61,25 @@ exact command and tty, then `kill -TERM PID` with its numeric process ID.
   **Super + F** uses the whole display. Press the same shortcut again to
   restore the window. If you entered fullscreen from maximized, Super + F
   returns to maximized. Super + M has no effect while fullscreen.
-- **Super + Shift + P** saves an [SDR screenshot](#desktop-screenshots) of
-  the active output. **Super + Ctrl + P** saves just the focused window.
+- **Super + P** opens the [SDR screenshot picker](#desktop-screenshots).
+  **Super + Shift + P** saves the active output immediately.
+  **Super + Ctrl + P** saves just the focused window.
 
 ### Desktop screenshots
 
-In `--desktop`, both shortcuts follow keyboard focus, not a pointer parked
-on another monitor. You can remap either to another press:
+In `--desktop`, press **Super + P** and wait for the outline. Drag with the
+left button to select a rectangle on one display. Release to save. Click
+an outlined window to capture it without changing keyboard focus, or
+press **Enter** to save the output under the pointer.
 
+Press **C** to include the picker's white crosshair at the selected point.
+It starts off each time. **Esc** or right-click cancels. The picker also
+closes after 60 seconds. These controls go to the compositor, not apps.
+
+The two immediate shortcuts follow keyboard focus, not a pointer parked
+on another monitor. All three actions can be remapped to a key press:
+
+- `screenshot` opens the picker.
 - `screenshot-output` saves the active output.
 - `screenshot-window` saves the visible bounds of the focused window
   without letterboxing. No other app shows through its rounded corners
@@ -81,14 +92,14 @@ shows the saved path. Move the file elsewhere before logging out to keep it.
 
 The image contains the ordinary windows of the confirmed workspace.
 [Protected apps](#output-color-and-protected-windows), transient windows,
-popups, shell panels, workspace labels and the cursor are excluded.
+popups, shell panels, workspace labels and client cursors are excluded.
 Wait for a stable desktop and stop any active monitor share first.
 Locking, leaving the seat, changing protection or losing the output
 cancels a pending save. The directory must support unnamed files.
 The maximum is 8192 pixels per side and 16,777,216 pixels in total.
 
-This shortcut neither arms [signal export](#one-shot-sdr-export) nor
-allows screen access from `yam` or ordinary Wayland clients.
+These shortcuts neither arm [signal export](#one-shot-sdr-export) nor
+allow screen access from `yam` or ordinary Wayland clients.
 
 ### Desktop shortcuts
 

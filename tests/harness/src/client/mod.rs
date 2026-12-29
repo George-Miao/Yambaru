@@ -354,6 +354,14 @@ impl XdgClient {
         Ok(&self.window.events)
     }
 
+    /// Request a frame on the mapped surface without replacing its buffer.
+    /// The callback reports `Frame(0)`, distinct from nonzero buffer IDs.
+    pub fn request_frame(&self) -> io::Result<()> {
+        self.surface.frame(&self.queue.handle(), Some(0));
+        self.surface.commit();
+        self.queue.flush().map_err(io::Error::other)
+    }
+
     /// Acknowledge the newest configure and commit a fresh black XRGB buffer.
     /// Returns its release ID. Reject pre-configure commits and invalid SHM
     /// dimensions.

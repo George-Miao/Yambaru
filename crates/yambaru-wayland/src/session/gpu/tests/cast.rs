@@ -178,6 +178,10 @@ async fn screenshot(session: &mut Session, modifier: u32) -> (crate::Screenshot,
     {
         session.input(TestInput::Key(code, index < 3, 10 + index as u32));
     }
+    receive_shot(session).await
+}
+
+async fn receive_shot(session: &mut Session) -> (crate::Screenshot, crate::Export) {
     loop {
         session.dispatch().unwrap();
         if let Some(image) = session.take_screenshot() {
@@ -191,6 +195,54 @@ async fn screenshot(session: &mut Session, modifier: u32) -> (crate::Screenshot,
             session.ready().await.unwrap();
         }
     }
+}
+
+#[test]
+#[ignore = "requires isolated Lavapipe"]
+fn screenshot_picker_requires_a_visible_prompt_but_never_copies_it() {
+    workspace::render_desktop(async |session| {
+        session.install_keyboard(crate::keyboard::Profile::desktop().prepare().unwrap());
+        session.input(TestInput::Motion(320., 360., 1));
+        workspace::settle(session).await;
+        for (index, code) in [125, 25, 25, 125].into_iter().enumerate() {
+            session.input(TestInput::Key(code, index < 2, 2 + index as u32));
+        }
+        let rejected = wait(session, 0).await;
+        assert!(pixel(session, 0, 1, 120)[0] > 230);
+        assert!(session.fail(rejected));
+        for down in [true, false] {
+            session.input(TestInput::Key(28, down, 7));
+        }
+        let shown = wait(session, 0).await;
+        assert!(pixel(session, 0, 1, 120)[0] > 230);
+        assert!(pixel(session, 0, 320, 8)[0] > 0);
+        assert!(session.flip(shown, STAMP, shown.frame));
+
+        for down in [true, false] {
+            session.input(TestInput::Key(46, down, 9));
+        }
+        let cursor = wait(session, 0).await;
+        assert!(session.flip(cursor, STAMP, cursor.frame));
+        session.input(TestInput::Button(0x110, true, 11));
+        session.input(TestInput::Motion(240., 0., 12));
+        let crop = wait(session, 0).await;
+        assert_eq!(pixel(session, 0, 1, 120), BLACK);
+        assert!(pixel(session, 0, 241, 125)[0] > 230);
+        assert!(session.flip(crop, STAMP, crop.frame));
+        session.input(TestInput::Button(0x110, false, 13));
+        session.input(TestInput::Motion(300., 64., 14));
+        let (receipt, image) = receive_shot(session).await;
+        assert!(session.finish_screenshot(receipt));
+        assert_eq!((image.width, image.height), (81, 361));
+        for (i, &p) in image.bgra.as_chunks::<4>().0.iter().enumerate() {
+            let (x, y) = (i % 81, i / 81);
+            let cross = (x <= 6 && y <= 1) || (x <= 1 && y <= 6);
+            assert_eq!(p, if cross { [255; 4] } else { BLACK }, "at {x},{y}");
+        }
+        let dismissed = wait(session, 0).await;
+        assert_eq!(pixel(session, 0, 241, 125), BLACK);
+        assert!(session.flip(dismissed, STAMP, dismissed.frame));
+    });
 }
 
 #[test]

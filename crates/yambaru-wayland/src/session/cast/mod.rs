@@ -4,6 +4,7 @@
 mod display;
 mod feed;
 pub(super) mod paint;
+mod picker;
 mod protocol;
 mod shm;
 mod shot;
@@ -28,6 +29,7 @@ use yambaru_core::control::Lifetime;
 
 pub(super) use self::display::Portal;
 pub(super) use self::paint::indicator;
+pub(super) use self::picker::{Choice, Mark};
 use self::shm::Size;
 pub use self::shot::Screenshot;
 pub(super) use self::shot::Selection;
@@ -44,6 +46,7 @@ pub(super) struct Cast {
     epoch: u64,
     revision: u64,
     grant: Option<Grant>,
+    picker: Option<Box<picker::Picker>>,
     shot: Option<Box<Shot>>,
     paint: Option<paint::Job>,
     next: Option<Instant>,
@@ -225,6 +228,7 @@ impl State {
             .is_some_and(|peer| peer.owns(client))
             || self.cast.grant.is_some()
             || self.cast.shot.is_some()
+            || self.picking()
             || !self.keyboard_active
             || self.locked()
         {
@@ -249,6 +253,7 @@ impl State {
                 .is_some_and(|peer| peer.owns(client))
                 && self.cast.grant.is_none()
                 && self.cast.shot.is_none()
+                && !self.picking()
                 && self.keyboard_active
                 && !self.locked()
                 && source.frame.revision == self.cast.revision + 1
@@ -299,6 +304,7 @@ impl State {
     // selection into a new grant after this boundary.
     pub(super) fn stop_sharing(&mut self) {
         self.cast.epoch += 1;
+        self.cancel_picker();
         self.cancel_screenshot();
         self.end_cast();
         if let Some(peer) = self.cast.peer.take() {
@@ -355,6 +361,9 @@ impl State {
     }
 
     pub(super) fn cast_deadline(&self) -> Option<Instant> {
+        if let Some(picker) = &self.cast.picker {
+            return Some(picker.expires);
+        }
         if let Some(shot) = &self.cast.shot {
             return Some(shot.deadline());
         }

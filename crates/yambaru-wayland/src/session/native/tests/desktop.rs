@@ -19,6 +19,8 @@ use crate::session::cast::tests::Portal;
 use crate::session::tests::attach_window;
 use crate::{GrabOwner, GraphicsConfig, OutputConfig, SceneProfile, SignalPolicy, WindowConfig};
 
+mod picker;
+
 // Use the desktop policy and a real XDG client on a local software output.
 // Only the guest binds a native seat and provides actual DRM flips.
 fn desktop() -> Fixture {
@@ -405,6 +407,7 @@ fn local_screenshot_cannot_consume_or_replace_a_portal_grant() {
     let mut portal = Portal::new(&mut f.session);
     portal.start(&mut f.session, HEAD, false);
     portal.capture(&mut f.session);
+    shortcut(&mut f.session, Action::Screenshot);
     shortcut(&mut f.session, Action::ScreenshotOutput);
     f.submit(1, 1);
     assert!(f.session.state.flipped(1, 1, ms(10)));

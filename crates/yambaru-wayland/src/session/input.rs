@@ -141,6 +141,7 @@ impl State {
     }
 
     pub(super) fn cancel_button(&mut self, code: u32, time: u32) {
+        self.picker_release(code, true);
         self.drag_release(code, true);
         if self.transfer.presses.iter().any(|&(held, _)| held == code) {
             self.cancel_transfer(time);
@@ -163,7 +164,8 @@ impl State {
                 return;
             }
             self.suppress_shortcuts();
-            if self.navigation_press(code)
+            if self.picker_press(code)
+                || self.navigation_press(code)
                 || self.layer_press(code)
                 || (self.pressed_layer().is_none() && self.workspace_press(code))
             {
@@ -173,6 +175,7 @@ impl State {
             .control_mut()
             .is_some_and(|control| control.release(code) == Click::Consume)
         {
+            self.picker_release(code, false);
             self.drag_release(code, false);
             return;
         } else if held.is_none() {
@@ -287,7 +290,7 @@ impl State {
     }
 
     fn pointer_hit(&self, location: Position) -> Option<Hit> {
-        if self.drag_active() {
+        if self.drag_active() || self.picker_blocks() {
             return None;
         }
         self.layer_hit(Band::Above, location)
@@ -363,6 +366,7 @@ impl State {
 
     pub(super) fn leave_pointer(&mut self) {
         self.pointer_inside = false;
+        self.cancel_picker();
         self.cancel_drag();
         if self.transfer.grab.is_some() && self.implicit_surface().is_some() {
             return;
@@ -506,6 +510,7 @@ impl State {
             }
         }
         self.move_pointer(location, hit, time);
+        self.picker_motion();
         if self.drag_active() {
             self.update_drag(Instant::now());
         }

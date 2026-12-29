@@ -117,8 +117,9 @@ in
           session::gpu::tests::layer::fullscreen_restores_the_latest_panel_only_on_a_confirmed_flip \
           session::gpu::tests::export::workspace_export_and_damage_follow_only_the_confirmed_generation \
           session::gpu::tests::cast::desktop_screenshot_masks_private_pixels_and_excludes_the_cursor \
-          session::gpu::tests::cast::window_screenshot_redacts_the_backdrop_before_blending
-        grep -Fq 'test result: ok. 6 passed; 0 failed; 0 ignored;' results
+          session::gpu::tests::cast::window_screenshot_redacts_the_backdrop_before_blending \
+          session::gpu::tests::cast::screenshot_picker_requires_a_visible_prompt_but_never_copies_it
+        grep -Fq 'test result: ok. 7 passed; 0 failed; 0 ignored;' results
         touch "$out"
       '';
   yambaru-export = import ./export.nix {

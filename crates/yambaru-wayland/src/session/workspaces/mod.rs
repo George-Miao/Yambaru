@@ -210,6 +210,10 @@ impl Workspaces {
         self.displayed.get(&output)?.preview
     }
 
+    pub(super) fn pick_mark(&self, output: OutputId) -> Option<super::cast::Mark> {
+        self.displayed.get(&output)?.targets.picker
+    }
+
     pub(super) fn capture_page(&self, head: usize) -> Option<(WorkspaceId, u64)> {
         let output = self.heads.get(&head)?.0;
         let shown = self.displayed.get(&output)?;
@@ -609,11 +613,28 @@ impl State {
         lab.scene.control().owner(lab.family(self.focused()?)?)
     }
 
+    // Keep input reserved until a real presentation removes the prompt.
+    pub(super) fn picker_blocks(&self) -> bool {
+        self.picking()
+            || self.workspaces.as_ref().is_some_and(|lab| {
+                lab.displayed
+                    .values()
+                    .any(|shown| shown.targets.picker.is_some())
+                    || self.heads.iter().any(|head| {
+                        head.queued
+                            .workspace
+                            .as_ref()
+                            .is_some_and(|plan| plan.picker().is_some())
+                    })
+            })
+    }
+
     pub(super) fn navigation_blocked(&self) -> bool {
         let Some(lab) = &self.workspaces else {
             return false;
         };
-        lab.navigation.active()
+        self.picker_blocks()
+            || lab.navigation.active()
             || lab.displayed.iter().any(|(&output, shown)| {
                 shown.preview.is_some()
                     || shown.targets.is_passive()

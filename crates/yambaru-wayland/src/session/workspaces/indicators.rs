@@ -13,6 +13,7 @@ use yambaru_core::drag::{Kind, Preview};
 use yambaru_core::geometry::{Point, Rect, Size};
 use yambaru_core::{OutputId, scene};
 
+use super::super::cast::{Choice, Mark};
 use super::super::{State, projected};
 use super::hud::Canvas;
 use super::labels::Font;
@@ -65,6 +66,10 @@ impl State {
         image: &mut Image<'static, 'static>,
         targets: &mut Targets,
     ) -> io::Result<()> {
+        if targets.picker.is_some() {
+            // The picker is drawn after panels, not under them.
+            return Ok(());
+        }
         let ghost = self.drag_preview().and_then(|p| p.ghost);
         let lab = self.workspaces.as_mut().expect("workspace session");
         let (_, spec) = lab.heads[&id];
@@ -114,12 +119,135 @@ impl State {
             .current_mode()
             .ok_or_else(|| io::Error::other("missing HUD mode"))?
             .size;
-        self.indicators(
-            id,
-            output,
-            Canvas::record(size.w, size.h),
-            &mut plan.targets,
-        )
+        let canvas = Canvas::record(size.w, size.h);
+        if let Some(mark) = plan.picker() {
+            return self.picker_hint(mark, output, canvas);
+        }
+        self.indicators(id, output, canvas, &mut plan.targets)
+    }
+
+    pub(super) fn draw_picker(
+        &self,
+        mark: Mark,
+        output: &Output,
+        image: &mut Image<'static, 'static>,
+    ) -> io::Result<()> {
+        image.set_clip_region32(None).map_err(io::Error::other)?;
+        let mut canvas = Canvas::direct(image);
+        let mut result = Ok(());
+        mark.outline(|rect, white| {
+            if result.is_ok() {
+                let color = Color::from_u32(if white { 0xffffffff } else { Mark::INK });
+                result = canvas.fill(
+                    Operation::Src,
+                    color,
+                    [Box32 {
+                        x1: rect.loc.x,
+                        y1: rect.loc.y,
+                        x2: rect.loc.x + rect.size.w,
+                        y2: rect.loc.y + rect.size.h,
+                    }],
+                );
+            }
+        });
+        result?;
+        self.picker_hint(mark, output, canvas)?;
+        Ok(())
+    }
+
+    // Only the text chip needs an upload. Moving an outline never requires
+    // rasterizing or retaining a full-screen layer of transparent pixels.
+    fn picker_hint(
+        &self,
+        mark: Mark,
+        output: &Output,
+        mut canvas: Canvas<'_>,
+    ) -> io::Result<Option<Hud>> {
+        let scale = output.current_scale().fractional_scale();
+        let font = self.workspaces.as_ref().unwrap().labels.font(scale);
+        let size = output.current_mode().expect("picker output").size;
+        let pad = (6. * scale).round() as i32;
+        let height = font.height() + 2 * pad;
+        let full = "Drag region   Click window   Enter output";
+        let short = "Drag  Click  Enter";
+        let cursor = if mark.cursor {
+            "C cursor: on"
+        } else {
+            "C cursor: off"
+        };
+        let suffix = "   Esc cancel";
+        let room = size.w - 6 * pad;
+        let dimensions;
+        let action = if mark.choice == Choice::Region {
+            dimensions = format!(
+                "{} x {}   Release to save",
+                mark.area.size.w, mark.area.size.h
+            );
+            dimensions.as_str()
+        } else if font.width(full) + font.width(cursor) + font.width(suffix) < room {
+            full
+        } else {
+            short
+        };
+        let extra = if font.width(action) + font.width(cursor) + font.width(suffix) < room {
+            suffix
+        } else {
+            "   Esc"
+        };
+        let width = (font.width(action) + font.width(cursor) + font.width(extra) + 5 * pad)
+            .min(size.w - 2 * pad);
+        if width <= 2 * pad || size.h < height {
+            return Ok(None);
+        }
+        let x = (size.w - width) / 2;
+        let pointer = self.pointer.current_location() - output.current_location().to_f64();
+        // Keep a small selection visible even if the pointer crosses the
+        // middle of the screen. When neither side fits, avoid the pointer.
+        let above = mark.area.loc.y;
+        let below = size.h - above - mark.area.size.h;
+        let y = if above.max(below) >= height {
+            if above > below {
+                pad.min(above - height)
+            } else {
+                size.h - height - pad.min(below - height)
+            }
+        } else if pointer.y * scale >= f64::from(size.h) * 0.5 {
+            pad.min(size.h - height)
+        } else {
+            (size.h - pad - height).max(0)
+        };
+        canvas.fill(
+            Operation::Src,
+            Color::from_u32(Mark::INK),
+            [Box32 {
+                x1: x,
+                y1: y,
+                x2: x + width,
+                y2: y + height,
+            }],
+        )?;
+        let accent = if mark.cursor { VALID } else { ACTIVE };
+        canvas.fill(
+            Operation::Src,
+            Color::from_u32(0xff000000 | accent),
+            [Box32 {
+                x1: x,
+                y1: y,
+                x2: x + pad / 2,
+                y2: y + height,
+            }],
+        )?;
+        let mut line = Rectangle::new((x + 2 * pad, y).into(), (width - 3 * pad, height).into());
+        for (text, gap) in [(action, 2 * pad), (cursor, 0), (extra, 0)] {
+            if line.size.w <= 0 {
+                break;
+            }
+            canvas.text(font, line, text);
+            let advance = font.width(text) + gap;
+            line.loc.x += advance;
+            line.size.w -= advance;
+        }
+        canvas.finish(font)
     }
 
     fn indicators(

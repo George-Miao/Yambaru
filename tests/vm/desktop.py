@@ -12,12 +12,12 @@ from time import monotonic
 from evdev import ecodes as e
 
 from devices import KEYBOARD
-from native import devices, idle, key
-from navigation import exercise, identity
+from native import aim, devices, idle, key
+from navigation import center_y, exercise, identity
 from pad import open_pad
 from session import (
     DISPLAY, LOG, RUNTIME, clients, diagnostic, lifecycle, pilot, presented,
-    reload_profile, single_head, snapshot, start,
+    reload_profile, seat, single_head, snapshot, start,
 )
 
 
@@ -144,10 +144,13 @@ def empty_tail(last, *others, ready=lambda: True):
 
 
 def capture(keyboard, modifier, size):
-    from PIL import Image
-
     offset = LOG.stat().st_size
     chord(keyboard, modifier, e.KEY_P)
+    return saved(offset, size)
+
+
+def saved(offset, size):
+    from PIL import Image
     prefix = "yambaru: screenshot saved: "
     path = Path(diagnostic(offset, prefix).split(prefix)[1].strip())
     assert path.parent == RUNTIME and path.match("yambaru-sdr-*.png")
@@ -341,7 +344,75 @@ def window_states(pair, keyboard, epoch, owner):
     return head
 
 
-def shortcuts(keyboard, frame):
+def picker(pair, keyboard, mouse, head):
+    center_y(mouse)
+    before = aim(mouse)
+    pair.sync()
+    pair.events.clear()
+
+    def presented_after_input():
+        # A higher frame number can still belong to an earlier submission.
+        # Commit a callback after the seat processed the key and wait for
+        # that exact surface commit to present, without replacing its buffer.
+        pair.send("frame")
+        pair.wait("frame", client="A", id=0)
+        idle_head(None, focused=True)
+
+    def open_picker():
+        chord(keyboard, e.KEY_P)
+        pair.wait("pointer_leave", client="A")
+        presented_after_input()
+
+    def tap(code):
+        key(keyboard, code, True)
+        key(keyboard, code, False)
+
+    paths = set(RUNTIME.glob("yambaru-sdr-*.png"))
+    open_picker()
+    tap(e.KEY_ESC)
+    pair.wait("pointer_enter", client="A")
+    assert set(RUNTIME.glob("yambaru-sdr-*.png")) == paths
+    open_picker()
+    offset = LOG.stat().st_size
+    key(keyboard, e.KEY_C, True)
+    seat(lambda s: s["keys_down"] == 1)
+    key(keyboard, e.KEY_C, False)
+    presented_after_input()
+    tap(e.KEY_ENTER)
+    path, colors = saved(offset, (head["width"], head["height"]))
+    assert all(high == 255 for _, high in colors), colors
+    paths.add(path)
+    pair.wait("pointer_enter", client="A")
+
+    open_picker()
+    offset = LOG.stat().st_size
+    key(mouse, e.BTN_LEFT, True)
+    held = seat(lambda s: s["buttons_down"] == 1)
+    assert not held["grabbed"] and held["pointer"] == before["pointer"]
+    mouse.write(e.EV_REL, e.REL_X, 28)
+    mouse.write(e.EV_REL, e.REL_Y, 20)
+    mouse.syn()
+    end = seat(lambda s: s["motions"] > held["motions"])
+    size = tuple(int(b + 0.5) - int(a + 0.5) + 1
+                 for a, b in zip(held["pointer"], end["pointer"]))
+    assert min(size) > 2
+    key(mouse, e.BTN_LEFT, False)
+    path, colors = saved(offset, size)
+    assert all(high < 255 for _, high in colors), colors
+    paths.add(path)
+    assert set(RUNTIME.glob("yambaru-sdr-*.png")) == paths
+    pair.wait("pointer_enter", client="A")
+    for down in (True, False):
+        key(keyboard, e.KEY_A, down)
+        pair.wait("key", client="B", key=e.KEY_A, pressed=down)
+    pair.sync()
+    assert not pair.all("button") and not pair.all("keyboard_leave")
+    assert not any(event["key"] in (e.KEY_P, e.KEY_ESC, e.KEY_C, e.KEY_ENTER)
+                   for event in pair.all("key"))
+    print("desktop: picker cancelled, included cursor and cropped a private region without client input")
+
+
+def shortcuts(keyboard, mouse, frame):
     # A replaced default and the fixture's F12 must both reach an ordinary
     # focused application. Wait for actual key edges, not a quiet interval.
     reload_profile("[keyboard]\nbindings = []\n")
@@ -356,6 +427,7 @@ def shortcuts(keyboard, frame):
             pair.wait("key", client="B", key=e.KEY_F12, pressed=down)
         epoch, owner = workspace_moves(pair, keyboard, head)
         head = window_states(pair, keyboard, epoch, owner)
+        picker(pair, keyboard, mouse, head)
     empty_tail(head)
 
     # The invalid second command must not publish the first one. A failed
@@ -401,7 +473,7 @@ def main():
         origin = idle_head(None, focused=False)
         destination = exercise(keyboard, mouse, pad, origin["presented_frame"])
         blank = empty_tail(destination, origin)
-        quit_with_terminal(keyboard, shortcuts(keyboard, blank))
+        quit_with_terminal(keyboard, shortcuts(keyboard, mouse, blank))
 
 
 if __name__ == "__main__":

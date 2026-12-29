@@ -93,6 +93,15 @@ struct Upload {
     texture: Texture,
 }
 
+impl Upload {
+    fn draw(&self) -> Draw<'_> {
+        Draw {
+            overlay: true,
+            ..Draw::new(&self.texture, self.hud.origin)
+        }
+    }
+}
+
 struct Receipt {
     scene: Scene,
     // Shell textures live only through the display submission. Keep only
@@ -107,6 +116,7 @@ struct Receipt {
     cursor: usize,
     passive: bool,
     indicator: Option<(cast::Frame, Rc<Texture>)>,
+    picker: Option<(cast::Mark, Rc<Texture>)>,
     clock: Option<f32>,
     history: Option<History>,
     current: bool,
@@ -158,20 +168,29 @@ impl Head {
             // preferences. Retain the canonical membership through the flip.
             shell.members = scene.members.take();
         }
+        let mut solid = |prior: Option<&Rc<Texture>>, color: u32| -> Result<Rc<Texture>, Error> {
+            if let Some(prior) = prior {
+                return Ok(prior.clone());
+            }
+            Ok(Rc::new(state.buffers.renderer().upload(
+                Layout {
+                    size: [1, 1],
+                    stride: 4,
+                    offset: 0,
+                    format: Format::Xrgb8888,
+                },
+                &color.to_le_bytes(),
+            )?))
+        };
         let indicator = if let Some(frame) = queued.cast {
-            let red = match previous.and_then(|p| p.indicator.as_ref()) {
-                Some((_, red)) => red.clone(),
-                None => Rc::new(state.buffers.renderer().upload(
-                    Layout {
-                        size: [1, 1],
-                        stride: 4,
-                        offset: 0,
-                        format: Format::Xrgb8888,
-                    },
-                    &[0x1f, 0, 0xff, 0xff],
-                )?),
-            };
-            Some((frame, red))
+            let old = previous.and_then(|p| p.indicator.as_ref());
+            Some((frame, solid(old.map(|(_, red)| red), 0xffff001f)?))
+        } else {
+            None
+        };
+        let picker = if let Some(mark) = plan.picker() {
+            let old = previous.and_then(|p| p.picker.as_ref());
+            Some((mark, solid(old.map(|(_, ink)| ink), cast::Mark::INK)?))
         } else {
             None
         };
@@ -187,6 +206,7 @@ impl Head {
             cursor: 0,
             passive,
             indicator,
+            picker,
             clock,
             history: None,
             current: true,
@@ -347,11 +367,10 @@ impl Receipt {
             if index == self.foreground
                 && let Some(shell) = shell
             {
-                if let Some(upload) = &self.hud {
-                    draws.push(Draw {
-                        overlay: true,
-                        ..Draw::new(&upload.texture, upload.hud.origin)
-                    });
+                if self.picker.is_none()
+                    && let Some(upload) = &self.hud
+                {
+                    draws.push(upload.draw());
                 }
                 for i in shell.overlays..shell.samples.len() {
                     draws.push(shell.draw(i, pass.cursor, false));
@@ -366,6 +385,23 @@ impl Receipt {
                 if !denied.unwrap()[index] {
                     draws.push(scene.draw(index, pass.cursor, false));
                 }
+            }
+        }
+        if shell.is_some()
+            && let Some((mark, ink)) = &self.picker
+        {
+            mark.outline(|rect, white| {
+                draws.push(Draw {
+                    size: [rect.size.w as u32, rect.size.h as u32],
+                    overlay: true,
+                    ..Draw::new(
+                        if white { pass.cursor } else { ink },
+                        [rect.loc.x, rect.loc.y],
+                    )
+                });
+            });
+            if let Some(upload) = &self.hud {
+                draws.push(upload.draw());
             }
         }
         if cast != Some(false) {

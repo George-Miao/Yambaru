@@ -607,6 +607,7 @@ enum Command {
     Quit,
     Lock,
     StopSharing,
+    Screenshot,
     ScreenshotOutput,
     ScreenshotWindow,
     Spawn,
@@ -637,6 +638,7 @@ impl Command {
             Self::Quit => Action::Quit,
             Self::Lock => Action::Lock,
             Self::StopSharing => Action::StopSharing,
+            Self::Screenshot => Action::Screenshot,
             Self::ScreenshotOutput => Action::ScreenshotOutput,
             Self::ScreenshotWindow => Action::ScreenshotWindow,
             Self::Spawn => {

@@ -7,7 +7,7 @@ use yambaru_core::geometry::PixelRect;
 use yambaru_render::Window;
 use yambaru_render::effects::{Event, WindowProgram};
 
-use super::super::cross;
+use super::super::crosshair;
 use super::{Image, Pixels, Receipt, panel};
 
 struct Bounds {
@@ -124,7 +124,7 @@ impl Receipt {
             if image.cross != other.cross
                 && let Some(hot) = image.cross
             {
-                for rect in cross(hot) {
+                for rect in crosshair(hot) {
                     damage.rect(rect);
                 }
             }
@@ -136,6 +136,11 @@ impl Receipt {
                 {
                     damage.rect(fill.rect);
                 }
+            }
+            if let Some((mark, _)) = &here.picker
+                && there.picker.as_ref().is_none_or(|(old, _)| old != mark)
+            {
+                damage.rect(mark.area);
             }
             if let Some(upload) = &here.hud
                 && there

@@ -4,7 +4,7 @@
 use std::mem;
 use std::time::Instant;
 
-use smithay::utils::{Physical, Rectangle};
+use smithay::utils::{Physical, Point, Rectangle};
 use wayland_server::protocol::wl_surface::WlSurface;
 use yambaru_core::control::{Lifetime, Target};
 use yambaru_core::{OutputId, WorkspaceId};
@@ -12,6 +12,7 @@ use yambaru_core::{OutputId, WorkspaceId};
 use super::{Frame, Recipient, Session, Source, State, TIMEOUT, Ticket, paint};
 use crate::session::Export;
 use crate::session::projected::pixel;
+use crate::session::render::crosshair;
 use crate::session::scene::{Layer, mapped_under};
 
 type Pixels = Rectangle<i32, Physical>;
@@ -19,6 +20,7 @@ type Pixels = Rectangle<i32, Physical>;
 pub(in crate::session) enum Selection {
     Output(OutputId),
     Window(Target),
+    Region(OutputId, Pixels),
 }
 
 /// Single-use permission to publish an encoded file in the originating session.
@@ -30,6 +32,7 @@ pub(super) struct Shot {
     page: (WorkspaceId, u64),
     window: Option<Lifetime>,
     area: Pixels,
+    cursor: Option<Point<i32, Physical>>,
     visible: Vec<(WlSurface, Lifetime)>,
     expires: Instant,
     phase: Phase,
@@ -63,7 +66,7 @@ fn visible(
 }
 
 impl Source {
-    fn window_area(&self, state: &State, window: Lifetime) -> Option<Pixels> {
+    pub(super) fn window_area(&self, state: &State, window: Lifetime) -> Option<Pixels> {
         let (layer, _) = visible(state, self.frame.head, Some(window)).next()?;
         let [left, top, right, bottom] = layer.projection?.fit.clip();
         let origin = self.output.current_location().to_f64();
@@ -147,52 +150,77 @@ impl Shot {
     }
 
     pub(super) fn complete(&mut self, bgra: &[u8]) {
-        self.phase = Phase::Ready(self.source.extract(self.area, bgra));
+        let mut image = self.source.extract(self.area, bgra);
+        // Freeze the picker's own crosshair at confirmation. Never sample
+        // a client cursor that arrives after the pointer is handed back.
+        if let Some(hot) = self.cursor {
+            for stroke in crosshair(hot) {
+                if let Some(visible) = stroke.intersection(self.area) {
+                    let local = visible.loc - self.area.loc;
+                    for y in local.y..local.y + visible.size.h {
+                        let start = (y as usize * image.width as usize + local.x as usize) * 4;
+                        image.bgra[start..start + visible.size.w as usize * 4].fill(255);
+                    }
+                }
+            }
+        }
+        self.phase = Phase::Ready(image);
     }
 }
 
 impl State {
-    pub(in crate::session) fn screenshot(&mut self, selection: Selection) {
+    pub(super) fn capture_source(&self, output: OutputId) -> Option<Source> {
+        let lab = self.workspaces.as_ref()?;
+        let head = self
+            .heads
+            .iter()
+            .find(|head| lab.heads.get(&head.id).is_some_and(|(id, _)| *id == output))?;
+        Source::new(self, head)
+    }
+
+    pub(in crate::session) fn screenshot(&mut self, selection: Selection, cursor: bool) {
         if !self.desktop()
             || !self.keyboard_active
             || self.locked()
             || self.cast.grant.is_some()
             || self.cast.shot.is_some()
+            || self.picking()
         {
             return;
         }
-        let (output, window) = match selection {
-            Selection::Output(output) => (output, None),
+        let output = match selection {
+            Selection::Output(output) | Selection::Region(output, _) => output,
+            Selection::Window(target) => target.output,
+        };
+        let Some(source) = self.capture_source(output) else {
+            return;
+        };
+        let head = source.frame.head;
+        let Some(page) = self.workspaces.as_ref().unwrap().capture_page(head) else {
+            return;
+        };
+        let full = Pixels::from_size(source.mode.size);
+        let (window, area) = match selection {
+            Selection::Output(_) => (None, full),
+            Selection::Region(_, region) => {
+                let Some(area) = full.intersection(region) else {
+                    return;
+                };
+                (None, area)
+            }
             Selection::Window(target) => {
                 let Some(window) = self.control().and_then(|control| control.lifetime(target))
                 else {
                     return;
                 };
-                (target.output, Some(window))
+                let Some(area) = source.window_area(self, window) else {
+                    return;
+                };
+                (Some(window), area)
             }
         };
-        let lab = self.workspaces.as_ref().unwrap();
-        let Some(head) = self
-            .heads
-            .iter()
-            .find(|head| lab.heads.get(&head.id).is_some_and(|(id, _)| *id == output))
-        else {
-            return;
-        };
-        let Some(page) = lab.capture_page(head.id) else {
-            return;
-        };
-        let Some(source) = Source::new(self, head) else {
-            return;
-        };
-        let area = if let Some(window) = window {
-            let Some(area) = source.window_area(self, window) else {
-                return;
-            };
-            area
-        } else {
-            Pixels::from_size(source.mode.size)
-        };
+        let cursor =
+            (cursor && self.pointer_output() == Some(output)).then(|| source.pointer(self));
         // Invalidate any competing chooser source for this same interval.
         self.cast.revision = source.frame.revision;
         self.cast.shot = Some(Box::new(Shot {
@@ -200,7 +228,8 @@ impl State {
             page,
             window,
             area,
-            visible: visible(self, head.id, window)
+            cursor,
+            visible: visible(self, head, window)
                 .map(|(layer, role)| (layer.surface.clone(), role))
                 .collect(),
             expires: Instant::now() + TIMEOUT,

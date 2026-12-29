@@ -312,6 +312,11 @@ let
     action = "toggle-floating";
     cooldown_ms = 250;
   };
+  picker = {
+    code = 99;
+    modifiers = [ "shift" ];
+    action = "screenshot";
+  };
   screenshot = {
     code = 99;
     action = "screenshot-output";
@@ -325,6 +330,7 @@ let
     maximize
     fullscreen
     floating
+    picker
     screenshot
     screenshotWindow
   ];
@@ -651,6 +657,9 @@ in
       keyboard.bindings = [ (floating // { trigger = "release"; }) ];
     };
     assert rejected {
+      keyboard.extra_bindings = [ (picker // { trigger = "repeat"; }) ];
+    };
+    assert rejected {
       keyboard.bindings = [ (screenshot // { trigger = "release"; }) ];
     };
     assert rejected {
@@ -716,6 +725,7 @@ in
           {"code": 33, "modifiers": ["super"], "action": "toggle-maximized", "cooldown_ms": 150},
           {"symbol": "comma", "modifiers": ["super"], "action": "toggle-fullscreen", "trigger": "press"},
           {"symbol": "space", "modifiers": ["super", "ctrl"], "action": "toggle-floating", "cooldown_ms": 250},
+          {"code": 99, "modifiers": ["shift"], "action": "screenshot"},
           {"code": 99, "action": "screenshot-output"},
           {"code": 99, "modifiers": ["ctrl"], "action": "screenshot-window"},
       ]}

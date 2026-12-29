@@ -137,6 +137,10 @@ impl Pair {
         self.a.dispatch(true, &mut self.trace)?;
         self.b.dispatch(true, &mut self.trace)?;
         self.a.dispatch(true, &mut self.trace)?;
+        if line == b"frame" {
+            self.a.xdg.request_frame()?;
+            return Ok(true);
+        }
         if line == b"sync" || line == b"commits" {
             if line == b"commits" {
                 self.a.commits = Some(Client::A);

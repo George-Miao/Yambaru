@@ -64,13 +64,17 @@ impl DrawnOverlays {
     }
 }
 
+pub(super) fn crosshair(hot: Point<i32, Physical>) -> [Rectangle<i32, Physical>; 2] {
+    [(13, 3), (3, 13)]
+        .map(|(w, h)| Rectangle::new(hot - Point::from((w / 2, h / 2)), (w, h).into()))
+}
+
 fn cross(
     frame: &mut PixmanFrame<'_, '_>,
     clip: Rectangle<i32, Physical>,
     hot: Point<i32, Physical>,
 ) -> Result<(), PixmanError> {
-    for (w, h) in [(13, 3), (3, 13)] {
-        let cross = Rectangle::new(hot - Point::from((w / 2, h / 2)), (w, h).into());
+    for cross in crosshair(hot) {
         if let Some(rect) = clip.intersection(cross) {
             frame.clear(Color32F::new(1.0, 1.0, 1.0, 1.0), &[rect])?;
         }

@@ -112,6 +112,7 @@ pub enum Action {
     Close,
     Lock,
     StopSharing,
+    Screenshot,
     ScreenshotOutput,
     ScreenshotWindow,
     Quit,
@@ -196,6 +197,7 @@ impl Profile {
                 shortcut(16, Action::Close),
                 shortcut(38, Action::Lock),
                 shifted(31, Action::StopSharing),
+                shortcut(25, Action::Screenshot),
                 shifted(25, Action::ScreenshotOutput),
                 Binding {
                     modifiers: Modifiers {
