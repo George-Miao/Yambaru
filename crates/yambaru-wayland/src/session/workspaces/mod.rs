@@ -38,6 +38,7 @@ mod activation;
 mod app;
 mod background;
 mod client;
+mod commands;
 mod corners;
 mod dialog;
 mod focus;
@@ -61,6 +62,7 @@ pub enum WorkspaceMode {
     Switch,
     Overview,
     Help,
+    KeyMode,
 }
 
 /// Evidence from the last confirmed scanout, never the current gesture intent.
@@ -604,14 +606,14 @@ impl State {
         let lab = self.workspaces.as_ref()?;
         let shown = lab.displayed.get(&lab.heads.get(&head)?.0)?;
         let (mode, offset) = match shown.preview {
-            None if shown
-                .targets
-                .dialog
-                .is_some_and(|mark| mark.help && mark.painted) =>
-            {
-                (WorkspaceMode::Help, 0)
-            }
-            None => (WorkspaceMode::Idle, 0),
+            None => (
+                shown
+                    .targets
+                    .dialog
+                    .and_then(dialog::Mark::mode)
+                    .unwrap_or(WorkspaceMode::Idle),
+                0,
+            ),
             Some(Preview::Pan { delta, .. }) => (WorkspaceMode::Pan, delta),
             Some(Preview::Switch { delta, .. }) => (WorkspaceMode::Switch, delta),
             Some(Preview::Overview { .. }) => (WorkspaceMode::Overview, 0),

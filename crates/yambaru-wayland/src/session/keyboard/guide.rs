@@ -5,7 +5,6 @@ use std::sync::Arc;
 
 use super::Trigger;
 
-const PAGE: usize = 8;
 const QUERY_BYTES: usize = 96;
 
 pub(in crate::session) struct GuideRow {
@@ -53,11 +52,13 @@ pub(in crate::session) struct Guide {
 }
 
 impl Guide {
+    pub(in crate::session) const PAGE: usize = 8;
+
     pub(in crate::session) fn new(rows: impl Into<Arc<[GuideRow]>>) -> Self {
         let rows = rows.into();
         Self {
-            search: rows.iter().map(GuideRow::searchable).collect(),
-            matches: (0..rows.len()).collect(),
+            search: Vec::new(),
+            matches: Vec::new(),
             rows,
             query: String::new(),
             folded: String::new(),
@@ -70,7 +71,11 @@ impl Guide {
     }
 
     pub(in crate::session) fn len(&self) -> usize {
-        self.matches.len()
+        if self.query.is_empty() {
+            self.rows.len()
+        } else {
+            self.matches.len()
+        }
     }
 
     pub(in crate::session) fn selected(&self) -> usize {
@@ -78,7 +83,11 @@ impl Guide {
     }
 
     pub(in crate::session) fn row(&self, index: usize) -> Option<&GuideRow> {
-        self.matches.get(index).map(|&i| &self.rows[i])
+        if self.query.is_empty() {
+            self.rows.get(index)
+        } else {
+            self.matches.get(index).map(|&i| &self.rows[i])
+        }
     }
 
     pub(in crate::session) fn input(&mut self, code: u32, text: Option<char>) -> bool {
@@ -86,10 +95,10 @@ impl Guide {
         let next = match code {
             102 => 0,
             103 => self.selected.saturating_sub(1),
-            104 => self.selected.saturating_sub(PAGE),
+            104 => self.selected.saturating_sub(Self::PAGE),
             107 => last,
             108 => (self.selected + 1).min(last),
-            109 => (self.selected + PAGE).min(last),
+            109 => (self.selected + Self::PAGE).min(last),
             _ => return self.edit(code, text),
         };
         let changed = self.selected != next;
@@ -113,6 +122,15 @@ impl Guide {
         }
 
         self.selected = 0;
+        if self.query.is_empty() {
+            return true;
+        }
+        // Command lists only page through the rows. Build a search index
+        // only when shortcut help actually receives a query.
+        if self.search.is_empty() {
+            self.search
+                .extend(self.rows.iter().map(GuideRow::searchable));
+        }
         self.folded.clear();
         fold(&mut self.folded, &self.query);
         self.matches.clear();

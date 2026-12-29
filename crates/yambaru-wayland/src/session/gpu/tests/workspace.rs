@@ -387,7 +387,11 @@ impl Tile {
 }
 
 async fn columns(session: &mut Session) -> [Tile; 2] {
-    session.install_keyboard(Profile::desktop().prepare().unwrap());
+    columns_with(session, Profile::desktop()).await
+}
+
+async fn columns_with(session: &mut Session, profile: Profile) -> [Tile; 2] {
+    session.install_keyboard(profile.prepare().unwrap());
     unshaded(session);
     session.input(TestInput::Motion(540., 410., 1));
     let mut first = Tile::map(session, 73).await;

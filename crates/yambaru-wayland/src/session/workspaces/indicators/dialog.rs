@@ -64,7 +64,12 @@ impl State {
                         && b.y > f64::from(panel.y1)
                 })
         };
-        let visible = if plan.help() {
+        let visible = if plan.key_mode() {
+            let Some((name, guide)) = self.command_list() else {
+                return Ok(None);
+            };
+            dialog.commands(name, guide, blocked)?
+        } else if plan.help() {
             let Some(guide) = self.shortcut_guide() else {
                 return Ok(None);
             };
@@ -126,24 +131,33 @@ impl<'a> Dialog<'a> {
         limit: usize,
         blocked: impl Fn(Box32) -> bool,
     ) -> Option<(usize, Box32)> {
-        let [w, h] = self.size;
-        let x = (w - width) / 2;
         (1..=limit).rev().find_map(|count| {
-            let height = count as i32 * row + fixed + 2 * self.pad;
-            if height + 2 * self.pad > h {
-                return None;
-            }
-            [(h - height) / 2, self.pad, h - height - self.pad]
-                .into_iter()
-                .map(|y| Box32 {
-                    x1: x,
-                    x2: x + width,
-                    y1: y,
-                    y2: y + height,
-                })
-                .find(|&b| !blocked(b))
+            self.panel(width, count as i32 * row + fixed, &blocked)
                 .map(|panel| (count, panel))
         })
+    }
+
+    pub fn panel(
+        &self,
+        width: i32,
+        content: i32,
+        blocked: impl Fn(Box32) -> bool,
+    ) -> Option<Box32> {
+        let [w, h] = self.size;
+        let x = (w - width) / 2;
+        let height = content + 2 * self.pad;
+        if height + 2 * self.pad > h {
+            return None;
+        }
+        [(h - height) / 2, self.pad, h - height - self.pad]
+            .into_iter()
+            .map(|y| Box32 {
+                x1: x,
+                x2: x + width,
+                y1: y,
+                y2: y + height,
+            })
+            .find(|&b| !blocked(b))
     }
 
     pub fn fill(&mut self, rect: Box32, rgb: u32) -> io::Result<()> {
@@ -166,4 +180,49 @@ impl<'a> Dialog<'a> {
         let line = Rectangle::new((x, y).into(), (width, height).into());
         self.canvas.text(self.font, line, text);
     }
+}
+
+#[cfg(test)]
+pub(super) fn compare(
+    font: Font<'_>,
+    [w, h]: [usize; 2],
+    scale: f64,
+    draw: impl Fn(&mut Dialog<'_>) -> io::Result<bool>,
+) -> Hud {
+    use smithay::reexports::pixman::FormatCode;
+
+    let size = [w as i32, h as i32];
+    let mut image = Image::new(FormatCode::A8R8G8B8, w, h, true).unwrap();
+    let mut direct = Dialog::new(Canvas::direct(&mut image), size, scale, font);
+    assert!(draw(&mut direct).unwrap());
+    assert!(direct.canvas.finish(font).unwrap().is_none());
+
+    let mut staged = Dialog::new(Canvas::record(size[0], size[1]), size, scale, font);
+    assert!(draw(&mut staged).unwrap());
+    let hud = staged.canvas.finish(font).unwrap().unwrap();
+    let mut pixels = vec![0u32; w * h];
+    Image::from_slice_mut(FormatCode::A8R8G8B8, w, h, &mut pixels, w * 4, false)
+        .unwrap()
+        .composite32(
+            Operation::Src,
+            &image,
+            None,
+            (0, 0),
+            (0, 0),
+            (0, 0),
+            size.into(),
+        );
+    let [x, y] = hud.origin.map(|n| n as usize);
+    let [width, height] = hud.size.map(|n| n as usize);
+    assert_eq!(pixels.iter().filter(|&&p| p != 0).count(), width * height);
+    let crop = pixels
+        .chunks_exact(w)
+        .skip(y)
+        .take(height)
+        .flat_map(|row| &row[x..x + width]);
+    assert!(
+        crop.flat_map(|p| p.to_ne_bytes())
+            .eq(hud.pixels().iter().copied())
+    );
+    hud
 }

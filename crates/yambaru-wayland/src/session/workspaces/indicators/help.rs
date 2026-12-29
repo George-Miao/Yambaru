@@ -202,8 +202,7 @@ impl Dialog<'_> {
 
 #[cfg(test)]
 mod tests {
-    use smithay::reexports::pixman::{FormatCode, Image, Operation};
-
+    use super::super::dialog::compare;
     use super::super::{Canvas, Font, Hud};
     use super::*;
     use crate::session::workspaces::labels::Labels;
@@ -313,44 +312,15 @@ mod tests {
         let mut guide = Guide::new(rows);
         assert!(guide.input(107, None));
         for (w, h, scale) in [(320, 180, 1.), (400, 225, 1.25), (960, 720, 1.5)] {
-            let font = labels.font(scale);
-            let size = [w as i32, h as i32];
-            let mut image = Image::new(FormatCode::A8R8G8B8, w, h, true).unwrap();
-            let mut direct = Dialog::new(Canvas::direct(&mut image), size, scale, font);
-            assert!(direct.help(&guide, |_| false).unwrap());
-            assert!(direct.canvas.finish(font).unwrap().is_none());
-
-            let mut staged = Dialog::new(Canvas::record(size[0], size[1]), size, scale, font);
-            assert!(staged.help(&guide, |_| false).unwrap());
-            let hud = staged.canvas.finish(font).unwrap().unwrap();
-            let mut pixels = vec![0u32; w * h];
-            Image::from_slice_mut(FormatCode::A8R8G8B8, w, h, &mut pixels, w * 4, false)
-                .unwrap()
-                .composite32(
-                    Operation::Src,
-                    &image,
-                    None,
-                    (0, 0),
-                    (0, 0),
-                    (0, 0),
-                    size.into(),
-                );
-            let [x, y] = hud.origin.map(|n| n as usize);
-            let [width, height] = hud.size.map(|n| n as usize);
-            assert_eq!(pixels.iter().filter(|&&p| p != 0).count(), width * height);
-            let crop = pixels
-                .chunks_exact(w)
-                .skip(y)
-                .take(height)
-                .flat_map(|row| &row[x..x + width]);
-            assert!(
-                crop.flat_map(|p| p.to_ne_bytes())
-                    .eq(hud.pixels().iter().copied())
-            );
-            let selection = pixels
-                .chunks_exact(w)
-                .rposition(|row| row.contains(&(0xff000000 | ACTIVE)));
-            assert!(selection.is_some_and(|row| row > y + height / 2));
+            let hud = compare(labels.font(scale), [w, h], scale, |dialog| {
+                dialog.help(&guide, |_| false)
+            });
+            let highlight = (0xff000000 | ACTIVE).to_ne_bytes();
+            let selection = hud
+                .pixels()
+                .chunks_exact(hud.stride as usize)
+                .rposition(|row| row.as_chunks::<4>().0.contains(&highlight));
+            assert!(selection.is_some_and(|row| row > hud.size[1] as usize / 2));
         }
     }
 }

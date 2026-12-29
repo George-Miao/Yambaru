@@ -644,6 +644,60 @@ let
     notes
   ];
   namedProfile = file { keyboard.extra_bindings = [ notes ]; };
+  enterMode = {
+    code = 32;
+    modifiers = [ "super" ];
+    action = "enter-mode";
+    name = "Arrange";
+  };
+  modeGrid = {
+    code = 34;
+    action = "toggle-grid";
+    label = "Grid layout";
+  };
+  modeKeys = {
+    extra_bindings = [ enterMode ];
+    modes.Arrange = [
+      modeGrid
+      {
+        symbol = "m";
+        action = "enter-mode";
+        name = "More";
+      }
+    ];
+    modes.More = [
+      {
+        symbol = "f";
+        action = "toggle-floating";
+      }
+    ];
+  };
+  modeProfile = file { keyboard = modeKeys; };
+  modeWith =
+    rows:
+    file {
+      keyboard = modeKeys // {
+        modes.Arrange = rows;
+      };
+    };
+  modeMinimize =
+    bindings:
+    file {
+      keyboard = {
+        inherit bindings;
+        extra_bindings = [ enterMode ];
+        modes.Arrange = [
+          {
+            code = 34;
+            action = "minimize";
+          }
+          (removeAttrs restore [ "cooldown_ms" ])
+        ];
+      };
+    };
+  modeCount = n: {
+    keyboard.modes = lib.genAttrs (map toString (lib.range 1 n)) (_: [ modeGrid ]);
+  };
   inheritedNotes =
     binding:
     file {
@@ -916,6 +970,9 @@ in
     assert systemInstall ? xdg.configFile."yambaru/config.toml";
     assert rejected { version = 2; };
     assert rejected { include = [ " " ]; };
+    assert rejected { outputs."DP-1 ".mode = "auto"; };
+    assert rejected { pads." ".tap = false; };
+    assert rejected { mice."".left_handed = false; };
     assert rejected { outputs.DP-1.mode = "pq"; };
     assert rejected { outputs.DP-1.white_nits = 0; };
     assert rejected { outputs.DP-1.white_nits = 9091; };
@@ -1033,6 +1090,48 @@ in
       { label = builtins.fromJSON ''"control\u0081inside"''; }
       { label = (lib.concatStrings (lib.replicate 48 "é")) + "x"; }
     ];
+    assert !(rejected (modeCount 32));
+    assert rejected (modeCount 33);
+    assert !(rejected { keyboard.modes.Arrange = lib.replicate 64 modeGrid; });
+    assert rejected { keyboard.modes.Arrange = lib.replicate 65 modeGrid; };
+    assert rejected { keyboard.modes.Arrange = [ ]; };
+    assert rejected { keyboard.modes.Arrange = modeGrid; };
+    assert lib.all
+      (
+        name:
+        rejected { keyboard.modes.${name} = [ modeGrid ]; }
+        && rejected { keyboard.extra_bindings = [ (enterMode // { inherit name; }) ]; }
+      )
+      [
+        ""
+        "bad.name"
+        "mémo"
+        (lib.concatStrings (lib.replicate 33 "a"))
+      ];
+    assert rejected { keyboard.bindings = [ (removeAttrs enterMode [ "name" ]) ]; };
+    assert lib.all
+      (
+        fields:
+        rejected { keyboard.extra_bindings = [ (enterMode // fields) ]; }
+        && rejected {
+          keyboard.modes.Arrange = [
+            (
+              {
+                code = 34;
+                action = "focus-left";
+              }
+              // fields
+            )
+          ];
+        }
+      )
+      [
+        { trigger = "release"; }
+        { trigger = "repeat"; }
+        { cooldown_ms = 1; }
+        { command = [ "foot" ]; }
+      ];
+    assert lib.all (binding: rejected { keyboard.modes.Arrange = [ binding ]; }) windowSwitches;
     assert rejected { desktop.ipc_reload = "true"; };
     assert rejected { desktop.ipc_reload = 1; };
     assert rejected { desktop.xwayland = "true"; };
@@ -1285,7 +1384,20 @@ in
       assert not app.getboolean("Hidden", False) and not app.getboolean("NoDisplay", False)
       assert tomllib.loads(Path("${file { }}").read_text()) == {"version": 1}
       explicit = tomllib.loads(Path("${file { keyboard.bindings = [ ]; }}").read_text())
-      assert explicit["keyboard"]["bindings"] == []
+      assert explicit["keyboard"] == {"bindings": []}
+      empty_modes = tomllib.loads(Path("${file { keyboard.modes = { }; }}").read_text())
+      assert empty_modes["keyboard"] == {"modes": {}}
+      modes = tomllib.loads(Path("${modeProfile}").read_text())
+      assert modes["keyboard"] == {
+          "extra_bindings": [{"code": 32, "modifiers": ["super"], "action": "enter-mode", "name": "Arrange"}],
+          "modes": {
+              "Arrange": [
+                  {"code": 34, "action": "toggle-grid", "label": "Grid layout"},
+                  {"symbol": "m", "action": "enter-mode", "name": "More"},
+              ],
+              "More": [{"symbol": "f", "action": "toggle-floating"}],
+          },
+      }
       moves = tomllib.loads(Path("${moveProfile}").read_text())
       assert moves["keyboard"] == {"extra_bindings": [
           {"code": 104, "modifiers": ["super", "ctrl"], "action": "move-to-previous-workspace", "cooldown_ms": 150},
@@ -1445,9 +1557,39 @@ in
       conflict_path = config.with_name("conflict.toml")
       conflict_path.symlink_to("${inheritedNotes conflict}")
       # The offline checker deliberately reports the stage, not user input.
-      # Vary only the command, binding list, modifier or second layout to isolate each collision.
       for good, *conflicts in (
           (alias_path, conflict_path),
+          ("${modeProfile}",
+           "${
+             modeWith [
+               {
+                 symbol = "m";
+                 action = "enter-mode";
+                 name = "more";
+               }
+             ]
+           }",
+           "${
+             modeWith [
+               modeGrid
+               {
+                 symbol = "g";
+                 action = "focus-left";
+               }
+             ]
+           }"),
+          ("${modeMinimize [ restore ]}", "${modeMinimize [ ]}"),
+          ("${
+            modeWith [
+              notes
+              alias
+            ]
+          }", "${
+            modeWith [
+              notes
+              conflict
+            ]
+          }"),
           ("${remapped}", "${file { keyboard.extra_bindings = pressActions; }}"),
           ("${file { keyboard.bindings = superG; }}", "${file { keyboard.extra_bindings = superG; }}"),
           ("${file { keyboard.extra_bindings = [ simulated ]; }}", "${

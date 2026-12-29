@@ -10,6 +10,7 @@ mod policy;
 #[cfg(test)]
 mod tests;
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::{fmt, io};
 
@@ -17,7 +18,7 @@ use yambaru_core::scene::WindowScope;
 
 use self::bindings::Plan;
 pub(super) use self::bindings::{Gate, Release, Route, Scope};
-pub(in crate::session) use self::catalog::search_char;
+pub(in crate::session) use self::catalog::{Mode, search_char};
 pub(in crate::session) use self::guide::{Guide, GuideRow};
 pub(super) use self::policy::{Masks, Policy};
 
@@ -30,7 +31,7 @@ const SUPER: Modifiers = Modifiers {
     shift: false,
 };
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Profile {
     pub rules: Option<String>,
     pub model: Option<String>,
@@ -45,8 +46,23 @@ pub struct Profile {
 
     /// Omission retains the workspace shortcuts. An empty list clears them.
     pub bindings: Option<Vec<Binding>>,
+
     /// Offer the built-in switch chords only where XKB can produce them.
     pub default_switches: bool,
+
+    /// Private one-command tables entered by a desktop shortcut.
+    pub modes: BTreeMap<String, Vec<Binding>>,
+}
+
+impl fmt::Debug for Profile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Profile")
+            .field("layouts", &self.layouts)
+            .field("bindings", &self.bindings)
+            .field("default_switches", &self.default_switches)
+            .field("modes", &self.modes.len())
+            .finish_non_exhaustive()
+    }
 }
 
 impl Default for Profile {
@@ -64,6 +80,7 @@ impl Default for Profile {
             num_lock: None,
             bindings: None,
             default_switches: false,
+            modes: BTreeMap::new(),
         }
     }
 }
@@ -117,9 +134,10 @@ pub struct Modifiers {
     pub logo: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum Action {
     ShortcutHelp,
+    EnterMode(Arc<str>),
     Overview,
     SwitchWindow(WindowScope),
     FocusLeft,
@@ -169,6 +187,12 @@ pub enum Action {
     ScreenshotWindow,
     Quit,
     Spawn(Arc<[String]>),
+}
+
+impl fmt::Debug for Action {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.title())
+    }
 }
 
 /// A committed shortcut whose effect belongs to the session host.
@@ -321,7 +345,7 @@ impl Profile {
         let commands = self
             .bindings
             .unwrap_or_else(|| workspace_bindings().collect());
-        let bindings = Plan::compile(&map, commands, self.default_switches)?;
+        let bindings = Plan::compile(&map, commands, self.default_switches, self.modes)?;
         Ok(Prepared {
             text,
             names,

@@ -21,6 +21,7 @@ use crate::{GrabOwner, GraphicsConfig, OutputConfig, SceneProfile, SignalPolicy,
 
 mod corners;
 mod help;
+mod modes;
 mod picker;
 mod scratchpad;
 mod switch;

@@ -451,7 +451,10 @@ impl State {
             return;
         }
         self.reconcile_navigation();
-        if self.help_key(code, modifiers) || self.recent_key(code, modifiers) {
+        if self.mode_key(code, modifiers)
+            || self.help_key(code, modifiers)
+            || self.recent_key(code, modifiers)
+        {
             return;
         }
         let Some(lab) = self.workspaces.as_deref_mut() else {
@@ -749,6 +752,7 @@ impl State {
                 Shortcut::NextLayout
                     | Shortcut::Overview
                     | Shortcut::ShortcutHelp
+                    | Shortcut::EnterMode(_)
                     | Shortcut::StopSharing
                     | Shortcut::SwitchWindow(_)
             )
@@ -758,6 +762,7 @@ impl State {
         }
         match action {
             Shortcut::ShortcutHelp => self.open_help(),
+            Shortcut::EnterMode(name) => self.open_mode(&name),
             Shortcut::SwitchWindow(scope) => {
                 self.open_recent(scope, press.expect("press-only window switcher"))
             }
@@ -887,7 +892,7 @@ impl State {
         let control = self.control_mut().expect("workspace navigation");
         if !control.consumed(code) {
             control.consume(code);
-            self.cancel_help();
+            self.cancel_menu();
             self.trigger = None;
             if code == BTN_LEFT
                 && self.pointer_inside

@@ -69,6 +69,7 @@ impl Action {
             || matches!(
                 self,
                 Self::ShortcutHelp
+                    | Self::EnterMode(_)
                     | Self::SwitchWindow(_)
                     | Self::ToggleVertical
                     | Self::ToggleGrid
@@ -86,7 +87,7 @@ impl Action {
     }
 }
 
-fn validate_scratchpads(bindings: &[Binding]) -> io::Result<()> {
+fn validate_scratchpads<'a>(bindings: impl Iterator<Item = &'a Binding>) -> io::Result<()> {
     let mut commands = BTreeMap::new();
     for binding in bindings {
         let Action::Scratchpad { name, command } = &binding.action else {
@@ -159,13 +160,14 @@ impl Release {
 }
 
 pub(super) type Chord = (u32, Modifiers, u32);
+pub(super) type Resolved = (Binding, Vec<Chord>);
 
 #[derive(Debug)]
 pub(super) struct Plan {
     pub(super) can_stop_sharing: bool,
     pub(super) can_restore_minimized: bool,
     pub(super) can_recover_scratchpad: bool,
-    commands: Vec<(Binding, Vec<Chord>)>,
+    commands: Vec<Resolved>,
     catalog: Catalog,
     blocked: BTreeMap<(u32, u32), ModifiersState>,
 }
@@ -272,14 +274,107 @@ impl Plan {
         map: &xkb::Keymap,
         commands: Vec<Binding>,
         default_switches: bool,
+        modes: BTreeMap<String, Vec<Binding>>,
     ) -> io::Result<Self> {
-        validate_scratchpads(&commands)?;
+        if modes.len() > 32 {
+            return Err(invalid("expected at most 32 keyboard modes"));
+        }
+        for (name, bindings) in &modes {
+            if !(1..=32).contains(&name.len())
+                || !name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+            {
+                return Err(invalid(
+                    "mode names require 1-32 ASCII letters, digits, hyphens or underscores",
+                ));
+            }
+            if !(1..=64).contains(&bindings.len()) {
+                return Err(invalid("expected 1-64 shortcuts per keyboard mode"));
+            }
+        }
+        let all = || commands.iter().chain(modes.values().flatten());
+        validate_scratchpads(all())?;
+        let scratchpad = all().any(|binding| binding.action.scratchpad());
+        let minimize = all().any(|binding| binding.action == Action::Minimize);
+
         let blocked = blocked_modifiers(map);
+        let resolved = Table::Base { default_switches }.resolve(map, &blocked, commands)?;
+        let mut tables = BTreeMap::new();
+        if !modes.is_empty() {
+            let protected = resolved
+                .iter()
+                .filter(|(binding, _)| binding.action.protective())
+                .flat_map(|(_, chords)| chords.iter().copied())
+                .collect();
+            for (name, bindings) in modes {
+                let entries = Table::Mode(&protected).resolve(map, &blocked, bindings)?;
+                tables.insert(name, entries);
+            }
+        }
+
+        // A private command may hide a window, but only a base shortcut
+        // guarantees that it can be recovered after leaving the mode.
+        let in_every_layout = |action| {
+            (0..map.num_layouts()).all(|group| {
+                resolved.iter().any(|(binding, chords)| {
+                    binding.action == action
+                        && chords
+                            .iter()
+                            .any(|&chord| chord.2 == group && reachable(map, &blocked, chord))
+                })
+            })
+        };
+        let can_restore_minimized = in_every_layout(Action::RestoreMinimized);
+        if !can_restore_minimized && minimize {
+            return Err(invalid(
+                "minimize requires a reachable restore-minimized shortcut in every layout",
+            ));
+        }
+        if scratchpad
+            && !(in_every_layout(Action::Stash) && in_every_layout(Action::ToggleScratchpad))
+        {
+            return Err(invalid(
+                "scratchpads require reachable stash and toggle-scratchpad shortcuts in every \
+                 layout",
+            ));
+        }
+        Ok(Self {
+            can_stop_sharing: in_every_layout(Action::StopSharing),
+            can_restore_minimized,
+            can_recover_scratchpad: scratchpad,
+            catalog: Catalog::compile(map, &blocked, &resolved, &tables)?,
+            commands: resolved,
+            blocked,
+        })
+    }
+}
+
+// Chords are unique within a table. A mode can reuse a base shortcut
+// unless that shortcut must remain live even over a modal grab.
+enum Table<'a> {
+    Base { default_switches: bool },
+    Mode(&'a BTreeSet<Chord>),
+}
+
+impl Table<'_> {
+    fn resolve(
+        self,
+        map: &xkb::Keymap,
+        blocked: &BTreeMap<(u32, u32), ModifiersState>,
+        commands: Vec<Binding>,
+    ) -> io::Result<Vec<Resolved>> {
         let mut keys = BTreeSet::new();
-        let defaults = default_switches
-            .then(super::switch_bindings)
-            .into_iter()
-            .flatten();
+        let nested = matches!(self, Self::Mode(_));
+        let defaults = matches!(
+            self,
+            Self::Base {
+                default_switches: true
+            }
+        )
+        .then(super::switch_bindings)
+        .into_iter()
+        .flatten();
         let mut resolved = Vec::with_capacity(commands.len() + defaults.size_hint().0);
         let explicit = commands.len();
         for (index, binding) in commands.into_iter().chain(defaults).enumerate() {
@@ -292,6 +387,10 @@ impl Plan {
                 return Err(invalid(
                     "shortcut label requires 1-96 bytes without controls or surrounding whitespace",
                 ));
+            }
+            let mode_key = nested || matches!(binding.action, Action::EnterMode(_));
+            if mode_key && (binding.trigger != Trigger::Press || binding.cooldown_ms != 0) {
+                return Err(invalid("mode shortcuts require a press without cooldown"));
             }
             if binding.action.protective()
                 && (binding.trigger != Trigger::Press || binding.cooldown_ms != 0)
@@ -319,6 +418,11 @@ impl Plan {
             }
             let modifiers = binding.modifiers;
             let switching = matches!(binding.action, Action::SwitchWindow(_));
+            if nested && switching {
+                return Err(invalid(
+                    "window switching cannot start from a keyboard mode",
+                ));
+            }
             if switching && !modifiers.alt {
                 return Err(invalid("window switching requires Alt"));
             }
@@ -329,15 +433,23 @@ impl Plan {
             };
             let mut chords = Vec::with_capacity(matches.len());
             for (code, group) in matches {
-                if code == F12 || (code == ESC && (modifiers == SUPER || switching)) {
+                if code == F12
+                    || (code == ESC && (modifiers == SUPER || switching))
+                    || (nested && matches!(code, ESC | 104 | 109))
+                {
                     return Err(invalid("reserved keyboard shortcut"));
                 }
                 let chord = (code, modifiers, group);
-                if switching && !reachable(map, &blocked, chord) {
+                if let Self::Mode(protected) = self
+                    && protected.contains(&chord)
+                {
+                    return Err(invalid("mode shortcut conflicts with lock or stop-sharing"));
+                }
+                if (switching || mode_key) && !reachable(map, blocked, chord) {
                     if implicit {
                         continue;
                     }
-                    return Err(invalid("unreachable window switching shortcut"));
+                    return Err(invalid("unreachable keyboard shortcut"));
                 }
                 if !keys.insert(chord) {
                     return Err(invalid("conflicting keyboard shortcuts"));
@@ -368,42 +480,7 @@ impl Plan {
                 resolved.push((binding, chords));
             }
         }
-        let scratchpad = resolved
-            .iter()
-            .any(|(binding, _)| binding.action.scratchpad());
-        let binds = |action| resolved.iter().any(|(binding, _)| binding.action == action);
-        let in_every_layout = |action| {
-            (0..map.num_layouts()).all(|group| {
-                resolved.iter().any(|(binding, chords)| {
-                    binding.action == action
-                        && chords
-                            .iter()
-                            .any(|&chord| chord.2 == group && reachable(map, &blocked, chord))
-                })
-            })
-        };
-        let can_restore_minimized = in_every_layout(Action::RestoreMinimized);
-        if !can_restore_minimized && binds(Action::Minimize) {
-            return Err(invalid(
-                "minimize requires a reachable restore-minimized shortcut in every layout",
-            ));
-        }
-        if scratchpad
-            && !(in_every_layout(Action::Stash) && in_every_layout(Action::ToggleScratchpad))
-        {
-            return Err(invalid(
-                "scratchpads require reachable stash and toggle-scratchpad shortcuts in every \
-                 layout",
-            ));
-        }
-        Ok(Self {
-            can_stop_sharing: in_every_layout(Action::StopSharing),
-            can_restore_minimized,
-            can_recover_scratchpad: scratchpad,
-            catalog: Catalog::compile(map, &blocked, &resolved),
-            commands: resolved,
-            blocked,
-        })
+        Ok(resolved)
     }
 }
 

@@ -317,12 +317,16 @@ impl Session {
         self.paint_deadline().into_iter().chain(timers).min()
     }
 
-    fn corner_pending(&self) -> Option<Instant> {
-        self.state.corner_deadline().filter(|_| {
-            self.native
-                .as_deref()
-                .is_none_or(|native| native.drained_input().is_some())
-        })
+    fn pending_shortcut(&self) -> Option<Instant> {
+        let due = if self.state.command_ready() {
+            self.state.started
+        } else {
+            self.state.corner_deadline()?
+        };
+        self.native
+            .as_deref()
+            .is_none_or(|native| native.drained_input().is_some())
+            .then_some(due)
     }
 
     fn desktop_deadline(&self) -> Option<Instant> {
@@ -343,7 +347,7 @@ impl Session {
                     .drag_deadline()
                     .filter(|_| !self.state.heads.is_empty()),
             )
-            .chain(self.corner_pending())
+            .chain(self.pending_shortcut())
             .chain(self.state.background_deadline())
             .min()
     }
@@ -478,10 +482,14 @@ impl Session {
         {
             self.state.tick_keyboard(now);
         }
-        // Never open over an unread device loss, press or gesture. A budgeted
-        // native batch owns its next wake until the seat has drained.
-        if self.corner_pending().is_some() {
-            self.state.tick_corner(now);
+        // A native batch owns the next wake until input drains. Never open a
+        // corner or issue a mode command in front of an unread seat reset.
+        if self.pending_shortcut().is_some() {
+            if self.state.command_ready() {
+                self.state.settle_command();
+            } else {
+                self.state.tick_corner(now);
+            }
         }
     }
 

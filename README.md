@@ -176,6 +176,62 @@ whitespace. The guide never shows command arguments or scratchpad names
 as automatic labels. If you [replace the defaults](#desktop-shortcuts),
 keep a `shortcut-help` binding to make the list available.
 
+### Named shortcut modes
+
+A mode turns the next shortcut into a command or opens another list.
+There is no default prefix. This desktop example adds **Super + D**.
+Release the chord and wait for **Arrange** to appear. Press **G** for
+Grid, or press **M** and then **F** in **More** to toggle floating.
+
+```toml
+version = 1
+
+[[keyboard.extra_bindings]]
+code = 32
+modifiers = ["super"]
+action = "enter-mode"
+name = "Arrange"
+
+[[keyboard.modes.Arrange]]
+code = 34
+action = "toggle-grid"
+label = "Grid layout"
+
+[[keyboard.modes.Arrange]]
+symbol = "m"
+action = "enter-mode"
+name = "More"
+
+[[keyboard.modes.More]]
+symbol = "f"
+action = "toggle-floating"
+```
+
+**Escape** cancels the whole sequence. Page Up and Page Down browse
+the list. Press the displayed chord to run a command, not Enter.
+Unbound keys and keys pressed before a list appears are ignored. A
+command runs once, after the list disappears. Changing keyboard focus,
+disconnecting the device or replacing the profile cancels a pending
+choice. Lock and stop-sharing shortcuts remain available.
+
+The keyboard display shows the list. Apps, input methods and captures
+never receive its contents. `yam snapshot` reports `key-mode`, not the
+mode name or selection. [Shortcut help](#shortcut-help) also lists modes
+and their labels for the active layout.
+
+Home Manager accepts the same lists under
+`wayland.windowManager.yambaru.settings.keyboard.modes`. Use at most 32
+case-sensitive names of 1 to 32 ASCII letters, digits, underscores or
+hyphens. Each list holds 1 to 64 bindings. Includes merge by name and
+replace whole lists. Bind every mode to a reachable prefix or chain.
+Every layout that can open a list must have a usable shortcut in it.
+
+Mode entries and prefixes use press without a cooldown. A prefix needs
+`name` and no `command`. Inside a mode, Escape, Page Up, Page Down, F12,
+lock and stop-sharing chords are reserved. The Alt-Tab switcher requires
+a [base shortcut](#desktop-shortcuts), as do the recovery shortcuts for
+minimized and stashed windows.
+
 ### Switch recent windows
 
 Hold **Alt** and press **Tab**. Keep holding Alt to browse. Release it to

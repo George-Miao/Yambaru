@@ -151,6 +151,7 @@ pub enum WorkspaceMode {
     Switch,
     Overview,
     Help,
+    KeyMode,
 }
 
 /// Signal state for this output generation. A requested policy and even a

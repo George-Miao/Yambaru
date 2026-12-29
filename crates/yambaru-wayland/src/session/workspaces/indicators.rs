@@ -18,6 +18,7 @@ use super::hud::Canvas;
 use super::labels::Font;
 use super::{Hud, Targets, WorkspaceFrame, Workspaces};
 
+mod commands;
 mod dialog;
 mod help;
 mod jumps;

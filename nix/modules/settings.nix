@@ -20,7 +20,19 @@ let
     };
   nonBlank = s: lib.trim s != "";
   exact = s: s != "" && lib.trim s == s;
-  named = valid: type: addCheck (attrsOf type) (attrs: lib.all valid (builtins.attrNames attrs));
+  # Submodule substitution rebuilds attrsOf and can discard an addCheck on
+  # the outer type. Check selector names on the merged option instead.
+  named =
+    valid: type: description:
+    optional (attrsOf type) description
+    // {
+      apply =
+        attrs:
+        assert lib.assertMsg (
+          attrs == null || lib.all valid (builtins.attrNames attrs)
+        ) "Invalid name in Yambaru settings: ${description}";
+        attrs;
+    };
 
   mouse = {
     natural_scroll = optional types.bool "Scroll in the direction of finger movement.";
@@ -115,7 +127,7 @@ let
   ];
   argv = addCheck (types.nonEmptyListOf types.str) (args: nonBlank (builtins.head args));
   desktop = table {
-    overview_corners = optional (named ruleSelector.check (types.nonEmptyListOf corner)) ''
+    overview_corners = named ruleSelector.check (types.nonEmptyListOf corner) ''
       Open the overview after dwelling for 300 ms in a configured corner.
       Set one to four distinct corners per exact connector name, up to 64
       connectors. Disabled by default. Included tables merge by connector.
@@ -168,6 +180,7 @@ let
     "switch-window-workspace"
     "switch-window-app"
   ];
+  modeName = types.strMatching "[a-zA-Z0-9_-]{1,32}";
   binding = table {
     code = optional (between 1 767) "Physical evdev key code, instead of symbol.";
     symbol = optional (addCheck types.str exact) "Level-zero XKB keysym, instead of code.";
@@ -189,6 +202,7 @@ let
         ++ [
           "overview"
           "shortcut-help"
+          "enter-mode"
           "focus-left"
           "focus-right"
           "focus-up"
@@ -241,7 +255,10 @@ let
       Searchable shortcut help label instead of the action description.
       Use 1 to 96 UTF-8 bytes, with no control characters or surrounding whitespace.
     '';
-    name = optional (types.strMatching "[a-zA-Z0-9._-]{1,64}") "Case-sensitive name required only for scratchpad. Bindings with the same name must use identical commands.";
+    name = optional (types.strMatching "[a-zA-Z0-9._-]{1,64}") ''
+      Case-sensitive name required only for scratchpad and enter-mode.
+      Bindings for the same scratchpad must use identical commands.
+    '';
     command = optional argv "Argument vector required for spawn and scratchpad and forbidden otherwise.";
   };
   xkbName = types.strMatching "[a-zA-Z0-9_-]+";
@@ -263,6 +280,12 @@ let
     extra_bindings = optional (listOf binding) ''
       Add shortcuts to the defaults or explicit bindings after resolving includes.
       An empty list clears inherited additions. Conflicting shortcuts are rejected.
+    '';
+    modes = named modeName.check (types.nonEmptyListOf binding) ''
+      Up to 32 one-command modes, each with 1 to 64 press bindings without
+      cooldowns. Names use 1 to 32 ASCII letters, digits, underscores or dashes.
+      Use enter-mode with a matching name to open or chain modes. Escape cancels.
+      Included tables merge by name; each list replaces the earlier list.
     '';
   };
 
@@ -296,7 +319,7 @@ let
         appearance rules from included profiles.
       '';
       motion = optional motion "Window motion settings.";
-      background_fps = optional (named exact (between 1 30)) "Hidden-window frame limits by exact app ID.";
+      background_fps = named exact (between 1 30) "Hidden-window frame limits by exact app ID.";
     }
   );
   scene = table {
@@ -314,13 +337,16 @@ let
     else
       value;
   checkBinding =
-    b:
+    inMode: b:
     assert lib.assertMsg (
       (b ? code) != (b ? symbol)
     ) "Yambaru bindings require exactly one of code or symbol.";
     assert lib.assertMsg (
-      (b.action == "scratchpad") == (b ? name)
-    ) "Yambaru bindings must set name if and only if the action is scratchpad.";
+      (b.action == "scratchpad" || b.action == "enter-mode") == (b ? name)
+    ) "Yambaru bindings must set name if and only if the action is scratchpad or enter-mode.";
+    assert lib.assertMsg (
+      b.action != "enter-mode" || modeName.check b.name
+    ) "Yambaru mode names require 1 to 32 ASCII letters, digits, underscores or dashes.";
     assert lib.assertMsg (
       (b.action == "spawn" || b.action == "scratchpad") == (b ? command)
     ) "Yambaru bindings must set command if and only if the action is spawn or scratchpad.";
@@ -333,10 +359,17 @@ let
       || (lib.elem "alt" (b.modifiers or [ ]) && b.trigger or "press" == "press")
     ) "Yambaru ${b.action} bindings require a key press with Alt.";
     assert lib.assertMsg (
-      !(lib.elem b.action [
-        "lock"
-        "stop-sharing"
-      ])
+      !inMode || !(lib.elem b.action windowSwitches)
+    ) "Yambaru window switching is unavailable inside a keyboard mode.";
+    assert lib.assertMsg (
+      !(
+        inMode
+        || lib.elem b.action [
+          "lock"
+          "stop-sharing"
+          "enter-mode"
+        ]
+      )
       || (b.trigger or "press" == "press" && b.cooldown_ms or 0 == 0)
     ) "Yambaru ${b.action} bindings require a key press and no cooldown.";
     assert lib.assertMsg (
@@ -395,6 +428,7 @@ let
     let
       keys = settings.keyboard or { };
       shortcuts = (keys.bindings or [ ]) ++ (keys.extra_bindings or [ ]);
+      modes = builtins.attrValues (keys.modes or { });
       hasAction = action: lib.any (binding: binding.action == action) shortcuts;
       stash = hasAction "stash";
       scratchpads = lib.groupBy (b: b.name) (lib.filter (b: b.action == "scratchpad") shortcuts);
@@ -438,7 +472,12 @@ let
       else
         variants == [ ] || builtins.length variants == builtins.length layouts
     ) "Yambaru keyboard variants must align with layouts.";
-    assert lib.all checkBinding shortcuts;
+    assert lib.all (checkBinding false) shortcuts;
+    assert lib.assertMsg (builtins.length modes <= 32) "Yambaru supports up to 32 keyboard modes.";
+    assert lib.assertMsg (lib.all (
+      rows: builtins.length rows <= 64
+    ) modes) "Yambaru supports up to 64 bindings per keyboard mode.";
+    assert lib.all (lib.all (checkBinding true)) modes;
     assert lib.assertMsg (lib.all
       (aliases: lib.all (b: b.command == (builtins.head aliases).command) aliases)
       (builtins.attrValues scratchpads)
@@ -484,10 +523,10 @@ mkOption {
       '';
     };
     touchpad = optional pad "Default touchpad settings.";
-    pads = optional (named nonBlank pad) "Touchpad overrides by device path or name.";
+    pads = named nonBlank pad "Touchpad overrides by device path or name.";
     mouse = optional (table mouse) "Default mouse settings.";
-    mice = optional (named nonBlank (table mouse)) "Mouse overrides by device path or name.";
-    outputs = optional (named exact output) "Output settings by exact connector name.";
+    mice = named nonBlank (table mouse) "Mouse overrides by device path or name.";
+    outputs = named exact output "Output settings by exact connector name.";
     keyboard = optional keyboard "Keyboard and shortcut settings.";
     desktop = optional desktop "Desktop startup, idle lock, overview and initial window placement settings.";
     scene = optional scene "Desktop scene settings.";

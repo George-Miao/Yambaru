@@ -27,7 +27,7 @@ use super::super::projected::{self, Projection};
 use super::super::scene::{self, Layer, Queued};
 use super::super::shell::{key, top};
 use super::super::{Session, State, buffer};
-use super::dialog::Mark;
+use super::dialog::{Kind as DialogKind, Mark};
 use super::indicators::Shelf;
 use super::interaction::Interaction;
 use super::motion::Picture;
@@ -344,7 +344,15 @@ impl WorkspaceFrame {
     }
 
     pub(super) fn help(&self) -> bool {
-        self.targets.dialog.is_some_and(|mark| mark.help)
+        self.targets
+            .dialog
+            .is_some_and(|mark| mark.kind == DialogKind::Help)
+    }
+
+    pub(super) fn key_mode(&self) -> bool {
+        self.targets
+            .dialog
+            .is_some_and(|mark| mark.kind == DialogKind::Commands)
     }
 
     pub(super) fn show_dialog(&mut self) {

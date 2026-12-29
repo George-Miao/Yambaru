@@ -15,6 +15,7 @@ use super::{
 use crate::session::{Session, Target, TestInput};
 
 mod catalog;
+mod modes;
 
 const OPEN: Gate = Gate::Open(Scope::Workspace);
 const DESKTOP: Gate = Gate::Open(Scope::Desktop);
@@ -1259,6 +1260,7 @@ fn stop_sharing_rejects_mapped_buttons_and_symbol_less_keys() {
                 ..shortcut(Key::Code(code), Trigger::Press)
             }],
             false,
+            Default::default(),
         )
         .unwrap()
         .can_stop_sharing

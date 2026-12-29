@@ -13,7 +13,7 @@ use crate::native;
 use crate::session::Session;
 use crate::session::ime::ImeKeyboard;
 use crate::session::keyboard::{
-    Action, Gate, Guide, Masks, Policy, Prepared, Request, Route, Scope, Status,
+    Action, Gate, Guide, Masks, Mode, Policy, Prepared, Request, Route, Scope, Status,
 };
 
 #[derive(Default)]
@@ -32,6 +32,13 @@ impl Keys {
 
     pub(in crate::session) fn active_guide(&self, group: u32) -> Option<Guide> {
         (!self.policy.pending()).then(|| self.policy.guide(group))
+    }
+
+    pub(in crate::session) fn active_mode(&self, group: u32, name: &str) -> Option<Mode> {
+        if self.policy.pending() {
+            return None;
+        }
+        self.policy.mode(group, name)
     }
 
     pub(in crate::session) fn can_restore_minimized(&self) -> bool {
@@ -73,7 +80,7 @@ impl State {
     }
 
     pub(in crate::session) fn install_keyboard(&mut self, prepared: Prepared) {
-        self.cancel_help();
+        self.cancel_menu();
         // The replacement can remove the only shortcut for ending a pause.
         self.set_presenting(false);
         self.keys.policy.install(prepared);
@@ -88,14 +95,18 @@ impl State {
         self.keys.policy.forget(root);
     }
 
-    pub(in crate::session) fn corner_keys_ready(&self) -> bool {
-        self.keys.policy.first_held().is_none()
-            && !self.keys.policy.pending()
-            && self.keys.releases.is_empty()
+    pub(in crate::session) fn desktop_keys_open(&self) -> bool {
+        !self.keys.policy.pending()
             && matches!(
                 self.keyboard_gate(self.keys.inhibition.active()),
                 Gate::Open(Scope::Desktop)
             )
+    }
+
+    pub(in crate::session) fn corner_keys_ready(&self) -> bool {
+        self.keys.policy.first_held().is_none()
+            && self.keys.releases.is_empty()
+            && self.desktop_keys_open()
     }
 
     pub(in crate::session) fn suppress_shortcuts(&mut self) {

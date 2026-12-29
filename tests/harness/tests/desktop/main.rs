@@ -14,6 +14,7 @@ use yambaru_harness::{ClientEvent as Event, XdgClient};
 mod common;
 mod corners;
 mod help;
+mod modes;
 mod placement;
 mod recent;
 mod selection;

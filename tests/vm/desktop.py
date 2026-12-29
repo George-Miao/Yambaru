@@ -932,6 +932,100 @@ label = "Jade lantern"
     return restored
 
 
+def named_modes(pair, keyboard, head):
+    original = seat()["focus"]
+    assert original is not None
+    pair.sync()
+    pair.events.clear()
+
+    def private(record):
+        text = json.dumps(record).lower()
+        for token in ("ambermap", "tealmap", "coral", "indigo", "super+d", '"g"', '"f6"'):
+            assert token not in text
+
+    def visible(after, mode):
+        state = snapshot(lambda n: presented(n, after) and not n["seat"]["keys_down"] and
+                         single_head(n)["workspace"]["mode"] == mode)
+        shown = single_head(state)
+        assert shown["generation"] == head["generation"]
+        assert shown["workspace"] == dict(head["workspace"], mode=mode)
+        idle(state["seat"])
+        assert state["seat"]["focus"] == original
+        private(state)
+        if mode == "key-mode":
+            private(json.loads(check_output(["yam", "desktop"], timeout=3, **pilot())))
+        return shown
+
+    reload_profile(f'''
+[[keyboard.extra_bindings]]
+code = {e.KEY_D}
+modifiers = ["super"]
+action = "enter-mode"
+name = "AmberMap"
+
+[[keyboard.modes.AmberMap]]
+code = {e.KEY_G}
+action = "enter-mode"
+name = "TealMap"
+label = "Coral branch"
+
+[[keyboard.modes.TealMap]]
+symbol = "F6"
+action = "toggle-maximized"
+label = "Indigo tile"
+''')
+    try:
+        shown = head
+        for cancel in (True, False):
+            chord(keyboard, e.KEY_D)
+            pair.wait("key", client="B", key=e.KEY_LEFTMETA, pressed=False)
+            shown = visible(shown["presented_frame"], "key-mode")
+
+            # Both lists have the same public mode. Fence the observed G
+            # press with a new callback so a late first-list flip cannot win.
+            key(keyboard, e.KEY_G, True)
+            try:
+                seat(lambda s: s["keys_down"] == 1)
+            finally:
+                key(keyboard, e.KEY_G, False)
+            pair.send("frame")
+            pair.wait("frame", client="A", id=0)
+            shown = visible(shown["presented_frame"], "key-mode")
+
+            code = e.KEY_ESC if cancel else e.KEY_F6
+            key(keyboard, code, True)
+            try:
+                if not cancel:
+                    commit = window_frame(pair, True, False)
+                    assert (commit["width"], commit["height"]) == (head["width"], head["height"])
+            finally:
+                key(keyboard, code, False)
+            shown = visible(shown["presented_frame"], "idle")
+            for down in (True, False):
+                key(keyboard, e.KEY_A, down)
+                pair.wait("key", client="B", key=e.KEY_A, pressed=down)
+            if cancel:
+                pair.sync()
+                assert not any(ev["maximized"] for ev in pair.all("commit"))
+
+        chord(keyboard, e.KEY_M)
+        restored = window_frame(pair, False, False)
+        assert (restored["width"], restored["height"]) == (head["width"] // 2, head["height"])
+        shown = visible(shown["presented_frame"], "idle")
+    finally:
+        reload_profile("")
+
+    pair.sync()
+    private(pair.events)
+    assert not pair.all("enter_key") and not pair.all("keyboard_leave")
+    assert [(ev["client"], ev["key"], ev["pressed"]) for ev in pair.all("key")] == [
+        ("B", code, down) for code in (e.KEY_LEFTMETA, e.KEY_A, e.KEY_LEFTMETA, e.KEY_A, e.KEY_LEFTMETA)
+        for down in (True, False)
+    ]
+    print("desktop: named modes cancelled privately, maximized B and restored its tile")
+    return shown
+
+
 def overview_corner(pair, keyboard, mouse, head):
     # Only A can request a fresh frame from the pair, so make it the game.
     def focus(code, client):
@@ -1101,6 +1195,7 @@ def shortcuts(keyboard, mouse, frame):
         head = sticky_roundtrip(pair, keyboard, head, epoch, owner)
         head = switch_windows(pair, keyboard, head)
         head = shortcut_help(pair, keyboard, head)
+        head = named_modes(pair, keyboard, head)
         head = overview_corner(pair, keyboard, mouse, head)
         picker(pair, keyboard, mouse, head)
     empty_tail(head)

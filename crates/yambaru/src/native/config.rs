@@ -545,8 +545,27 @@ struct Keyboard {
     repeat_rate_hz: Option<u32>,
     caps_lock: Option<bool>,
     num_lock: Option<bool>,
+
+    #[serde(deserialize_with = "parse_bindings")]
     bindings: Option<Vec<Binding>>,
+
+    #[serde(deserialize_with = "parse_bindings")]
     extra_bindings: Option<Vec<Binding>>,
+
+    #[serde(deserialize_with = "parse_bindings")]
+    modes: Option<BTreeMap<String, Vec<Binding>>>,
+}
+
+// Type errors can quote mode names, arguments and labels. Keep the source
+// private even when a malformed binding never reaches profile preparation.
+fn parse_bindings<'de, D, T>(value: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(value)
+        .map(Some)
+        .map_err(|_| serde::de::Error::custom("expected arrays of keyboard binding tables"))
 }
 
 #[derive(Default, Deserialize)]
@@ -562,13 +581,14 @@ impl Keyboard {
     fn resolve(self, desktop: bool) -> io::Result<keyboard::Profile> {
         let default = keyboard::Profile::default();
         let default_switches = desktop && self.bindings.is_none();
+        let resolve = |entries: Vec<Binding>| {
+            entries
+                .into_iter()
+                .map(|binding| binding.resolve(desktop))
+                .collect::<io::Result<Vec<_>>>()
+        };
         let mut bindings = match self.bindings {
-            Some(bindings) => Some(
-                bindings
-                    .into_iter()
-                    .map(|binding| binding.resolve(desktop))
-                    .collect::<io::Result<_>>()?,
-            ),
+            Some(bindings) => Some(resolve(bindings)?),
             None if desktop => keyboard::Profile::desktop().bindings,
             None => default.bindings,
         };
@@ -580,6 +600,15 @@ impl Keyboard {
             bindings.reserve(extra.len());
             for binding in extra {
                 bindings.push(binding.resolve(desktop)?);
+            }
+        }
+        let mut modes = BTreeMap::new();
+        if let Some(tables) = self.modes {
+            if !desktop {
+                return Err(invalid("keyboard.modes requires --desktop"));
+            }
+            for (name, entries) in tables {
+                modes.insert(name, resolve(entries)?);
             }
         }
         Ok(keyboard::Profile {
@@ -597,6 +626,7 @@ impl Keyboard {
             caps_lock: self.caps_lock,
             num_lock: self.num_lock,
             bindings,
+            modes,
             default_switches,
         })
     }
@@ -614,23 +644,13 @@ struct Binding {
     action: Command,
     name: Option<String>,
     command: Option<Vec<String>>,
-
-    #[serde(default, deserialize_with = "parse_label")]
-    label: Option<Arc<str>>,
+    label: Option<String>,
 
     #[serde(default = "press", with = "Edge")]
     trigger: Trigger,
 
     #[serde(default)]
     cooldown_ms: u32,
-}
-
-// A type error can quote the supplied value. Validate the text itself in
-// keyboard profile preparation, including bindings created without TOML.
-fn parse_label<'de, D: serde::Deserializer<'de>>(value: D) -> Result<Option<Arc<str>>, D::Error> {
-    String::deserialize(value)
-        .map(|label| Some(label.into()))
-        .map_err(|_| serde::de::Error::custom("expected a string for binding label"))
 }
 
 #[derive(Deserialize)]
@@ -652,6 +672,7 @@ enum Command {
     FocusDown,
     NextLayout,
     ShortcutHelp,
+    EnterMode,
     SwitchWindow,
     SwitchWindowOutput,
     SwitchWindowWorkspace,
@@ -704,8 +725,8 @@ impl Command {
         name: Option<String>,
         argv: Option<Vec<String>>,
     ) -> io::Result<Action> {
-        if name.is_some() && !matches!(self, Self::Scratchpad) {
-            return Err(invalid("name is only valid for a scratchpad binding"));
+        if name.is_some() && !matches!(self, Self::Scratchpad | Self::EnterMode) {
+            return Err(invalid("name requires a scratchpad or enter-mode binding"));
         }
         if argv.is_some() && !matches!(self, Self::Spawn | Self::Scratchpad) {
             return Err(invalid("command requires a spawn or scratchpad binding"));
@@ -719,6 +740,10 @@ impl Command {
             Self::NextLayout => Action::NextLayout,
             _ if !desktop => return Err(invalid("desktop binding requires --desktop")),
             Self::ShortcutHelp => Action::ShortcutHelp,
+            Self::EnterMode => {
+                let name = name.ok_or_else(|| invalid("enter-mode binding requires name"))?;
+                Action::EnterMode(name.into())
+            }
             Self::SwitchWindow => Action::SwitchWindow(WindowScope::Global),
             Self::SwitchWindowOutput => Action::SwitchWindow(WindowScope::Output),
             Self::SwitchWindowWorkspace => Action::SwitchWindow(WindowScope::Workspace),
@@ -815,7 +840,7 @@ impl Binding {
             key,
             modifiers,
             action: self.action.resolve(desktop, self.name, self.command)?,
-            label: self.label,
+            label: self.label.map(Into::into),
             trigger: self.trigger,
             cooldown_ms: self.cooldown_ms,
         })
@@ -967,6 +992,7 @@ mod tests {
     mod desktop;
     mod ipc_reload;
     mod lock;
+    mod modes;
     mod placement;
     mod privacy;
     mod profile;

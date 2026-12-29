@@ -2,14 +2,14 @@
 //! Only the effective group is selected on the input path.
 
 use std::collections::BTreeMap;
-use std::fmt;
 use std::sync::Arc;
+use std::{fmt, io};
 
 use smithay::input::keyboard::{ModifiersState, XkbContext, xkb};
 use yambaru_core::scene::WindowScope;
 
-use super::bindings::{Chord, reachable};
-use super::{Action, Binding, ESC, Guide, GuideRow, Modifiers, Policy, SUPER, Trigger};
+use super::bindings::{Chord, Resolved, reachable};
+use super::{Action, Binding, ESC, Guide, GuideRow, Modifiers, Policy, SUPER, Trigger, invalid};
 
 const PLAIN: Modifiers = Modifiers {
     logo: false,
@@ -18,7 +18,35 @@ const PLAIN: Modifiers = Modifiers {
 const ALT: Modifiers = Modifiers { alt: true, ..PLAIN };
 
 #[derive(Default)]
-pub(super) struct Catalog(Vec<Arc<[GuideRow]>>);
+pub(super) struct Catalog(Vec<Layout>);
+
+struct Layout {
+    rows: Arc<[GuideRow]>,
+    modes: BTreeMap<Arc<str>, Mode>,
+}
+
+#[derive(Clone)]
+pub(in crate::session) struct Mode(Arc<Commands>);
+
+struct Commands {
+    name: Arc<str>,
+    actions: BTreeMap<(u32, Modifiers), Action>,
+    rows: Arc<[GuideRow]>,
+}
+
+impl Mode {
+    pub(in crate::session) fn name(&self) -> &str {
+        &self.0.name
+    }
+
+    pub(in crate::session) fn action(&self, code: u32, modifiers: Modifiers) -> Option<Action> {
+        self.0.actions.get(&(code, modifiers)).cloned()
+    }
+
+    pub(in crate::session) fn guide(&self) -> Guide {
+        Guide::new(self.0.rows.clone())
+    }
+}
 
 impl fmt::Debug for Catalog {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -30,7 +58,17 @@ impl fmt::Debug for Catalog {
 
 impl<I> Policy<I> {
     pub(in crate::session) fn guide(&self, group: u32) -> Guide {
-        Guide::new(self.bindings.catalog.0[group as usize].clone())
+        Guide::new(self.bindings.catalog.0[group as usize].rows.clone())
+    }
+
+    pub(in crate::session) fn mode(&self, group: u32, name: &str) -> Option<Mode> {
+        self.bindings
+            .catalog
+            .0
+            .get(group as usize)?
+            .modes
+            .get(name)
+            .cloned()
     }
 }
 
@@ -38,58 +76,125 @@ impl Catalog {
     pub(super) fn compile(
         map: &xkb::Keymap,
         blocked: &BTreeMap<(u32, u32), ModifiersState>,
-        commands: &[(Binding, Vec<Chord>)],
-    ) -> Self {
-        Self(
-            (0..map.num_layouts())
-                .map(|group| layout(map, blocked, commands, group))
-                .collect(),
-        )
+        commands: &[Resolved],
+        tables: &BTreeMap<String, Vec<Resolved>>,
+    ) -> io::Result<Self> {
+        let layouts = (0..map.num_layouts())
+            .map(|group| layout(map, blocked, commands, tables, group))
+            .collect::<io::Result<Vec<_>>>()?;
+        // A valid keysym is still unusable if the prefix can never reach
+        // this table in a layout that produces the symbol.
+        for (name, entries) in tables {
+            for (_, chords) in entries {
+                if !chords
+                    .iter()
+                    .any(|&(_, _, group)| layouts[group as usize].modes.contains_key(name.as_str()))
+                {
+                    return Err(invalid("unreachable keyboard mode or mode shortcut"));
+                }
+            }
+        }
+        Ok(Self(layouts))
     }
+}
+
+// Follow only edges available in this layout. Publishing each table once
+// also terminates cycles without storing references between open modes.
+fn compile_modes<'a>(
+    map: &xkb::Keymap,
+    group: u32,
+    tables: &'a BTreeMap<String, Vec<Resolved>>,
+    mut pending: Vec<&'a Arc<str>>,
+) -> io::Result<BTreeMap<Arc<str>, Mode>> {
+    let mut modes = BTreeMap::new();
+    while let Some(name) = pending.pop() {
+        if modes.contains_key(name) {
+            continue;
+        }
+        let entries = tables
+            .get(name.as_ref())
+            .ok_or_else(|| invalid("unknown keyboard mode"))?;
+        let mut rows = Vec::new();
+        let mut actions = BTreeMap::new();
+        for (binding, chords) in entries {
+            for &chord in chords {
+                let (code, modifiers, layout) = chord;
+                if layout != group {
+                    continue;
+                }
+                if let Action::EnterMode(target) = &binding.action {
+                    pending.push(target);
+                }
+                actions.insert((code, modifiers), binding.action.clone());
+                rows.push(binding.row(map, chord, "Mode"));
+            }
+        }
+        if rows.is_empty() {
+            return Err(invalid(
+                "keyboard mode has no available shortcuts in a reachable layout",
+            ));
+        }
+        modes.insert(
+            name.clone(),
+            Mode(Arc::new(Commands {
+                name: name.clone(),
+                actions,
+                rows: rows.into(),
+            })),
+        );
+    }
+    Ok(modes)
 }
 
 fn layout(
     map: &xkb::Keymap,
     blocked: &BTreeMap<(u32, u32), ModifiersState>,
-    commands: &[(Binding, Vec<Chord>)],
+    commands: &[Resolved],
+    tables: &BTreeMap<String, Vec<Resolved>>,
     group: u32,
-) -> Arc<[GuideRow]> {
+) -> io::Result<Layout> {
     let mut rows = Vec::new();
     let mut protected = Vec::new();
+    let mut roots = Vec::new();
     let mut overview = false;
     let mut switcher = false;
     let mut picker = false;
     let mut help = false;
+    let mut include = |action: &Action| match action {
+        Action::Overview => overview = true,
+        Action::SwitchWindow(_) => switcher = true,
+        Action::Screenshot => picker = true,
+        Action::ShortcutHelp => help = true,
+        _ => {}
+    };
     for (binding, chords) in commands {
         for &chord in chords {
             let (code, modifiers, layout) = chord;
             if group != layout || !reachable(map, blocked, chord) {
                 continue;
             }
-            match binding.action {
-                Action::Overview => overview = true,
-                Action::SwitchWindow(_) => switcher = true,
-                Action::Screenshot => picker = true,
-                Action::ShortcutHelp => help = true,
-                _ if binding.action.protective() => protected.push((code, modifiers)),
-                _ => {}
+            include(&binding.action);
+            if binding.action.protective() {
+                protected.push((code, modifiers));
             }
-            let mut title = binding
-                .label
-                .as_deref()
-                .unwrap_or_else(|| binding.action.title())
-                .to_owned();
-            if binding.label.is_none()
-                && modifiers.shift
-                && matches!(binding.action, Action::SwitchWindow(_))
-            {
-                title.push_str(" (reverse)");
+            if let Action::EnterMode(name) = &binding.action {
+                roots.push(name);
             }
+            rows.push(binding.row(map, chord, "Desktop"));
+        }
+    }
+
+    let modes = compile_modes(map, group, tables, roots)?;
+    for (name, mode) in &modes {
+        for action in mode.0.actions.values() {
+            include(action);
+        }
+        for row in &mode.0.rows[..] {
             rows.push(GuideRow {
-                keys: keys(map, chord),
-                title,
-                mode: "Desktop",
-                trigger: binding.trigger,
+                keys: row.keys.clone(),
+                title: format!("{name}: {}", row.title),
+                mode: row.mode,
+                trigger: row.trigger,
             });
         }
     }
@@ -114,6 +219,18 @@ fn layout(
         SUPER,
         &[(ESC, "Restore inhibited shortcuts")],
     );
+    if !modes.is_empty() {
+        controls(
+            &mut rows,
+            "Mode",
+            PLAIN,
+            &[
+                (104, "Previous page"),
+                (109, "Next page"),
+                (ESC, "Exit keyboard mode"),
+            ],
+        );
+    }
     if overview {
         controls(
             &mut rows,
@@ -195,7 +312,29 @@ fn layout(
             trigger: Trigger::Press,
         });
     }
-    rows.into()
+    Ok(Layout {
+        rows: rows.into(),
+        modes,
+    })
+}
+
+impl Binding {
+    fn row(&self, map: &xkb::Keymap, chord: Chord, mode: &'static str) -> GuideRow {
+        let title = match (&self.label, &self.action) {
+            (Some(label), _) => label.to_string(),
+            (None, Action::EnterMode(name)) => format!("Enter mode {name}"),
+            (None, Action::SwitchWindow(_)) if chord.1.shift => {
+                format!("{} (reverse)", self.action.title())
+            }
+            (None, action) => action.title().to_owned(),
+        };
+        GuideRow {
+            keys: keys(map, chord),
+            title,
+            mode,
+            trigger: self.trigger,
+        }
+    }
 }
 
 fn keys(map: &xkb::Keymap, (code, mods, group): Chord) -> String {
@@ -256,6 +395,7 @@ impl Action {
     pub(super) fn title(&self) -> &'static str {
         match self {
             Self::ShortcutHelp => "Show shortcut help",
+            Self::EnterMode(_) => "Enter mode",
             Self::Overview => "Open overview",
             Self::SwitchWindow(WindowScope::Global) => "Switch windows across displays",
             Self::SwitchWindow(WindowScope::Workspace) => "Switch windows on this workspace",

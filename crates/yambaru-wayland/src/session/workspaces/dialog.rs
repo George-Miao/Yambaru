@@ -5,8 +5,9 @@ use smithay::utils::Serial;
 use yambaru_core::control::Lifetime;
 use yambaru_core::{OutputId, WorkspaceId};
 
+use super::commands::Commands;
 use super::recent::Recent;
-use super::{Focus, State, Workspaces};
+use super::{Focus, State, WorkspaceMode, Workspaces};
 use crate::session::keyboard::{self, Guide, Modifiers};
 
 pub(super) struct Anchor {
@@ -20,6 +21,7 @@ pub(super) struct Anchor {
 pub(super) enum Page {
     Windows(Recent),
     Help(Guide),
+    Commands(Commands),
 }
 
 pub(super) struct Dialog {
@@ -28,18 +30,44 @@ pub(super) struct Dialog {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Kind {
+    Windows,
+    Help,
+    Commands,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct Mark {
     pub(super) serial: u64,
-    pub(super) help: bool,
+    pub(super) kind: Kind,
     pub(super) painted: bool,
+}
+
+impl Mark {
+    pub(super) fn mode(self) -> Option<WorkspaceMode> {
+        match self.kind {
+            Kind::Help if self.painted => Some(WorkspaceMode::Help),
+            Kind::Commands if self.painted => Some(WorkspaceMode::KeyMode),
+            _ => None,
+        }
+    }
 }
 
 impl Workspaces {
     pub(super) fn dialog_mark(&self, output: OutputId) -> Option<Mark> {
         let dialog = self.dialog.as_ref()?;
-        (dialog.anchor.output == output).then_some(Mark {
+        if dialog.anchor.output != output {
+            return None;
+        }
+        let kind = match &dialog.page {
+            Page::Help(_) => Kind::Help,
+            Page::Windows(_) => Kind::Windows,
+            Page::Commands(commands) if commands.visible() => Kind::Commands,
+            Page::Commands(_) => return None,
+        };
+        Some(Mark {
             serial: self.dialog_serial,
-            help: matches!(dialog.page, Page::Help(_)),
+            kind,
             painted: false,
         })
     }
@@ -86,7 +114,7 @@ impl State {
     pub(super) fn shortcut_guide(&self) -> Option<&Guide> {
         match &self.workspaces.as_ref()?.dialog.as_ref()?.page {
             Page::Help(guide) => Some(guide),
-            Page::Windows(_) => None,
+            Page::Windows(_) | Page::Commands(_) => None,
         }
     }
 
@@ -115,8 +143,13 @@ impl State {
         true
     }
 
-    pub(in crate::session) fn cancel_help(&mut self) {
-        if self.shortcut_guide().is_some() {
+    pub(in crate::session) fn cancel_menu(&mut self) {
+        if self
+            .workspaces
+            .as_ref()
+            .and_then(|lab| lab.dialog.as_ref())
+            .is_some_and(|d| matches!(d.page, Page::Help(_) | Page::Commands(_)))
+        {
             self.cancel_dialog();
         }
     }
@@ -189,7 +222,11 @@ impl State {
                 .get(&anchor.output)
                 .is_none_or(|d| d.workspace != anchor.workspace)
             || lab.scene.desktop().active(anchor.output) != Some(anchor.workspace)
-            || matches!(&dialog.page, Page::Windows(recent) if !recent.current(lab))
+            || match &dialog.page {
+                Page::Windows(recent) => !recent.current(lab),
+                Page::Commands(commands) => !commands.current(self, anchor.output),
+                Page::Help(_) => false,
+            }
         {
             self.cancel_dialog();
         }
@@ -206,11 +243,14 @@ impl State {
             self.dirty = true;
             return;
         }
-        let Some(mark) = shown else { return };
-        if !mark.painted {
-            self.cancel_dialog();
-        } else if !mark.help {
-            self.confirm_recent();
+        match shown {
+            Some(mark) if !mark.painted => self.cancel_dialog(),
+            Some(Mark {
+                kind: Kind::Windows,
+                ..
+            }) => self.confirm_recent(),
+            None if lab.dialog.is_some() => self.commands_cleared(output),
+            _ => {}
         }
     }
 }

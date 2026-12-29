@@ -60,8 +60,11 @@ impl Layers {
         }
         let mut bytes = vec![0; before.len() as usize];
         file.read_exact_at(&mut bytes, 0)?;
-        let mut table: Table =
-            toml::from_slice(&bytes).map_err(|error| invalid(error.message()))?;
+        // Syntax errors can quote private binding values or mode names.
+        let mut table: Table = toml::from_slice(&bytes).map_err(|error| match error.span() {
+            Some(span) => invalid(format_args!("invalid TOML at byte {}", span.start)),
+            None => invalid("invalid TOML"),
+        })?;
         if table.get("version").and_then(Value::as_integer) != Some(1) {
             return Err(invalid("expected config version 1"));
         }
@@ -109,9 +112,7 @@ fn merge(base: &mut Table, layer: Table) -> io::Result<()> {
         match (old, value) {
             (Value::Table(base), Value::Table(layer)) => merge(base, layer)?,
             (Value::Table(_), _) | (_, Value::Table(_)) => {
-                return Err(invalid(format_args!(
-                    "conflicting table and value for {key:?}"
-                )));
+                return Err(invalid("conflicting table and value across config layers"));
             }
             (old, value) => *old = value,
         }

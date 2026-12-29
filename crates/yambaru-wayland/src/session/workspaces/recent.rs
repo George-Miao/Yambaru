@@ -142,14 +142,14 @@ impl Workspaces {
     fn recent(&self) -> Option<&Recent> {
         match &self.dialog.as_ref()?.page {
             Page::Windows(recent) => Some(recent),
-            Page::Help(_) => None,
+            Page::Help(_) | Page::Commands(_) => None,
         }
     }
 
     fn recent_mut(&mut self) -> Option<&mut Recent> {
         match &mut self.dialog.as_mut()?.page {
             Page::Windows(recent) => Some(recent),
-            Page::Help(_) => None,
+            Page::Help(_) | Page::Commands(_) => None,
         }
     }
 }
