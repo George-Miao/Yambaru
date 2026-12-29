@@ -121,7 +121,7 @@ The headless checks compare displayed pixels and pointer coordinates after panni
 - [x] **S06.2** Show workspaces, tags, control and attention. Focus or reveal a neighbor, respect popup and modal grabs, and move, share, resize or pan with drag guides, edge scrolling and cancellation.
 - [x] **S06.3** Remember XKB layouts globally or per window. Set repeat and shortcut cooldowns, respect shortcut inhibition and pair releases across reload and unplug. Apply typing suppression, natural scroll and handedness. Handle lid and tablet switches. Keep input method popups with the active editor.
 - [x] **S06.4** Use the displayed window shape for painting and pointer input. Draw rounded corners, focus rings, shadows and opacity. Set transition timings or use reduced motion. Keep the last working effect when a replacement fails.
-- [ ] **Exit** Repeat the navigation checks with mixed-scale drops, modal grabs, IME focus, held keys across reload and unplug on the integrated build.
+- [x] **Exit** The integrated navigation checks passed mixed-scale transfers, cancelled gestures, modal grabs, IME focus, held keys across reload and unplug. In `yambaru-navigation-vm`, the completed four-finger swipe switched workspaces once. The cancelled swipe and three-finger file drag did not switch. This software result does not replace the [physical pad checks](#s02) or [Gate A](#s04).
 
 **S06.4** After unplug during a resize, the surviving display needs no extra animation frames. The headless check verifies that advancing animation time leaves only the withdrawn display's five-second Wayland cleanup timer, with its original deadline.
 
