@@ -84,6 +84,17 @@ let
       daemons. Use autostart for ordinary applications. An empty list clears
       commands from included profiles.
     '';
+    clipboard_manager =
+      optional
+        (addCheck (listOf types.str) (
+          args:
+          args == [ ] || (builtins.isString (builtins.head args) && lib.hasPrefix "/" (builtins.head args))
+        ))
+        ''
+          One trusted ext-data-control-v1 command with an absolute executable.
+          It can read and replace the clipboard and primary selection in the background.
+          Omit or use an empty list to disable. Changes require a new login.
+        '';
     idle_lock_seconds = optional (between 1 86400) "Idle time in seconds before locking. Omit to disable automatic locking.";
     ipc_reload = optional types.bool ''
       Allow any same-user client with access to the IPC socket, including

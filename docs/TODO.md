@@ -2,7 +2,7 @@
 
 The [handoff](HANDOFF.md) defines the requirements and test fixtures. The [changelog](../CHANGELOG.md) records what landed under the same item IDs. Check an item after review, integration and its checks. Keep the stage exit open until its evidence is available, including any required hardware runs.
 
-**In progress: S07.3.** Give one explicitly configured clipboard manager restricted data control. Keep ordinary clients and panels out, reject stale offers and block reads and writes while the desktop is locked or inactive.
+**In progress: S07.3.** Add an opt-in presentation shortcut that pauses idle notifications and automatic locking. Show its state, keep manual locking available and cancel the pause on lock, reload or loss of the last active display.
 
 ## S00
 
@@ -201,9 +201,11 @@ The NixOS [monitor sharing option](../README.md#optional-monitor-sharing) select
 
 `yambaru-vm` checked the handoff from a press to a file drag and the end of the grab. `yambaru-navigation-vm` compared a client pinch and active, cancelled and completed workspace swipes with the reported routes. `yambaru-lock-vm` checked that a gesture observed before manual lock disappeared on lock and stayed absent after authenticated unlock. These use virtual input, not the Framework touchpad.
 
-**S07.3** `nix develop -c cargo xtask desktop` exercises clipboard and primary selection between Wayland clients, loss of focus, and negotiation of client-side decorations. These checks do not grant background access to selections.
+**S07.3** `nix develop -c cargo xtask desktop` exercises clipboard and primary selection between Wayland clients, loss of focus, and negotiation of client-side decorations. Ordinary clients cannot use background data control.
 
-`yambaru-apps-vm` opens a local page in Firefox and checks the exact UTF-8 text pasted into foot on another workspace. After foot closes, Firefox must regain keyboard focus on its original workspace. Both status feeds follow the switch back and the removal of each workspace as its last window closes.
+The [optional clipboard manager](../README.md#optional-clipboard-manager) gets its own login connection. `cargo xtask desktop` checked both directions on both selections, stale offers, single-use sources, lock, loss and return of the last display, and manager exit. The layer, lock and cast checks passed without exposing data control to those clients. `yambaru-desktop-vm` compared the private and public registries, rejected a permission change on reload and counted one launch across VT changes and hotplug. The module, shell and lock checks passed too.
+
+With no manager configured, `yambaru-apps-vm` waited for Firefox to confirm the full text selection on a local page and checked the exact UTF-8 text pasted into foot on another workspace. Firefox regained keyboard focus on its original workspace when foot closed. Both status feeds followed the switch back and the removal of each workspace as its last window closed.
 
 [Trusted panels and notifications](../README.md#trusted-panels-and-notifications) are opt-in. `cargo xtask layer` checks reserved space, popup grabs, keyboard handoff and lock isolation. A click on a panel must not select an overview card underneath it. A menu dismissed while locked must not reappear on unlock. `yambaru-shell-vm` runs Waybar and mako, changes the layout, dismisses a notification by clicking it and checks that foot regains its space when the panel closes.
 

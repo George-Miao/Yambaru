@@ -156,6 +156,7 @@ pkgs.testers.runNixOSTest {
         checkInput
       ]
       ++ pkgs.lib.optional compare compareInput
+      ++ pkgs.lib.optional desktop pkgs.wayland-utils
       ++ pkgs.lib.optional (navigation || desktop) (observer "stock" pkgs.libinput)
       ++ pkgs.lib.optionals native [
         clients

@@ -74,6 +74,7 @@ enum Authority {
 
     InputMethod,
     Shell,
+    Clipboard,
     Portal,
     Locker(AtomicBool),
 }
@@ -84,6 +85,13 @@ impl Client {
     pub(super) fn shell() -> Self {
         Self {
             authority: Authority::Shell,
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn clipboard() -> Self {
+        Self {
+            authority: Authority::Clipboard,
             ..Self::default()
         }
     }
@@ -107,6 +115,12 @@ pub(super) fn is_ordinary(client: &wayland_server::Client) -> bool {
     client
         .get_data::<Client>()
         .is_some_and(|data| matches!(data.authority, Authority::Ordinary))
+}
+
+pub(super) fn is_clipboard(client: &wayland_server::Client) -> bool {
+    client
+        .get_data::<Client>()
+        .is_some_and(|data| matches!(data.authority, Authority::Clipboard))
 }
 
 pub(super) fn is_portal(client: &wayland_server::Client) -> bool {

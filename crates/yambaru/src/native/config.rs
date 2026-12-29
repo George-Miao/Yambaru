@@ -32,6 +32,8 @@ pub(super) struct ProfileSet {
     pub xwayland: bool,
     pub screencast: bool,
     pub ipc_reload: bool,
+    // Changing this grant on reload requires a fresh login.
+    pub clipboard_manager: Option<Arc<[String]>>,
 
     // Only the first load can publish commands to the launcher.
     pub autostart: Vec<Arc<[String]>>,
@@ -160,6 +162,8 @@ struct Desktop {
     autostart: Vec<Vec<String>>,
     #[serde(default)]
     shell: Vec<Vec<String>>,
+    #[serde(default)]
+    clipboard_manager: Vec<String>,
     #[serde(default)]
     rules: Vec<Rule>,
     idle_lock_seconds: Option<u64>,
@@ -709,6 +713,19 @@ fn resolve(file: File, policy: Policy, stage: &mut &'static str) -> io::Result<P
     let idle_lock = settings.idle_lock()?;
     let autostart = startup(policy, "autostart", settings.autostart, 32)?;
     let shell = startup(policy, "shell", settings.shell, 8)?;
+    *stage = "check desktop clipboard manager";
+    let clipboard_manager = if let Some(program) = settings.clipboard_manager.first() {
+        keyboard::validate_command(&settings.clipboard_manager)
+            .map_err(|error| invalid(format_args!("desktop.clipboard_manager: {error}")))?;
+        if !Path::new(program).is_absolute() {
+            return Err(invalid(
+                "desktop.clipboard_manager requires an absolute executable path",
+            ));
+        }
+        Some(settings.clipboard_manager.into())
+    } else {
+        None
+    };
     *stage = "check window placement rules";
     let rules = placement(settings.rules)?;
     *stage = "check touchpad and mouse settings";
@@ -796,6 +813,7 @@ fn resolve(file: File, policy: Policy, stage: &mut &'static str) -> io::Result<P
         xwayland: settings.xwayland,
         screencast: settings.screencast,
         ipc_reload: settings.ipc_reload,
+        clipboard_manager,
         autostart,
         shell,
         graphics,

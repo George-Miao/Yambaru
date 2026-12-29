@@ -243,6 +243,7 @@ pub(super) async fn run(
     };
     let autostart = std::mem::take(&mut config.autostart);
     let shell_commands = std::mem::take(&mut config.shell);
+    let clipboard_manager = config.clipboard_manager.take();
     let rules = std::mem::take(&mut config.rules);
     let server = Server::bind()?;
     let handle = server.handle();
@@ -282,6 +283,11 @@ pub(super) async fn run(
             if config.ipc_reload != ipc_reload {
                 return Err(io::Error::other(
                     "changing desktop.ipc_reload requires restart",
+                ));
+            }
+            if config.clipboard_manager != clipboard_manager {
+                return Err(io::Error::other(
+                    "changing desktop.clipboard_manager requires restart",
                 ));
             }
             if config.screencast != screencast {
@@ -374,8 +380,12 @@ pub(super) async fn run(
             if let Some((notify, commands, shell_commands)) = startup.take_if(|_| available) {
                 notify();
                 if let Some(launcher) = &launcher {
-                    if !shell_commands.is_empty() {
-                        shell = Some(launch::Shell::new(socket, shell_commands));
+                    if !shell_commands.is_empty() || clipboard_manager.is_some() {
+                        shell = Some(launch::Shell::new(
+                            socket,
+                            shell_commands,
+                            clipboard_manager.clone(),
+                        ));
                     }
                     for command in commands {
                         launcher.spawn(command);
@@ -421,6 +431,7 @@ pub(super) async fn run(
                     return pending().await;
                 };
                 shell.wait().await;
+                shell.revoke_exited(&mut session.borrow_mut());
                 Ok(None)
             };
             let satellite = async {

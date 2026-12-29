@@ -242,6 +242,7 @@ impl State {
             .withdraw(&self.display, head.global, Instant::now());
         if let Some(lab) = &mut self.workspaces {
             lab.disconnect(id);
+            self.sync_data_control();
             self.reconcile_navigation();
             self.dirty = true;
             self.refocus();

@@ -30,6 +30,7 @@ const LIMIT: Duration = Duration::from_secs(5);
 const BUS: &str = "unix:path=/synthetic-session-bus";
 const FIRST: &str = "panel 'a b' $HOME; *";
 const SECOND: &str = "notification client";
+const MANAGER: &str = "clipboard manager";
 const ORDINARY: &str = "public window";
 
 // The probe reaches an independent barrier without touching WAYLAND_SOCKET.
@@ -69,14 +70,14 @@ fn shell_shutdown() {
                 .unwrap();
             let _barrier = listener.accept().unwrap();
 
-            let mut shell = Shell::new("desktop-5", Vec::new());
-            shell.state = State::Starting(spawn_blocking(move || Ok(peer)));
+            let mut shell = Shell::new("desktop-5", Vec::new(), None);
+            shell.state = State::Starting(Role::Shell, spawn_blocking(move || Ok(peer)));
             if !matches!(phase, Phase::Starting) {
                 timeout(LIMIT, shell.wait()).await.unwrap();
             }
             if matches!(phase, Phase::Rejected) {
                 let mut attempted = false;
-                shell.advance(|_| {
+                shell.advance(|_, _| {
                     attempted = true;
                     Err(io::ErrorKind::PermissionDenied.into())
                 });
@@ -131,7 +132,7 @@ impl Drop for Cleanup {
 fn private_shell() {
     let role = env::args().next_back().unwrap();
     match role.as_str() {
-        FIRST | SECOND | ORDINARY => return probe(&role),
+        FIRST | SECOND | MANAGER | ORDINARY => return probe(&role),
         "compositor" => {
             yambaru::Driver::Polling.runtime().unwrap().block_on(async {
                 timeout(LIMIT, exercise())
@@ -222,7 +223,15 @@ async fn accept(shell: &mut Shell, expected: &str) -> PollFd<UnixStream> {
     // Deferred admission, e.g. while covered, must not spin or exec again.
     assert!(poll_once(shell.wait()).await.is_none());
     let mut peer = None;
-    shell.advance(|socket| {
+    shell.advance(|role, socket| {
+        assert_eq!(
+            role,
+            if expected == MANAGER {
+                Role::Clipboard
+            } else {
+                Role::Shell
+            }
+        );
         assert!(fcntl_getfd(&socket)?.contains(FdFlags::CLOEXEC));
         peer = Some(PollFd::new(socket)?);
         Ok(())
@@ -238,20 +247,25 @@ async fn accept(shell: &mut Shell, expected: &str) -> PollFd<UnixStream> {
 
 async fn exercise() {
     let commands = vec![argv(FIRST), ["./missing".to_owned()].into(), argv(SECOND)];
-    let mut shell = Shell::new("desktop-5", commands);
+    let mut shell = Shell::new("desktop-5", commands, Some(argv(MANAGER)));
     let first = accept(&mut shell, FIRST).await;
     shell.wait().await;
-    shell.advance(|_| panic!("failed exec granted shell authority"));
+    shell.advance(|_, _| panic!("failed exec granted shell authority"));
     let second = accept(&mut shell, SECOND).await;
+    let manager = accept(&mut shell, MANAGER).await;
     assert!(poll_once(shell.wait()).await.is_none());
 
-    // Both pairs remain open across an ordinary launch. Neither side of
-    // either private connection may be inherited by that child.
+    // All private pairs remain open across an ordinary launch. Neither end
+    // of any of the three connections may be inherited by that child.
     let status = spawn_blocking(|| launch::start("desktop-5", &argv(ORDINARY), None)?.wait())
         .await
         .unwrap()
         .unwrap();
     assert!(status.success() && Path::new("public").is_file());
+    (&*manager).write_all(&MANAGER.as_bytes()[..1]).unwrap();
+    shell.wait().await;
+    assert!(matches!(shell.state, State::Exited));
+    assert!(Path::new(MANAGER).is_file());
     (&*second).write_all(&SECOND.as_bytes()[..1]).unwrap();
     shell.clients.pop().unwrap().await.unwrap();
     assert!(Path::new(SECOND).is_file());

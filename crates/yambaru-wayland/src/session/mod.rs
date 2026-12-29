@@ -482,6 +482,7 @@ impl Session {
         if !self.state.locked() {
             self.state.pace_background();
         }
+        self.state.sync_data_control();
         self.state.publish_workspace_lists();
         self.server.flush(&mut self.state)?;
         Ok(true)

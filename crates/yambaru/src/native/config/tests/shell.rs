@@ -31,6 +31,39 @@ fn only_explicit_desktop_shell_commands_use_the_private_launch_list() {
 }
 
 #[test]
+fn clipboard_manager_requires_a_dedicated_absolute_command() {
+    let prefix = "version=1\n[desktop]\nshell=[['waybar']]\nclipboard_manager=";
+    let valid = format!("{prefix}['/opt/bin/manager', 'a label', '$HOME', '']");
+    for policy in [Policy::DesktopLogin, Policy::DesktopReload] {
+        let profile = parse(valid.as_bytes(), policy).unwrap();
+        assert_eq!(
+            profile.clipboard_manager.as_deref().unwrap(),
+            ["/opt/bin/manager", "a label", "$HOME", ""]
+        );
+        assert!(profile.autostart.is_empty());
+        assert_eq!(
+            profile.shell.len(),
+            usize::from(policy == Policy::DesktopLogin)
+        );
+        let disabled = parse(format!("{prefix}[]").as_bytes(), policy).unwrap();
+        assert!(disabled.clipboard_manager.is_none());
+        for bad in [
+            "'agent'",
+            "['agent']",
+            "['./agent']",
+            "[['/agent']]",
+            r#"["/agent","a\u0000b"]"#,
+        ] {
+            assert!(
+                parse(format!("{prefix}{bad}").as_bytes(), policy).is_err(),
+                "{bad}"
+            );
+        }
+    }
+    assert!(parse(valid.as_bytes(), Policy::Native).is_err());
+}
+
+#[test]
 fn malformed_or_excess_shell_commands_reject_even_with_valid_autostart() {
     let ordinary = "['foot'],".repeat(32);
     let text = format!("version=1\n[desktop]\nautostart=[{ordinary}]\nshell=");

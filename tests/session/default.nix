@@ -190,11 +190,17 @@ let
         ""
       ]) 8;
       autostart = lib.replicate 32 [ "foot" ];
+      clipboard_manager = [
+        "/opt/bin/manager"
+        "a label"
+        ""
+      ];
     };
   };
   clearShell = file {
     include = [ "panels.toml" ];
     desktop.shell = [ ];
+    desktop.clipboard_manager = [ ];
   };
 
   placementList = count: {
@@ -536,6 +542,9 @@ in
     assert rejected { desktop.shell = [ [ ] ]; };
     assert rejected { desktop.shell = [ [ " " ] ]; };
     assert rejected { desktop.shell = lib.replicate 9 [ "mako" ]; };
+    assert rejected { desktop.clipboard_manager = "/opt/bin/manager"; };
+    assert rejected { desktop.clipboard_manager = [ "manager" ]; };
+    assert rejected { desktop.clipboard_manager = [ [ "/opt/bin/manager" ] ]; };
     assert !(rejected (placementList 64));
     assert rejected (placementList 65);
     assert rejected {
@@ -743,6 +752,7 @@ in
       no_reload = tomllib.loads(Path("${disableReload}").read_text())
       assert no_reload["include"] == ["base.toml"] and no_reload["desktop"]["ipc_reload"] is False
       assert "shell" not in profile["desktop"]
+      assert "clipboard_manager" not in profile["desktop"]
       assert "xwayland" not in profile["desktop"]
       assert "screencast" not in profile["desktop"]
       assert "rules" not in profile["desktop"]
@@ -773,8 +783,10 @@ in
       panels = tomllib.loads(Path("${shellProfile}").read_text())["desktop"]
       assert panels["shell"] == [["waybar", "-c", f"panel {i}", ""] for i in range(8)]
       assert panels["autostart"] == [["foot"]] * 32
+      assert panels["clipboard_manager"] == ["/opt/bin/manager", "a label", ""]
       clear = tomllib.loads(Path("${clearShell}").read_text())
       assert clear["include"] == ["panels.toml"] and clear["desktop"]["shell"] == []
+      assert clear["desktop"]["clipboard_manager"] == []
       assert profile["outputs"]["Virtual-1"]["scale"] == 1.5
       assert abs(profile["outputs"]["DP-2"]["scale"] - 121 / 120) <= math.ulp(121 / 120)
       assert profile["keyboard"] == {"repeat_delay_ms": 325}

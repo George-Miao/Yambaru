@@ -3,8 +3,10 @@
 //! current grant may forward a receive fd. Payloads still flow client to
 //! client.
 
+mod control;
+
 use std::collections::HashMap;
-use std::os::fd::{AsFd, OwnedFd};
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 
 use smithay::input::Seat;
 use smithay::reexports::wayland_protocols::wp::primary_selection::zv1::server::{
@@ -31,6 +33,8 @@ use smithay::wayland::selection::primary_selection::{
 };
 use smithay::wayland::selection::{SelectionHandler, SelectionTarget};
 
+use wayland_protocols::ext::data_control::v1::server::ext_data_control_source_v1::ExtDataControlSourceV1;
+
 use super::{State, server};
 
 pub(super) struct Selections {
@@ -38,14 +42,64 @@ pub(super) struct Selections {
     primary_device: PrimarySelectionState,
     focus: Option<ClientId>,
     generation: u64,
-    clipboard: Option<WlDataSource>,
-    primary: Option<Source>,
-    // Smithay exposes with_source_metadata only for wl_data_source.
+    clipboard: Option<Selection>,
+    primary: Option<Selection>,
+    access: Option<Box<control::Access>>,
+    // Primary sources and unsealed data-control sources. Smithay exposes
+    // with_source_metadata only for wl_data_source.
     types: HashMap<ObjectId, Vec<String>>,
 }
 
+// Ownership changes independently of focus. A manager's receipt names the
+// former; Smithay grants a fresh application receipt for every keyboard enter.
+struct Selection {
+    owner: Owner,
+    types: Vec<String>,
+    revision: u64,
+}
+
+#[derive(PartialEq)]
+enum Owner {
+    Clipboard(WlDataSource),
+    Primary(Source),
+    Manager(ExtDataControlSourceV1),
+}
+
+impl Owner {
+    fn send(&self, mime: String, fd: BorrowedFd<'_>) {
+        match self {
+            Self::Clipboard(source) => source.send(mime, fd),
+            Self::Primary(source) => source.send(mime, fd),
+            Self::Manager(source) => source.send(mime, fd),
+        }
+    }
+
+    fn cancel(self) {
+        match self {
+            Self::Clipboard(source) => source.cancelled(),
+            Self::Primary(source) => source.cancelled(),
+            Self::Manager(source) => source.cancelled(),
+        }
+    }
+}
+
 impl Selections {
+    fn current(&self, target: SelectionTarget) -> Option<&Selection> {
+        match target {
+            SelectionTarget::Clipboard => self.clipboard.as_ref(),
+            SelectionTarget::Primary => self.primary.as_ref(),
+        }
+    }
+
+    fn slot(&mut self, target: SelectionTarget) -> &mut Option<Selection> {
+        match target {
+            SelectionTarget::Clipboard => &mut self.clipboard,
+            SelectionTarget::Primary => &mut self.primary,
+        }
+    }
+
     pub(super) fn new(display: &DisplayHandle) -> Self {
+        control::install(display);
         Self {
             data_device: DataDeviceState::new::<State>(display),
             primary_device: PrimarySelectionState::new::<State>(display),
@@ -53,6 +107,7 @@ impl Selections {
             generation: 0,
             clipboard: None,
             primary: None,
+            access: None,
             types: HashMap::new(),
         }
     }
@@ -95,8 +150,8 @@ impl State {
         if let Some(client) = client {
             // Replace grants while unfocused. Restoring focus first would
             // advertise the old grants immediately before their replacements.
-            self.offer_clipboard();
-            self.offer_primary();
+            self.offer(SelectionTarget::Clipboard);
+            self.offer(SelectionTarget::Primary);
             set_data_device_focus(&self.display, &self.seat, Some(client.clone()));
             set_primary_focus(&self.display, &self.seat, Some(client));
         }
@@ -106,6 +161,7 @@ impl State {
     // the seat has settled on its next focus.
     fn selection_authorized(&self) -> bool {
         self.keyboard_active
+            && !self.locked()
             && self.selections.focus.is_some()
             && self
                 .keyboard
@@ -125,33 +181,18 @@ impl State {
         if !self.selection_client(client) {
             return;
         }
-        if let Some(old) = self.selections.clipboard.take()
-            && Some(&old) != source.as_ref()
-        {
-            old.cancelled();
-        }
-        self.selections.clipboard = source;
-        if self.selections.clipboard.is_some() {
-            self.offer_clipboard();
-        } else {
-            clear_data_device_selection(&self.display, &self.seat);
-        }
-    }
-
-    fn offer_clipboard(&mut self) {
-        let Some(source) = &self.selections.clipboard else {
-            return;
-        };
-        let types =
-            with_source_metadata(source, |data| data.mime_types.clone()).expect("seat data source");
-        self.selections.generation += 1;
-        set_data_device_selection(&self.display, &self.seat, types, self.selections.generation);
+        let next = source.map(|source| {
+            let types = with_source_metadata(&source, |data| data.mime_types.clone())
+                .expect("seat data source");
+            (Owner::Clipboard(source), types)
+        });
+        self.replace_selection(SelectionTarget::Clipboard, next);
     }
 
     pub(super) fn clipboard_destroyed(&mut self, source: &WlDataSource) {
-        if self.selections.clipboard.as_ref() == Some(source) {
-            self.selections.clipboard = None;
-            clear_data_device_selection(&self.display, &self.seat);
+        if matches!(self.selections.clipboard.as_ref().map(|s| &s.owner), Some(Owner::Clipboard(old)) if old == source)
+        {
+            self.withdraw(SelectionTarget::Clipboard);
         }
     }
 
@@ -159,31 +200,63 @@ impl State {
         if !self.selection_client(client) {
             return;
         }
-        if let Some(old) = self.selections.primary.take()
-            && Some(&old) != source.as_ref()
-        {
-            old.cancelled();
-        }
-        self.selections.primary = source;
-        if self.selections.primary.is_some() {
-            self.offer_primary();
-        } else {
-            clear_primary_selection(&self.display, &self.seat);
-        }
+        let next = source.map(|source| {
+            let types = self
+                .selections
+                .types
+                .get(&source.id())
+                .cloned()
+                .unwrap_or_default();
+            (Owner::Primary(source), types)
+        });
+        self.replace_selection(SelectionTarget::Primary, next);
     }
 
-    fn offer_primary(&mut self) {
-        let Some(source) = &self.selections.primary else {
+    fn replace_selection(&mut self, target: SelectionTarget, next: Option<(Owner, Vec<String>)>) {
+        if let Some(old) = self.selections.slot(target).take()
+            && next.as_ref().is_none_or(|(owner, _)| *owner != old.owner)
+        {
+            old.owner.cancel();
+        }
+        let Some((owner, types)) = next else {
+            self.withdraw(target);
             return;
         };
-        let types = self
-            .selections
-            .types
-            .get(&source.id())
-            .cloned()
-            .unwrap_or_default();
         self.selections.generation += 1;
-        set_primary_selection(&self.display, &self.seat, types, self.selections.generation);
+        let revision = self.selections.generation;
+        *self.selections.slot(target) = Some(Selection {
+            owner,
+            types,
+            revision,
+        });
+        self.offer(target);
+        self.notify_manager(target);
+    }
+
+    fn withdraw(&mut self, target: SelectionTarget) {
+        *self.selections.slot(target) = None;
+        match target {
+            SelectionTarget::Clipboard => clear_data_device_selection(&self.display, &self.seat),
+            SelectionTarget::Primary => clear_primary_selection(&self.display, &self.seat),
+        }
+        self.notify_manager(target);
+    }
+
+    fn offer(&mut self, target: SelectionTarget) {
+        let Some(current) = self.selections.current(target) else {
+            return;
+        };
+        let types = current.types.clone();
+        self.selections.generation += 1;
+        let grant = self.selections.generation;
+        match target {
+            SelectionTarget::Clipboard => {
+                set_data_device_selection(&self.display, &self.seat, types, grant)
+            }
+            SelectionTarget::Primary => {
+                set_primary_selection(&self.display, &self.seat, types, grant)
+            }
+        }
     }
 }
 
@@ -203,21 +276,14 @@ impl SelectionHandler for State {
         }
         // Smithay checks the requested MIME against this offer's snapshot.
         // Compare against the live grant for its target, not the other one.
-        match target {
-            SelectionTarget::Clipboard => {
-                if current_data_device_selection_userdata(&seat).as_deref() == Some(generation)
-                    && let Some(source) = &self.selections.clipboard
-                {
-                    source.send(mime, fd.as_fd());
-                }
-            }
-            SelectionTarget::Primary => {
-                if current_primary_selection_userdata(&seat).as_deref() == Some(generation)
-                    && let Some(source) = &self.selections.primary
-                {
-                    source.send(mime, fd.as_fd());
-                }
-            }
+        let grant = match target {
+            SelectionTarget::Clipboard => current_data_device_selection_userdata(&seat),
+            SelectionTarget::Primary => current_primary_selection_userdata(&seat),
+        };
+        if grant.as_deref() == Some(generation)
+            && let Some(selection) = self.selections.current(target)
+        {
+            selection.owner.send(mime, fd.as_fd());
         }
     }
 }
@@ -254,7 +320,7 @@ impl Dispatch<WlDataDeviceManager, ()> for State {
         );
         DataDeviceState::request(state, client, manager, request, data, display, init);
         if bind && state.selection_client(client) {
-            state.offer_clipboard();
+            state.offer(SelectionTarget::Clipboard);
         }
     }
 }
@@ -272,7 +338,7 @@ impl Dispatch<Manager, ()> for State {
         let bind = matches!(request, manager::Request::GetDevice { .. });
         PrimarySelectionState::request(state, client, manager, request, data, display, init);
         if bind && state.selection_client(client) {
-            state.offer_primary();
+            state.offer(SelectionTarget::Primary);
         }
     }
 }
@@ -322,9 +388,9 @@ impl Dispatch<Source, PrimarySourceUserData> for State {
         data: &PrimarySourceUserData,
     ) {
         state.selections.types.remove(&source.id());
-        if state.selections.primary.as_ref() == Some(source) {
-            state.selections.primary = None;
-            clear_primary_selection(&state.display, &state.seat);
+        if matches!(state.selections.primary.as_ref().map(|s| &s.owner), Some(Owner::Primary(old)) if old == source)
+        {
+            state.withdraw(SelectionTarget::Primary);
         }
         PrimarySelectionState::destroyed(state, client, source, data);
     }

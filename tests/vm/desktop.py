@@ -27,6 +27,7 @@ KEYS = {e.EV_KEY: [
 FORBIDDEN = ["touch", str(RUNTIME / "forbidden")]
 LAUNCHES = RUNTIME / "launches"
 PID = RUNTIME / "yambaru.pid"
+MANAGER = RUNTIME / "manager.globals"
 
 
 def terminal(name):
@@ -74,8 +75,16 @@ def login(command):
 
     # The same startup list survives every reload. Never re-run it on HUP,
     # connector replacement or return from a different virtual terminal.
-    with base.open("a") as stream:
-        stream.write(startup(terminal("startup")))
+    manager = ["/bin/sh", "-ec", '''
+        cd "$XDG_RUNTIME_DIR"
+        test "$WAYLAND_SOCKET" -ge 3
+        echo "$$" >> manager.starts
+        wayland-info > manager.tmp
+        mv manager.tmp manager.globals
+    ''']
+    (RUNTIME / "manager.toml").write_text(
+        "version = 1\ndesktop.clipboard_manager = " + json.dumps(manager) + "\n")
+    base.write_text('include = ["manager.toml"]\n' + base.read_text() + startup(terminal("startup")))
     config.write_text(base.read_text())
     env = dict(os.environ, WAYLAND_DISPLAY="stale", DISPLAY=":99")
     with Popen([*command, "--desktop"], env=env) as daemon:
@@ -85,6 +94,7 @@ def login(command):
     released()
     launches = LAUNCHES.read_text().splitlines()
     assert [line.split()[0] for line in launches] == ["startup", "bound"], launches
+    assert len((RUNTIME / "manager.starts").read_text().splitlines()) == 1
     print("desktop: clean exit", launches)
 
 
@@ -464,9 +474,26 @@ def quit_with_terminal(keyboard, frame):
     print(diagnostic(offset, "desktop: clean exit"))
 
 
+def clipboard_access():
+    idle_head(None, focused=True, ready=MANAGER.is_file)
+    private = MANAGER.read_text()
+    public = check_output(["wayland-info"], text=True, timeout=5, **pilot())
+    assert "wl_seat" in private and "wl_seat" in public
+    assert "ext_data_control_manager_v1" in private and "ext_data_control_manager_v1" not in public
+    for interface in ("zwlr_layer_shell_v1", "ext_workspace_manager_v1",
+                      "ext_session_lock_manager_v1", "ext_image_copy_capture_manager_v1"):
+        assert interface not in private
+    offset = LOG.stat().st_size
+    reload_profile("clipboard_manager = []\n", valid=False)
+    assert "requires restart" in diagnostic(offset, "changing desktop.clipboard_manager")
+    reload_profile("")
+    print("desktop: private clipboard grant isolated and immutable on reload")
+
+
 def main():
     with devices(keys=KEYS) as (keyboard, mouse), open_pad() as pad:
         start(export=False)
+        clipboard_access()
         screenshots(keyboard)
         close_terminal(keyboard, "startup")
         lifecycle()

@@ -13,6 +13,7 @@ use self::wire::{MIME, Notices, Offer, Wire};
 use super::common::{BTN_LEFT, TIMEOUT};
 use super::{Client, Event, Server};
 
+mod control;
 mod wire;
 
 struct Peer {

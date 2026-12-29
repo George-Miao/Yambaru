@@ -341,6 +341,31 @@ total, eight levels including the root and 32 file visits including repeats.
 Missing includes, cycles, invalid settings or files changed during loading
 reject the whole update. A rejected reload keeps the previous settings.
 
+## Optional clipboard manager
+
+By default, apps need keyboard focus to read or replace the clipboard
+and primary selection. For a clipboard manager that supports
+`ext-data-control-v1`, set `clipboard_manager` under `[desktop]` in the
+[login profile](#optional-wayland-login). Supply one literal argument list
+starting with the absolute path to the executable.
+
+```toml
+[desktop]
+clipboard_manager = ["/usr/local/bin/my-clipboard-manager"]
+```
+
+Trust this program with everything you copy or select, including passwords.
+It can read and replace both selections in the background. Yambaru sends
+the data directly between clients and keeps no history. Locking or leaving
+the desktop blocks new transfers but cannot recall data already sent.
+
+The manager must stay in the foreground and use the inherited
+`WAYLAND_SOCKET`. Opening the public display instead gives no background
+access. Panels and ordinary startup commands do not get this permission.
+The manager starts once per login. Its grant ends when it exits. Changing
+the command requires a new login. Use `clipboard_manager = []` to clear
+an included setting.
+
 ## Optional X11 applications
 
 X11 support is off by default. For rootless X11 windows alongside Wayland
@@ -653,8 +678,9 @@ nix build -L .#checks.x86_64-linux.yambaru-desktop-vm
 
 `navigation` runs headless XDG clients, including tests for per-window
 keyboard layouts, repeat, shortcut inhibition and text composition. The
-`desktop` check covers clipboard, primary selection and client-side window
-decorations. Use `layer` for headless shell access and work area checks.
+`desktop` check covers focused copy and paste, private clipboard management,
+lock and display loss, and client-side window decorations. Use `layer`
+for headless shell access and work area checks.
 `yambaru-session` checks module options and the session entry;
 `yambaru-session-vm` runs that entry with and without a profile. Use
 `yambaru-apps-vm` to test copying from Firefox to foot across workspaces
