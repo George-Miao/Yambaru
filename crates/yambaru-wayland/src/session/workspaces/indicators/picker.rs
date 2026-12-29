@@ -11,27 +11,54 @@ use super::{ACTIVE, Canvas, Font, Hud, INVALID, Mark, State, VALID};
 use crate::session::cast::{Choice, Prompt};
 use crate::session::render::upright_mode;
 
-struct WindowHint {
-    action: &'static str,
+struct Instruction<'a> {
+    action: &'a str,
     status: &'static str,
     accent: u32,
+    swatch: Option<[u8; 3]>,
 }
 
-const PICK: WindowHint = WindowHint {
-    action: "Click to pick a window",
-    status: "Then Enter shares ID",
-    accent: ACTIVE,
-};
-const SHARE: WindowHint = WindowHint {
-    action: "Window selected",
-    status: "Enter shares window ID",
-    accent: VALID,
-};
-const UNAVAILABLE: WindowHint = WindowHint {
-    action: "Window picker",
-    status: "Unavailable here",
-    accent: INVALID,
-};
+impl<'a> Instruction<'a> {
+    const fn new(action: &'a str, status: &'static str, accent: u32) -> Self {
+        Self {
+            action,
+            status,
+            accent,
+            swatch: None,
+        }
+    }
+
+    fn sample(action: &'a str, rgb: [u8; 3]) -> Self {
+        Self {
+            swatch: Some(rgb),
+            ..Self::new(action, "Enter shares color", VALID)
+        }
+    }
+}
+
+const PICK: Instruction<'static> =
+    Instruction::new("Click to pick a window", "Then Enter shares ID", ACTIVE);
+const SHARE: Instruction<'static> =
+    Instruction::new("Window selected", "Enter shares window ID", VALID);
+const UNAVAILABLE: Instruction<'static> =
+    Instruction::new("Window picker", "Unavailable here", INVALID);
+
+const PICK_COLOR: Instruction<'static> =
+    Instruction::new("Click to sample color", "Then Enter shares color", ACTIVE);
+const READING: Instruction<'static> =
+    Instruction::new("Color picker", "Reading sRGB sample", ACTIVE);
+const NO_COLOR: Instruction<'static> =
+    Instruction::new("Color picker", "Unavailable here", INVALID);
+
+fn sample_label(rgb: [u8; 3]) -> [u8; 12] {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut label = *b"sRGB #000000";
+    for (pair, channel) in label[6..].as_chunks_mut::<2>().0.iter_mut().zip(rgb) {
+        pair[0] = HEX[usize::from(channel >> 4)];
+        pair[1] = HEX[usize::from(channel & 15)];
+    }
+    label
+}
 
 struct Picker<'a> {
     font: Font<'a>,
@@ -44,6 +71,7 @@ struct Hint<'a> {
     width: i32,
     height: i32,
     accent: u32,
+    swatch: Option<[u8; 3]>,
     labels: [(&'a str, i32, i32); 3],
 }
 
@@ -62,7 +90,17 @@ impl State {
         self.picker_layout(output).is_some_and(|picker| {
             [PICK, SHARE, UNAVAILABLE]
                 .into_iter()
-                .all(|hint| picker.window(hint).is_some())
+                .all(|hint| picker.prompt(hint).is_some())
+        })
+    }
+
+    pub(in crate::session) fn color_prompt_fits(&self, output: &Output) -> bool {
+        self.picker_layout(output).is_some_and(|picker| {
+            // Every sRGB value occupies the same twelve ASCII cells.
+            let share = Instruction::sample("sRGB #FFFFFF", [255; 3]);
+            [PICK_COLOR, NO_COLOR, READING, share]
+                .into_iter()
+                .all(|hint| picker.prompt(hint).is_some())
         })
     }
 
@@ -76,6 +114,7 @@ impl State {
             .picker_layout(output)
             .ok_or_else(|| io::Error::other("missing picker layout"))?;
         let dimensions;
+        let label;
         let hint = if mark.prompt == Prompt::Screenshot {
             dimensions = (mark.choice == Choice::Region).then(|| {
                 format!(
@@ -91,16 +130,24 @@ impl State {
             let instruction = match (mark.prompt, mark.choice) {
                 (Prompt::PickWindow, Choice::Window(_)) => PICK,
                 (Prompt::ShareWindow, Choice::Window(_)) => SHARE,
+                (Prompt::PickColor, Choice::Window(_)) => PICK_COLOR,
+                (Prompt::ReadingColor, Choice::Window(_)) => READING,
+                (Prompt::ShareColor(rgb), Choice::Window(_)) => {
+                    label = sample_label(rgb);
+                    Instruction::sample(str::from_utf8(&label).expect("ASCII sRGB label"), rgb)
+                }
+                (Prompt::PickColor | Prompt::ReadingColor | Prompt::ShareColor(_), _) => NO_COLOR,
                 _ => UNAVAILABLE,
             };
             picker
-                .window(instruction)
-                .ok_or_else(|| io::Error::other("window prompt does not fit"))?
+                .prompt(instruction)
+                .ok_or_else(|| io::Error::other("picker prompt does not fit"))?
         };
         let Hint {
             width,
             height,
             accent,
+            swatch,
             labels,
         } = hint;
         let Picker {
@@ -141,6 +188,32 @@ impl State {
                 ..chip
             }],
         )?;
+        if let Some([r, g, b]) = swatch {
+            let left = x + 2 * pad;
+            let top = y + pad;
+            let right = left + font.height();
+            let bottom = top + font.height();
+            canvas.fill(
+                Operation::Src,
+                Color::from_u32(0xffffffff),
+                [Box32 {
+                    x1: left,
+                    y1: top,
+                    x2: right,
+                    y2: bottom,
+                }],
+            )?;
+            canvas.fill(
+                Operation::Src,
+                Color::from_u32(u32::from_be_bytes([255, r, g, b])),
+                [Box32 {
+                    x1: left + 1,
+                    y1: top + 1,
+                    x2: right - 1,
+                    y2: bottom - 1,
+                }],
+            )?;
+        }
         for (text, dx, dy) in labels {
             let room = width - 3 * pad - dx;
             if room <= 0 {
@@ -159,13 +232,18 @@ impl State {
 impl Picker<'_> {
     // Wrap only between complete instructions. Admission must leave enough
     // room to move the whole prompt to the side away from the pointer.
-    fn window(&self, hint: WindowHint) -> Option<Hint<'static>> {
+    fn prompt<'a>(&self, hint: Instruction<'a>) -> Option<Hint<'a>> {
         let room = self.size.w - 5 * self.pad;
         let mut labels = [("", 0, 0); 3];
         let (mut x, mut y, mut width) = (0, 0, 0);
-        let parts = [hint.action, hint.status, "Esc cancels"];
-        for (label, text) in labels.iter_mut().zip(parts) {
-            let advance = self.font.width(text);
+        let inset = if hint.swatch.is_some() {
+            self.font.height() + self.pad
+        } else {
+            0
+        };
+        let parts = [(hint.action, inset), (hint.status, 0), ("Esc cancels", 0)];
+        for (label, (text, offset)) in labels.iter_mut().zip(parts) {
+            let advance = offset + self.font.width(text);
             if advance > room {
                 return None;
             }
@@ -173,7 +251,7 @@ impl Picker<'_> {
                 x = 0;
                 y += self.font.height();
             }
-            *label = (text, x, y);
+            *label = (text, x + offset, y);
             x += advance;
             width = width.max(x);
             x += 2 * self.pad;
@@ -183,6 +261,7 @@ impl Picker<'_> {
             width: width + 3 * self.pad,
             height,
             accent: hint.accent,
+            swatch: hint.swatch,
             labels,
         })
     }
@@ -219,6 +298,7 @@ impl Picker<'_> {
             width,
             height,
             accent,
+            swatch: None,
             labels: [(action, 0, 0), (cursor, second, 0), (extra, third, 0)],
         })
     }

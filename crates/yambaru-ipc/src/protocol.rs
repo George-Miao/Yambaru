@@ -23,6 +23,23 @@ pub enum Command {
     Lock,
     Reload,
     PickWindow,
+    PickColor,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PickKind {
+    Window,
+    Color,
+}
+
+impl Command {
+    pub(crate) fn pick_kind(self) -> Option<PickKind> {
+        match self {
+            Self::PickWindow => Some(PickKind::Window),
+            Self::PickColor => Some(PickKind::Color),
+            _ => None,
+        }
+    }
 }
 
 /// The authenticated peer is deliberately not part of this schema. If omitted,
@@ -91,6 +108,17 @@ pub enum Failure {
     Rejected,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(
+    tag = "space",
+    content = "rgb",
+    rename_all = "lowercase",
+    deny_unknown_fields
+)]
+pub enum Color {
+    Srgb([u8; 3]),
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(tag = "type", rename_all = "kebab-case")]
 pub enum Outcome {
@@ -113,9 +141,21 @@ pub enum Outcome {
         workspace: desktop::Key,
         window: desktop::Key,
     },
+    PickedColor {
+        epoch: u64,
+
+        #[serde(flatten)]
+        color: Color,
+    },
     Error {
         error: Failure,
     },
+}
+
+impl Outcome {
+    pub(crate) fn is_pick(&self) -> bool {
+        matches!(self, Self::PickedWindow { .. } | Self::PickedColor { .. })
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]

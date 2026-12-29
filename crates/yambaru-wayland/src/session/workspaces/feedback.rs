@@ -47,7 +47,11 @@ enum Notice {
         page: usize,
         pages: usize,
     },
-    Picker(Prompt),
+    Screenshot,
+    PickWindow,
+    ShareWindow,
+    PickColor,
+    ShareColor,
 }
 
 impl fmt::Display for Announcement {
@@ -85,13 +89,19 @@ impl fmt::Display for Announcement {
                 f,
                 "Keyboard mode. Page {page} of {pages}. Press a shortcut or Escape."
             ),
-            Notice::Picker(Prompt::PickWindow) => {
+            Notice::PickWindow => {
                 f.write_str("Window picker. Click a window to select it. Escape cancels.")
             }
-            Notice::Picker(Prompt::ShareWindow) => {
+            Notice::ShareWindow => {
                 f.write_str("Window selected. Enter shares its ID. Escape cancels.")
             }
-            Notice::Picker(Prompt::Screenshot) => {
+            Notice::PickColor => {
+                f.write_str("Color picker. Click a pixel on a window. Escape cancels.")
+            }
+            Notice::ShareColor => {
+                f.write_str("Color selected. Enter shares the sRGB value. Escape cancels.")
+            }
+            Notice::Screenshot => {
                 f.write_str("Screenshot picker. Select a window or drag a region. Escape cancels.")
             }
         }
@@ -159,7 +169,17 @@ impl Session {
         }
         if state.picking() {
             let (output, prompt) = state.shown_picker()?;
-            return Some((output, Notice::Picker(prompt)));
+            // Keep the color itself off the accessibility bus, even in
+            // the announcement's equality and debug representations.
+            let notice = match prompt {
+                Prompt::Screenshot => Notice::Screenshot,
+                Prompt::PickWindow => Notice::PickWindow,
+                Prompt::ShareWindow => Notice::ShareWindow,
+                Prompt::PickColor => Notice::PickColor,
+                Prompt::ReadingColor => return None,
+                Prompt::ShareColor(_) => Notice::ShareColor,
+            };
+            return Some((output, notice));
         }
         if let Some((Preview::Overview { output, .. }, Some(labels))) = lab.shown_cards() {
             return Some((output, Notice::Overview(labels.selected())));

@@ -169,6 +169,13 @@ let
       you select a window and confirm with Enter. Disabled by default.
       Set false to override an included profile. Changes require a new login.
     '';
+    ipc_pick_color = optional types.bool ''
+      Allow any same-user client with access to the IPC socket to open the
+      color picker. The client receives one sRGB color only after you click
+      a public window and confirm the preview with Enter. Independent of
+      ipc_pick and disabled by default. Set false to override an included
+      profile. Changes require a new login.
+    '';
     screen_reader = optional types.bool ''
       Announce workspace, focus, switcher and dialog changes to screen readers
       through AT-SPI. Requires system AT-SPI services and a running screen reader.

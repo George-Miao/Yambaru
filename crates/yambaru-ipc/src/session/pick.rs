@@ -5,18 +5,23 @@ use compio::net::UnixStream;
 use super::worker::Call;
 use super::{Handle, Lease, Receipt};
 use crate::desktop::Key;
-use crate::{Failure, Outcome};
+use crate::{Color, Failure, Outcome, PickKind};
 
 const WAIT: Duration = Duration::from_secs(60);
 
-/// One interactive window selection. Dropping the token cancels the request.
+/// One interactive selection. Dropping the token cancels the request.
 #[derive(Debug)]
 pub struct Pick {
     handle: Handle,
-    call: Call<(Outcome, Lease)>,
+    call: Call<(Outcome, Lease), PickKind>,
 }
 
 impl Pick {
+    /// Check this kind's permission before opening the prompt.
+    pub fn kind(&self) -> PickKind {
+        self.call.kind
+    }
+
     /// Check before showing the prompt and when processing input. The peer
     /// can withdraw before the server has polled its pending read.
     pub fn pending(&self) -> bool {
@@ -37,15 +42,30 @@ impl Pick {
     /// Share the explicitly confirmed, currently displayed public owner.
     /// Publish the latest desktop state first, without yielding in between.
     pub fn window(self, output: Key, workspace: Key, window: Key) {
+        self.finish(output, workspace, window, None);
+    }
+
+    /// Share only the confirmed sRGB sample. Its owner must still control
+    /// the displayed copy in the latest publication, as for [`Self::window`].
+    pub fn color(self, output: Key, workspace: Key, window: Key, rgb: [u8; 3]) {
+        self.finish(output, workspace, window, Some(Color::Srgb(rgb)));
+    }
+
+    fn finish(self, output: Key, workspace: Key, window: Key, color: Option<Color>) {
         let feed = &self.handle.0.desktop;
         if !self.pending() || !feed.owns(output, workspace, window) {
             return;
         }
-        let outcome = Outcome::PickedWindow {
-            epoch: self.handle.snapshot().epoch,
-            output,
-            workspace,
-            window,
+        let epoch = self.handle.snapshot().epoch;
+        let outcome = match (self.kind(), color) {
+            (PickKind::Window, None) => Outcome::PickedWindow {
+                epoch,
+                output,
+                workspace,
+                window,
+            },
+            (PickKind::Color, Some(color)) => Outcome::PickedColor { epoch, color },
+            _ => return,
         };
         let lease = Lease {
             deadline: self.call.deadline,
@@ -56,9 +76,10 @@ impl Pick {
 }
 
 impl Handle {
-    /// Register the sole window picker while idle. Poll this only on a
-    /// desktop explicitly configured to accept interactive pick requests.
-    /// Keep the registration pinned across unrelated session wakes.
+    /// Register the sole picker while idle. Poll this only on a desktop
+    /// configured for at least one kind of pick. Reject disabled kinds with
+    /// [`Pick::unavailable`]. Keep the registration pinned across unrelated
+    /// session wakes.
     ///
     /// # Panics
     ///
@@ -84,11 +105,12 @@ impl Handle {
         &self,
         peer: UnixStream,
         lease: Lease,
+        kind: PickKind,
     ) -> Result<Receipt<(Outcome, Lease)>, Failure> {
         if lease.remaining().is_none() {
             return Err(Failure::Cancelled);
         }
-        self.0.desktop.picker.start(peer, lease.deadline)
+        self.0.desktop.picker.start(peer, lease.deadline, kind)
     }
 }
 
@@ -108,32 +130,36 @@ mod tests {
     fn expiry_before_and_after_dispatch_withdraws_the_original_request() {
         Runtime::new().unwrap().block_on(async {
             let handle = Handle::new(7, 1);
-            let mut idle = pin!(handle.next_pick());
-            assert!(poll!(idle.as_mut()).is_pending());
-            let (_caller, socket) = net::UnixStream::pair().unwrap();
-            let peer = UnixStream::from_std(socket).unwrap();
-            let mut expired = handle.reserve_pick().unwrap();
-            expired.deadline = Instant::now();
-            assert!(matches!(
-                handle.pick(peer.clone(), expired),
-                Err(Failure::Cancelled)
-            ));
-            assert!(poll!(idle.as_mut()).is_pending());
+            for kind in [PickKind::Window, PickKind::Color] {
+                let mut idle = pin!(handle.next_pick());
+                assert!(poll!(idle.as_mut()).is_pending());
+                let (_caller, socket) = net::UnixStream::pair().unwrap();
+                let peer = UnixStream::from_std(socket).unwrap();
+                let mut expired = handle.reserve_pick().unwrap();
+                expired.deadline = Instant::now();
+                assert!(matches!(
+                    handle.pick(peer.clone(), expired, kind),
+                    Err(Failure::Cancelled)
+                ));
+                assert!(poll!(idle.as_mut()).is_pending());
 
-            let mut receipt = handle.pick(peer, handle.reserve_pick().unwrap()).unwrap();
-            let mut pick = idle.await;
-            assert!(pick.pending());
-            // Advance just the server timer. The worker must wake even if
-            // no more input arrives and its own deadline still looks live.
-            receipt.deadline = Instant::now();
-            let ((), result) = timeout(
-                Duration::from_secs(1),
-                join(pick.cancelled(), receipt.wait()),
-            )
-            .await
-            .unwrap();
-            assert!(matches!(result, Err(Failure::Cancelled)));
-            assert!(!pick.pending());
+                let mut receipt = handle
+                    .pick(peer, handle.reserve_pick().unwrap(), kind)
+                    .unwrap();
+                let mut pick = idle.await;
+                assert!(pick.pending());
+                // Advance just the server timer. The worker must wake even if
+                // no more input arrives and its own deadline still looks live.
+                receipt.deadline = Instant::now();
+                let ((), result) = timeout(
+                    Duration::from_secs(1),
+                    join(pick.cancelled(), receipt.wait()),
+                )
+                .await
+                .unwrap();
+                assert!(matches!(result, Err(Failure::Cancelled)));
+                assert!(!pick.pending());
+            }
         });
     }
 }

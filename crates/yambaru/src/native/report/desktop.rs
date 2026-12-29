@@ -10,7 +10,7 @@ use yambaru_core::scene::Scene;
 use yambaru_core::{OutputId, Placement, WindowId, WorkspaceId};
 use yambaru_ipc::desktop::{self, Key, Layout, Output, State, View, Workspace};
 use yambaru_ipc::{Handle, Pick};
-use yambaru_wayland::Session;
+use yambaru_wayland::{Picked, Session};
 
 pub(in crate::native) fn publish(handle: &Handle, session: &Session) {
     let active = !session.locked() && session.native_status().is_some_and(|status| status.active);
@@ -250,12 +250,18 @@ impl Labels {
     }
 }
 
-pub(in crate::native) fn picked(request: Pick, target: Target) {
-    request.window(
-        output_key(target.output),
-        workspace_key(target.placement.workspace),
-        window_key(target.placement.window),
-    );
+pub(in crate::native) fn picked(request: Pick, selection: Picked) {
+    let (target, color) = match selection {
+        Picked::Window(target) => (target, None),
+        Picked::Color { target, rgb } => (target, Some(rgb)),
+    };
+    let output = output_key(target.output);
+    let workspace = workspace_key(target.placement.workspace);
+    let window = window_key(target.placement.window);
+    match color {
+        Some(rgb) => request.color(output, workspace, window, rgb),
+        None => request.window(output, workspace, window),
+    }
 }
 
 fn window_key(id: WindowId) -> Key {

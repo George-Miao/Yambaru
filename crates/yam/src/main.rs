@@ -49,6 +49,14 @@ enum Yam {
     /// Requires ipc_pick enabled at login. The picker expires after 60 seconds.
     PickWindow,
 
+    /// Preview a pixel's sRGB color and press Enter to share it.
+    ///
+    /// Left-click a public window and keep the pointer still. When the
+    /// #RRGGBB preview appears, press Enter to share it or Escape to cancel.
+    /// The sample uses screenshot colors, not raw display values.
+    /// Requires ipc_pick_color enabled at login. Expires after 60 seconds.
+    PickColor,
+
     /// Reload the running desktop's startup profile and its includes.
     ///
     /// Requires ipc_reload enabled at login. Success confirms application,
@@ -78,6 +86,7 @@ fn main() -> io::Result<ExitCode> {
         }
         Yam::Lock => return run(Command::Lock),
         Yam::PickWindow => return run(Command::PickWindow),
+        Yam::PickColor => return run(Command::PickColor),
         Yam::Reload => {
             let reply = socket_path()
                 .and_then(|path| Runtime::new()?.block_on(receipt(path, Command::Reload)));
@@ -98,7 +107,7 @@ fn main() -> io::Result<ExitCode> {
 
 async fn receipt(path: PathBuf, command: Command) -> io::Result<Reply> {
     // Bound the entire exchange, including connection and request delivery.
-    let seconds = if matches!(command, Command::PickWindow) {
+    let seconds = if matches!(command, Command::PickWindow | Command::PickColor) {
         65
     } else {
         5
@@ -116,7 +125,9 @@ async fn confirm(path: PathBuf, command: Command, out: impl Write) -> io::Result
     let reply = receipt(path, command).await?;
     write_reply(out, &reply)?;
     Ok(match reply.result {
-        Outcome::Locked { .. } | Outcome::PickedWindow { .. } => ExitCode::SUCCESS,
+        Outcome::Locked { .. } | Outcome::PickedWindow { .. } | Outcome::PickedColor { .. } => {
+            ExitCode::SUCCESS
+        }
         _ => ExitCode::FAILURE,
     })
 }
@@ -276,7 +287,7 @@ mod tests {
     }
 
     #[test]
-    fn pick_window_reports_selection_or_cancellation_but_not_a_lock_receipt() {
+    fn pickers_print_only_the_requested_selection_or_cancellation() {
         let dir = tempfile::Builder::new()
             .permissions(Permissions::from_mode(0o700))
             .tempdir()
@@ -289,18 +300,24 @@ mod tests {
                 let picked: &[u8] = br#"{"version":1,"id":1,"type":"picked-window","epoch":99,
                     "output":{"slot":1,"generation":2},"workspace":{"slot":3,"generation":4},
                     "window":{"slot":5,"generation":6}}"#;
+                let color: &[u8] = br#"{"version":1,"id":1,"type":"picked-color","epoch":99,
+                    "space":"srgb","rgb":[1,128,255]}"#;
                 let cancelled: &[u8] =
                     br#"{"version":1,"id":1,"type":"error","error":"cancelled"}"#;
                 let crossed: &[u8] = br#"{"version":1,"id":1,"type":"locked","epoch":99}"#;
-                for (body, status) in [
-                    (picked, Some(ExitCode::SUCCESS)),
-                    (cancelled, Some(ExitCode::FAILURE)),
-                    (crossed, None),
+                for (command, body, status) in [
+                    (Command::PickWindow, picked, Some(ExitCode::SUCCESS)),
+                    (Command::PickWindow, cancelled, Some(ExitCode::FAILURE)),
+                    (Command::PickWindow, crossed, None),
+                    (Command::PickWindow, color, None),
+                    (Command::PickColor, color, Some(ExitCode::SUCCESS)),
+                    (Command::PickColor, cancelled, Some(ExitCode::FAILURE)),
+                    (Command::PickColor, picked, None),
                 ] {
                     let path = path.clone();
                     let client = compio::runtime::spawn(async move {
                         let mut out = Vec::new();
-                        let result = confirm(path, Command::PickWindow, &mut out).await;
+                        let result = confirm(path, command, &mut out).await;
                         (result, out)
                     });
                     respond(&listener, Some(body)).await;

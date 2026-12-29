@@ -4,7 +4,7 @@ use super::{
     Action, Event, Fixture, GraphicsConfig, HEAD, Session, TestInput, add_tile, desktop_at, press,
     shortcut, two_tiles,
 };
-use crate::Feedback;
+use crate::{Feedback, Picked};
 
 const LEFT: u32 = 0x110;
 const ENTER: u32 = 28;
@@ -25,6 +25,141 @@ fn consent(s: &mut Session) {
     s.present_workspaces().unwrap();
     click(s);
     s.present_workspaces().unwrap();
+}
+
+fn present_sample(s: &mut Session) {
+    s.state.paint_cast();
+    s.present_workspaces().unwrap();
+    s.state.paint_cast();
+    assert!(s.take_screenshot().is_none());
+    assert!(s.take_export().is_none());
+}
+
+#[test]
+fn only_the_sample_the_user_saw_can_be_shared() {
+    use std::io::Write;
+
+    let mut f = place();
+    let s = &mut f.session;
+    let target = s.state.workspace_target_at((80., 120.).into()).unwrap();
+    let focus = s.workspace_keyboard();
+    assert!(s.begin_color_pick());
+    assert!(!s.begin_window_pick());
+    s.present_workspaces().unwrap();
+    let Feedback::Say(prompt) = s.feedback() else {
+        panic!("no picking prompt")
+    };
+    assert_eq!(
+        prompt.to_string(),
+        "Color picker. Click a pixel on a window. Escape cancels."
+    );
+    click(s);
+    press(s, ENTER);
+    present_sample(s);
+    assert_eq!(s.feedback(), Feedback::Pending);
+    s.input(TestInput::Key(ENTER, true, 4));
+    s.present_workspaces().unwrap();
+    let Feedback::Say(prompt) = s.feedback() else {
+        panic!("missing preview")
+    };
+    assert_eq!(
+        prompt.to_string(),
+        "Color selected. Enter shares the sRGB value. Escape cancels."
+    );
+    s.input(TestInput::Key(ENTER, false, 5));
+    assert_eq!(s.poll_pick(), Poll::Pending);
+    // The client repaints after the preview. Enter must not authorize a
+    // second sample or promote the previous key press to confirmation.
+    let mut replacement = tempfile::tempfile().unwrap();
+    replacement
+        .write_all(&[12, 36, 211, 255].repeat(64 * 64))
+        .unwrap();
+    f.client
+        .attach_buffer(&f.queue.handle(), &f.surface, &replacement);
+    f.dispatch();
+    let s = &mut f.session;
+    s.present_workspaces().unwrap();
+    press(s, ENTER);
+    let result = |rgb| Poll::Ready(Some(Picked::Color { target, rgb }));
+    assert_eq!(s.poll_pick(), result([73; 3]));
+    assert_eq!(s.poll_pick(), Poll::Ready(None));
+    s.present_workspaces().unwrap();
+    assert_eq!(s.workspace_keyboard(), focus);
+    assert!(s.begin_color_pick());
+    s.present_workspaces().unwrap();
+    click(s);
+    present_sample(s);
+    s.present_workspaces().unwrap();
+    press(s, ENTER);
+    assert_eq!(s.poll_pick(), result([211, 36, 12]));
+}
+
+#[test]
+fn an_abandoned_sample_cannot_consume_the_next_capture() {
+    for after_preview in [false, true] {
+        let mut f = place();
+        let s = &mut f.session;
+        assert!(s.begin_color_pick());
+        s.present_workspaces().unwrap();
+        click(s);
+        if after_preview {
+            present_sample(s);
+            s.present_workspaces().unwrap();
+            press(s, ENTER);
+            // Even one physical pixel in the same window changes the selection.
+            s.input(TestInput::Motion(81., 120., 4));
+        } else {
+            s.state.paint_cast();
+            s.present_workspaces().unwrap();
+            // The client disappeared between the flip and readback.
+            s.cancel_pick();
+        }
+        assert_eq!(s.poll_pick(), Poll::Ready(None));
+        present_sample(s);
+        shortcut(s, Action::ScreenshotOutput);
+        s.state.paint_cast();
+        s.present_workspaces().unwrap();
+        s.state.paint_cast();
+        let (receipt, shot) = s.take_screenshot().unwrap();
+        assert_eq!((shot.width, shot.height), (320, 240));
+        assert!(s.finish_screenshot(receipt));
+    }
+}
+
+#[test]
+fn a_private_target_or_stale_pixel_never_opens_color_review() {
+    let mut f = place();
+    let s = &mut f.session;
+    s.configure_scene(
+        GraphicsConfig {
+            private_apps: vec!["Left".into()],
+            ..Default::default()
+        },
+        None,
+    )
+    .unwrap();
+    assert!(s.begin_color_pick());
+    s.present_workspaces().unwrap();
+    click(s);
+    present_sample(s);
+    s.present_workspaces().unwrap();
+    press(s, ENTER);
+    assert_eq!(s.poll_pick(), Poll::Pending);
+    s.input(TestInput::Motion(240., 120., 4));
+    s.present_workspaces().unwrap();
+    s.input(TestInput::Motion(241., 120., 5));
+    click(s);
+    present_sample(s);
+    s.present_workspaces().unwrap();
+    press(s, ENTER);
+    assert_eq!(s.poll_pick(), Poll::Pending);
+    click(s);
+    s.state.paint_cast();
+    s.present_workspaces().unwrap();
+    assert!(s.request_lock());
+    s.state.paint_cast();
+    assert_eq!(s.poll_pick(), Poll::Ready(None));
+    assert!(s.take_screenshot().is_none());
 }
 
 #[test]
@@ -48,7 +183,7 @@ fn only_a_fresh_enter_on_the_visible_selection_returns_the_clicked_owner() {
     );
     press(s, ENTER);
     press(s, 46);
-    assert_eq!(s.poll_window_pick(), Poll::Pending);
+    assert_eq!(s.poll_pick(), Poll::Pending);
     click(s);
     assert_eq!(s.feedback(), Feedback::Pending);
     s.input(TestInput::Key(ENTER, true, 4));
@@ -61,10 +196,10 @@ fn only_a_fresh_enter_on_the_visible_selection_returns_the_clicked_owner() {
         "Window selected. Enter shares its ID. Escape cancels."
     );
     s.input(TestInput::Key(ENTER, false, 5));
-    assert_eq!(s.poll_window_pick(), Poll::Pending);
+    assert_eq!(s.poll_pick(), Poll::Pending);
     press(s, ENTER);
-    assert_eq!(s.poll_window_pick(), Poll::Ready(Some(target)));
-    assert_eq!(s.poll_window_pick(), Poll::Ready(None));
+    assert_eq!(s.poll_pick(), Poll::Ready(Some(Picked::Window(target))));
+    assert_eq!(s.poll_pick(), Poll::Ready(None));
     assert!(!s.begin_window_pick(), "old prompt is still displayed");
     s.present_workspaces().unwrap();
     assert_eq!(s.workspace_keyboard(), focus);
@@ -85,7 +220,7 @@ fn private_window_and_out_and_back_drag_never_arm_a_selection() {
     .unwrap();
     consent(s);
     press(s, ENTER);
-    assert_eq!(s.poll_window_pick(), Poll::Pending);
+    assert_eq!(s.poll_pick(), Poll::Pending);
     s.input(TestInput::Motion(240., 120., 4));
     s.present_workspaces().unwrap();
     s.input(TestInput::Button(LEFT, true, 5));
@@ -94,12 +229,12 @@ fn private_window_and_out_and_back_drag_never_arm_a_selection() {
     s.input(TestInput::Button(LEFT, false, 8));
     s.present_workspaces().unwrap();
     press(s, ENTER);
-    assert_eq!(s.poll_window_pick(), Poll::Pending);
+    assert_eq!(s.poll_pick(), Poll::Pending);
     click(s);
     s.present_workspaces().unwrap();
     press(s, ENTER);
     let target = s.state.focused_target().unwrap();
-    assert_eq!(s.poll_window_pick(), Poll::Ready(Some(target)));
+    assert_eq!(s.poll_pick(), Poll::Ready(Some(Picked::Window(target))));
     assert!(s.take_screenshot().is_none());
 }
 
@@ -122,13 +257,9 @@ fn a_late_boundary_in_the_same_dispatch_still_revokes_consent() {
             }),
             3 => s.input(TestInput::RemoveOutput(HEAD)),
             4 => assert!(s.request_lock()),
-            _ => s.cancel_window_pick(),
+            _ => s.cancel_pick(),
         }
-        assert_eq!(
-            s.poll_window_pick(),
-            Poll::Ready(None),
-            "boundary {boundary}"
-        );
+        assert_eq!(s.poll_pick(), Poll::Ready(None), "boundary {boundary}");
         assert!(s.take_screenshot().is_none());
     }
 }
@@ -138,6 +269,7 @@ fn a_small_head_or_busy_seat_never_swaps_in_an_invisible_prompt() {
     let mut tiny = two_tiles();
     tiny.session.input(TestInput::Motion(24., 40., 1));
     assert!(!tiny.session.begin_window_pick());
+    assert!(!tiny.session.begin_color_pick());
     tiny.session.input(TestInput::Button(LEFT, true, 2));
     assert_eq!(
         tiny.session.state.grab_owner(),
@@ -151,7 +283,7 @@ fn a_small_head_or_busy_seat_never_swaps_in_an_invisible_prompt() {
     s.input(TestInput::Button(LEFT, false, 3));
     shortcut(s, Action::Screenshot);
     assert!(!s.begin_window_pick());
-    s.cancel_window_pick();
+    s.cancel_pick();
     s.present_workspaces().unwrap();
     let Feedback::Say(notice) = s.feedback() else {
         panic!("dismissed screenshot");

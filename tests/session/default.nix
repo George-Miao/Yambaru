@@ -127,6 +127,7 @@ let
     include = [ "base.toml" ];
     desktop.ipc_reload = false;
     desktop.ipc_pick = false;
+    desktop.ipc_pick_color = false;
   };
   profile = file {
     include = [ "base.toml" ];
@@ -290,6 +291,7 @@ let
   readerProfile = file {
     desktop.screen_reader = true;
     desktop.ipc_pick = true;
+    desktop.ipc_pick_color = true;
   };
   stopBinding = overrides: {
     keyboard.bindings = [
@@ -1161,6 +1163,7 @@ in
     assert rejected { desktop.ipc_reload = "true"; };
     assert rejected { desktop.ipc_reload = 1; };
     assert rejected { desktop.ipc_pick = "true"; };
+    assert rejected { desktop.ipc_pick_color = 1; };
     assert rejected { desktop.xwayland = "true"; };
     assert rejected { desktop.screen_reader = "true"; };
     assert rejected { desktop.screencast = "true"; };
@@ -1487,6 +1490,8 @@ in
       assert no_reload["include"] == ["base.toml"] and no_reload["desktop"]["ipc_reload"] is False
       assert "ipc_pick" not in profile["desktop"]
       assert no_reload["desktop"]["ipc_pick"] is False
+      assert "ipc_pick_color" not in profile["desktop"]
+      assert no_reload["desktop"]["ipc_pick_color"] is False
       assert "shell" not in profile["desktop"]
       assert "clipboard_manager" not in profile["desktop"]
       assert "xwayland" not in profile["desktop"]
@@ -1530,6 +1535,7 @@ in
       assert tomllib.loads(Path("${x11Profile}").read_text())["desktop"]["xwayland"] is True
       reader = tomllib.loads(Path("${readerProfile}").read_text())["desktop"]
       assert reader["screen_reader"] is True and reader["ipc_pick"] is True
+      assert reader["ipc_pick_color"] is True
       panels = tomllib.loads(Path("${shellProfile}").read_text())["desktop"]
       assert panels["shell"] == [["waybar", "-c", f"panel {i}", ""] for i in range(8)]
       assert panels["autostart"] == [["foot"]] * 32

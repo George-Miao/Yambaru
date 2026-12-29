@@ -13,12 +13,12 @@ use crate::Failure;
 
 /// The registration and its single outstanding call are mutually exclusive.
 #[derive(Debug)]
-pub(super) struct Worker<T>(RefCell<State<T>>);
+pub(super) struct Worker<T, K = ()>(RefCell<State<T, K>>);
 
 #[derive(Debug)]
-enum State<T> {
+enum State<T, K> {
     Disabled,
-    Idle(oneshot::Sender<Call<T>>),
+    Idle(oneshot::Sender<Call<T, K>>),
     Active(Weak<Completion<T>>),
 }
 
@@ -42,7 +42,7 @@ impl<T> Completion<T> {
     }
 }
 
-impl<T> Worker<T> {
+impl<T, K> Worker<T, K> {
     pub(super) fn new() -> Self {
         Self(RefCell::new(State::Disabled))
     }
@@ -55,7 +55,7 @@ impl<T> Worker<T> {
         }
     }
 
-    pub(super) async fn next(&self) -> Call<T> {
+    pub(super) async fn next(&self) -> Call<T, K> {
         let (tx, rx) = oneshot::channel();
         {
             let mut state = self.0.borrow_mut();
@@ -70,7 +70,12 @@ impl<T> Worker<T> {
         rx.await.expect("the session retains the idle registration")
     }
 
-    pub(super) fn start(&self, peer: UnixStream, deadline: Instant) -> Result<Receipt<T>, Failure> {
+    pub(super) fn start(
+        &self,
+        peer: UnixStream,
+        deadline: Instant,
+        kind: K,
+    ) -> Result<Receipt<T>, Failure> {
         let mut state = self.0.borrow_mut();
         match &*state {
             State::Disabled => return Err(Failure::Unavailable),
@@ -92,19 +97,24 @@ impl<T> Worker<T> {
             deadline,
             done: Rc::downgrade(&done),
         };
-        idle.send(Call { deadline, done })
-            .map_err(|_| Failure::Busy)?;
+        idle.send(Call {
+            kind,
+            deadline,
+            done,
+        })
+        .map_err(|_| Failure::Busy)?;
         Ok(receipt)
     }
 }
 
 #[derive(Debug)]
-pub(super) struct Call<T> {
+pub(super) struct Call<T, K = ()> {
+    pub(super) kind: K,
     pub(super) deadline: Instant,
     done: Rc<Completion<T>>,
 }
 
-impl<T> Call<T> {
+impl<T, K> Call<T, K> {
     pub(super) fn pending(&self) -> bool {
         self.done.open.borrow().as_ref().is_some_and(|connection| {
             !connection.reply.is_canceled()

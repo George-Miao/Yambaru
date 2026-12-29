@@ -30,12 +30,42 @@ pub(super) struct Picker {
     pub(super) expires: Instant,
 }
 
+/// A one-shot desktop selection. The target of a color sample is evidence
+/// for the publisher, not part of the public color reply.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Picked {
+    Window(Target),
+    Color { target: Target, rgb: [u8; 3] },
+}
+
 enum Task {
     Screenshot,
     Window,
-    // This is the exact outline the user clicked, including the lifetime,
-    // not a request to look up whatever is under the pointer on Enter.
-    Share { selection: Mark, submitted: bool },
+    Color,
+    // Bind the whole transaction to the clicked lifetime and geometry.
+    // The preview and final reply carry one immutable sample, never a
+    // second read of a window that could have changed after the preview.
+    Reading(Mark),
+    Review(Mark),
+    Submitted(Mark),
+}
+
+impl Task {
+    fn prompt(&self) -> Prompt {
+        match self {
+            Self::Screenshot => Prompt::Screenshot,
+            Self::Window => Prompt::PickWindow,
+            Self::Color => Prompt::PickColor,
+            Self::Reading(mark) | Self::Review(mark) | Self::Submitted(mark) => mark.prompt,
+        }
+    }
+
+    fn selection(&self) -> Option<&Mark> {
+        match self {
+            Self::Reading(mark) | Self::Review(mark) | Self::Submitted(mark) => Some(mark),
+            Self::Screenshot | Self::Window | Self::Color => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -43,6 +73,18 @@ pub(in crate::session) enum Prompt {
     Screenshot,
     PickWindow,
     ShareWindow,
+    PickColor,
+    ReadingColor,
+    ShareColor([u8; 3]),
+}
+
+impl Prompt {
+    fn color(self) -> bool {
+        matches!(
+            self,
+            Self::PickColor | Self::ReadingColor | Self::ShareColor(_)
+        )
+    }
 }
 
 struct Drag {
@@ -135,14 +177,6 @@ impl Picker {
             .unwrap_or(self.fallback)
     }
 
-    fn prompt(&self) -> Prompt {
-        match self.task {
-            Task::Screenshot => Prompt::Screenshot,
-            Task::Window => Prompt::PickWindow,
-            Task::Share { .. } => Prompt::ShareWindow,
-        }
-    }
-
     fn current(&self, state: &State) -> bool {
         if Instant::now() >= self.expires
             || !state.portal_ready()
@@ -155,9 +189,13 @@ impl Picker {
             return true;
         }
         !state.layer_focused()
-            && state.picker_source(self.output(state)).is_some_and(|source| {
-                !matches!(self.task, Task::Share { selection, .. } if self.mark(state, &source) != selection)
-            })
+            && state
+                .picker_source(self.output(state), &self.task)
+                .is_some_and(|source| {
+                    self.task
+                        .selection()
+                        .is_none_or(|selection| self.mark(state, &source) == *selection)
+                })
     }
 
     fn mark(&self, state: &State, source: &Source) -> Mark {
@@ -166,7 +204,7 @@ impl Picker {
             area: Pixels::from_size(source.mode.size),
             cursor: self.cursor,
             choice: Choice::Output,
-            prompt: self.prompt(),
+            prompt: self.task.prompt(),
         };
         let point = source.pointer(state);
         if let Some(drag) = &self.drag
@@ -188,7 +226,16 @@ impl Picker {
                 .is_none_or(|drag| drag.click == Some(window))
             && let Some(area) = source.window_area(state, window)
         {
-            mark.area = area;
+            mark.area = if mark.prompt.color() {
+                // Use the crosshair's upright physical hotspot, including
+                // fractional rounding and clamping at the output edges.
+                if !area.contains(point) {
+                    return mark;
+                }
+                Pixels::new(point, (1, 1).into())
+            } else {
+                area
+            };
             mark.choice = Choice::Window(window);
         }
         mark
@@ -202,8 +249,11 @@ impl Picker {
         let shown = state.workspaces.as_ref()?.pick_mark(output)?;
         if shown.revision != self.revision
             || shown.cursor != self.cursor
-            || shown.prompt != self.prompt()
-            || matches!(self.task, Task::Share { selection, .. } if selection != shown)
+            || shown.prompt != self.task.prompt()
+            || self
+                .task
+                .selection()
+                .is_some_and(|selection| *selection != shown)
         {
             return None;
         }
@@ -226,10 +276,18 @@ impl State {
         Some((output, mark.prompt))
     }
 
-    fn picker_source(&self, output: OutputId) -> Option<Source> {
+    fn picker_source(&self, output: OutputId, task: &Task) -> Option<Source> {
         let source = self.capture_source(output)?;
+        if matches!(task, Task::Screenshot) {
+            return Some(source);
+        }
         self.workspaces.as_ref()?.capture_page(source.frame.head)?;
-        self.window_prompt_fits(&source.output).then_some(source)
+        let fits = if task.prompt().color() {
+            self.color_prompt_fits(&source.output)
+        } else {
+            self.window_prompt_fits(&source.output)
+        };
+        fits.then_some(source)
     }
 
     pub(in crate::session) fn start_picker(&mut self, fallback: OutputId) {
@@ -246,11 +304,7 @@ impl State {
             return false;
         }
         let output = self.pointer_output().unwrap_or(fallback);
-        let source = match task {
-            Task::Screenshot => self.capture_source(output),
-            _ => self.picker_source(output),
-        };
-        if source.is_none() {
+        if self.picker_source(output, &task).is_none() {
             return false;
         }
         self.cast.revision += 1;
@@ -275,18 +329,19 @@ impl State {
         if self.workspaces.as_ref()?.heads.get(&head)?.0 != output {
             return None;
         }
-        let source = match picker.task {
-            Task::Screenshot => self.capture_source(output)?,
-            _ => self.picker_source(output)?,
-        };
+        let source = self.picker_source(output, &picker.task)?;
         let mark = picker.mark(self, &source);
-        if matches!(picker.task, Task::Share { selection, .. } if mark != selection) {
+        if picker
+            .task
+            .selection()
+            .is_some_and(|selection| mark != *selection)
+        {
             return None;
         }
         Some(mark)
     }
 
-    pub(in crate::session) fn cancel_window_pick(&mut self) {
+    pub(in crate::session) fn cancel_pick(&mut self) {
         if self
             .cast
             .picker
@@ -298,7 +353,10 @@ impl State {
     }
 
     pub(in crate::session) fn cancel_picker(&mut self) {
-        if self.cast.picker.take().is_some() {
+        if let Some(picker) = self.cast.picker.take() {
+            if matches!(picker.task, Task::Reading(_)) {
+                self.cancel_sample();
+            }
             self.dirty = true;
             self.refocus();
         }
@@ -314,11 +372,8 @@ impl State {
                 self.cast.picker.as_mut().unwrap().cursor = !picker.cursor;
                 self.dirty = true;
             }
-            (ENTER, Task::Share { .. }) if picker.shown(self).is_some() => {
-                if let Task::Share { submitted, .. } = &mut self.cast.picker.as_mut().unwrap().task
-                {
-                    *submitted = true;
-                }
+            (ENTER, Task::Review(mark)) if picker.shown(self).is_some() => {
+                self.cast.picker.as_mut().unwrap().task = Task::Submitted(*mark);
             }
             (ENTER, Task::Screenshot) if picker.drag.is_none() => {
                 if let Some((output, _, shown)) = picker.confirmed(self) {
@@ -345,7 +400,7 @@ impl State {
         } else if code == LEFT
             && self.pointer_inside
             && let Some(picker) = &self.cast.picker
-            && !matches!(picker.task, Task::Share { .. })
+            && picker.task.selection().is_none()
             && let Some((output, source, shown)) = picker.confirmed(self)
             && (matches!(picker.task, Task::Screenshot) || shown == picker.mark(self, &source))
         {
@@ -366,7 +421,7 @@ impl State {
         let Some(picker) = &self.cast.picker else {
             return;
         };
-        if matches!(picker.task, Task::Share { .. }) && !picker.current(self) {
+        if picker.task.selection().is_some() && !picker.current(self) {
             self.cancel_picker();
             return;
         }
@@ -390,6 +445,18 @@ impl State {
         }
     }
 
+    // Only a current, one-shot sample ticket can reach this callback. A
+    // subsequent display flip must still publish this exact review mark.
+    pub(super) fn sampled_color(&mut self, rgb: [u8; 3]) {
+        let picker = self.cast.picker.as_mut().expect("active color picker");
+        let Task::Reading(mut mark) = picker.task else {
+            unreachable!()
+        };
+        mark.prompt = Prompt::ShareColor(rgb);
+        picker.task = Task::Review(mark);
+        self.dirty = true;
+    }
+
     pub(in crate::session) fn picker_release(&mut self, code: u32, cancelled: bool) {
         let Some(picker) = self.cast.picker.as_ref() else {
             return;
@@ -405,23 +472,26 @@ impl State {
             self.cancel_picker();
             return;
         }
-        if matches!(picker.task, Task::Window) {
-            let selection = picker.confirmed(self).and_then(|(_, source, shown)| {
+        if matches!(picker.task, Task::Window | Task::Color) {
+            let selection = picker.confirmed(self).and_then(|(output, source, shown)| {
                 (matches!(shown.choice, Choice::Window(_)) && shown == picker.mark(self, &source))
-                    .then_some(Mark {
-                        prompt: Prompt::ShareWindow,
-                        ..shown
-                    })
+                    .then_some((output, shown))
             });
             let picker = self.cast.picker.as_mut().unwrap();
             picker.drag = None;
-            if let Some(selection) = selection {
-                picker.task = Task::Share {
-                    selection,
-                    submitted: false,
-                };
-            }
             self.dirty = true;
+            if let Some((output, mut mark)) = selection {
+                if matches!(picker.task, Task::Color) {
+                    mark.prompt = Prompt::ReadingColor;
+                    picker.task = Task::Reading(mark);
+                    if !self.start_sample(output, mark.area.loc) {
+                        self.cancel_picker();
+                    }
+                } else {
+                    mark.prompt = Prompt::ShareWindow;
+                    picker.task = Task::Review(mark);
+                }
+            }
             return;
         }
         let choice = picker.confirmed(self).and_then(|(output, source, shown)| {
@@ -444,6 +514,16 @@ impl Session {
     /// Reserve input for a desktop request. The caller retains the IPC lease
     /// and must withdraw the prompt if the peer goes away.
     pub fn begin_window_pick(&mut self) -> bool {
+        self.begin_pick(Task::Window)
+    }
+
+    /// Same exclusive input lease as a window pick. The selected sRGB
+    /// pixel needs a successful readback and a separate preview flip.
+    pub fn begin_color_pick(&mut self) -> bool {
+        self.begin_pick(Task::Color)
+    }
+
+    fn begin_pick(&mut self, task: Task) -> bool {
         if !self.portal_ready() || !self.state.desktop_keys_open() || self.state.layer_focused() {
             return false;
         }
@@ -454,41 +534,38 @@ impl Session {
         else {
             return false;
         };
-        self.state.open_picker(output, Task::Window)
+        self.state.open_picker(output, task)
     }
 
     /// Settle after the whole dispatch, so a lock, unplug or later press in
     /// the same input batch can still withdraw a confirmed selection.
-    pub fn poll_window_pick(&mut self) -> Poll<Option<Target>> {
+    pub fn poll_pick(&mut self) -> Poll<Option<Picked>> {
         self.sync_picker();
         let Some(picker) = &self.state.cast.picker else {
             return Poll::Ready(None);
         };
-        let target = match picker.task {
+        let mark = match picker.task {
             Task::Screenshot => return Poll::Ready(None),
-            Task::Window
-            | Task::Share {
-                submitted: false, ..
-            } => return Poll::Pending,
-            Task::Share {
-                selection,
-                submitted: true,
-            } => {
-                let Choice::Window(window) = selection.choice else {
-                    unreachable!()
-                };
-                window.target()
-            }
+            Task::Submitted(mark) => mark,
+            _ => return Poll::Pending,
         };
+        let Choice::Window(window) = mark.choice else {
+            unreachable!()
+        };
+        let target = window.target();
         let current =
             picker.shown(&self.state).is_some() && self.displayed_role(target) == Some(Role::Owner);
         self.state.cancel_picker();
-        Poll::Ready(current.then_some(target))
+        Poll::Ready(current.then(|| match mark.prompt {
+            Prompt::ShareWindow => Picked::Window(target),
+            Prompt::ShareColor(rgb) => Picked::Color { target, rgb },
+            _ => unreachable!(),
+        }))
     }
 
     /// Never dismiss a screenshot opened by the user after an IPC pick ended.
-    pub fn cancel_window_pick(&mut self) {
-        self.state.cancel_window_pick();
+    pub fn cancel_pick(&mut self) {
+        self.state.cancel_pick();
     }
 
     pub(super) fn sync_picker(&mut self) {

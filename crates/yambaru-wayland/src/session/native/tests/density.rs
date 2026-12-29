@@ -63,6 +63,10 @@ fn scaled() -> Fixture {
 }
 
 fn panel(rotation: u16) -> Fixture {
+    panel_with_size(rotation, (95, 63))
+}
+
+fn panel_with_size(rotation: u16, size: (i32, i32)) -> Fixture {
     Fixture::with_session(|listener| {
         let mut session = Session::create(listener, "seat0", || {}).unwrap();
         session.state.enable_desktop().unwrap();
@@ -80,7 +84,7 @@ fn panel(rotation: u16) -> Fixture {
             );
         }
         session.configure_graphics(config).unwrap();
-        connect(&mut session, HEAD, "Panel", (95, 63));
+        connect(&mut session, HEAD, "Panel", size);
         session
     })
 }
@@ -287,6 +291,73 @@ impl Dispatch<wp_fractional_scale_v1::WpFractionalScaleV1, ()> for Client {
             client.preferred = Some(scale);
         }
     }
+}
+
+#[test]
+fn color_uses_the_upright_rounded_hotspot_not_the_scanout_address() {
+    use std::task::Poll;
+
+    use crate::Picked;
+
+    let mut f = panel_with_size(90, (640, 480));
+    let mut file = tempfile::tempfile().unwrap();
+    let mut gradient = [0; 16384];
+    for (n, pixel) in gradient.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        *pixel = [3 * (n % 64) as u8, 3 * (n / 64) as u8, 220, 255];
+    }
+    file.write_all(&gradient).unwrap();
+    f.client.attach_buffer(&f.queue.handle(), &f.surface, &file);
+    f.dispatch();
+    let s = &mut f.session;
+    s.state.update_workspaces().unwrap();
+    s.present_workspaces().unwrap();
+    s.state.enter_scanout();
+    s.install_keyboard(Profile::desktop().prepare().unwrap());
+    s.input(TestInput::Motion(155., 209., 1));
+    for (i, code) in [125, 42, 25, 25, 42, 125].into_iter().enumerate() {
+        s.input(TestInput::Key(code, i < 3, i as u32 + 2));
+    }
+    s.state.paint_cast();
+    s.present_workspaces().unwrap();
+    s.state.paint_cast();
+    let (receipt, shot) = s.take_screenshot().unwrap();
+    assert!(s.finish_screenshot(receipt));
+    assert_eq!((shot.width, shot.height), (480, 640));
+    // A scaled SHM texel can cover a run of physical pixels. Aim half a
+    // pixel before a real color change on both axes, so truncation cannot
+    // accidentally agree with rounding on this particular layout.
+    let pixels = shot.bgra.as_chunks::<4>().0;
+    let index = (481..pixels.len())
+        .find(|&i| {
+            pixels[i][2] == 220
+                && pixels[i - 1][2] == 220
+                && pixels[i - 480][2] == 220
+                && pixels[i][0] != pixels[i - 1][0]
+                && pixels[i][1] != pixels[i - 480][1]
+        })
+        .expect("gradient has interior edges in both directions");
+    let [b, g, r, _] = pixels[index];
+    let x = ((index % 480) as f64 - 0.5) / 1.5;
+    let y = ((index / 480) as f64 - 0.5) / 1.5;
+    s.input(TestInput::Motion(x, y, 8));
+    let target = s.state.workspace_target_at((x, y).into()).unwrap();
+    assert!(s.begin_color_pick());
+    s.present_workspaces().unwrap();
+    s.input(TestInput::Button(0x110, true, 8));
+    s.input(TestInput::Button(0x110, false, 9));
+    s.state.paint_cast();
+    s.present_workspaces().unwrap();
+    s.state.paint_cast();
+    s.present_workspaces().unwrap();
+    s.input(TestInput::Key(28, true, 10));
+    s.input(TestInput::Key(28, false, 11));
+    assert_eq!(
+        s.poll_pick(),
+        Poll::Ready(Some(Picked::Color {
+            target,
+            rgb: [r, g, b]
+        }))
+    );
 }
 
 #[test]

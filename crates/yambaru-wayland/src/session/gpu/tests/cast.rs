@@ -3,6 +3,7 @@ use std::time::Duration;
 
 use compio::time::timeout_at;
 use yambaru_color::Kind;
+use yambaru_core::control::Target;
 use yambaru_core::geometry::{Point, Rect, Size};
 use yambaru_kms::SignalPolicy;
 
@@ -11,6 +12,7 @@ use crate::session::cast::tests::Portal;
 use crate::session::native::slot::Slot;
 use crate::{GraphicsConfig, OutputConfig, OutputRotation};
 
+mod sample;
 mod window;
 
 const BLACK: [u8; 4] = [0, 0, 0, 255];
@@ -315,6 +317,16 @@ fn cast_masks_the_confirmed_application_before_resolve_and_honors_cursor_opt_out
     });
 }
 
+fn click(session: &mut Session, time: u32) {
+    session.input(TestInput::Button(0x110, true, time));
+    session.input(TestInput::Button(0x110, false, time + 1));
+}
+
+fn enter(session: &mut Session, time: u32) {
+    session.input(TestInput::Key(28, true, time));
+    session.input(TestInput::Key(28, false, time + 1));
+}
+
 async fn screenshot(session: &mut Session, modifier: u32) -> (crate::Screenshot, crate::Export) {
     for (index, code) in [125, modifier, 25, 25, modifier, 125]
         .into_iter()
@@ -450,9 +462,7 @@ fn desktop_screenshot_masks_private_pixels_and_excludes_the_cursor() {
     });
 }
 
-#[test]
-#[ignore = "requires isolated Lavapipe"]
-fn window_screenshot_redacts_the_backdrop_before_blending() {
+fn translucent(test: impl AsyncFnOnce(&mut Session, Target)) {
     workspace::render_desktop(async |session| {
         session.install_keyboard(crate::keyboard::Profile::desktop().prepare().unwrap());
         session
@@ -474,10 +484,16 @@ fn window_screenshot_redacts_the_backdrop_before_blending() {
         workspace::settle(session).await;
         let mut base = tempfile::tempfile().unwrap();
         base.write_all(&[238; 16384]).unwrap();
-        let _under = attach(session, &base);
+        let (conn, _queue, under, surface) = attach(session, &base);
+        under.toplevel.as_ref().unwrap().set_app_id("Vault".into());
+        surface.commit();
+        conn.flush().unwrap();
         workspace::settle(session).await;
         let mut top = tempfile::tempfile().unwrap();
-        top.write_all(&[96; 16384]).unwrap();
+        // A single asymmetric pixel at (155, 242) on the output.
+        let mut pixels = [96; 16384];
+        pixels.as_chunks_mut::<4>().0[34 * 64 + 27] = [24, 128, 232, 255];
+        top.write_all(&pixels).unwrap();
         let _over = attach(session, &top);
         workspace::settle(session).await;
         let selected = session.state.focused_target().unwrap();
@@ -493,6 +509,14 @@ fn window_screenshot_redacts_the_backdrop_before_blending() {
             )
             .unwrap();
         workspace::settle(session).await;
+        test(session, selected).await;
+    });
+}
+
+#[test]
+#[ignore = "requires isolated Lavapipe"]
+fn window_screenshot_redacts_the_backdrop_before_blending() {
+    translucent(async |session, _| {
         let (all, display) = screenshot(session, 42).await;
         assert!(session.finish_screenshot(all));
         let (only, window) = screenshot(session, 29).await;

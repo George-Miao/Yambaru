@@ -14,7 +14,7 @@ use rustix::net::{Shutdown, shutdown};
 use super::{Handle, Worker};
 use crate::desktop::{Key, Snapshot, State};
 use crate::native::Report;
-use crate::{Failure, Outcome, Reply};
+use crate::{Failure, Outcome, PickKind, Reply};
 
 #[derive(Debug)]
 pub(super) struct Feed {
@@ -24,7 +24,7 @@ pub(super) struct Feed {
     native: Delivery,
     placement: Delivery,
     pub(super) receipts: Delivery,
-    pub(super) picker: Worker<(Outcome, Lease)>,
+    pub(super) picker: Worker<(Outcome, Lease), PickKind>,
     pub(super) picks: Delivery,
 }
 
@@ -298,7 +298,7 @@ impl Handle {
         Outcome::Error { error }
     }
 
-    /// Invalidate unredacted native samples and window picks on each
+    /// Invalidate unredacted native samples and interactive picks on each
     /// protection transition, before polling IPC again. This is independent
     /// of desktop publication:
     /// the desktop can already be empty, or protection may have ended again.
@@ -340,7 +340,7 @@ impl Handle {
                 )
             }
             (Outcome::Locked { .. }, _) => (&feed.receipts.writes, None),
-            (Outcome::PickedWindow { .. }, _) => (&feed.picks.writes, None),
+            (outcome, _) if outcome.is_pick() => (&feed.picks.writes, None),
             _ => return write.await,
         };
         let mut write = pin!(write);

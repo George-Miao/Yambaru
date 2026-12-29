@@ -195,10 +195,8 @@ impl Server {
                         request_id: request.id,
                     };
                     let response = inbox.request(request, source, Some(&stream));
-                    if matches!(
-                        request.command,
-                        Command::Lock | Command::Reload | Command::PickWindow
-                    ) {
+                    let pick = request.command.pick_kind().is_some();
+                    if pick || matches!(request.command, Command::Lock | Command::Reload) {
                         // Each owns its connection. A disconnect withdraws a
                         // reload or pick, but never reverses an admitted lock.
                         let mut reader = &stream;
@@ -209,7 +207,7 @@ impl Server {
                             return Ok(());
                         };
                         let write = self.write_answer(&stream, request.id, answer);
-                        if request.command == Command::PickWindow {
+                        if pick {
                             return match select(closed, pin!(write)).await {
                                 Either::Left(_) => Ok(()),
                                 Either::Right((result, _)) => result,
@@ -302,7 +300,7 @@ impl Server {
                 .write(stream, &Reply::error(id, Failure::Cancelled))
                 .await;
         };
-        let pick = matches!(reply.result, Outcome::PickedWindow { .. });
+        let pick = reply.result.is_pick();
         let mut write = pin!(
             self.handle
                 .while_visible(stream, &reply, send(stream, &reply))

@@ -2,6 +2,7 @@
 
 from configparser import ConfigParser
 from contextlib import contextmanager, redirect_stdout
+import json
 import os
 from pathlib import Path
 import resource
@@ -12,11 +13,11 @@ from time import monotonic
 
 from evdev import ecodes as e
 
-from desktop import KEYS, chord, empty_tail, idle_head, inventory
+from desktop import KEYS, capture, chord, empty_tail, idle_head, inventory
 from lock import press, wait_for
 from login import CONFIG, INSTALLED, check_environment, launch, request_reload
-from native import devices, key
-from navigation import identity, receipt
+from native import aim, devices, idle, key
+from navigation import center_y, identity, receipt
 from pad import open_pad
 from session import (
     LOG, RUNTIME, clients, diagnostic, pilot, presented, seat, single_head, snapshot, start, vkms_port,
@@ -64,8 +65,13 @@ symbol = "F6"
 action = "toggle-maximized"
 label = "Indigo tile"
 
+# Blend the black client buffers with the desktop so raw SHM bytes cannot pass.
+[scene.window]
+opacity = 128
+
 [desktop]
 ipc_reload = true
+ipc_pick_color = true
 '''
     PROFILE.parent.mkdir(parents=True)
     PROFILE.write_text(settings + "screen_reader = true\n")
@@ -226,7 +232,106 @@ def overview(keyboard, pair, expect, head, window, tail):
     return home
 
 
-def main(keyboard):
+def reference_pixel(keyboard, head, pointer):
+    from PIL import Image
+
+    # The guest has a single upright output at the origin. The direct
+    # screenshot shortcut excludes the cursor and checks the private PNG.
+    point = tuple(int(v * head["scale"] + 0.5) for v in pointer)
+    path, _ = capture(keyboard, e.KEY_LEFTSHIFT, (head["width"], head["height"]))
+    try:
+        with Image.open(path) as image:
+            rgb = list(image.getpixel(point)[:3])
+    finally:
+        path.unlink()
+    assert rgb[0] != rgb[2]
+    return rgb
+
+
+def color_picker(keyboard, mouse, pair, expect, head, epoch, window):
+    center_y(mouse)
+    before = aim(mouse)
+    frame(pair)
+    files = set(RUNTIME.iterdir())
+    rgb = reference_pixel(keyboard, head, before["pointer"])
+    idle(seat(lambda s: not s["keys_down"]))
+    pair.sync()
+    pair.events.clear()
+
+    def check(status, data, **fields):
+        assert status == (1 if "error" in fields else 0)
+        assert data.endswith(b"\n") and data.count(b"\n") == 1
+        try:
+            reply = json.loads(data)
+        except ValueError:
+            raise AssertionError("invalid picker reply") from None
+        assert reply == {"version": 1, "id": 1, **fields}
+        assert type(reply["version"]) is type(reply["id"]) is int
+        if "rgb" in fields:
+            assert type(reply["epoch"]) is int and all(type(c) is int for c in reply["rgb"])
+
+    disabled = run(["yam", "pick-window"], capture_output=True, timeout=3, **pilot())
+    check(disabled.returncode, disabled.stdout, type="error", error="unavailable")
+
+    def choose(decision):
+        pair.wait("pointer_leave", client="A")
+        expect("Color picker. Click a pixel on a window. Escape cancels.")
+        if decision == e.KEY_ESC:
+            # Screenshot controls and a premature Enter cannot grant consent.
+            for code in (e.KEY_C, e.KEY_ENTER):
+                key(keyboard, code, True)
+                seat(lambda s: s["keys_down"] == 1)
+                key(keyboard, code, False)
+                idle(seat(lambda s: not s["keys_down"]))
+        key(mouse, e.BTN_LEFT, True)
+        held = seat(lambda s: s["buttons_down"] == 1)
+        assert not held["grabbed"] and held["focus"] == before["focus"]
+        key(mouse, e.BTN_LEFT, False)
+        # No speech during readback, and never the value itself. Only the
+        # announcement of the presented chip permits a fresh confirmation.
+        expect("Color selected. Enter shares the sRGB value. Escape cancels.")
+        shown = seat()
+        idle(shown)
+        assert shown["focus"] == before["focus"] and shown["pointer"] == before["pointer"]
+        assert set(RUNTIME.iterdir()) == files
+
+    for decision in (e.KEY_ESC, e.KEY_ENTER):
+        with Popen(["yam", "pick-color"], stdin=DEVNULL, stdout=PIPE, stderr=PIPE, **pilot()) as request:
+            try:
+                choose(decision)
+                assert not select([request.stdout, request.stderr], [], [], 0)[0]
+                key(keyboard, decision, True)
+                try:
+                    data, err = request.communicate(timeout=3)
+                finally:
+                    key(keyboard, decision, False)
+            finally:
+                if request.poll() is None:
+                    request.kill()
+        if decision == e.KEY_ESC:
+            check(request.returncode, data, type="error", error="cancelled")
+        else:
+            check(request.returncode, data, type="picked-color", epoch=epoch, space="srgb", rgb=rgb)
+            assert not err
+        pair.wait("pointer_enter", client="A")
+        expect(focused(window))
+        restored = seat(lambda s: not s["keys_down"])
+        idle(restored)
+        assert restored["focus"] == before["focus"] and restored["pointer"] == before["pointer"]
+        assert set(RUNTIME.iterdir()) == files
+
+    for down in (True, False):
+        key(keyboard, e.KEY_A, down)
+        pair.wait("key", client="B", key=e.KEY_A, pressed=down)
+    pair.sync()
+    assert not pair.all("button") and not pair.all("keyboard_leave")
+    assert not pair.all("keyboard_enter") and not pair.all("enter_key")
+    assert [(ev["client"], ev["key"], ev["pressed"]) for ev in pair.all("key")] == [
+        ("B", e.KEY_A, True), ("B", e.KEY_A, False),
+    ]
+
+
+def main(keyboard, mouse):
     wait_for((RUNTIME / "bus").is_socket)
     start(export=False)
     check_environment()
@@ -244,6 +349,7 @@ def main(keyboard):
             head = focus_and_switch(keyboard, pair, expect, head, first, second)
             head = dialogs(keyboard, pair, expect, head, second)
             head = overview(keyboard, pair, expect, head, second, tail["key"])
+            color_picker(keyboard, mouse, pair, expect, head, epoch, second)
     empty_tail(head)
     offset = LOG.stat().st_size
     chord(keyboard, e.KEY_LEFTSHIFT, e.KEY_Q)
@@ -256,9 +362,9 @@ if __name__ == "__main__":
     if len(args) == 2 and args[0] == "--login":
         login(args[1])
     elif not args and os.getuid() == os.geteuid() == 0:
-        with redirect_stdout(None), devices(keys=KEYS) as (keyboard, _), open_pad():
+        with redirect_stdout(None), devices(keys=KEYS) as (keyboard, mouse), open_pad():
             try:
-                main(keyboard)
+                main(keyboard, mouse)
             except (TimeoutError, AssertionError) as error:
                 # Shared client and snapshot helpers attach raw event records
                 # on failure. Keep the checkpoint traceback, never the record.
@@ -266,5 +372,6 @@ if __name__ == "__main__":
                     error.args = ("private guest checkpoint",)
                 raise
         print("accessibility: anonymous focus, workspace, overview, switcher and private dialogs")
+        print("accessibility: confirmed sRGB sample")
     else:
         raise SystemExit("invalid accessibility guest invocation")

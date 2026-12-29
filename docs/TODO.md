@@ -4,7 +4,7 @@ Use the [delivery map](#delivery-map) to find a stage. Each checklist has expand
 
 See [AGENTS.md](../AGENTS.md) for ownership and review, and the README for the [target demo](../README.md#target-demo), [runtime contracts](../README.md#architecture) and [test fixtures](../README.md#test-pipeline).
 
-**In progress: S08.3.** Add a separately enabled color picker that previews the exact sRGB sample before the user shares it. Gate B remains open for physical qualification.
+**In progress: S02.1.** Investigate the installed guest exiting on VT handoff after replug. S08.3 touch input follows. Gate B remains open for physical qualification.
 
 ## Delivery map
 
@@ -95,7 +95,7 @@ On the Framework Laptop 13 Pro, the packaged nested session on niri 26.04 displa
 
 **Native display and trackpad** | VM, Framework scanout and Framework desktop trials passed. Physical gestures pending. | Display, Session, Test infrastructure
 
-- [x] **S02.1** Acquire the seat and present SDR on VKMS and DRM. Handle suspend, unplug, zero outputs, resume and replug.
+- [ ] **S02.1** Acquire the seat and present SDR on VKMS and DRM. Handle suspend, unplug, zero outputs, resume and replug.
 - [x] **S02.2** Enable native three-finger drag per pad and route grabs, moves and serial-validated URI transfers through normal pointer input.
 - [x] **S02.3** Deliver the first fast drag frame, preserve tap and recontact semantics, reserve four fingers and balance buttons on interruption.
 - [x] **S02.4** Calibrate both axes from X resolution, filter pointing and dragging before clipping, and report calibration fallback.
@@ -119,6 +119,8 @@ On the Framework Laptop 13 Pro, the packaged nested session on niri 26.04 displa
 </details>
 
 `cargo xtask verify S02` ran the compositor as an unprivileged tty user on Linux 6.18.68 with VKMS at 1280x720, 60 Hz and scale 1. The guest observed 72 gain applications for 72 pad motions, seven balanced presses and releases, two text selections and one URI transfer. Removing the pad during another drag canceled it without a drop. Reload deferred changes during a grab. Output replug and VT resume presented fresh frames.
+
+**S02.1** Reopened: one installed `yambaru-session-vm` guest exited with permission denied between a replug and the inactive-seat observation on the next VT. The unchanged guest then passed. Establish which operation failed and exercise this transition under active rendering before closing the item.
 
 With motion pending, the patched library sent the press and movement in the same input frame that started a stock swipe. On fresh contact, libinput reset motion history and movement began on the next eligible sample. Tap-off and external-pad controls matched stock. The guest did not test a physical drop or four-finger navigation.
 
@@ -491,6 +493,8 @@ The picker waits for its prompt to appear and keeps input away from apps until t
 **S08.3** [Screen-reader feedback](../README.md#screen-reader-feedback) is opt-in. The installed AT-SPI listener received anonymous focus, workspace, switcher, overview, help and nested mode announcements in order. Typing and filtering stayed silent. Private process tests covered a stalled bridge, revoked startup and failed launches. Native and validated Vulkan tests covered lock, output loss, clipped and rejected frames, and stale selections. The module, login and locked VT checks also passed. This verifies AT-SPI delivery, not spoken output. The installed lock guest also saw the registered AT-SPI application disappear on manual and idle lock, remain absent through a locked VT round trip, locker replacement and output reconnection, and return after each unlock.
 
 **S08.3** [Window selection](../README.md#pick-a-window) requires `desktop.ipc_pick` at login. The installed `yam pick-window` guest exercised cancellation, competing requests and peer loss, then returned only the selected window and placement keys while a different client kept keyboard focus. No file was created. Scale 1 and 1.5 virtual heads showed the two prompts and the unavailable state. Pixman and validated Vulkan covered protected targets and unconfirmed or stale frames. IPC tests covered deadlines, disconnects and interrupted delivery. The optional login rejected enabling selection on reload. The existing named scratchpad launch timed out once before the picker test. A diagnostic guest and a fresh run of the unchanged complete desktop guest both passed. The cause is unconfirmed.
+
+**S08.3** [Color selection](../README.md#pick-a-color) has its own login permission. In the installed VKMS guest `yam pick-color` matched an independent sRGB PNG of translucent content. The reader announced the two prompts but not the color, and the guest checked cancellation, focus, event isolation and that no image remained. Login checks rejected both opt-ins on reload and tested each permission without the other. The software checks covered half-pixel rounding on a 1.5x rotated display and repaint after preview. Validated Vulkan checked the same private masking on SDR and virtual HDR, a refused preview flip and a late flip after revocation. The private chip and crosshair were inspected on virtual displays.
 
 ## S09
 

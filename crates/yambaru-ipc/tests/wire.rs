@@ -64,6 +64,8 @@ fn fragmented_and_invalid_frames_do_not_stall_other_connections_or_mutate_state(
             for body in [
                 b"{".as_slice(),
                 br#"{"version":1,"id":1,"command":"test-action","principal":"binding"}"#,
+                br#"{"version":1,"id":1,"command":"pick-color","x":0,"y":0}"#,
+                br#"{"version":1,"id":1,"command":"pick-color","rgb":[1,2,3]}"#,
                 br#"{"version":1,"id":1,"command":"test-action","id":2}"#,
                 br#"{"version":1,"id":1,"command":"test-action"} {}"#,
             ] {

@@ -14,7 +14,7 @@ use std::time::Instant;
 pub(super) use config::Source;
 use futures_lite::future::or;
 use yambaru::next;
-use yambaru_ipc::{Handle, Pick, Server};
+use yambaru_ipc::{Handle, Pick, PickKind, Server};
 use yambaru_wayland::keyboard::Request;
 use yambaru_wayland::{Session, WindowConfig};
 
@@ -222,6 +222,7 @@ pub(super) async fn run(
     }
     let ipc_reload = config.ipc_reload;
     let ipc_pick = config.ipc_pick;
+    let ipc_pick_color = config.ipc_pick_color;
     let screen_reader = config.screen_reader;
     let mut reader = screen_reader.then(launch::Reader::new).transpose()?;
     let speech = reader.as_ref().map(launch::Reader::handle);
@@ -296,6 +297,11 @@ pub(super) async fn run(
                     "changing desktop.ipc_pick requires restart",
                 ));
             }
+            if config.ipc_pick_color != ipc_pick_color {
+                return Err(io::Error::other(
+                    "changing desktop.ipc_pick_color requires restart",
+                ));
+            }
             if config.clipboard_manager != clipboard_manager {
                 return Err(io::Error::other(
                     "changing desktop.clipboard_manager requires restart",
@@ -367,7 +373,7 @@ pub(super) async fn run(
                         // transaction.
                         session.set_idle_lock(config.idle_lock)?;
                         session.set_lock_display_off(config.lock_display_off)?;
-                        session.cancel_window_pick();
+                        session.cancel_pick();
                         session.install_placement_rules(config.rules);
                         session.install_overview_corners(config.overview_corners);
                     }
@@ -419,13 +425,11 @@ pub(super) async fn run(
             // Publish first. A valid click can lose its placement, the user's
             // consent or the requesting socket in this same display batch.
             if picker.is_some()
-                && let Poll::Ready(result) = session.borrow_mut().poll_window_pick()
+                && let Poll::Ready(result) = session.borrow_mut().poll_pick()
             {
                 let pick = picker.take().unwrap();
-                if let Some(target) = result
-                    && pick.pending()
-                {
-                    report::picked(pick, target);
+                if let Some(selection) = result {
+                    report::picked(pick, selection);
                 }
                 redispatch.set(true);
             }
@@ -517,18 +521,26 @@ pub(super) async fn run(
                 Ok(None)
             };
             let selection = async {
-                if !(desktop && ipc_pick) {
+                if !desktop || !(ipc_pick || ipc_pick_color) {
                     return pending().await;
                 }
                 if let Some(active) = &mut picker {
                     active.cancelled().await;
-                    session.borrow_mut().cancel_window_pick();
+                    session.borrow_mut().cancel_pick();
                     picker = None;
                 } else {
                     let request = picks.as_mut().await;
                     picks.set(publisher.next_pick());
                     if request.pending() {
-                        if session.borrow_mut().begin_window_pick() {
+                        let opened = match request.kind() {
+                            PickKind::Window => {
+                                ipc_pick && session.borrow_mut().begin_window_pick()
+                            }
+                            PickKind::Color => {
+                                ipc_pick_color && session.borrow_mut().begin_color_pick()
+                            }
+                        };
+                        if opened {
                             picker = Some(request);
                         } else {
                             request.unavailable();

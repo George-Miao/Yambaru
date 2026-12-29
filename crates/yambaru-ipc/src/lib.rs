@@ -13,6 +13,8 @@ mod session;
 
 pub use client::Client;
 pub use endpoint::socket_path;
-pub use protocol::{Change, Command, Failure, Outcome, Reply, Request, Snapshot, Source, VERSION};
+pub use protocol::{
+    Change, Color, Command, Failure, Outcome, PickKind, Reply, Request, Snapshot, Source, VERSION,
+};
 pub use server::Server;
 pub use session::{Handle, Pick, Reload, Stats};

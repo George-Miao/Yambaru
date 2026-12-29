@@ -1,5 +1,5 @@
 //! One filtered monitor render at a time. A portal grant can write only to
-//! its own buffer; a local shortcut can send pixels only to the PNG encoder.
+//! its own buffer. Local stills go to the encoder or the private picker.
 
 mod display;
 mod feed;
@@ -29,6 +29,7 @@ use yambaru_core::control::Lifetime;
 
 pub(super) use self::display::Portal;
 pub(super) use self::paint::indicator;
+pub use self::picker::Picked;
 pub(super) use self::picker::{Choice, Mark, Prompt};
 use self::shm::Size;
 pub use self::shot::Screenshot;
@@ -117,7 +118,7 @@ struct Pending {
 #[derive(Debug)]
 enum Recipient {
     Portal(ObjectId),
-    Screenshot(Option<Lifetime>),
+    Local(Option<Lifetime>),
 }
 
 #[derive(Debug)]
@@ -142,12 +143,12 @@ impl Ticket {
     }
 
     pub(super) fn local(&self) -> bool {
-        matches!(self.recipient, Recipient::Screenshot(_))
+        matches!(self.recipient, Recipient::Local(_))
     }
 
     pub(super) fn includes(&self, window: Lifetime) -> bool {
         match self.recipient {
-            Recipient::Screenshot(Some(selected)) => selected == window,
+            Recipient::Local(Some(selected)) => selected == window,
             _ => true,
         }
     }
@@ -363,11 +364,10 @@ impl State {
     }
 
     pub(super) fn cast_deadline(&self) -> Option<Instant> {
-        if let Some(picker) = &self.cast.picker {
-            return Some(picker.expires);
-        }
-        if let Some(shot) = &self.cast.shot {
-            return Some(shot.deadline());
+        let picker = self.cast.picker.as_ref().map(|picker| picker.expires);
+        let shot = self.cast.shot.as_ref().map(|shot| shot.deadline());
+        if let Some(due) = picker.into_iter().chain(shot).min() {
+            return Some(due);
         }
         let grant = self.cast.grant.as_ref()?;
         let pending = grant.pending.as_ref()?;
@@ -423,21 +423,34 @@ impl State {
     }
 
     pub(super) fn fail_cast(&mut self, ticket: Ticket) {
-        if self.cast_current(&ticket) {
-            if ticket.local() {
+        if ticket.local() {
+            // Losing eligibility is itself a failure. Match ownership even
+            // when the frame is no longer authorized for publication.
+            if self
+                .cast
+                .shot
+                .as_ref()
+                .is_some_and(|shot| shot.rendering(ticket.frame))
+            {
                 self.cancel_screenshot();
-            } else {
-                self.end_cast();
             }
+        } else if self.cast_current(&ticket) {
+            self.end_cast();
         }
     }
 
     pub(super) fn publish_cast(&mut self, ticket: Ticket, bgra: &[u8], presented: Duration) {
         if !self.cast_current(&ticket) {
+            if ticket.local() {
+                self.fail_cast(ticket);
+            }
             return;
         }
         if ticket.local() {
-            self.cast.shot.as_mut().unwrap().complete(bgra);
+            if let Some(rgb) = self.cast.shot.as_mut().unwrap().complete(bgra) {
+                self.cast.shot = None;
+                self.sampled_color(rgb);
+            }
             return;
         }
         let grant = self.cast.grant.as_mut().unwrap();

@@ -926,6 +926,36 @@ Only the displayed copy accepting input can be selected. Protected windows,
 dialogs, popups and panels cannot be selected. A busy, disabled, cancelled
 or interrupted request exits unsuccessfully. Discard partial output.
 
+## Pick a color
+
+To let a script ask for a single pixel, enable `ipc_pick_color` in the
+[desktop profile](#optional-wayland-login) or Home Manager before login:
+
+```toml
+version = 1
+
+[desktop]
+ipc_pick_color = true
+```
+
+This is independent of `ipc_pick`. Both are off by default and cannot be
+changed by reload. **Any same-user IPC client can open an enabled picker.**
+Only confirm requests you expect. One picker can run at a time.
+
+Run `yam pick-color`. Point at a public window, left-click the pixel and
+keep the pointer still. Check the **sRGB #RRGGBB** preview. Press **Enter**
+to share that exact color, not a later refresh of the window. Escape,
+right-click, moving to a different pixel or a 60-second timeout cancels it.
+A protected window, a panel or the desktop background cannot be selected.
+
+The command returns one `picked-color` JSON reply on success. `space` is
+`"srgb"`; `rgb` holds red, green and blue bytes in that order. The sample
+matches an output screenshot after masking private content, even on an HDR
+display. It excludes the pointer and the preview. The reply includes the
+session `epoch`, not the window ID or coordinates. No image is saved, no
+clipboard is changed and focus stays with the original application. Ignore
+partial output or a nonzero exit status.
+
 ## Desktop status and Waybar
 
 In a `--native --desktop` session, use `yam desktop` for one JSON snapshot
@@ -1588,7 +1618,7 @@ kill -USR1 "$pid"
 Each accepted request exports one independently rendered sRGB PNG to a new
 `$XDG_RUNTIME_DIR/yambaru-sdr-*.png` file (mode `0600`). Read the path or
 failure in the compositor log. Wait for that result before sending another
-signal. No capture is available over IPC. Without the option, SIGUSR1 does
+signal. IPC cannot save a screenshot or read pixels unattended. Without the option, SIGUSR1 does
 nothing. This signal cannot save an image on Pixman. For interactive use
 on either renderer, see [desktop screenshots](#desktop-screenshots).
 The runtime directory must support unnamed temporary files. Missing

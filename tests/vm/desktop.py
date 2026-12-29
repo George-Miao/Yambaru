@@ -1230,6 +1230,9 @@ def window_picker(pair, keyboard, mouse, head):
         check(request.returncode, data, **fields)
         assert "error" in fields or not err
 
+    # Enabling window identity queries never opts in to pixel disclosure.
+    denied = run(["yam", "pick-color"], capture_output=True, timeout=3, **pilot())
+    check(denied.returncode, denied.stdout, type="error", error="unavailable")
     with prompt() as request:
         # Neither screenshot controls nor the click alone may release an ID.
         for code in (e.KEY_C, e.KEY_ENTER):

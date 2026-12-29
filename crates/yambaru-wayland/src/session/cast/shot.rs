@@ -1,5 +1,5 @@
-//! A compositor shortcut authorizes one filtered still, not a stream. Keep
-//! the selection alive through PNG encoding, not just through readback.
+//! One filtered still, either for the private picker or for a file. Only
+//! file captures retain the selection through PNG encoding.
 
 use std::mem;
 use std::time::Instant;
@@ -15,6 +15,7 @@ use crate::session::projected::pixel;
 use crate::session::render::crosshair;
 use crate::session::scene::{Layer, mapped_under};
 
+type Pixel = Point<i32, Physical>;
 type Pixels = Rectangle<i32, Physical>;
 
 pub(in crate::session) enum Selection {
@@ -32,15 +33,20 @@ pub(super) struct Shot {
     page: (WorkspaceId, u64),
     window: Option<Lifetime>,
     area: Pixels,
-    cursor: Option<Point<i32, Physical>>,
     visible: Vec<(WlSurface, Lifetime)>,
     expires: Instant,
     phase: Phase,
 }
 
+#[derive(Clone, Copy)]
+enum Destination {
+    File { cursor: Option<Pixel> },
+    Sample,
+}
+
 enum Phase {
-    Requested,
-    Rendering,
+    Requested(Destination),
+    Rendering(Destination),
     Ready(Export),
     Encoding,
 }
@@ -105,9 +111,18 @@ impl Source {
 }
 
 impl Shot {
+    fn sampling(&self) -> bool {
+        matches!(
+            self.phase,
+            Phase::Requested(Destination::Sample) | Phase::Rendering(Destination::Sample)
+        )
+    }
+
     fn current(&self, state: &State) -> bool {
         let head = self.source.frame.head;
-        Instant::now() < self.expires
+        let now = Instant::now();
+        now < self.expires
+            && (!self.sampling() || state.cast.picker.as_ref().is_some_and(|p| now < p.expires))
             && state.keyboard_active
             && !state.locked()
             && self.source.current(state)
@@ -125,7 +140,7 @@ impl Shot {
     }
 
     pub(super) fn deadline(&self) -> Instant {
-        if matches!(self.phase, Phase::Requested) {
+        if matches!(self.phase, Phase::Requested(_)) {
             Instant::now()
         } else {
             self.expires
@@ -133,27 +148,43 @@ impl Shot {
     }
 
     pub(super) fn start(&mut self) -> Option<Ticket> {
-        if !matches!(self.phase, Phase::Requested) {
+        let Phase::Requested(destination) = self.phase else {
             return None;
-        }
-        self.phase = Phase::Rendering;
+        };
+        self.phase = Phase::Rendering(destination);
         Some(Ticket {
             frame: self.source.frame,
-            recipient: Recipient::Screenshot(self.window),
+            recipient: Recipient::Local(self.window),
             size: self.source.size,
             cursor: false,
         })
     }
 
-    pub(super) fn accepts(&self, state: &State, frame: Frame) -> bool {
-        self.source.frame == frame && matches!(self.phase, Phase::Rendering) && self.current(state)
+    pub(super) fn rendering(&self, frame: Frame) -> bool {
+        self.source.frame == frame && matches!(self.phase, Phase::Rendering(_))
     }
 
-    pub(super) fn complete(&mut self, bgra: &[u8]) {
+    pub(super) fn accepts(&self, state: &State, frame: Frame) -> bool {
+        self.rendering(frame) && self.current(state)
+    }
+
+    pub(super) fn complete(&mut self, bgra: &[u8]) -> Option<[u8; 3]> {
+        let cursor = match self.phase {
+            Phase::Rendering(Destination::Sample) => {
+                // The validated point is in the same upright, tightly packed
+                // output as a screenshot. Never materialize a cropped image.
+                let point = self.area.loc;
+                let index = point.y as usize * self.source.size.0[0] as usize + point.x as usize;
+                let [b, g, r, _] = bgra.as_chunks::<4>().0[index];
+                return Some([r, g, b]);
+            }
+            Phase::Rendering(Destination::File { cursor }) => cursor,
+            _ => unreachable!(),
+        };
         let mut image = self.source.extract(self.area, bgra);
         // Freeze the picker's own crosshair at confirmation. Never sample
         // a client cursor that arrives after the pointer is handed back.
-        if let Some(hot) = self.cursor {
+        if let Some(hot) = cursor {
             for stroke in crosshair(hot) {
                 if let Some(visible) = stroke.intersection(self.area) {
                     let local = visible.loc - self.area.loc;
@@ -165,6 +196,7 @@ impl Shot {
             }
         }
         self.phase = Phase::Ready(image);
+        None
     }
 }
 
@@ -178,25 +210,27 @@ impl State {
         Source::new(self, head)
     }
 
-    pub(in crate::session) fn screenshot(&mut self, selection: Selection, cursor: bool) {
+    fn shot_source(&self, output: OutputId) -> Option<Source> {
         if !self.desktop()
             || !self.keyboard_active
             || self.locked()
             || self.cast.grant.is_some()
             || self.cast.shot.is_some()
-            || self.picking()
         {
+            return None;
+        }
+        self.capture_source(output)
+    }
+
+    pub(in crate::session) fn screenshot(&mut self, selection: Selection, cursor: bool) {
+        if self.picking() {
             return;
         }
         let output = match selection {
             Selection::Output(output) | Selection::Region(output, _) => output,
             Selection::Window(target) => target.output,
         };
-        let Some(source) = self.capture_source(output) else {
-            return;
-        };
-        let head = source.frame.head;
-        let Some(page) = self.workspaces.as_ref().unwrap().capture_page(head) else {
+        let Some(source) = self.shot_source(output) else {
             return;
         };
         let full = Pixels::from_size(source.mode.size);
@@ -221,6 +255,38 @@ impl State {
         };
         let cursor =
             (cursor && self.pointer_output() == Some(output)).then(|| source.pointer(self));
+        self.start_shot(source, window, area, Destination::File { cursor });
+    }
+
+    pub(in crate::session::cast) fn start_sample(
+        &mut self,
+        output: OutputId,
+        point: Pixel,
+    ) -> bool {
+        if !self.picking() {
+            return false;
+        }
+        let Some(source) = self.shot_source(output) else {
+            return false;
+        };
+        if !Pixels::from_size(source.mode.size).contains(point) {
+            return false;
+        }
+        let area = Pixels::new(point, (1, 1).into());
+        self.start_shot(source, None, area, Destination::Sample)
+    }
+
+    fn start_shot(
+        &mut self,
+        source: Source,
+        window: Option<Lifetime>,
+        area: Pixels,
+        destination: Destination,
+    ) -> bool {
+        let head = source.frame.head;
+        let Some(page) = self.workspaces.as_ref().unwrap().capture_page(head) else {
+            return false;
+        };
         // Invalidate any competing chooser source for this same interval.
         self.cast.revision = source.frame.revision;
         self.cast.shot = Some(Box::new(Shot {
@@ -228,18 +294,29 @@ impl State {
             page,
             window,
             area,
-            cursor,
             visible: visible(self, head, window)
                 .map(|(layer, role)| (layer.surface.clone(), role))
                 .collect(),
             expires: Instant::now() + TIMEOUT,
-            phase: Phase::Requested,
+            phase: Phase::Requested(destination),
         }));
+        true
+    }
+
+    pub(in crate::session::cast) fn cancel_sample(&mut self) {
+        if self.cast.shot.take_if(|shot| shot.sampling()).is_some() {
+            self.cast.paint = None;
+        }
     }
 
     pub(super) fn cancel_screenshot(&mut self) {
-        if self.cast.shot.take().is_some() {
+        if let Some(shot) = self.cast.shot.take() {
             self.cast.paint = None;
+            // Dismissal also withdraws a pending sample. Remove it first so
+            // neither cancellation can reach a subsequent capture.
+            if shot.sampling() {
+                self.cancel_picker();
+            }
         }
     }
 }

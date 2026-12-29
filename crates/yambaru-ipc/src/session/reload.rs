@@ -52,7 +52,7 @@ impl Handle {
     }
 
     pub(super) fn reload(&self, peer: UnixStream) -> Result<Receipt<()>, Failure> {
-        self.0.reload.start(peer, Instant::now() + WAIT)
+        self.0.reload.start(peer, Instant::now() + WAIT, ())
     }
 }
 

@@ -17,7 +17,7 @@ pub use self::pick::Pick;
 pub use self::reload::Reload;
 use self::worker::Worker;
 pub(crate) use self::worker::{Receipt, connected};
-use crate::{Change, Command, Failure, Outcome, Reply, Request, Snapshot, Source};
+use crate::{Change, Command, Failure, Outcome, PickKind, Reply, Request, Snapshot, Source};
 
 pub(crate) enum Decision {
     Ready(Reply),
@@ -28,7 +28,7 @@ pub(crate) enum Decision {
 
 pub(crate) enum Caller {
     Reload(UnixStream),
-    Pick(UnixStream, Lease),
+    Pick(UnixStream, Lease, PickKind),
 }
 
 /// Counts authenticated requests accepted into the inbox. Settlement is the
@@ -113,13 +113,12 @@ impl Handle {
     }
 
     pub(crate) fn caller(&self, command: Command, peer: &UnixStream) -> Option<Caller> {
-        match command {
-            Command::Reload => Some(Caller::Reload(peer.clone())),
-            Command::PickWindow => self
-                .reserve_pick()
-                .map(|lease| Caller::Pick(peer.clone(), lease)),
-            _ => None,
+        if command == Command::Reload {
+            return Some(Caller::Reload(peer.clone()));
         }
+        let kind = command.pick_kind()?;
+        let lease = self.reserve_pick()?;
+        Some(Caller::Pick(peer.clone(), lease, kind))
     }
 
     pub(crate) fn reduce(
@@ -169,11 +168,11 @@ impl Handle {
                     Err(error) => reject(error),
                 };
             }
-            Command::PickWindow => {
-                let Some(Caller::Pick(peer, lease)) = caller else {
+            Command::PickWindow | Command::PickColor => {
+                let Some(Caller::Pick(peer, lease, kind)) = caller else {
                     return reject(Failure::Unavailable);
                 };
-                return match self.pick(peer, lease) {
+                return match self.pick(peer, lease, kind) {
                     Ok(receipt) => Decision::Pick(receipt),
                     Err(error) => reject(error),
                 };

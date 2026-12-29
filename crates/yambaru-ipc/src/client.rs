@@ -93,6 +93,7 @@ impl Client {
                 | (None, Command::TestAction, Outcome::Applied(_)) => {}
                 (None, Command::Lock, Outcome::Locked { epoch })
                 | (None, Command::Reload, Outcome::Reloaded { epoch })
+                | (None, Command::PickColor, Outcome::PickedColor { epoch, .. })
                     if self
                         .request
                         .epoch
@@ -191,6 +192,7 @@ mod tests {
     use compio::time::timeout;
     use futures_channel::oneshot;
     use futures_util::future::join;
+    use serde_json::json;
 
     use super::*;
     use crate::desktop::Key;
@@ -266,6 +268,48 @@ mod tests {
                     window: key(2, window),
                 };
                 send(&stream, &Reply::new(3, picked)).await.unwrap();
+                let error = timeout(Duration::from_secs(1), client.next())
+                    .await
+                    .unwrap()
+                    .unwrap_err();
+                assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+                assert!(client.next().await.unwrap().is_none());
+            }
+        });
+    }
+
+    #[test]
+    fn color_picks_reject_unrelated_or_malformed_samples() {
+        Runtime::new().unwrap().block_on(async {
+            let dir = tempfile::Builder::new()
+                .permissions(Permissions::from_mode(0o700))
+                .tempdir()
+                .unwrap();
+            let path = dir.path().join("session");
+            let endpoint = crate::endpoint::Endpoint::bind(&path).unwrap();
+            let sample = json!({
+                "version": 1, "id": 3, "type": "picked-color",
+                "epoch": 7, "space": "srgb", "rgb": [0, 128, 255],
+            });
+            for (command, field, value) in [
+                (Command::PickWindow, "epoch", json!(7)),
+                (Command::PickColor, "epoch", json!(8)),
+                (Command::PickColor, "id", json!(4)),
+                (Command::PickColor, "space", json!("display-p3")),
+                (Command::PickColor, "rgb", json!([0, 128])),
+                (Command::PickColor, "rgb", json!([0, 128, 256])),
+                (Command::PickColor, "rgb", json!([0, 128, 255, 255])),
+            ] {
+                let request = Request {
+                    epoch: Some(7),
+                    ..Request::new(3, command)
+                };
+                let mut client = Client::send(&path, request).await.unwrap();
+                let (stream, _) = endpoint.listener.accept().await.unwrap();
+                crate::protocol::incoming(&stream).await.unwrap().unwrap();
+                let mut reply = sample.clone();
+                reply[field] = value;
+                send(&stream, &reply).await.unwrap();
                 let error = timeout(Duration::from_secs(1), client.next())
                     .await
                     .unwrap()
