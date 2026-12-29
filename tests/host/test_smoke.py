@@ -1,12 +1,13 @@
 """Offline snapshot checks only. Never activate a seat or start a compositor."""
 
 from copy import deepcopy
+import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import tomllib
 import unittest
 
-from smoke import configure, desktop_receipt, discover, discover_vkms, wait_reason
+from smoke import cadence_report, configure, desktop_receipt, discover, discover_vkms, wait_reason
 
 DISPLAY = "HDMI-A-2"
 
@@ -47,6 +48,58 @@ def desktop(focus):
     event = dict(type="desktop", epoch=19, revision=4 if focus else 2,
                  state=dict(outputs=[head], keyboard=output if focus else None))
     return snapshot, event
+
+
+class Cadence(unittest.TestCase):
+    def setUp(self):
+        self.initial = dict(focused()["outputs"][0], scale=1.7, backend="vulkan", refresh_mhz=120000)
+        self.head = dict(self.initial, presented_frame=51, fps=20, last_frame_us=50000)
+        stats = dict(samples=40, elapsed_us=2000000, median_us=50000, p99_us=51000,
+                     missed=40, refresh_ns=8333333)
+        self.data = dict(source="wp_presentation", small=stats, full=dict(stats, elapsed_us=2040000, median_us=51000))
+
+    def test_profile_has_counter_and_no_shortcuts_or_touchpad_override(self):
+        with TemporaryDirectory() as tmp:
+            configure(Path(tmp), DISPLAY, None, desktop=True, scale=1.7)
+            profile = tomllib.loads((Path(tmp) / "profile.toml").read_text())
+            self.assertEqual(profile["keyboard"]["bindings"], [])
+            self.assertIs(profile["desktop"]["show_fps"], True)
+            self.assertEqual(profile["outputs"][DISPLAY]["scale"], 1.7)
+            self.assertNotIn("touchpad", profile)
+
+    def test_slow_cadence_is_evidence_not_failure(self):
+        report = cadence_report(json.dumps(self.data), self.initial, self.head, 1.7)
+        self.assertIn("120.000Hz", report)
+        self.assertIn("small: fps=20.000", report)
+        self.assertIn("full: fps=19.608", report)
+        self.assertIn("missed=40", report)
+        self.assertIn("backend=vulkan", report)
+        self.assertIn("last_frame_us=50000", report)
+
+    def test_callback_timing_requires_verified_software_scanout(self):
+        data = json.dumps(dict(self.data, source="wl_callback"))
+        with self.assertRaisesRegex(RuntimeError, "timing source"):
+            cadence_report(data, self.initial, self.head, 1.7)
+        report = cadence_report(data, dict(self.initial, backend="pixman"), dict(self.head, backend="pixman"), 1.7)
+        self.assertIn("source=wl_callback", report)
+
+    def test_unconfirmed_or_changed_output_cannot_qualify(self):
+        for change in (dict(scale=1), dict(backend="pixman"), dict(refresh_mhz=60000),
+                       dict(fps=0), dict(last_frame_us=0)):
+            with self.subTest(change=change), self.assertRaises(RuntimeError):
+                cadence_report(json.dumps(self.data), self.initial, dict(self.head, **change), 1.7)
+        with self.assertRaisesRegex(RuntimeError, "scale"):
+            cadence_report(json.dumps(self.data), self.initial, self.head, 1)
+
+    def test_both_cases_need_complete_intervals_at_native_refresh(self):
+        for change in (dict(samples=15, missed=0), dict(refresh_ns=16666666), dict(missed=41),
+                       dict(elapsed_us=0), dict(median_us=60000), dict(missed=True)):
+            bad = dict(self.data, full=dict(self.data["full"], **change))
+            with self.subTest(change=change), self.assertRaises(RuntimeError):
+                cadence_report(json.dumps(bad), self.initial, self.head, 1.7)
+        del self.data["small"]
+        with self.assertRaises(RuntimeError):
+            cadence_report(json.dumps(self.data), self.initial, self.head, 1.7)
 
 
 class DesktopTrial(unittest.TestCase):
@@ -94,7 +147,7 @@ class DesktopTrial(unittest.TestCase):
     def test_empty_baseline_and_only_one_fresh_owner(self):
         snapshot, event = desktop(True)
         snapshot["native"]["seat"]["focus"] = None
-        with self.assertRaisesRegex(RuntimeError, "before foot"):
+        with self.assertRaisesRegex(RuntimeError, "initial desktop client"):
             desktop_receipt(snapshot, event)
         initial = desktop_receipt(*desktop(False))
         for index in (0, 1):

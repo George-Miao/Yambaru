@@ -1,5 +1,6 @@
 """Opt-in local console operator for one fixed, unprivileged native trial at a time."""
 
+import math
 import os
 from pathlib import Path
 import select
@@ -23,6 +24,8 @@ RETURN = 6
 OUTPUT = 8192
 # A distinct first byte keeps even a short read by an older runner inert.
 DESKTOP_VERIFY = b"desktop-verify"
+CADENCE = b"cadence"
+CADENCE_PASS = b"PASS cadence: small and full presented."
 PAIRS = (b"verify", DESKTOP_VERIFY)
 PAIR = struct.Struct("!HH")
 DESKTOP_PASS = b"PASS desktop: workspace and focused foot presented across reloads."
@@ -232,6 +235,10 @@ def require_desktop(report):
     require(lines == [DESKTOP_PASS], "expected exactly one desktop PASS line per trial")
 
 
+def require_cadence(report):
+    require(report.splitlines()[-1:] == [CADENCE_PASS], "missing cadence PASS")
+
+
 def verify_pair(run, desktop):
     def checked(number):
         try:
@@ -250,7 +257,10 @@ def verify_pair(run, desktop):
 
 def serve_trial(peer, stopping, seat, flags, retired, command):
     try:
-        if command in PAIRS:
+        if command == CADENCE:
+            output = trial(peer, stopping, seat, flags, verify=True)
+            require_cadence(output)
+        elif command in PAIRS:
             output = verify_pair(lambda: trial(peer, stopping, seat, flags, verify=True),
                                  command == DESKTOP_VERIFY)
         else:
@@ -310,10 +320,13 @@ def serve(server, seat, stopping, flags):
             if request == b"stop":
                 stop = peer
                 break
-            if request != b"run" and request not in PAIRS:
+            if request not in (b"run", CADENCE, *PAIRS):
                 reply(peer, b"invalid request")
             elif worker and not retired.is_set():
                 reply(peer, b"busy")
+            elif (request == CADENCE) != ("--cadence" in flags):
+                reply(peer, b"cadence requires arm --cadence" if request == CADENCE
+                      else b"armed for cadence only")
             elif request == DESKTOP_VERIFY and "--desktop" not in flags:
                 reply(peer, b"desktop-verify requires arm --desktop")
             else:
@@ -334,10 +347,26 @@ def serve(server, seat, stopping, flags):
 def parse(args):
     # Only the console operator selects trial options. The socket accepts no flags.
     flags = tuple(flag for flag in ("--desktop", "--require-pad", "--vkms") if flag in args[1:])
-    require(args in (["run"], ["verify"], ["desktop-verify"], ["stop"]) or
+    if args[:2] == ["arm", "--cadence"]:
+        options = args[2:]
+        if options[-1:] == ["--vkms"]:
+            options.pop()
+        require(not options or (len(options) == 2 and options[0] == "--scale"),
+                "usage: yambaru-native-smoke arm --cadence [--scale SCALE] [--vkms]")
+        try:
+            scale = float(options[1]) if options else 1.0
+        except ValueError as error:
+            raise RuntimeError("invalid scale") from error
+        require(1 <= scale <= 3, "scale must be in 1..=3")
+        units = round(scale * 120)
+        exact = units / 120
+        require(math.nextafter(exact, 0) <= scale <= math.nextafter(exact, math.inf),
+                "scale must be in steps of 1/120")
+        return "arm", ("--cadence", str(units), *flags)
+    require(args in (["run"], ["verify"], ["desktop-verify"], ["cadence"], ["stop"]) or
             (args[:1] == ["arm"] and len(args) == len(flags) + 1),
             "usage: yambaru-native-smoke arm [--desktop] [--require-pad] [--vkms] "
-            "| run | verify | desktop-verify | stop")
+            "| arm --cadence [--scale SCALE] [--vkms] | run | verify | desktop-verify | cadence | stop")
     return args[0], flags
 
 
@@ -349,13 +378,15 @@ def request(peer, action):
     capacity = 3 + PAIR.size + 2 * OUTPUT if verify else OUTPUT + 32
     result, _, flags, _ = peer.recvmsg(capacity)
     require(not flags & socket.MSG_TRUNC, "excessive runner response")
-    if action == "verify" and result == b"invalid request":
-        raise RuntimeError("verify requires re-arming with an updated runner")
+    if action in ("verify", "cadence") and result == b"invalid request":
+        raise RuntimeError(f"{action} requires re-arming with an updated runner")
     if not result.startswith(b"ok\n"):
         raise RuntimeError(result.decode(errors="replace") or "runner disconnected")
     output = result[3:]
     if not verify:
         require(len(output) <= OUTPUT, "excessive runner response")
+        if command == CADENCE:
+            require_cadence(output)
         return output.decode(errors="replace").rstrip()
 
     require(len(output) >= PAIR.size, "missing trial reports")

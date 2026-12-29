@@ -73,6 +73,7 @@
               pkgs.systemd
               pkgs.coreutils
               pkgs.foot
+              nativeClients
               yambaru
             ];
             text = ''

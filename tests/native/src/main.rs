@@ -1,4 +1,4 @@
-//! Two independent Wayland clients, driven by a guest's line-oriented commands.
+//! Native Wayland fixtures for guest input and presentation measurements.
 //! The socket is explicit: never fall back to the caller's desktop.
 
 use std::path::Path;
@@ -14,6 +14,7 @@ use self::drag::Drag;
 use self::input::{Batch, Input, Mode, Request};
 use self::trace::{Client, Event, Trace};
 
+mod cadence;
 mod drag;
 mod gesture;
 mod input;
@@ -259,10 +260,19 @@ fn main() -> io::Result<()> {
     let mut args = env::args_os().skip(1);
     let usage = || {
         io::Error::other(
-            "usage: yambaru-native-clients /absolute/socket [--gestures|--devices] | --provider",
+            "usage: yambaru-native-clients /absolute/socket [--gestures|--devices] | --provider | \
+             --cadence /absolute/socket",
         )
     };
     let socket = args.next().ok_or_else(usage)?;
+    if socket == "--cadence" {
+        let path = args.next().ok_or_else(usage)?;
+        let socket = Path::new(&path);
+        if !socket.is_absolute() || args.next().is_some() {
+            return Err(usage());
+        }
+        return cadence::run(socket);
+    }
     if socket == "--provider" {
         if args.next().is_some() {
             return Err(usage());

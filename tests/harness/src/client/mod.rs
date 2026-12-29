@@ -562,7 +562,7 @@ impl Dispatch<wl_registry::WlRegistry, ()> for Window {
                 version,
             } => match interface.as_str() {
                 "wl_compositor" => {
-                    window.compositor = Some(registry.bind(name, version.min(3), qh, ()));
+                    window.compositor = Some(registry.bind(name, version.min(4), qh, ()));
                 }
                 "wl_shm" => window.shm = Some(registry.bind(name, 1, qh, ())),
                 "wl_subcompositor" => {

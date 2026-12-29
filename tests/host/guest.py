@@ -299,6 +299,7 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--display-only", action="store_true")
     mode.add_argument("--desktop", action="store_true")
+    mode.add_argument("--cadence", action="store_true")
     args = parser.parse_args()
     card = vkms_node()
     status, = (Path("/sys/class/drm") / card.name).glob(f"{card.name}-Virtual-*/status")
@@ -333,7 +334,7 @@ def main():
         stop()
 
     with seat_returns(operator[0], original[0][0]) as returns:
-        if not args.desktop:
+        if not args.desktop and not args.cadence:
             refused = run(
                 ["yambaru-native-smoke", "desktop-verify"], capture_output=True, text=True, timeout=3, **pilot()
             )
@@ -341,7 +342,25 @@ def main():
             assert refused.stderr == "yambaru-native-smoke: desktop-verify requires arm --desktop\n", refused
             recovered(trials=0)
             print(f"{refused.stderr.strip()}; no session departure.")
-        if args.desktop:
+        if args.cadence:
+            refused = run(["yambaru-native-smoke", "run"], capture_output=True, text=True, timeout=3, **pilot())
+            assert refused.returncode == 1 and not refused.stdout, refused
+            assert "armed for cadence only" in refused.stderr, refused
+            recovered(trials=0)
+            report = check_output(["yambaru-native-smoke", "cadence"], text=True, timeout=50, **pilot())
+            print(report)
+            head, small, full, scope, result = report.splitlines()
+            assert head.startswith(f"vkms {connector} ") and "scale=1.7 backend=pixman source=wl_callback " in head, head
+            for name, line in (("small", small), ("full", full)):
+                assert line.startswith(name + ": "), line
+                timing = dict(field.split("=") for field in line.split()[1:])
+                assert int(timing["samples"]) >= 16 and float(timing["fps"]) > 0, timing
+                assert 0 < int(timing["median_us"]) <= int(timing["p99_us"]), timing
+            assert scope == "Virtual display only; no physical scanout tested."
+            assert result == "PASS cadence: small and full presented."
+            recovered()
+            stop()
+        elif args.desktop:
             with internal_pad() as pad:
                 verify(pad)
         elif args.display_only:
@@ -358,7 +377,7 @@ def main():
         if monotonic() >= deadline:
             raise TimeoutError("operator did not disarm")
         sleep(0.05)
-    for action in ("run", "verify", "desktop-verify"):
+    for action in ("run", "verify", "desktop-verify", "cadence"):
         missing = run(["yambaru-native-smoke", action], text=True, capture_output=True, timeout=3, **pilot())
         assert missing.returncode != 0 and not missing.stdout and "No such file or directory" in missing.stderr, missing
     assert desktop() == original

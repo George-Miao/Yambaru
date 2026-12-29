@@ -1259,9 +1259,8 @@ To test the native smoke runner without switching the host VT, run:
 nix build -L .#checks.x86_64-linux.yambaru-native-smoke
 ```
 
-The guest exercises both the ordinary and
-[desktop trials](#optional-native-smoke-test-linux) with VKMS and a
-virtual touchpad. It checks that `verify` returns to the
+The guest exercises [ordinary, desktop and cadence trials](#optional-native-smoke-test-linux)
+with VKMS. A virtual touchpad covers input checks. It checks that `verify` returns to the
 same Wayland login after each trial. This does not qualify a physical
 display or touchpad.
 
@@ -1740,6 +1739,11 @@ Choose the trial **at `arm` time**:
   compositor and a foot test window, not your configured login.
 - Add `--require-pad` to either form to fail if no touchpad is found. For
   the Framework desktop trial use `arm --desktop --require-pad`.
+- `arm --cadence` runs a [presentation rate trial](#native-presentation-rate)
+  with a synthetic Wayland client and the FPS counter. Set `--scale` here,
+  not on the requesting command. It defaults to 1 and accepts the same
+  steps of 1/120 from 1 to 3 as the desktop. Do not combine this mode with
+  `--desktop` or `--require-pad`.
 - Reserve `--vkms` for the guest. Selecting virtual scanout does not
   isolate VT switches from the host.
 
@@ -1800,7 +1804,7 @@ older runner that lacks the command reports `invalid request`. Both fail
 before switching VTs. There is no fallback. A busy runner cannot start
 another trial.
 
-**For either armed mode**, `run` requests one trial and `verify` requests
+**For plain and desktop modes**, `run` requests one trial and `verify` requests
 two. Neither checks the mode. Do not substitute `verify` for a refused
 desktop pair.
 
@@ -1838,7 +1842,7 @@ or present, or that the display was physical. Runners predating `verify`
 reject it without switching VTs.
 
 Each trial has its own 45-second limit, including cleanup and desktop return.
-It checks SDR page flips, a focused foot client and, when a touchpad is
+Plain and desktop trials check SDR page flips, a focused foot client and, when a touchpad is
 detected, effective tap settings across on/off/on `SIGHUP` reloads. A missing
 pad is reported as skipped unless required. The trial does not inject input
 or test gestures. Physical desktop validation still requires a trial on
@@ -1849,6 +1853,42 @@ If a check times out, the report lists what was still pending, for example
 Use `stop` to disarm. If needed, switch back with Ctrl+Alt
 and the function key for the original VT (for example, Ctrl+Alt+F2 for tty2).
 For the transient login see `journalctl -u yambaru-native-smoke`.
+
+#### Native presentation rate
+
+Use the [spare login](#optional-native-smoke-test-linux) above with
+`arm --cadence --scale 1.7` for the Framework, in place of
+`arm --desktop --require-pad`. The packaged runner includes the client.
+From source, put a release build of `yambaru-native-clients` on the
+runner's `PATH` alongside `yambaru` and `yam`. On the original unlocked
+desktop request one measurement:
+
+```sh
+"${out:?Set out to the approved store path}/bin/yambaru-native-smoke" cadence
+# Or from source: python3 -I -B tests/host/runner.py cadence
+```
+
+Each request switches VTs once and returns automatically. It runs a native
+desktop with a disposable profile, `show_fps = true`, no shortcuts and no
+personal apps. Only `cadence` and `stop` work on this type of login. A
+mismatched runner refuses the request without switching. To repeat, issue
+`cadence` again after the previous report. Use `stop` to disarm.
+
+The first line reports the output, scale, renderer and one compositor
+counter sample during startup. Use the two **workload** rows for sustained
+rates. `small` changes a 16x32 buffer pixel region; `full` changes the
+whole window. On Vulkan the client waits for both a frame callback and
+`wp_presentation` feedback on each commit. The native Pixman path, including
+VKMS, does not advertise that protocol. Its `wl_callback` timestamps come
+from the confirmed flip and have millisecond precision. The runner rejects
+a timing source that does not match the renderer.
+
+After four warmups per case the client counts 16 to 48
+consecutive presentation intervals. FPS uses their total duration;
+`median_us` and `p99_us` describe intervals, and `missed` counts intervals
+longer than 1.5 refresh periods. A pass means both workloads presented and
+the login was restored, not that the panel rate was reached. This tests
+client redraws, not physical pointer latency or an individual terminal.
 
 ### Physical qualification (pending)
 

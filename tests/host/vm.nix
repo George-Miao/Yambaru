@@ -68,6 +68,7 @@ pkgs.testers.runNixOSTest {
         operator("operator", "--require-pad --vkms", "check-smoke", timeout=270)
         operator("display-only", "--vkms", "check-smoke --display-only")
         operator("desktop-operator", "--desktop --require-pad --vkms", "check-smoke --desktop")
+        operator("cadence", "--cadence --scale 1.7 --vkms", "check-smoke --cadence")
     finally:
         print(machine.execute("journalctl --no-pager _UID=1000 + _SYSTEMD_UNIT=systemd-logind.service")[1])
   '';

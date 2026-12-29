@@ -68,6 +68,13 @@ def active_tty():
 def preflight():
     uid = os.getuid()
     flags = sys.argv[1:]
+    scale = None
+    if flags[:1] == ["--cadence"]:
+        require(len(flags) >= 2 and flags[2:] in ([], ["--vkms"]), "unexpected cadence argument")
+        units = int(flags[1])
+        require(120 <= units <= 360, "invalid cadence scale")
+        scale = units / 120
+        flags = ["--desktop", *flags[2:]]
     allowed = ("--desktop", "--require-pad", "--vkms")
     require(flags == [flag for flag in allowed if flag in flags], "unexpected argument")
     require(uid == os.geteuid() != 0, "requires an unprivileged runner")
@@ -85,10 +92,21 @@ def preflight():
     vkms = "--vkms" in flags
     connector = (discover_vkms(Path("/sys/bus/faux/devices/vkms/drm")) if vkms
                  else discover(Path("/sys/class/drm")))
-    return runtime, connector, "--require-pad" in flags, vkms, "--desktop" in flags
+    return runtime, connector, "--require-pad" in flags, vkms, "--desktop" in flags, scale
 
 
-def configure(run, connector, tap, desktop):
+def configure(run, connector, tap, desktop, scale=None):
+    if scale is not None:
+        (run / "profile.toml").write_text(f'''version = 1
+[keyboard]
+bindings = []
+[desktop]
+show_fps = true
+[outputs."{connector}"]
+mode = "sdr"
+scale = {scale}
+''')
+        return
     keyboard = ""
     if desktop:
         keyboard = f"[keyboard]\nbindings = []\nrepeat_rate_hz = {REPEAT_RATE[tap]}\n"
@@ -129,7 +147,8 @@ def wait_reason(state, connector, tap, previous=None, require_pad=False, vkms=Fa
     require(head["driver"] and (head["driver"] == "vkms") == vkms
             and head["connector"] == connector, "unexpected output")
     require(all(head[k] > 0 for k in ("width", "height", "refresh_mhz")), "invalid mode")
-    pads = state["pads"]
+    # Cadence does not configure or qualify input devices.
+    pads = state["pads"] if tap is not None else []
     for pad in pads:
         require(pad["native_drag"] and pad["drag_requested"] and pad["resolution_source"] == "device"
                 and (pad["resolution_x"] or 0) > 0 and pad["acceleration"] == "yambaru"
@@ -141,13 +160,13 @@ def wait_reason(state, connector, tap, previous=None, require_pad=False, vkms=Fa
         require(head["driver"] == old["driver"] and head["generation"] == old["generation"],
                 "display was replaced")
         # An optional pad may first appear between the initial flip and client focus.
-        if previous["pads"] or previous["seat"]["focus"] is not None:
+        if tap is not None and (previous["pads"] or previous["seat"]["focus"] is not None):
             require(sorted(p["id"] for p in pads) == sorted(p["id"] for p in previous["pads"]),
                     "touchpad set changed")
         if previous["seat"]["focus"] is not None:
             require(focus == previous["seat"]["focus"], "lost client focus")
     else:
-        require(focus is None, "unexpected client before foot")
+        require(focus is None, "unexpected initial client")
     pending = []
     frame = head["presented_frame"]
     if frame is None or frame <= 0:
@@ -164,7 +183,7 @@ def wait_reason(state, connector, tap, previous=None, require_pad=False, vkms=Fa
         pending.append("requested tap setting not applied")
     elif any(p["tap"] is not tap for p in pads):
         pending.append("effective tap setting not yet applied")
-    if desktop and state["keyboard"]["repeat_rate_hz"] != REPEAT_RATE[tap]:
+    if desktop and tap is not None and state["keyboard"]["repeat_rate_hz"] != REPEAT_RATE[tap]:
         pending.append("keyboard profile not yet applied")
     return "; ".join(pending) if pending else None
 
@@ -223,33 +242,68 @@ def desktop_receipt(snapshot, event, previous=None):
             require(not space["placements"], "unexpected placement on hidden workspace")
     require(placements is not None, "displayed workspace missing from desktop")
     if not previous:
-        require(not placements, "unexpected desktop client before foot")
+        require(not placements, "unexpected initial desktop client")
         return Receipt(epoch, revision, output, workspace, None)
 
     # The stream advances on inventory changes, not on every page flip.
-    # Mapping foot must advance it; an unchanged owner across reloads need not.
-    require(len(placements) <= 1, "expected only foot on the desktop")
+    # Mapping a client must advance it; an unchanged owner across reloads need not.
+    require(len(placements) <= 1, "expected only one desktop client")
     if not placements or not all(placements[0][k] for k in ("displayed", "controller", "focused")):
-        require(previous.window is None, "lost displayed foot focus")
+        require(previous.window is None, "lost displayed client focus")
         return None
     owner, = placements
     window = identity(owner["window"])
     require(owner["home"] and state["keyboard"] == head["key"], "wrong desktop keyboard owner")
     if previous.window is None:
-        require(revision > previous.revision, "stale foot presentation")
+        require(revision > previous.revision, "stale client presentation")
     else:
-        require(window == previous.window, "displayed foot was replaced")
+        require(window == previous.window, "displayed client was replaced")
     return Receipt(epoch, revision, output, workspace, window)
 
 
+def cadence_report(data, initial, head, scale):
+    for key in ("width", "height", "refresh_mhz", "backend", "scale"):
+        require(initial[key] == head[key], f"changed {key}")
+    require(head["scale"] == scale, "wrong output scale")
+    require(head["backend"] in ("vulkan", "pixman"), "unknown composition backend")
+    require((head.get("fps") or 0) > 0 and (head.get("last_frame_us") or 0) > 0, "missing flip timing")
+    report = json.loads(data)
+    require(isinstance(report, dict) and report.keys() == {"source", "small", "full"}, "missing cadence cases")
+    source = "wp_presentation" if head["backend"] == "vulkan" else "wl_callback"
+    require(report["source"] == source, "wrong timing source for backend")
+    lines = [
+        f"{head['driver']} {head['connector']} {head['width']}x{head['height']}@"
+        f"{head['refresh_mhz']/1000:.3f}Hz SDR XR24 scale={scale} backend={head['backend']} source={source} "
+        f"frames={initial['presented_frame']}->{head['presented_frame']} "
+        f"fps={head['fps']} last_frame_us={head['last_frame_us']}"
+    ]
+    fields = ("samples", "elapsed_us", "median_us", "p99_us", "missed", "refresh_ns")
+    for case in ("small", "full"):
+        stats = report[case]
+        require(isinstance(stats, dict) and stats.keys() == set(fields)
+                and all(type(value) is int for value in stats.values()), f"invalid {case} fields")
+        samples, elapsed, median, p99, missed, refresh = (stats[k] for k in fields)
+        require(samples >= 16 and 0 <= missed <= samples and 0 < median <= p99 <= elapsed
+                and refresh == 1_000_000_000_000 // head["refresh_mhz"], f"invalid {case} timing")
+        lines.append(f"{case}: fps={samples * 1_000_000 / elapsed:.3f} "
+                     + " ".join(f"{key}={stats[key]}" for key in fields))
+    if head["driver"] == "vkms":
+        lines.append("Virtual display only; no physical scanout tested.")
+    lines.append("PASS cadence: small and full presented.")
+    return "\n".join(lines)
+
+
 @contextmanager
-def child(command, run, env, stdin=sp.DEVNULL):
+def child(command, run, env, stdin=sp.DEVNULL, stdout=sp.DEVNULL):
     require(not cancelled, "trial interrupted")
     active_tty()
-    process = sp.Popen(command, cwd=run, env=env, stdin=stdin, stdout=sp.DEVNULL, stderr=sp.DEVNULL)
+    stderr = sp.STDOUT if stdout == sp.PIPE else sp.DEVNULL
+    process = sp.Popen(command, cwd=run, env=env, stdin=stdin, stdout=stdout, stderr=stderr)
     try:
         yield process
     finally:
+        if process.stdout:
+            process.stdout.close()
         if process.poll() is None:
             process.terminate()
             try:
@@ -259,21 +313,20 @@ def child(command, run, env, stdin=sp.DEVNULL):
                 process.wait(timeout=1)
 
 
-def trial(run, connector, require_pad, vkms, desktop):
+def trial(run, connector, require_pad, vkms, desktop, scale):
     env = dict(PATH=os.environ["PATH"], HOME=str(run), XDG_RUNTIME_DIR=str(run),
                LANG="C.UTF-8", LIBSEAT_BACKEND="logind")
     for key in ("XDG_DATA_DIRS", "XKB_CONFIG_ROOT", "FONTCONFIG_FILE"):
         if key in os.environ:
             env[key] = os.environ[key]
-    configure(run, connector, True, desktop)
+    tap = True if scale is None else None
+    configure(run, connector, tap, desktop, scale)
     server = ["yambaru", "--native"]
     if desktop:
         server.append("--desktop")
     server.extend(("--socket", DISPLAY, "--config", run / "profile.toml"))
     if vkms:
         server.extend(("--drm-driver", "vkms"))
-    client = ["foot", "--config=/dev/null", "-f", "monospace:size=19", "-W", "96x30",
-              "-T", "Yambaru native smoke", sys.executable, "-I", "-B", "-c", PANEL]
     deadline = monotonic() + 25
     panel = None
     receipt = None
@@ -292,7 +345,9 @@ def trial(run, connector, require_pad, vkms, desktop):
             require(not cancelled, "trial interrupted")
             active_tty()
             require(daemon.poll() is None, f"native daemon exited: {daemon.returncode}")
-            require(panel is None or panel.poll() is None, "foot exited")
+            if panel is not None and panel.poll() is not None:
+                reason = panel.stdout.read(240).decode(errors="replace") if panel.stdout else ""
+                raise RuntimeError(f"client exited {panel.returncode} before snapshot: {reason}")
             if (run / DISPLAY).is_socket() and (run / "yambaru.sock").is_socket():
                 snapshot = query("snapshot", end)
                 native = snapshot["native"]
@@ -300,7 +355,7 @@ def trial(run, connector, require_pad, vkms, desktop):
                 if reason is None and desktop:
                     current = desktop_receipt(snapshot, query("desktop", end), receipt)
                     if current is None:
-                        reason = "waiting for displayed foot focus" if receipt else "waiting for displayed workspace"
+                        reason = "waiting for displayed client focus" if receipt else "waiting for displayed workspace"
                     else:
                         receipt = current
                 if reason is None:
@@ -309,8 +364,25 @@ def trial(run, connector, require_pad, vkms, desktop):
         raise RuntimeError(f"{label}: {reason}")
 
     with child(server, run, env, stdin=None) as daemon:
-        state = sample("initial", True)
+        state = sample("initial", tap)
         head = state["outputs"][0]
+        if scale is not None:
+            client = ["yambaru-native-clients", "--cadence", run / DISPLAY]
+            end = min(deadline, monotonic() + 14)
+            with child(client, run, env, stdout=sp.PIPE) as panel:
+                focused = sample("focused", tap, state)
+                timed = sample("timed", tap, focused)
+                require(panel.poll() is None, "cadence client exited before timing")
+                data, _ = panel.communicate(timeout=max(0, end - monotonic()))
+                if panel.returncode:
+                    raise RuntimeError(f"cadence client exited {panel.returncode}: {data[:240].decode(errors='replace')}")
+                active_tty()
+                require(not cancelled and daemon.poll() is None, "cadence interrupted")
+                report = cadence_report(data, head, timed["outputs"][0], scale)
+            print(report)
+            return
+        client = ["foot", "--config=/dev/null", "-f", "monospace:size=19", "-W", "96x30",
+                  "-T", "Yambaru native smoke", sys.executable, "-I", "-B", "-c", PANEL]
         frames = [head["presented_frame"]]
         with child(client, run, dict(env, WAYLAND_DISPLAY=DISPLAY)) as panel:
             state = sample("focused", True, state)
@@ -353,10 +425,10 @@ if __name__ == "__main__":
         signal.signal(sig, cancel)
     os.umask(0o077)
     try:
-        runtime, connector, require_pad, vkms, desktop = preflight()
+        runtime, connector, require_pad, vkms, desktop, scale = preflight()
         with TemporaryDirectory(dir=runtime, prefix="smoke-") as directory:
             require(not cancelled, "trial interrupted")
-            trial(Path(directory), connector, require_pad, vkms, desktop)
+            trial(Path(directory), connector, require_pad, vkms, desktop, scale)
     except (OSError, RuntimeError, ValueError, TypeError, KeyError, sp.SubprocessError) as exc:
         print(f"Native smoke failed: {str(exc)[:300]}", file=sys.stderr)
         sys.exit(1)

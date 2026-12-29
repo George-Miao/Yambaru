@@ -167,6 +167,69 @@ class SeatTests(unittest.TestCase):
 
 
 class ControlTests(unittest.TestCase):
+    def test_cadence_scale_is_console_only(self):
+        self.assertEqual(runner.parse(["cadence"]), ("cadence", ()))
+        self.assertEqual(runner.parse(["arm", "--cadence"]), ("arm", ("--cadence", "120")))
+        self.assertEqual(runner.parse(["arm", "--cadence", "--scale", "1.7", "--vkms"]),
+                         ("arm", ("--cadence", "204", "--vkms")))
+        for value in ("nan", "inf", "-inf", "0", "3.01", "1.701", "/tmp/path"):
+            with self.subTest(value=value), self.assertRaises(RuntimeError):
+                runner.parse(["arm", "--cadence", "--scale", value])
+        for args in (["cadence", "--scale", "1.7"], ["cadence", "/tmp/client"],
+                     ["arm", "--scale", "1.7"], ["run", "--cadence"],
+                     ["arm", "--cadence", "--desktop"], ["arm", "--desktop", "--cadence"],
+                     ["arm", "--cadence", "--require-pad"], ["arm", "--cadence", "--scale"]):
+            with self.subTest(args=args), self.assertRaises(RuntimeError):
+                runner.parse(args)
+
+    def test_only_matching_requests_reach_admission(self):
+        class Refuse:
+            def active(self, deadline):
+                raise RuntimeError("admission")
+
+        for flags in ((), ("--desktop",), ("--cadence", "204")):
+            with self.subTest(flags=flags), tempfile.TemporaryDirectory() as directory:
+                path = Path(directory) / "control"
+                stopping = threading.Event()
+                with runner.endpoint(path, lambda: None) as server:
+                    thread = threading.Thread(target=runner.serve, args=(server, Refuse(), stopping, flags))
+                    thread.start()
+                    try:
+                        commands = {b"cadence --scale 1.7": b"invalid request",
+                                    b"cadence /tmp/client": b"invalid request",
+                                    b"cadence": b"cadence requires arm --cadence"}
+                        if "--cadence" in flags:
+                            commands[b"cadence"] = b"error: admission"
+                            for opcode in (b"run", b"verify", b"desktop-verify"):
+                                commands[opcode] = b"armed for cadence only"
+                        commands[b"stop"] = b"ok\nstopped"
+                        for opcode, expected in commands.items():
+                            with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as peer:
+                                peer.settimeout(2)
+                                peer.connect(str(path))
+                                peer.send(opcode)
+                                self.assertEqual(peer.recv(256), expected)
+                    finally:
+                        stopping.set()
+                        thread.join(timeout=2)
+                    self.assertFalse(thread.is_alive())
+
+    def test_cadence_requires_its_own_report_without_fallback(self):
+        valid = b"small: fps=20.000\nfull: fps=18.000\nPASS cadence: small and full presented.\n"
+        for response in (b"invalid request", b"ok\n" + DESKTOP_REPORT, b"ok\n" + valid):
+            peer, caller = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+            with self.subTest(response=response), peer, caller:
+                peer.send(response)
+                if response.endswith(valid):
+                    self.assertEqual(runner.request(caller, "cadence"), valid.decode().rstrip())
+                else:
+                    with self.assertRaises(RuntimeError):
+                        runner.request(caller, "cadence")
+                self.assertEqual(peer.recv(32), b"cadence")
+                peer.setblocking(False)
+                with self.assertRaises(BlockingIOError):
+                    peer.recv(32)
+
     def test_virtual_mode_is_fixed_at_arm(self):
         self.assertEqual(runner.parse(["arm", "--vkms"]), ("arm", ("--vkms",)))
         self.assertEqual(runner.parse(["arm", "--vkms", "--require-pad"]),
