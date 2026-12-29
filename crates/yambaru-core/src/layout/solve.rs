@@ -46,7 +46,7 @@ impl Insets {
 }
 
 impl Limits {
-    fn constrain(self, width: u32, height: u32) -> Size {
+    pub(super) fn constrain(self, width: u32, height: u32) -> Size {
         let width = width.clamp(self.min.width(), self.max.width());
         let height = height.clamp(self.min.height(), self.max.height());
         Size::new(width, height).expect("limits are positive surface sizes")

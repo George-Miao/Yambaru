@@ -224,7 +224,7 @@ action = "next-workspace"
     return epoch, moved
 
 
-def expansion_frame(pair, maximized, fullscreen):
+def window_frame(pair, maximized, fullscreen):
     # A newer ack can supersede a buffer before its callback. Drain both
     # clients after the matching frame and follow any replacement through
     # that barrier, even when only the XDG state changed.
@@ -244,29 +244,37 @@ def expansion_frame(pair, maximized, fullscreen):
                 if completed is None:
                     pair.send("sync")
                 completed = event["id"]
-    raise TimeoutError("desktop expansion frame")
+    raise TimeoutError("desktop window state frame")
 
 
-def expansions(pair, keyboard, epoch, owner):
+def window_states(pair, keyboard, epoch, owner):
     pair.send("commits")
     pair.wait("synced")
     head = idle_head(None, focused=True)
     previous = None
-    for code, maximized, fullscreen, label in (
-        (e.KEY_M, True, False, "Super+M maximized"),
-        (e.KEY_F, False, True, "Super+F fullscreen over maximize"),
-        (e.KEY_F, True, False, "Super+F restored maximize"),
-        (e.KEY_M, False, False, "Super+M restored tile"),
+    toggle_float = (e.KEY_LEFTSHIFT, e.KEY_SPACE)
+    for codes, state, label in (
+        ((e.KEY_M,), "maximized", "Super+M maximized"),
+        ((e.KEY_F,), "fullscreen", "Super+F fullscreen over maximize"),
+        ((e.KEY_F,), "maximized", "Super+F restored maximize"),
+        ((e.KEY_M,), "tiled", "Super+M restored tile"),
+        (toggle_float, "floating", "Super+Shift+Space floated"),
+        ((e.KEY_F,), "fullscreen", "Super+F fullscreen over float"),
+        ((e.KEY_F,), "floating", "Super+F restored float"),
+        (toggle_float, "tiled", "Super+Shift+Space retiled"),
     ):
         pair.events.clear()
-        chord(keyboard, code)
-        commit = expansion_frame(pair, maximized, fullscreen)
+        chord(keyboard, *codes)
+        maximized = state == "maximized"
+        fullscreen = state == "fullscreen"
+        commit = window_frame(pair, maximized, fullscreen)
         if previous:
             assert commit["serial"] != previous["serial"] and commit["id"] > previous["id"]
         previous = commit
         # No panel in this login: maximize and fullscreen are the same size.
         width = head["width"] if maximized or fullscreen else head["width"] // 2
-        assert (commit["width"], commit["height"]) == (width, head["height"])
+        height = head["height"] * 3 // 4 if state == "floating" else head["height"]
+        assert (commit["width"], commit["height"]) == (width, height), (state, commit)
         shown = idle_head(head["presented_frame"], focused=True)
         assert shown["generation"] == head["generation"] and shown["workspace"] == head["workspace"]
         current, _, spaces, controller = inventory(shown)
@@ -275,14 +283,15 @@ def expansions(pair, keyboard, epoch, owner):
         assert other["displayed"] == (not maximized and not fullscreen)
 
         if fullscreen:
-            # This press must neither leave fullscreen nor clear the restore target.
+            # Neither press may leave fullscreen or change the restore target.
             chord(keyboard, e.KEY_M)
+            chord(keyboard, *toggle_float)
         for down in (True, False):
             key(keyboard, e.KEY_A, down)
             pair.wait("key", client="B", key=e.KEY_A, pressed=down)
         pair.sync()
         assert not pair.all("keyboard_leave")
-        assert not any(ev["key"] in (e.KEY_M, e.KEY_F) for ev in pair.all("key"))
+        assert not any(ev["key"] in (e.KEY_M, e.KEY_F, e.KEY_SPACE) for ev in pair.all("key"))
         for event in pair.all("commit"):
             if event["client"] == "A":
                 assert not event["maximized"] and not event["fullscreen"]
@@ -307,7 +316,7 @@ def shortcuts(keyboard, frame):
             key(keyboard, e.KEY_F12, down)
             pair.wait("key", client="B", key=e.KEY_F12, pressed=down)
         epoch, owner = workspace_moves(pair, keyboard, head)
-        head = expansions(pair, keyboard, epoch, owner)
+        head = window_states(pair, keyboard, epoch, owner)
     empty_tail(head)
 
     # The invalid second command must not publish the first one. A failed

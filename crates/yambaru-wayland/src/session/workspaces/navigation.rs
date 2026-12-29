@@ -3,7 +3,7 @@
 
 use smithay::backend::input::AxisSource;
 use smithay::input::pointer::AxisFrame;
-use yambaru_core::control::{Lifetime, Role};
+use yambaru_core::control::{Lifetime, Role, Target};
 use yambaru_core::drag::Kind as Drag;
 use yambaru_core::layout::{Direction, Expansion, Mode};
 use yambaru_core::navigation::{Action, Kind, Preview};
@@ -447,19 +447,41 @@ impl State {
 
     // An attached dialog can travel with its family, but it has no layout
     // slot or independent XDG expansion state to toggle.
-    fn shortcut_placement(&self) -> Option<Placement> {
-        let placement = self.window_source()?.target().placement;
+    fn shortcut_target(&self) -> Option<Target> {
+        let target = self.window_source()?.target();
         let lab = self.workspaces.as_ref()?;
-        (lab.members.get(&placement.window) == Some(&self.focus_id()?)).then_some(placement)
+        (lab.members.get(&target.placement.window) == Some(&self.focus_id()?)).then_some(target)
+    }
+
+    fn toggle_floating(&mut self) {
+        let Some(target) = self.shortcut_target() else {
+            return;
+        };
+        let lab = self.workspaces.as_mut().unwrap();
+        let Placement { window, workspace } = target.placement;
+        let (_, head) = lab
+            .heads
+            .values()
+            .find(|(id, _)| *id == target.output)
+            .expect("presented output");
+        let size = lab.clients[&lab.members[&window]].committed_size();
+        if lab
+            .scene
+            .layout_mut(workspace)
+            .expect("owner workspace")
+            .toggle_floating(window, head.area, size)
+        {
+            self.navigation_changed();
+        }
     }
 
     fn toggle_expansion(&mut self, kind: Expansion) {
-        if let Some(placement) = self.shortcut_placement()
+        if let Some(target) = self.shortcut_target()
             && self
                 .workspaces
                 .as_mut()
                 .unwrap()
-                .toggle_expansion(placement, kind)
+                .toggle_expansion(target.placement, kind)
         {
             self.navigation_changed();
         }
@@ -541,6 +563,7 @@ impl State {
                     self.dirty = true;
                 }
             }
+            Shortcut::ToggleFloating => self.toggle_floating(),
             Shortcut::ToggleMaximized => self.toggle_expansion(Expansion::Maximized),
             Shortcut::ToggleFullscreen => self.toggle_expansion(Expansion::Fullscreen),
             Shortcut::PreviousWorkspace => self.step_workspace(-1),

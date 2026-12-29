@@ -51,6 +51,12 @@ exact command and tty, then `kill -TERM PID` with its numeric process ID.
 - **Super + Space** switches between scrolling columns and master-stack.
   **Super + arrow** focuses a neighbor. **Super + O** opens the overview.
   See [workspace controls](#workspace-lab-controls) for drag and resize.
+- **Super + Shift + Space** floats the focused window or returns it to
+  its tile. A new float starts centered, using the app's current size up
+  to three quarters of the work area in each direction, subject to the
+  app's limits. Move or resize it, retile it, then float it again on the
+  same workspace to restore those bounds. Restore a maximized or
+  fullscreen window before toggling floating.
 - **Super + M** maximizes the focused window within the work area.
   **Super + F** uses the whole display. Press the same shortcut again to
   restore the window. If you entered fullscreen from maximized, Super + F
@@ -77,8 +83,9 @@ action = "move-to-next-workspace"
 With [Home Manager](#optional-wayland-login), set
 `wayland.windowManager.yambaru.settings.keyboard.extra_bindings` to a list
 of the same entries. Only the desktop accepts `extra_bindings`, even an
-empty list. The move actions, `toggle-maximized` and `toggle-fullscreen`
-are also desktop-only. They run on press, not on release or repeat.
+empty list. The move actions, `toggle-floating`, `toggle-maximized` and
+`toggle-fullscreen` are also desktop-only. They run on press, not on
+release or repeat.
 
 **Explicit `keyboard.bindings` replaces all defaults.** Omit it to keep
 them or set `bindings = []` under `[keyboard]` to clear them. After includes
@@ -205,6 +212,7 @@ strings, not authenticated identities. Give each rule at least one effect:
 - `workspace = "new"` uses that output's last empty workspace, reusing an
   empty current workspace. Without `output`, use the ordinary output.
 - `floating = true` opens the window floating within the work area.
+  Super + Shift + Space can still return it to the tiled layout.
 
 Yambaru checks each independent window once, when its first buffer takes
 effect, not at initial configure. A missing or unmatched ID keeps ordinary

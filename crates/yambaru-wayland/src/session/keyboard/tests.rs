@@ -460,6 +460,12 @@ fn desktop_chords_own_one_pair_but_not_f12_or_inhibited_input() {
             Route::Fire(Action::MoveToPreviousWorkspace),
         ),
         (DESKTOP, 109, true, Route::Fire(Action::MoveToNextWorkspace)),
+        (DESKTOP, 57, false, Route::Fire(Action::ToggleLayout)),
+        (DESKTOP, 57, true, Route::Fire(Action::ToggleFloating)),
+        (OPEN, 57, true, Route::Forward),
+        (guarded, 57, true, Route::Consume),
+        (Gate::InhibitedDesktop, 57, true, Route::Forward),
+        (Gate::BlockedDesktop, 57, true, Route::Consume),
         (DESKTOP, 50, false, Route::Fire(Action::ToggleMaximized)),
         (DESKTOP, 33, false, Route::Fire(Action::ToggleFullscreen)),
         (OPEN, 50, false, Route::Forward),
@@ -499,6 +505,7 @@ fn window_edits_only_fire_on_a_fresh_press_after_cooldown() {
     for action in [
         Action::MoveToPreviousWorkspace,
         Action::MoveToNextWorkspace,
+        Action::ToggleFloating,
         Action::ToggleMaximized,
         Action::ToggleFullscreen,
     ] {

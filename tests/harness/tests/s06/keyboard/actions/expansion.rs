@@ -12,13 +12,13 @@ const M: u32 = 50;
 const F: u32 = 33;
 const O: u32 = 24;
 
-enum View {
+pub(super) enum View {
     Normal(i32, i32),
     Maximized,
     Fullscreen,
 }
 
-fn accept(app: &mut Client, view: View) {
+pub(super) fn accept(app: &mut Client, view: View) {
     // With no reservation the two sizes coincide. Require the wire flags and
     // paint a different frame so a retained maximize cannot pass as fullscreen.
     let (width, height, color) = match view {
@@ -26,7 +26,12 @@ fn accept(app: &mut Client, view: View) {
         Maximized => (640, 480, GREEN),
         Fullscreen => (640, 480, BLUE),
     };
-    app.configure(width, height);
+    let Event::Configure { serial, .. } = app.take("view configure", |event| {
+        matches!(*event, Event::Configure { width: w, height: h, .. } if (w, h) == (width, height))
+    }) else {
+        unreachable!()
+    };
+    assert_eq!(app.client.pending_configure(), Some(serial));
     assert_eq!(app.client.maximized(), matches!(view, Maximized));
     assert_eq!(
         app.client.fullscreen_configured(),
@@ -37,7 +42,7 @@ fn accept(app: &mut Client, view: View) {
     app.expect(Event::Frame(id));
 }
 
-fn steady(app: &Client, focus: Surface) {
+pub(super) fn steady(app: &Client, focus: Surface) {
     assert_eq!(app.client.keyboard_focus(), Some(focus));
     assert!(
         !app.pending.iter().any(|e| matches!(

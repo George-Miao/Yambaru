@@ -14,6 +14,7 @@ use super::{
 use crate::{BLUE, BTN_LEFT, head, isolated, reset, server, status};
 
 mod expansion;
+mod floating;
 
 const Q: u32 = 16;
 const ENTER: u32 = 28;

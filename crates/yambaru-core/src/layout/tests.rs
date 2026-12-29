@@ -208,6 +208,106 @@ fn panels_single_gap_floats_and_expansion_restore_logical_positions() {
 }
 
 #[test]
+fn floating_preserves_both_layouts_and_restores_the_last_unclipped_request() {
+    let mut state = layout(&[A, B, C]);
+    let output = rect(-825, 11, 825, 632);
+    state.reserved.left = 24;
+    state.reserved.top = 31;
+    let client = Size::new(321, 600).unwrap();
+    state.mode = Mode::Master;
+    state.focus(C);
+    let master = state.solve(output).unwrap();
+    state.mode = Mode::Scroll;
+    state.set_width(A, logical(257));
+    state.place(B, at(A, Direction::Down));
+    state.focus(B);
+    let grouped = state.solve(output).unwrap();
+    assert!(state.toggle_floating(B, output, client));
+    let plan = state.solve(output).unwrap();
+    assert_eq!(order(&plan), [A, C, B]);
+    assert_eq!(slot(&plan, B).rect, rect(-561, 117, 321, 450));
+    assert_eq!(slot(&plan, A).rect, rect(-801, 42, 257, 601));
+
+    // A move and resize write a new request. Toggling on a smaller output
+    // must not overwrite it with the visible title-bar handle.
+    let requested = rect(480, 425, 218, 143);
+    state.placement_mut(B).unwrap().floating = Some(requested);
+    let small = rect(11, -40, 150, 121);
+    let visible = slot(&state.solve(small).unwrap(), B).clip.unwrap();
+    assert_eq!(visible, rect(129, 49, 32, 32));
+    assert!(state.toggle_floating(B, small, visible.size));
+    assert_eq!(state.solve(output).unwrap(), grouped);
+    state.mode = Mode::Master;
+    assert_eq!(state.solve(output).unwrap(), master);
+    assert!(state.toggle_floating(B, output, client));
+    assert_eq!(
+        slot(&state.solve(output).unwrap(), B).rect,
+        rect(-321, 467, 218, 143)
+    );
+    assert!(state.toggle_floating(B, output, client));
+    state.remove(B);
+    state.insert(B, Limits::default());
+    assert!(state.toggle_floating(B, output, client));
+    assert_eq!(
+        slot(&state.solve(output).unwrap(), B).rect,
+        rect(-561, 117, 321, 450)
+    );
+}
+
+#[test]
+fn floating_respects_constraints_visibility_and_the_available_work_area() {
+    let mut state = layout(&[A, B]);
+    let output = rect(5, 30, 401, 201);
+    let client = output.size;
+    let fixed = Size::new(320, 75).unwrap();
+    state.placement_mut(A).unwrap().limits = Limits::new(fixed, fixed).unwrap();
+    assert!(!state.toggle_floating(C, output, client));
+    state.placement_mut(A).unwrap().visible = false;
+    assert!(!state.toggle_floating(A, output, client));
+    state.placement_mut(A).unwrap().visible = true;
+    state.reserved.top = 201;
+    assert!(!state.toggle_floating(A, output, client));
+    state.reserved.top = 0;
+    for (id, kind) in [(B, Expansion::Maximized), (A, Expansion::Fullscreen)] {
+        state.expand(Some((id, kind)));
+        assert!(!state.toggle_floating(A, output, client));
+        assert_eq!(state.expansion(), Some((id, kind)));
+    }
+    state.expand(None);
+    assert!(state.toggle_floating(A, output, client));
+    assert_eq!(
+        slot(&state.solve(output).unwrap(), A).rect,
+        rect(45, 93, 320, 75)
+    );
+    let tiny = rect(-1, -1, 1, 1);
+    assert!(state.toggle_floating(B, tiny, client));
+    let plan = state.solve(tiny).unwrap();
+    assert_eq!(order(&plan), [A, B]);
+    assert_eq!(slot(&plan, B).rect, tiny);
+}
+
+#[test]
+fn retiling_reveals_the_old_column_even_after_panning_away() {
+    let mut state = layout(&[A, B, C, D]);
+    let output = rect(0, 0, 600, 400);
+    state.center = Center::Never;
+    state.focus(D);
+    let tiled = state.solve(output).unwrap();
+    assert!(state.toggle_floating(D, output, slot(&tiled, D).rect.size));
+    state.pan(-600);
+    assert_eq!(
+        slot(&state.solve(output).unwrap(), A)
+            .clip
+            .unwrap()
+            .origin
+            .x,
+        0
+    );
+    assert!(state.toggle_floating(D, output, output.size));
+    assert_eq!(state.solve(output).unwrap(), tiled);
+}
+
+#[test]
 fn constrained_rows_redistribute_and_impossible_minima_clip_without_overlap() {
     let mut state = layout(&[A, B, C]);
     let output = rect(0, 0, 200, 200);

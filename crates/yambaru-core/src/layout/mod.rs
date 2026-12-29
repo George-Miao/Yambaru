@@ -14,7 +14,7 @@ pub use resize::Resize;
 pub use solve::CoordinateOverflow;
 
 use crate::WindowId;
-use crate::geometry::{Rect, Size};
+use crate::geometry::{Point, Rect, Size};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Mode {
@@ -142,6 +142,8 @@ impl Default for Preset {
 #[derive(Debug)]
 struct Tile {
     placement: Placement,
+    // Work-relative request while tiled. Removing the placement retires it.
+    last_float: Option<Rect>,
     preset: Preset,
 }
 
@@ -248,6 +250,7 @@ impl Layout {
                 visible: true,
                 floating: None,
             },
+            last_float: None,
             preset,
         });
         let index = self
@@ -366,6 +369,44 @@ impl Layout {
     /// unrepresentable origin offers no placement.
     pub fn work(&self, output: Rect) -> Option<Rect> {
         self.reserved.apply(output).ok()?
+    }
+
+    /// Toggle the focused placement without removing it from either tiled
+    /// order. The first float leaves room around the committed client size.
+    /// Later toggles restore the request, not a particular display's clip.
+    pub fn toggle_floating(&mut self, id: WindowId, output: Rect, committed: Size) -> bool {
+        if self
+            .expansion
+            .is_some_and(|(w, _)| self.tiles[&w].placement.visible)
+        {
+            return false;
+        }
+        let Some(work) = self.work(output) else {
+            return false;
+        };
+        let Some(tile) = self.tiles.get_mut(&id).filter(|t| t.placement.visible) else {
+            return false;
+        };
+        if let Some(rect) = tile.placement.floating.take() {
+            tile.last_float = Some(rect);
+        } else {
+            let rect = tile.last_float.take().unwrap_or_else(|| {
+                let cap = Ratio::new(3, 4).unwrap();
+                let size = tile.placement.limits.constrain(
+                    committed.width().min(cap.of(work.size.width())),
+                    committed.height().min(cap.of(work.size.height())),
+                );
+                Rect {
+                    origin: Point {
+                        x: (work.size.width().saturating_sub(size.width()) / 2) as i32,
+                        y: (work.size.height().saturating_sub(size.height()) / 2) as i32,
+                    },
+                    size,
+                }
+            });
+            tile.placement.floating = Some(rect);
+        }
+        self.focus(id)
     }
 
     /// Positive logical deltas reveal the right side of the strip.

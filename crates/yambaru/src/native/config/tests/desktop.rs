@@ -58,6 +58,12 @@ fn extra_bindings_extend_only_the_selected_desktop_shortcuts() {
         modifiers = ["super"]
         action = "toggle-fullscreen"
         trigger = "press"
+
+        [[keyboard.extra_bindings]]
+        symbol = "space"
+        modifiers = ["super", "ctrl"]
+        action = "toggle-floating"
+        cooldown_ms = 250
     "#;
     let defaults = keyboard::Profile::desktop().bindings.unwrap();
     for (base, expected) in [("", defaults.as_slice()), ("keyboard.bindings=[]", &[][..])] {
@@ -66,8 +72,8 @@ fn extra_bindings_extend_only_the_selected_desktop_shortcuts() {
         let bindings = file.keyboard.resolve(true).unwrap().bindings.unwrap();
         let (base, additions) = bindings.split_at(expected.len());
         assert_eq!(base, expected);
-        let [previous, next, maximize, fullscreen] = additions else {
-            panic!("expected both moves and both toggles after the selected shortcuts");
+        let [previous, next, maximize, fullscreen, floating] = additions else {
+            panic!("expected both moves and all three toggles after the selected shortcuts");
         };
         assert_eq!(previous.action, Action::MoveToPreviousWorkspace);
         assert_eq!(previous.key, Key::Symbol("Home".into()));
@@ -81,6 +87,9 @@ fn extra_bindings_extend_only_the_selected_desktop_shortcuts() {
         assert_eq!(fullscreen.action, Action::ToggleFullscreen);
         assert_eq!(fullscreen.key, Key::Symbol("comma".into()));
         assert!(fullscreen.modifiers.logo);
+        assert_eq!(floating.action, Action::ToggleFloating);
+        assert_eq!(floating.trigger, Trigger::Press);
+        assert_eq!(floating.cooldown_ms, 250);
         parse(text.as_bytes(), Policy::DesktopLogin).unwrap();
     }
 }
@@ -107,6 +116,7 @@ fn extra_bindings_cannot_shadow_a_chord_in_any_layout() {
         // Physical M on US produces a comma on French AZERTY.
         ("", "symbol='comma'\nmodifiers=['super']"),
         ("", "symbol='s'\nmodifiers=['shift','super']"),
+        ("", "symbol='space'\nmodifiers=['shift','super']"),
         ("", "symbol='Page_Down'\nmodifiers=['shift','super']"),
         // Physical Y on US is Z on German.
         (
@@ -154,6 +164,7 @@ fn native_rejects_desktop_commands_but_keeps_layout_switching() {
         "'quit'",
         "'spawn'\ncommand=['foot']",
         "'toggle-layout'",
+        "'toggle-floating'",
         "'toggle-maximized'",
         "'toggle-fullscreen'",
         "'previous-workspace'",
@@ -174,16 +185,19 @@ fn native_rejects_desktop_commands_but_keeps_layout_switching() {
 
 #[test]
 fn window_toggles_require_a_press() {
-    for action in ["toggle-maximized", "toggle-fullscreen"] {
-        for trigger in ["release", "repeat"] {
-            let text = format!(
-                "version=1\n[[keyboard.bindings]]\ncode=33\naction='{action}'\ntrigger='{trigger}'"
-            );
-            let error = parse(text.as_bytes(), Policy::DesktopLogin).err().unwrap();
-            assert!(
-                error.to_string().contains("press"),
-                "{action} on {trigger}: {error}"
-            );
+    for action in ["toggle-floating", "toggle-maximized", "toggle-fullscreen"] {
+        for list in ["bindings", "extra_bindings"] {
+            for trigger in ["release", "repeat"] {
+                let text = format!(
+                    "version=1\n[[keyboard.{list}]]\ncode=33\naction='{action}'\ntrigger='\
+                     {trigger}'"
+                );
+                let error = parse(text.as_bytes(), Policy::DesktopLogin).err().unwrap();
+                assert!(
+                    error.to_string().contains("press"),
+                    "{list}: {action} on {trigger}: {error}"
+                );
+            }
         }
     }
 }

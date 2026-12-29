@@ -125,6 +125,7 @@ let
         "focus-down"
         "next-layout"
         "toggle-layout"
+        "toggle-floating"
         "toggle-maximized"
         "toggle-fullscreen"
         "previous-workspace"
@@ -218,6 +219,7 @@ let
     assert lib.assertMsg (
       b.trigger or "press" == "press"
       || !(lib.elem b.action [
+        "toggle-floating"
         "toggle-maximized"
         "toggle-fullscreen"
         "move-to-previous-workspace"

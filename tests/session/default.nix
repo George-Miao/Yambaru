@@ -269,11 +269,36 @@ let
     action = "toggle-fullscreen";
     trigger = "press";
   };
+  floating = {
+    symbol = "space";
+    modifiers = [
+      "super"
+      "ctrl"
+    ];
+    action = "toggle-floating";
+    cooldown_ms = 250;
+  };
   toggles = [
     maximize
     fullscreen
+    floating
   ];
   remapped = file { keyboard.bindings = toggles; };
+  spaceKey =
+    modifier:
+    file {
+      keyboard.extra_bindings = [
+        (
+          floating
+          // {
+            modifiers = [
+              "super"
+              modifier
+            ];
+          }
+        )
+      ];
+    };
   commaKey =
     second:
     file {
@@ -532,6 +557,12 @@ in
     assert rejected {
       keyboard.extra_bindings = [ (fullscreen // { trigger = "repeat"; }) ];
     };
+    assert rejected {
+      keyboard.bindings = [ (floating // { trigger = "release"; }) ];
+    };
+    assert rejected {
+      keyboard.extra_bindings = [ (floating // { trigger = "repeat"; }) ];
+    };
     assert rejected { desktop.idle_lock_seconds = 0; };
     assert !(rejected { desktop.idle_lock_seconds = 1; });
     assert rejected { desktop.idle_lock_seconds = 86401; };
@@ -585,6 +616,7 @@ in
       assert remapped["keyboard"] == {"bindings": [
           {"code": 33, "modifiers": ["super"], "action": "toggle-maximized", "cooldown_ms": 150},
           {"symbol": "comma", "modifiers": ["super"], "action": "toggle-fullscreen", "trigger": "press"},
+          {"symbol": "space", "modifiers": ["super", "ctrl"], "action": "toggle-floating", "cooldown_ms": 250},
       ]}
       cleared_moves = tomllib.loads(Path("${clearMoves}").read_text())
       assert cleared_moves["include"] == ["moves.toml"]
@@ -656,6 +688,7 @@ in
       for good, bad in (
           ("${remapped}", "${file { keyboard.extra_bindings = toggles; }}"),
           ("${commaKey "gb"}", "${commaKey "fr"}"),
+          ("${spaceKey "ctrl"}", "${spaceKey "shift"}"),
           ("${pageKey "ctrl"}", "${pageKey "shift"}"),
           ("${layoutKeys "gb"}", "${layoutKeys "de"}"),
       ):

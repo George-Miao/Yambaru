@@ -541,6 +541,7 @@ enum Command {
     StopSharing,
     Spawn,
     ToggleLayout,
+    ToggleFloating,
     ToggleMaximized,
     ToggleFullscreen,
     PreviousWorkspace,
@@ -571,6 +572,7 @@ impl Command {
                 Action::Spawn(argv.into())
             }
             Self::ToggleLayout => Action::ToggleLayout,
+            Self::ToggleFloating => Action::ToggleFloating,
             Self::ToggleMaximized => Action::ToggleMaximized,
             Self::ToggleFullscreen => Action::ToggleFullscreen,
             Self::PreviousWorkspace => Action::PreviousWorkspace,
