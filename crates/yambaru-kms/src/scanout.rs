@@ -2,9 +2,11 @@ use std::io;
 use std::os::fd::AsFd;
 use std::rc::Rc;
 
-use drm::buffer::{Buffer, DrmFourcc};
-use drm::control::dumbbuffer::DumbBuffer;
+use drm::buffer::DrmFourcc;
 use drm::control::{Device, Mode, PageFlipEvent, crtc, framebuffer, from_u32};
+use drm_ffi::drm_mode_create_dumb;
+use drm_ffi::mode::dumbbuffer;
+use memmap2::{MmapMut, MmapOptions};
 
 use crate::atomic::Request;
 use crate::card::{Card, Link, Nodes};
@@ -31,13 +33,14 @@ pub(super) enum PresentError {
 
 struct Surface {
     card: Rc<Card>,
-    buffer: DumbBuffer,
+    buffer: drm_mode_create_dumb,
     fb: framebuffer::Handle,
+    map: Option<MmapMut>,
 }
 
 impl Surface {
     fn new(card: Rc<Card>, size: (u32, u32), format: DrmFourcc) -> io::Result<Self> {
-        let buffer = card.create_dumb_buffer(size, format, 32)?;
+        let buffer = dumbbuffer::create(card.as_fd(), size.0, size.1, 32, 0)?;
         // Legacy ADDFB can choose a different channel order. Bind the exact
         // one-plane fourcc used by the renderer and primary plane instead.
         let fb = match drm_ffi::mode::add_fb2(
@@ -45,43 +48,77 @@ impl Surface {
             size.0,
             size.1,
             format as u32,
-            &[buffer.handle().into(), 0, 0, 0],
-            &[buffer.pitch(), 0, 0, 0],
+            &[buffer.handle, 0, 0, 0],
+            &[buffer.pitch, 0, 0, 0],
             &[0; 4],
             &[0; 4],
             0,
         ) {
             Ok(fb) => from_u32(fb.fb_id).expect("DRM returned a zero framebuffer ID"),
             Err(e) => {
-                let _ = card.destroy_dumb_buffer(buffer);
+                let _ = dumbbuffer::destroy(card.as_fd(), buffer.handle);
                 return Err(e);
             }
         };
-        Ok(Self { card, buffer, fb })
+        Ok(Self {
+            card,
+            buffer,
+            fb,
+            map: None,
+        })
+    }
+
+    // Map on first write so a failed map remains retryable at the same
+    // boundary as before. Keep the page tables warm across subsequent flips.
+    fn pixels(&mut self) -> io::Result<&mut [u8]> {
+        if self.map.is_none() {
+            let len = mapping_len(&self.buffer)?;
+            let fd = self.card.as_fd();
+            let offset = dumbbuffer::map(fd, self.buffer.handle, 0, 0)?.offset;
+            // SAFETY: This unexported, fixed-size allocation has one mapping,
+            // dropped before its handle. KMS only reads it. We borrow pixels
+            // before modeset or for the idle slot selected by Flips::submit,
+            // never while queued or displayed.
+            self.map = Some(unsafe { MmapOptions::new().offset(offset).len(len).map_mut(&fd)? });
+        }
+        Ok(self.map.as_deref_mut().unwrap())
     }
 
     fn draw(
         &mut self,
         draw: impl FnOnce(&mut [u8], i32, i32, usize) -> io::Result<()>,
     ) -> Result<(), PresentError> {
-        let (width, height) = self.buffer.size();
-        let stride = self.buffer.pitch() as usize;
-        let mut map = self
-            .card
-            .map_dumb_buffer(&mut self.buffer)
-            .map_err(PresentError::Device)?;
-        let pixels = map
-            .get_mut(..stride * height as usize)
-            .ok_or_else(|| PresentError::Device(io::ErrorKind::InvalidData.into()))?;
-        draw(pixels, width as i32, height as i32, stride).map_err(PresentError::Draw)
+        let width = self.buffer.width as i32;
+        let height = self.buffer.height as i32;
+        let stride = self.buffer.pitch as usize;
+        let map = self.pixels().map_err(PresentError::Device)?;
+        draw(&mut map[..stride * height as usize], width, height, stride)
+            .map_err(PresentError::Draw)
     }
 }
 
 impl Drop for Surface {
     fn drop(&mut self) {
+        drop(self.map.take());
         let _ = self.card.destroy_framebuffer(self.fb);
-        let _ = self.card.destroy_dumb_buffer(self.buffer);
+        let _ = dumbbuffer::destroy(self.card.as_fd(), self.buffer.handle);
     }
+}
+
+// Map the full DRM allocation, but expose only the pitched rows to draw.
+fn mapping_len(buffer: &drm_mode_create_dumb) -> io::Result<usize> {
+    let row = u64::from(buffer.width) * 4;
+    let pitch = u64::from(buffer.pitch);
+    if row == 0
+        || buffer.height == 0
+        || buffer.height > i32::MAX as u32
+        || pitch < row
+        || pitch * u64::from(buffer.height) > buffer.size
+        || buffer.size > isize::MAX as u64
+    {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(buffer.size as usize)
 }
 
 // Keep both SDR buffers available for rollback even under VRAM pressure.
@@ -205,7 +242,7 @@ impl Scanout {
                 let size = (u32::from(width), u32::from(height));
                 let mut front = Surface::new(card.clone(), size, DrmFourcc::Xrgb8888)?;
                 let back = Surface::new(card.clone(), size, DrmFourcc::Xrgb8888)?;
-                card.map_dumb_buffer(&mut front.buffer)?.fill(0);
+                front.pixels()?.fill(0);
                 let mut error = io::Error::from(io::ErrorKind::Unsupported);
                 for &route in routes {
                     match Modeset::enable(&card, route, &link, mode, front.fb) {
@@ -421,6 +458,26 @@ mod tests {
     use drm::control::from_u32;
 
     use super::*;
+
+    #[test]
+    fn scanout_requires_complete_pitched_rows_within_a_mappable_allocation() {
+        let mut buffer = drm_mode_create_dumb {
+            width: 13,
+            height: 2,
+            pitch: 64,
+            size: 4096,
+            ..Default::default()
+        };
+        assert_eq!(mapping_len(&buffer).unwrap(), 4096);
+        for (pitch, size) in [(48, 4096), (64, 127), (64, u64::MAX)] {
+            buffer.pitch = pitch;
+            buffer.size = size;
+            assert_eq!(
+                mapping_len(&buffer).unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+        }
+    }
 
     #[test]
     fn a_reused_crtc_cannot_consume_a_retired_cookie_or_another_heads_frame() {

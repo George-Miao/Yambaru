@@ -2208,6 +2208,7 @@ dependencies = [
  "drm",
  "drm-ffi",
  "libseat",
+ "memmap2",
  "rustix",
  "udev",
 ]
