@@ -11,6 +11,7 @@ mod policy;
 mod tests;
 
 use std::collections::BTreeMap;
+use std::num::NonZeroU16;
 use std::sync::Arc;
 use std::{fmt, io};
 
@@ -144,6 +145,32 @@ pub enum Action {
     FocusRight,
     FocusUp,
     FocusDown,
+    FocusUpOrPreviousWorkspace,
+    FocusDownOrNextWorkspace,
+    SwitchFocusLayer,
+    MoveColumnLeft,
+    MoveColumnRight,
+    MoveColumnToFirst,
+    MoveColumnToLast,
+    FocusColumnFirst,
+    FocusColumnLast,
+    MoveWindowUpOrToPreviousWorkspace,
+    MoveWindowDownOrToNextWorkspace,
+    CenterColumn,
+    CenterVisibleColumns,
+    DecreaseColumnWidth,
+    IncreaseColumnWidth,
+    DecreaseWindowHeight,
+    IncreaseWindowHeight,
+    ConsumeOrExpelLeft,
+    ConsumeOrExpelRight,
+    FocusWorkspace(NonZeroU16),
+    MoveToWorkspace(NonZeroU16),
+    MoveColumnToWorkspace(NonZeroU16),
+    MoveColumnToPreviousWorkspace,
+    MoveColumnToNextWorkspace,
+    MoveWorkspaceUp,
+    MoveWorkspaceDown,
     NextLayout,
     ToggleLayout,
     ToggleVertical,

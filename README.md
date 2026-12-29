@@ -428,6 +428,46 @@ those desktop features. Both use the same renderer selection and output
 color settings. HDR changes how a monitor displays the scene, not which
 desktop features are available.
 
+### Moving columns and workspaces
+
+Bind these desktop actions to your preferred keys. For example, this adds
+**Super + Shift + Left / Right** to swap columns, **Super + 2** to switch
+workspaces and **Super + Shift + 2** to take the focused column along:
+
+```toml
+version = 1
+[keyboard]
+extra_bindings = [
+    { code = 105, modifiers = ["super", "shift"], action = "move-column-left" },
+    { code = 106, modifiers = ["super", "shift"], action = "move-column-right" },
+    { code = 3, modifiers = ["super"], action = "focus-workspace", workspace = 2 },
+    { code = 3, modifiers = ["super", "shift"], action = "move-column-to-workspace", workspace = 2 },
+]
+```
+
+- Workspace positions start at 1 on the keyboard's output. Positions beyond
+  the list select the empty last workspace, without creating gaps. Use
+  `move-to-workspace` to move only the focused window. Only these three
+  numbered actions take `workspace` (1 to 65535).
+- `move-workspace-up` and `move-workspace-down` reorder the current workspace
+  without moving the empty tail. `move-column-to-previous-workspace` and
+  `move-column-to-next-workspace` follow the whole column. A hidden row or
+  conflicting placement blocks the group move instead of splitting it.
+- `focus-up-or-previous-workspace` and `focus-down-or-next-workspace` switch
+  workspaces when there is no neighbor. `move-window-up-or-to-previous-workspace`
+  and `move-window-down-or-to-next-workspace` reorder a row first, then move
+  that window across a workspace boundary. Replace the existing arrow bindings
+  in `keyboard.bindings` to use these instead of plain directional focus.
+- In scrolling layouts, `focus-column-first`, `focus-column-last`,
+  `move-column-to-first` and `move-column-to-last` reach the ends of the strip.
+  `consume-or-expel-left` and `consume-or-expel-right` stack or separate a row.
+  `center-column` and `center-visible-columns` adjust the viewport.
+- `increase-column-width`, `decrease-column-width`, `increase-window-height`
+  and `decrease-window-height` adjust sizing in ten percentage point steps.
+  `switch-focus-layer` moves focus between floating and tiled windows.
+
+Use a press, not release or repeat, for movement, grouping and sizing.
+
 ### Check desktop settings
 
 Before trying a login, check your chosen `desktop.toml` example from the

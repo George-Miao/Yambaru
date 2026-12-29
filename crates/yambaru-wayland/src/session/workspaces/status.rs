@@ -35,16 +35,17 @@ impl Workspaces {
         ))
     }
 
+    pub(in crate::session::workspaces) fn current_head(&self, output: OutputId) -> bool {
+        self.displayed
+            .get(&output)
+            .and_then(|shown| shown.targets.head.as_ref())
+            .is_some_and(|head| head.current(&self.scene))
+    }
+
     /// Axis-sensitive input must agree with both policy and the last flip.
     pub(in crate::session::workspaces) fn current_mode(&self, output: OutputId) -> Option<Mode> {
         let (workspace, mode, _) = self.view(output)?;
-        if mode == Mode::Split
-            && !self.displayed[&output]
-                .targets
-                .head
-                .as_ref()?
-                .current(&self.scene)
-        {
+        if mode == Mode::Split && !self.current_head(output) {
             return None;
         }
         (self.scene.layout(workspace)?.mode() == mode).then_some(mode)

@@ -37,6 +37,26 @@ impl Action {
             self,
             Self::MoveToPreviousWorkspace
                 | Self::MoveToNextWorkspace
+                | Self::MoveColumnLeft
+                | Self::MoveColumnRight
+                | Self::MoveColumnToFirst
+                | Self::MoveColumnToLast
+                | Self::MoveWindowUpOrToPreviousWorkspace
+                | Self::MoveWindowDownOrToNextWorkspace
+                | Self::CenterColumn
+                | Self::CenterVisibleColumns
+                | Self::DecreaseColumnWidth
+                | Self::IncreaseColumnWidth
+                | Self::DecreaseWindowHeight
+                | Self::IncreaseWindowHeight
+                | Self::ConsumeOrExpelLeft
+                | Self::ConsumeOrExpelRight
+                | Self::MoveToWorkspace(_)
+                | Self::MoveColumnToWorkspace(_)
+                | Self::MoveColumnToPreviousWorkspace
+                | Self::MoveColumnToNextWorkspace
+                | Self::MoveWorkspaceUp
+                | Self::MoveWorkspaceDown
                 | Self::RotateSplit
                 | Self::CycleSplit
                 | Self::StackLeft

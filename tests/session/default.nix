@@ -1108,7 +1108,42 @@ in
     assert lib.all (
       binding: rejected { keyboard.extra_bindings = [ (binding // { modifiers = [ "ctrl" ]; }) ]; }
     ) windowSwitches;
+    assert lib.all
+      (
+        fields:
+        rejected {
+          keyboard.bindings = [
+            (
+              {
+                code = 3;
+                action = "move-column-to-workspace";
+              }
+              // fields
+            )
+          ];
+        }
+      )
+      [
+        { }
+        { workspace = 0; }
+        { workspace = 65536; }
+        {
+          workspace = 2;
+          trigger = "repeat";
+        }
+      ];
+    assert
+      !(rejected {
+        keyboard.bindings = [
+          {
+            code = 3;
+            action = "focus-workspace";
+            workspace = 2;
+          }
+        ];
+      });
     assert lib.all (fields: rejected { keyboard.extra_bindings = [ (shortcutHelp // fields) ]; }) [
+      { workspace = 2; }
       { name = "notes"; }
       { command = [ "foot" ]; }
       { label = ""; }

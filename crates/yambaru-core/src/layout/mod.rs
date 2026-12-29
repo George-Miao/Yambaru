@@ -204,8 +204,10 @@ struct Column {
     preset: Preset,
     // One requested share. The other visible rows divide the remainder.
     height: Option<(WindowId, Ratio)>,
-    // None splits the column. Suppression leaves the preferred tab intact.
-    tab: Option<WindowId>,
+    // Keep the active row even in a split so an endpoint jump can return
+    // to it. Suppression leaves the preferred tab intact.
+    selected: WindowId,
+    tabbed: bool,
 }
 
 impl Column {
@@ -214,7 +216,8 @@ impl Column {
             rows: vec![window],
             preset,
             height: None,
-            tab: None,
+            selected: window,
+            tabbed: false,
         }
     }
 }
@@ -223,7 +226,7 @@ impl Column {
 struct Reveal {
     window: WindowId,
     // After unstacking, show the old group too if both columns fit.
-    left: Option<WindowId>,
+    beside: Option<WindowId>,
 }
 
 #[derive(Debug, Default)]
@@ -259,9 +262,9 @@ impl Strip {
         }
     }
 
-    fn expose(&mut self, window: WindowId, left: Option<WindowId>, delta: i32) {
+    fn expose(&mut self, window: WindowId, beside: Option<WindowId>, delta: i32) {
         self.pan = Some(self.panned(delta).unwrap_or_default());
-        self.reveal = Some(Reveal { window, left });
+        self.reveal = Some(Reveal { window, beside });
     }
 
     fn column(&self, id: WindowId) -> Option<usize> {
@@ -303,8 +306,8 @@ impl Strip {
         if let Some(reveal) = &mut self.reveal {
             if reveal.window == id {
                 self.reveal = None;
-            } else if reveal.left == Some(id) {
-                reveal.left = None;
+            } else if reveal.beside == Some(id) {
+                reveal.beside = None;
             }
         }
         let focused = self.focus == Some(id);
@@ -324,30 +327,27 @@ impl Strip {
         }
     }
 
-    fn select_tab(&mut self, window: WindowId) {
-        if let Some(column) = self
-            .columns
-            .iter_mut()
-            .find(|column| column.tab.is_some() && column.rows.contains(&window))
-        {
-            column.tab = Some(window);
-        }
+    fn select(&mut self, window: WindowId) {
+        let index = self.column(window).expect("every tile belongs to a column");
+        self.columns[index].selected = window;
     }
 
     fn detach(&mut self, index: usize, id: WindowId) {
         let column = &mut self.columns[index];
         let position = column.rows.iter().position(|&row| row == id).unwrap();
         column.rows.remove(position);
-        if column.rows.len() < 2 {
-            column.tab = None;
-        } else if column.tab == Some(id) {
-            column.tab = column.rows.get(position).or(column.rows.last()).copied();
+        if column.rows.is_empty() {
+            self.columns.remove(index);
+            return;
+        }
+        if column.rows.len() == 1 {
+            column.tabbed = false;
+        }
+        if column.selected == id {
+            column.selected = column.rows[position.min(column.rows.len() - 1)];
         }
         if column.height.is_some_and(|(row, _)| row == id) {
             column.height = None;
-        }
-        if column.rows.is_empty() {
-            self.columns.remove(index);
         }
     }
 
@@ -634,7 +634,7 @@ impl Layout {
         }
         match self.mode {
             Mode::Scroll | Mode::Vertical => {
-                self.strip.select_tab(id);
+                self.strip.select(id);
                 self.strip.focus(id);
                 self.strip.pan = None;
                 self.strip.pinned = false;
@@ -811,7 +811,7 @@ impl Layout {
         }
         match self.mode {
             Mode::Scroll | Mode::Vertical => {
-                self.strip.select_tab(window);
+                self.strip.select(window);
                 self.strip.expose(window, None, delta);
             }
             Mode::Split => self.split.focus = Some(window),

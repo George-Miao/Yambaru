@@ -13,6 +13,8 @@ use super::{
 };
 use crate::{BLUE, BTN_LEFT, head, isolated, reset, server, status};
 
+mod columns;
+mod desktops;
 mod expansion;
 mod floating;
 mod grid;
@@ -33,6 +35,13 @@ const ENTER: u32 = 28;
 const SPACE: u32 = 57;
 const PAGE_UP: u32 = 104;
 const PAGE_DOWN: u32 = 109;
+
+// Wait for a real frame when no client configure or focus event can serve
+// as a presentation barrier. Do not use for no-op boundary keys.
+fn change(server: &Server, key: u32, time: u32) {
+    server.refresh(move |s| s.input(Key(key, true, time)));
+    server.input(Key(key, false, time + 1));
+}
 
 fn request(server: &Server) -> Option<Request> {
     server.call(|s| s.take_desktop_request())

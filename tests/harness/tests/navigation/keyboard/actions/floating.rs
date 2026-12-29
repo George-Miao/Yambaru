@@ -154,3 +154,52 @@ fn maximize_and_pointer_grab_protect_the_tile() {
         },
     );
 }
+
+#[test]
+#[ignore = "requires the opt-in headless desktop session"]
+fn focus_switches_layers_without_retiling_either_client() {
+    use super::{Action, Binding, Match, Modifiers, Profile, Trigger, install};
+
+    desktop(
+        "keyboard::actions::floating::focus_switches_layers_without_retiling_either_client",
+        |runtime, server| {
+            let mut profile = Profile::desktop();
+            profile.bindings.as_mut().unwrap().push(Binding {
+                key: Match::Code(47),
+                modifiers: Modifiers {
+                    logo: true,
+                    shift: true,
+                    ..Modifiers::default()
+                },
+                action: Action::SwitchFocusLayer,
+                trigger: Trigger::Press,
+                cooldown_ms: 0,
+                label: None,
+            });
+            install(server, profile);
+            let (mut tile, mut floating) = super::grouping::columns(runtime, server);
+            chord(server, &mut floating, 3, Some((320, 360)));
+            bounds(server, 160, 60, 480, 420);
+            let switch = |time| {
+                server.input(Key(SUPER, true, time));
+                server.input(Key(SHIFT, true, time + 1));
+                tap(server, 47, time + 2);
+                server.input(Key(SHIFT, false, time + 4));
+                server.input(Key(SUPER, false, time + 5));
+            };
+            switch(10);
+            tile.expect(Event::KeyboardFocus(true));
+            floating.expect(Event::KeyboardFocus(false));
+            reset(&mut tile);
+            tap(server, A, 16);
+            pair(&mut tile, A, 16);
+            switch(18);
+            floating.expect(Event::KeyboardFocus(true));
+            tile.expect(Event::KeyboardFocus(false));
+            reset(&mut floating);
+            tap(server, A, 24);
+            pair(&mut floating, A, 24);
+            bounds(server, 160, 60, 480, 420);
+        },
+    );
+}

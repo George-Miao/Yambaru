@@ -4,7 +4,9 @@ use std::sync::Arc;
 use super::{Client, Output, Scene};
 use crate::control::{Control, Lifetime, Role, Target};
 use crate::geometry::{Point, Rect, Size};
-use crate::layout::{ColumnEdit, CoordinateOverflow, Direction, Layout, SplitEdit};
+use crate::layout::{
+    ColumnEdit, CoordinateOverflow, Direction, Layer, Layout, Mode, SplitEdit, Target as Edge,
+};
 use crate::{Placement, WindowId, WorkspaceId};
 
 /// `Visible` can go straight to the ordinary keyboard-transfer path. A
@@ -318,6 +320,86 @@ impl Scene {
         Some(placement)
     }
 
+    /// Move the active strip group together. A shared destination placement
+    /// already has its own order and group, so never detach it to make room.
+    /// As with `move_home`, the caller follows the owner after the next solve.
+    pub fn move_column(
+        &mut self,
+        from: Lifetime,
+        workspace: WorkspaceId,
+        mut presented: impl FnMut(Target) -> bool,
+    ) -> Option<Placement> {
+        let origin = from.target();
+        let source = origin.placement;
+        let layout = &self.layouts.get(&source.workspace)?.layout;
+        let Some(rows @ [_, _, ..]) = layout.column_members(source.window) else {
+            return self.move_home(from, workspace);
+        };
+        if !self.anchored(from)
+            || self.control.grab().is_some()
+            || self.desktop.output(workspace) != Some(origin.output)
+            || workspace == source.workspace
+            || self.layout(workspace).is_some_and(|l| !l.mode().is_strip())
+        {
+            return None;
+        }
+        for &window in rows {
+            let target = Target {
+                placement: Placement { window, ..source },
+                ..origin
+            };
+            let destination = Placement { window, workspace };
+            if self.desktop.home(window) != Some(source.workspace)
+                || self.desktop.is_scratchpad(window)
+                || layout.layer(window) != Some(Layer::Tile)
+                || self
+                    .control
+                    .lifetime(target)
+                    .is_none_or(|l| !self.anchored(l))
+                || !presented(target)
+                || self.desktop.is_member(destination)
+                || !self.desktop.allows(destination)
+                || self.covered(destination)
+            {
+                return None;
+            }
+        }
+
+        // Only the first home can need a new tail. Once it succeeds all
+        // remaining homes and the now persistent destination are live.
+        let residents = self.desktop.members(workspace).count();
+        let mut previous = rows[0];
+        self.desktop.move_home(previous, workspace).ok()?;
+        for &window in &rows[1..] {
+            self.desktop
+                .move_home(window, workspace)
+                .expect("validated homes and persistent destination");
+        }
+
+        // The newly appended memberships are in source row order. Join
+        // those slots in the destination's active strip, not its other orders.
+        let state = self.layouts.entry(workspace).or_default();
+        state.sync_members(&self.desktop, workspace);
+        let direction = if state.layout.mode() == Mode::Vertical {
+            Direction::Right
+        } else {
+            Direction::Down
+        };
+        for window in self.desktop.members(workspace).skip(residents + 1) {
+            let edge = Edge {
+                window: previous,
+                direction,
+            };
+            assert!(state.layout.place(window, edge));
+            previous = window;
+        }
+        state.layout.reveal(source.window, 0);
+        Some(Placement {
+            workspace,
+            ..source
+        })
+    }
+
     /// Start from the keyboard owner's **presented** lifetime. Supply current
     /// committed mapping, including offscreen clients, not just visible views.
     pub fn neighbor(
@@ -327,24 +409,11 @@ impl Scene {
         head: Output,
         mut mapped: impl FnMut(WindowId) -> bool,
     ) -> Result<Option<Neighbor>, CoordinateOverflow> {
-        let origin = from.target();
-        let Placement { window, workspace } = origin.placement;
-        if !self.anchored(from)
-            || self
-                .control
-                .grab()
-                .is_some_and(|id| id.target() != Some(origin))
-        {
-            return Ok(None);
-        }
-        let Some(state) = self.layouts.get(&workspace) else {
+        let Some(layout) = self.navigation_layout(from) else {
             return Ok(None);
         };
-        if state.last_join != self.desktop.last_join(workspace) {
-            return Ok(None);
-        }
-        let mut plan = state
-            .layout
+        let Placement { window, workspace } = from.target().placement;
+        let mut plan = layout
             .project(
                 head.area,
                 None,
@@ -365,29 +434,70 @@ impl Scene {
         let Some(next) = plan.neighbor(window, direction) else {
             return Ok(None);
         };
+        Ok(self.focus_destination(from, next))
+    }
+
+    /// First or last eligible column on the presented owner's strip. A clipped
+    /// destination uses the same membership-bound reveal as an arrow key.
+    pub fn column_end(
+        &self,
+        from: Lifetime,
+        last: bool,
+        mut mapped: impl FnMut(WindowId) -> bool,
+    ) -> Option<Neighbor> {
+        let Placement { window, workspace } = from.target().placement;
+        let next = self
+            .navigation_layout(from)?
+            .column_end(window, last, |id| {
+                let p = Placement {
+                    window: id,
+                    workspace,
+                };
+                self.desktop.is_visible(p) && !self.covered(p) && mapped(id)
+            })?;
+        self.focus_destination(from, next)
+    }
+
+    fn navigation_layout(&self, from: Lifetime) -> Option<&Layout> {
+        let origin = from.target();
+        if !self.anchored(from)
+            || self
+                .control
+                .grab()
+                .is_some_and(|id| id.target() != Some(origin))
+        {
+            return None;
+        }
+        let workspace = origin.placement.workspace;
+        let state = self.layouts.get(&workspace)?;
+        (state.last_join == self.desktop.last_join(workspace)).then_some(&state.layout)
+    }
+
+    fn focus_destination(&self, from: Lifetime, next: WindowId) -> Option<Neighbor> {
+        let origin = from.target();
         let placement = Placement {
             window: next,
-            workspace,
+            workspace: origin.placement.workspace,
         };
         let destination = Target {
             placement,
             output: origin.output,
         };
         if let Some(live) = self.control.lifetime(destination) {
-            return Ok(live
+            return live
                 .current(&self.desktop)
-                .then_some(Neighbor::Visible(destination)));
+                .then_some(Neighbor::Visible(destination));
         }
         if self.control.grab().is_some() {
-            return Ok(None);
+            return None;
         }
-        Ok(Some(Neighbor::Reveal(Reveal {
+        Some(Neighbor::Reveal(Reveal {
             serial: self.control.serial(),
             origin: from,
             destination,
-            joined: self.desktop.joined(placement).expect("projected member"),
+            joined: self.desktop.joined(placement)?,
             owner: self.controller(next),
-        })))
+        }))
     }
 
     /// Reveal in the layout only. Remember keyboard focus through the ordinary

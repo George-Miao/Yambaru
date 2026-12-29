@@ -323,6 +323,12 @@ impl Binding {
         let title = match (&self.label, &self.action) {
             (Some(label), _) => label.to_string(),
             (None, Action::EnterMode(name)) => format!("Enter mode {name}"),
+            (
+                None,
+                Action::FocusWorkspace(n)
+                | Action::MoveToWorkspace(n)
+                | Action::MoveColumnToWorkspace(n),
+            ) => format!("{} {n}", self.action.title()),
             (None, Action::SwitchWindow(_)) if chord.1.shift => {
                 format!("{} (reverse)", self.action.title())
             }
@@ -405,6 +411,32 @@ impl Action {
             Self::FocusRight => "Focus right",
             Self::FocusUp => "Focus up",
             Self::FocusDown => "Focus down",
+            Self::FocusUpOrPreviousWorkspace => "Focus up or switch to previous workspace",
+            Self::FocusDownOrNextWorkspace => "Focus down or switch to next workspace",
+            Self::SwitchFocusLayer => "Switch focus between floating and tiled windows",
+            Self::MoveColumnLeft => "Move column left",
+            Self::MoveColumnRight => "Move column right",
+            Self::MoveColumnToFirst => "Move column to first position",
+            Self::MoveColumnToLast => "Move column to last position",
+            Self::FocusColumnFirst => "Focus first column",
+            Self::FocusColumnLast => "Focus last column",
+            Self::MoveWindowUpOrToPreviousWorkspace => "Move window up or to previous workspace",
+            Self::MoveWindowDownOrToNextWorkspace => "Move window down or to next workspace",
+            Self::CenterColumn => "Center column",
+            Self::CenterVisibleColumns => "Center visible columns",
+            Self::DecreaseColumnWidth => "Decrease column width",
+            Self::IncreaseColumnWidth => "Increase column width",
+            Self::DecreaseWindowHeight => "Decrease window height",
+            Self::IncreaseWindowHeight => "Increase window height",
+            Self::ConsumeOrExpelLeft => "Stack or separate window on the left",
+            Self::ConsumeOrExpelRight => "Stack or separate window on the right",
+            Self::FocusWorkspace(_) => "Focus workspace",
+            Self::MoveToWorkspace(_) => "Move window to workspace",
+            Self::MoveColumnToWorkspace(_) => "Move column to workspace",
+            Self::MoveColumnToPreviousWorkspace => "Move column to previous workspace",
+            Self::MoveColumnToNextWorkspace => "Move column to next workspace",
+            Self::MoveWorkspaceUp => "Move workspace up",
+            Self::MoveWorkspaceDown => "Move workspace down",
             Self::NextLayout => "Next keyboard layout",
             Self::ToggleLayout => "Toggle workspace layout",
             Self::ToggleVertical => "Toggle vertical strip",

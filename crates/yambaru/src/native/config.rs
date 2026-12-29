@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::io;
-use std::num::NonZeroU32;
+use std::num::{NonZeroU16, NonZeroU32};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -655,6 +655,7 @@ struct Binding {
     modifiers: Vec<Modifier>,
 
     action: Command,
+    workspace: Option<NonZeroU16>,
     name: Option<String>,
     command: Option<Vec<String>>,
     label: Option<String>,
@@ -683,6 +684,32 @@ enum Command {
     FocusRight,
     FocusUp,
     FocusDown,
+    FocusUpOrPreviousWorkspace,
+    FocusDownOrNextWorkspace,
+    SwitchFocusLayer,
+    MoveColumnLeft,
+    MoveColumnRight,
+    MoveColumnToFirst,
+    MoveColumnToLast,
+    FocusColumnFirst,
+    FocusColumnLast,
+    MoveWindowUpOrToPreviousWorkspace,
+    MoveWindowDownOrToNextWorkspace,
+    CenterColumn,
+    CenterVisibleColumns,
+    DecreaseColumnWidth,
+    IncreaseColumnWidth,
+    DecreaseWindowHeight,
+    IncreaseWindowHeight,
+    ConsumeOrExpelLeft,
+    ConsumeOrExpelRight,
+    FocusWorkspace,
+    MoveToWorkspace,
+    MoveColumnToWorkspace,
+    MoveColumnToPreviousWorkspace,
+    MoveColumnToNextWorkspace,
+    MoveWorkspaceUp,
+    MoveWorkspaceDown,
     NextLayout,
     ShortcutHelp,
     EnterMode,
@@ -737,7 +764,16 @@ impl Command {
         desktop: bool,
         name: Option<String>,
         argv: Option<Vec<String>>,
+        workspace: Option<NonZeroU16>,
     ) -> io::Result<Action> {
+        if workspace.is_some()
+            && !matches!(
+                self,
+                Self::FocusWorkspace | Self::MoveToWorkspace | Self::MoveColumnToWorkspace
+            )
+        {
+            return Err(invalid("workspace requires a numbered workspace action"));
+        }
         if name.is_some() && !matches!(self, Self::Scratchpad | Self::EnterMode) {
             return Err(invalid("name requires a scratchpad or enter-mode binding"));
         }
@@ -752,6 +788,38 @@ impl Command {
             Self::FocusDown => Action::FocusDown,
             Self::NextLayout => Action::NextLayout,
             _ if !desktop => return Err(invalid("desktop binding requires --desktop")),
+            Self::FocusUpOrPreviousWorkspace => Action::FocusUpOrPreviousWorkspace,
+            Self::FocusDownOrNextWorkspace => Action::FocusDownOrNextWorkspace,
+            Self::SwitchFocusLayer => Action::SwitchFocusLayer,
+            Self::MoveColumnLeft => Action::MoveColumnLeft,
+            Self::MoveColumnRight => Action::MoveColumnRight,
+            Self::MoveColumnToFirst => Action::MoveColumnToFirst,
+            Self::MoveColumnToLast => Action::MoveColumnToLast,
+            Self::FocusColumnFirst => Action::FocusColumnFirst,
+            Self::FocusColumnLast => Action::FocusColumnLast,
+            Self::MoveWindowUpOrToPreviousWorkspace => Action::MoveWindowUpOrToPreviousWorkspace,
+            Self::MoveWindowDownOrToNextWorkspace => Action::MoveWindowDownOrToNextWorkspace,
+            Self::CenterColumn => Action::CenterColumn,
+            Self::CenterVisibleColumns => Action::CenterVisibleColumns,
+            Self::DecreaseColumnWidth => Action::DecreaseColumnWidth,
+            Self::IncreaseColumnWidth => Action::IncreaseColumnWidth,
+            Self::DecreaseWindowHeight => Action::DecreaseWindowHeight,
+            Self::IncreaseWindowHeight => Action::IncreaseWindowHeight,
+            Self::ConsumeOrExpelLeft => Action::ConsumeOrExpelLeft,
+            Self::ConsumeOrExpelRight => Action::ConsumeOrExpelRight,
+            Self::FocusWorkspace => Action::FocusWorkspace(
+                workspace.ok_or_else(|| invalid("numbered shortcut requires workspace"))?,
+            ),
+            Self::MoveToWorkspace => Action::MoveToWorkspace(
+                workspace.ok_or_else(|| invalid("numbered shortcut requires workspace"))?,
+            ),
+            Self::MoveColumnToWorkspace => Action::MoveColumnToWorkspace(
+                workspace.ok_or_else(|| invalid("numbered shortcut requires workspace"))?,
+            ),
+            Self::MoveColumnToPreviousWorkspace => Action::MoveColumnToPreviousWorkspace,
+            Self::MoveColumnToNextWorkspace => Action::MoveColumnToNextWorkspace,
+            Self::MoveWorkspaceUp => Action::MoveWorkspaceUp,
+            Self::MoveWorkspaceDown => Action::MoveWorkspaceDown,
             Self::ShortcutHelp => Action::ShortcutHelp,
             Self::EnterMode => {
                 let name = name.ok_or_else(|| invalid("enter-mode binding requires name"))?;
@@ -852,7 +920,9 @@ impl Binding {
         Ok(keyboard::Binding {
             key,
             modifiers,
-            action: self.action.resolve(desktop, self.name, self.command)?,
+            action: self
+                .action
+                .resolve(desktop, self.name, self.command, self.workspace)?,
             label: self.label.map(Into::into),
             trigger: self.trigger,
             cooldown_ms: self.cooldown_ms,

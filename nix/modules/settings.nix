@@ -199,6 +199,11 @@ let
     "switch-window-workspace"
     "switch-window-app"
   ];
+  numberedActions = [
+    "focus-workspace"
+    "move-to-workspace"
+    "move-column-to-workspace"
+  ];
   modeName = types.strMatching "[a-zA-Z0-9_-]{1,32}";
   binding = table {
     code = optional (between 1 767) "Physical evdev key code, instead of symbol.";
@@ -218,6 +223,7 @@ let
     action = mkOption {
       type = enum (
         windowSwitches
+        ++ numberedActions
         ++ [
           "overview"
           "shortcut-help"
@@ -226,6 +232,29 @@ let
           "focus-right"
           "focus-up"
           "focus-down"
+          "focus-up-or-previous-workspace"
+          "focus-down-or-next-workspace"
+          "switch-focus-layer"
+          "move-column-left"
+          "move-column-right"
+          "move-column-to-first"
+          "move-column-to-last"
+          "focus-column-first"
+          "focus-column-last"
+          "move-window-up-or-to-previous-workspace"
+          "move-window-down-or-to-next-workspace"
+          "center-column"
+          "center-visible-columns"
+          "decrease-column-width"
+          "increase-column-width"
+          "decrease-window-height"
+          "increase-window-height"
+          "consume-or-expel-left"
+          "consume-or-expel-right"
+          "move-column-to-previous-workspace"
+          "move-column-to-next-workspace"
+          "move-workspace-up"
+          "move-workspace-down"
           "next-layout"
           "toggle-layout"
           "toggle-vertical"
@@ -270,6 +299,7 @@ let
       );
       description = "Desktop action to perform.";
     };
+    workspace = optional (between 1 65535) "One-based position on the keyboard output, required only by numbered workspace actions.";
     label = optional types.str ''
       Searchable shortcut help label instead of the action description.
       Use 1 to 96 UTF-8 bytes, with no control characters or surrounding whitespace.
@@ -360,6 +390,8 @@ let
     assert lib.assertMsg (
       (b ? code) != (b ? symbol)
     ) "Yambaru bindings require exactly one of code or symbol.";
+    assert lib.assertMsg (lib.elem b.action numberedActions == (b ? workspace))
+      "Yambaru numbered workspace shortcuts require a workspace position; other actions do not accept one.";
     assert lib.assertMsg (
       (b.action == "scratchpad" || b.action == "enter-mode") == (b ? name)
     ) "Yambaru bindings must set name if and only if the action is scratchpad or enter-mode.";
@@ -426,6 +458,26 @@ let
         "screenshot-window"
         "move-to-previous-workspace"
         "move-to-next-workspace"
+        "move-column-left"
+        "move-column-right"
+        "move-column-to-first"
+        "move-column-to-last"
+        "move-window-up-or-to-previous-workspace"
+        "move-window-down-or-to-next-workspace"
+        "center-column"
+        "center-visible-columns"
+        "decrease-column-width"
+        "increase-column-width"
+        "decrease-window-height"
+        "increase-window-height"
+        "consume-or-expel-left"
+        "consume-or-expel-right"
+        "move-to-workspace"
+        "move-column-to-workspace"
+        "move-column-to-previous-workspace"
+        "move-column-to-next-workspace"
+        "move-workspace-up"
+        "move-workspace-down"
       ])
     ) "Yambaru ${b.action} bindings require a key press.";
     assert lib.assertMsg (

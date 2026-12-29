@@ -17,6 +17,9 @@ use crate::session::keyboard::{Action as Shortcut, Gate, Modifiers, Request, Sco
 use crate::session::scene::mapped_under;
 use crate::session::shell::top;
 
+mod columns;
+mod desktops;
+
 const KEY_ESC: u32 = 1;
 const KEY_ENTER: u32 = 28;
 pub(super) const KEY_UP: u32 = 103;
@@ -507,7 +510,7 @@ impl State {
         list.get(index.checked_add_signed(step)?).copied()
     }
 
-    fn step_workspace(&mut self, step: isize) {
+    pub(super) fn step_workspace(&mut self, step: isize) {
         if let Some(output) = self.shortcut_output()
             && let Some(workspace) = self.adjacent_workspace(output, step)
         {
@@ -664,6 +667,41 @@ impl State {
         }
     }
 
+    fn switch_focus_layer(&mut self) {
+        if self.workspace_modal() {
+            return;
+        }
+        let Some(owner) = self.window_source().map(|from| from.target()) else {
+            return;
+        };
+        let lab = self.workspaces.as_ref().unwrap();
+        let Some(layout) = lab.scene.layout(owner.placement.workspace) else {
+            return;
+        };
+        let floating = |target: Target| {
+            layout
+                .placement(target.placement.window)
+                .map(|p| p.float_bounds().is_some())
+        };
+        let Some(current) = floating(owner) else {
+            return;
+        };
+        let other = lab
+            .scene
+            .views(owner.output)
+            .rev()
+            .map(|view| view.target)
+            .find(|&target| {
+                target.placement.workspace == owner.placement.workspace
+                    && floating(target) == Some(!current)
+                    && lab.displayed_role(target).is_some()
+                    && self.presented_window(target, None).is_some()
+            });
+        if let Some(target) = other {
+            self.take_control(target);
+        }
+    }
+
     fn toggle_layer(&mut self, shortcut: Shortcut) {
         let Some(from) = self.shortcut_source() else {
             return;
@@ -782,10 +820,36 @@ impl State {
                     .with_xkb_state(self, |mut ctx| ctx.cycle_next_layout());
                 self.ime_modifiers(self.keyboard.modifier_state());
             }
-            Shortcut::FocusUp => self.focus_direction(Direction::Up),
-            Shortcut::FocusLeft => self.focus_direction(Direction::Left),
-            Shortcut::FocusRight => self.focus_direction(Direction::Right),
-            Shortcut::FocusDown => self.focus_direction(Direction::Down),
+            Shortcut::FocusUp => self.focus_direction(Direction::Up, None),
+            Shortcut::FocusLeft => self.focus_direction(Direction::Left, None),
+            Shortcut::FocusRight => self.focus_direction(Direction::Right, None),
+            Shortcut::FocusDown => self.focus_direction(Direction::Down, None),
+            Shortcut::FocusUpOrPreviousWorkspace => self.focus_direction(Direction::Up, Some(-1)),
+            Shortcut::FocusDownOrNextWorkspace => self.focus_direction(Direction::Down, Some(1)),
+            Shortcut::SwitchFocusLayer => self.switch_focus_layer(),
+            action @ (Shortcut::MoveColumnLeft
+            | Shortcut::MoveColumnRight
+            | Shortcut::MoveColumnToFirst
+            | Shortcut::MoveColumnToLast
+            | Shortcut::FocusColumnFirst
+            | Shortcut::FocusColumnLast
+            | Shortcut::MoveWindowUpOrToPreviousWorkspace
+            | Shortcut::MoveWindowDownOrToNextWorkspace
+            | Shortcut::CenterColumn
+            | Shortcut::CenterVisibleColumns
+            | Shortcut::DecreaseColumnWidth
+            | Shortcut::IncreaseColumnWidth
+            | Shortcut::DecreaseWindowHeight
+            | Shortcut::IncreaseWindowHeight
+            | Shortcut::ConsumeOrExpelLeft
+            | Shortcut::ConsumeOrExpelRight) => self.arrange_column(action),
+            action @ (Shortcut::FocusWorkspace(_)
+            | Shortcut::MoveToWorkspace(_)
+            | Shortcut::MoveColumnToWorkspace(_)
+            | Shortcut::MoveColumnToPreviousWorkspace
+            | Shortcut::MoveColumnToNextWorkspace
+            | Shortcut::MoveWorkspaceUp
+            | Shortcut::MoveWorkspaceDown) => self.workspace_action(action),
             Shortcut::Close => self.close_focused(),
             Shortcut::Lock => {
                 self.request_lock();

@@ -4,7 +4,7 @@ Use the [delivery map](#delivery-map) to find a stage. Each checklist has expand
 
 See [AGENTS.md](../AGENTS.md) for ownership and review, and the README for the [target demo](../README.md#target-demo), [runtime contracts](../README.md#architecture) and [test fixtures](../README.md#test-pipeline).
 
-**Paused after desktop and test infrastructure changes.** The compositor no longer draws automatic status labels. [Checks](../README.md#build-and-check) are grouped by feature. Physical frame timing, [touchpad checks](../README.md#physical-qualification-pending) and HDR signaling still need hardware evidence.
+**Active: Framework frame pacing and FPS (S10.1).** The keyboard profile now has the missing movement and workspace actions. Measure completed flips per output, offer an opt-in counter and reduce the final scanout copy. Physical timing, [touchpad checks](../README.md#physical-qualification-pending) and HDR signaling still need hardware evidence.
 
 ## Delivery map
 
@@ -296,6 +296,8 @@ Super+Shift+Space switches the focused window between floating and tiled. Its pl
 **S06.2** On private 100% and 150% outputs, subscribed workspaces left the client pixels unobstructed. Releasing a Share drag removed its drop targets without changing which view accepted input. Headless clients checked attention state, presentation mode, fullscreen and unlock. Vulkan checks covered the restored pixels with synchronization validation enabled. The offline config checker still rejected an invalid version before creating a session.
 
 The placement checks compare drag guides with the final window size and position. Only the initiating button completes a drop. Escape cancels the drag, including edge scrolling. A move changes home. A Share drop adds the displayed tag without moving home. The checks cover narrow tag lists, client size limits and unplug during a focus change.
+
+**S06.2** The Framework trial profile lacked column movement and numbered workspace keys. [Desktop shortcuts](../README.md#moving-columns-and-workspaces) now support those actions. Isolated clients exercise Super+Shift+Left/Right, U/I with Super or Super+Ctrl, vertical fallback, one-based selection and group moves across the empty tail. The prior U/I bindings already selected adjacent workspaces. They cannot advance past the only empty workspace. Physical retesting remains open.
 
 **S06.2** Super+Shift+Page Up or Page Down moves the focused window's home to the adjacent workspace on its output and follows it. The order does not wrap. Tags stay attached. Keyboard and drag moves leave the window in place if another maximized or fullscreen window would hide it. Headless clients check key delivery after moving to a new workspace and back, including when a non-modal dialog is open.
 

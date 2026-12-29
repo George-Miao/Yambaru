@@ -1,6 +1,7 @@
 use super::*;
 use crate::geometry::{Point, Scale};
 
+mod columns;
 mod heights;
 mod split;
 mod tabs;

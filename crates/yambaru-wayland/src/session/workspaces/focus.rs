@@ -421,15 +421,19 @@ impl State {
         }
     }
 
-    pub(in crate::session) fn focus_direction(&mut self, direction: Direction) {
+    pub(super) fn focus_direction(&mut self, direction: Direction, fallback: Option<isize>) {
         if self.navigation_blocked() || self.workspace_modal() || self.popup_grab.is_some() {
             return;
         }
-        let Some(from) = self
-            .keyboard
-            .current_focus()
-            .and_then(|root| self.activation_source(&root))
-        else {
+        let Some(root) = self.keyboard.current_focus() else {
+            // An empty tail has no keyboard surface. A stale or blocked
+            // surface, in contrast, must never authorize a workspace jump.
+            if let Some(step) = fallback {
+                self.step_workspace(step);
+            }
+            return;
+        };
+        let Some(from) = self.activation_source(&root) else {
             return;
         };
         let lab = self.workspaces.as_mut().unwrap();
@@ -453,6 +457,11 @@ impl State {
             Ok(Some(Neighbor::Reveal(request))) if lab.scene.reveal(&request) => {
                 lab.reveal = Some(request);
                 self.dirty = true;
+            }
+            Ok(None) => {
+                if let Some(step) = fallback {
+                    self.step_workspace(step);
+                }
             }
             _ => {}
         }

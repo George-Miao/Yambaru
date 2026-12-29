@@ -622,9 +622,68 @@ fn native_rejects_desktop_commands_but_keeps_layout_switching() {
 }
 
 #[test]
+fn numbered_bindings_require_one_positive_position_and_an_immediate_move() {
+    for action in [
+        "focus-workspace",
+        "move-to-workspace",
+        "move-column-to-workspace",
+    ] {
+        let config = format!(
+            "version=1\n[[keyboard.bindings]]\ncode=3\nmodifiers=['super']\naction='{action}'\n"
+        );
+        let numbered = format!("{config}workspace=2\n");
+        parse(numbered.as_bytes(), Policy::DesktopLogin).unwrap();
+        assert!(parse(numbered.as_bytes(), Policy::Native).is_err());
+        for bad in [
+            "",
+            "workspace=0",
+            "workspace=-1",
+            "workspace=65536",
+            "workspace='2'",
+        ] {
+            assert!(
+                parse(format!("{config}{bad}").as_bytes(), Policy::DesktopLogin).is_err(),
+                "{action}: {bad}"
+            );
+        }
+        if action != "focus-workspace" {
+            for trigger in ["release", "repeat"] {
+                let text = format!("{numbered}trigger='{trigger}'");
+                assert!(parse(text.as_bytes(), Policy::DesktopLogin).is_err());
+            }
+        }
+    }
+    assert!(
+        parse(
+            b"version=1\nkeyboard.bindings=[{code=3, action='next-workspace', workspace=2}]",
+            Policy::DesktopLogin
+        )
+        .is_err()
+    );
+}
+
+#[test]
 fn desktop_press_actions_reject_release_and_repeat() {
     for action in [
         "shortcut-help",
+        "move-column-left",
+        "move-column-right",
+        "move-column-to-first",
+        "move-column-to-last",
+        "move-window-up-or-to-previous-workspace",
+        "move-window-down-or-to-next-workspace",
+        "center-column",
+        "center-visible-columns",
+        "decrease-column-width",
+        "increase-column-width",
+        "decrease-window-height",
+        "increase-window-height",
+        "consume-or-expel-left",
+        "consume-or-expel-right",
+        "move-column-to-previous-workspace",
+        "move-column-to-next-workspace",
+        "move-workspace-up",
+        "move-workspace-down",
         "toggle-vertical",
         "toggle-grid",
         "toggle-monocle",

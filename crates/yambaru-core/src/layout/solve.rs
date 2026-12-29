@@ -1,3 +1,5 @@
+mod columns;
+
 use std::fmt;
 use std::ops::Range;
 
@@ -169,7 +171,8 @@ impl Grid {
                 continue;
             }
             let group = &mut self.rows[rows.clone()];
-            if let (None, Some(height), Some((id, ratio))) = (column.tab, height, column.height) {
+            if let (false, Some(height), Some((id, ratio))) = (column.tabbed, height, column.height)
+            {
                 request_height(group, id, ratio, height, layout.gaps.inner);
             }
             let (min, max) = widths(group);
@@ -186,7 +189,7 @@ impl Grid {
                 rows,
                 x,
                 width,
-                tab: column.tab,
+                tab: column.tabbed.then_some(column.selected),
             });
             x = x
                 .checked_add(i64::from(width) + i64::from(layout.gaps.inner))
@@ -376,17 +379,20 @@ impl Grid {
             if let Some(request) = strip.reveal
                 && let Some(band) = self.band(request.window)
             {
-                let flush = band.x + i64::from(band.width) - width;
-                // Compare the actual edges after constraints and gaps. If
-                // both won't fit, give the edited window the whole view.
-                let leading = request
-                    .left
-                    .and_then(|id| self.band(id))
-                    .map(|left| left.x)
-                    .filter(|x| (flush..=band.x).contains(x))
-                    .unwrap_or(band.x);
-                offset = if band.tab.is_some() && flush > band.x {
-                    // A narrower tab can end before the oversized band's
+                let mut flush = band.x + i64::from(band.width) - width;
+                let mut leading = band.x;
+                // Expulsion can put the old group on either side. Only
+                // include it when both constrained columns and their gap fit.
+                if let Some(other) = request.beside.and_then(|id| self.band(id)) {
+                    let start = leading.min(other.x);
+                    let end = flush.max(other.x + i64::from(other.width) - width);
+                    if end <= start {
+                        leading = start;
+                        flush = end;
+                    }
+                }
+                offset = if band.rows.len() > 1 && flush > band.x {
+                    // A narrower row can end before the oversized band's
                     // center.
                     band.x
                 } else {
@@ -404,8 +410,8 @@ impl Grid {
         let slack = width - i64::from(focus.width);
         let offset = if centered {
             let centered = focus.x - slack.div_euclid(2);
-            if slack < 0 && focus.tab.is_some() {
-                // Keep the shared width and origin stable across tab changes.
+            if slack < 0 && focus.rows.len() > 1 {
+                // Keep the shared width and origin stable across row changes.
                 // A small capped member still needs to be visible when its
                 // sibling's minimum forces the band beyond the viewport.
                 let narrowest = self.rows[focus.rows.clone()]
@@ -427,11 +433,12 @@ impl Grid {
 }
 
 fn widths(rows: &[Row]) -> (u32, u32) {
-    rows.iter().fold((1, 1), |(min, max), row| {
-        (
-            min.max(row.limits.min.width()),
-            max.max(row.limits.max.width()),
-        )
+    width_range(rows.iter().map(|row| row.limits))
+}
+
+fn width_range(limits: impl Iterator<Item = Limits>) -> (u32, u32) {
+    limits.fold((1, 1), |(min, max), bounds| {
+        (min.max(bounds.min.width()), max.max(bounds.max.width()))
     })
 }
 
@@ -656,7 +663,7 @@ impl Layout {
                             c.rows
                                 .iter()
                                 .filter(|&&id| tiled(id).is_some())
-                                .take(if c.tab.is_some() { 1 } else { 2 })
+                                .take(if c.tabbed { 1 } else { 2 })
                         })
                         .take(2)
                         .count()
@@ -695,19 +702,7 @@ impl Layout {
         if !self.mode.is_strip() || self.active_expansion().is_some() {
             return None;
         }
-        let tiled = |id| {
-            self.tiled(id)
-                .then(|| self.mode.limits(self.tiles[&id].placement.limits))
-        };
-        let view = self
-            .mode
-            .rect(self.viewport(self.work(output)?, tiled).ok()?);
-        let mut grid = Grid::default();
-        grid.strip(self, view.size.width(), None, tiled, Edit::Current)
-            .ok()?;
-        if grid.bands.is_empty() {
-            return None;
-        }
+        let (grid, view) = self.strip_grid(output)?;
         let offset = |pan| grid.scroll(self, view, pan, |id| self.tiled(id), Edit::Current);
         let movement = offset(Some(delta)).ok()?.0 - offset(None).ok()?.0;
         movement.try_into().ok()
@@ -719,28 +714,36 @@ fn spacing(count: u32, extent: u32, inner: u32, minimum: u32) -> (u32, u32) {
     (gap, extent - (count - 1) * gap)
 }
 
-/// Fix the requested row only for this projection. Leave a feasible
-/// budget for the remaining rows, including when every sibling is capped.
-fn request_height(rows: &mut [Row], id: WindowId, ratio: Ratio, height: u32, inner: u32) {
+struct Height {
+    row: usize,
+    budget: u32,
+    min: u32,
+    max: u32,
+}
+
+/// Leave a feasible budget for the remaining rows, including when every
+/// sibling is capped. Keyboard steps use the same limits as projection.
+fn height_range(rows: &[Row], id: WindowId, height: u32, inner: u32) -> Option<Height> {
     let count = u32::try_from(rows.len()).unwrap_or(u32::MAX);
     if count < 2 {
-        return;
+        return None;
     }
     let mut requested = None;
     let (mut other_min, mut other_max) = (0_u32, 0_u32);
-    for row in rows {
+    for (i, row) in rows.iter().enumerate() {
         if row.id == id {
-            requested = Some(&mut row.limits);
+            requested = Some(i);
         } else {
             other_min = other_min.saturating_add(row.limits.min.height());
             other_max = other_max.saturating_add(row.limits.max.height());
         }
     }
-    let Some(limits) = requested else { return };
+    let row = requested?;
+    let limits = rows[row].limits;
     let minimum = limits.min.height().saturating_add(other_min);
     if minimum > height {
         // Defer to the normal focused clipping policy for impossible minima.
-        return;
+        return None;
     }
     let (_, budget) = spacing(count, height, inner, minimum);
     let max = limits.max.height().min(budget - other_min);
@@ -749,7 +752,20 @@ fn request_height(rows: &mut [Row], id: WindowId, ratio: Ratio, height: u32, inn
         .height()
         .max(budget.saturating_sub(other_max))
         .min(max);
-    let fixed = ratio.of(budget).clamp(min, max);
+    Some(Height {
+        row,
+        budget,
+        min,
+        max,
+    })
+}
+
+fn request_height(rows: &mut [Row], id: WindowId, ratio: Ratio, height: u32, inner: u32) {
+    let Some(range) = height_range(rows, id, height, inner) else {
+        return;
+    };
+    let limits = &mut rows[range.row].limits;
+    let fixed = ratio.of(range.budget).clamp(range.min, range.max);
     limits.min = Size::new(limits.min.width(), fixed).unwrap();
     limits.max = Size::new(limits.max.width(), fixed).unwrap();
 }
