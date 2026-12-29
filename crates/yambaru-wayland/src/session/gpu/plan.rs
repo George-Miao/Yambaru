@@ -37,6 +37,8 @@ pub(super) struct Image {
 
 struct Sample {
     texture: Rc<Texture>,
+    format: Format,
+    patch: Option<[i32; 4]>,
     color: Color,
     private: bool,
     transient: bool,
@@ -507,6 +509,8 @@ impl Scene {
         let src = sample.view.src.to_buffer(scale, crop, &area);
         self.samples.push(Sample {
             texture,
+            format: sample.content.layout.format,
+            patch: None,
             private,
             transient: false,
             color: sample.color,

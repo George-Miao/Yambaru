@@ -30,7 +30,7 @@ use super::super::{Session, State, buffer};
 use super::dialog::{Kind as DialogKind, Mark};
 use super::indicators::Shelf;
 use super::interaction::Interaction;
-use super::motion::Picture;
+use super::motion::{Invalidation, Picture};
 use super::preview::Pass;
 use super::{Displayed, Visual, Workspaces};
 
@@ -722,6 +722,7 @@ impl State {
             lab.displayed.get(&plan.output).map(|d| &d.picture),
             spec,
             &queued.layers,
+            Invalidation::Surface,
         );
         queued.workspace = Some(plan);
     }
@@ -814,8 +815,12 @@ impl State {
         } else if lab.profile.is_some() {
             let prior = lab.displayed.get(&plan.output).map(|d| &d.picture);
             let visuals = plan.picture.software(prior);
-            plan.picture
-                .measure(prior, lab.heads[&id].1, &queued.layers);
+            plan.picture.measure(
+                prior,
+                lab.heads[&id].1,
+                &queued.layers,
+                Invalidation::Window,
+            );
             let scene = projected::Scene {
                 visuals: &visuals,
                 damage: plan.damage(),

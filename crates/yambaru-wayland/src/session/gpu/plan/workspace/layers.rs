@@ -11,7 +11,7 @@ use yambaru_render::effects::{Animation, Event};
 use yambaru_render::{Draw, Error, Format, Layout, Texture, Window};
 
 use super::super::{Rotation, buffer};
-use super::{Opacity, Pixels, Receipt, Sample, Scene, State};
+use super::{Opacity, Pixels, Receipt, Sample, Scene, State, damage};
 use crate::session::layer::Band;
 use crate::session::projected::{self, Projection};
 use crate::session::scene::{Layer, Queued};
@@ -352,14 +352,15 @@ impl Receipt {
             )
         }?;
         let index = self.scene.samples.len();
-        let sampled = with_states(&layer.surface, |data| {
+        let patch = with_states(&layer.surface, |data| {
             let sample = buffer::sample(data)?;
+            let patch = damage::project(&sample, &raster);
             self.scene
                 .push(&layer.surface, data, sample, raster.visible, private)
-                .then_some(())
-        });
-        sampled?;
+                .then_some(patch)
+        })?;
         let sample = &mut self.scene.samples[index];
+        sample.patch = patch;
         let source = sample.source;
         crop(sample, raster.full, raster.visible);
         if self.scene.members.is_none() {
@@ -406,6 +407,8 @@ impl Receipt {
             budget = left;
             let mut sample = Sample {
                 texture: old.texture.clone(),
+                format: old.format,
+                patch: None,
                 color: old.color,
                 source: part.source,
                 transform: old.transform,

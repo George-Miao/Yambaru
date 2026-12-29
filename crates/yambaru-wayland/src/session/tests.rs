@@ -118,7 +118,7 @@ impl Dispatch<wl_registry::WlRegistry, ()> for Client {
         } = event
         {
             match interface.as_str() {
-                "wl_compositor" => state.compositor = Some(reg.bind(name, 2, qh, ())),
+                "wl_compositor" => state.compositor = Some(reg.bind(name, 4, qh, ())),
                 "wl_subcompositor" => state.subcompositor = Some(reg.bind(name, 1, qh, ())),
                 "wl_seat" => state.seat = Some(reg.bind(name, 1, qh, ())),
                 "xdg_wm_base" => state.shell = Some(reg.bind(name, 1, qh, ())),
@@ -291,19 +291,22 @@ impl Client {
         root.commit();
     }
 
+    pub(super) fn buffer(&self, qh: &QueueHandle<Self>, file: &File) -> wl_buffer::WlBuffer {
+        let pool = self
+            .shm
+            .as_ref()
+            .unwrap()
+            .create_pool(file.as_fd(), 16384, qh, ());
+        pool.create_buffer(0, 64, 64, 256, wl_shm::Format::Xrgb8888, qh, ())
+    }
+
     pub(super) fn attach_buffer(
         &self,
         qh: &QueueHandle<Self>,
         surface: &wl_surface::WlSurface,
         file: &File,
     ) {
-        let pool = self
-            .shm
-            .as_ref()
-            .unwrap()
-            .create_pool(file.as_fd(), 16384, qh, ());
-        let buffer = pool.create_buffer(0, 64, 64, 256, wl_shm::Format::Xrgb8888, qh, ());
-        surface.attach(Some(&buffer), 0, 0);
+        surface.attach(Some(&self.buffer(qh, file)), 0, 0);
         surface.damage(0, 0, 64, 64);
         surface.commit();
     }

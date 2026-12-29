@@ -3,12 +3,17 @@
 
 use std::rc::Rc;
 
+use smithay::utils::{Rectangle, Size, Transform};
+use smithay::wayland::compositor::Damage;
 use yambaru_core::geometry::PixelRect;
 use yambaru_render::Window;
 use yambaru_render::effects::{Event, WindowProgram};
+use yambaru_render::lease::Commit;
 
 use super::super::crosshair;
 use super::{Image, Pixels, Receipt, panel};
+use crate::session::buffer;
+use crate::session::projected::Raster;
 
 struct Bounds {
     width: i32,
@@ -61,6 +66,56 @@ impl Bounds {
     }
 }
 
+// Surface damage is in post-viewport logical coordinates. Buffer damage
+// precedes scale and the viewport source crop. Project through the full
+// snapped surface, then clip; the visible part is not a new sampling grid.
+pub(super) fn project(sample: &buffer::Sample, raster: &Raster) -> Option<[i32; 4]> {
+    let full = raster.full;
+    let clip = raster.visible;
+    let mut patch = Bounds {
+        width: clip.loc.x + clip.size.w,
+        height: clip.loc.y + clip.size.h,
+        area: None,
+    };
+    // A sub-texel viewport can magnify the shader's f32 crop rounding
+    // across many output pixels. Include a texel on either side, in the
+    // presented orientation, and at least one physical pixel for snapping.
+    let src = sample.view.src.size;
+    let scale = f64::from(sample.scale);
+    let dx = (full.size.w / (src.w * scale)).max(1.);
+    let dy = (full.size.h / (src.h * scale)).max(1.);
+    for change in sample.damage.iter() {
+        let (area, source) = match *change {
+            Damage::Surface(rect) => (
+                rect.to_f64(),
+                Rectangle::from_size(sample.view.dst.to_f64()),
+            ),
+            Damage::Buffer(rect) => {
+                let [width, height] = sample.content.layout.size;
+                let dimensions = Size::from((f64::from(width), f64::from(height)));
+                // to_logical inverts quarter turns. Mirrored transforms
+                // reflect about their own axes and are self-inverse.
+                let crop = match sample.transform {
+                    Transform::_90 => Transform::_270,
+                    Transform::_270 => Transform::_90,
+                    other => other,
+                };
+                let rect = rect.to_f64().to_logical(scale, crop, &dimensions);
+                (rect, sample.view.src)
+            }
+        };
+        let x = |u: f64| full.loc.x + (u - source.loc.x) * full.size.w / source.size.w;
+        let y = |v: f64| full.loc.y + (v - source.loc.y) * full.size.h / source.size.h;
+        patch.add([
+            ((x(area.loc.x) - dx).floor() as i32).max(clip.loc.x),
+            ((y(area.loc.y) - dy).floor() as i32).max(clip.loc.y),
+            (x(area.loc.x + area.size.w) + dx).ceil() as i32,
+            (y(area.loc.y + area.size.h) + dy).ceil() as i32,
+        ]);
+    }
+    patch.area
+}
+
 impl Receipt {
     pub(super) fn damage(
         &self,
@@ -98,20 +153,47 @@ impl Receipt {
                 }
             }
         }
-        // Include both sides of removals, reorders and metadata-only commits.
-        // The projection also supplies conservative subtree/optics extents.
+        // Client damage describes only the change from the immediately
+        // preceding surface commit, not from an arbitrary displayed image.
+        let current = &self.scene;
+        let old = &prior.scene;
+        for (i, &(commit, pixels)) in current.image.surfaces.iter().enumerate() {
+            let Some(&(previous, before)) = old.image.surfaces.get(i) else {
+                damage.rect(pixels);
+                continue;
+            };
+            let sample = &current.samples[i];
+            let last = &old.samples[i];
+            if pixels == before && sample.source == last.source {
+                if commit == previous {
+                    continue;
+                }
+                if let Some(patch) = sample.patch
+                    && commit
+                        == (Commit {
+                            serial: previous.serial + 1,
+                            ..previous
+                        })
+                    && sample.format == last.format
+                    && sample.texture.size() == last.texture.size()
+                    && sample.transform == last.transform
+                    && sample.color == last.color
+                    && sample.private == last.private
+                {
+                    damage.add(patch);
+                    continue;
+                }
+            }
+            // A clipped scroll can change source texels at fixed bounds.
+            damage.rect(before);
+            damage.rect(pixels);
+        }
+        for &(_, pixels) in old.image.surfaces.iter().skip(current.image.surfaces.len()) {
+            damage.rect(pixels);
+        }
         for (here, there) in [(self, prior), (prior, self)] {
             let image = &here.scene.image;
             let other = &there.scene.image;
-            for (i, surface) in image.surfaces.iter().enumerate() {
-                // Scrolling across a clipped surface can change the sampled
-                // texels without changing the commit or the visible rectangle.
-                if other.surfaces.get(i) != Some(surface)
-                    || here.scene.samples[i].source != there.scene.samples[i].source
-                {
-                    damage.rect(surface.1);
-                }
-            }
             for (i, window) in here.windows.iter().enumerate() {
                 if there.windows.get(i) != Some(window)
                     || window

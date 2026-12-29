@@ -197,6 +197,14 @@ pub(in crate::session) struct Visual {
     direct: bool,
 }
 
+// The GPU compares actual sampled surfaces against the confirmed receipt.
+// Software has only the window's commit as content evidence.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Invalidation {
+    Window,
+    Surface,
+}
+
 #[derive(Default)]
 pub(super) struct Picture {
     pub(super) at: Duration,
@@ -340,7 +348,13 @@ impl Picture {
         draws
     }
 
-    pub(super) fn measure(&mut self, prior: Option<&Self>, head: Output, layers: &[Layer]) {
+    pub(super) fn measure(
+        &mut self,
+        prior: Option<&Self>,
+        head: Output,
+        layers: &[Layer],
+        invalidation: Invalidation,
+    ) {
         if !self.styled {
             return;
         }
@@ -407,7 +421,7 @@ impl Picture {
                 let changed = !other.get(index).is_some_and(|w| {
                     v.lifetime == w.lifetime
                         && v.style == w.style
-                        && v.commit == w.commit
+                        && (invalidation == Invalidation::Surface || v.commit == w.commit)
                         && v.fit == w.fit
                         && v.role == w.role
                         && v.sample.opacity == w.sample.opacity
