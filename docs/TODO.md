@@ -4,7 +4,7 @@ Use the [delivery map](#delivery-map) to find a stage. Each checklist has expand
 
 See [AGENTS.md](../AGENTS.md) for ownership and review, and the README for the [target demo](../README.md#target-demo), [runtime contracts](../README.md#architecture) and [test fixtures](../README.md#test-pipeline).
 
-**Active: X11 menus (S09.1) and monitor sharing across equivalent reloads (S09.2).** Check cancellation, keyboard activation and focus before and after an X11 bridge restart. Verify a selected monitor and an existing PipeWire receiver survive reordering or repeating protected app IDs. Physical qualification and Gate B remain open.
+**Active: rootless X11 (S09.1).** Check menu stacking, dismissal and keyboard focus across a bridge restart. Exercise real selections in both directions and delay each half of the X11 and Wayland surface association. Physical qualification and Gate B remain open.
 
 ## Delivery map
 
@@ -550,7 +550,7 @@ The picker waits for its prompt to appear and keeps input away from apps until t
 
 **S09.2** [Monitor sharing](../README.md#optional-monitor-sharing) requires approval for each new stream. `cargo xtask cast` checks client isolation and protected content. `yambaru-cast-vm` exercises cancellation, approval, PipeWire video, pause and resume on the same connection, disconnect, manual stop and locking in a disposable login.
 
-Changing which applications are protected cancels both pending prompts and active streams. Check that the next share needs fresh approval and uses the new policy. Reordering the same IDs or repeating them must not interrupt a stream. Window selection, switching sources within a stream and the tagged-window demo remain open.
+Changing which applications are protected cancels both pending prompts and active streams. The installed guest required fresh approval and checked the new mask in PipeWire video. Reordering the IDs kept the same monitor selected without approving it. Repeating an ID preserved the same receiver and it received a new color update. Restoring the original protection ended the stream. Window selection, switching sources within a stream and the tagged-window demo remain open.
 
 ## S10
 

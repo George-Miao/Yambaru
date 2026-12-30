@@ -18,7 +18,7 @@ Changes are grouped by [delivery stage](docs/TODO.md) and use the same item IDs 
 
 - **S09.1** Set `desktop.xwayland = true` to run [X11 applications](README.md#optional-x11-applications) alongside Wayland clients. The bridge starts on demand. The setting is off by default and changes require a restart. X11 clients share one X server and are not isolated from each other.
 - **S09.2** [Share one monitor](README.md#optional-monitor-sharing) over PipeWire at up to 15 fps in SDR. A red border marks the monitor before video starts. Newly opened windows can appear in the stream. A paused stream can resume. To end sharing or cancel a prompt, press Super+Shift+S by default. Locking, leaving the seat or changing displays also cancels sharing.
-  Changing which applications are protected cancels the prompt or stream. A new share requires fresh approval. This cannot recall frames already delivered.
+  Changing which applications are protected cancels the prompt or stream. A new share requires fresh approval. This cannot recall frames already delivered. Reordering or repeating the same app IDs leaves the chooser or stream open without granting new access.
 
 ## [S08](docs/TODO.md#s08) - Layouts and window workflows
 

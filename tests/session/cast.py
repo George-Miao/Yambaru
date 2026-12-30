@@ -96,8 +96,11 @@ autostart = {json.dumps(clients)}
     run(["/run/current-system/sw/bin/yambaru", "--check-config", profile], env={},
         stdin=DEVNULL, stdout=DEVNULL, stderr=DEVNULL, timeout=10, check=True)
     profile.with_suffix(".original").write_text(settings)
-    profile.with_suffix(".swapped").write_text(
-        settings.replace('private_apps = ["cast-private"]', 'private_apps = ["cast-public"]'))
+    for suffix, ids in ((".swapped", ["cast-public", "cast-unused"]),
+                        (".reordered", ["cast-unused", "cast-public"]),
+                        (".repeated", ["cast-unused", "cast-public", "cast-public"])):
+        profile.with_suffix(suffix).write_text(
+            settings.replace('private_apps = ["cast-private"]', f'private_apps = {json.dumps(ids)}'))
     # Both rejected updates propose the original set, first while the opposite
     # set is active and again when only the startup-only setting would change.
     disabled = settings.replace("screencast = true", "screencast = false")
@@ -221,7 +224,7 @@ def request(bus, method, token, signature, *args, dispatched=None, **options):
                               Gio.DBusCallFlags.NO_AUTO_START, 8000, None)
         assert reply.unpack() == (path,)
         if dispatched:
-            dispatched()
+            dispatched(receive)
         return receive()
 
 
@@ -243,23 +246,32 @@ def denied(bus, session):
     print("denied", flush=True)
 
 
-def choose(bus, attempt, *, interrupt=False):
+def choose(bus, attempt, *, policy=None):
+    interrupt = policy == "swapped"
     code, result = request(bus, "CreateSession", f"create_{attempt}", "",
                            session_handle_token=GLib.Variant("s", f"session_{attempt}"))
     assert code == 0
     session = result["session_handle"]
 
-    def swap_while_open():
+    def reload_while_open(receive):
         # Wait for the keyboard driver to confirm the monitor is selected, but
         # not yet approved. Only the ordinary pilot owns and reloads the file.
         assert input() == "reload"
-        reload_profile(".swapped")
-        print("swapped", flush=True)
+        reload_profile(f".{policy}")
+        print(policy, flush=True)
+        if policy == "reordered":
+            assert input() == "check"
+            # Order the last observation before Share after any Response the
+            # frontend has already sent, even if its chooser is still visible.
+            bus.call_sync(PORTAL, PATH, "org.freedesktop.DBus.Peer", "Ping", None,
+                          GLib.VariantType.new("()"), Gio.DBusCallFlags.NO_AUTO_START, 5000, None)
+            assert not receive(poll=True)
+            print("pending", flush=True)
 
     def select_sources():
         print("prompt", flush=True)
         return request(bus, "SelectSources", f"select_{attempt}", "o", session,
-                       dispatched=swap_while_open if interrupt else None,
+                       dispatched=reload_while_open if policy else None,
                        types=GLib.Variant("u", 1), cursor_mode=GLib.Variant("u", 1),
                        multiple=GLib.Variant("b", False))
 
@@ -535,15 +547,19 @@ def replacement(bus, backend, frontend):
 
 
 def privacy(resources, bus, backend, frontend, original):
-    choose(bus, "pending", interrupt=True)
+    choose(bus, "pending", policy="swapped")
     backend = replacement(bus, backend, frontend)
 
     # A fresh grant must show the opposite tile without remapping either root.
-    session = choose(bus, "privacy")
+    session = choose(bus, "privacy", policy="reordered")
     node = start_monitor(bus, session, "privacy")
     stream = Stream(resources, bus, session, node, backend, report_disconnect=True)
     stream.expect(PRIVATE)
     assert stream.mask[0] != original
+    # Equivalent policy changes must keep this very receiver authorized.
+    # The next color is drawn after both reloads, never a pre-reload sample.
+    reload_profile(".repeated")
+    print("repeated", flush=True)
     reload_profile(".mixed", reject=True)
     print("reload-rejected", flush=True)
     with RECOLOR.open("wb", buffering=0) as paint:
@@ -756,7 +772,7 @@ def workflow(keyboard, consumer, tiles):
 
     prompts = []
 
-    def choose_monitor(*, cancel=False, interrupt=False):
+    def choose_monitor(*, cancel=False, policy=None):
         expect(b"prompt")
         windows, chooser = wait_for(prompt)
         assert all(tile in windows for tile in tiles) and chooser not in tiles + prompts
@@ -766,11 +782,16 @@ def workflow(keyboard, consumer, tiles):
         alt(e.KEY_1)
         desktop(frame, focused=True)
         assert shown(3) == (windows, chooser)
+        if policy:
+            consumer.stdin.write(b"reload\n")
+            expect(policy.encode())
+            if policy == "reordered":
+                assert shown(3) == (windows, chooser)
+                consumer.stdin.write(b"check\n")
+                expect(b"pending")
+        interrupt = policy == "swapped"
         if cancel or interrupt:
-            if interrupt:
-                consumer.stdin.write(b"reload\n")
-                expect(b"swapped")
-            else:
+            if cancel:
                 press(keyboard, e.KEY_ESC)
             expect(b"select-returned")
             expect(b"interrupted" if interrupt else b"cancelled")
@@ -796,10 +817,11 @@ def workflow(keyboard, consumer, tiles):
     expect(b"denied")
     expect(b"owners")
 
-    choose_monitor(interrupt=True)
+    choose_monitor(policy="swapped")
     expect(b"replaced")
-    choose_monitor()
+    choose_monitor(policy="reordered")
     first_frame()
+    expect(b"repeated")
     expect(b"reload-rejected")
     expect(b"updated")
     frame()
@@ -869,6 +891,6 @@ if __name__ == "__main__":
     elif not args and os.getuid() == os.geteuid() == 0:
         with devices(keys=KEYS) as (keyboard, _), open_pad(), redirect_stdout(None):
             main(keyboard)
-        print("cast: cancelled; live redaction, stop, fresh approval, lock and revocation")
+        print("cast: equivalent reloads preserved consent and video; policy changes, stop and lock revoked access")
     else:
         raise SystemExit("invalid cast guest invocation")

@@ -1682,8 +1682,9 @@ still require a restart, as do protected ID changes outside desktop mode.
 Changing the set of IDs stops [monitor sharing](#optional-monitor-sharing)
 and cancels pending share requests and PNG exports. Sharing again requires
 fresh approval. Yambaru cannot recall frames or files already delivered.
-Reordering IDs or repeating them does not interrupt a stream. A rejected
-reload leaves the previous policy and sharing approvals intact.
+Reordering IDs or repeating them keeps the chooser open without approving
+it and leaves an existing stream running. A rejected reload leaves the
+previous policy and sharing approvals intact.
 
 To try an animated panel over the middle of each output, set `scene.effect`
 to the absolute path of [panel.wgsl](crates/yambaru-render/src/effects/panel.wgsl)
