@@ -1,0 +1,268 @@
+--- a/testwl/src/lib.rs
++++ b/testwl/src/lib.rs
+@@ -6,7 +6,11 @@
+ use std::os::unix::net::UnixStream;
+ use std::sync::{Arc, Mutex, OnceLock};
+ use std::time::Instant;
+-use wayland_protocols::wp::linux_drm_syncobj::v1::server::wp_linux_drm_syncobj_manager_v1::WpLinuxDrmSyncobjManagerV1;
++use wayland_protocols::wp::linux_drm_syncobj::v1::server::{
++    wp_linux_drm_syncobj_manager_v1::{self, WpLinuxDrmSyncobjManagerV1},
++    wp_linux_drm_syncobj_surface_v1::{self, WpLinuxDrmSyncobjSurfaceV1},
++    wp_linux_drm_syncobj_timeline_v1::{self, WpLinuxDrmSyncobjTimelineV1},
++};
+ use wayland_protocols::wp::primary_selection::zv1::server::zwp_primary_selection_device_manager_v1::ZwpPrimarySelectionDeviceManagerV1;
+ use wayland_protocols::wp::primary_selection::zv1::server::zwp_primary_selection_device_v1::ZwpPrimarySelectionDeviceV1;
+ use wayland_protocols::wp::primary_selection::zv1::server::zwp_primary_selection_offer_v1::ZwpPrimarySelectionOfferV1;
+@@ -80,6 +84,7 @@
+         wl_keyboard::{self, WlKeyboard},
+         wl_output::{self, WlOutput},
+         wl_pointer::{self, WlPointer},
++        wl_region::WlRegion,
+         wl_seat::{self, WlSeat},
+         wl_shm::WlShm,
+         wl_shm_pool::WlShmPool,
+@@ -258,8 +263,27 @@
+     locked: Option<LockedPointer>,
+ }
+ 
++#[derive(Debug, PartialEq, Eq)]
++pub enum SyncEvent {
++    Enable,
++    Disable,
++    Acquire(u64),
++    Release(u64),
++    Input(Option<Vec<(bool, [i32; 4])>>),
++    Scale(i32),
++    Commit { attached: bool },
++}
++
++#[derive(Default)]
++struct SyncTrace {
++    attach: Option<Option<WlBuffer>>,
++    callbacks: Vec<WlCallback>,
++    events: Vec<SyncEvent>,
++}
++
+ struct State {
+     surfaces: HashMap<SurfaceId, SurfaceData>,
++    sync: HashMap<SurfaceId, SyncTrace>,
+     outputs: HashMap<WlOutput, Output>,
+     positioners: HashMap<PositionerId, PositionerState>,
+     buffers: HashMap<WlBuffer, Vec2>,
+@@ -292,6 +316,7 @@
+     fn default() -> Self {
+         Self {
+             surfaces: Default::default(),
++            sync: Default::default(),
+             created_surfaces: Default::default(),
+             outputs: Default::default(),
+             buffers: Default::default(),
+@@ -482,7 +507,9 @@
+         dh.create_global::<State, ZwpPointerConstraintsV1, _>(1, ());
+         global_noop!(ZwpLinuxDmabufV1);
+         global_noop!(ZwpRelativePointerManagerV1);
+-        global_noop!(WpLinuxDrmSyncobjManagerV1);
++        if noops {
++            dh.create_global::<State, WpLinuxDrmSyncobjManagerV1, _>(1, ());
++        }
+ 
+         struct HandlerData;
+         impl ObjectData<State> for HandlerData {
+@@ -567,6 +594,10 @@
+ 
+     pub fn get_surface_data(&self, surface_id: SurfaceId) -> Option<&SurfaceData> {
+         self.state.surfaces.get(&surface_id)
++    }
++
++    pub fn sync_events(&self, id: SurfaceId) -> &[SyncEvent] {
++        self.state.sync.get(&id).map_or(&[], |trace| &trace.events)
+     }
+ 
+     pub fn last_created_surface_id(&self) -> Option<SurfaceId> {
+@@ -1021,6 +1052,80 @@
+ simple_global_dispatch!(WpViewporter);
+ simple_global_dispatch!(WpFractionalScaleManagerV1);
+ simple_global_dispatch!(ZwpPointerConstraintsV1);
++simple_global_dispatch!(WpLinuxDrmSyncobjManagerV1);
++
++impl Dispatch<WpLinuxDrmSyncobjManagerV1, ()> for State {
++    fn request(
++        state: &mut Self,
++        _: &Client,
++        _: &WpLinuxDrmSyncobjManagerV1,
++        request: <WpLinuxDrmSyncobjManagerV1 as Resource>::Request,
++        _: &(),
++        _: &DisplayHandle,
++        data_init: &mut wayland_server::DataInit<'_, Self>,
++    ) {
++        use wp_linux_drm_syncobj_manager_v1::Request;
++        match request {
++            Request::GetSurface { id, surface } => {
++                let surface = SurfaceId::from(&surface);
++                state
++                    .sync
++                    .entry(surface)
++                    .or_default()
++                    .events
++                    .push(SyncEvent::Enable);
++                data_init.init(id, surface);
++            }
++            Request::ImportTimeline { id, .. } => {
++                data_init.init(id, ());
++            }
++            Request::Destroy => {}
++            _ => unreachable!(),
++        }
++    }
++}
++
++impl Dispatch<WpLinuxDrmSyncobjTimelineV1, ()> for State {
++    fn request(
++        _: &mut Self,
++        _: &Client,
++        _: &WpLinuxDrmSyncobjTimelineV1,
++        request: <WpLinuxDrmSyncobjTimelineV1 as Resource>::Request,
++        _: &(),
++        _: &DisplayHandle,
++        _: &mut wayland_server::DataInit<'_, Self>,
++    ) {
++        use wp_linux_drm_syncobj_timeline_v1::Request;
++        assert!(matches!(request, Request::Destroy));
++    }
++}
++
++impl Dispatch<WpLinuxDrmSyncobjSurfaceV1, SurfaceId> for State {
++    fn request(
++        state: &mut Self,
++        _: &Client,
++        _: &WpLinuxDrmSyncobjSurfaceV1,
++        request: <WpLinuxDrmSyncobjSurfaceV1 as Resource>::Request,
++        id: &SurfaceId,
++        _: &DisplayHandle,
++        _: &mut wayland_server::DataInit<'_, Self>,
++    ) {
++        use wp_linux_drm_syncobj_surface_v1::Request;
++        let event = match request {
++            Request::SetAcquirePoint {
++                point_hi, point_lo, ..
++            } => SyncEvent::Acquire(u64::from(point_hi) << 32 | u64::from(point_lo)),
++            Request::SetReleasePoint {
++                point_hi, point_lo, ..
++            } => SyncEvent::Release(u64::from(point_hi) << 32 | u64::from(point_lo)),
++            Request::Destroy => SyncEvent::Disable,
++            _ => unreachable!(),
++        };
++        if let Some(trace) = state.sync.get_mut(id) {
++            trace.events.push(event);
++        }
++    }
++}
+ 
+ impl Dispatch<ZwpTabletManagerV2, ()> for State {
+     fn request(
+@@ -1970,8 +2075,43 @@
+                 state.last_surface_id = Some(SurfaceId(id));
+                 state.created_surfaces.push(SurfaceId(id));
+             }
++            proto::wl_compositor::Request::CreateRegion { id } => {
++                data_init.init(id, Mutex::<Shape>::default());
++            }
+             _ => unreachable!(),
+         }
++    }
++}
++
++type Shape = Vec<(bool, [i32; 4])>;
++
++impl Dispatch<WlRegion, Mutex<Shape>> for State {
++    fn request(
++        _: &mut Self,
++        _: &Client,
++        _: &WlRegion,
++        request: <WlRegion as Resource>::Request,
++        shape: &Mutex<Shape>,
++        _: &DisplayHandle,
++        _: &mut wayland_server::DataInit<'_, Self>,
++    ) {
++        use proto::wl_region::Request;
++        let op = match request {
++            Request::Add {
++                x,
++                y,
++                width,
++                height,
++            } => (true, [x, y, width, height]),
++            Request::Subtract {
++                x,
++                y,
++                width,
++                height,
++            } => (false, [x, y, width, height]),
++            _ => return,
++        };
++        shape.lock().unwrap().push(op);
+     }
+ }
+ 
+@@ -2018,19 +2158,20 @@
+     ) {
+         use proto::wl_surface::Request::*;
+ 
++        let id = SurfaceId::from(resource);
+         let data = state
+             .surfaces
+-            .get_mut(&SurfaceId(resource.id().protocol_id()))
++            .get_mut(&id)
+             .unwrap_or_else(|| panic!("{resource:?} missing from surface map"));
+ 
+-        match request {
+-            Attach { buffer, .. } => {
+-                data.buffer = buffer;
+-            }
++        // Observe images at commit, not when an uncommitted attach arrives.
++        let trace = state.sync.entry(id).or_default();
++        match request {
++            Attach { buffer, .. } => trace.attach = Some(buffer),
+             Frame { callback } => {
+                 // XXX: calling done immediately will cause wayland_backend to panic,
+                 // report upstream
+-                state.callbacks.push(data_init.init(callback, ()));
++                trace.callbacks.push(data_init.init(callback, ()));
+             }
+             DamageBuffer {
+                 x,
+@@ -2045,9 +2186,17 @@
+                     height,
+                 });
+             }
+-            Commit => {}
++            Commit => {
++                trace.events.push(SyncEvent::Commit {
++                    attached: matches!(trace.attach, Some(Some(_))),
++                });
++                if let Some(buffer) = trace.attach.take() {
++                    data.buffer = buffer;
++                }
++                state.callbacks.append(&mut trace.callbacks);
++            }
+             Destroy => {
+-                let id = SurfaceId(resource.id().protocol_id());
++                state.sync.remove(&id);
+                 if let Some(kb) = state
+                     .keyboard
+                     .as_mut()
+@@ -2058,8 +2207,12 @@
+                 }
+                 state.surfaces.remove(&id);
+             }
+-            SetInputRegion { .. } => {}
+-            SetBufferScale { .. } => {}
++            SetInputRegion { region } => {
++                let shape =
++                    region.map(|r| r.data::<Mutex<Shape>>().unwrap().lock().unwrap().clone());
++                trace.events.push(SyncEvent::Input(shape));
++            }
++            SetBufferScale { scale } => trace.events.push(SyncEvent::Scale(scale)),
+             other => todo!("unhandled request {other:?}"),
+         }
+     }

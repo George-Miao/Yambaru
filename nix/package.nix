@@ -6,6 +6,42 @@ let
   # With -listenfd, upstream sends private display details to syslog.
   # Keep this child's logs on stderr under the launcher's control.
   satellite = pkgs.xwayland-satellite.overrideAttrs (old: {
+    patches = (old.patches or [ ]) ++ [
+      ./patches/xwayland-association.patch
+      ./patches/xwayland-association-tests.patch
+      ./patches/xwayland-association-sync-test.patch
+    ];
+    # Run the in-process Wayland fixtures only. The upstream integration
+    # suite needs a display server; our installed guest supplies its own.
+    doCheck = true;
+    cargoTestFlags = [
+      "--locked"
+      "--lib"
+    ];
+    checkFlags = [
+      "--exact"
+      "server::tests::association_input_state"
+      "server::tests::association_unmap_then_leave"
+      "server::tests::association_x11_first"
+      "server::tests::association_wayland_first"
+      "server::tests::association_before_map"
+      "server::tests::association_remap_before_destroy"
+      "server::tests::association_destroyed_surface"
+      "server::tests::association_destroyed_buffer"
+      "server::tests::association_explicit_sync"
+      "server::tests::association_sync_lifetime"
+      "server::tests::association_unmap_before_configure"
+      "server::tests::quick_destroy_window_with_serial"
+      "server::tests::toplevel_flow"
+      "server::tests::popup_flow_simple"
+      "server::tests::popup_window_changes_surface"
+      "server::tests::fractional_scale_popup"
+      "server::tests::popup_override_redirect_never_focused_nor_offered"
+      "server::tests::override_redirect_window_after_toplevel_close"
+      "server::tests::last_activated_toplevel_is_focused"
+      "server::tests::reconfigure_popup_after_map"
+      "server::tests::pass_through_globals"
+    ];
     postPatch = old.postPatch + ''
       substituteInPlace src/main.rs \
         --replace-fail 'init_logger(!arg_data.listenfds.is_empty());' 'init_logger(false);'

@@ -800,9 +800,10 @@ The bridge starts on demand while the desktop is active and unlocked.
 If it exits, new connections can restart it, but existing X11 apps may
 need relaunching. For source builds, set `YAMBARU_XWAYLAND_SATELLITE`
 at compile time to the absolute path of a trusted executable that can
-find Xwayland. Use a build with the standalone logger even with `-listenfd`,
-not the integrated syslog logger. There is no runtime `PATH` fallback for
-the bridge.
+find Xwayland. Use the packaged bridge or an equivalent build that pairs
+the X11 window with its committed Wayland surface in either order. The
+package also uses the standalone logger even with `-listenfd`, not the
+integrated syslog logger. There is no runtime `PATH` fallback for the bridge.
 
 ## Session lock
 

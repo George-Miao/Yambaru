@@ -1,0 +1,663 @@
+--- a/src/server/tests.rs
++++ b/src/server/tests.rs
+@@ -14,6 +14,7 @@
+     backend::{Backend, ObjectData, ObjectId, WaylandError, protocol::Message},
+     protocol::{
+         wl_buffer::WlBuffer,
++        wl_callback::WlCallback,
+         wl_compositor::WlCompositor,
+         wl_display::WlDisplay,
+         wl_keyboard::WlKeyboard,
+@@ -27,7 +28,11 @@
+         wl_touch::{self, WlTouch},
+     },
+ };
+-use wayland_protocols::wp::linux_drm_syncobj::v1::client::wp_linux_drm_syncobj_manager_v1::WpLinuxDrmSyncobjManagerV1;
++use wayland_protocols::wp::linux_drm_syncobj::v1::client::{
++    wp_linux_drm_syncobj_manager_v1::WpLinuxDrmSyncobjManagerV1,
++    wp_linux_drm_syncobj_surface_v1::WpLinuxDrmSyncobjSurfaceV1 as SyncSurface,
++    wp_linux_drm_syncobj_timeline_v1::WpLinuxDrmSyncobjTimelineV1 as Timeline,
++};
+ use wayland_protocols::xdg::decoration::zv1::server::zxdg_toplevel_decoration_v1;
+ use wayland_protocols::{
+     wp::{
+@@ -111,6 +116,7 @@
+     compositor: TestObject<WlCompositor>,
+     shm: TestObject<WlShm>,
+     shell: TestObject<XwaylandShellV1>,
++    sync: TestObject<WpLinuxDrmSyncobjManagerV1>,
+     seat: TestObject<WlSeat>,
+     tablet_man: TestObject<ZwpTabletManagerV2>,
+     pointer_constraints: TestObject<ZwpPointerConstraintsV1>,
+@@ -119,13 +125,13 @@
+ }
+ 
+ impl Compositor {
+-    fn create_surface(&self) -> (TestObject<WlBuffer>, TestObject<WlSurface>) {
++    fn create_buffer(&self) -> TestObject<WlBuffer> {
+         let fd = unsafe { BorrowedFd::borrow_raw(0) };
+         let pool = TestObject::<WlShmPool>::from_request(
+             &self.shm.obj,
+             Req::<WlShm>::CreatePool { fd, size: 1024 },
+         );
+-        let buffer = TestObject::<WlBuffer>::from_request(
++        TestObject::<WlBuffer>::from_request(
+             &pool.obj,
+             Req::<WlShmPool>::CreateBuffer {
+                 offset: 0,
+@@ -134,11 +140,21 @@
+                 stride: 1,
+                 format: WEnum::Value(Format::Xrgb8888A8),
+             },
+-        );
++        )
++    }
++
++    fn create_unattached_surface(&self) -> (TestObject<WlBuffer>, TestObject<WlSurface>) {
++        let buffer = self.create_buffer();
+         let surface = TestObject::<WlSurface>::from_request(
+             &self.compositor.obj,
+             Req::<WlCompositor>::CreateSurface {},
+         );
++
++        (buffer, surface)
++    }
++
++    fn create_surface(&self) -> (TestObject<WlBuffer>, TestObject<WlSurface>) {
++        let (buffer, surface) = self.create_unattached_surface();
+         surface
+             .send_request(Req::<WlSurface>::Attach {
+                 buffer: Some(buffer.obj.clone()),
+@@ -148,6 +164,29 @@
+             .unwrap();
+ 
+         (buffer, surface)
++    }
++
++    fn set_surface_serial(&self, surface: &WlSurface, [serial_lo, serial_hi]: [u32; 2]) {
++        let xwl = TestObject::<XwaylandSurfaceV1>::from_request(
++            &self.shell.obj,
++            Req::<XwaylandShellV1>::GetXwaylandSurface {
++                surface: surface.clone(),
++            },
++        );
++        xwl.set_serial(serial_lo, serial_hi);
++    }
++
++    fn commit_serial(
++        &self,
++        surface: &WlSurface,
++        buffer: &WlBuffer,
++        serial: [u32; 2],
++    ) -> TestObject<WlCallback> {
++        self.set_surface_serial(surface, serial);
++        surface.attach(Some(buffer), 0, 0);
++        let frame = TestObject::from_request(surface, Req::<WlSurface>::Frame {});
++        surface.commit();
++        frame
+     }
+ }
+ 
+@@ -457,6 +496,7 @@
+                     x if x == WlCompositor::interface().name => bind!(compositor),
+                     x if x == WlShm::interface().name => bind!(shm),
+                     x if x == XwaylandShellV1::interface().name => bind!(shell),
++                    x if x == WpLinuxDrmSyncobjManagerV1::interface().name => bind!(sync),
+                     x if x == WlSeat::interface().name => bind!(seat),
+                     x if x == ZwpTabletManagerV2::interface().name => bind!(tablet_man),
+                     x if x == ZwpPointerConstraintsV1::interface().name => {
+@@ -667,28 +707,57 @@
+                 y: 0,
+             })
+             .unwrap();
++        surface.commit();
+     }
+ 
+     fn associate_window(&mut self, comp: &Compositor, window: Window, surface: &WlSurface) {
+-        let xwl = TestObject::<XwaylandSurfaceV1>::from_request(
+-            &comp.shell.obj,
+-            Req::<XwaylandShellV1>::GetXwaylandSurface {
+-                surface: surface.clone(),
+-            },
+-        );
+-
+         let serial = self.surface_serial;
+         let serial_lo = (serial & 0xFF) as u32;
+         let serial_hi = ((serial >> 8) & 0xFF) as u32;
+         self.surface_serial += 1;
+ 
+-        xwl.send_request(Req::<XwaylandSurfaceV1>::SetSerial {
+-            serial_lo,
+-            serial_hi,
+-        })
+-        .unwrap();
++        comp.set_surface_serial(surface, [serial_lo, serial_hi]);
++        surface.commit();
+         self.satellite
+             .set_window_serial(window, [serial_lo, serial_hi]);
++    }
++
++    #[track_caller]
++    fn check_unassociated(&self, id: testwl::SurfaceId) {
++        let data = self.testwl.get_surface_data(id).unwrap();
++        assert!(data.role.is_none());
++        assert!(data.buffer.is_none());
++    }
++
++    #[track_caller]
++    fn check_association(
++        &mut self,
++        window: Window,
++        id: testwl::SurfaceId,
++        buffer: &TestObject<WlBuffer>,
++    ) {
++        let data = self.testwl.get_surface_data(id).unwrap();
++        assert!(matches!(data.role, Some(SurfaceRole::Toplevel(_))));
++        assert!(data.buffer.is_none());
++
++        self.testwl
++            .configure_toplevel(id, 320, 180, vec![xdg_toplevel::State::Activated]);
++        self.testwl.focus_toplevel(id);
++        self.run();
++        assert_eq!(self.connection().focused_window, Some(window));
++        let dims = self.connection().window(window).dims;
++        assert_eq!((dims.width, dims.height), (320, 180));
++
++        // Follow the release back through satellite to identify the original buffer.
++        let data = self.testwl.get_surface_data(id).unwrap();
++        data.buffer.as_ref().unwrap().release();
++        self.testwl.dispatch();
++        self.run();
++        self.run();
++        assert!(matches!(
++            buffer.data.events.lock().unwrap().as_slice(),
++            [Ev::<WlBuffer>::Release]
++        ));
+     }
+ 
+     #[track_caller]
+@@ -701,13 +770,7 @@
+         id
+     }
+ 
+-    fn create_toplevel(
+-        &mut self,
+-        comp: &Compositor,
+-        window: Window,
+-    ) -> (TestObject<WlSurface>, testwl::SurfaceId) {
+-        let (buffer, surface) = comp.create_surface();
+-
++    fn new_toplevel_window(&mut self, window: Window) {
+         let data = WindowData {
+             mapped: true,
+             dims: WindowDims {
+@@ -720,6 +783,16 @@
+         };
+ 
+         self.new_window(window, false, data);
++    }
++
++    fn create_toplevel(
++        &mut self,
++        comp: &Compositor,
++        window: Window,
++    ) -> (TestObject<WlSurface>, testwl::SurfaceId) {
++        let (buffer, surface) = comp.create_surface();
++
++        self.new_toplevel_window(window);
+         self.map_window(comp, window, &surface.obj, &buffer);
+         self.run();
+         let id = self.check_new_surface();
+@@ -1059,6 +1132,436 @@
+ type Req<'a, T> = <T as Proxy>::Request<'a>;
+ type Ev<T> = <T as Proxy>::Event;
+ 
++#[test]
++fn association_x11_first() {
++    let (mut f, comp) = TestFixture::new_with_compositor();
++    let window = Window::new(1);
++    let serial = [0x1234_5678, 0x8000_0001];
++    let (buffer, surface) = comp.create_unattached_surface();
++    f.new_toplevel_window(window);
++    f.satellite.map_window(window);
++    f.satellite.set_window_serial(window, serial);
++    f.run();
++    let id = f.check_new_surface();
++    f.check_unassociated(id);
++
++    comp.set_surface_serial(&surface, serial);
++    f.run();
++    f.check_unassociated(id);
++    surface.attach(Some(&buffer), 0, 0);
++    surface.commit();
++    f.run();
++    f.check_association(window, id, &buffer);
++}
++
++#[test]
++fn association_wayland_first() {
++    let (mut f, comp) = TestFixture::new_with_compositor();
++    let window = Window::new(1);
++    let serial = [0x1234_5678, 0x8000_0001];
++    let (buffer, surface) = comp.create_unattached_surface();
++    f.new_toplevel_window(window);
++    f.satellite.map_window(window);
++    let frame = comp.commit_serial(&surface, &buffer, serial);
++    let next = comp.create_buffer();
++    surface.attach(Some(&next), 0, 0);
++    let later = TestObject::<WlCallback>::from_request(&surface.obj, Req::<WlSurface>::Frame {});
++    // testwl completes frame requests as soon as it sees them. Drain the
++    // return trip too: no callback should escape before the X11 half arrives.
++    f.run();
++    f.run();
++    let id = f.check_new_surface();
++    f.check_unassociated(id);
++    assert!(frame.data.events.lock().unwrap().is_empty());
++
++    f.satellite.set_window_serial(window, serial);
++    f.run();
++    f.check_association(window, id, &buffer);
++    assert!(matches!(
++        frame.data.events.lock().unwrap().as_slice(),
++        [Ev::<WlCallback>::Done { .. }]
++    ));
++    assert!(later.data.events.lock().unwrap().is_empty());
++    assert!(next.data.events.lock().unwrap().is_empty());
++
++    // A second configure can commit viewport state, not the pending image.
++    f.testwl.configure_toplevel(id, 400, 240, vec![]);
++    f.run();
++    f.run();
++    f.run();
++    assert!(later.data.events.lock().unwrap().is_empty());
++    assert_eq!(
++        f.testwl.sync_events(id).last(),
++        Some(&testwl::SyncEvent::Commit { attached: false })
++    );
++
++    // The next content and callback belong to a different commit.
++    surface.commit();
++    f.run();
++    f.run();
++    f.run();
++    assert!(matches!(
++        later.data.events.lock().unwrap().as_slice(),
++        [Ev::<WlCallback>::Done { .. }]
++    ));
++    let data = f.testwl.get_surface_data(id).unwrap();
++    data.buffer.as_ref().unwrap().release();
++    f.testwl.dispatch();
++    f.run();
++    f.run();
++    assert!(matches!(
++        next.data.events.lock().unwrap().as_slice(),
++        [Ev::<WlBuffer>::Release]
++    ));
++}
++
++#[test]
++fn association_input_state() {
++    use testwl::SyncEvent::{Commit, Input, Scale};
++    use wayland_client::protocol::wl_region::WlRegion;
++
++    let (mut f, comp) = TestFixture::new_with_compositor();
++    let window = Window::new(1);
++    f.new_toplevel_window(window);
++    f.satellite.map_window(window);
++    let (buffer, surface) = comp.create_unattached_surface();
++    let serial = [51, 7];
++    comp.set_surface_serial(&surface, serial);
++    let region = TestObject::<WlRegion>::from_request(
++        &comp.compositor.obj,
++        Req::<WlCompositor>::CreateRegion {},
++    );
++    region.add(0, 0, 5, 4);
++    surface.set_input_region(Some(&region));
++    region.subtract(0, 1, 2, 3);
++    surface.set_buffer_scale(2);
++    surface.attach(Some(&buffer), 0, 0);
++    surface.commit();
++    surface.set_buffer_scale(1);
++    surface.set_input_region(Some(&region));
++    region.destroy();
++    f.run();
++    let id = f.check_new_surface();
++    assert!(f.testwl.sync_events(id).is_empty());
++    f.satellite.set_window_serial(window, serial);
++    f.run();
++    let start = f.testwl.sync_events(id).len();
++    f.check_association(window, id, &buffer);
++    assert_eq!(
++        &f.testwl.sync_events(id)[start..],
++        [
++            Scale(2),
++            Input(Some(vec![(true, [0, 0, 5, 4])])),
++            Commit { attached: true }
++        ]
++    );
++    let start = f.testwl.sync_events(id).len();
++    surface.commit();
++    surface.set_input_region(None);
++    surface.commit();
++    f.run();
++    assert_eq!(
++        &f.testwl.sync_events(id)[start..],
++        [
++            Scale(1),
++            Input(Some(vec![(true, [0, 0, 5, 4]), (false, [0, 1, 2, 3])])),
++            Commit { attached: false },
++            Input(None),
++            Commit { attached: false },
++        ]
++    );
++}
++
++#[test]
++fn association_before_map() {
++    let (mut f, comp) = TestFixture::new_with_compositor();
++    let window = Window::new(1);
++    let serial = [14, 5];
++    let (buffer, surface) = comp.create_unattached_surface();
++    f.new_toplevel_window(window);
++    f.satellite.set_window_serial(window, serial);
++    comp.commit_serial(&surface, &buffer, serial);
++    f.run();
++    let id = f.check_new_surface();
++    f.check_unassociated(id);
++
++    f.satellite.map_window(window);
++    f.run();
++    f.check_association(window, id, &buffer);
++}
++
++#[test]
++fn association_remap_before_destroy() {
++    let (mut f, comp) = TestFixture::new_with_compositor();
++    let window = Window::new(1);
++    let (old, old_id) = f.create_toplevel(&comp, window);
++    f.satellite.unmap_window(window);
++    f.satellite.map_window(window);
++    let (buffer, surface) = comp.create_unattached_surface();
++    let serial = [2, 1];
++    comp.commit_serial(&surface, &buffer, serial);
++    f.run();
++    let id = f.check_new_surface();
++    assert_ne!(id, old_id);
++    f.check_unassociated(id);
++
++    f.satellite.set_window_serial(window, serial);
++    old.destroy();
++    f.run();
++    assert!(f.testwl.get_surface_data(old_id).is_none());
++    f.check_association(window, id, &buffer);
++}
++
++#[test]
++fn association_unmap_then_leave() {
++    let (mut f, comp) = TestFixture::new_with_compositor();
++    let keyboard =
++        TestObject::<WlKeyboard>::from_request(&comp.seat.obj, wl_seat::Request::GetKeyboard {});
++    let window = Window::new(1);
++    let (old, _) = f.create_toplevel(&comp, window);
++    f.run();
++    f.satellite.unmap_window(window);
++    let (buffer, next) = comp.create_unattached_surface();
++    let serial = [2, 1];
++    f.satellite.map_window(window);
++    f.satellite.set_window_serial(window, serial);
++    comp.commit_serial(&next, &buffer, serial);
++    f.run();
++    let id = f.check_new_surface();
++    // The compositor leaves old and enters next in the same dispatch.
++    f.check_association(window, id, &buffer);
++    let events = keyboard.data.events.lock().unwrap();
++    let transitions = events.iter().filter_map(|event| match event {
++        Ev::<WlKeyboard>::Enter { surface, .. } => Some((true, surface)),
++        Ev::<WlKeyboard>::Leave { surface, .. } => Some((false, surface)),
++        _ => None,
++    });
++    assert!(transitions.eq([(true, &old.obj), (false, &old.obj), (true, &next.obj)]));
++}
++
++#[test]
++fn association_destroyed_surface() {
++    let (mut f, comp) = TestFixture::new_with_compositor();
++    let old = Window::new(1);
++    let fresh = Window::new(2);
++    let first = [7, 1];
++    let second = [7, 2];
++    f.new_toplevel_window(old);
++    f.satellite.map_window(old);
++    let old_dims = f.connection().window(old).dims;
++    let (buffer, surface) = comp.create_unattached_surface();
++    let cancelled = comp.commit_serial(&surface, &buffer, first);
++    f.run();
++    let retired = f.check_new_surface();
++    surface.destroy();
++    f.run();
++    assert!(f.testwl.get_surface_data(retired).is_none());
++    assert!(matches!(
++        cancelled.data.events.lock().unwrap().as_slice(),
++        [Ev::<WlCallback>::Done { .. }]
++    ));
++    assert!(matches!(
++        buffer.data.events.lock().unwrap().as_slice(),
++        [Ev::<WlBuffer>::Release]
++    ));
++
++    f.new_toplevel_window(fresh);
++    f.satellite.map_window(fresh);
++    let (buffer, surface) = comp.create_unattached_surface();
++    comp.commit_serial(&surface, &buffer, second);
++    f.run();
++    let id = f.check_new_surface();
++    f.satellite.set_window_serial(old, first);
++    f.run();
++    f.check_unassociated(id);
++
++    f.satellite.set_window_serial(fresh, second);
++    f.run();
++    f.check_association(fresh, id, &buffer);
++    assert_eq!(f.connection().window(old).dims, old_dims);
++}
++
++#[test]
++fn association_destroyed_buffer() {
++    let (mut f, comp) = TestFixture::new_with_compositor();
++    let window = Window::new(1);
++    let serial = [2, 3];
++    let (buffer, surface) = comp.create_unattached_surface();
++    comp.commit_serial(&surface, &buffer, serial);
++    f.run();
++    let id = f.check_new_surface();
++    buffer.destroy();
++    f.run();
++    f.run();
++    f.check_unassociated(id);
++
++    f.new_toplevel_window(window);
++    f.satellite.map_window(window);
++    f.satellite.set_window_serial(window, serial);
++    f.run();
++    f.testwl.configure_toplevel(id, 320, 180, vec![]);
++    f.run();
++    // Destroying the name doesn't withdraw the already committed storage.
++    let data = f.testwl.get_surface_data(id).unwrap();
++    assert!(!data.buffer.as_ref().unwrap().is_alive());
++}
++
++impl Compositor {
++    fn sync_surface(&self, surface: &WlSurface) -> TestObject<SyncSurface> {
++        TestObject::from_request(
++            &self.sync.obj,
++            Req::<WpLinuxDrmSyncobjManagerV1>::GetSurface {
++                surface: surface.clone(),
++            },
++        )
++    }
++
++    fn points(&self, sync: &SyncSurface, acquire: u64, release: u64) {
++        use std::os::fd::AsFd;
++        // Exercise FD transport and object lifetime, not kernel fences.
++        let (fd, _) = UnixStream::pair().unwrap();
++        let timeline = TestObject::<Timeline>::from_request(
++            &self.sync.obj,
++            Req::<WpLinuxDrmSyncobjManagerV1>::ImportTimeline { fd: fd.as_fd() },
++        );
++        sync.set_acquire_point(&timeline, (acquire >> 32) as u32, acquire as u32);
++        sync.set_release_point(&timeline, (release >> 32) as u32, release as u32);
++        timeline.destroy();
++    }
++}
++
++#[test]
++fn association_explicit_sync() {
++    use testwl::SyncEvent::{Acquire, Commit, Enable, Release};
++
++    let (mut f, comp) = TestFixture::new_with_compositor();
++    let (buffer, surface) = comp.create_unattached_surface();
++    let serial = [7, 1];
++    comp.set_surface_serial(&surface, serial);
++    let sync = comp.sync_surface(&surface);
++    let acquire = 0x8000_0001_ffff_fffe;
++    let release = 0x8000_0002_0000_0003;
++    comp.points(&sync, 1, 2);
++    comp.points(&sync, acquire, release);
++    surface.attach(Some(&buffer), 0, 0);
++    surface.commit();
++    comp.points(&sync, 4, 5);
++    f.run();
++    let id = f.check_new_surface();
++    f.check_unassociated(id);
++    assert!(f.testwl.sync_events(id).is_empty());
++
++    let window = Window::new(1);
++    f.new_toplevel_window(window);
++    f.satellite.map_window(window);
++    f.satellite.set_window_serial(window, serial);
++    f.run();
++    let role = f.testwl.sync_events(id);
++    assert!(!role.is_empty());
++    assert!(role.iter().all(|e| matches!(e, Commit { attached: false })));
++    let start = role.len();
++    f.check_association(window, id, &buffer);
++    let events = f.testwl.sync_events(id);
++    assert_eq!(
++        &events[start..],
++        [
++            Enable,
++            Acquire(acquire),
++            Release(release),
++            Commit { attached: true }
++        ]
++    );
++    let start = events.len();
++    f.testwl.configure_toplevel(id, 400, 240, vec![]);
++    f.run();
++    assert_eq!(
++        &f.testwl.sync_events(id)[start..],
++        [Commit { attached: false }]
++    );
++    let start = f.testwl.sync_events(id).len();
++    surface.attach(Some(&buffer), 0, 0);
++    surface.commit();
++    f.run();
++    assert_eq!(
++        &f.testwl.sync_events(id)[start..],
++        [Acquire(4), Release(5), Commit { attached: true }]
++    );
++}
++
++#[test]
++fn association_sync_lifetime() {
++    use testwl::SyncEvent::{Acquire, Commit, Disable, Enable, Release};
++
++    let (mut f, comp) = TestFixture::new_with_compositor();
++    let (first, surface) = comp.create_unattached_surface();
++    let serial = [23, 1];
++    comp.commit_serial(&surface, &first, serial);
++    let next = comp.create_buffer();
++    let sync = comp.sync_surface(&surface);
++    comp.points(&sync, 11, 15);
++    surface.attach(Some(&next), 0, 0);
++    surface.commit();
++    comp.points(&sync, 23, 24);
++    sync.destroy();
++    comp.sync.destroy();
++    f.run();
++    let id = f.check_new_surface();
++    let window = Window::new(1);
++    f.new_toplevel_window(window);
++    f.satellite.map_window(window);
++    f.satellite.set_window_serial(window, serial);
++    f.run();
++    let role = f.testwl.sync_events(id);
++    assert!(role.iter().all(|e| matches!(e, Commit { attached: false })));
++    let start = role.len();
++    f.check_association(window, id, &next);
++    assert_eq!(
++        &f.testwl.sync_events(id)[start..],
++        [
++            Commit { attached: true },
++            Enable,
++            Acquire(11),
++            Release(15),
++            Commit { attached: true },
++            Disable
++        ]
++    );
++}
++
++#[test]
++fn association_unmap_before_configure() {
++    use testwl::SyncEvent::{Acquire, Commit, Enable, Release};
++
++    let (mut f, comp) = TestFixture::new_with_compositor();
++    let (buffer, surface) = comp.create_unattached_surface();
++    let serial = [7, 9];
++    let window = Window::new(1);
++    f.new_toplevel_window(window);
++    f.satellite.map_window(window);
++    f.satellite.set_window_serial(window, serial);
++    comp.set_surface_serial(&surface, serial);
++    let sync = comp.sync_surface(&surface);
++    comp.points(&sync, 39, 41);
++    surface.attach(Some(&buffer), 0, 0);
++    surface.commit();
++    f.run();
++    let id = f.check_new_surface();
++    let start = f.testwl.sync_events(id).len();
++    f.satellite.unmap_window(window);
++    f.run();
++    assert!(f.testwl.get_surface_data(id).unwrap().buffer.is_none());
++    assert_eq!(
++        &f.testwl.sync_events(id)[start..],
++        [
++            Enable,
++            Acquire(39),
++            Release(41),
++            Commit { attached: true },
++            Commit { attached: false }
++        ]
++    );
++}
++
+ // Matches Xwayland flow.
+ #[test]
+ fn toplevel_flow() {
+@@ -2182,6 +2685,7 @@
+             y: 0,
+         })
+         .unwrap();
++    surface.commit();
+     f.run();
+     let p_id = f.check_new_surface();
+     f.testwl.configure_popup(p_id);
+@@ -2962,6 +3466,7 @@
+         serial_hi,
+     })
+     .unwrap();
++    surface.commit();
+     f.satellite
+         .set_window_serial(window, [serial_lo, serial_hi]);
+     f.satellite.unmap_window(window);
