@@ -473,6 +473,7 @@ impl Action {
             Self::Close => "Close window",
             Self::Lock => "Lock session",
             Self::StopSharing => "Stop sharing",
+            Self::SwitchSharing => "Switch sharing source",
             Self::TogglePresentation => "Toggle presentation mode",
             Self::Screenshot => "Open screenshot picker",
             Self::ScreenshotOutput => "Take screenshot of active display",

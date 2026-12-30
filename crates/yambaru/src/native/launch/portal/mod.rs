@@ -3,7 +3,7 @@ mod process;
 mod tests;
 
 use std::future::pending;
-use std::io::{IoSliceMut, Read};
+use std::io::{IoSliceMut, Read, Write};
 use std::mem::MaybeUninit;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
@@ -131,6 +131,24 @@ impl Portal {
             }
             Change::Revoke => session.portal_exited(),
         }
+        if let Some(stream) = session.take_sharing_switch()
+            && !self.switch(stream)
+        {
+            session.portal_exited();
+        }
+    }
+
+    fn switch(&mut self, stream: u32) -> bool {
+        let State::Serving { control, .. } = &self.state else {
+            return false;
+        };
+        // Never finish a short write on a later turn, or retry a stale
+        // command on a replacement broker. Lose the authority instead.
+        if matches!((&**control).write(&stream.to_ne_bytes()), Ok(4)) {
+            return true;
+        }
+        self.revoke();
+        false
     }
 
     // Called after dispatch, never from the wake future. An epoch change

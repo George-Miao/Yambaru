@@ -1017,6 +1017,26 @@ stops the stream even if an app inhibits shortcuts.
 Locking, leaving the active seat or changing displays, modes or scale also
 cancels pending and active requests.
 
+### Switch an active share
+
+Bind `switch-sharing` to change the source without starting another call.
+It has no default shortcut. For example, add this to your profile:
+
+```toml
+[[keyboard.extra_bindings]]
+code = 31
+modifiers = ["super", "ctrl", "shift"]
+action = "switch-sharing"
+```
+
+Press **Super + Ctrl + Shift + S** to stop sending the current source.
+Choose another window for a window stream, or a monitor for a monitor
+stream. The receiver gets a black frame while you decide. It may retain
+an earlier image it already received. No new source is sent until you
+select a row and press **Share**. Cancelling ends the stream instead of
+restoring the old source. To change from a monitor to a window or vice
+versa, stop and start a new share.
+
 **Pausing in the app is not Stop Sharing.** The same connected stream can
 resume without asking again. Use the Stop Sharing shortcut to end it.
 Reconnecting after the stream ends requires fresh approval.
@@ -1256,6 +1276,7 @@ nix build -L .#checks.x86_64-linux.yambaru-x11-drag-vm
 nix build -L .#checks.x86_64-linux.yambaru-x11-to-wayland-vm
 nix build -L .#checks.x86_64-linux.yambaru-cast-vm
 nix build -L .#checks.x86_64-linux.yambaru-window-cast-vm
+nix build -L .#checks.x86_64-linux.yambaru-output-cast-vm
 nix build -L .#checks.x86_64-linux.yambaru-navigation-vm
 nix build -L .#checks.x86_64-linux.yambaru-devices-vm
 nix build -L .#checks.x86_64-linux.yambaru-desktop-vm
@@ -1286,7 +1307,9 @@ pixels, click coordinates and typing. `yambaru-x11-drag-vm` and
 in each direction, cancellation and X server loss.
 Use `cargo xtask cast` for headless capture permissions. The installed
 `yambaru-cast-vm` and `yambaru-window-cast-vm` guests check portal
-approval, PipeWire video, excluded pixels and revocation. VM checks need KVM.
+approval, PipeWire video, excluded pixels and revocation. The two-head
+`yambaru-output-cast-vm` checks monitor changes on the same stream.
+VM checks need KVM.
 The navigation guest exercises four-finger switching
 and three-finger drag. The devices guest checks held keys across reload and
 unplug, pointer settings, typing suppression, and lid and tablet switches.

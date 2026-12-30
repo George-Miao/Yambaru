@@ -938,6 +938,7 @@ impl State {
                 self.request_lock();
             }
             Shortcut::StopSharing => self.stop_sharing(),
+            Shortcut::SwitchSharing => self.switch_sharing(),
             Shortcut::TogglePresentation => {
                 if self.shortcut_output().is_some() {
                     self.set_presenting(!self.idle.presenting);

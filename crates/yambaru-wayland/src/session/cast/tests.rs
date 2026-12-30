@@ -8,11 +8,9 @@ use std::os::unix::fs::FileExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::time::{Duration, Instant};
 
-use compio::runtime::Runtime;
-use compio::time::timeout;
 use smithay::wayland::shm::BufferData;
 use wayland_client::protocol::{wl_buffer, wl_callback, wl_output, wl_registry, wl_shm, wl_shm_pool};
-use wayland_client::{Connection, Dispatch, EventQueue, QueueHandle, delegate_noop, event_created_child};
+use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, delegate_noop, event_created_child};
 use wayland_protocols::ext::foreign_toplevel_list::v1::client::ext_foreign_toplevel_handle_v1::{self as handle, ExtForeignToplevelHandleV1 as Handle};
 use wayland_protocols::ext::foreign_toplevel_list::v1::client::ext_foreign_toplevel_list_v1::{self as list, ExtForeignToplevelListV1 as List};
 use wayland_protocols::ext::image_capture_source::v1::client::ext_foreign_toplevel_image_capture_source_manager_v1::ExtForeignToplevelImageCaptureSourceManagerV1 as Windows;
@@ -416,12 +414,6 @@ fn portal_chooser_covers_a_monocle_resident_only_until_the_broker_is_revoked() {
         // Keep the dialog's socket open. Broker revocation must retire the
         // protected overlay without waiting for its process to cooperate.
         session.portal_exited();
-        Runtime::new().unwrap().block_on(async {
-            timeout(Duration::from_secs(1), session.ready())
-                .await
-                .unwrap()
-                .unwrap();
-        });
         session.dispatch().unwrap();
         session.present_workspaces().unwrap();
         assert_eq!(hit(session), resident);
@@ -489,6 +481,69 @@ fn a_late_resolve_cannot_complete_a_different_request_on_the_same_stream() {
         portal.close(session);
         assert!(portal.failed());
         assert_eq!(portal.pixel(127, 95), [0, 0, 0, 255]);
+    });
+}
+
+#[test]
+fn switching_stops_an_unfinished_copy_even_if_the_old_indicator_presents_again() {
+    exercise(|session, mut portal| {
+        session.state.switch_sharing();
+        assert_eq!(session.take_sharing_switch(), None);
+        session.next_frame = Instant::now();
+        session.dispatch().unwrap();
+        portal.capture(session);
+        let ticket = session.state.next_cast().unwrap();
+        let old = session.state.cast_frame(0).unwrap();
+        let id = portal.stream.as_ref().unwrap().id().protocol_id();
+        session.state.switch_sharing();
+        assert!(!session.state.cast_current(&ticket));
+        assert_eq!(session.take_sharing_switch(), Some(id));
+        session.state.cast_presented(old);
+        session.state.switch_sharing();
+        assert_eq!(session.take_sharing_switch(), None);
+        session
+            .state
+            .publish_cast(ticket, &[42; 128 * 96 * 4], Duration::from_secs(1));
+        assert!(!portal.read(session));
+        assert_eq!(portal.pixel(0, 0), [0; 4]);
+        portal.close(session);
+        assert!(portal.failed());
+        assert_eq!(portal.pixel(127, 95), [0, 0, 0, 255]);
+    });
+}
+
+#[test]
+fn a_stalled_switch_revokes_an_idle_stream_without_an_outstanding_frame() {
+    exercise(|session, _portal| {
+        session.present_workspaces().unwrap();
+        session.state.switch_sharing();
+        let epoch = session.portal_epoch();
+        let before = Instant::now();
+        session.take_sharing_switch().unwrap();
+        let deadline = session.state.cast_deadline().unwrap();
+        assert!((before + super::TIMEOUT..=Instant::now() + super::TIMEOUT).contains(&deadline));
+        session.state.cast.grant.as_mut().unwrap().phase = super::Phase::SwitchSent(before);
+        session.dispatch().unwrap();
+        assert!(!session.portal_attached());
+        assert_ne!(session.portal_epoch(), epoch);
+        assert!(session.state.cast_frame(0).is_none());
+    });
+}
+
+#[test]
+fn stopping_before_switch_dispatch_discards_the_request_with_its_grant() {
+    exercise(|session, _portal| {
+        session.next_frame = Instant::now();
+        session.dispatch().unwrap();
+        session.state.switch_sharing();
+        session.state.stop_sharing();
+        let mut fresh = Portal::new(session);
+        fresh.start(session, 0, false);
+        session.present_workspaces().unwrap();
+        assert_eq!(session.take_sharing_switch(), None);
+        fresh.capture(session);
+        let ticket = session.state.next_cast().unwrap();
+        assert!(session.state.cast_current(&ticket));
     });
 }
 

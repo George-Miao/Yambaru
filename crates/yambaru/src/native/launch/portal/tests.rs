@@ -1,5 +1,6 @@
 use std::fs;
-use std::io::{IoSlice, Write};
+use std::io::IoSlice;
+use std::net::Shutdown;
 use std::os::fd::{AsFd, FromRawFd};
 use std::os::unix::net::UnixListener;
 use std::os::unix::process::CommandExt;
@@ -19,6 +20,7 @@ const CASE: &str = "native::launch::portal::tests::portal_lifecycle";
 const SESSION: &str = "portal-session-probe";
 const BROKER: &str = "portal-peer-probe";
 const FRONTEND: &str = "portal-frontend-probe";
+const STREAM: u32 = 0x7654_3210;
 const LIMIT: Duration = Duration::from_secs(8);
 
 #[test]
@@ -135,10 +137,17 @@ async fn exercise() {
     portal.wait().await;
     assert!(poll_once(portal.wait()).await.is_none());
     let (mut socket, next) = admit(&mut portal, 3).await;
+    assert!(!portal.switch(STREAM));
     socket.write_all(b"1").unwrap();
     portal.wait().await;
     assert!(matches!(portal.reconcile(true, 3, true), Change::None));
     assert_eq!(running(&portal.desktop), frontend);
+
+    assert!(portal.switch(STREAM));
+    socket.write_all(b"S").unwrap();
+    let mut reply = [0];
+    socket.read_exact(&mut reply).unwrap();
+    assert_eq!(reply, *b"S");
 
     // Only the active epoch may admit the child's private dialog socket.
     socket.write_all(b"?").unwrap();
@@ -155,6 +164,18 @@ async fn exercise() {
     assert!(matches!(portal.reconcile(true, 4, true), Change::Revoke));
     portal.wait().await;
     reaped(next);
+    portal.wait().await;
+
+    // The probe closes the read half before acknowledging on the test peer.
+    let (mut socket, lost) = admit(&mut portal, 4).await;
+    socket.write_all(b"1").unwrap();
+    portal.wait().await;
+    socket.write_all(b"X").unwrap();
+    socket.read_exact(&mut reply).unwrap();
+    assert_eq!(reply, *b"X");
+    assert!(!portal.switch(STREAM));
+    portal.wait().await;
+    reaped(lost);
     assert_eq!(running(&portal.desktop), frontend);
     portal.shutdown().await.unwrap();
     reaped(frontend);
@@ -255,6 +276,21 @@ fn probe(ordinary: bool) {
         let mut control = UnixStream::from(dup(io::stdout()).unwrap());
         control.write_all(&byte).unwrap();
         while socket.read_exact(&mut byte).is_ok() {
+            if byte == *b"S" {
+                control.set_nonblocking(true).unwrap();
+                let mut id = [0; 4];
+                control.read_exact(&mut id).unwrap();
+                assert_eq!(u32::from_ne_bytes(id), STREAM);
+                let error = control.read(&mut [0]).unwrap_err();
+                assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+                socket.write_all(&byte).unwrap();
+                continue;
+            }
+            if byte == *b"X" {
+                control.shutdown(Shutdown::Read).unwrap();
+                socket.write_all(&byte).unwrap();
+                continue;
+            }
             assert_eq!(byte, *b"?");
             let (mut client, server) = UnixStream::pair().unwrap();
             client.write_all(b"D").unwrap();

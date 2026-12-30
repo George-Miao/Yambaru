@@ -302,6 +302,7 @@ let
           "move-to-next-workspace"
           "lock"
           "stop-sharing"
+          "switch-sharing"
           "screenshot"
           "screenshot-output"
           "screenshot-window"
@@ -437,6 +438,7 @@ let
         || lib.elem b.action [
           "lock"
           "stop-sharing"
+          "switch-sharing"
           "enter-mode"
         ]
       )

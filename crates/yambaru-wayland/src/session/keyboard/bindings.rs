@@ -98,6 +98,7 @@ impl Action {
                     | Self::ToggleGrid
                     | Self::ToggleMonocle
                     | Self::ToggleSplit
+                    | Self::SwitchSharing
                     | Self::TogglePresentation
                     | Self::Screenshot
                     | Self::ScreenshotOutput

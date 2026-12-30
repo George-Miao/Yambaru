@@ -18,11 +18,16 @@
 let
   workspaces = navigation || devices || desktop;
   installed = sessionTest != null;
-  mixed = installed && sessionName == "yambaru-x11-mixed-vm";
+  twoHeads =
+    installed
+    && builtins.elem sessionName [
+      "yambaru-x11-mixed-vm"
+      "yambaru-output-cast-vm"
+    ];
   dual = import ../../nix/dual-vkms.nix { inherit pkgs; };
   # The general capability probe requires a default single-head card. In
-  # this guest create two routes on one card before unlocking the tty.
-  prepare = if mixed then dual.topology else "check-input";
+  # two-head guests create two routes on one card before unlocking the tty.
+  prepare = if twoHeads then dual.topology else "check-input";
   # Never export a PAM test log, even if a caller requests session diagnostics.
   publishLog = sessionLog && !lock;
   test =
@@ -141,12 +146,12 @@ pkgs.testers.runNixOSTest {
     imports =
       pkgs.lib.optional (compare || workspaces) login
       ++ pkgs.lib.optional installed sessionModule
-      ++ pkgs.lib.optional mixed dual.module;
+      ++ pkgs.lib.optional twoHeads dual.module;
     # Keep the disposable seat awake while libinput handles the real lid switch.
     services.logind.settings.Login = pkgs.lib.optionalAttrs devices {
       HandleLidSwitch = "ignore";
     };
-    boot.kernelModules = pkgs.lib.optional (!mixed) "vkms";
+    boot.kernelModules = pkgs.lib.optional (!twoHeads) "vkms";
     hardware.uinput.enable = true;
     # Only the installed compositor package supplies the desktop's terminal.
     fonts = pkgs.lib.optionalAttrs desktop {

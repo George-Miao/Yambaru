@@ -32,6 +32,7 @@ fn install(s: &mut Session) {
         "Desk".into(),
         vec![
             binding(G, Modifiers::default(), Action::TogglePresentation),
+            binding(31, Modifiers::default(), Action::SwitchSharing),
             binding(
                 G,
                 Modifiers {
@@ -106,6 +107,36 @@ fn a_consumed_shift_can_choose_help_without_synthesizing_client_modifiers() {
     s.present_workspaces().unwrap();
     s.dispatch_desktop();
     assert!(s.presenting());
+}
+
+#[test]
+fn a_delayed_switch_only_affects_the_share_that_was_live_at_keydown() {
+    for initially_sharing in [false, true] {
+        let mut f = desktop_at(640, 480);
+        let s = &mut f.session;
+        install(s);
+        let mut portal = Portal::new(s);
+        if initially_sharing {
+            portal.start(s, HEAD, false);
+        }
+        open(s);
+        press(s, 31);
+        if initially_sharing {
+            portal.close(s);
+        }
+        portal.start(s, HEAD, false);
+        s.present_workspaces().unwrap();
+        assert!(s.state.command_ready());
+        s.dispatch_desktop();
+        assert_eq!(s.take_sharing_switch(), None);
+
+        open(s);
+        press(s, 31);
+        assert_eq!(s.take_sharing_switch(), None);
+        s.present_workspaces().unwrap();
+        s.dispatch_desktop();
+        assert!(s.take_sharing_switch().is_some());
+    }
 }
 
 #[test]

@@ -312,7 +312,19 @@ let
       )
     ];
   };
-  castProfile = file (stopBinding { } // { desktop.screencast = true; });
+  switchBinding = {
+    code = 31;
+    modifiers = [
+      "super"
+      "ctrl"
+      "shift"
+    ];
+    action = "switch-sharing";
+  };
+  castProfile = file {
+    desktop.screencast = true;
+    keyboard.bindings = (stopBinding { }).keyboard.bindings ++ [ switchBinding ];
+  };
   movePrevious = {
     code = 104;
     modifiers = [
@@ -832,7 +844,7 @@ let
   extraStop = file {
     desktop.screencast = true;
     keyboard.bindings = [ ];
-    keyboard.extra_bindings = (stopBinding { }).keyboard.bindings;
+    keyboard.extra_bindings = (stopBinding { }).keyboard.bindings ++ [ switchBinding ];
   };
   inheritedStop = {
     include = [ "extra-stop.toml" ];
@@ -908,7 +920,7 @@ let
     sessionVm
       {
         inherit sessionName;
-        signalPolicy = "hdr";
+        signalPolicy = if builtins.elem "yambaru.switch-outputs=1" params then "sdr" else "hdr";
         sessionTest = ./cast.py;
         sessionLog = false;
       }
@@ -1292,6 +1304,10 @@ in
       desktop.screencast = true;
       keyboard.bindings = [ ];
     };
+    assert rejected {
+      desktop.screencast = true;
+      keyboard.bindings = [ switchBinding ];
+    };
     assert rejected (stopBinding {
       trigger = "release";
     });
@@ -1653,7 +1669,8 @@ in
       sharing = tomllib.loads(Path("${castProfile}").read_text())
       assert sharing["desktop"]["screencast"] is True
       assert sharing["keyboard"]["bindings"] == [
-          {"code": 31, "modifiers": ["super", "shift"], "action": "stop-sharing"}
+          {"code": 31, "modifiers": ["super", "shift"], "action": "stop-sharing"},
+          {"code": 31, "modifiers": ["super", "ctrl", "shift"], "action": "switch-sharing"},
       ]
       extra_stop = tomllib.loads(Path("${extraStop}").read_text())
       assert extra_stop["desktop"]["screencast"] is True
@@ -2023,6 +2040,7 @@ in
   yambaru-x11-to-wayland-vm = dragVm "yambaru-x11-to-wayland-vm" [ "yambaru.x11-source=1" ];
 
   yambaru-cast-vm = castVm "yambaru-cast-vm" [ ];
+  yambaru-output-cast-vm = castVm "yambaru-output-cast-vm" [ "yambaru.switch-outputs=1" ];
   yambaru-window-cast-vm = castVm "yambaru-window-cast-vm" [ "yambaru.windows=1" ];
 
   yambaru-sleep-vm =

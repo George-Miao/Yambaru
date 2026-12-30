@@ -22,7 +22,11 @@ from pad import open_pad
 from session import DISPLAY, LOG, RUNTIME, diagnostic, pilot, start, vkms_port
 
 
-WINDOWS = "yambaru.windows=1" in Path("/proc/cmdline").read_text().split()
+PARAMS = Path("/proc/cmdline").read_text().split()
+WINDOWS = "yambaru.windows=1" in PARAMS
+OUTPUTS = "yambaru.switch-outputs=1" in PARAMS
+if OUTPUTS:
+    import cast_outputs
 ROOT = RUNTIME / "cast-test"
 ADVANCE = ROOT / "advance"
 RECOLOR = ROOT / "recolor"
@@ -60,9 +64,10 @@ FRONTEND_CHANGED = 8
 def require_guest():
     if not (__debug__ and Path(__file__).resolve().is_relative_to("/nix/store") and
             (INSTALLED / "cast-guest").samefile(__file__) and
-            "yambaru.cast-test=1" in Path("/proc/cmdline").read_text().split() and
+            "yambaru.cast-test=1" in PARAMS and not (WINDOWS and OUTPUTS) and
             Path("/run/start-yambaru").is_fifo() and
-            (RUNTIME / "tty-session").stat().st_uid == 1000 and vkms_port().is_file() and
+            (RUNTIME / "tty-session").stat().st_uid == 1000 and
+            (cast_outputs.connectors() if OUTPUTS else vkms_port().is_file()) and
             not any(Path("/sys/class/net").glob("*/device"))):
         raise SystemExit("requires the disposable cast guest")
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
@@ -80,6 +85,10 @@ def login(connector):
     clients = [["foot", f"--app-id=cast-{name}", f"--override=colors-dark.background={bytes(rgb).hex()}",
                 "--", sys.executable, __file__, "--tile", name]
                for name, rgb in (("public", PUBLIC[0]), ("private", PRIVATE))]
+    if OUTPUTS:
+        settings = cast_outputs.profile(settings, connector)
+        clients[1][1] = "--app-id=cast-peer"
+        clients[1][-1] = "peer"
     if WINDOWS:
         # The first public root owns the lowest number. Launch its peer only
         # after that map so keyboard choices do not depend on process order.
@@ -93,6 +102,12 @@ modifiers = ["super"]
 action = "spawn"
 command = {json.dumps(peer)}
 """
+    settings += f"""
+[[keyboard.extra_bindings]]
+code = {e.KEY_S}
+modifiers = ["super", "ctrl", "shift"]
+action = "switch-sharing"
+"""
     profile = ROOT / CONFIG
     profile.parent.mkdir(parents=True)
     settings += f'''
@@ -105,6 +120,8 @@ motion.reduced = true
 screencast = true
 autostart = {json.dumps(clients)}
 '''
+    if OUTPUTS:
+        settings += cast_outputs.rules()
     profile.write_text(settings)
     # The installed portal-enabled package must accept this exact profile offline.
     run(["/run/current-system/sw/bin/yambaru", "--check-config", profile], env={},
@@ -423,6 +440,42 @@ class Stream:
         return tuple(bytes(data.extract_dup(4 * (1280 * y + x), 3))[::-1]
                      for x in (320, 960) for y in (240, 480))
 
+    def pause(self):
+        self.require_state(Gst.State.PLAYING)
+        assert self.pipeline.set_state(Gst.State.PAUSED) != Gst.StateChangeReturn.FAILURE
+        self.require_state(Gst.State.PAUSED)
+        print("paused", flush=True)
+
+    def blank(self, previous, *, paused=False):
+        # Samples already copied into the two appsink slots are outside
+        # the compositor's control. A black frame must follow, not a stall.
+        assert input() == "switch"
+        if paused:
+            # Remain paused until the suspended grant has actually closed.
+            self.require_state(Gst.State.PAUSED)
+            assert self.pipeline.set_state(Gst.State.PLAYING) != Gst.StateChangeReturn.FAILURE
+        for queued in range(3):
+            pixels = self.sample(5 * Gst.SECOND)
+            assert pixels is not None
+            if not any(any(pixel) for pixel in pixels):
+                break
+            assert queued < 2 and pixels == previous
+        self.mask = None
+        print("blank", flush=True)
+        assert input() == "check"
+        # A second shortcut and confirming without selecting a row must
+        # produce neither old nor new content, nor revoke the receiver.
+        pixels = self.sample(250 * Gst.MSECOND)
+        assert pixels is None or not any(any(pixel) for pixel in pixels)
+        self.require_state(Gst.State.PLAYING)
+        assert not self.bus.pop_filtered(Gst.MessageType.ERROR | Gst.MessageType.EOS)
+        assert owner(self.control, BACKEND) == self.backend
+        print("pending", flush=True)
+
+    def displayed(self, color):
+        public, mask = self.mask
+        return tuple(bytes(color) if i in (public, public + 1) else mask for i in range(4))
+
     def expect(self, color, previous=None):
         # Announce only the first delivery, never each pending frame while
         # waiting for the new color. No media, caps or error messages leave here.
@@ -518,10 +571,7 @@ def detach(bus, backend, frontend, paint):
         node = start_stream(bus, session, 1)
         stream = Stream(resources, bus, session, node, backend)
         stream.expect(PUBLIC[0])
-        stream.require_state(Gst.State.PLAYING)
-        assert stream.pipeline.set_state(Gst.State.PAUSED) != Gst.StateChangeReturn.FAILURE
-        stream.require_state(Gst.State.PAUSED)
-        print("paused", flush=True)
+        stream.pause()
 
         # The session belongs to the original sender even while paused.
         # A fresh connection must be denied before it obtains a remote.
@@ -651,6 +701,7 @@ def window_requests(bus, backend, frontend):
 
     # Closing a candidate invalidates an outstanding snapshot. Closing the
     # approved window before Start must invalidate the session as well.
+    assert input() == "restored"
     choose(bus, "lost", types=2, policy="withdraw")
     assert input() == "pair"
     session = choose(bus, "before_start", types=2)
@@ -665,21 +716,33 @@ def window_requests(bus, backend, frontend):
     with ExitStack() as resources, ADVANCE.open("wb", buffering=0) as paint:
         session = choose(bus, "mixed", types=3)
         node = start_stream(bus, session, "mixed", kind=2)
-        first = Stream(resources, bus, session, node, backend)
+        first = Stream(resources, bus, session, node, backend, report_disconnect=True)
         first.expect(PUBLIC[0])
         paint.write(b"+")
         first.expect(PUBLIC[1], previous=PUBLIC[0])
+        original = first.mask[0]
         print("mixed", flush=True)
-        assert input() == "stop"
-        backend = replacement(bus, backend, frontend)
-        first.revoked(PUBLIC[1])
+        with listen(bus, "org.freedesktop.portal.Session", "Closed", session) as closed:
+            first.blank(first.displayed(PUBLIC[1]))
+            assert input() == "approved"
+            first.expect(PRIVATE)
+            assert first.mask[0] != original
+            assert owner(bus, PORTAL) == frontend
+            print("switched", flush=True)
+            first.pause()
+            first.blank(first.displayed(PRIVATE), paused=True)
+            assert input() == "cancelled"
+            closed()
+        denied(bus, session)
+        first.disconnected(None)
+        assert owner(bus, BACKEND) == backend and owner(bus, PORTAL) == frontend
 
         session = choose(bus, "second", types=2)
         with listen(bus, "org.freedesktop.portal.Session", "Closed", session) as closed:
             node = start_stream(bus, session, "second", kind=2)
             last = Stream(resources, bus, session, node, backend, report_disconnect=True)
             last.expect(PRIVATE)
-            assert first.mask[0] != last.mask[0]
+            assert original != last.mask[0]
             first.revoked()
             remove_peer()
             closed()
@@ -688,6 +751,36 @@ def window_requests(bus, backend, frontend):
         first.revoked()
         assert owner(bus, PORTAL) == frontend
         print("quiet", flush=True)
+
+
+def output_requests(bus, backend, frontend):
+    with ExitStack() as resources:
+        session = choose(bus, "output")
+        node = start_stream(bus, session, "output")
+        stream = Stream(resources, bus, session, node, backend, report_disconnect=True)
+        # The portal's output order need not match the kernel's connectors.
+        # Each head has a single half-width scrolling tile. The other
+        # column must show only the dark background, never the other head.
+        def monitor():
+            pixels = stream.sample(8 * Gst.SECOND, announce=True)
+            assert pixels and pixels[0] == pixels[1] and pixels[2] == pixels[3]
+            assert pixels[0] in (bytes(PUBLIC[0]), bytes(PRIVATE))
+            assert all(abs(a - b) <= 1 for a, b in zip(pixels[2], BACKGROUND, strict=True))
+            return pixels
+
+        first = monitor()
+        print("output", flush=True)
+        stream.blank(first)
+        assert input() == "approved"
+        second = monitor()
+        assert second[0] != first[0]
+        assert owner(bus, BACKEND) == backend and owner(bus, PORTAL) == frontend
+        print("switched", flush=True)
+        stream.blank(second)
+        assert input() == "stop"
+        replacement(bus, backend, frontend)
+        stream.disconnected(None)
+        denied(bus, session)
 
 
 def consume():
@@ -700,6 +793,9 @@ def consume():
                                  GLib.Variant("(ss)", (CAST, "AvailableSourceTypes")), None,
                                  Gio.DBusCallFlags.NO_AUTO_START, 8000, None)
     assert source_types.unpack() == (3,)
+    if OUTPUTS:
+        output_requests(bus, backend, frontend)
+        return
     if WINDOWS:
         window_requests(bus, backend, frontend)
         return
@@ -871,7 +967,7 @@ def workflow(keyboard, consumer, tiles, layout):
             expect(b"sample")
             expect(b"negotiated")
             expect(b"sized")
-            expect(b"monocle")
+            expect(b"output" if OUTPUTS else b"monocle")
         else:
             frame_received()
 
@@ -955,10 +1051,52 @@ def workflow(keyboard, consumer, tiles, layout):
             path.unlink()
         consumer.stdin.write(b"pair\n")
 
+    def switch_prompt(current):
+        chord(keyboard, e.KEY_LEFTCTRL, e.KEY_LEFTSHIFT, e.KEY_S)
+        before = wait_for(current)
+        consumer.stdin.write(b"switch\n")
+        expect(b"blank")
+        chord(keyboard, e.KEY_LEFTCTRL, e.KEY_LEFTSHIFT, e.KEY_S)
+        alt(e.KEY_S)
+        consumer.stdin.write(b"check\n")
+        expect(b"pending")
+        assert wait_for(current) == before
+
     def stop_share():
         chord(keyboard, e.KEY_LEFTSHIFT, e.KEY_S)
         consumer.stdin.write(b"stop\n")
         expect(b"replaced")
+
+    if OUTPUTS:
+        def choice():
+            return cast_outputs.shown(tiles, dialog=True)
+
+        def approve(row):
+            chooser = wait_for(choice)
+            alt(row)
+            assert wait_for(choice) == chooser
+            alt(e.KEY_S)
+            wait_for(lambda: cast_outputs.shown(tiles))
+
+        expect(b"prompt")
+        approve(e.KEY_1)
+        expect(b"selected")
+        consumer.stdin.write(b"dismissed\n")
+        first_frame(full=True)
+        switch_prompt(choice)
+        approve(e.KEY_2)
+        consumer.stdin.write(b"approved\n")
+        expect(b"sample")
+        expect(b"negotiated")
+        expect(b"sized")
+        expect(b"switched")
+        switch_prompt(choice)
+        stop_share()
+        expect(b"disconnected")
+        expect(b"denied")
+        wait_for(lambda: cast_outputs.shown(tiles))
+        assert consumer.wait(timeout=5) == 0
+        return
 
     if WINDOWS:
         expect(b"denied")
@@ -988,6 +1126,7 @@ def workflow(keyboard, consumer, tiles, layout):
             hidden = 0
             tiles = pair
             desktop(frame, focused=True, ready=lambda: shown(2) == (pair, owner))
+        consumer.stdin.write(b"restored\n")
         choose_source(row=e.KEY_2, policy="withdraw")
         add_peer()
         choose_source(row=e.KEY_2)
@@ -999,7 +1138,22 @@ def workflow(keyboard, consumer, tiles, layout):
         first_frame(b"window")
         frame_received()
         expect(b"mixed")
-        stop_share()
+        switch_prompt(prompt)
+        # The original mixed request chose a window. A switch keeps the
+        # same source type and receiver, so its row 2 is the second window.
+        alt(e.KEY_2)
+        alt(e.KEY_S)
+        assert wait_for(lambda: shown(2))[0] == tiles
+        consumer.stdin.write(b"approved\n")
+        frame_received()
+        expect(b"switched")
+        expect(b"paused")
+        switch_prompt(prompt)
+        press(keyboard, e.KEY_ESC)
+        assert wait_for(lambda: shown(2))[0] == tiles
+        consumer.stdin.write(b"cancelled\n")
+        expect(b"denied")
+        expect(b"disconnected")
         choose_source(row=e.KEY_2)
         first_frame(b"window")
         expect(b"withdraw")
@@ -1060,8 +1214,7 @@ def workflow(keyboard, consumer, tiles, layout):
     assert locked(before) == revision
 
 
-def main(keyboard):
-    wait_for((RUNTIME / "bus").is_socket)
+def single(keyboard):
     start(export=False)
     check_environment()
     frame = desktop(None, focused=True, ready=lambda: ADVANCE.is_fifo() and (WINDOWS or RECOLOR.is_fifo()))
@@ -1073,6 +1226,16 @@ def main(keyboard):
         desktop(frame, focused=True)
         layout = "monocle"
     tiles, _ = wait_for(lambda: shown(1 if WINDOWS else 2, layout))
+    return tiles, layout
+
+
+def main(keyboard):
+    wait_for((RUNTIME / "bus").is_socket)
+    if OUTPUTS:
+        tiles, layout = cast_outputs.start(), None
+        check_environment()
+    else:
+        tiles, layout = single(keyboard)
     options = pilot()
     options["env"].update(DBUS_SESSION_BUS_ADDRESS=BUS, PYTHONPATH=os.environ["PYTHONPATH"])
     with Popen([INSTALLED / "cast-python", __file__, "--consumer"], stdin=PIPE, stdout=PIPE,
@@ -1103,8 +1266,10 @@ if __name__ == "__main__":
     elif not args and os.getuid() == os.geteuid() == 0:
         with devices(keys=KEYS) as (keyboard, _), open_pad(), redirect_stdout(None):
             main(keyboard)
-        if WINDOWS:
-            print("cast: Monocle, maximized and fullscreen consent; masked public peer; three withdrawals")
+        if OUTPUTS:
+            print("cast: two monitors, same receiver; black on both prompts; stop retired the chooser and video")
+        elif WINDOWS:
+            print("cast: Monocle, maximized, fullscreen; same receiver blanked, switched then cancelled; three withdrawals")
         else:
             print("cast: equivalent reloads preserved consent and video; policy changes, stop and lock revoked access")
     else:

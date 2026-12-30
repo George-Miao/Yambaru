@@ -5,6 +5,7 @@ use yambaru_core::OutputId;
 
 use super::State;
 use super::dialog::{Dialog, Page};
+use crate::session::cast::Frame;
 use crate::session::keyboard::{Action, Guide, Mode, Modifiers};
 
 pub(super) struct Commands {
@@ -19,6 +20,7 @@ enum Stage {
     },
     Closing {
         action: Action,
+        sharing: Option<Frame>,
         code: u32,
         cleared: bool,
     },
@@ -112,6 +114,9 @@ impl State {
                 lab.dialog_serial += 1;
             } else {
                 commands.stage = Stage::Closing {
+                    // A grant can end or start on the dialog's clear flip.
+                    // The switch key only targets a share live at keydown.
+                    sharing: self.cast.sharing(),
                     action,
                     code,
                     cleared: false,
@@ -153,6 +158,7 @@ impl State {
                     stage:
                         Stage::Closing {
                             action,
+                            sharing,
                             code,
                             cleared: true,
                         },
@@ -163,6 +169,10 @@ impl State {
             return;
         };
         self.navigation_changed();
+        if action == Action::SwitchSharing && (sharing.is_none() || self.cast.sharing() != sharing)
+        {
+            return;
+        }
         if self.desktop_keys_open() && self.shortcut_output() == Some(anchor.output) {
             self.shortcut(action, Some(code));
         }

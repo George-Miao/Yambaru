@@ -210,6 +210,7 @@ pub enum Action {
     Close,
     Lock,
     StopSharing,
+    SwitchSharing,
     TogglePresentation,
     Screenshot,
     ScreenshotOutput,

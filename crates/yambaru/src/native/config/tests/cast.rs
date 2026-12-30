@@ -45,6 +45,7 @@ fn replacement_shortcuts_must_cover_every_effective_layout() {
     for replacement in [
         "keyboard.bindings=[]",
         "[[keyboard.bindings]]\ncode=38\naction='lock'",
+        "[[keyboard.bindings]]\ncode=31\naction='switch-sharing'",
         "[[keyboard.bindings]]\nsymbol='s'\naction='stop-sharing'",
     ] {
         let text = format!("{base}\n{replacement}");

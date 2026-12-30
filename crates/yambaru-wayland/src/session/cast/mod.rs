@@ -110,12 +110,34 @@ impl Source {
     }
 }
 
+// A switch suspends delivery immediately, including any outstanding GPU
+// resolve. Only a new stream with its own confirmed indicator can resume.
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Phase {
+    AwaitingIndicator,
+    Sharing,
+    SwitchRequested,
+    SwitchSent(Instant),
+}
+
 struct Grant {
     source: Source,
     stream: Stream,
     cursor: bool,
-    presented: bool,
+    phase: Phase,
     pending: Option<Pending>,
+}
+
+impl Grant {
+    // A broker that stalls before destroying the old grant must not leave
+    // an unserviceable indicator on a paused or frame-less stream.
+    fn deadline(&self) -> Option<Instant> {
+        let pending = self.pending.as_ref().map(|pending| pending.expires);
+        if let Phase::SwitchSent(by) = self.phase {
+            return Some(pending.map_or(by, |due| by.min(due)));
+        }
+        pending
+    }
 }
 
 // Keep only the roots that supplied public pixels to the outstanding copy.
@@ -221,6 +243,13 @@ impl Ticket {
     }
 }
 
+impl Cast {
+    pub(super) fn sharing(&self) -> Option<Frame> {
+        let grant = self.grant.as_ref()?;
+        (grant.phase == Phase::Sharing).then_some(grant.source.frame)
+    }
+}
+
 impl Session {
     /// Admission requires a confirmed desktop, including after a hotplug or
     /// unlock. This does not authorize starting a broker without opt-in.
@@ -240,6 +269,18 @@ impl Session {
 
     pub fn portal_attached(&self) -> bool {
         self.state.portal_connected()
+    }
+
+    /// A request to reopen the chooser is not permission to capture. It
+    /// belongs to one already presented stream on this broker connection.
+    pub fn take_sharing_switch(&mut self) -> Option<u32> {
+        if self.state.cast.grant.as_ref()?.phase != Phase::SwitchRequested {
+            return None;
+        }
+        self.state.sync_cast();
+        let grant = self.state.cast.grant.as_mut()?;
+        grant.phase = Phase::SwitchSent(Instant::now() + TIMEOUT);
+        Some(grant.stream.id().protocol_id())
     }
 
     /// Admit only the compositor end of a dedicated socketpair created by
@@ -337,7 +378,7 @@ impl State {
             source: source.clone(),
             stream,
             cursor,
-            presented: false,
+            phase: Phase::AwaitingIndicator,
             pending: None,
         });
         self.dirty = true;
@@ -406,10 +447,7 @@ impl State {
         };
         if !grant.source.current(self)
             || !grant.stream.is_alive()
-            || grant
-                .pending
-                .as_ref()
-                .is_some_and(|pending| Instant::now() >= pending.expires)
+            || grant.deadline().is_some_and(|due| Instant::now() >= due)
         {
             self.stop_sharing();
             return;
@@ -436,8 +474,20 @@ impl State {
     }
 
     pub(super) fn cast_presented(&mut self, frame: Frame) {
-        if self.cast_frame(frame.head) == Some(frame) {
-            self.cast.grant.as_mut().unwrap().presented = true;
+        if self.cast_frame(frame.head) == Some(frame)
+            && let Some(grant) = &mut self.cast.grant
+            && grant.phase == Phase::AwaitingIndicator
+        {
+            grant.phase = Phase::Sharing;
+        }
+    }
+
+    pub(super) fn switch_sharing(&mut self) {
+        if let Some(grant) = &mut self.cast.grant
+            && grant.phase == Phase::Sharing
+        {
+            grant.phase = Phase::SwitchRequested;
+            self.cast.paint = None;
         }
     }
 
@@ -448,11 +498,11 @@ impl State {
             return Some(due);
         }
         let grant = self.cast.grant.as_ref()?;
-        let pending = grant.pending.as_ref()?;
-        if grant.presented && !pending.rendering {
-            Some(self.cast.next.unwrap_or(self.started).min(pending.expires))
+        let expires = grant.deadline()?;
+        if grant.phase == Phase::Sharing && grant.pending.as_ref().is_some_and(|p| !p.rendering) {
+            Some(self.cast.next.unwrap_or(self.started).min(expires))
         } else {
-            Some(pending.expires)
+            Some(expires)
         }
     }
 
@@ -463,7 +513,7 @@ impl State {
         }
         let grant = self.cast.grant.as_mut()?;
         let pending = grant.pending.as_mut()?;
-        if !grant.presented
+        if grant.phase != Phase::Sharing
             || pending.rendering
             || self.cast.next.is_some_and(|due| Instant::now() < due)
         {
@@ -532,7 +582,7 @@ impl State {
         };
         self.cast_frame(ticket.head()) == Some(ticket.frame)
             && self.cast.grant.as_ref().is_some_and(|grant| {
-                grant.presented
+                grant.phase == Phase::Sharing
                     && grant.pending.as_ref().is_some_and(|pending| {
                         pending.rendering
                             && pending.resource.id() == *request

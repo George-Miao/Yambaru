@@ -12,18 +12,16 @@ from evdev import ecodes as e
 from PIL import Image
 
 from desktop import KEYS, aim_pointer, capture, chord, move_pointer, startup
+from dual import PORT, SIZE, START, connectors, heads, start
 from lock import inventory, native, press, wait_for
 from login import CONFIG, INSTALLED, launch
 from native import devices, key
 from navigation import identity
-from session import DISPLAY, LOG, RUNTIME, check_login, diagnostic, installed_ready
+from session import LOG, RUNTIME, diagnostic
 from x11 import satellite
 
 
-START = Path("/run/start-yambaru")
-PORT = Path("/sys/kernel/config/vkms/dual/connectors/v1/status")
 CLIENT = RUNTIME / "x11-geometry"
-SIZE = (1280, 720)
 SCALE = 1.25
 
 
@@ -32,13 +30,10 @@ def require_guest():
             (INSTALLED / "x11-mixed-guest").samefile(__file__) and
             "yambaru.x11-mixed-test=1" in Path("/proc/cmdline").read_text().split() and
             START.is_fifo() and (RUNTIME / "tty-session").stat().st_uid == 1000 and
-            not any(Path("/sys/class/net").glob("*/device")) and PORT.is_file()):
+            not any(Path("/sys/class/net").glob("*/device")) and (pair := connectors())):
         raise SystemExit("requires the offline two-output X11 login guest")
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
-    card, = Path("/sys/bus/faux/devices/dual/drm").glob("card[0-9]*")
-    ports = sorted(card.glob("card*-Virtual-*/status"))
-    assert len(ports) == 2 and all(p.read_text().strip() == "connected" for p in ports)
-    return tuple(p.parent.name.split("-", 1)[1] for p in ports)
+    return pair
 
 
 def login(first, second):
@@ -55,25 +50,6 @@ def login(first, second):
     profile.parent.mkdir(parents=True)
     profile.write_text(settings)
     launch([entry["Desktop Entry"]["Exec"]], dict(os.environ, XDG_CONFIG_HOME=str(root)))
-
-
-def heads(expected):
-    def ready():
-        state = native()
-        if not state["active"] or state["seat"]["keys_down"]:
-            return
-        outputs = {h["connector"]: h for h in state["outputs"]}
-        if outputs.keys() != expected.keys():
-            return
-        for name, head in outputs.items():
-            if head["presented_frame"] is None or head.get("workspace", {}).get("mode") != "idle":
-                return
-            assert head["driver"] == "vkms" and head["scale"] == expected[name]
-            assert (head["width"], head["height"]) == SIZE and head["refresh_mhz"] == 60000
-            assert head["signal"]["presented"] == "sdr" and head["signal"]["format"] == "XR24"
-        return outputs
-
-    return wait_for(ready)
 
 
 def placement(name, *, displayed=True, focused=True):
@@ -186,10 +162,7 @@ def check_window(keyboard, mouse, name, scale, origin, step, owner):
 
 
 def workflow(keyboard, mouse, first, second):
-    START.write_text(first + "\n")
-    wait_for(lambda: installed_ready() and (RUNTIME / "yambaru.sock").is_socket() and
-             (RUNTIME / DISPLAY).is_socket())
-    check_login()
+    start(first)
     both = {first: SCALE, second: 1}
     original = heads(both)
     wait_for(CLIENT.exists)

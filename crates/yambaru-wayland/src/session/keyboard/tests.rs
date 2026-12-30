@@ -833,6 +833,7 @@ fn desktop_actions_only_fire_on_a_fresh_press_after_cooldown() {
         Action::ToggleSplit,
         Action::RotateSplit,
         Action::CycleSplit,
+        Action::SwitchSharing,
         Action::TogglePresentation,
         Action::Screenshot,
         Action::ScreenshotOutput,
@@ -899,6 +900,30 @@ fn desktop_actions_only_fire_on_a_fresh_press_after_cooldown() {
             );
             assert_eq!(keys.release(1, 30, false, DESKTOP, now), Route::Consume);
         }
+    }
+}
+
+#[test]
+fn switching_sharing_requires_a_fresh_uninhibited_desktop_press() {
+    let mut keys = keys(profile(vec![Binding {
+        action: Action::SwitchSharing,
+        ..shortcut(Key::Code(30), Trigger::Press)
+    }]));
+    let now = Instant::now();
+    for (gate, down, up) in [
+        (Gate::InhibitedDesktop, Route::Forward, Route::Forward),
+        (Gate::Locker, Route::Forward, Route::Forward),
+        (Gate::BlockedDesktop, Route::Consume, Route::Consume),
+        (OPEN, Route::Forward, Route::Forward),
+        (DESKTOP, Route::Fire(Action::SwitchSharing), Route::Consume),
+    ] {
+        assert_eq!(
+            keys.press(1, 30, gate, ModifiersState::default(), None, now),
+            down
+        );
+        assert!(!keys.accepts(1, 30, true));
+        assert_eq!(keys.tick(DESKTOP, now + Duration::from_secs(1)), None);
+        assert_eq!(keys.release(1, 30, false, DESKTOP, now), up);
     }
 }
 
