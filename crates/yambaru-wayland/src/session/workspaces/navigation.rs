@@ -490,15 +490,16 @@ impl State {
             }
             return;
         }
-        let Some((_, labels)) = lab.shown_cards() else {
+        let Some(cards) = lab.shown_cards() else {
             return;
         };
         if code == KEY_ENTER {
             self.confirm(None);
-        } else if let (Some(shown), Some(digit)) = (labels, digit(code))
-            && let Some(card) = lab
-                .navigation
-                .jump(lab.scene.desktop(), shown, device, digit)
+        } else if cards.numbered
+            && let Some(digit) = digit(code)
+            && let Some(card) =
+                lab.navigation
+                    .jump(lab.scene.desktop(), cards.labels, device, digit)
         {
             self.confirm(Some(card));
         }

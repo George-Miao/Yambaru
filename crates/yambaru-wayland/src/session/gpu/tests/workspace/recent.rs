@@ -47,7 +47,7 @@ fn selected(session: &Session, y: u32) {
 fn a_rejected_first_hud_blocks_typing_until_the_clean_scanout() {
     render_desktop(async |session| {
         let mut tiles = across_workspaces(session).await;
-        let remove = layer::corner_panel(session);
+        let remove = layer::overlay(session, [0, 0], [40, 32]);
         session.input(TestInput::Motion(90., 255., 18));
         settle(session).await;
         let mut old = listen(&tiles[2]);
@@ -197,7 +197,7 @@ fn a_withdrawn_choice_never_enters_the_tile_under_a_summoned_scratchpad() {
 fn a_panel_grab_between_alt_release_and_destination_flip_cancels_the_switch() {
     render_desktop(async |session| {
         let mut tiles = across_workspaces(session).await;
-        let remove = layer::corner_panel(session);
+        let remove = layer::overlay(session, [0, 0], [40, 32]);
         session.input(TestInput::Motion(15., 15., 18));
         settle(session).await;
         let edges = entry(session, &mut tiles);

@@ -158,13 +158,13 @@ impl State {
             return;
         };
         let primary = lab.input.touch.take();
-        let Some((Preview::Overview { output, .. }, _)) = lab.shown_cards() else {
+        let Some(cards) = lab.shown_cards() else {
             return;
         };
-        if lab.heads.get(&head).is_none_or(|h| h.0 != output) {
+        if lab.heads.get(&head).is_none_or(|h| h.0 != cards.output) {
             return;
         }
-        let shown = lab.navigation.labels().unwrap();
+        let shown = cards.labels;
         if self.captured() || self.picker_blocks() || covered(self, point) {
             return;
         }
@@ -228,7 +228,9 @@ impl State {
                 match &seq.mode {
                     Mode::Primary(press) if slot == seq.primary.slot => {
                         let lab = self.workspaces.as_ref().unwrap();
-                        if lab.navigation.labels() == Some(seq.shown) && lab.shown_cards().is_some()
+                        if lab
+                            .shown_cards()
+                            .is_some_and(|cards| cards.labels == seq.shown)
                         {
                             press.release(self, &seq);
                         }

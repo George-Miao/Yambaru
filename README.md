@@ -736,8 +736,9 @@ not start a reader or change the system's accessibility settings.
 
 Display and window numbers identify them within the login. Workspace
 numbers follow the order on that display. The overview and Alt-Tab report
-the confirmed selection. Shortcut help, keyboard modes and private pickers
-announce their controls. Messages use numbers and fixed phrases,
+the confirmed selection. A panel hiding the overview numbers disables
+numeric jumps, not announcements. Shortcut help, keyboard modes and
+private pickers announce their controls. Messages use numbers and fixed phrases,
 not window titles, app IDs, key presses, search text or custom labels.
 Other listeners on the accessibility bus can hear those messages too.
 Locking or leaving the session stops further announcements.

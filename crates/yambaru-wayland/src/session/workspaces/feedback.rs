@@ -3,7 +3,6 @@
 
 use std::fmt;
 
-use yambaru_core::navigation::Preview;
 use yambaru_core::{OutputId, WindowId, WorkspaceId};
 
 use super::dialog::Page;
@@ -181,8 +180,8 @@ impl Session {
             };
             return Some((output, notice));
         }
-        if let Some((Preview::Overview { output, .. }, Some(labels))) = lab.shown_cards() {
-            return Some((output, Notice::Overview(labels.selected())));
+        if let Some(cards) = lab.shown_cards() {
+            return Some((cards.output, Notice::Overview(cards.labels.selected())));
         }
         if state.navigation_blocked()
             || lab.pending_focus.is_some()

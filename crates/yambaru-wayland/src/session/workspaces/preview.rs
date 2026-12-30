@@ -222,10 +222,16 @@ impl Pass {
     }
 }
 
+pub(super) struct ShownCards {
+    pub output: OutputId,
+    pub labels: Labels,
+    pub numbered: bool,
+}
+
 impl Workspaces {
-    /// A click needs the displayed cards. A number additionally needs a
-    /// rendered badge. Neither may reuse the previous overview's flip.
-    pub(super) fn shown_cards(&self) -> Option<(Preview, Option<Labels>)> {
+    /// A selection needs the displayed cards. Only a numeric jump also
+    /// needs rendered badges. Neither can reuse an older overview's flip.
+    pub(super) fn shown_cards(&self) -> Option<ShownCards> {
         let intent = self.navigation.preview()?;
         let Preview::Overview { output, .. } = intent else {
             return None;
@@ -235,7 +241,11 @@ impl Workspaces {
         if shown.preview != Some(intent) || shown.targets.labels != Some(labels) {
             return None;
         }
-        Some((intent, shown.targets.numbered.then_some(labels)))
+        Some(ShownCards {
+            output,
+            labels,
+            numbered: shown.targets.numbered,
+        })
     }
 
     pub(super) fn preview_pass(&self, head: usize) -> Option<Pass> {
@@ -388,10 +398,12 @@ impl State {
 
     fn overview_cards(&self) -> Option<&Overview> {
         let lab = self.workspaces.as_ref()?;
-        let (Preview::Overview { output, .. }, _) = lab.shown_cards()? else {
-            return None;
-        };
-        lab.displayed.get(&output)?.targets.overview.as_deref()
+        let cards = lab.shown_cards()?;
+        lab.displayed
+            .get(&cards.output)?
+            .targets
+            .overview
+            .as_deref()
     }
 
     pub(in crate::session) fn card_at(&self, global: Point<f64, Logical>) -> Option<WorkspaceId> {

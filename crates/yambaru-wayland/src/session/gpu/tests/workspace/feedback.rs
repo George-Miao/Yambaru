@@ -1,6 +1,6 @@
 use super::jumps::tap;
 use super::{
-    Profile, Session, TestInput, Tile, WorkspaceMode, columns, gray, layout_shortcut,
+    Profile, Session, TestInput, Tile, WorkspaceMode, columns, gray, layout_shortcut, pixel,
     render_desktop, settle, unshaded, wait,
 };
 use crate::Feedback;
@@ -80,6 +80,54 @@ fn workspace_and_overview_numbers_follow_the_displayed_selection() {
         );
         third.focus(session, true);
         announced(session, "Overview. Workspace 1 selected.");
+    });
+}
+
+#[test]
+#[ignore = "requires isolated Lavapipe"]
+fn overview_announces_only_confirmed_selections_even_without_jump_badges() {
+    render_desktop(async |session| {
+        let [_first, mut second] = columns(session).await;
+        let head = second.owner.output;
+        let tail = session
+            .workspace_scene()
+            .unwrap()
+            .desktop()
+            .list(head)
+            .unwrap()[1];
+        // This non-exclusive panel covers only the centered number, not
+        // the card or its selection border. The numeric shortcut must stay off.
+        let remove = super::super::layer::overlay(session, [428, 226], [32, 28]);
+        settle(session).await;
+        layout_shortcut(session, 24, 10);
+        let opening = wait(session, 0).await;
+        assert_eq!(pixel(session, 0, 442, 239), [0, 0, 255, 255]);
+        assert!(session.flip(opening, session.state.started.elapsed(), opening.frame));
+        settle(session).await;
+        let status = session.workspace_status(0).unwrap();
+        assert_eq!(status.mode, WorkspaceMode::Overview);
+        assert_eq!(status.overview_number, None);
+        let first = announced(session, "Overview. Workspace 1 selected.");
+        tap(session, 3, 20);
+        settle(session).await;
+        assert_eq!(session.workspace_status(0).unwrap(), status);
+        assert!(session.feedback() == first);
+
+        tap(session, 108, 30);
+        let proposed = wait(session, 0).await;
+        unchanged(session, first);
+        assert!(session.fail(proposed));
+        unchanged(session, first);
+        settle(session).await;
+        assert_eq!(session.workspace_status(0).unwrap().overview_number, None);
+        announced(session, "Overview. Workspace 2 selected.");
+        second.focus(session, true);
+        tap(session, 28, 40);
+        settle(session).await;
+        assert_eq!(session.displayed_workspace(head).unwrap().0, tail);
+        second.focus(session, false);
+        announced(session, "Display 1. Workspace 2. No window focused.");
+        remove(session);
     });
 }
 
