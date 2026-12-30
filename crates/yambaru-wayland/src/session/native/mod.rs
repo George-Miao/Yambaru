@@ -33,7 +33,9 @@ use crate::native::{Config, Input, Mouse, Pad, Stats, Switches};
 mod input;
 mod power;
 mod present;
+mod primary;
 mod rate;
+pub use primary::DirectReason;
 pub(super) mod slot;
 mod temperature;
 
@@ -65,6 +67,10 @@ pub struct NativeOutput<'a> {
     /// The current policy permits adaptive scanout on this output.
     pub vrr_eligible: bool,
     pub vrr: VrrState,
+    /// Policy, verified primary and most recent obstacle are independent.
+    pub direct_scanout: bool,
+    pub direct_active: bool,
+    pub direct_reason: Option<DirectReason>,
 
     /// Last confirmed flip in this generation, never a submitted frame.
     pub presented_frame: Option<u64>,
@@ -130,6 +136,14 @@ impl NativeStatus<'_> {
                 signal: screen.signal,
                 white_nits: screen.white_nits,
                 temperature_kelvin: screen.temperature.kelvin(),
+                direct_scanout: screen.direct_scanout,
+                direct_active: measure
+                    && screen.ready()
+                    && self
+                        .display
+                        .direct(screen.mode.id)
+                        .expect("live display generation"),
+                direct_reason: screen.direct_reason(self),
                 vrr_mode: screen.vrr_mode,
                 vrr_eligible: screen.vrr_eligible(self.state),
                 vrr: self
@@ -235,6 +249,8 @@ struct Screen {
     white_nits: u16,
     temperature: Temperature,
     vrr_mode: VrrMode,
+    direct_scanout: bool,
+    direct_reason: Option<DirectReason>,
     // None forces reconciliation after a flip even if policy did not change.
     vrr_request: Option<bool>,
     filter: Option<Box<temperature::Filter>>,
@@ -331,6 +347,19 @@ impl Session {
         let mut session = Self::bind_native(socket, Some("vkms"), config, binding)?;
         session.gpu = Some(Pipeline::new(&mut session.state, renderer, None)?);
         session.native.as_mut().unwrap().vkms_fixture = true;
+        Ok(session)
+    }
+
+    /// Exercise the real desktop and primary plane in the isolated VKMS guest.
+    #[cfg(feature = "test-input")]
+    pub fn bind_vkms_desktop(
+        socket: &str,
+        config: Config,
+        renderer: Renderer,
+        binding: impl FnMut() + 'static,
+    ) -> io::Result<Self> {
+        let mut session = Self::bind_vkms(socket, config, renderer, binding)?;
+        session.state.enable_desktop()?;
         Ok(session)
     }
 
@@ -471,6 +500,15 @@ impl Native {
                 .copied()
                 .unwrap_or_default();
             screen.vrr_mode = output.vrr;
+            if screen.direct_scanout != output.direct_scanout {
+                screen.direct_scanout = output.direct_scanout;
+                screen.direct_reason = Some(DirectReason::NoBuffer);
+                if let Some(gpu) = gpu.as_deref_mut() {
+                    // Re-evaluate even an unchanged fullscreen surface. On
+                    // disable, an in-flight primary also needs a successor.
+                    gpu.request_scanout(state, screen.mode.id.get() as usize);
+                }
+            }
             let next = output.temperature;
             if screen.temperature == next {
                 continue;
@@ -962,6 +1000,8 @@ impl Native {
             white_nits: config.white_nits,
             temperature: config.temperature,
             vrr_mode: config.vrr,
+            direct_scanout: config.direct_scanout,
+            direct_reason: Some(DirectReason::NoBuffer),
             vrr_request: Some(false),
             filter: if gpu.is_none() {
                 temperature::Filter::new(config.temperature)

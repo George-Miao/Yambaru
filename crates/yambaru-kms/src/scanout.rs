@@ -20,8 +20,13 @@ use crate::{
     TimingFallback, VrrState,
 };
 
+mod direct;
 #[cfg(test)]
 mod transaction;
+
+use direct::Direct;
+pub(super) use direct::Retired;
+pub use direct::{DirectFailure, DirectSource};
 
 // A renderer can report the same errno as a disappearing DRM device. Only
 // failures at the device boundary should invalidate the output generation.
@@ -103,8 +108,10 @@ impl Surface {
 impl Drop for Surface {
     fn drop(&mut self) {
         drop(self.map.take());
-        let _ = self.card.destroy_framebuffer(self.fb);
-        let _ = dumbbuffer::destroy(self.card.as_fd(), self.buffer.handle);
+        if !self.card.revoked() {
+            let _ = self.card.destroy_framebuffer(self.fb);
+            let _ = dumbbuffer::destroy(self.card.as_fd(), self.buffer.handle);
+        }
     }
 }
 
@@ -156,11 +163,17 @@ impl<T> Buffers<T> {
 struct Pending {
     frame: u64,
     cookie: u64,
+    direct: Option<Direct>,
 }
+
 struct Flips {
     id: OutputId,
     crtc: crtc::Handle,
+
+    // The last composed slot. A direct flip never consumes a dumb buffer.
     front: usize,
+
+    direct: Option<Direct>,
     pending: Option<Pending>,
     counter: Counter,
 }
@@ -175,11 +188,23 @@ impl Flips {
         if id != self.id {
             return Err(PresentError::Device(io::ErrorKind::NotFound.into()));
         }
+        self.queue(frame, |back| Ok((submit(back)?, None)))
+    }
+
+    fn queue<E>(
+        &mut self,
+        frame: u64,
+        submit: impl FnOnce(usize) -> Result<(u64, Option<Direct>), E>,
+    ) -> Result<bool, E> {
         if self.pending.is_some() {
             return Ok(false);
         }
-        let cookie = submit(1 - self.front)?;
-        self.pending = Some(Pending { frame, cookie });
+        let (cookie, direct) = submit(1 - self.front)?;
+        self.pending = Some(Pending {
+            frame,
+            cookie,
+            direct,
+        });
         Ok(true)
     }
 
@@ -225,8 +250,12 @@ impl Flips {
         if flip.crtc != self.crtc || self.pending.as_ref()?.cookie != cookie {
             return None;
         }
-        let frame = self.pending.take()?.frame;
-        self.front = 1 - self.front;
+        let Pending { frame, direct, .. } = self.pending.take()?;
+        // A discarded receipt still replaced the old primary in hardware.
+        self.direct = direct;
+        if self.direct.is_none() {
+            self.front = 1 - self.front;
+        }
         Some(Event::Flipped {
             id: self.id,
             frame,
@@ -325,6 +354,7 @@ impl Scanout {
             crtc: modeset.route.crtc,
             counter: Counter::new(&link.driver, link.connector.interface()),
             front: 0,
+            direct: None,
             pending: None,
         };
         Ok(Self {
@@ -358,7 +388,7 @@ impl Scanout {
     }
 
     pub fn standby(&self, request: &mut Request) -> io::Result<()> {
-        if self.flips.pending.is_some() || !self.signal().settled {
+        if self.flips.pending.is_some() || self.direct() || !self.signal().settled {
             return Err(io::ErrorKind::WouldBlock.into());
         }
         self.modeset.standby(request);
@@ -551,12 +581,20 @@ fn submitted(
 
 impl Drop for Scanout {
     fn drop(&mut self) {
-        // A synchronous disable orders retirement after any in-flight flip.
-        // If the fd has already been revoked, the kernel retains active FB
-        // references until replacement; neither buffer is ever written again.
-        if !matches!(self.card.detached(), Ok(true)) {
-            let _ = self.modeset.disable(&self.card);
-        }
+        // A blocking disable orders retirement after any in-flight flip.
+        // Giving up master or closing the file is not the same guarantee.
+        let card = &self.card;
+        // Unregister can unlink the device before the driver stops its
+        // CRTCs. Only a confirmed disable or replacement permits reuse.
+        let disabled = !card.revoked() && {
+            let result = self.modeset.disable(card);
+            if result.as_ref().is_err_and(denied) {
+                card.revoke();
+            }
+            result.is_ok()
+        };
+        card.retired
+            .retire(&card.node, self.modeset.route, &mut self.flips, disabled);
     }
 }
 
@@ -596,6 +634,7 @@ mod tests {
             crtc: from_u32(crtc).unwrap(),
             counter: Counter::new("vkms", Interface::Virtual),
             front: 0,
+            direct: None,
             pending: None,
         };
         let mut retired = queue(1);
@@ -634,6 +673,7 @@ mod tests {
             crtc,
             counter: Counter::new("vkms", Interface::Virtual),
             front: 0,
+            direct: None,
             pending: None,
         };
         let error = flips.submit(id, 11, |_| {

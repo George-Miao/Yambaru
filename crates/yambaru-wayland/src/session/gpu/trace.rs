@@ -83,6 +83,12 @@ impl Trace {
         Ok(())
     }
 
+    // A direct presentation is a real frame, not a GPU timing sample.
+    pub fn direct(&mut self, deadline: Instant) {
+        self.deadline = Some(deadline);
+        self.samples += 1;
+    }
+
     pub fn flipped(&mut self, refresh: Duration, target: Target, stamp: Stamp) {
         self.last = Some((target, stamp));
         // A missed presentation is a confirmed flip later than one full
@@ -117,6 +123,15 @@ impl Pipeline {
 }
 
 impl Session {
+    /// Real primary accepted by the native controller, before processing its
+    /// flip.
+    pub fn pending_primary(&self, id: usize) -> Option<Target> {
+        let head = self.gpu.as_ref()?.heads.iter().find(|head| head.id == id)?;
+        head.queue
+            .submitted()
+            .filter(|_| head.queue.submitted_frame().is_none())
+    }
+
     /// A completed submission ready for a controller decision, without
     /// readback.
     pub fn pending_target(&self, id: usize) -> Option<Target> {

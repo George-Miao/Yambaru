@@ -11,6 +11,7 @@ let
     export LIBSEAT_BACKEND=logind
     export XDG_RUNTIME_DIR=${runtime} WAYLAND_DISPLAY=yambaru-0
     export YAMBARU_RENDER_KVM=1 YAMBARU_RENDER_VKMS=1
+    export YAMBARU_RENDER_VGEM=/dev/yambaru-vgem
     export YAMBARU_LAVAPIPE=${deps.lavapipe}
     export YAMBARU_VALIDATION=${deps.validation}
     export VK_DRIVER_FILES="$YAMBARU_LAVAPIPE" VK_LAYER_PATH="$YAMBARU_VALIDATION"
@@ -23,6 +24,8 @@ let
     }
     publish session "$XDG_SESSION_ID"
     read -r start < /run/start-render
+    test -c /dev/udmabuf
+    test -c "$YAMBARU_RENDER_VGEM"
     rc=0
     ${suite} --ignored --exact dual_vkms --nocapture --test-threads=1 || rc=$?
     publish exit "$rc"
@@ -34,12 +37,18 @@ pkgs.testers.runNixOSTest {
   name = "yambaru-multihead";
   nodes.machine = {
     imports = [ dual.module ];
+    boot.kernelModules = [ "vgem" ];
+    services.udev.extraRules = ''
+      KERNEL=="udmabuf", OWNER="renderer", MODE="0600"
+      SUBSYSTEM=="drm", KERNEL=="renderD*", KERNELS=="vgem", OWNER="renderer", MODE="0600", SYMLINK+="yambaru-vgem"
+    '';
     virtualisation.cores = 2;
     virtualisation.memorySize = 2048;
     users.users.renderer.isNormalUser = true;
     services.getty.autologinUser = "renderer";
     systemd.tmpfiles.rules = [
       "p /run/start-render 0644 root root -"
+      "p /run/primary-observed 0644 root root -"
       "d ${runtime} 0700 renderer users -"
     ];
     programs.bash.loginShellInit = ''
@@ -65,6 +74,24 @@ pkgs.testers.runNixOSTest {
         machine.wait_until_succeeds(f"test -f {root}/{marker} || test -f {root}/exit", timeout=limit)
         machine.succeed(f"test -f {root}/{marker}")
 
+    def checksums(marker: str) -> list[str]:
+        wait_for(marker)
+        # Only the guest driver opens CRC debugfs. Each control switch and
+        # sample is on this test's configfs device, never another card.
+        values = machine.succeed("""
+            set -euo pipefail
+            card=$(basename /sys/bus/faux/devices/dual/drm/card[0-9]*)
+            for crc in /sys/kernel/debug/dri/''${card#card}/*/crc; do
+                echo auto > "$crc/control"
+                # Closing data stops CRC collection. VKMS accepts "auto" as
+                # the source, not "none"; the stream is not seekable.
+                timeout 8 awk 'NR == 4 {print $2; exit}' "$crc/data"
+            done
+        """, timeout=limit).splitlines()
+        assert len(values) == 2 and all(int(value, 16) >= 0 for value in values), values
+        machine.succeed("echo 1 > /run/primary-observed", timeout=limit)
+        return values
+
     machine.wait_for_unit("multi-user.target")
     machine.wait_for_file(f"{root}/session", timeout=limit)
     machine.succeed(f'test "$(loginctl show-seat seat0 -p ActiveSession --value)" = "$(cat {root}/session)"')
@@ -78,6 +105,25 @@ pkgs.testers.runNixOSTest {
         wait_for("client-survived")
         machine.succeed(f"echo 1 > {connector}; udevadm settle")
         expect_heads(2)
+        white = checksums("white-composed")
+        assert checksums("before-acquire") == white
+        assert checksums("white-primary") == white
+        black = checksums("black-primary")
+        assert checksums("black-composed") == black
+        assert sum(a != b for a, b in zip(white, black)) == 1
+        assert checksums("white-captured") == white
+        assert checksums("offset-composed") == white
+        assert checksums("neutral-primary") == white
+        assert checksums("private-composed") == white
+        assert checksums("renamed-composed") == white
+        assert checksums("disabled-composed") == white
+        print("VKMS primary: composed and direct CRCs match; peer unchanged")
+        covered = checksums("primary-covered")
+        changed, = (i for i, (a, b) in enumerate(zip(white, black)) if a != b)
+        assert covered == [black[changed], black[changed]]
+        wait_for("primary-unplug")
+        machine.succeed("echo 2 > /sys/kernel/config/vkms/dual/connectors/v1/status; udevadm settle")
+        expect_heads(1)
         wait_for("exit")
         machine.succeed(f"grep -qx 0 {root}/exit")
     finally:
@@ -88,6 +134,8 @@ pkgs.testers.runNixOSTest {
         assert diagnostic not in output, diagnostic
     assert "dual VKMS: two heads, survivor and replacement presented" in output
     assert "dual VKMS: HDR and auto fell back to SDR (Edid) through replug" in output
+    assert "VKMS primary: acquire, replacement, capture, cursor, fit, color, privacy, disable and lock verified" in output
+    assert "VKMS primary: unplug released the active plane and preserved its peer" in output
     assert "test result: ok. 1 passed; 0 failed; 0 ignored" in output
   '';
 }

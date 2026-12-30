@@ -208,6 +208,23 @@ impl Shot {
 }
 
 impl State {
+    pub(in crate::session) fn pending_still(&self, id: usize) -> bool {
+        self.cast
+            .shot
+            .as_ref()
+            .is_some_and(|shot| shot.source.frame.head == id)
+    }
+
+    pub(in crate::session) fn capturing(&self, id: usize) -> bool {
+        self.pending_still(id)
+            || self
+                .cast
+                .grant
+                .as_ref()
+                .is_some_and(|grant| grant.source.frame.head == id)
+            || self.picking()
+    }
+
     pub(super) fn capture_source(&self, output: OutputId) -> Option<Source> {
         let lab = self.workspaces.as_ref()?;
         let head = self

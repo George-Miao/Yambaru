@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::ffi::OsStr;
 use std::io;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
@@ -11,12 +12,39 @@ use rustix::fs::{Dev, FileType, Mode as FileMode, OFlags, fstat, major, minor, o
 use rustix::io::Errno;
 
 use crate::heads::Heads;
+use crate::scanout::Retired;
 use crate::timing::{Preferences, Timings};
 use crate::{Devices, Event};
+
+// An O_PATH reference pins the inode across lease revocation without keeping
+// a DRM file or master open. A device name or dev_t alone can be reused.
+pub(crate) struct Node {
+    _pin: OwnedFd,
+    fs: Dev,
+    inode: u64,
+}
+
+impl Node {
+    pub(crate) fn pin(fd: OwnedFd) -> io::Result<Rc<Self>> {
+        let stat = fstat(&fd)?;
+        Ok(Rc::new(Self {
+            _pin: fd,
+            fs: stat.st_dev,
+            inode: stat.st_ino,
+        }))
+    }
+
+    pub(crate) fn same(&self, other: &Self) -> bool {
+        self.fs == other.fs && self.inode == other.inode
+    }
+}
 
 pub(super) struct Card {
     fd: OwnedFd,
     devices: Devices,
+    revoked: Cell<bool>,
+    pub retired: Rc<Retired>,
+    pub node: Rc<Node>,
     pub path: PathBuf,
 }
 
@@ -100,6 +128,7 @@ pub(super) fn connect(
     devices: &Devices,
     filter: Option<&str>,
     primary: Option<&Primary>,
+    retired: &Rc<Retired>,
     timings: Preferences<'_>,
     events: &mut Vec<Event>,
 ) -> io::Result<Option<Heads>> {
@@ -109,7 +138,7 @@ pub(super) fn connect(
             .filter(|device| {
                 primary.is_none_or(|pin| pin.matches(device.syspath(), device.devnum()))
             })
-            .map(|device| Card::probe(devices, filter, device, timings, events)),
+            .map(|device| Card::probe(devices, filter, device, retired, timings, events)),
     )
 }
 
@@ -138,6 +167,7 @@ impl Card {
         devices: &Devices,
         filter: Option<&str>,
         device: &udev::Device,
+        retired: &Rc<Retired>,
         timings: Preferences<'_>,
         events: &mut Vec<Event>,
     ) -> io::Result<Option<Heads>> {
@@ -145,15 +175,26 @@ impl Card {
             return Ok(None);
         };
         let card = Rc::new(Self {
+            node: Node::pin(open(
+                node,
+                OFlags::PATH | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+                FileMode::empty(),
+            )?)?,
             fd: devices.acquire(node, OFlags::NONBLOCK)?,
             devices: devices.clone(),
+            revoked: Cell::new(false),
+            retired: retired.clone(),
             path: device.syspath().to_owned(),
         });
         // Enumeration predates the seat open. A replacement can reuse both
         // /dev/dri/cardN and its dev_t. Bind this fd to the selected sysfs
         // device before issuing any DRM ioctl on it.
         let stat = fstat(&card)?;
-        if stat.st_nlink == 0 || Some(stat.st_rdev) != device.devnum() {
+        if stat.st_nlink == 0
+            || Some(stat.st_rdev) != device.devnum()
+            || stat.st_dev != card.node.fs
+            || stat.st_ino != card.node.inode
+        {
             return Ok(None);
         }
         if FileType::from_raw_mode(stat.st_mode) != FileType::CharacterDevice {
@@ -190,6 +231,14 @@ impl Card {
             timeline: timeline(&card)?,
         };
         Heads::probe(card, driver, nodes, timings, events)
+    }
+
+    pub fn revoke(&self) {
+        self.revoked.set(true);
+    }
+
+    pub fn revoked(&self) -> bool {
+        self.revoked.get()
     }
 
     // During unregister GETRESOURCES can still report live-looking links on

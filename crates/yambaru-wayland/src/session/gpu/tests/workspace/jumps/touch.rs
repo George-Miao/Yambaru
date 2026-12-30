@@ -214,8 +214,15 @@ fn unmapping_a_composed_thumbnail_retires_the_unsent_image() {
         let now = head.next.max(std::time::Instant::now());
         head.schedule(gpu.epoch, gpu.revision, now).unwrap();
         let (unsent, deadline) = head.queue.due(now).unwrap();
-        head.compose(&mut session.state, unsent, deadline, &gpu.cursor, clock)
-            .unwrap();
+        head.compose(
+            &mut session.state,
+            unsent,
+            deadline,
+            &gpu.cursor,
+            clock,
+            None,
+        )
+        .unwrap();
         assert_eq!(session.state.head(0).queued.rendering, Some(unsent));
         left.root.attach(None, 0, 0);
         left.root.commit();

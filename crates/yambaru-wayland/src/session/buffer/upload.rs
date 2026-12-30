@@ -21,11 +21,11 @@ use wayland_server::{
 };
 use yambaru_render::{
     Error, Format, Layout, Pixels, Renderer, Texture,
-    lease::{Commit, Lease},
+    lease::{Commit, Lease, Read},
 };
 
 use super::{
-    REFRESH, Wake,
+    Plane, REFRESH, Wake,
     dmabuf::{Dma, LINEAR},
     fence::Fences,
     syncobj::Points,
@@ -88,25 +88,40 @@ impl Releases {
         entry.users += 1;
         entry.implicit |= points.is_none();
         drop(busy);
-        let usage = Use {
+        let mut usage = Use {
             releases: self.clone(),
             buffer: buffer.clone(),
             listener: fences.release,
         };
         let report = move |_: Commit, result: io::Result<()>| {
             if let Err(error) = result {
+                // A withdrawn display may still be reading this allocation.
+                // Neither an explicit listener nor the last implicit user
+                // can authorize reuse of that buffer during teardown.
+                usage.listener = None;
+                usage
+                    .releases
+                    .busy
+                    .borrow_mut()
+                    .get_mut(&usage.buffer.id())
+                    .unwrap()
+                    .implicit = false;
                 usage.releases.failure.set(Some(error));
             }
             drop(usage);
         };
-        let (layout, lease, shm) = if let Some(Some(dma)) = buffer.data::<Option<Dma>>() {
+        let (layout, lease, source) = if let Some(Some(dma)) = buffer.data::<Option<Dma>>() {
             let Ok(fd) = dma.fd.try_clone() else {
                 self.failure
                     .set(Some(io::Error::other("could not retain DMA-BUF plane")));
                 return None;
             };
             let lease = if let Some(points) = points {
-                match Lease::timeline(id, fd, points.acquire, points.release, report) {
+                let release = points.release.point();
+                match Lease::timeline(id, fd, points.acquire, release, move |id, result| {
+                    drop(points.release);
+                    report(id, result);
+                }) {
                     Ok(lease) => lease,
                     Err(error) => {
                         points.extension.post_error(
@@ -123,7 +138,7 @@ impl Releases {
                 // protocol violation by a previously admitted DMA-BUF.
                 Lease::implicit(id, fd, report).ok()?
             };
-            (dma.layout, lease, None)
+            (dma.layout, lease, Source::Dma(buffer.downgrade()))
         } else {
             let layout = with_buffer_contents(&buffer, |_, len, data| {
                 let layout = Layout {
@@ -147,14 +162,14 @@ impl Releases {
                 buffer.post_error(wl_shm::Error::InvalidStride, "invalid SHM image extent");
                 return None;
             };
-            (layout, Lease::ready(id, report), Some(buffer))
+            (layout, Lease::ready(id, report), Source::Shm(buffer))
         };
         Some(Rc::new(Content {
             id,
             layout,
             storage: RefCell::new(Storage::Client {
                 lease,
-                shm,
+                source,
                 wait: None,
             }),
         }))
@@ -167,13 +182,18 @@ pub(in crate::session) struct Content {
     storage: RefCell<Storage>,
 }
 
+enum Source {
+    Shm(WlBuffer),
+    Dma(wayland_server::Weak<WlBuffer>),
+}
+
 enum Storage {
     Client {
         lease: Lease,
-        shm: Option<WlBuffer>,
+        source: Source,
         wait: Option<Wait>,
     },
-    Copying,
+    Copying(Option<(Read, wayland_server::Weak<WlBuffer>)>),
     Ready(Rc<Texture>),
     Failed,
 }
@@ -198,7 +218,7 @@ impl Content {
     pub(super) fn pending(&self) -> bool {
         matches!(
             *self.storage.borrow(),
-            Storage::Client { .. } | Storage::Copying
+            Storage::Client { .. } | Storage::Copying(_)
         )
     }
 
@@ -230,9 +250,15 @@ impl Content {
         self: &Rc<Self>,
         renderer: &Renderer,
         jobs: &mut Vec<Job>,
+        planes: bool,
     ) -> io::Result<()> {
         let mut storage = self.storage.borrow_mut();
-        let Storage::Client { lease, shm, wait } = &mut *storage else {
+        let Storage::Client {
+            lease,
+            source,
+            wait,
+        } = &mut *storage
+        else {
             return Ok(());
         };
         if matches!(wait, Some(Wait::Submission(time)) if *time > Instant::now()) {
@@ -255,27 +281,29 @@ impl Content {
             }
         };
         *wait = None;
-        *storage = if let Some(shm) = shm {
-            match upload_shm(renderer, shm, self.layout)? {
+        *storage = match source {
+            Source::Shm(shm) => match upload_shm(renderer, shm, self.layout)? {
                 Some(texture) => Storage::Ready(Rc::new(texture)),
                 None => Storage::Failed,
-            }
-        } else {
-            // Keep this exact Read until the last reader finishes, even if
-            // the surface or worker has already disappeared.
-            match renderer.copy_dmabuf(self.layout, LINEAR, &read) {
+            },
+            Source::Dma(buffer) => match renderer.copy_dmabuf(self.layout, LINEAR, &read) {
                 Ok(copy) => {
                     jobs.push(Job {
                         target: Rc::downgrade(self),
                         handle: RefCell::new(spawn_blocking(move || copy.run())),
                         result: RefCell::new(None),
                     });
-                    Storage::Copying
+                    // The renderer independently pins its worker's read.
+                    // Displacing this content can drop our offer immediately.
+                    Storage::Copying(
+                        (planes && self.layout.format == Format::Xrgb8888)
+                            .then(|| (read, buffer.clone())),
+                    )
                 }
                 Err(Error::Busy) => return Ok(()),
                 Err(Error::Io(_) | Error::InvalidDmaBuf | Error::InvalidLayout) => Storage::Failed,
                 Err(error) => return Err(io::Error::other(error)),
-            }
+            },
         };
         Ok(())
     }
@@ -290,9 +318,10 @@ impl super::Buffers {
         for (&root, batch) in &self.gpu_mut().batches {
             batch.visit(root, |content| {
                 if content.id.generation == root
-                    && let Storage::Client { shm, .. } = &mut *content.storage.borrow_mut()
-                    && shm.take().is_some()
+                    && let Storage::Client { source, .. } = &mut *content.storage.borrow_mut()
+                    && let Source::Shm(shm) = source
                 {
+                    *source = Source::Dma(shm.downgrade());
                     removed += 1;
                 }
             });
@@ -343,21 +372,31 @@ impl Job {
                 .is_ready()
     }
 
-    pub fn finish(self, renderer: &Renderer) -> io::Result<()> {
+    pub fn finish(self, renderer: &Renderer, planes: Option<&mut Vec<Plane>>) -> io::Result<()> {
         let pixels = self.result.into_inner().unwrap()?;
         let Some(content) = self.target.upgrade() else {
             return Ok(());
         };
-        let result = match pixels {
-            Ok(pixels) if pixels.commit() == content.id => {
-                let texture = renderer
-                    .upload(pixels.layout(), pixels.bytes())
-                    .map_err(io::Error::other)?;
-                Storage::Ready(Rc::new(texture))
-            }
-            _ => Storage::Failed,
+        let copying = content.storage.replace(Storage::Failed);
+        let Ok(pixels) = pixels else {
+            return Ok(());
         };
-        content.storage.replace(result);
+        if pixels.commit() != content.id {
+            return Ok(());
+        }
+        let texture = renderer
+            .upload(pixels.layout(), pixels.bytes())
+            .map_err(io::Error::other)?;
+        content.storage.replace(Storage::Ready(Rc::new(texture)));
+        if let Storage::Copying(Some((read, buffer))) = copying
+            && let Some(planes) = planes
+            && buffer.upgrade().is_ok()
+        {
+            planes.push(Plane {
+                read,
+                layout: content.layout,
+            });
+        }
         Ok(())
     }
 }

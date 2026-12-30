@@ -10,7 +10,7 @@ pub use gpu::FrameMetrics;
 pub use gpu::{Export, ExportPermit};
 pub use graphics::{GraphicsConfig, OutputConfig, OutputRotation, VrrMode, WindowConfig};
 use host::Nested;
-pub use native::{NativeOutput, NativeStatus};
+pub use native::{DirectReason, NativeOutput, NativeStatus};
 use render::{Head, VirtualOutput};
 use server::Server;
 use smithay::backend::renderer::pixman::PixmanRenderer;
@@ -401,10 +401,8 @@ impl Session {
         if !self.state.locked() {
             self.dispatch_desktop();
         }
-        if self.gpu.is_some() {
-            for (surface, root) in self.state.buffers.dispatch()? {
-                self.state.published(&surface, root);
-            }
+        if let Some(gpu) = &mut self.gpu {
+            gpu.publish(&mut self.state, self.native.as_deref())?;
         }
         if let Some(native) = &mut self.native {
             native.sync_vrr(&mut self.state, self.gpu.as_deref_mut())?;
@@ -524,6 +522,9 @@ impl Session {
         self.state.sync_data_control();
         self.state.sync_touches();
         self.state.publish_workspace_lists();
+        // Expiry, admission and retirement can all drop a final primary
+        // read after buffer dispatch, including the last source of a wake.
+        self.state.buffers.check_releases()?;
         self.server.flush(&mut self.state)?;
         Ok(true)
     }

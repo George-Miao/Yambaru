@@ -730,6 +730,39 @@ verified replacement. If disabling fails, `restore` can appear
 with `active = true` because the previous enable was the last verified
 state. Reconnect the display if its fixed-refresh restart fails.
 
+### Direct scanout
+
+By default Yambaru composes every desktop frame. To let a fullscreen
+app supply the display buffer directly, enable this per monitor and
+[reload the desktop profile](#reload-desktop-settings):
+
+```toml
+[outputs."DP-1"]
+direct_scanout = true
+```
+
+This requires a Vulkan desktop, an unrotated SDR output at scale 1,
+`white_nits = 203`, `temperature_kelvin = 6500` and a single unobscured
+fullscreen surface. The surface must use an opaque, linear XRGB8888
+DMA-BUF in sRGB, starting at offset zero, with exactly the output's pixel
+dimensions. A fullscreen request alone is not enough. The pointer must be
+off the output or hidden. Overlays, protected content, captures, effects,
+HDR and other color adjustments require composition.
+
+`yam snapshot` reports `native.outputs[].direct_scanout` per monitor:
+`requested` is the setting, `active` describes the last confirmed flip,
+and `reason` explains a fallback. During a transition the old buffer can
+still be active. `no-buffer` means there is no eligible client buffer for
+this frame. The next matching commit can try again. Set
+`direct_scanout = false` to return to normal composition.
+
+A rejected buffer falls back to composition on the same frame. For an
+otherwise eligible fullscreen image, the Vulkan fallback preserves the
+original 8-bit RGB values, including bright whites, even with direct
+scanout disabled. Yambaru still keeps a separate copy for recovery and
+capture. A direct flip avoids the final desktop composition, not every
+copy or every source of latency.
+
 ### Display timing
 
 By default Yambaru chooses the display's preferred usable mode. To try

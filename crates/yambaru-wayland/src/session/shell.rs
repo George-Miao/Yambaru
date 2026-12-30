@@ -610,6 +610,10 @@ impl XdgShellHandler for State {
             && self.private_window(window)
         {
             identity(window).listable.set(false);
+            // Live metadata alone can withdraw plane eligibility. A static
+            // fullscreen client need not attach another buffer or ask for
+            // capture before we retire its current or pending primary.
+            self.dirty |= self.layers.iter().any(|layer| layer.window == *window);
         }
         self.recheck_captures();
     }

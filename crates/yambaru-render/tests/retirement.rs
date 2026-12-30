@@ -43,6 +43,27 @@ impl Releases {
 }
 
 #[test]
+fn abandoned_scanout_cannot_be_redeemed_by_another_reader() -> io::Result<()> {
+    let status = Rc::new(RefCell::new(Vec::new()));
+    let events = status.clone();
+    let lease = Lease::ready(COMMIT, move |id, result| {
+        events.borrow_mut().push((id, result.unwrap_err().kind()));
+    });
+    let scanout = lease.read(COMMIT)?;
+    let copy = scanout.clone();
+    scanout.abandon();
+    assert_eq!(
+        lease.read(COMMIT).unwrap_err().kind(),
+        ErrorKind::ConnectionAborted
+    );
+    drop(lease);
+    assert!(status.borrow().is_empty());
+    drop(copy);
+    assert_eq!(&*status.borrow(), &[(COMMIT, ErrorKind::ConnectionAborted)]);
+    Ok(())
+}
+
+#[test]
 fn delayed_acquire_never_grants_a_stale_read() -> io::Result<()> {
     let releases = Releases::default();
     let (wait, mut producer) = UnixStream::pair()?;

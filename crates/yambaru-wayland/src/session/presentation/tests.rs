@@ -15,6 +15,7 @@ use yambaru_render::{Draw, Format, Layout, Plan, Renderer, Target};
 use super::{Feedback, Queue, Stamp, Wake};
 use crate::session::TestInput;
 
+mod primary;
 mod protocol;
 
 const LEFT: Output = Output {

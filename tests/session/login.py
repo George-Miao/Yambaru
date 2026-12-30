@@ -269,7 +269,7 @@ def rollback(mouse):
 
 
 def rule_profile(rate, effect, connector, *, scale=1, refresh=60000, rotation=0,
-                 mode="sdr", kelvin=6500, vrr="off"):
+                 mode="sdr", kelvin=6500, vrr="off", direct=False):
     foot = ["foot", "--app-id=placed"]
     return f'''version = 1
 [outputs."{connector}"]
@@ -279,6 +279,7 @@ scale = {scale}
 rotation = {rotation}
 temperature_kelvin = {kelvin}
 vrr = "{vrr}"
+direct_scanout = {str(direct).lower()}
 [keyboard]
 repeat_rate_hz = {rate}
 {startup(foot)}
@@ -360,11 +361,14 @@ def placement(keyboard):
     request_reload("unavailable")
     connector, _ = initial["head"]
     assert single_head(snapshot())["vrr"]["inactive_reason"] == "disabled"
-    active = rule_profile(32, 'workspace = "new"', connector, vrr="always")
+    assert single_head(snapshot())["direct_scanout"] == dict(requested=False, active=False, reason="disabled")
+    active = rule_profile(32, 'workspace = "new"', connector, vrr="always", direct=True)
     reload_rules(active, "accepted")
     fixed = single_head(snapshot())["vrr"]
     assert fixed["requested"] == "always" and fixed["inactive_reason"] == "unsupported"
     assert not (fixed["capable"] or fixed["active"] or fixed["pending"])
+    software = single_head(snapshot())["direct_scanout"]
+    assert software == dict(requested=True, active=False, reason="software")
     assert shown(first, 32, after_reload=True) == initial
     chord(keyboard, e.KEY_ENTER)
     second = shown(later, 32, initial)
@@ -382,6 +386,7 @@ def placement(keyboard):
     reload_rules(rejected + protect, reason)
     retained = single_head(snapshot())
     assert retained["temperature_kelvin"] == 6500 and retained["vrr"] == fixed
+    assert retained["direct_scanout"] == software
     assert shown(later, 32, after_reload=True) == second
     chord(keyboard, e.KEY_ENTER)
     third = shown(later, 32, second)

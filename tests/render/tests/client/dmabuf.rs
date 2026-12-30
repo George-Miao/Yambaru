@@ -18,7 +18,7 @@ use wayland_protocols::wp::{
     },
 };
 
-use super::{Buffer, Client, Event, SIDE, SIZE, STRIDE, State, fence::Fence, storage};
+use super::{Buffer, Client, Event, Layout, SMALL, State, fence::Fence, storage};
 
 const XRGB8888: u32 = u32::from_le_bytes(*b"XR24");
 const ARGB8888: u32 = u32::from_le_bytes(*b"AR24");
@@ -75,7 +75,7 @@ impl Dispatch<release::ZwpLinuxBufferReleaseV1, u32> for State {
     ) {
         assert!(
             matches!(event, release::Event::ImmediateRelease),
-            "software copy did not release commit {id} immediately: {event:?}"
+            "expected immediate_release for commit {id}: {event:?}"
         );
         state.events.push(Event::Immediate(id));
     }
@@ -87,10 +87,14 @@ pub struct DmaBuffer {
 }
 
 impl DmaBuffer {
+    pub fn commit(&self, client: &mut Client, id: u32) {
+        client.commit(&self.image, id);
+    }
+
     /// Queue a commit with only an explicit dependency. A fence installed on
     /// the submitted DMA-BUF itself would also block implicit-sync readers.
     pub fn commit_explicit(&self, client: &mut Client, id: u32) -> impl FnOnce() + use<> {
-        let (_, scratch) = allocate();
+        let (_, scratch) = allocate(1);
         let producer = Fence::attach(scratch.as_fd());
         self.assert_readable();
         let sync = client.state.explicit.as_ref().unwrap().get_synchronization(
@@ -100,7 +104,7 @@ impl DmaBuffer {
         );
         sync.set_acquire_fence(producer.sync_file());
         sync.get_release(&client.queue.handle(), id);
-        client.commit(&self.image, id);
+        self.commit(client, id);
         // Neither the committed fence nor its release object belongs to this
         // extension's lifetime once wl_surface.commit has been issued.
         sync.destroy();
@@ -123,14 +127,47 @@ impl DmaBuffer {
 impl Client {
     pub fn dmabuf(&self, id: u32) -> DmaBuffer {
         self.check_software_globals();
-        let (file, allocation) = allocate();
+        self.linear(id, SMALL, 0)
+    }
+
+    pub fn plane(&self, id: u32, size: [u32; 2], bgra: [u8; 4]) -> DmaBuffer {
+        assert!(
+            self.state.linear_rgb,
+            "missing LINEAR XRGB8888 DMA-BUF modifier"
+        );
+        let buffer = self.linear(id, size, 0);
+        buffer.image.paint(bgra);
+        buffer
+    }
+
+    pub fn linear(&self, id: u32, size: [u32; 2], offset: u32) -> DmaBuffer {
+        let layout = Layout {
+            offset,
+            ..Layout::new(size)
+        };
+        let bytes = layout
+            .bytes
+            .checked_add(i32::try_from(offset).unwrap())
+            .unwrap();
+        let (file, allocation) = allocate(bytes);
         let qh = self.queue.handle();
         let params = self.state.dma.as_ref().unwrap().create_params(&qh, ());
-        params.add(allocation.as_fd(), 0, 0, STRIDE as u32, 0, 0);
-        let proxy = params.create_immed(SIDE, SIDE, XRGB8888, params::Flags::empty(), &qh, id);
+        params.add(allocation.as_fd(), 0, offset, layout.stride as u32, 0, 0);
+        let proxy = params.create_immed(
+            layout.width,
+            layout.height,
+            XRGB8888,
+            params::Flags::empty(),
+            &qh,
+            id,
+        );
         params.destroy();
         DmaBuffer {
-            image: Buffer { proxy, file },
+            image: Buffer {
+                proxy,
+                file,
+                layout,
+            },
             allocation,
         }
     }
@@ -142,8 +179,14 @@ impl Client {
         // The software import path only supports upright images. A declined
         // asynchronous request must leave the factory and the connection live.
         let inverted = self.state.dma.as_ref().unwrap().create_params(&qh, ());
-        inverted.add(allocation.as_fd(), 0, 0, STRIDE as u32, 0, 0);
-        inverted.create(SIDE, SIDE, XRGB8888, params::Flags::YInvert);
+        let layout = &image.layout;
+        inverted.add(allocation.as_fd(), 0, 0, layout.stride as u32, 0, 0);
+        inverted.create(
+            layout.width,
+            layout.height,
+            XRGB8888,
+            params::Flags::YInvert,
+        );
         self.queue.flush().unwrap();
         self.expect(Event::ImportFailed);
         inverted.destroy();
@@ -162,9 +205,12 @@ struct Create {
     size: u64,
 }
 
-fn allocate() -> (File, OwnedFd) {
+fn allocate(bytes: i32) -> (File, OwnedFd) {
     assert_eq!(env::var("YAMBARU_RENDER_KVM").as_deref(), Ok("1"));
-    let file = storage();
+    // SAFETY: sysconf only reads the system page size for this selector.
+    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    let size = (bytes as u64).next_multiple_of(u64::try_from(page).unwrap());
+    let file = storage(size);
     fcntl_add_seals(&file, SealFlags::SHRINK).unwrap();
     let device = OpenOptions::new()
         .read(true)
@@ -175,7 +221,7 @@ fn allocate() -> (File, OwnedFd) {
         memfd: file.as_raw_fd() as u32,
         flags: 1,
         offset: 0,
-        size: SIZE as u64,
+        size,
     };
     // SAFETY: UDMABUF_CREATE reads the repr(C) request synchronously; both
     // descriptors are live.

@@ -1,6 +1,7 @@
 #[path = "../client/mod.rs"]
 pub mod client;
 mod host;
+mod primary;
 
 use std::env;
 use std::fs::File;
@@ -22,9 +23,11 @@ const YELLOW: Color = [0, 255, 255, 255];
 #[test]
 #[ignore = "requires the dual-output VKMS guest"]
 fn dual_vkms() {
-    host::run(exercise);
+    host::run(false, exercise);
     println!("dual VKMS: two heads, survivor and replacement presented");
     println!("dual VKMS: HDR and auto fell back to SDR (Edid) through replug");
+    host::run(true, primary::exercise);
+    host::run(true, primary::unplug);
 }
 
 fn outputs<const N: usize>(host: &Host) -> [Output; N] {
@@ -166,7 +169,7 @@ impl View {
         assert!(!time.is_zero());
         // Quantization in the linear BT.2020 intermediate can shift a channel
         // by one code value on the way back to a normalized sRGB attachment.
-        let sent = receipt.sent;
+        let sent = receipt.sent.expect("ordinary native session must compose");
         assert!(
             sent.into_iter().zip(color).all(|(a, b)| a.abs_diff(b) <= 1),
             "commit {id}: sent {sent:?}, expected {color:?}"

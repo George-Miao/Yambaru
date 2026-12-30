@@ -218,6 +218,28 @@ impl State {
             })
     }
 
+    // Select the current root commit of the confirmed owner, never a
+    // surviving child, a thumbnail or another placement of this client.
+    pub(in crate::session) fn fullscreen_commit(
+        &self,
+        id: usize,
+    ) -> Option<yambaru_render::lease::Commit> {
+        if !self.fullscreen_presented(id) {
+            return None;
+        }
+        let lab = self.workspaces.as_ref()?;
+        let (output, spec) = lab.heads[&id];
+        let target = lab.displayed[&output].targets.fullscreen?;
+        let root = self.layers.iter().find(|layer| {
+            self.fullscreen_source(id, target, spec.area, layer)
+                && layer.surface == *top(&layer.window).wl_surface()
+        })?;
+        if self.private_window(&root.window) {
+            return None;
+        }
+        with_states(&root.surface, buffer::commit)
+    }
+
     fn fullscreen_source(&self, id: usize, target: Target, area: Rect, layer: &Layer) -> bool {
         // A popup may outlive its root, and an animating tile may not yet
         // fill the output. Neither establishes a fullscreen source.

@@ -313,14 +313,38 @@ impl Peer {
         with_states(&object, sample)
     }
 
+    async fn wait_for_upload(
+        &mut self,
+        surface: &wl_surface::WlSurface,
+        planes: &mut Vec<Plane>,
+    ) -> Sample {
+        timeout(Duration::from_secs(2), async {
+            loop {
+                if let Some(sample) = self.current(surface) {
+                    return sample;
+                }
+                poll_fn(|cx| self.session.state.buffers.poll_ready(cx))
+                    .await
+                    .unwrap();
+                self.dispatch(Some(planes));
+            }
+        })
+        .await
+        .unwrap()
+    }
+
     fn turn(&mut self) {
+        self.dispatch(None);
+    }
+
+    fn dispatch(&mut self, planes: Option<&mut Vec<Plane>>) {
         self.conn.display().sync(&self.events.handle(), ());
         self.conn.flush().unwrap();
         self.session
             .server
             .dispatch(&mut self.session.state)
             .unwrap();
-        self.session.state.buffers.dispatch().unwrap();
+        self.session.state.buffers.dispatch(planes).unwrap();
         self.session.server.display.flush_clients().unwrap();
         self.events.prepare_read().unwrap().read().unwrap();
         self.events.dispatch_pending(&mut self.client).unwrap();
@@ -639,6 +663,54 @@ fn unsupported_modifier_and_non_dma_descriptors_fail_without_creating_buffers() 
         params.destroy();
     }
     assert_eq!(peer.client.failed, 2);
+}
+
+#[test]
+#[ignore = "requires isolated Lavapipe and /dev/udmabuf"]
+fn plane_retains_the_original_dma_layout_and_release_independently_of_the_texture() {
+    Runtime::new().unwrap().block_on(async {
+        let mut peer = Peer::new(true);
+        let surface = peer.surface();
+        let buffer = peer.dma(7);
+        let mut planes = Vec::new();
+        attach(&surface, &buffer);
+        peer.dispatch(Some(&mut planes));
+        assert!(planes.is_empty());
+        let current = peer.wait_for_upload(&surface, &mut planes).await;
+        let plane = planes.pop().unwrap();
+        assert_eq!(plane.read.commit(), current.commit);
+        assert_eq!(plane.layout.offset, 4);
+        assert_eq!(plane.layout.stride, 128);
+        assert!(peer.client.released.is_empty());
+
+        attach(&surface, &peer.shm(2, 8));
+        peer.dispatch(Some(&mut planes));
+        assert!(planes.is_empty());
+        assert_eq!(peer.client.released, [2]);
+        drop(plane);
+        peer.turn();
+        assert_eq!(peer.client.released, [2, 7]);
+        assert_eq!(current.content.texture().unwrap().size(), [24, 16]);
+    });
+}
+
+#[test]
+#[ignore = "requires isolated Lavapipe and /dev/udmabuf"]
+fn recommit_during_copy_reuses_the_texture_but_not_the_plane() {
+    Runtime::new().unwrap().block_on(async {
+        let mut peer = Peer::new(true);
+        let surface = peer.surface();
+        let mut planes = Vec::new();
+        attach(&surface, &peer.dma(7));
+        peer.dispatch(Some(&mut planes));
+        surface.commit();
+        peer.dispatch(Some(&mut planes));
+        let current = peer.wait_for_upload(&surface, &mut planes).await;
+        assert_ne!(current.commit, current.content.id);
+        assert_eq!(current.content.texture().unwrap().size(), [24, 16]);
+        assert!(planes.is_empty());
+        assert_eq!(peer.client.released, [7]);
+    });
 }
 
 #[test]
@@ -1090,6 +1162,137 @@ fn equal_points_conflict_only_on_the_same_opaque_timeline() {
             assert_eq!(point, [7]);
         }
     }
+}
+
+#[test]
+#[ignore = "requires the isolated KVM timeline device and /dev/udmabuf"]
+fn newer_release_never_signals_through_a_held_or_abandoned_plane() {
+    use drm_ffi::syncobj;
+    use yambaru_kms::DirectSource;
+
+    Runtime::new().unwrap().block_on(async {
+        for abandon in [false, true] {
+            let mut peer = Peer::new(true);
+            let client = timeline_device(&mut peer);
+            let (handle, export) = timeline(&client);
+            let value = || {
+                let mut point = [0];
+                syncobj::query(client.as_fd(), &[handle], &mut point, false).unwrap();
+                point[0]
+            };
+            let manager = peer.client.explicit.as_ref().unwrap().clone();
+            let buffer = peer.dma(7);
+            let qh = peer.events.handle();
+            let mut planes = Vec::new();
+            let mut owners = Vec::new();
+            syncobj::timeline_signal(client.as_fd(), &[handle], &[2]).unwrap();
+            for release in [3, 4] {
+                let surface = peer.surface();
+                let ext = manager.get_surface(&surface, &qh, ());
+                let points = manager.import_timeline(export.as_fd(), &qh, ());
+                ext.set_acquire_point(&points, 0, 2);
+                ext.set_release_point(&points, 0, release);
+                attach(&surface, &buffer);
+                // The first wl_resource is gone before the alias arrives.
+                points.destroy();
+                peer.dispatch(Some(&mut planes));
+                let sample = peer.wait_for_upload(&surface, &mut planes).await;
+                let index = planes
+                    .iter()
+                    .position(|plane| plane.read.commit() == sample.commit)
+                    .unwrap();
+                owners.push(planes.swap_remove(index));
+            }
+            drop(owners.pop().unwrap());
+            assert_eq!(value(), 2);
+            let held = Box::new(owners.pop().unwrap());
+            if abandon {
+                held.abandon();
+                assert_eq!(value(), 2);
+                assert_eq!(
+                    peer.session.state.buffers.drain().await.unwrap_err().kind(),
+                    io::ErrorKind::ConnectionAborted
+                );
+                assert_eq!(value(), 2);
+            } else {
+                drop(held);
+                assert_eq!(value(), 4);
+                peer.session.state.buffers.drain().await.unwrap();
+            }
+            assert!(peer.client.released.is_empty());
+            syncobj::destroy(client.as_fd(), handle).unwrap();
+        }
+    });
+}
+
+#[test]
+#[ignore = "requires the isolated KVM timeline device and /dev/udmabuf"]
+fn abandoned_planes_never_signal_a_listener_buffer_or_timeline() {
+    use drm_ffi::syncobj;
+    use yambaru_kms::DirectSource;
+
+    Runtime::new().unwrap().block_on(async {
+        let mut peer = Peer::new(true);
+        let client = timeline_device(&mut peer);
+        let (handle, export) = timeline(&client);
+        let qh = peer.events.handle();
+        let a = peer.surface();
+        let b = peer.surface();
+        let shared = peer.dma(7);
+        let sync = peer
+            .client
+            .fences
+            .as_ref()
+            .unwrap()
+            .get_synchronization(&a, &qh, ());
+        sync.set_acquire_fence(signaled_file().as_fd());
+        sync.get_release(&qh, 1);
+        attach(&a, &shared);
+        attach(&b, &shared);
+        let mut planes = Vec::new();
+        peer.dispatch(Some(&mut planes));
+        let first = peer.wait_for_upload(&a, &mut planes).await;
+        peer.wait_for_upload(&b, &mut planes).await;
+        let index = planes
+            .iter()
+            .position(|p| p.read.commit() == first.commit)
+            .unwrap();
+        Box::new(planes.swap_remove(index)).abandon();
+        assert_eq!(
+            peer.session
+                .state
+                .buffers
+                .gpu_mut()
+                .releases
+                .check()
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::ConnectionAborted
+        );
+        drop(planes.pop().unwrap());
+        peer.turn();
+        assert!(peer.client.released.is_empty());
+        assert!(peer.client.immediate.is_empty());
+
+        let c = peer.surface();
+        let manager = peer.client.explicit.as_ref().unwrap();
+        let ext = manager.get_surface(&c, &qh, ());
+        let points = manager.import_timeline(export.as_fd(), &qh, ());
+        ext.set_acquire_point(&points, 0, 2);
+        ext.set_release_point(&points, 0, 3);
+        syncobj::timeline_signal(client.as_fd(), &[handle], &[2]).unwrap();
+        let buffer = peer.dma(9);
+        attach(&c, &buffer);
+        peer.dispatch(Some(&mut planes));
+        peer.wait_for_upload(&c, &mut planes).await;
+        Box::new(planes.pop().unwrap()).abandon();
+        let error = peer.session.state.buffers.drain().await.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::ConnectionAborted);
+        let mut point = [0];
+        syncobj::query(client.as_fd(), &[handle], &mut point, false).unwrap();
+        assert_eq!(point, [2]);
+        syncobj::destroy(client.as_fd(), handle).unwrap();
+    });
 }
 
 #[test]

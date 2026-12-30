@@ -2,16 +2,45 @@ mod desktop;
 
 pub(super) use desktop::{picked, publish};
 use yambaru_ipc::native::{
-    Acceleration, Backend, Encoding, Format, Gesture, GestureKind, GestureRoute, GestureState,
-    GrabOwner, Keyboard, LayoutMemory, Lock, MAX_MICE, MAX_OUTPUTS, MAX_PADS, Mouse, Output, Pad,
-    PlacementEffect, PlacementOutput, PlacementWorkspace, Report, ResolutionSource, Seat, Setting,
-    Signal, SignalFailure, SignalPolicy, Switches, TimingFallback, Vrr, VrrPolicy, VrrReason,
-    Workspace, WorkspaceMode,
+    Acceleration, Backend, DirectReason, DirectScanout, Encoding, Format, Gesture, GestureKind,
+    GestureRoute, GestureState, GrabOwner, Keyboard, LayoutMemory, Lock, MAX_MICE, MAX_OUTPUTS,
+    MAX_PADS, Mouse, Output, Pad, PlacementEffect, PlacementOutput, PlacementWorkspace, Report,
+    ResolutionSource, Seat, Setting, Signal, SignalFailure, SignalPolicy, Switches, TimingFallback,
+    Vrr, VrrPolicy, VrrReason, Workspace, WorkspaceMode,
 };
 use yambaru_kms as kms;
 use yambaru_wayland::{
     NativeOutput, Session, VrrMode, WorkspaceMode as Mode, WorkspaceStatus, keyboard, native,
 };
+
+fn direct_scanout(output: &NativeOutput<'_>) -> DirectScanout {
+    use yambaru_wayland::DirectReason as Reason;
+
+    DirectScanout {
+        requested: output.direct_scanout,
+        active: output.direct_active,
+        reason: output.direct_reason.map(|reason| match reason {
+            Reason::Disabled => DirectReason::Disabled,
+            Reason::Software => DirectReason::Software,
+            Reason::Unsettled => DirectReason::Unsettled,
+            Reason::Locked => DirectReason::Locked,
+            Reason::NotFullscreen => DirectReason::NotFullscreen,
+            Reason::Geometry => DirectReason::Geometry,
+            Reason::Color => DirectReason::Color,
+            Reason::Effects => DirectReason::Effects,
+            Reason::Capture => DirectReason::Capture,
+            Reason::Cursor => DirectReason::Cursor,
+            Reason::Layers => DirectReason::Layers,
+            Reason::Private => DirectReason::Private,
+            Reason::NoBuffer => DirectReason::NoBuffer,
+            Reason::Layout => DirectReason::Layout,
+            Reason::Import => DirectReason::Import,
+            Reason::Framebuffer => DirectReason::Framebuffer,
+            Reason::Test => DirectReason::Test,
+            Reason::Commit => DirectReason::Commit,
+        }),
+    }
+}
 
 fn vrr(output: &NativeOutput<'_>, locked: bool) -> Vrr {
     let state = output.vrr;
@@ -202,6 +231,7 @@ pub(super) fn sample(session: &Session) -> Report {
                 scale: out.scale,
                 temperature_kelvin: Some(out.temperature_kelvin),
                 vrr: Some(vrr(&out, locked)),
+                direct_scanout: Some(direct_scanout(&out)),
                 presented_frame: out.presented_frame,
                 fps: out.fps,
                 last_frame_us: out.last_frame_us,
@@ -314,9 +344,8 @@ fn pad(pad: &native::Pad) -> Pad {
 mod tests {
     use super::*;
 
-    #[test]
-    fn refresh_reports_waiting_for_content_separately_from_failed_hardware_changes() {
-        let mut output = NativeOutput {
+    fn output() -> NativeOutput<'static> {
+        NativeOutput {
             driver: "vkms",
             drm_primary: (226, 0),
             connector: "Virtual-1",
@@ -336,11 +365,38 @@ mod tests {
                 capable: true,
                 ..Default::default()
             },
+            direct_scanout: false,
+            direct_active: false,
+            direct_reason: Some(yambaru_wayland::DirectReason::Disabled),
             presented_frame: None,
             fps: None,
             last_frame_us: None,
             workspace: None,
-        };
+        }
+    }
+
+    #[test]
+    fn direct_scanout_keeps_the_last_flip_while_composition_is_pending() {
+        let mut head = output();
+        head.signal.settled = true;
+        head.presented_frame = Some(96);
+        head.direct_active = true;
+        head.direct_scanout = true;
+        head.direct_reason = Some(yambaru_wayland::DirectReason::Capture);
+        let capture = direct_scanout(&head);
+        assert!(capture.active && capture.requested);
+        assert_eq!(capture.reason, Some(DirectReason::Capture));
+
+        head.direct_scanout = false;
+        head.direct_reason = Some(yambaru_wayland::DirectReason::Disabled);
+        let disabled = direct_scanout(&head);
+        assert!(disabled.active && !disabled.requested);
+        assert_eq!(disabled.reason, Some(DirectReason::Disabled));
+    }
+
+    #[test]
+    fn refresh_reports_waiting_for_content_separately_from_failed_hardware_changes() {
+        let mut output = output();
         let reason = |head: &NativeOutput<'_>| vrr(head, false).inactive_reason;
         output.signal.settled = true;
         assert_eq!(reason(&output), Some(VrrReason::Unsettled));

@@ -51,6 +51,7 @@ impl Report {
         self.keyboard = None;
         self.seat = Seat::default();
         for output in &mut self.outputs {
+            output.direct_scanout = output.direct_scanout.map(DirectScanout::redacted);
             output.presented_frame = None;
             output.fps = None;
             output.last_frame_us = None;
@@ -85,6 +86,10 @@ impl Report {
                 output.driver.len() <= MAX_NAME
                     && output.connector.len() <= MAX_NAME
                     && output.scale.is_finite()
+                    && (self.lock.is_none()
+                        || output
+                            .direct_scanout
+                            .is_none_or(|state| state == state.redacted()))
                     && ((self.active && self.lock.is_none())
                         || (output.fps.is_none() && output.last_frame_us.is_none()))
             })
@@ -120,6 +125,11 @@ pub struct Output {
     /// Omitted on providers predating adaptive refresh support.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vrr: Option<Vrr>,
+
+    /// Omitted on providers predating direct scanout support.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direct_scanout: Option<DirectScanout>,
+
     pub signal: Signal,
 
     /// Last completed page flip, not the most recent submission. Cleared on
@@ -142,6 +152,56 @@ pub struct Output {
     /// Present only when the completed frame displayed a workspace.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub workspace: Option<Workspace>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct DirectScanout {
+    pub requested: bool,
+
+    /// Last verified presentation, even after a policy change. Hidden as
+    /// false while locked.
+    pub active: bool,
+
+    /// Obstacle to the next direct frame. A fallback may still be pending
+    /// while the last direct frame is on screen.
+    pub reason: Option<DirectReason>,
+}
+
+impl DirectScanout {
+    fn redacted(self) -> Self {
+        Self {
+            requested: self.requested,
+            active: false,
+            reason: Some(if self.requested {
+                DirectReason::Locked
+            } else {
+                DirectReason::Disabled
+            }),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DirectReason {
+    Disabled,
+    Software,
+    Unsettled,
+    Locked,
+    NotFullscreen,
+    Geometry,
+    Color,
+    Effects,
+    Capture,
+    Cursor,
+    Layers,
+    Private,
+    NoBuffer,
+    Layout,
+    Import,
+    Framebuffer,
+    Test,
+    Commit,
 }
 
 /// Adaptive refresh on this connector. `active` describes a confirmed

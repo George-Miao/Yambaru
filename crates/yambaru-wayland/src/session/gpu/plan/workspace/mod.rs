@@ -18,6 +18,7 @@ use crate::session::workspaces::Hud;
 
 mod damage;
 mod layers;
+mod primary;
 mod privacy;
 
 use layers::{Body, Fill};
@@ -31,6 +32,7 @@ pub(in crate::session::gpu) struct Workspace {
     tick: Option<Instant>,
     barrier: Option<Instant>,
     waiting: bool,
+    handoff: primary::Handoff,
     leaves: Vec<WlSurface>,
 }
 
@@ -53,14 +55,14 @@ impl Workspace {
         // The configure cohort may gate a new plan, never a fence, KMS
         // retry or flip already in progress.
         let next = match (queued, self.barrier) {
-            (Some(at), Some(barrier)) if due => Some(at.max(barrier)),
+            (Some(at), Some(barrier)) if due && !self.copy_requested() => Some(at.max(barrier)),
             _ => queued,
         };
         next.into_iter().chain(self.tick).min()
     }
 
     pub fn blocked(&self, now: Instant) -> bool {
-        self.barrier.is_some_and(|at| at > now)
+        !self.copy_requested() && self.barrier.is_some_and(|at| at > now)
     }
 
     pub fn tick(&mut self, now: Instant) -> bool {
@@ -68,6 +70,7 @@ impl Workspace {
     }
 
     pub fn reject(&mut self) {
+        self.handoff = primary::Handoff::Idle;
         self.pending = None;
     }
 
@@ -122,6 +125,7 @@ struct Receipt {
     picker: Option<(cast::Mark, Rc<Texture>)>,
     clock: Option<f32>,
     history: Option<History>,
+    direct: bool,
     temperature: Temperature,
     current: bool,
     #[cfg(feature = "test-input")]
@@ -149,8 +153,10 @@ impl Head {
         deadline: Instant,
         cursor: &Texture,
         clock: Option<f32>,
+        primary: Option<crate::session::gpu::primary::Primary<'_>>,
     ) -> Result<(), Error> {
         let start = Instant::now();
+        let offer = self.offer.take();
         let mut queued = std::mem::take(&mut state.head(self.id).queued);
         state.stage_workspace(self.id, &mut queued);
         queued.lock = Some(state.lock_frame(self.id));
@@ -215,6 +221,7 @@ impl Head {
             picker,
             clock,
             history: None,
+            direct: false,
             temperature: self.destination.temperature(),
             current: true,
             #[cfg(feature = "test-input")]
@@ -317,29 +324,83 @@ impl Head {
             .iter()
             .filter(|fill| fill.color[3] == 255)
             .map(|fill| fill.rect);
-        let feedback =
+        let mut feedback =
             next.scene
                 .visible_feedback(&next.windows, bands, opaque_fills, queued.cast.is_some());
-        let pass = Pass {
-            target,
-            deadline,
-            destination: self.destination,
-            cursor,
-        };
-        let frame = next.render(
-            state.buffers.renderer(),
-            pass,
-            damage,
-            Content::Display(&shell),
-        )?;
-        next.shell = shell.image;
-        next.history = frame.history();
-        #[cfg(feature = "test-input")]
+        // Decide display codes independently of controller admission. The
+        // first fullscreen frame, a refused plane and a switch back to
+        // composition must all preserve the same opaque source codes.
+        let source = if state.desktop()
+            && self.output.current_transform() == smithay::utils::Transform::Normal
         {
-            next.repaint = frame.repaint();
-            self.trace.started(start);
+            next.xrgb_source(&queued, self.destination)
+                .and_then(|commit| {
+                    let texture = &next.scene.samples[0].texture;
+                    if state.buffers.renderer().supports_xrgb_copy(texture.size()) {
+                        Ok((commit, texture))
+                    } else {
+                        Err(crate::DirectReason::Layout)
+                    }
+                })
+        } else {
+            Err(crate::DirectReason::Geometry)
+        };
+        let direct = if let Some(primary) = primary {
+            self.queue.try_direct(target, deadline, &mut feedback, || {
+                primary.controller.try_primary(target, || {
+                    let (source, _) = source?;
+                    // Privacy changes the capture and plane permissions, not
+                    // the source codes visible on the user's own monitor.
+                    if next.scene.samples[0].private {
+                        return Err(crate::DirectReason::Private);
+                    }
+                    if primary.capture {
+                        return Err(crate::DirectReason::Capture);
+                    }
+                    if state.fullscreen_commit(self.id) != Some(source) {
+                        return Err(crate::DirectReason::NotFullscreen);
+                    }
+                    offer
+                        .filter(|o| o.commit == source && o.expires > start)
+                        .ok_or(crate::DirectReason::NoBuffer)?
+                        .plane
+                        .ok_or(crate::DirectReason::Layout)
+                })
+            })?
+        } else {
+            false
+        };
+        if direct {
+            // Only a KMS flip can complete this submission. Neither rendered
+            // slot nor a retained damage history represents its pixels.
+            next.direct = true;
+            self.scanout_requested = false;
+            queued.key = Some((target.generation, target.frame));
+            #[cfg(feature = "test-input")]
+            self.trace.direct(deadline);
+        } else {
+            let pass = Pass {
+                target,
+                deadline,
+                destination: self.destination,
+                cursor,
+            };
+            let renderer = state.buffers.renderer();
+            let frame = if let Ok((_, texture)) = source {
+                renderer.copy_xrgb(target, deadline, texture)?
+            } else {
+                next.render(renderer, pass, damage, Content::Display(&shell))?
+            };
+            next.history = frame.history();
+            #[cfg(feature = "test-input")]
+            {
+                next.repaint = frame.repaint();
+                self.trace.started(start);
+            }
+            self.queue.submit(frame, feedback)?;
+            queued.rendering = Some(target);
         }
-        self.queue.submit(frame, feedback)?;
+        next.shell = shell.image;
         self.next = start + self.refresh;
         if let Some(members) = next.scene.members.take() {
             self.members.queued = members;
@@ -354,7 +415,6 @@ impl Head {
         }
         workspace.pending = Some(next);
         workspace.tick = None;
-        queued.rendering = Some(target);
         state.head(self.id).queued = queued;
         state.submit_workspace(self.id);
         Ok(())

@@ -43,17 +43,20 @@ impl Feed {
             .iter()
             .find(|head| head.id == self.ticket.head() && !head.stopped)
             .ok_or(io::ErrorKind::NotFound)?;
-        let ready = self.job.dispatch(head.refresh, |target, deadline| {
-            // Once the one-shot lost admission, leave the next free slot
-            // for it, including between its refresh-paced retry deadlines.
-            if cli_waiting {
-                return Err(Error::Busy);
-            }
-            let (frame, evidence) =
-                head.capture_cast(state, target, deadline, cursor, &self.ticket)?;
-            self.evidence = Some(evidence);
-            Ok(frame)
-        })?;
+        let ready =
+            self.job
+                .dispatch(head.refresh, head.primary_in_use(), |target, deadline| {
+                    // Once the one-shot lost admission, leave the next free
+                    // slot for it, including between its refresh-paced retry
+                    // deadlines.
+                    if cli_waiting {
+                        return Err(Error::Busy);
+                    }
+                    let (frame, evidence) =
+                        head.capture_cast(state, target, deadline, cursor, &self.ticket)?;
+                    self.evidence = Some(evidence);
+                    Ok(frame)
+                })?;
         let Some(frame) = ready else { return Ok(false) };
         let evidence = self.evidence.as_ref().expect("submitted cast frame");
         if frame.size() != self.ticket.size()

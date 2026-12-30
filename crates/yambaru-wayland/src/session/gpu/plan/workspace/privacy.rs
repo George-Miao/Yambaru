@@ -186,16 +186,14 @@ impl Head {
         deadline: Instant,
         cursor: &Texture,
     ) -> Result<(Frame, Sources), Error> {
+        let workspace = self.workspace.as_ref().unwrap();
         let pass = Pass {
             target,
             deadline,
             cursor,
             destination,
         };
-        let shown = self
-            .workspace
-            .as_ref()
-            .unwrap()
+        let shown = workspace
             .shown
             .as_ref()
             .filter(|receipt| receipt.current)
@@ -215,6 +213,9 @@ impl Head {
 
     fn cast_source(&self, state: &State, ticket: &cast::Ticket) -> Option<(&Workspace, &Receipt)> {
         let workspace = self.workspace.as_ref()?;
+        if workspace.primary_in_use() {
+            return None;
+        }
         let shown = workspace.shown.as_ref().filter(|shown| shown.current)?;
         if ticket.local() {
             return (!shown.passive && shown.indicator.is_none()).then_some((workspace, shown));

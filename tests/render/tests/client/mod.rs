@@ -34,10 +34,11 @@ mod dmabuf;
 mod fence;
 pub mod patches;
 
+pub use dmabuf::DmaBuffer;
+
 pub const TIMEOUT: Duration = Duration::from_secs(8);
 const SIDE: i32 = 128;
-const STRIDE: i32 = SIDE * 4;
-const SIZE: i32 = SIDE * STRIDE;
+const SMALL: [u32; 2] = [SIDE as u32; 2];
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Event {
@@ -81,22 +82,79 @@ pub struct Client {
     state: State,
 }
 
+struct Layout {
+    offset: u32,
+    width: i32,
+    height: i32,
+    stride: i32,
+    bytes: i32,
+}
+
+impl Layout {
+    fn new([width, height]: [u32; 2]) -> Self {
+        assert!(width > 0 && height > 0);
+        let width = i32::try_from(width).unwrap();
+        let height = i32::try_from(height).unwrap();
+        let stride = width.checked_mul(4).expect("row exceeds Wayland stride");
+        let bytes = stride.checked_mul(height).expect("image exceeds SHM pool");
+        Self {
+            offset: 0,
+            width,
+            height,
+            stride,
+            bytes,
+        }
+    }
+}
+
 pub struct Buffer {
     proxy: wl_buffer::WlBuffer,
     file: File,
+    layout: Layout,
 }
 
 impl Buffer {
     pub fn paint(&self, bgra: [u8; 4]) {
-        self.rows([bgra; SIDE as usize]);
+        self.repeat(&[bgra; 1024]);
+    }
+
+    /// Make the origin, row pitch and channel order visible to a display CRC.
+    pub fn mark_corners(&self) {
+        let bytes = self.layout.bytes as u64;
+        let stride = self.layout.stride as u64;
+        for (offset, pixel) in [
+            (0, [31, 127, 251, 255]),
+            (stride - 4, [240, 16, 96, 255]),
+            (bytes - stride, [127, 255, 19, 255]),
+            (bytes - 4, [32, 173, 66, 255]),
+        ] {
+            self.file
+                .write_all_at(&pixel, u64::from(self.layout.offset) + offset)
+                .unwrap();
+        }
     }
 
     fn rows(&self, row: [[u8; 4]; SIDE as usize]) {
-        for y in 0..SIDE {
+        self.repeat(&row);
+    }
+
+    fn repeat(&self, pixels: &[[u8; 4]]) {
+        let block = pixels.as_flattened();
+        let len = self.layout.bytes as usize;
+        for offset in (0..len).step_by(block.len()) {
+            let count = block.len().min(len - offset);
             self.file
-                .write_all_at(row.as_flattened(), (y * STRIDE) as u64)
+                .write_all_at(
+                    &block[..count],
+                    u64::from(self.layout.offset) + offset as u64,
+                )
                 .unwrap();
         }
+    }
+
+    fn attach(&self, surface: &wl_surface::WlSurface) {
+        surface.attach(Some(&self.proxy), 0, 0);
+        surface.damage(0, 0, self.layout.width, self.layout.height);
     }
 }
 
@@ -143,8 +201,7 @@ pub struct Child {
 impl Child {
     /// Synchronized subsurface: these pixels latch at the parent's next commit.
     pub fn attach(&self, buffer: &Buffer) {
-        self.surface.attach(Some(&buffer.proxy), 0, 0);
-        self.surface.damage(0, 0, SIDE, SIDE);
+        buffer.attach(&self.surface);
         self.surface.commit();
     }
 }
@@ -277,18 +334,41 @@ impl Client {
         self.shm_format(id, wl_shm::Format::Xrgb8888)
     }
 
+    pub fn shm_plane(&self, id: u32, size: [u32; 2], bgra: [u8; 4]) -> Buffer {
+        let buffer = self.shm_buffer(id, size, wl_shm::Format::Xrgb8888);
+        buffer.paint(bgra);
+        buffer
+    }
+
     fn shm_format(&self, id: u32, format: wl_shm::Format) -> Buffer {
-        let file = storage();
+        self.shm_buffer(id, SMALL, format)
+    }
+
+    fn shm_buffer(&self, id: u32, size: [u32; 2], format: wl_shm::Format) -> Buffer {
+        let layout = Layout::new(size);
+        let file = storage(layout.bytes as u64);
         let qh = self.queue.handle();
-        let pool = self
-            .state
-            .shm
-            .as_ref()
-            .unwrap()
-            .create_pool(file.as_fd(), SIZE, &qh, ());
-        let proxy = pool.create_buffer(0, SIDE, SIDE, STRIDE, format, &qh, id);
+        let pool =
+            self.state
+                .shm
+                .as_ref()
+                .unwrap()
+                .create_pool(file.as_fd(), layout.bytes, &qh, ());
+        let proxy = pool.create_buffer(
+            0,
+            layout.width,
+            layout.height,
+            layout.stride,
+            format,
+            &qh,
+            id,
+        );
         pool.destroy();
-        Buffer { proxy, file }
+        Buffer {
+            proxy,
+            file,
+            layout,
+        }
     }
 
     pub fn commit(&mut self, buffer: &Buffer, id: u32) {
@@ -307,8 +387,7 @@ impl Client {
         id: u32,
     ) -> io::Result<()> {
         let qh = self.queue.handle();
-        surface.attach(Some(&buffer.proxy), 0, 0);
-        surface.damage(0, 0, SIDE, SIDE);
+        buffer.attach(surface);
         surface.frame(&qh, id);
         self.state
             .presentation
@@ -372,6 +451,19 @@ impl Client {
         }
     }
 
+    /// Consume everything already flushed without asking the server to
+    /// process another event. Used at a real accepted-but-not-retired flip.
+    pub fn drain_available(&mut self) {
+        loop {
+            self.receive().unwrap();
+            let mut fds = [PollFd::new(self.window.connection(), PollFlags::IN)];
+            if poll(&mut fds, Some(&Timespec::default())).unwrap() == 0 {
+                return;
+            }
+            assert_eq!(fds[0].revents(), PollFlags::IN);
+        }
+    }
+
     pub(crate) fn receive(&mut self) -> io::Result<()> {
         if let Some(guard) = self.queue.prepare_read() {
             // Backend-only messages (such as delete_id) can leave the
@@ -407,7 +499,7 @@ impl Client {
     }
 }
 
-fn storage() -> File {
+fn storage(bytes: u64) -> File {
     let file = File::from(
         memfd_create(
             "wire-buffer",
@@ -415,7 +507,7 @@ fn storage() -> File {
         )
         .unwrap(),
     );
-    file.set_len(SIZE as u64).unwrap();
+    file.set_len(bytes).unwrap();
     file
 }
 

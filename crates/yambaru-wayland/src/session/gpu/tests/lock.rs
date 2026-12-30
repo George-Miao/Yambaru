@@ -437,8 +437,15 @@ fn unsent_desktop_retires_before_shm_cover_and_fresh_unlock() {
         let now = head.next.max(Instant::now());
         head.schedule(gpu.epoch, gpu.revision, now).unwrap();
         let (unsent, deadline) = head.queue.due(now).unwrap();
-        head.compose(&mut session.state, unsent, deadline, &gpu.cursor, clock)
-            .unwrap();
+        head.compose(
+            &mut session.state,
+            unsent,
+            deadline,
+            &gpu.cursor,
+            clock,
+            None,
+        )
+        .unwrap();
         assert_eq!(session.state.head(0).queued.rendering, Some(unsent));
         session.fixture_export(0).unwrap();
         assert!(session.request_lock());

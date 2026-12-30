@@ -41,8 +41,8 @@ use wayland_server::protocol::wl_callback::WlCallback;
 use wayland_server::protocol::wl_surface::WlSurface;
 use wayland_server::{DisplayHandle, Resource, Weak};
 use yambaru_color::Color;
-use yambaru_render::Renderer;
-use yambaru_render::lease::Commit;
+use yambaru_render::lease::{Commit, Read};
+use yambaru_render::{Layout, Renderer};
 
 use super::input::Regions;
 use super::presentation::{Feedback, Wake};
@@ -50,6 +50,14 @@ use super::{REFRESH, State, color};
 
 #[derive(Default)]
 pub(super) struct Buffers(Option<Box<Gpu>>);
+
+/// The original client plane, not the tightly packed texture snapshot.
+/// Keep the read until scanout has been replaced or disabled.
+#[derive(Debug)]
+pub(super) struct Plane {
+    pub read: Read,
+    pub layout: Layout,
+}
 
 struct Gpu {
     display: DisplayHandle,
@@ -143,6 +151,17 @@ pub(super) fn regions(data: &SurfaceData) -> Regions {
         return sample.regions.clone();
     }
     Regions::current(data)
+}
+
+pub(super) fn commit(data: &SurfaceData) -> Option<Commit> {
+    Some(
+        data.data_map
+            .get::<Local>()?
+            .borrow()
+            .current
+            .as_ref()?
+            .commit,
+    )
 }
 
 pub(super) fn sample(data: &SurfaceData) -> Option<Sample> {
@@ -301,6 +320,24 @@ impl Batch {
     }
 }
 
+impl Gpu {
+    fn current(&self, id: Commit) -> bool {
+        let Some(surface) = self
+            .surfaces
+            .get(&id.generation)
+            .and_then(|s| s.upgrade().ok())
+        else {
+            return false;
+        };
+        with_states(&surface, |data| {
+            let slot = data.data_map.get::<Local>().unwrap().borrow();
+            slot.current
+                .as_ref()
+                .is_some_and(|sample| sample.commit == id)
+        })
+    }
+}
+
 impl Buffers {
     pub fn new(
         display: &DisplayHandle,
@@ -331,6 +368,10 @@ impl Buffers {
 
     fn gpu_mut(&mut self) -> &mut Gpu {
         self.0.as_deref_mut().expect("the Vulkan target is active")
+    }
+
+    pub(super) fn check_releases(&self) -> io::Result<()> {
+        self.0.as_ref().map_or(Ok(()), |gpu| gpu.releases.check())
     }
 
     pub fn renderer(&mut self) -> &mut Renderer {
@@ -565,11 +606,40 @@ impl Buffers {
 
     /// Report completed transactions, including retained roots whose
     /// pending role state must be discarded.
-    pub fn dispatch(&mut self) -> io::Result<Vec<(WlSurface, Root)>> {
-        let mut changed = Vec::new();
+    pub fn dispatch(
+        &mut self,
+        mut planes: Option<&mut Vec<Plane>>,
+    ) -> io::Result<Vec<(WlSurface, Root)>> {
         let Some(gpu) = &mut self.0 else {
-            return Ok(changed);
+            return Ok(Vec::new());
         };
+        let first = planes.as_ref().map_or(0, |planes| planes.len());
+        let result = Self::upload(gpu, planes.as_deref_mut());
+        // A completed copy may still be waiting for a synchronized sibling,
+        // or a newer commit may already be reusing its texture.
+        if let Some(planes) = planes.as_deref_mut() {
+            for index in (first..planes.len()).rev() {
+                let id = planes[index].read.commit();
+                if result.is_err() || !gpu.current(id) {
+                    planes.swap_remove(index);
+                }
+            }
+        }
+        let changed = result?;
+        if let Err(error) = gpu.releases.check() {
+            if let Some(planes) = planes {
+                planes.truncate(first)
+            }
+            return Err(error);
+        }
+        Ok(changed)
+    }
+
+    fn upload(
+        gpu: &mut Gpu,
+        mut planes: Option<&mut Vec<Plane>>,
+    ) -> io::Result<Vec<(WlSurface, Root)>> {
+        let mut changed = Vec::new();
         for info in gpu.information.drain(..) {
             if info.is_alive() {
                 info.done();
@@ -579,7 +649,9 @@ impl Buffers {
         gpu.renderer.retire_copies();
         for index in (0..gpu.jobs.len()).rev() {
             if gpu.jobs[index].finished() {
-                gpu.jobs.swap_remove(index).finish(&gpu.renderer)?;
+                gpu.jobs
+                    .swap_remove(index)
+                    .finish(&gpu.renderer, planes.as_deref_mut())?;
             }
         }
         let mut result = Ok(());
@@ -587,7 +659,7 @@ impl Buffers {
             let mut complete = true;
             batch.visit(root, |content| {
                 if result.is_ok() {
-                    result = content.start(&gpu.renderer, &mut gpu.jobs);
+                    result = content.start(&gpu.renderer, &mut gpu.jobs, planes.is_some());
                 }
                 complete &= !content.pending();
             });
@@ -600,7 +672,6 @@ impl Buffers {
             }
         }
         result?;
-        gpu.releases.check()?;
         Ok(changed)
     }
 
@@ -637,7 +708,7 @@ impl Buffers {
         while let Some(job) = gpu.jobs.last() {
             poll_fn(|cx| job.poll_ready(cx)).await;
             gpu.renderer.retire_copies();
-            result = result.and(gpu.jobs.pop().unwrap().finish(&gpu.renderer));
+            result = result.and(gpu.jobs.pop().unwrap().finish(&gpu.renderer, None));
         }
         if gpu.renderer.retire_copies() != 0 {
             // A stalled exporter must not prevent terminal shutdown. On a

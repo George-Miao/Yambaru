@@ -83,18 +83,14 @@ fn initial_black_requires_both_a_valid_route_and_fixed_refresh() {
         .initial()
         .unwrap();
     actual[10] = 1;
-    assert!(
-        readback(&mode, Check::Signal(None), &actual)
-            .initial()
-            .is_err()
-    );
+    let adaptive = readback(&mode, Check::Signal(None), &actual);
+    assert!(adaptive.status.is_ok());
+    assert!(adaptive.initial().is_err());
     actual[10] = 0;
     actual[5] = 0;
-    assert!(
-        readback(&mode, Check::Signal(None), &actual)
-            .initial()
-            .is_err()
-    );
+    let broken = readback(&mode, Check::Signal(None), &actual);
+    assert!(broken.status.is_err());
+    assert!(broken.initial().is_err());
 }
 
 #[test]
@@ -242,6 +238,7 @@ fn only_failed_sdr_reenable_reacquires_black_and_a_sibling_can_finish_waking() {
         crtc: from_u32(17).unwrap(),
         counter: Counter::new("fixture", Interface::DisplayPort),
         front: 0,
+        direct: None,
         pending: None,
     };
     panel.cookie += 1;
@@ -657,6 +654,7 @@ impl Panel {
             crtc,
             counter: Counter::new("fixture", Interface::DisplayPort),
             front: 0,
+            direct: None,
             pending: None,
         };
         let mut signal = Signal::default();

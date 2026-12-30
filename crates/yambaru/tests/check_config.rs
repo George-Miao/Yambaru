@@ -177,6 +177,7 @@ fn startup_checks_the_merged_desktop_without_launching_clients() {
 include=['layers/login.toml']
 outputs.Panel.mode='hdr'
 outputs.DP-1.mode='auto'
+outputs.DP-1.direct_scanout=true
 ",
     )
     .unwrap();
@@ -229,6 +230,8 @@ fn rejects_bad_files_and_unsafe_desktop_settings_without_dumping_commands() {
         "outputs.Panel.mode='auto'\noutputs.Panel.white_nits=0",
         "outputs.Panel.vrr='automatic'",
         "outputs.Panel.vrr=true",
+        "outputs.Panel.direct_scanout='private-argument'",
+        "outputs.Panel.direct_scanout=1",
         "outputs.Panel.temperature_kelvin=1999",
         "outputs.Panel.temperature_kelvin=10001",
         "outputs.Panel.temperature_kelvin=3200.5",

@@ -9,11 +9,11 @@ use compio::time::timeout;
 use futures_channel::oneshot;
 use futures_util::future::join;
 use yambaru_ipc::native::{
-    Acceleration, Backend, Encoding, Format, Gesture, GestureKind, GestureRoute, GestureState,
-    GrabOwner, Keyboard, LayoutMemory, Lock, MAX_MICE, MAX_OUTPUTS, MAX_PADS, Mouse, Output, Pad,
-    PlacementEffect, PlacementOutput, PlacementWorkspace, Report, ResolutionSource, Seat, Setting,
-    Signal, SignalFailure, SignalPolicy, Switches, Vrr, VrrPolicy, VrrReason, Workspace,
-    WorkspaceMode,
+    Acceleration, Backend, DirectReason, DirectScanout, Encoding, Format, Gesture, GestureKind,
+    GestureRoute, GestureState, GrabOwner, Keyboard, LayoutMemory, Lock, MAX_MICE, MAX_OUTPUTS,
+    MAX_PADS, Mouse, Output, Pad, PlacementEffect, PlacementOutput, PlacementWorkspace, Report,
+    ResolutionSource, Seat, Setting, Signal, SignalFailure, SignalPolicy, Switches, TimingFallback,
+    Vrr, VrrPolicy, VrrReason, Workspace, WorkspaceMode,
 };
 use yambaru_ipc::{Client, Command, Failure, Outcome, Reply, Request, Server};
 
@@ -94,6 +94,7 @@ fn output(generation: u64) -> Output {
         scale: 1.0,
         temperature_kelvin: None,
         vrr: None,
+        direct_scanout: None,
         signal: SDR,
         presented_frame: None,
         fps: None,
@@ -146,6 +147,7 @@ fn explicit_queries_sample_local_state_without_publishing_motion_revisions() {
                 "timing_fallback",
                 "temperature_kelvin",
                 "vrr",
+                "direct_scanout",
                 "fps",
                 "last_frame_us",
                 "backend",
@@ -158,6 +160,7 @@ fn explicit_queries_sample_local_state_without_publishing_motion_revisions() {
             assert_eq!(original.outputs[0].rotation, 0);
             assert_eq!(original.outputs[0].temperature_kelvin, None);
             assert_eq!(original.outputs[0].vrr, None);
+            assert_eq!(original.outputs[0].direct_scanout, None);
             assert_eq!(original.outputs[0].signal.settled, None);
             for key in ["initial_placement", "grab_owner", "last_gesture"] {
                 assert!(legacy["seat"].get(key).is_none());
@@ -183,6 +186,11 @@ fn explicit_queries_sample_local_state_without_publishing_motion_revisions() {
                     active: false,
                     pending: false,
                     inactive_reason: Some(VrrReason::NoFullscreen),
+                });
+                current.outputs[0].direct_scanout = Some(DirectScanout {
+                    requested: true,
+                    active: false,
+                    reason: Some(DirectReason::Software),
                 });
                 current.outputs[0].signal = PRESENTED_SDR;
                 current.keyboard = Some(Keyboard {
@@ -237,6 +245,10 @@ fn explicit_queries_sample_local_state_without_publishing_motion_revisions() {
             let legacy = serde_json::to_value(&during.native).unwrap();
             assert_eq!(legacy["outputs"][0]["drm_primary"], serde_json::json!([226, 3]));
             assert_eq!(legacy["outputs"][0]["vrr"]["inactive_reason"], "no-fullscreen");
+            assert_eq!(
+                legacy["outputs"][0]["direct_scanout"],
+                serde_json::json!({"requested": true, "active": false, "reason": "software"})
+            );
             assert_eq!(legacy["seat"]["grab_owner"], "data_device");
             assert_eq!(
                 legacy["seat"]["last_gesture"],
@@ -274,6 +286,19 @@ fn explicit_queries_sample_local_state_without_publishing_motion_revisions() {
                     overview_number: Some(3),
                 });
                 report.seat.keys_down = 2;
+                for requested in [true, false] {
+                    report.outputs.push(Output {
+                        backend: Some(Backend::Vulkan),
+                        signal: PRESENTED_SDR,
+                        presented_frame: Some(9),
+                        direct_scanout: Some(DirectScanout {
+                            requested,
+                            active: true,
+                            reason: Some(DirectReason::Private),
+                        }),
+                        ..output(report.outputs.len() as u64 + 1)
+                    });
+                }
                 report.redact(lock);
                 state.replace(report);
                 let reply = query(&path, Command::Snapshot, 0).await;
@@ -288,6 +313,16 @@ fn explicit_queries_sample_local_state_without_publishing_motion_revisions() {
                 assert!(json["outputs"][0].get("last_frame_us").is_none());
                 assert_eq!(json["outputs"][0]["backend"], "pixman");
                 assert!(json["outputs"][0].get("workspace").is_none());
+                for index in [0, 1] {
+                    assert_eq!(
+                        json["outputs"][index]["direct_scanout"],
+                        serde_json::json!({"requested": true, "active": false, "reason": "locked"})
+                    );
+                }
+                assert_eq!(
+                    json["outputs"][2]["direct_scanout"],
+                    serde_json::json!({"requested": false, "active": false, "reason": "disabled"})
+                );
                 assert_eq!(reply.result, pending.result);
             }
             state.replace(original);
@@ -445,15 +480,21 @@ fn invalid_input_reports_are_rejected_without_truncating_the_next_sample() {
                 rejected().await;
             }
             state.borrow_mut().keyboard = Some(keyboard(3, &"日".repeat(85), 5000, 100));
-            {
-                let mut current = state.borrow_mut();
-                current.outputs.push(Output {
-                    fps: Some(60),
-                    last_frame_us: Some(16_667),
-                    ..output(1)
+            state.borrow_mut().lock = Some(Lock::Ready);
+            state.borrow_mut().outputs.push(output(1));
+            for (active, reason) in [(true, DirectReason::Locked), (false, DirectReason::Private)] {
+                state.borrow_mut().outputs[0].direct_scanout = Some(DirectScanout {
+                    requested: true,
+                    active,
+                    reason: Some(reason),
                 });
-                current.lock = Some(Lock::Ready);
+                rejected().await;
             }
+            state.borrow_mut().outputs[0] = Output {
+                fps: Some(60),
+                last_frame_us: Some(16_667),
+                ..output(1)
+            };
             rejected().await;
             state.borrow_mut().lock = None;
             state.borrow_mut().active = false;
@@ -472,6 +513,153 @@ fn invalid_input_reports_are_rejected_without_truncating_the_next_sample() {
 }
 
 #[test]
+fn full_native_report_with_direct_scanout_and_escaped_names_fits_one_frame() {
+    Runtime::new().unwrap().block_on(async {
+        let dir = tempfile::Builder::new()
+            .permissions(Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap();
+        let path = dir.path().join("session");
+        let server = Server::bind_at(&path).unwrap();
+        // Each NUL costs six bytes on the wire. Fill every bounded string
+        // and device list in the same reply, including optional metadata.
+        let name = "\0".repeat(255);
+        let setting = Setting {
+            requested: Some(false),
+            effective: Some(false),
+        };
+        let report = Report {
+            active: true,
+            lock: None,
+            outputs: (0..MAX_OUTPUTS)
+                .map(|i| Output {
+                    generation: u64::MAX - i as u64,
+                    driver: name.clone(),
+                    drm_primary: Some((u32::MAX, u32::MAX)),
+                    connector: name.clone(),
+                    width: i32::MAX,
+                    height: i32::MAX,
+                    refresh_mhz: u32::MAX,
+                    timing_fallback: Some(TimingFallback::Presentation),
+                    rotation: 270,
+                    scale: 3.0,
+                    temperature_kelvin: Some(10_000),
+                    vrr: Some(Vrr {
+                        requested: VrrPolicy::Fullscreen,
+                        capable: true,
+                        active: false,
+                        pending: false,
+                        inactive_reason: Some(VrrReason::Verification),
+                    }),
+                    direct_scanout: Some(DirectScanout {
+                        requested: true,
+                        active: false,
+                        reason: Some(DirectReason::NotFullscreen),
+                    }),
+                    signal: Signal {
+                        requested: SignalPolicy::Auto,
+                        peak_nits: Some(u16::MAX),
+                        link_bpc: Some(u8::MAX),
+                        fallback_reason: Some(SignalFailure::Verification),
+                        errno: Some(i32::MIN),
+                        ..PRESENTED_SDR
+                    },
+                    presented_frame: Some(u64::MAX),
+                    fps: Some(u32::MAX),
+                    last_frame_us: Some(u32::MAX),
+                    backend: Some(Backend::Vulkan),
+                    workspace: Some(Workspace {
+                        slot: u32::MAX,
+                        generation: u32::MAX,
+                        switches: u64::MAX,
+                        mode: WorkspaceMode::Overview,
+                        offset: i32::MIN,
+                        overview_number: Some(u32::MAX),
+                    }),
+                })
+                .collect(),
+            pads: (0..MAX_PADS)
+                .map(|i| Pad {
+                    name: name.clone(),
+                    fallback_reason: Some(name.clone()),
+                    resolution_x: Some(u32::MAX),
+                    disable_while_typing: Some(setting),
+                    natural_scroll: Some(setting),
+                    left_handed: Some(setting),
+                    ..pad(u64::MAX - i as u64)
+                })
+                .collect(),
+            mice: Some(
+                (0..MAX_MICE)
+                    .map(|i| Mouse {
+                        id: u64::MAX - i as u64,
+                        name: name.clone(),
+                        natural_scroll: setting,
+                        left_handed: setting,
+                    })
+                    .collect(),
+            ),
+            keyboard: Some(Keyboard {
+                layout: name,
+                group: 3,
+                memory: LayoutMemory::PerWindow,
+                repeat_delay_ms: 5000,
+                repeat_rate_hz: 100,
+                sources: Some(usize::MAX),
+                settled: Some(false),
+            }),
+            switches: Some(Switches {
+                lid_closed: Some(false),
+                tablet_mode: Some(false),
+            }),
+            seat: Seat {
+                pointer: [123_456.5, -123_456.5],
+                focus: Some(u64::MAX),
+                initial_placement: Some(PlacementEffect {
+                    output: PlacementOutput::Unavailable,
+                    workspace: PlacementWorkspace::ReusedEmpty,
+                    floating: false,
+                }),
+                buttons_down: usize::MAX,
+                keys_down: usize::MAX,
+                grabbed: true,
+                grab_owner: Some(GrabOwner::DataDevice),
+                drag: true,
+                motions: u64::MAX,
+                pad_motions: u64::MAX,
+                gain_applications: u64::MAX,
+                presses: u64::MAX,
+                releases: u64::MAX,
+                swipes_3: u64::MAX,
+                swipes_4: u64::MAX,
+                last_gesture: Some(Gesture {
+                    kind: GestureKind::Swipe,
+                    fingers: u32::MAX,
+                    route: GestureRoute::Navigation,
+                    state: GestureState::Cancelled,
+                }),
+                last_press_us: Some(u64::MAX),
+                first_motion_after_press_us: Some(u64::MAX),
+            },
+        };
+        let (stop, shutdown) = oneshot::channel();
+        let run = server.run_native(async { shutdown.await.unwrap() }, || report.clone());
+        let check = async {
+            let mut client = Client::send(&path, Request::new(u64::MAX, Command::Snapshot))
+                .await
+                .unwrap();
+            let reply = client.next().await.unwrap().unwrap();
+            assert_eq!(reply.native.as_deref(), Some(&report));
+            stop.send(()).unwrap();
+        };
+        let (result, ()) = timeout(Duration::from_secs(3), join(run, check))
+            .await
+            .unwrap();
+        result.unwrap();
+    });
+}
+
+#[test]
 fn snapshots_keep_independent_flip_histories_and_reject_partial_head_lists() {
     Runtime::new().unwrap().block_on(async {
         let dir = tempfile::Builder::new()
@@ -485,6 +673,11 @@ fn snapshots_keep_independent_flip_histories_and_reject_partial_head_lists() {
             Output {
                 connector: "Virtual-2".into(),
                 signal: PRESENTED_SDR,
+                direct_scanout: Some(DirectScanout {
+                    requested: true,
+                    active: true,
+                    reason: None,
+                }),
                 presented_frame: Some(13),
                 ..output(1)
             },
@@ -531,6 +724,10 @@ fn snapshots_keep_independent_flip_histories_and_reject_partial_head_lists() {
             let both = query(&path, Command::Snapshot, 0).await.native.unwrap();
             assert_eq!(both.outputs, *heads.borrow());
             let outputs = serde_json::to_value(&both.outputs).unwrap();
+            assert_eq!(
+                outputs[0]["direct_scanout"],
+                serde_json::json!({"requested": true, "active": true, "reason": null})
+            );
             assert!(outputs[0].get("workspace").is_none());
             assert_eq!(
                 outputs[1]["workspace"],
@@ -593,6 +790,18 @@ fn snapshots_keep_independent_flip_histories_and_reject_partial_head_lists() {
             let changed = query(&path, Command::Snapshot, 0).await.native.unwrap();
             assert_eq!(changed.outputs[0], both.outputs[0]);
             assert_eq!(changed.outputs[1], output(3));
+            // Reload does not retroactively change an already displayed frame.
+            heads.borrow_mut()[0].direct_scanout = Some(DirectScanout {
+                requested: false,
+                active: true,
+                reason: Some(DirectReason::Disabled),
+            });
+            let disabled = query(&path, Command::Snapshot, 0).await.native.unwrap();
+            assert_eq!(disabled.outputs[0].presented_frame, Some(13));
+            assert_eq!(
+                serde_json::to_value(disabled.outputs[0].direct_scanout).unwrap(),
+                serde_json::json!({"requested": false, "active": true, "reason": "disabled"})
+            );
             heads.borrow_mut().remove(0);
             let single = query(&path, Command::Snapshot, 0).await.native.unwrap();
             assert_eq!(single.outputs, [output(3)]);

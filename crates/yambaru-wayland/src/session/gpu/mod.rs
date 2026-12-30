@@ -22,6 +22,7 @@ mod export;
 mod feed;
 mod membership;
 mod plan;
+mod primary;
 mod privacy;
 
 use export::Capture;
@@ -41,6 +42,7 @@ pub(super) struct Pipeline {
     revision: u64,
     cursor: Texture,
     heads: Vec<Head>,
+    planes: Vec<buffer::Plane>,
     retiring: Vec<Queue>,
     capture: Capture,
     feed: Option<Box<feed::Feed>>,
@@ -57,6 +59,7 @@ struct Head {
     cover: Option<lock::Frame>,
     image: Option<plan::Image>,
     scanout_requested: bool,
+    offer: Option<primary::Offer>,
     workspace: Option<Box<plan::Workspace>>,
     destination: Destination,
     stopped: bool,
@@ -122,7 +125,7 @@ impl Head {
 
     fn deadline(&self) -> Option<Instant> {
         let queued = self.retry.or_else(|| self.queue.deadline());
-        match &self.workspace {
+        let next = match &self.workspace {
             Some(workspace) => {
                 // Only a plan deadline can be deferred by a configure. A
                 // pending renderer fence or KMS retry must continue to drain.
@@ -130,7 +133,10 @@ impl Head {
                 workspace.deadline(queued, plan)
             }
             None => queued,
-        }
+        };
+        next.into_iter()
+            .chain(self.offer.as_ref().map(|offer| offer.expires))
+            .min()
     }
 }
 
@@ -167,6 +173,7 @@ impl Pipeline {
             revision: 0,
             cursor,
             heads: Vec::new(),
+            planes: Vec::new(),
             retiring: Vec::new(),
             capture: Capture::Idle,
             feed: None,
@@ -196,6 +203,7 @@ impl Pipeline {
             cover: None,
             image: None,
             scanout_requested: false,
+            offer: None,
             workspace: None,
             destination: Destination::SDR,
             stopped: false,
@@ -361,6 +369,7 @@ impl Pipeline {
         self.retire(state.buffers.renderer())?;
         for head in self.heads.iter_mut().filter(|head| !head.stopped) {
             head.sync_lock(state);
+            head.prepare_capture(state, self.capture.pending_source());
         }
         let covering = state.covering();
         let clock = if covering { None } else { state.effect_clock() };
@@ -400,6 +409,7 @@ impl Pipeline {
                             .cast_frame(head.id)
                             .map(super::cast::Indicator::Active)
                     || !queued.shell_current(state)
+                    || head.stale_copy(state)
                     || queued.revoked().is_some())
             {
                 // Keep any still-running fence but never submit stale pixels
@@ -422,9 +432,31 @@ impl Pipeline {
                     .is_some_and(|scene| scene.blocked(now))
             {
                 head.retry = None;
-                match head.compose(state, target, at, &self.cursor, clock) {
+                let primary = native
+                    .as_deref_mut()
+                    .filter(|n| n.wants_plane(head.id))
+                    .map(|controller| primary::Primary {
+                        controller,
+                        capture: head.capturing(state, self.capture.pending_source()),
+                    });
+                let copying = head
+                    .workspace
+                    .as_ref()
+                    .is_some_and(|scene| scene.copy_requested());
+                let result = if copying {
+                    let result = head.copy_shown(state, target, at);
+                    if result.is_ok()
+                        && let Some(primary) = primary
+                    {
+                        primary.controller.return_for_capture(head.id);
+                    }
+                    result
+                } else {
+                    head.compose(state, target, at, &self.cursor, clock, primary)
+                };
+                match result {
                     Ok(()) => {
-                        if let Some(scene) = &mut head.workspace {
+                        if !copying && let Some(scene) = &mut head.workspace {
                             scene.admitted();
                         }
                     }
@@ -535,6 +567,7 @@ impl Pipeline {
         let current = state.lock_frame(head.id);
         let queued = head.receipt(state);
         if queued.lock != Some(current)
+            || head.stale_copy(state)
             || !state.cast_allows_flip(head.id, queued.cast)
             || !queued.shell_current(state)
         {
@@ -552,6 +585,17 @@ impl Pipeline {
         }
         #[cfg(feature = "test-input")]
         head.trace.flipped(head.refresh, target, stamp);
+        if head
+            .workspace
+            .as_mut()
+            .is_some_and(|scene| scene.confirm_copy(stamp.time))
+        {
+            // The displayed scene did not change. Re-arm its deferred plan
+            // without confirming new geometry, focus or callbacks.
+            state.head(head.id).queued.discard();
+            state.dirty = true;
+            return true;
+        }
         let published = state.flipped(target.generation, target.frame, stamp.time);
         if published {
             if let Some(scene) = &mut head.workspace {
@@ -571,6 +615,7 @@ impl Pipeline {
     }
 
     async fn drain(&mut self, state: &mut State) -> io::Result<()> {
+        self.planes.clear();
         while let Some(head) = self.heads.last_mut() {
             let id = head.id;
             head.withdraw(state);

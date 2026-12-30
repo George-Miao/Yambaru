@@ -82,6 +82,10 @@ let
           Adaptive refresh on capable displays. Defaults to off. Fullscreen
           waits for a presented fullscreen window on this output.
         '';
+    direct_scanout = optional types.bool ''
+      Allow direct scanout of eligible fullscreen windows on this output.
+      Defaults to false. Reload to apply. Software rendering keeps composing.
+    '';
     white_nits = optional (between 1 9090) "Reference white in nits.";
     temperature_kelvin = optional (between 2000 10000) ''
       Display temperature in kelvins. Defaults to 6500. Reload to apply;

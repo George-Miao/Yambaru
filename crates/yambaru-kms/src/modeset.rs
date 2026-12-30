@@ -9,7 +9,7 @@ use drm::control::{
 
 use crate::atomic::{self, Request};
 use crate::card::{Card, Link};
-use crate::{SignalFailure, signal};
+use crate::{DirectFailure, SignalFailure, signal};
 
 struct Properties<H> {
     object: H,
@@ -340,8 +340,17 @@ impl Modeset {
         modeset.on.keep_primary();
         // Reject a mismatched route before publishing its geometry. The first
         // composed frame must still pass independent flip-time verification.
-        if let Err(error) = modeset.verify(card, Check::Signal(None)).initial() {
-            let _ = modeset.disable(card);
+        let readback = modeset.verify(card, Check::Signal(None));
+        // A mismatched refresh policy still rejects this output, but the
+        // verified black framebuffer has already ended the client read.
+        let replaced = readback.status.is_ok();
+        if replaced {
+            card.retired.replaced(&card.node, route);
+        }
+        if let Err(error) = readback.initial() {
+            if modeset.disable(card).is_ok() && !replaced {
+                card.retired.replaced(&card.node, route);
+            }
             return Err(error);
         }
         Ok(modeset)
@@ -570,6 +579,23 @@ impl Modeset {
         )?;
         self.on.set(self.fb_index, u64::from(u32::from(fb)));
         Ok(())
+    }
+
+    // Test the exact FB-only flip, never allowing a modeset. `flip` updates
+    // the retained request only after both ioctls have succeeded.
+    pub fn direct(
+        &mut self,
+        fb: framebuffer::Handle,
+        cookie: u64,
+        mut submit: impl FnMut(&atomic::Arrays<'_>, Flags, u64) -> io::Result<()>,
+    ) -> Result<(), (DirectFailure, io::Error)> {
+        let mut stage = DirectFailure::Test;
+        self.flip(fb, cookie, None, |arrays, flags, key| {
+            submit(arrays, Flags::TEST_ONLY, key)?;
+            stage = DirectFailure::Commit;
+            submit(arrays, flags, key)
+        })
+        .map_err(|(_, error)| (stage, error))
     }
 
     /// Retain MODE_ID, the connector route and the covered front buffer.

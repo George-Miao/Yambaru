@@ -5,6 +5,9 @@ use std::rc::Rc;
 
 use drm_ffi::syncobj;
 
+use super::Commit;
+use super::ordered::Order;
+
 /// An imported protocol timeline. Points retain the handle and its DRM file
 /// description even if the client destroys its timeline resource.
 #[derive(Clone, Debug)]
@@ -20,6 +23,7 @@ pub struct Point {
 struct Handle {
     device: Rc<OwnedFd>,
     id: u32,
+    releases: Order,
 }
 
 impl Drop for Handle {
@@ -32,7 +36,11 @@ impl Timeline {
     /// `device` is the compositor's DRM device, `fd` the client's syncobj.
     pub fn import(device: Rc<OwnedFd>, fd: OwnedFd) -> io::Result<Self> {
         let id = syncobj::fd_to_handle(device.as_fd(), fd.as_fd(), false)?.handle;
-        Ok(Self(Rc::new(Handle { device, id })))
+        Ok(Self(Rc::new(Handle {
+            device,
+            id,
+            releases: Order::default(),
+        })))
     }
 
     pub fn point(&self, value: u64) -> Point {
@@ -44,10 +52,23 @@ impl Timeline {
 }
 
 impl Point {
-    pub(super) fn signal(self) -> io::Result<()> {
+    pub(super) fn register(&self) -> io::Result<()> {
+        self.timeline.0.releases.register(self.value)
+    }
+
+    pub(super) fn retire(
+        self,
+        id: Commit,
+        result: io::Result<()>,
+        report: impl FnOnce(Commit, io::Result<()>) + 'static,
+    ) {
         let handle = &self.timeline.0;
-        syncobj::timeline_signal(handle.device.as_fd(), &[handle.id], &[self.value])?;
-        Ok(())
+        handle
+            .releases
+            .retire(self.value, id, result, report, |value| {
+                syncobj::timeline_signal(handle.device.as_fd(), &[handle.id], &[value])?;
+                Ok(())
+            });
     }
 
     fn export(&self) -> io::Result<OwnedFd> {
@@ -72,7 +93,11 @@ impl Point {
 impl Handle {
     fn binary(device: Rc<OwnedFd>, signaled: bool) -> io::Result<Self> {
         let id = syncobj::create(device.as_fd(), signaled)?.handle;
-        Ok(Self { device, id })
+        Ok(Self {
+            device,
+            id,
+            releases: Order::default(),
+        })
     }
 
     fn export(&self) -> io::Result<OwnedFd> {

@@ -10,10 +10,10 @@ use drm_ffi::{DRM_EVENT_FLIP_COMPLETE, drm_event, drm_event_vblank};
 use rustix::io::{Errno, read};
 
 use crate::atomic::Request;
-use crate::card::{self, Card, Nodes};
+use crate::card::{self, Card, Node, Nodes};
 use crate::display::Change;
 use crate::modeset::Route;
-use crate::scanout::{PresentError, Scanout, denied};
+use crate::scanout::{DirectFailure, DirectSource, PresentError, Retired, Scanout, denied};
 use crate::timing::Preferences;
 use crate::{Encoding, Event, FrameRefresh, OutputId};
 
@@ -283,6 +283,9 @@ impl Heads {
             events.push(Event::Removed(head.id()));
             false
         });
+        if self.card.revoked() {
+            return Err(Errno::ACCESS.into());
+        }
         let retained = self.active.len();
         // Release superseded routes first. Constrained connectors get first
         // choice among the remaining compatible CRTC/primary-plane pairs.
@@ -367,6 +370,31 @@ impl Heads {
         });
     }
 
+    pub fn present_direct(
+        &mut self,
+        id: OutputId,
+        frame: u64,
+        source: impl DirectSource,
+        size: [u32; 2],
+        stride: u32,
+    ) -> io::Result<Result<(), DirectFailure>> {
+        let head = self
+            .active
+            .iter_mut()
+            .find(|head| head.id() == id)
+            .ok_or(io::ErrorKind::NotFound)?;
+        if head.lost || self.power != Power::On {
+            return Ok(Err(DirectFailure::Unavailable));
+        }
+        match head.present_direct(frame, &mut self.cookie, source, size, stride) {
+            Err(e) if self.card.lost(&e) => {
+                head.lost = true;
+                Ok(Err(DirectFailure::Unavailable))
+            }
+            other => other,
+        }
+    }
+
     pub fn present(
         &mut self,
         id: OutputId,
@@ -411,14 +439,12 @@ impl Heads {
     pub fn dispatch(&mut self, events: &mut Vec<Event>) -> io::Result<()> {
         // One bounded nonblocking read per turn. Unlike drm-rs receive_events,
         // retain the 64-bit user_data so a recycled CRTC cannot steal a flip.
-        let mut buf = [0; 1024];
-        let len = match read(&self.watch, &mut buf) {
-            Ok(0) => return Err(Errno::NODEV.into()),
-            Ok(len) => len,
-            Err(Errno::AGAIN | Errno::INTR) => return Ok(()),
-            Err(e) => return Err(e.into()),
-        };
-        flips(&buf[..len], |cookie, flip| {
+        receive(&self.watch, |cookie, flip| {
+            // A withdrawn output can no longer publish a presentation, but
+            // the completion still proves that its old primary was replaced.
+            self.card
+                .retired
+                .completed(&self.card.node, flip.crtc, cookie);
             if let Some(head) = self
                 .active
                 .iter_mut()
@@ -428,8 +454,47 @@ impl Heads {
                 events.push(event);
             }
             Ok(())
-        })
+        })?;
+        Ok(())
     }
+}
+
+impl Drop for Heads {
+    fn drop(&mut self) {
+        // Disable first. A refused disable can leave an already readable
+        // replacement in the old file's queue, even after loss of master.
+        self.active.clear();
+        drain_retired(&self.watch, &self.card.node, &self.card.retired);
+    }
+}
+
+pub(super) fn drain_retired(watch: impl AsFd, node: &Rc<Node>, retired: &Retired) {
+    while retired.awaiting(node) {
+        let result = receive(&watch, |cookie, flip| {
+            retired.completed(node, flip.crtc, cookie);
+            Ok(())
+        });
+        // The original description is nonblocking. Never wait during seat
+        // release and never mistake EOF or an error for retirement proof.
+        if !matches!(result, Ok(true)) {
+            break;
+        }
+    }
+}
+
+fn receive(
+    watch: impl AsFd,
+    deliver: impl FnMut(u64, PageFlipEvent) -> io::Result<()>,
+) -> io::Result<bool> {
+    let mut buf = [0; 1024];
+    let len = match read(watch, &mut buf) {
+        Ok(0) => return Err(Errno::NODEV.into()),
+        Ok(len) => len,
+        Err(Errno::AGAIN | Errno::INTR) => return Ok(false),
+        Err(e) => return Err(e.into()),
+    };
+    flips(&buf[..len], deliver)?;
+    Ok(true)
 }
 
 fn flips(

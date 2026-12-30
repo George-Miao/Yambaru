@@ -10,14 +10,15 @@ use yambaru::{Driver, next};
 use yambaru_render::{Renderer, Target};
 use yambaru_wayland::native::Config;
 use yambaru_wayland::{
-    Encoding, GraphicsConfig, OutputConfig, Session, SignalFailure, SignalPolicy,
+    DirectReason, Encoding, GraphicsConfig, OutputConfig, Session, SignalFailure, SignalPolicy,
+    Temperature, TestInput,
 };
 
 const SOCKET: &str = "yambaru-0";
 
 // The configfs device is named by nix/multihead.nix. The kernel assigns
 // connector numbers, which need not start at 1 on this boot.
-fn display_config() -> io::Result<GraphicsConfig> {
+fn display_config(direct: bool) -> io::Result<GraphicsConfig> {
     let mut ids = Vec::new();
     for card in fs::read_dir("/sys/bus/faux/devices/dual/drm")? {
         let card = card?;
@@ -47,6 +48,7 @@ fn display_config() -> io::Result<GraphicsConfig> {
             OutputConfig {
                 mode,
                 white_nits: 203,
+                direct_scanout: direct,
                 ..Default::default()
             },
         );
@@ -62,24 +64,40 @@ pub(super) struct Output {
     pub width: i32,
     pub height: i32,
     pub refresh_mhz: u32,
+    pub direct: bool,
+    pub reason: Option<DirectReason>,
 }
 
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Presented {
     pub target: Target,
-    pub sent: [u8; 4],
+    pub sent: Option<[u8; 4]>,
+    pub reason: Option<DirectReason>,
     pub flags: u32,
 }
 
 enum Request {
     Outputs,
     Presented(u64, Duration, u64),
+    Motion(f64),
+    Counter(bool),
+    PauseAfterSubmit(usize),
+    Resume,
+    Profile {
+        enabled: bool,
+        private: bool,
+        temperature: u16,
+    },
+    Capture(String),
+    Lock,
 }
 
 enum Reply {
     Ready,
+    Submitted(Target),
     Outputs(Vec<Output>),
     Presented(Option<Presented>),
+    Export(Vec<u8>),
 }
 
 pub(super) struct Host {
@@ -92,6 +110,63 @@ impl Host {
         self.replies
             .recv_timeout(Duration::from_secs(15))
             .expect("VKMS session stalled")
+    }
+
+    pub fn point(&self, x: f64) {
+        self.requests.try_send(Request::Motion(x)).unwrap();
+        assert!(matches!(self.reply(), Reply::Ready));
+    }
+
+    pub fn configure(&self, enabled: bool, private: bool, temperature: u16) {
+        self.requests
+            .try_send(Request::Profile {
+                enabled,
+                private,
+                temperature,
+            })
+            .unwrap();
+        assert!(matches!(self.reply(), Reply::Ready));
+    }
+
+    pub fn counter(&self, show: bool) {
+        self.requests.try_send(Request::Counter(show)).unwrap();
+        assert!(matches!(self.reply(), Reply::Ready));
+    }
+
+    pub fn hold_primary(&self, output: &Output) {
+        self.requests
+            .try_send(Request::PauseAfterSubmit(output.id as usize))
+            .unwrap();
+        assert!(matches!(self.reply(), Reply::Ready));
+    }
+
+    pub fn observe_primary(&self, output: &Output, inspect: impl FnOnce()) -> Target {
+        let Reply::Submitted(target) = self.reply() else {
+            unreachable!()
+        };
+        assert_eq!(target.output, output.id);
+        inspect();
+        self.requests.try_send(Request::Resume).unwrap();
+        target
+    }
+
+    pub fn lock(&self) {
+        self.requests.try_send(Request::Lock).unwrap();
+        assert!(matches!(self.reply(), Reply::Ready));
+    }
+
+    pub fn capture(&self, output: &Output) -> Vec<u8> {
+        self.requests
+            .try_send(Request::Capture(output.connector.clone()))
+            .unwrap();
+        let Reply::Export(pixels) = self.reply() else {
+            unreachable!()
+        };
+        assert_eq!(
+            pixels.len(),
+            output.width as usize * output.height as usize * 4
+        );
+        pixels
     }
 
     pub fn outputs(&self) -> Vec<Output> {
@@ -113,7 +188,7 @@ impl Host {
     }
 }
 
-pub(super) fn run(test: impl FnOnce(&Path, &Host)) {
+pub(super) fn run(desktop: bool, test: impl FnOnce(&Path, &Host)) {
     assert_eq!(env::var("YAMBARU_RENDER_KVM").as_deref(), Ok("1"));
     assert_eq!(env::var("YAMBARU_RENDER_VKMS").as_deref(), Ok("1"));
     assert_eq!(env::var("LIBSEAT_BACKEND").as_deref(), Ok("logind"));
@@ -129,10 +204,14 @@ pub(super) fn run(test: impl FnOnce(&Path, &Host)) {
             Driver::Polling.runtime().unwrap().block_on(async move {
                 let renderer = Renderer::new(None).unwrap();
                 eprintln!("VKMS software renderer: {}", renderer.device_name());
-                let mut session =
-                    Session::bind_vkms(SOCKET, Config::default(), renderer, || {}).unwrap();
+                let mut session = if desktop {
+                    Session::bind_vkms_desktop(SOCKET, Config::default(), renderer, || {})
+                } else {
+                    Session::bind_vkms(SOCKET, Config::default(), renderer, || {})
+                }
+                .unwrap();
                 session
-                    .configure_graphics(display_config().unwrap())
+                    .configure_graphics(display_config(desktop).unwrap())
                     .unwrap();
                 let served = serve(&mut session, commands, results).await;
                 let drained = session.drain().await;
@@ -169,6 +248,15 @@ impl Observations {
             assert_eq!(signal.peak_nits, None);
             assert_eq!(signal.link_bpc, None);
             assert_eq!(signal.errno, None);
+            if session.locked() {
+                // Lock withdraws the desktop receipt before replacing the
+                // pixels. The active link stays SDR throughout the cover.
+                assert_eq!(signal.presented, Some(Encoding::Sdr));
+                assert!(!out.direct_active);
+                assert_eq!(out.direct_reason, Some(DirectReason::Locked));
+                assert!(out.fps.is_none() && out.last_frame_us.is_none());
+                continue;
+            }
             assert_eq!(signal.presented, out.presented_frame.map(|_| Encoding::Sdr));
             let id = out.generation;
             if let Some((target, time, msc, flags)) = session.last_flip(id as usize) {
@@ -176,12 +264,16 @@ impl Observations {
                 assert_eq!(out.presented_frame, Some(target.frame));
                 assert_eq!(target.output, id);
                 assert_eq!(flags, 0);
-                if self
+                let rendered = self
                     .pending
                     .get(&id)
-                    .is_some_and(|(held, _)| *held == target)
+                    .is_some_and(|(held, _)| *held == target);
+                if rendered
+                    || (out.direct_active
+                        && !self.flips.iter().any(|(_, _, flip)| flip.target == target))
                 {
-                    let (_, sent) = self.pending.remove(&id).unwrap();
+                    assert_ne!(rendered, out.direct_active);
+                    let sent = self.pending.remove(&id).map(|(_, sent)| sent);
                     if self.flips.len() == 32 {
                         self.flips.pop_front();
                     }
@@ -192,16 +284,19 @@ impl Observations {
                             target,
                             sent,
                             flags,
+                            reason: out.direct_reason,
                         },
                     ));
                     eprintln!(
                         "vkms presented generation={id} connector={} frame={} revision={} \
-                         time_ns={} msc={msc} sent_bgra_88_100={:08x} signal={signal:?}",
+                         time_ns={} msc={msc} sent_bgra_88_100={sent:?} primary={} reason={:?} \
+                         signal={signal:?}",
                         out.connector,
                         target.frame,
                         target.revision,
                         time.as_nanos(),
-                        u32::from_be_bytes(sent)
+                        out.direct_active,
+                        out.direct_reason
                     );
                 }
             }
@@ -223,9 +318,93 @@ async fn serve(
     let mut observations = Observations::default();
     let mut ready = false;
     let mut command = None;
+    let mut capture = None;
+    let mut covering = false;
+    let mut hold = None;
     while session.dispatch()? {
         let active = observations.observe(session);
+        // The driver has accepted a real atomic update. Pause only the
+        // event loop, after flushing clients and before handling its flip.
+        if let Some(id) = hold
+            && let Some(target) = session.pending_primary(id)
+        {
+            assert!(command.is_none());
+            hold = None;
+            if replies.try_send(Reply::Submitted(target)).is_err() {
+                break;
+            }
+            let Ok(request) = commands.recv().await else {
+                break;
+            };
+            assert!(matches!(request, Request::Resume));
+            continue;
+        }
         let reply = match command.take() {
+            Some(Request::Motion(x)) => {
+                session.input(TestInput::Motion(x, 96., 1));
+                Some(Reply::Ready)
+            }
+            Some(Request::Profile {
+                enabled,
+                private,
+                temperature,
+            }) => {
+                let mut config = display_config(enabled)?;
+                for output in config.outputs.values_mut() {
+                    output.temperature = Temperature::new(temperature).unwrap();
+                }
+                if private {
+                    config.private_apps.push("plane-test".into());
+                }
+                session.configure_graphics(config)?;
+                Some(Reply::Ready)
+            }
+            Some(Request::Counter(show)) => {
+                session.set_show_fps(show);
+                Some(Reply::Ready)
+            }
+            Some(Request::PauseAfterSubmit(id)) => {
+                assert!(hold.is_none() && session.pending_primary(id).is_none());
+                hold = Some(id);
+                Some(Reply::Ready)
+            }
+            Some(Request::Resume) => unreachable!("no paused primary"),
+            Some(Request::Lock) => {
+                assert!(session.request_lock());
+                covering = true;
+                continue;
+            }
+            None if covering && session.lock_covered() => {
+                assert!(!session.portal_ready());
+                for output in session.native_status().unwrap().outputs() {
+                    assert_eq!(
+                        session
+                            .export_generation(output.connector)
+                            .unwrap_err()
+                            .kind(),
+                        io::ErrorKind::PermissionDenied
+                    );
+                }
+                covering = false;
+                Some(Reply::Ready)
+            }
+            Some(Request::Capture(connector)) => {
+                capture = Some((connector.clone(), session.request_export(&connector)?));
+                continue;
+            }
+            None if capture.is_some() => session.take_export().map(|result| {
+                let (connector, _permit) = capture.take().unwrap();
+                let status = session.native_status().unwrap();
+                let output = status
+                    .outputs()
+                    .find(|out| out.connector == connector)
+                    .unwrap();
+                assert!(
+                    !output.direct_active,
+                    "export beat the composited replacement"
+                );
+                Reply::Export(result.unwrap().bgra)
+            }),
             None if active && !ready => {
                 ready = true;
                 Some(Reply::Ready)
@@ -242,6 +421,8 @@ async fn serve(
                         width: out.width,
                         height: out.height,
                         refresh_mhz: out.refresh_mhz,
+                        direct: out.direct_active,
+                        reason: out.direct_reason,
                     })
                     .collect(),
             )),

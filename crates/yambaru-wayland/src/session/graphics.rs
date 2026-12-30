@@ -39,11 +39,13 @@ pub enum VrrMode {
 }
 
 /// Signal and geometry are fixed per connector generation. White point
-/// and adaptive refresh policy may change on reload.
+/// and presentation policy may change on reload.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct OutputConfig {
     pub mode: SignalPolicy,
     pub vrr: VrrMode,
+    /// Allow an unchanged desktop buffer to replace the compositor's primary.
+    pub direct_scanout: bool,
     /// Exact advertised timing to try before the connector's normal mode.
     pub timing: Option<VideoMode>,
     pub rotation: OutputRotation,
@@ -71,6 +73,7 @@ impl Default for OutputConfig {
         Self {
             mode: SignalPolicy::Sdr,
             vrr: VrrMode::Off,
+            direct_scanout: false,
             timing: None,
             rotation: OutputRotation::default(),
             white_nits: Target::SDR.white(),
@@ -94,6 +97,7 @@ impl GraphicsConfig {
         self.outputs.iter().filter_map(|(name, config)| {
             let fixed = OutputConfig {
                 vrr: VrrMode::Off,
+                direct_scanout: false,
                 temperature: Temperature::NEUTRAL,
                 ..*config
             };
@@ -141,8 +145,8 @@ impl Session {
         self.state.privacy_revision
     }
 
-    /// Install before the first native dispatch. Changing anything but
-    /// temperature in the output policy requires a new session.
+    /// Install before the first native dispatch. Geometry and signal policy
+    /// require a new session; presentation and temperature can change live.
     pub fn configure_graphics(&mut self, config: GraphicsConfig) -> io::Result<()> {
         self.install_graphics(config, Windows::Keep)
     }
@@ -188,6 +192,12 @@ impl Session {
         }
         for output in config.outputs.values() {
             OutputConfig::scale_120(output.scale.units())?;
+            if !desktop && output.direct_scanout {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "direct scanout requires the native desktop",
+                ));
+            }
             if !desktop && output.vrr == VrrMode::Fullscreen {
                 return Err(io::Error::new(
                     io::ErrorKind::Unsupported,

@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use compio::runtime::fd::PollFd;
 use smithay::output::Output;
+use wayland_protocols::wp::presentation_time::server::wp_presentation_feedback::Kind;
 use yambaru_render::{Frame, Target, lease};
 
 mod feedback;
@@ -51,10 +52,51 @@ pub(super) struct Queue {
     connected: bool,
 }
 
-struct Submission {
+// Only rendering can require a fence or survive cancellation. Both other
+// variants have already been accepted by KMS and wait solely for a flip.
+enum Submission {
+    Rendering(Rendering),
+    Composed(Frame, Vec<Feedback>),
+    Direct(Target, Vec<Feedback>),
+}
+
+impl Submission {
+    fn target(&self) -> Target {
+        match self {
+            Self::Rendering(slot) => slot.frame.target,
+            Self::Composed(frame, _) => frame.target,
+            Self::Direct(target, _) => *target,
+        }
+    }
+
+    fn dispatchable(&self, now: Instant) -> bool {
+        let Self::Rendering(slot) = self else {
+            return false;
+        };
+        match &slot.state {
+            State::First(at) | State::Check(at) | State::Retry(at) => now >= *at,
+            State::Fence(wake) => wake.signaled.get(),
+        }
+    }
+}
+
+struct Rendering {
     frame: Frame,
     feedback: Option<Vec<Feedback>>,
     state: State,
+}
+
+impl Rendering {
+    fn wait(&mut self, now: Instant, refresh: Duration) -> io::Result<()> {
+        // A binary semaphore can signal just before the authoritative
+        // fence. Do not re-arm an already readable semaphore in a loop.
+        let first = matches!(self.state, State::First(_));
+        self.state = State::Check(recheck(now, self.frame.timings.submitted, refresh));
+        if first && let Some(fd) = self.frame.sync_file() {
+            self.state = State::Fence(Wake::new(fd)?);
+        }
+        Ok(())
+    }
 }
 
 enum State {
@@ -64,7 +106,6 @@ enum State {
     Fence(Wake),
     // No second GPU submission if KMS temporarily declines the ready image.
     Retry(Instant),
-    Flip,
 }
 
 // Waiting a full refresh after submission already misses the next flip. Give
@@ -119,35 +160,66 @@ impl Queue {
     /// The session races the earliest deadline across all heads against
     /// `poll_ready`, input and protocol traffic. Never wake on a blocked plan.
     pub fn deadline(&self) -> Option<Instant> {
-        match self.current.as_ref().map(|slot| &slot.state) {
+        match &self.current {
             None => self.next.map(|(_, deadline)| deadline),
-            Some(State::First(at) | State::Check(at) | State::Retry(at)) => Some(*at),
-            Some(State::Fence(_) | State::Flip) => None,
+            Some(Submission::Rendering(slot)) => match &slot.state {
+                State::First(at) | State::Check(at) | State::Retry(at) => Some(*at),
+                State::Fence(_) => None,
+            },
+            Some(Submission::Composed(..) | Submission::Direct(..)) => None,
         }
     }
 
     pub fn poll_ready(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        match self.current.as_ref().map(|slot| &slot.state) {
-            Some(State::Fence(wake)) => wake.poll_ready(cx),
-            _ => Poll::Pending,
+        if let Some(Submission::Rendering(slot)) = &self.current
+            && let State::Fence(wake) = &slot.state
+        {
+            return wake.poll_ready(cx);
         }
+        Poll::Pending
     }
 
-    /// Bind feedback for precisely the content used by this frame. Include
-    /// SHM/CPU copies too; `Frame::commits` describes only imported textures.
-    pub fn submit(&mut self, frame: Frame, feedback: Vec<Feedback>) -> io::Result<()> {
-        if self.current.is_some() || self.next != Some((frame.target, frame.deadline)) {
+    fn check_plan(&self, target: Target, deadline: Instant) -> io::Result<()> {
+        // Only schedule can install a plan for this incarnation, and
+        // disconnect clears it before any further submission.
+        if self.current.is_some() || self.next != Some((target, deadline)) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "unexpected frame",
             ));
         }
+        Ok(())
+    }
+
+    /// Try the primary plane before rendering. A refusal leaves the same
+    /// plan and feedback available for composition. The display owns the
+    /// scanout read until replacement, independently of flip feedback.
+    pub fn try_direct(
+        &mut self,
+        target: Target,
+        deadline: Instant,
+        feedback: &mut Vec<Feedback>,
+        submit: impl FnOnce() -> io::Result<bool>,
+    ) -> io::Result<bool> {
+        self.check_plan(target, deadline)?;
+        if !submit()? {
+            return Ok(false);
+        }
         self.next = None;
-        self.current = Some(Submission {
+        self.current = Some(Submission::Direct(target, std::mem::take(feedback)));
+        Ok(true)
+    }
+
+    /// Bind feedback for precisely the content used by this frame. Include
+    /// SHM/CPU copies too; `Frame::commits` describes only imported textures.
+    pub fn submit(&mut self, frame: Frame, feedback: Vec<Feedback>) -> io::Result<()> {
+        self.check_plan(frame.target, frame.deadline)?;
+        self.next = None;
+        self.current = Some(Submission::Rendering(Rendering {
             state: State::First(frame.timings.submitted),
             frame,
             feedback: Some(feedback),
-        });
+        }));
         Ok(())
     }
 
@@ -160,68 +232,65 @@ impl Queue {
         now: Instant,
         present: impl FnOnce(&Frame) -> io::Result<bool>,
     ) -> io::Result<Option<Target>> {
-        let Some(slot) = self.current.as_ref() else {
+        // Taking the slot makes every terminal error discard exactly once.
+        let Some(Submission::Rendering(mut slot)) =
+            self.current.take_if(|slot| slot.dispatchable(now))
+        else {
             return Ok(None);
         };
-        match &slot.state {
-            State::First(at) | State::Check(at) | State::Retry(at) if now < *at => return Ok(None),
-            State::Fence(wake) if !wake.signaled.get() => return Ok(None),
-            State::Flip => return Ok(None),
-            _ => (),
-        }
-        // Taking the slot makes every terminal error discard exactly once.
-        let mut slot = self.current.take().unwrap();
         if !matches!(slot.state, State::Retry(_))
             && !slot.frame.is_ready().map_err(io::Error::other)?
         {
-            // A binary semaphore can signal just before the authoritative
-            // fence. Do not re-arm an already readable semaphore in a loop.
-            let wake = if matches!(slot.state, State::First(_)) {
-                slot.frame.sync_file().map(Wake::new).transpose()
-            } else {
-                Ok(None)
-            };
-            slot.state = State::Check(recheck(now, slot.frame.timings.submitted, self.refresh));
             // Even an FD registration error must leave a retirement deadline.
-            self.current = Some(slot);
-            if let Some(wake) = wake? {
-                self.current.as_mut().unwrap().state = State::Fence(wake);
-            }
+            let result = slot.wait(now, self.refresh);
+            self.current = Some(Submission::Rendering(slot));
+            result?;
             return Ok(None);
         }
-        if slot.feedback.is_none() {
+        let Some(feedback) = slot.feedback else {
             return Ok(None);
-        }
-        let accepted = present(&slot.frame)?;
-        slot.state = if accepted {
-            State::Flip
-        } else {
-            State::Retry(now + self.refresh)
         };
-        let target = accepted.then_some(slot.frame.target);
-        self.current = Some(slot);
-        Ok(target)
+        if !present(&slot.frame)? {
+            slot.feedback = Some(feedback);
+            slot.state = State::Retry(now + self.refresh);
+            self.current = Some(Submission::Rendering(slot));
+            return Ok(None);
+        }
+        let target = slot.frame.target;
+        self.current = Some(Submission::Composed(slot.frame, feedback));
+        Ok(Some(target))
     }
 
     pub fn submitted_frame(&self) -> Option<&Frame> {
-        let slot = self.current.as_ref()?;
-        matches!(slot.state, State::Flip).then_some(&slot.frame)
+        match self.current.as_ref()? {
+            Submission::Composed(frame, _) => Some(frame),
+            _ => None,
+        }
     }
 
     pub fn submitted(&self) -> Option<Target> {
-        self.submitted_frame().map(|frame| frame.target)
+        let slot = self.current.as_ref()?;
+        match slot {
+            Submission::Rendering(_) => None,
+            _ => Some(slot.target()),
+        }
     }
 
     /// GPU completion, frame callbacks and successful atomic submission are
     /// not evidence of presentation. Only an exact flip supplies that evidence.
-    pub fn flipped(&mut self, target: Target, head: &Output, stamp: Stamp) -> bool {
-        if self.submitted() != Some(target) {
-            return false;
+    pub fn flipped(&mut self, target: Target, head: &Output, mut stamp: Stamp) -> bool {
+        let (feedback, direct) = match &mut self.current {
+            Some(Submission::Direct(id, feedback)) if *id == target => (feedback, true),
+            Some(Submission::Composed(frame, feedback)) if frame.target == target => {
+                (feedback, false)
+            }
+            _ => return false,
+        };
+        stamp.flags.set(Kind::ZeroCopy, direct);
+        for token in feedback.drain(..) {
+            token.presented(head, stamp, self.refresh);
         }
-        let slot = self.current.take().unwrap();
-        for feedback in slot.feedback.unwrap() {
-            feedback.presented(head, stamp, self.refresh);
-        }
+        self.current = None;
         true
     }
 
@@ -235,14 +304,15 @@ impl Queue {
         let Some(slot) = &mut self.current else {
             return false;
         };
-        if slot.frame.target != target || slot.feedback.is_none() {
+        if slot.target() != target {
             return false;
         }
-        if matches!(slot.state, State::Flip | State::Retry(_)) {
-            self.current = None;
-        } else {
-            slot.feedback = None;
+        if let Submission::Rendering(slot) = slot
+            && !matches!(slot.state, State::Retry(_))
+        {
+            return slot.feedback.take().is_some();
         }
+        self.current = None;
         true
     }
 
@@ -251,7 +321,7 @@ impl Queue {
         self.connected = false;
         self.next = None;
         if let Some(slot) = &self.current {
-            self.failed(slot.frame.target);
+            self.failed(slot.target());
         }
     }
 

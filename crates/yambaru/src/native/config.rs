@@ -446,6 +446,9 @@ struct Output {
     mode: Mode,
     vrr: Option<VrrPolicy>,
 
+    #[serde(default)]
+    direct_scanout: bool,
+
     white_nits: Option<u16>,
     temperature_kelvin: Option<u16>,
     scale: Option<f64>,
@@ -489,6 +492,9 @@ impl Output {
             VrrPolicy::Fullscreen if desktop => VrrMode::Fullscreen,
             VrrPolicy::Fullscreen => return Err(invalid("fullscreen VRR requires --desktop")),
         };
+        if self.direct_scanout && !desktop {
+            return Err(invalid("direct_scanout requires --desktop"));
+        }
         let rotation = match self.rotation {
             None => default.rotation,
             Some(_) if !desktop => return Err(invalid("output rotation requires --desktop")),
@@ -528,6 +534,7 @@ impl Output {
         Ok(OutputConfig {
             mode,
             vrr,
+            direct_scanout: self.direct_scanout,
             timing,
             rotation,
             white_nits,
@@ -1086,7 +1093,8 @@ fn resolve(file: File, policy: Policy, stage: &mut &'static str) -> io::Result<P
         config.touchscreens.insert(name, output);
     }
     config.validate().map_err(invalid)?;
-    *stage = "check output names, mode, vrr, scale, white_nits and temperature_kelvin";
+    *stage =
+        "check output names, mode, vrr, direct_scanout, scale, white_nits and temperature_kelvin";
     let mut outputs = BTreeMap::new();
     for (connector, output) in file.outputs {
         exact_connector(&connector)?;
@@ -1492,6 +1500,58 @@ mod tests {
             hangup(&signal, &path, Policy::Native, &mut active).await;
             assert!(!active.pads.default.drag);
             assert!(active.window.is_none());
+        });
+        mask.thread_set_mask().unwrap();
+    }
+
+    #[test]
+    fn direct_scanout_requires_desktop_only_when_enabled() {
+        let error = parse(
+            b"version=1\noutputs.DP-1.direct_scanout=true",
+            Policy::Native,
+        )
+        .err()
+        .unwrap();
+        assert!(error.to_string().contains("requires --desktop"), "{error}");
+        let native = parse(
+            b"version=1\noutputs.DP-1.direct_scanout=false",
+            Policy::Native,
+        )
+        .unwrap();
+        assert!(!native.graphics.outputs["DP-1"].direct_scanout);
+    }
+
+    #[test]
+    fn direct_scanout_reloads_per_connector_or_keeps_the_entire_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("outputs.toml");
+        let mask = SigSet::thread_get_mask().unwrap();
+        let source = Source::new(path.clone(), true).unwrap();
+        Driver::Polling.runtime().unwrap().block_on(async {
+            std::fs::write(
+                &path,
+                "version=1\noutputs.DP-1.direct_scanout=true\noutputs.DP-2={}\ntouchpad.tap=false",
+            )
+            .unwrap();
+            let mut active = source.load().await.unwrap();
+            let signal = PollFd::new(source.signal).unwrap();
+            let original = &active.graphics.outputs;
+            assert!(original["DP-1"].direct_scanout);
+            assert!(!original["DP-2"].direct_scanout);
+            let replacement = "version=1\noutputs.DP-1={}\ntouchpad.tap=true\n[outputs.DP-2]";
+            for invalid in ["direct_scanout='true'", "direct_scanout=true\nwhite_nits=0"] {
+                std::fs::write(&path, format!("{replacement}\n{invalid}")).unwrap();
+                hangup(&signal, &path, Policy::DesktopReload, &mut active).await;
+                assert!(active.graphics.outputs["DP-1"].direct_scanout);
+                assert!(!active.graphics.outputs["DP-2"].direct_scanout);
+                assert!(!active.pads.default.tap);
+            }
+
+            std::fs::write(&path, format!("{replacement}\ndirect_scanout=true")).unwrap();
+            hangup(&signal, &path, Policy::DesktopReload, &mut active).await;
+            assert!(!active.graphics.outputs["DP-1"].direct_scanout);
+            assert!(active.graphics.outputs["DP-2"].direct_scanout);
+            assert!(active.pads.default.tap);
         });
         mask.thread_set_mask().unwrap();
     }

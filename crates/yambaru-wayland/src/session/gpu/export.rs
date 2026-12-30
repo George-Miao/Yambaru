@@ -2,11 +2,11 @@
 //! snapshot, callback watermarks and presentation requests are never consumed.
 
 use std::io;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use yambaru_render::{Error, Frame, Target, lease};
 
-use super::{ExportPermit, Pipeline, Queue, Session, State};
+use super::{ExportPermit, Head, Pipeline, Queue, Session, State};
 
 /// Top-down opaque SDR pixels. The caller owns file encoding and delivery.
 pub struct Export {
@@ -43,21 +43,45 @@ pub(super) enum Capture {
 pub(super) struct Job {
     source: usize,
     pub(super) queue: Queue,
-    retry: Option<Instant>,
+    retry: Option<Retry>,
+}
+
+enum Retry {
+    Slot(Instant),
+    Display,
+}
+
+impl Head {
+    pub(super) fn primary_in_use(&self) -> bool {
+        self.workspace
+            .as_ref()
+            .is_some_and(|scene| scene.primary_in_use())
+    }
 }
 
 impl Job {
     pub(super) fn deadline(&self) -> Option<Instant> {
-        self.retry.or_else(|| self.queue.deadline())
+        match self.retry {
+            Some(Retry::Slot(at)) => Some(at),
+            Some(Retry::Display) => None,
+            None => self.queue.deadline(),
+        }
     }
 
     pub(super) fn dispatch(
         &mut self,
-        refresh: std::time::Duration,
+        refresh: Duration,
+        primary_in_use: bool,
         render: impl FnOnce(Target, Instant) -> Result<Frame, Error>,
     ) -> io::Result<Option<&Frame>> {
+        if primary_in_use {
+            // The display flip wakes both local stills and exports. This is not
+            // renderer contention: never reserve a slot on another output.
+            self.retry = Some(Retry::Display);
+            return Ok(None);
+        }
         let now = Instant::now();
-        if self.retry.is_some_and(|at| now < at) {
+        if matches!(self.retry, Some(Retry::Slot(at)) if now < at) {
             return Ok(None);
         }
         if let Some((target, deadline)) = self.queue.due(now) {
@@ -65,7 +89,7 @@ impl Job {
             let frame = match render(target, deadline) {
                 Ok(frame) => frame,
                 Err(Error::Busy) => {
-                    self.retry = Some(now + refresh);
+                    self.retry = Some(Retry::Slot(now + refresh));
                     return Ok(None);
                 }
                 Err(error) => return Err(io::Error::other(error)),
@@ -83,7 +107,7 @@ fn revoked() -> io::Error {
 
 impl Capture {
     pub(super) fn waiting_for_slot(&self) -> bool {
-        matches!(self, Self::Pending(job, _) if job.retry.is_some())
+        matches!(self, Self::Pending(job, _) if matches!(job.retry, Some(Retry::Slot(_))))
     }
 
     pub fn queue(&self) -> Option<&Queue> {
@@ -96,6 +120,13 @@ impl Capture {
     pub fn deadline(&self) -> Option<Instant> {
         match self {
             Self::Pending(job, _) => job.deadline(),
+            _ => None,
+        }
+    }
+
+    pub(super) fn pending_source(&self) -> Option<usize> {
+        match self {
+            Self::Pending(job, _) => Some(job.source),
             _ => None,
         }
     }
@@ -196,7 +227,7 @@ impl Pipeline {
             return Ok(());
         };
         let result = job
-            .dispatch(head.refresh, |target, deadline| {
+            .dispatch(head.refresh, head.primary_in_use(), |target, deadline| {
                 let (frame, sources) =
                     head.capture(state, target, deadline, &self.cursor, clock)?;
                 permit.record(sources);

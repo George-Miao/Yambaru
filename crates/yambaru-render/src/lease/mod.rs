@@ -3,6 +3,7 @@
 //! their own reads, independently of the client and presentation feedback.
 
 mod fence;
+mod ordered;
 mod scanout;
 
 use std::cell::Cell;
@@ -51,10 +52,13 @@ pub struct Lease {
 #[derive(Clone, Debug)]
 pub struct Read(Rc<Shared>);
 
+type Release = Box<dyn FnOnce(Commit, io::Result<()>)>;
+
 struct Shared {
     commit: Commit,
     dmabuf: Option<OwnedFd>,
-    release: Option<Box<dyn FnOnce(Commit)>>,
+    abandoned: Cell<bool>,
+    release: Option<Release>,
 }
 
 impl fmt::Debug for Shared {
@@ -69,7 +73,12 @@ impl fmt::Debug for Shared {
 impl Drop for Shared {
     fn drop(&mut self) {
         if let Some(release) = self.release.take() {
-            release(self.commit);
+            let result = if self.abandoned.get() {
+                Err(io::ErrorKind::ConnectionAborted.into())
+            } else {
+                Ok(())
+            };
+            release(self.commit, result);
         }
     }
 }
@@ -78,7 +87,7 @@ impl Lease {
     /// SHM or compositor-owned pixels without a pending writer. Release the
     /// read after copying, not after presenting the detached texture.
     pub fn ready(commit: Commit, report: impl FnOnce(Commit, io::Result<()>) + 'static) -> Self {
-        Self::new(commit, None, Acquire::Ready, move |id| report(id, Ok(())))
+        Self::new(commit, None, Acquire::Ready, report)
     }
 
     /// Defer a CPU copy until a trusted producer's descriptor is readable.
@@ -88,9 +97,7 @@ impl Lease {
         readable: OwnedFd,
         report: impl FnOnce(Commit, io::Result<()>) + 'static,
     ) -> Self {
-        Self::new(commit, None, Acquire::Readable(readable), move |id| {
-            report(id, Ok(()))
-        })
+        Self::new(commit, None, Acquire::Readable(readable), report)
     }
 
     /// Snapshot the DMA-BUF reservation's writer fences at commit. The client
@@ -101,9 +108,7 @@ impl Lease {
         report: impl FnOnce(Commit, io::Result<()>) + 'static,
     ) -> io::Result<Self> {
         let acquire = Acquire::implicit(dmabuf.as_fd())?;
-        Ok(Self::new(commit, Some(dmabuf), acquire, move |id| {
-            report(id, Ok(()))
-        }))
+        Ok(Self::new(commit, Some(dmabuf), acquire, report))
     }
 
     /// Latch a validated acquire fence without requiring a DRM device. Report
@@ -115,14 +120,13 @@ impl Lease {
         acquire: SyncFile,
         report: impl FnOnce(Commit, io::Result<()>) + 'static,
     ) -> Self {
-        Self::new(commit, Some(dmabuf), acquire.0, move |id| {
-            report(id, Ok(()))
-        })
+        Self::new(commit, Some(dmabuf), acquire.0, report)
     }
 
     /// Latch both points of a linux-drm-syncobj commit. Use the same imported
-    /// timeline for points on one protocol object. Even an unused superseded
-    /// commit signals its release point, without waiting for the producer.
+    /// timeline for all aliases of one protocol object. An unused superseded
+    /// commit need not wait for the producer, but cannot signal through a
+    /// lower release point still held by another consumer.
     /// The callback receives the result of signaling, not presentation status.
     pub fn timeline(
         commit: Commit,
@@ -132,9 +136,13 @@ impl Lease {
         report: impl FnOnce(Commit, io::Result<()>) + 'static,
     ) -> io::Result<Self> {
         let acquire = Acquire::timeline(acquire, &release)?;
-        Ok(Self::new(commit, Some(dmabuf), acquire, move |id| {
-            report(id, release.signal())
-        }))
+        release.register()?;
+        Ok(Self::new(
+            commit,
+            Some(dmabuf),
+            acquire,
+            move |id, result| release.retire(id, result, report),
+        ))
     }
 
     /// Latch an explicit sync_file and return a signaled release sync_file on
@@ -148,16 +156,19 @@ impl Lease {
         report: impl FnOnce(Commit, io::Result<OwnedFd>) + 'static,
     ) -> io::Result<Self> {
         let acquire = Acquire::sync_file(acquire)?;
-        Ok(Self::new(commit, Some(dmabuf), acquire, move |id| {
-            report(id, fence::release_file(device))
-        }))
+        Ok(Self::new(
+            commit,
+            Some(dmabuf),
+            acquire,
+            move |id, result| report(id, result.and_then(|()| fence::release_file(device))),
+        ))
     }
 
     fn new(
         commit: Commit,
         dmabuf: Option<OwnedFd>,
         acquire: Acquire,
-        release: impl FnOnce(Commit) + 'static,
+        release: impl FnOnce(Commit, io::Result<()>) + 'static,
     ) -> Self {
         Self {
             ready: Cell::new(matches!(acquire, Acquire::Ready)),
@@ -165,6 +176,7 @@ impl Lease {
             shared: Rc::new(Shared {
                 commit,
                 dmabuf,
+                abandoned: Cell::new(false),
                 release: Some(Box::new(release)),
             }),
         }
@@ -176,6 +188,9 @@ impl Lease {
     pub fn read(&self, current: Commit) -> io::Result<Read> {
         if current != self.shared.commit {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "stale commit"));
+        }
+        if self.shared.abandoned.get() {
+            return Err(io::ErrorKind::ConnectionAborted.into());
         }
         if !self.ready.get() {
             self.acquire.check()?;
@@ -196,6 +211,13 @@ impl Lease {
 }
 
 impl Read {
+    /// Terminal shutdown without proof that the device stopped reading.
+    /// Forbid new reads and report failure when the last owner goes away.
+    /// Never signal a release point or export a fence in that case.
+    pub fn abandon(self) {
+        self.0.abandoned.set(true);
+    }
+
     pub fn commit(&self) -> Commit {
         self.0.commit
     }

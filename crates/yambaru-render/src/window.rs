@@ -60,7 +60,10 @@ impl Window {
         }
     }
 
-    pub(crate) fn direct(self) -> bool {
+    /// Whether drawing the individual surfaces produces the same pixels
+    /// without an intermediate window pass. This does not check scanout
+    /// geometry, source color, the cursor or other scene content.
+    pub fn direct(self) -> bool {
         let s = self.style;
         self.animation.is_none()
             && self.bounds == self.clip

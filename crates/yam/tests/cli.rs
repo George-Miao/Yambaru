@@ -12,9 +12,10 @@ use futures_channel::oneshot;
 use serde_json::Value;
 use yambaru_ipc::desktop::{self, Key, Layout, Placement, State, Tab, View, Workspace};
 use yambaru_ipc::native::{
-    Acceleration, Backend, Encoding, Format, Gesture, GestureKind, GestureRoute, GestureState,
-    GrabOwner, Keyboard, LayoutMemory, Mouse, Output, Pad, Report, ResolutionSource, Seat, Setting,
-    Signal, SignalFailure, SignalPolicy, Switches, TimingFallback, Vrr, VrrPolicy, VrrReason,
+    Acceleration, Backend, DirectReason, DirectScanout, Encoding, Format, Gesture, GestureKind,
+    GestureRoute, GestureState, GrabOwner, Keyboard, LayoutMemory, Mouse, Output, Pad, Report,
+    ResolutionSource, Seat, Setting, Signal, SignalFailure, SignalPolicy, Switches, TimingFallback,
+    Vrr, VrrPolicy, VrrReason,
 };
 use yambaru_ipc::{Server, Stats};
 
@@ -276,6 +277,11 @@ fn snapshot_exposes_the_current_native_sample_at_the_top_level() {
                 pending: false,
                 inactive_reason: Some(VrrReason::Verification),
             }),
+            direct_scanout: Some(DirectScanout {
+                requested: true,
+                active: false,
+                reason: Some(DirectReason::NoBuffer),
+            }),
             scale: 1.0,
             signal: Signal {
                 requested: SignalPolicy::Hdr,
@@ -391,6 +397,10 @@ fn snapshot_exposes_the_current_native_sample_at_the_top_level() {
     assert_eq!(outputs[0]["temperature_kelvin"], 3200);
     assert_eq!(outputs[0]["vrr"]["requested"], "always");
     assert_eq!(outputs[0]["vrr"]["inactive_reason"], "verification");
+    assert_eq!(
+        outputs[0]["direct_scanout"],
+        serde_json::json!({"requested": true, "active": false, "reason": "no-buffer"})
+    );
     assert!(outputs[0].get("workspace").is_none());
     assert_eq!(
         outputs[0]["signal"],

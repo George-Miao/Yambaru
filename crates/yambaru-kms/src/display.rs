@@ -2,6 +2,7 @@ use std::ffi::OsStr;
 use std::io;
 use std::os::fd::OwnedFd;
 use std::path::Path;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::{Context, Poll};
 use std::time::Instant;
@@ -11,7 +12,7 @@ use libseat::SeatEvent;
 use udev::{EventType, MonitorBuilder, MonitorSocket};
 
 use crate::heads::Heads;
-use crate::scanout::{PresentError, Scanout, denied};
+use crate::scanout::{DirectFailure, DirectSource, PresentError, Retired, Scanout, denied};
 use crate::seat::{Devices, Seat};
 use crate::timing::Preferences;
 use crate::{
@@ -190,6 +191,7 @@ impl Hotplug {
 pub struct Display {
     // Drop scanout and its seat device before closing the seat.
     heads: Option<Heads>,
+    retired: Rc<Retired>,
     monitor: PollFd<MonitorSocket>,
     hotplug: Hotplug,
     seat: Seat,
@@ -208,6 +210,7 @@ impl Display {
         let monitor = MonitorBuilder::new()?.match_subsystem("drm")?.listen()?;
         Ok(Self {
             heads: None,
+            retired: Rc::default(),
             monitor: PollFd::new(monitor)?,
             hotplug: Hotplug::default(),
             seat,
@@ -359,7 +362,7 @@ impl Display {
                     Ok(()) => {}
                     Err(e) if heads.card.lost(&e) => self.remove(&mut events),
                     Err(e) if denied(&e) => {
-                        self.seat.revoke();
+                        self.revoke();
                         self.remove(&mut events);
                         return Ok(events);
                     }
@@ -383,7 +386,7 @@ impl Display {
         {
             if !heads.card.lost(&e) {
                 if denied(&e) {
-                    self.seat.revoke();
+                    self.revoke();
                     self.remove(&mut events);
                     return Ok(events);
                 }
@@ -400,10 +403,18 @@ impl Display {
             &self.seat.devices,
             self.driver.as_deref(),
             self.primary.as_ref(),
+            &self.retired,
             timings,
             events,
         )?;
         Ok(())
+    }
+
+    fn revoke(&mut self) {
+        if let Some(heads) = &self.heads {
+            heads.card.revoke();
+        }
+        self.seat.revoke();
     }
 
     fn remove(&mut self, events: &mut Vec<Event>) {
@@ -443,7 +454,7 @@ impl Display {
             && denied(error)
             && !heads.card.lost(error)
         {
-            self.seat.revoke();
+            self.revoke();
         }
         result
     }
@@ -530,6 +541,44 @@ impl Display {
         self.head_mut(id)?.reject_hdr()
     }
 
+    /// Whether the last latched primary is a client buffer. Submission
+    /// alone does not change this, nor does discarding presentation feedback.
+    pub fn direct(&self, id: OutputId) -> io::Result<bool> {
+        self.heads
+            .as_ref()
+            .and_then(|heads| heads.active.iter().find(|head| head.id() == id))
+            .map(Scanout::direct)
+            .ok_or(io::ErrorKind::NotFound.into())
+    }
+
+    /// Try an acquired, validated LINEAR XRGB8888 DMA-BUF at offset zero.
+    /// The caller must guarantee full-output equivalence to composition.
+    /// Ownership of the read follows actual scanout, not frame feedback.
+    ///
+    /// An inner error declines the attempt without consuming the frame;
+    /// retry with `present` on the same generation. As for `present`, an
+    /// unavailable seat or busy head cannot accept either path.
+    pub fn present_direct(
+        &mut self,
+        id: OutputId,
+        frame: u64,
+        source: impl DirectSource,
+        size: [u32; 2],
+        stride: u32,
+    ) -> io::Result<Result<(), DirectFailure>> {
+        let heads = self.heads.as_mut().ok_or(io::ErrorKind::NotFound)?;
+        if !self.seat.active() || self.hotplug.more {
+            return Ok(Err(DirectFailure::Unavailable));
+        }
+        match heads.present_direct(id, frame, source, size, stride) {
+            Err(error) if denied(&error) => {
+                self.revoke();
+                Ok(Err(DirectFailure::Unavailable))
+            }
+            other => other,
+        }
+    }
+
     /// Render the idle buffer (pixels, width, height, byte stride) for the
     /// current encoding. The staged frame may veto an earlier VRR request.
     /// A busy or retiring output returns false without invoking `draw`.
@@ -550,7 +599,7 @@ impl Display {
             Ok(accepted) => Ok(accepted),
             Err(PresentError::Retired) => Ok(false),
             Err(PresentError::Denied) => {
-                self.seat.revoke();
+                self.revoke();
                 Ok(false)
             }
             Err(PresentError::Device(e) | PresentError::Draw(e) | PresentError::Rejected(_, e)) => {

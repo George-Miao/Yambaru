@@ -5,7 +5,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::io;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
-use std::rc::Rc;
+use std::rc::{self, Rc};
 
 use smithay::wayland::compositor::{BufferAssignment, SurfaceData, with_states};
 use wayland_protocols::wp::linux_drm_syncobj::v1::server::wp_linux_drm_syncobj_manager_v1::{
@@ -32,9 +32,31 @@ pub(super) struct Timelines {
     device: Option<Rc<OwnedFd>>,
     global: Option<GlobalId>,
     objects: HashMap<ObjectId, Rc<Imported>>,
+    imports: Vec<rc::Weak<Imported>>,
 }
 
 impl Timelines {
+    // Keep duplicate imports in the same release order, including after
+    // wl_resource destruction while scanout still holds an earlier point.
+    fn import(&mut self, fd: OwnedFd) -> Option<Rc<Imported>> {
+        let device = self.device.as_ref()?;
+        self.imports.retain(|entry| entry.strong_count() != 0);
+        if let Some(alias) = self
+            .imports
+            .iter()
+            .filter_map(rc::Weak::upgrade)
+            .find(|entry| same_file(&entry.file, &fd))
+        {
+            return Some(alias);
+        }
+        let imported = Rc::new(Imported {
+            timeline: Timeline::import(device.clone(), fd.try_clone().ok()?).ok()?,
+            file: fd,
+        });
+        self.imports.push(Rc::downgrade(&imported));
+        Some(imported)
+    }
+
     pub fn set_device(&mut self, display: &DisplayHandle, device: Option<Rc<OwnedFd>>) {
         self.install(
             display,
@@ -59,13 +81,13 @@ struct Imported {
     file: OwnedFd,
 }
 
-struct Fence {
+pub(super) struct Fence {
     imported: Rc<Imported>,
     value: u64,
 }
 
 impl Fence {
-    fn point(&self) -> Point {
+    pub(super) fn point(&self) -> Point {
         self.imported.timeline.point(self.value)
     }
 
@@ -171,18 +193,8 @@ impl Dispatch<Manager, ()> for State {
             manager::Request::ImportTimeline { id, fd } => {
                 let timeline = init.init(id, ());
                 let timelines = &mut state.buffers.gpu_mut().timelines;
-                let imported = timelines
-                    .device
-                    .as_ref()
-                    .and_then(|device| Timeline::import(device.clone(), fd.try_clone().ok()?).ok());
-                if let Some(imported) = imported {
-                    timelines.objects.insert(
-                        timeline.id(),
-                        Rc::new(Imported {
-                            timeline: imported,
-                            file: fd,
-                        }),
-                    );
+                if let Some(imported) = timelines.import(fd) {
+                    timelines.objects.insert(timeline.id(), imported);
                 } else {
                     manager.post_error(manager::Error::InvalidTimeline, "invalid DRM syncobj");
                 }
@@ -272,7 +284,7 @@ impl Dispatch<Sync, Weak<WlSurface>> for State {
 
 pub(super) struct Points {
     pub acquire: Point,
-    pub release: Point,
+    pub release: Fence,
     pub extension: Sync,
 }
 
@@ -303,7 +315,7 @@ pub(super) fn take(
         (Some(BufferAssignment::NewBuffer(_)), Some(acquire), Some(release)) => {
             return Ok(Some(Points {
                 acquire: acquire.point(),
-                release: release.point(),
+                release,
                 extension: pending.extension.clone(),
             }));
         }

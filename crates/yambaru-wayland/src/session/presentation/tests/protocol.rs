@@ -24,6 +24,7 @@ struct Client {
     compositor: Option<wl_compositor::WlCompositor>,
     version: u32,
     presentation: Option<wp_presentation::WpPresentation>,
+    flags: Option<wp_presentation_feedback::Kind>,
     events: Vec<Event>,
 }
 
@@ -88,8 +89,9 @@ impl Dispatch<wp_presentation_feedback::WpPresentationFeedback, u32> for Client 
                 refresh,
                 seq_hi,
                 seq_lo,
-                ..
+                flags,
             } => {
+                state.flags = Some(flags.into_result().expect("known presentation flags"));
                 state.events.push(Event::Presented(
                     *key,
                     (u64::from(tv_sec_hi) << 32) | u64::from(tv_sec_lo),
@@ -187,6 +189,10 @@ impl Peer {
                 .take()
                 .unwrap()
         })
+    }
+
+    pub fn flags(&self) -> wp_presentation_feedback::Kind {
+        self.client.flags.expect("no presentation yet")
     }
 
     pub fn pace(&self) {

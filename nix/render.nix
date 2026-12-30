@@ -63,6 +63,10 @@ let
     ${validation}
     validated ${tests}/yambaru_wayland session::buffer::tests:: --include-ignored
     grep -Fq 'explicit_points_cross_independent_drm_handles' results
+    grep -Fq 'abandoned_planes_never_signal_a_listener_buffer_or_timeline' results
+    grep -Fq 'newer_release_never_signals_through_a_held_or_abandoned_plane' results
+    grep -Fq 'plane_retains_the_original_dma_layout_and_release_independently_of_the_texture' results
+    grep -Fq 'recommit_during_copy_reuses_the_texture_but_not_the_plane' results
     validated ${tests}/wire --ignored --exact presentation
     grep -Fq 'guest LINEAR DMA-BUF: delayed producer, released twice across two uses' results
     grep -Fq 'guest sync_file: independent acquire and release verified' results
@@ -123,6 +127,7 @@ in
           session::gpu::tests::layer::fullscreen_refresh_rechecks_occlusion_clipping_and_stale_overlays \
           session::gpu::tests::layer::a_departed_pin_cannot_reveal_fullscreen_before_the_replacement_flips \
           session::gpu::tests::cast::a_preapproval_flip_cannot_start_the_stream_or_revoke_the_waiting_grant \
+          session::presentation::tests::primary::refusal_composes_the_same_plan_without_zero_copy_feedback \
           session::gpu::tests::layer::fullscreen_restores_the_latest_panel_only_on_a_confirmed_flip \
           session::gpu::tests::layer::failed_panel_upload_keeps_its_origin_but_publishes_a_synchronized_grandchild \
           session::gpu::tests::export::export_uses_a_fresh_permitted_scene_and_does_not_publish_a_flip \

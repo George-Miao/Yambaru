@@ -80,9 +80,10 @@ impl Head {
         deadline: Instant,
         cursor: &Texture,
         clock: Option<f32>,
+        primary: Option<super::primary::Primary<'_>>,
     ) -> Result<(), Error> {
         if self.workspace.is_some() {
-            return self.compose_workspace(state, target, deadline, cursor, clock);
+            return self.compose_workspace(state, target, deadline, cursor, clock, primary);
         }
         let start = Instant::now();
         let mut queued = std::mem::take(&mut state.head(self.id).queued);
