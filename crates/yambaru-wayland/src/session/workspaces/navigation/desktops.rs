@@ -1,4 +1,5 @@
 use yambaru_core::navigation::Action;
+use yambaru_core::{OutputId, Subscription, WorkspaceId};
 
 use super::{Shortcut, State};
 
@@ -20,6 +21,10 @@ impl State {
             || lab.reveal.is_some()
             || lab.follow.is_some()
         {
+            return;
+        }
+        if let Shortcut::ToggleWorkspaceSubscription(name) = action {
+            self.toggle_subscription(output, active, &name);
             return;
         }
         let list = desktop.list(output).expect("active keyboard output");
@@ -77,5 +82,31 @@ impl State {
             self.follow_workspace_move(placement);
             self.navigation_changed();
         }
+    }
+
+    fn toggle_subscription(&mut self, output: OutputId, workspace: WorkspaceId, name: &str) {
+        if self.layer_focused() || self.popup_grab.is_some() {
+            return;
+        }
+        let owner = self.focused_target();
+        let desktop = self.workspaces.as_mut().unwrap().scene.desktop_mut();
+        let change = if desktop
+            .subscriptions(workspace)
+            .any(|(tag, mode)| tag == name && mode == Subscription::Saved)
+        {
+            desktop.unsubscribe(workspace, name)
+        } else {
+            desktop.subscribe(workspace, name, Subscription::Saved)
+        };
+        if change.is_err() {
+            return;
+        }
+        // Removing the last saved subscription can retire the workspace
+        // itself. Only the successor's presentation can restore the seat.
+        let next = desktop.active(output).expect("active keyboard output");
+        if next != workspace || owner.is_none_or(|target| !desktop.is_member(target.placement)) {
+            self.schedule_workspace_focus(next, None);
+        }
+        self.navigation_changed();
     }
 }

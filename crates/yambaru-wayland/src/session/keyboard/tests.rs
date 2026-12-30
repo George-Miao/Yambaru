@@ -777,6 +777,53 @@ fn column_keys_are_physical_but_symbolic_aliases_follow_the_active_group() {
 }
 
 #[test]
+fn tag_shortcuts_keep_names_private_and_respect_desktop_grabs() {
+    let now = Instant::now();
+    for (action, title) in [
+        (
+            Action::ToggleWindowTag("private".into()),
+            "Toggle window tag",
+        ),
+        (
+            Action::ToggleWorkspaceSubscription("private".into()),
+            "Toggle workspace subscription",
+        ),
+    ] {
+        let config = profile(vec![super::shortcut(49, action.clone())]);
+        assert!(!format!("{config:?}").contains("private"));
+        assert_eq!(format!("{action:?}"), title);
+        let mut keys = keys(config);
+        let guide = keys.guide(0);
+        let row = (0..guide.len())
+            .map(|i| guide.row(i).unwrap())
+            .find(|row| row.keys == "Super+N")
+            .unwrap();
+        assert_eq!(row.title, title);
+        let mods = ModifiersState {
+            logo: true,
+            ..Default::default()
+        };
+        for (gate, down, up) in [
+            (Gate::Open(Scope::Plain), Route::Forward, Route::Forward),
+            (OPEN, Route::Forward, Route::Forward),
+            (Gate::InhibitedDesktop, Route::Forward, Route::Forward),
+            (Gate::BlockedDesktop, Route::Consume, Route::Consume),
+            (
+                Gate::Guarded(Scope::Desktop),
+                Route::Consume,
+                Route::Consume,
+            ),
+            (DESKTOP, Route::Fire(action), Route::Consume),
+        ] {
+            assert_eq!(keys.press(1, 49, gate, mods, None, now), down);
+            assert!(!keys.accepts(1, 49, true));
+            assert_eq!(keys.tick(DESKTOP, now + Duration::from_secs(1)), None);
+            assert_eq!(keys.release(1, 49, false, DESKTOP, now), up);
+        }
+    }
+}
+
+#[test]
 fn desktop_actions_only_fire_on_a_fresh_press_after_cooldown() {
     for action in [
         Action::ShortcutHelp,
@@ -802,6 +849,8 @@ fn desktop_actions_only_fire_on_a_fresh_press_after_cooldown() {
         Action::ToggleFloating,
         Action::ToggleAlwaysOnTop,
         Action::ToggleSticky,
+        Action::ToggleWindowTag("studio".into()),
+        Action::ToggleWorkspaceSubscription("studio".into()),
         Action::ToggleMaximized,
         Action::ToggleFullscreen,
         Action::ToggleSimulatedFullscreen,

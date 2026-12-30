@@ -285,6 +285,8 @@ let
           "toggle-floating"
           "toggle-always-on-top"
           "toggle-sticky"
+          "toggle-window-tag"
+          "toggle-workspace-subscription"
           "toggle-maximized"
           "toggle-fullscreen"
           "toggle-simulated-fullscreen"
@@ -316,7 +318,8 @@ let
       Use 1 to 96 UTF-8 bytes, with no control characters or surrounding whitespace.
     '';
     name = optional (types.strMatching "[a-zA-Z0-9._-]{1,64}") ''
-      Case-sensitive name required only for scratchpad and enter-mode.
+      Case-sensitive scratchpad, shortcut mode or workspace tag.
+      Tags use 1 to 64 ASCII letters, digits, dots, underscores or dashes.
       Bindings for the same scratchpad must use identical commands.
     '';
     command = optional argv "Argument vector required for spawn and scratchpad and forbidden otherwise.";
@@ -404,8 +407,13 @@ let
     assert lib.assertMsg (lib.elem b.action numberedActions == (b ? workspace))
       "Yambaru numbered workspace shortcuts require a workspace position; other actions do not accept one.";
     assert lib.assertMsg (
-      (b.action == "scratchpad" || b.action == "enter-mode") == (b ? name)
-    ) "Yambaru bindings must set name if and only if the action is scratchpad or enter-mode.";
+      lib.elem b.action [
+        "scratchpad"
+        "enter-mode"
+        "toggle-window-tag"
+        "toggle-workspace-subscription"
+      ] == (b ? name)
+    ) "Set name only for a scratchpad, shortcut mode or workspace tag, and always for these actions.";
     assert lib.assertMsg (
       b.action != "enter-mode" || modeName.check b.name
     ) "Yambaru mode names require 1 to 32 ASCII letters, digits, underscores or dashes.";
@@ -455,6 +463,8 @@ let
         "toggle-floating"
         "toggle-always-on-top"
         "toggle-sticky"
+        "toggle-window-tag"
+        "toggle-workspace-subscription"
         "toggle-maximized"
         "toggle-fullscreen"
         "toggle-simulated-fullscreen"

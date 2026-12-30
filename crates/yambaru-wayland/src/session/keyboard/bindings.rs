@@ -5,7 +5,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use smithay::input::keyboard::{ModifiersState, xkb};
-use yambaru_core::scene::valid_scratchpad_name;
+use yambaru_core::scene::valid_shortcut_name;
 
 use super::catalog::Catalog;
 use super::{
@@ -70,6 +70,8 @@ impl Action {
                 | Self::ToggleFloating
                 | Self::ToggleAlwaysOnTop
                 | Self::ToggleSticky
+                | Self::ToggleWindowTag(_)
+                | Self::ToggleWorkspaceSubscription(_)
                 | Self::ToggleMaximized
                 | Self::ToggleFullscreen
                 | Self::ToggleSimulatedFullscreen
@@ -114,7 +116,7 @@ fn validate_scratchpads<'a>(bindings: impl Iterator<Item = &'a Binding>) -> io::
         let Action::Scratchpad { name, command } = &binding.action else {
             continue;
         };
-        if !valid_scratchpad_name(name) {
+        if !valid_shortcut_name(name) {
             return Err(invalid(
                 "scratchpad names require 1-64 ASCII letters, digits, dots, hyphens or underscores",
             ));
@@ -456,6 +458,14 @@ impl Table<'_> {
             }
             if let Action::Spawn(argv) = &binding.action {
                 validate_command(argv)?;
+            }
+            if let Action::ToggleWindowTag(name) | Action::ToggleWorkspaceSubscription(name) =
+                &binding.action
+                && !valid_shortcut_name(name)
+            {
+                return Err(invalid(
+                    "tag names require 1-64 ASCII letters, digits, dots, hyphens or underscores",
+                ));
             }
             let modifiers = binding.modifiers;
             let switching = matches!(binding.action, Action::SwitchWindow(_));

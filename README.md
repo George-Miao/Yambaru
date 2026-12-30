@@ -472,6 +472,38 @@ extra_bindings = [
 
 Use a press, not release or repeat, for movement, grouping and sizing.
 
+### Window tags
+
+A tag lets a window appear on more than one workspace without moving its
+home. Add these shortcuts to a desktop profile to try it:
+
+```toml
+[[keyboard.extra_bindings]]
+code = 20
+modifiers = ["super", "ctrl"]
+action = "toggle-window-tag"
+name = "Project.A"
+
+[[keyboard.extra_bindings]]
+code = 20
+modifiers = ["super", "ctrl", "shift"]
+action = "toggle-workspace-subscription"
+name = "Project.A"
+```
+
+1. Focus a window and press **Super + Ctrl + T** to add the tag.
+2. Switch to another workspace. Press **Super + Ctrl + Shift + T** to
+   subscribe it to that tag. The subscription keeps an empty workspace
+   available until you remove it or end the session.
+3. Press the same shortcut again to unsubscribe. The window stays at
+   home and on any workspace that still matches another tag.
+
+Each window appears at most once per workspace. Removing its tag from
+any copy removes that tag everywhere. Use 1 to 64 ASCII letters, digits,
+dots, underscores or hyphens. Names are case-sensitive. Both actions run
+on press and have no default shortcut. Tags are visible in `yam desktop`
+and do not grant screen-sharing permission.
+
 ### Check desktop settings
 
 Before trying a login, check your chosen `desktop.toml` example from the
@@ -1352,7 +1384,7 @@ attention status. Only the controlling view of a window accepts input.
 - **Super + primary drag** moves a window. Drop it on another workspace's
   drop target to change its home.
 - **Shift + Super + primary drag** shares a window without changing its
-  home. Drop it on a tag the destination workspace subscribes to.
+  home. Drop it on a [tag the destination workspace subscribes to](#window-tags).
 - **Super + secondary drag** resizes from the nearest adjustable edge or
   divider. To resize a column, hold **Super** and double-click the secondary
   button within 12 logical pixels of a tile edge. The left or right edge

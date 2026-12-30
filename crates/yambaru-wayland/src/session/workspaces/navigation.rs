@@ -805,6 +805,26 @@ impl State {
         }
     }
 
+    fn toggle_window_tag(&mut self, name: &str) {
+        let Some(target) = self.shortcut_target() else {
+            return;
+        };
+        let Placement { window, workspace } = target.placement;
+        let desktop = self.workspaces.as_mut().unwrap().scene.desktop_mut();
+        let change = if desktop.tags(window).any(|tag| tag == name) {
+            desktop.unshare(window, name)
+        } else {
+            desktop.share(window, name)
+        };
+        if change.is_err() {
+            return;
+        }
+        if !desktop.is_member(target.placement) {
+            self.schedule_workspace_focus(workspace, None);
+        }
+        self.navigation_changed();
+    }
+
     fn toggle_simulated_fullscreen(&mut self) {
         let Some(target) = self.shortcut_target() else {
             return;
@@ -904,7 +924,9 @@ impl State {
             | Shortcut::IncreaseWindowHeight
             | Shortcut::ConsumeOrExpelLeft
             | Shortcut::ConsumeOrExpelRight) => self.arrange_column(action),
+            Shortcut::ToggleWindowTag(name) => self.toggle_window_tag(&name),
             action @ (Shortcut::FocusWorkspace(_)
+            | Shortcut::ToggleWorkspaceSubscription(_)
             | Shortcut::MoveToWorkspace(_)
             | Shortcut::MoveColumnToWorkspace(_)
             | Shortcut::MoveColumnToPreviousWorkspace

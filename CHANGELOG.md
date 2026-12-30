@@ -106,7 +106,8 @@ Changes are grouped by [delivery stage](docs/TODO.md) and use the same item IDs 
 
 ### Unreleased
 
-- **S05.1** Super+Page Up and Super+Page Down switch workspaces. If closing the focused window removes its workspace, the next eligible window gets keyboard focus only after it appears on screen. Matching tags share a window across workspaces without duplicating it or moving its home. `cargo xtask workspaces` exercises the same policy without taking a native seat.
+- **S05.1** [Window tags](README.md#window-tags) now have optional shortcuts. Tag the focused window and subscribe another workspace to the same name. Removing the subscription leaves the original window at home.
+  Super+Page Up and Super+Page Down switch workspaces. If closing the focused window removes its workspace, the next eligible window gets keyboard focus only after it appears on screen. Matching tags share a window across workspaces without duplicating it or moving its home. `cargo xtask workspaces` exercises the same policy without taking a native seat.
   Applications can finish processing a recent display announcement after unplug, even while the session is locked. Reconnecting the display creates a new output.
 - **S05.2** Only one placement controls client size and scale. Click a preview to take control without sending the click to the application. Transfers wait for an active grab to finish.
 - **S05.3** Super+Space switches between scrolling columns and master-stack. Each layout remembers its own ordering and sizes. Floating, maximizing and fullscreen preserve the layout to restore on return.

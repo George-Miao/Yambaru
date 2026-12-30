@@ -189,6 +189,8 @@ pub enum Action {
     ToggleFloating,
     ToggleAlwaysOnTop,
     ToggleSticky,
+    ToggleWindowTag(Arc<str>),
+    ToggleWorkspaceSubscription(Arc<str>),
     ToggleMaximized,
     ToggleFullscreen,
     ToggleSimulatedFullscreen,

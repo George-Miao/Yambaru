@@ -8,7 +8,7 @@ mod recent;
 use std::collections::BTreeMap;
 use std::fmt;
 
-pub use focus::{Neighbor, Reveal, ScratchChange, valid_scratchpad_name};
+pub use focus::{Neighbor, Reveal, ScratchChange, valid_shortcut_name};
 pub use recent::{Choice, Visit, WindowScope};
 
 use crate::control::{Change, ColorKey, Content, Control, GrabId, Lifetime, Target, View};

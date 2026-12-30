@@ -28,6 +28,7 @@ mod sizing;
 mod split;
 mod sticky;
 mod tabs;
+mod tags;
 mod vertical;
 
 const Q: u32 = 16;

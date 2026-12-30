@@ -18,7 +18,7 @@ pub enum Neighbor {
 }
 
 /// A stable shortcut key, not an application identity or a path.
-pub fn valid_scratchpad_name(name: &str) -> bool {
+pub fn valid_shortcut_name(name: &str) -> bool {
     (1..=64).contains(&name.len())
         && name
             .bytes()
@@ -111,7 +111,7 @@ impl Scene {
         let Some(workspace) = self.desktop.home(window) else {
             return false;
         };
-        if !valid_scratchpad_name(&name)
+        if !valid_shortcut_name(&name)
             || self.desktop.is_scratchpad(window)
             || !self.desktop.allows(Placement { window, workspace })
             || self.desktop.named_scratchpad(&name).is_some()

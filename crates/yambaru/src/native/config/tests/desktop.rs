@@ -420,6 +420,58 @@ fn scratchpads_require_stash_and_toggle_after_combining_desktop_bindings() {
 }
 
 #[test]
+fn tag_bindings_preserve_case_and_punctuation_across_desktop_lists() {
+    let name = "St_1.X-y".repeat(8);
+    let text = format!(
+        r#"
+        version = 1
+        [[keyboard.bindings]]
+        code = 49
+        action = "toggle-window-tag"
+        name = "{name}"
+
+        [[keyboard.extra_bindings]]
+        symbol = "m"
+        action = "toggle-workspace-subscription"
+        name = "{name}"
+        "#
+    );
+    let file: File = toml::from_str(&text).unwrap();
+    let profile = file.keyboard.resolve(true).unwrap();
+    let bindings = profile.bindings.as_ref().unwrap();
+    let name: Arc<str> = name.into();
+    assert_eq!(bindings[0].action, Action::ToggleWindowTag(name.clone()));
+    assert_eq!(
+        bindings[1].action,
+        Action::ToggleWorkspaceSubscription(name)
+    );
+    profile.prepare().unwrap();
+}
+
+#[test]
+fn tag_bindings_require_only_a_valid_name_without_quoting_private_values() {
+    let oversized = format!("name='private{}'", "x".repeat(58));
+    for action in ["toggle-window-tag", "toggle-workspace-subscription"] {
+        for fields in [
+            "",
+            "name=''",
+            "name='private studio'",
+            "name='private/studio'",
+            "name='privateé'",
+            &oversized,
+            "name='private'\ncommand=[]",
+            "name='private'\ncommand=['foot']",
+            "name='private'\nworkspace=1",
+        ] {
+            let text =
+                format!("version=1\n[[keyboard.bindings]]\ncode=49\naction='{action}'\n{fields}");
+            let error = parse(text.as_bytes(), Policy::DesktopReload).err().unwrap();
+            assert!(!error.to_string().contains("private"), "{error}");
+        }
+    }
+}
+
+#[test]
 fn named_scratchpad_aliases_preserve_literal_commands_across_binding_lists() {
     let text = r#"
         version = 1
@@ -579,6 +631,7 @@ fn invalid_extra_bindings_reject_the_whole_profile() {
     for binding in [
         "code=33\nsymbol='f'\naction='focus-up'",
         "code=33\naction='spawn'\ncommand=[' ']",
+        "code=33\naction='toggle-sticky'\nname='studio'",
         "code=33\naction='move-to-previous-workspace'\ntrigger='repeat'",
         "code=33\naction='move-to-next-workspace'\ntrigger='release'",
         "code=33\naction='lock'\ncooldown_ms=1",
@@ -617,6 +670,8 @@ fn native_rejects_desktop_commands_but_keeps_layout_switching() {
         "'toggle-floating'",
         "'toggle-always-on-top'",
         "'toggle-sticky'",
+        "'toggle-window-tag'\nname='studio'",
+        "'toggle-workspace-subscription'\nname='studio'",
         "'toggle-maximized'",
         "'toggle-fullscreen'",
         "'toggle-simulated-fullscreen'",

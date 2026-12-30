@@ -4,7 +4,7 @@ Use the [delivery map](#delivery-map) to find a stage. Each checklist has expand
 
 See [AGENTS.md](../AGENTS.md) for ownership and review, and the README for the [target demo](../README.md#target-demo), [runtime contracts](../README.md#architecture) and [test fixtures](../README.md#test-pipeline).
 
-**Active: authorized source switching (S09.2).** Suspend an existing stream, deliver black video until a fresh approval, then verify withdrawal, stop and cancellation in installed logins. Gate B and hardware qualification remain open.
+**Active: installed source switching (S09.2).** Verify a black frame during a new choice, keep the same receiver on two monitors and exercise a tagged window in Firefox. Gate B and physical qualification remain open.
 
 ## Delivery map
 
@@ -253,6 +253,8 @@ The complete atomic request passed simulated TEST_ONLY and commit checks. Inject
 </details>
 
 `nix develop -c cargo xtask workspaces` runs without a physical display or KVM. A 768-action replay checks membership, focus and ownership against an independent set model. Real XDG clients on private 100% and 150% outputs keep the last buffer visible through a delayed commit and transfer control from A to B and back. Removing a tag or unplugging the owner changes the input target without delivering an unmatched release.
+
+**S05.1** [Window tags](../README.md#window-tags) and saved subscriptions can now be toggled from desktop shortcuts. The real-client navigation check used two case-sensitive names on one window, removed one match and retained the same visible controller. Removing the last match stopped input to the borrowed placement. Clearing the last saved subscription retired the empty workspace and restored the original home.
 
 The headless checks compare displayed pixels and pointer coordinates after panning, cropping, changing scale or rotating a retained buffer. They also check popup visibility, floating and fullscreen restoration, and that a resize on one output cannot postpone another output's expired frame.
 

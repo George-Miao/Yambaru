@@ -751,6 +751,8 @@ enum Command {
     ToggleFloating,
     ToggleAlwaysOnTop,
     ToggleSticky,
+    ToggleWindowTag,
+    ToggleWorkspaceSubscription,
     ToggleMaximized,
     ToggleFullscreen,
     ToggleSimulatedFullscreen,
@@ -782,8 +784,16 @@ impl Command {
         {
             return Err(invalid("workspace requires a numbered workspace action"));
         }
-        if name.is_some() && !matches!(self, Self::Scratchpad | Self::EnterMode) {
-            return Err(invalid("name requires a scratchpad or enter-mode binding"));
+        if name.is_some()
+            && !matches!(
+                self,
+                Self::Scratchpad
+                    | Self::EnterMode
+                    | Self::ToggleWindowTag
+                    | Self::ToggleWorkspaceSubscription
+            )
+        {
+            return Err(invalid("unexpected name for this keyboard action"));
         }
         if argv.is_some() && !matches!(self, Self::Spawn | Self::Scratchpad) {
             return Err(invalid("command requires a spawn or scratchpad binding"));
@@ -866,6 +876,17 @@ impl Command {
             Self::ToggleFloating => Action::ToggleFloating,
             Self::ToggleAlwaysOnTop => Action::ToggleAlwaysOnTop,
             Self::ToggleSticky => Action::ToggleSticky,
+            Self::ToggleWindowTag => {
+                let name =
+                    name.ok_or_else(|| invalid("toggle-window-tag binding requires name"))?;
+                Action::ToggleWindowTag(name.into())
+            }
+            Self::ToggleWorkspaceSubscription => {
+                let name = name.ok_or_else(|| {
+                    invalid("toggle-workspace-subscription binding requires name")
+                })?;
+                Action::ToggleWorkspaceSubscription(name.into())
+            }
             Self::ToggleMaximized => Action::ToggleMaximized,
             Self::ToggleFullscreen => Action::ToggleFullscreen,
             Self::ToggleSimulatedFullscreen => Action::ToggleSimulatedFullscreen,

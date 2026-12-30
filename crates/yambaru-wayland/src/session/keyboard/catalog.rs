@@ -455,6 +455,8 @@ impl Action {
             Self::ToggleFloating => "Toggle floating",
             Self::ToggleAlwaysOnTop => "Toggle always on top",
             Self::ToggleSticky => "Toggle sticky across workspaces",
+            Self::ToggleWindowTag(_) => "Toggle window tag",
+            Self::ToggleWorkspaceSubscription(_) => "Toggle workspace subscription",
             Self::ToggleMaximized => "Toggle maximized",
             Self::ToggleFullscreen => "Toggle fullscreen",
             Self::ToggleSimulatedFullscreen => "Toggle simulated fullscreen",

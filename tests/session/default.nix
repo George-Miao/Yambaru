@@ -654,7 +654,26 @@ let
     cycleScratchpad
     notes
   ];
-  namedProfile = file { keyboard.extra_bindings = [ notes ]; };
+  tag = {
+    code = 20;
+    modifiers = [
+      "super"
+      "ctrl"
+    ];
+    action = "toggle-window-tag";
+    name = "Project.A";
+  };
+  subscription = tag // {
+    modifiers = tag.modifiers ++ [ "shift" ];
+    action = "toggle-workspace-subscription";
+  };
+  namedProfile = file {
+    keyboard.extra_bindings = [
+      notes
+      tag
+      subscription
+    ];
+  };
   enterMode = {
     code = 32;
     modifiers = [ "super" ];
@@ -1322,6 +1341,12 @@ in
         keyboard.extra_bindings = [ binding ];
       }
     ) scratchpadBindings;
+    assert lib.all
+      (binding: rejected { keyboard.bindings = [ (builtins.removeAttrs binding [ "name" ]) ]; })
+      [
+        tag
+        subscription
+      ];
     assert
       !(rejected {
         keyboard.bindings = [ stash ];
@@ -1407,6 +1432,8 @@ in
                 simulated
                 alwaysOnTop
                 sticky
+                tag
+                subscription
               ]
               ++ windowSwitches
             )
@@ -1693,6 +1720,9 @@ in
       assert tomllib.loads(notes_path.read_text())["keyboard"]["extra_bindings"] == [
           {"code": 49, "modifiers": ["super"], "action": "scratchpad",
            "name": "Notes_1.x-y", "command": ["foot", "--app-id=notes"]},
+          {"code": 20, "modifiers": ["super", "ctrl"], "action": "toggle-window-tag", "name": "Project.A"},
+          {"code": 20, "modifiers": ["super", "ctrl", "shift"],
+           "action": "toggle-workspace-subscription", "name": "Project.A"},
       ]
       run([*check, notes_path], env={}, timeout=10, check=True)
       run([*check, "${sizing}"], env={}, timeout=10, check=True)
