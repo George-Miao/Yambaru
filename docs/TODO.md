@@ -4,7 +4,7 @@ Use the [delivery map](#delivery-map) to find a stage. Each checklist has expand
 
 See [AGENTS.md](../AGENTS.md) for ownership and review, and the README for the [target demo](../README.md#target-demo), [runtime contracts](../README.md#architecture) and [test fixtures](../README.md#test-pipeline).
 
-**Active: Framework presentation rate (S10.1).** The operator saw roughly 20 FPS at 120 Hz with the [counter](../README.md#frame-rate) enabled. Separate the costs of GPU work, scanout writes and waiting for the next frame. Keep [touchpad checks](../README.md#physical-qualification-pending), sustained physical measurements and HDR signaling open.
+**Active: touchscreen input (S08.3).** Route native contacts to the confirmed surface on the mapped output. Check multiple contacts, cancellation and scale or rotation changes. Keep [overview gestures](references/Wayland-Feature-Plan.md#5-trackpad-touch-and-pointer) separate from application touch. Gate B and physical qualification remain open.
 
 ## Delivery map
 
@@ -565,7 +565,7 @@ Changing which applications are protected cancels both pending prompts and activ
 
 **S10.1** The [native presentation trial](../README.md#native-presentation-rate) runs a real Wayland SHM workload with the counter enabled and no user input. Collect consecutive presentation intervals for small and full redraws separately. Distinguish Vulkan presentation feedback from native Pixman callback timestamps at millisecond precision. Do not infer cadence from a startup counter, the advertised refresh rate or the number of commits. Keep physical input, DMA-BUF workloads and mixed refresh checks separate.
 
-**Framework automated baseline.** On the Laptop 13 Pro (Intel Core Ultra Series 3, Linux 7.3.9, `xe`, Mesa 26.3.2, Vulkan), the 2880x1920 120 Hz eDP-1 display used scale 1.7 and SDR XR24. The first sample during startup read 18 FPS. With `show_fps = true`, a 16x32 SHM change presented at 59.382 FPS (median 16,667 us, p99 25,000 us); a full window change at 60.000 FPS (median 16,666 us, p99 16,669 us). Both missed all 48 intervals against the 8.33 ms budget. The login returned to niri. These rates measure continuously updated windows, not an idle counter or Tern.
+**Framework automated baseline.** The operator saw roughly 20 FPS with the [counter](../README.md#frame-rate) enabled. On the Laptop 13 Pro (Intel Core Ultra Series 3, Linux 7.3.9, `xe`, Mesa 26.3.2, Vulkan), the 2880x1920 120 Hz eDP-1 display used scale 1.7 and SDR XR24. The first sample during startup read 18 FPS. With `show_fps = true`, a 16x32 SHM change presented at 59.382 FPS (median 16,667 us, p99 25,000 us); a full window change at 60.000 FPS (median 16,666 us, p99 16,669 us). Both missed all 48 intervals against the 8.33 ms budget. The login returned to niri. These rates measure continuously updated windows, not an idle counter or Tern.
 
 A separate diagnostic release traced a synthetic foot terminal on the same panel. Single-cell changes and larger redraws both repainted 1437x1920 pixels and flipped every second refresh. For single-cell changes the median upload was 2.79 ms, GPU execution 3.30 ms, submit-to-ready 3.90 ms including GPU execution, and display copy 2.67 ms. Mapping alone took 0.03 ms. The trace contained no physical input.
 
@@ -651,6 +651,8 @@ Keep rendering on the session thread. The misses include software rendering and 
 </details>
 
 ## Deferred scope
+
+**Later goal: [Framework performance (S10.1)](#s10).** Resume after the desktop and compatibility work. Use the recorded 120 Hz observations and the [native trial](../README.md#native-presentation-rate) to address full-window GPU redraws at 60 FPS and uneven small updates. Measure new Tern images separately from repeated flips. Verify physical pointer and typing latency, then mixed-refresh HDR with capture. The [touchpad checks](../README.md#physical-qualification-pending) remain independent.
 
 L01-L15 follow the row order in [later goals](references/Wayland-Feature-Plan.md#later-goals). Keep them deferred until the project owner selects one.
 
