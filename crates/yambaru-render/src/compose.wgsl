@@ -47,6 +47,14 @@ fn retain(@builtin(position) position: vec4f) -> @location(0) vec4f {
     return textureLoad(source, vec2i(position.xy + draw.destination.xy), 0);
 }
 
+// A UNORM attachment can round a code to its neighbor. Recover the
+// integer once and store B, G, R, X in the byte order of the scanout.
+@fragment
+fn copy_xrgb(@builtin(position) position: vec4f) -> @location(0) vec4u {
+    let pixel = textureLoad(source, vec2i(position.xy), 0);
+    return vec4u(vec3u(round(pixel.bgr * 255.0)), 255u);
+}
+
 // Premultiplied working light already includes the black background. Resolve
 // once into a UNORM attachment: no second transfer on the attachment write.
 @fragment

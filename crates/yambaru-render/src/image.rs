@@ -7,10 +7,10 @@ use std::rc::Rc;
 use ash::vk;
 pub use upload::Upload;
 
-use crate::Error;
 use crate::device::{Gpu, Mapped};
 use crate::dmabuf::Allocation;
 use crate::lease::Read;
+use crate::{Error, Format};
 
 pub(crate) const HOST: vk::MemoryPropertyFlags = vk::MemoryPropertyFlags::from_raw(
     vk::MemoryPropertyFlags::HOST_VISIBLE.as_raw()
@@ -194,6 +194,7 @@ impl fmt::Debug for Texture {
 
 pub(crate) struct Source {
     pub image: Image,
+    pub format: Format,
     pub backing: Backing,
 }
 
@@ -213,9 +214,13 @@ impl Texture {
         self.0.image.size
     }
 
-    pub(crate) fn new(mut image: Image, backing: Backing) -> Result<Self, Error> {
+    pub(crate) fn new(mut image: Image, format: Format, backing: Backing) -> Result<Self, Error> {
         image.bind_sampled()?;
-        Ok(Self(Rc::new(Source { image, backing })))
+        Ok(Self(Rc::new(Source {
+            image,
+            format,
+            backing,
+        })))
     }
 }
 

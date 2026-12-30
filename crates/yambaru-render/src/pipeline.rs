@@ -8,7 +8,7 @@ use std::rc::Rc;
 use ash::{Device, vk};
 
 use crate::Error;
-use crate::device::{Gpu, RGB, RGB10, WORKING};
+use crate::device::{BYTES, Extents, Gpu, RGB, RGB10, WORKING};
 use crate::effects::{Program, WindowProgram};
 
 // All passes share a descriptor pool and layout. The enclosing Gpu also calls
@@ -20,6 +20,7 @@ pub(crate) struct Pipeline {
     pub layout: vk::PipelineLayout,
     pub compose: vk::Pipeline,
     pub sdr: vk::Pipeline,
+    pub copy: vk::Pipeline,
     pub hdr: vk::Pipeline,
     pub reduce: vk::Pipeline,
     pub horizontal: vk::Pipeline,
@@ -31,7 +32,7 @@ pub(crate) struct Pipeline {
 }
 
 impl Pipeline {
-    pub fn init(&mut self, device: &Device, hdr: bool) -> Result<(), Error> {
+    pub fn init(&mut self, device: &Device, output: Extents) -> Result<(), Error> {
         let code = ash::util::read_spv(&mut Cursor::new(include_bytes!(concat!(
             env!("OUT_DIR"),
             "/compose.spv"
@@ -72,7 +73,10 @@ impl Pipeline {
         }
         self.compose = self.create(device, self.shader, WORKING, c"fragment")?;
         self.sdr = self.create(device, self.shader, RGB, c"resolve")?;
-        if hdr {
+        if output.bytes.is_some() {
+            self.copy = self.create(device, self.shader, BYTES, c"copy_xrgb")?;
+        }
+        if output.rgb10.is_some() {
             self.hdr = self.create(device, self.shader, RGB10, c"resolve")?;
         }
         self.reduce = self.create(device, self.shader, WORKING, c"reduce")?;
@@ -171,6 +175,7 @@ impl Pipeline {
         unsafe {
             device.destroy_pipeline(self.compose, None);
             device.destroy_pipeline(self.sdr, None);
+            device.destroy_pipeline(self.copy, None);
             device.destroy_pipeline(self.hdr, None);
             device.destroy_pipeline(self.reduce, None);
             device.destroy_pipeline(self.horizontal, None);

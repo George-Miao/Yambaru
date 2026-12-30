@@ -91,16 +91,28 @@ impl Format {
 }
 
 #[derive(Clone, Copy)]
-pub(crate) struct Destination {
-    pub target: Output,
-    pub seed: u32,
+pub(crate) enum Destination {
+    Linear,
+    Resolve { target: Output, seed: u32 },
+    CopyXrgb,
 }
 
 impl Destination {
-    pub fn format(self) -> Format {
-        match self.target.kind() {
-            Kind::Sdr | Kind::Capture => Format::Xrgb8888,
-            Kind::Hdr10 => Format::Xrgb2101010,
+    pub fn color(self) -> Option<Output> {
+        match self {
+            Self::Resolve { target, .. } => Some(target),
+            Self::Linear | Self::CopyXrgb => None,
+        }
+    }
+
+    pub fn format(self) -> Option<Format> {
+        match self {
+            Self::Linear => None,
+            Self::CopyXrgb => Some(Format::Xrgb8888),
+            Self::Resolve { target, .. } => Some(match target.kind() {
+                Kind::Sdr | Kind::Capture => Format::Xrgb8888,
+                Kind::Hdr10 => Format::Xrgb2101010,
+            }),
         }
     }
 }

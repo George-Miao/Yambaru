@@ -3,6 +3,7 @@ use ash::vk::{self, AccessFlags as Access, ImageLayout as Layout, PipelineStageF
 use crate::frame::Slot;
 use crate::image::{Backing, Image, Source};
 use crate::passes::{Layer, Scene};
+use crate::scene::Destination;
 use crate::{Error, Format, Texture, Window};
 
 impl Source {
@@ -77,8 +78,6 @@ impl Slot {
         backdrop: bool,
         sources: &[Texture],
     ) -> Result<(), Error> {
-        let target = scene.dest.map_or(yambaru_color::Target::SDR, |d| d.target);
-        let white = target.white();
         let gpu = &self.target.gpu;
         let raw = &gpu.raw;
         let cmd = self.cmd;
@@ -97,6 +96,66 @@ impl Slot {
             texture.0.acquire(cmd);
         }
         let pipeline = &gpu.pipeline;
+        if matches!(scene.dest, Destination::CopyXrgb) {
+            // The sole admitted texture is already in output code space.
+            let rect = self.begin(&self.target, vk::AttachmentLoadOp::DONT_CARE);
+            self.bind(pipeline.copy);
+            self.draw(&sources[0].0.image, rect);
+            self.end();
+        } else {
+            self.linear(scene, panel, hook, backdrop);
+        }
+        for texture in sources {
+            texture.0.release(cmd);
+        }
+        if let Some(packed) = &self.packed {
+            if let Destination::Resolve { target, seed } = scene.dest {
+                self.sample(&self.target);
+                let pipeline = if packed.format == Format::Xrgb2101010 {
+                    pipeline.hdr
+                } else {
+                    pipeline.sdr
+                };
+                let [r, g, b] = target.gains().map(f32::to_bits);
+                self.pack(
+                    &self.target,
+                    self.resolve.as_ref().expect("resolve attachment"),
+                    pipeline,
+                    [r, g, b, target.kind() as u32, target.peak().to_bits(), seed],
+                );
+            }
+            let image = self.resolve.as_ref().unwrap_or(&self.target);
+            packed.readback.record(cmd, image, false);
+        }
+        if let Some(readback) = &self.readback {
+            readback.record(cmd, &self.target, self.resolve.is_some());
+        }
+        // SAFETY: Both queries were reset, and rendering and copies have ended.
+        unsafe {
+            if gpu.timestamp_bits != 0 {
+                raw.cmd_write_timestamp(cmd, Stage::BOTTOM_OF_PIPE, self.queries, 1);
+            }
+            raw.end_command_buffer(cmd)?;
+        }
+        Ok(())
+    }
+
+    fn pack(&self, src: &Image, dst: &Image, pipeline: vk::Pipeline, constants: [u32; 6]) {
+        let rect = self.begin(dst, vk::AttachmentLoadOp::DONT_CARE);
+        self.bind(pipeline);
+        // Draw.gains starts on a 16-byte boundary; kind fills its fourth word.
+        self.push(48, constants);
+        self.draw(src, rect);
+        self.end();
+    }
+
+    fn linear(&self, scene: &Scene<'_>, panel: vk::Pipeline, hook: vk::Pipeline, backdrop: bool) {
+        let white = scene
+            .dest
+            .color()
+            .unwrap_or(yambaru_color::Target::SDR)
+            .white();
+        let pipeline = &self.target.gpu.pipeline;
         if let Some(damage) = scene.damage {
             let rect = self.begin(&self.target, vk::AttachmentLoadOp::DONT_CARE);
             self.copy(&damage.previous.slot.target, rect, vk::Offset2D::default());
@@ -142,46 +201,6 @@ impl Slot {
         }
         paint(first..scene.len());
         self.end();
-        for texture in sources {
-            texture.0.release(cmd);
-        }
-        if let Some((packed, dest)) = self.packed.as_ref().zip(scene.dest) {
-            self.sample(&self.target);
-            let rect = self.begin(&packed.image, vk::AttachmentLoadOp::DONT_CARE);
-            self.bind(if packed.format == Format::Xrgb2101010 {
-                pipeline.hdr
-            } else {
-                pipeline.sdr
-            });
-            // Draw.gains starts on a 16-byte boundary; kind fills its fourth
-            // word.
-            let [r, g, b] = target.gains().map(f32::to_bits);
-            self.push(
-                48,
-                [
-                    r,
-                    g,
-                    b,
-                    target.kind() as u32,
-                    target.peak().to_bits(),
-                    dest.seed,
-                ],
-            );
-            self.draw(&self.target, rect);
-            self.end();
-            packed.readback.record(cmd, &packed.image, false);
-        }
-        if let Some(readback) = &self.readback {
-            readback.record(cmd, &self.target, self.packed.is_some());
-        }
-        // SAFETY: Both queries were reset, and rendering and copies have ended.
-        unsafe {
-            if gpu.timestamp_bits != 0 {
-                raw.cmd_write_timestamp(cmd, Stage::BOTTOM_OF_PIPE, self.queries, 1);
-            }
-            raw.end_command_buffer(cmd)?;
-        }
-        Ok(())
     }
 
     fn copy(&self, src: &Image, rect: vk::Rect2D, offset: vk::Offset2D) {

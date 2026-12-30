@@ -13,6 +13,7 @@ Changes are grouped by [delivery stage](docs/TODO.md) and use the same item IDs 
   - `cargo xtask render` reports input, CPU and GPU timings and missed deadlines per output. The wire guest measures scrolling, SDR capture and a slow subscriber on virtual 120 Hz PQ and 60 Hz SDR outputs. Split rotation checks distinguish an intermediate frame from the final keyboard target. Set [background callback limits](README.md#hidden-window-callbacks) by app ID in the window scene lab. Limits range from 1 to 30 fps. Unlisted hidden windows stay paused. A callback does not count as a presentation.
 
 - **S10.2** [Variable refresh](README.md#variable-refresh) is opt-in per monitor. Set `vrr = "always"` or `vrr = "fullscreen"` and reload. Unsupported outputs stay at fixed refresh. `yam snapshot` shows the last verified state and why a request did not take effect. A frame that fails verification no longer leaves the previous window clickable.
+  - The fullscreen comparison now checks all 256 RGB channel values, including near-white shades that ordinary SDR rendering can dim slightly.
   - [Adjust display temperature](README.md#display-temperature) per monitor without restarting. Use `temperature_kelvin` from 2000 to 10000 or leave it at 6500 for no change. Screenshots and live streams keep the original colors.
   - Super+Escape now releases a locked or confined pointer, even when a game inhibits shortcuts. Scaled windows can no longer pull the pointer across a gap in an input region.
 

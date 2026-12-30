@@ -141,6 +141,7 @@ impl Renderer {
         }
         Texture::new(
             image,
+            layout.format,
             Backing::Shm {
                 uploaded: Cell::new(false),
             },

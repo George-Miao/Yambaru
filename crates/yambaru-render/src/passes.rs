@@ -31,7 +31,7 @@ pub(crate) struct Glass {
 
 pub(crate) struct Scene<'a> {
     pub plan: Plan<'a>,
-    pub dest: Option<Destination>,
+    pub dest: Destination,
     pub glass: Option<Glass>,
     pub windows: &'a [Window],
     pub damage: Option<Damage<'a>>,
@@ -40,11 +40,7 @@ pub(crate) struct Scene<'a> {
 }
 
 impl<'a> Scene<'a> {
-    pub fn new(
-        plan: Plan<'a>,
-        dest: Option<Destination>,
-        panel: Option<Panel>,
-    ) -> Result<Self, Error> {
+    pub fn new(plan: Plan<'a>, dest: Destination, panel: Option<Panel>) -> Result<Self, Error> {
         Self::windows(
             plan,
             dest,
@@ -57,7 +53,7 @@ impl<'a> Scene<'a> {
 
     pub fn windows(
         plan: Plan<'a>,
-        dest: Option<Destination>,
+        dest: Destination,
         scene: WindowScene<'a>,
     ) -> Result<Self, Error> {
         let WindowScene {
@@ -65,7 +61,7 @@ impl<'a> Scene<'a> {
             windows,
             damage,
         } = scene;
-        let target = dest.map_or(Target::SDR, |d| d.target);
+        let target = dest.color().unwrap_or(Target::SDR);
         let capture = target.kind() == Kind::Capture;
         let mut end = 0;
         let mut force = Vec::new();
@@ -195,7 +191,7 @@ impl<'a> Scene<'a> {
     }
 
     pub fn capture(&self) -> bool {
-        self.dest.is_some_and(|d| d.target.kind() == Kind::Capture)
+        self.dest.color().is_some_and(|t| t.kind() == Kind::Capture)
     }
 
     pub fn len(&self) -> usize {

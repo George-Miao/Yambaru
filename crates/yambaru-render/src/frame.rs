@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use ash::vk;
 use half::f16;
 
-use crate::device::{Gpu, SYNC, WORKING};
+use crate::device::{BYTES, Gpu, SYNC, WORKING};
 use crate::effects::{Panel, Program, WindowProgram};
 use crate::image::{Backing, Image};
 use crate::lease::Commit;
@@ -14,7 +14,7 @@ use crate::passes::{Layer, Scene};
 use crate::pipeline::Installed;
 use crate::readback::Readback;
 use crate::scene::Destination;
-use crate::{DrmNode, Error, Format, Layout, Plan, Target, Texture, WindowScene};
+use crate::{Draw, DrmNode, Error, Format, Layout, Plan, Target, Texture, WindowScene};
 
 const MAX_FRAMES: usize = 32;
 
@@ -87,12 +87,14 @@ struct Flight {
 
 pub(crate) struct Packed {
     pub format: Format,
-    pub image: Image,
     pub readback: Readback<[u8; 4]>,
 }
 
 pub(crate) struct Slot {
+    // The first attachment is working light for composition, XR24 for a
+    // standalone copy. Only a color resolve needs a second attachment.
     pub target: Image,
+    pub resolve: Option<Image>,
     pub readback: Option<Readback<[f16; 4]>>,
     pub packed: Option<Packed>,
     pub blur: Option<[Image; 2]>,
@@ -152,7 +154,7 @@ impl Renderer {
     /// Record and submit without waiting. When all 32 slots are pending or
     /// pinned by live frame handles, returns [`Error::Busy`] before recording.
     pub fn submit(&mut self, plan: Plan<'_>) -> Result<Frame, Error> {
-        self.submit_inner(Scene::new(plan, None, None)?)
+        self.submit_inner(Scene::new(plan, Destination::Linear, None)?)
     }
 
     /// Compose the same linear image as [`Self::submit`], then resolve to
@@ -160,6 +162,40 @@ impl Renderer {
     /// transfer to host memory. No wait or CPU color conversion is performed.
     pub fn submit_sdr(&mut self, plan: Plan<'_>) -> Result<Frame, Error> {
         self.resolve(plan, yambaru_color::Target::SDR, 0)
+    }
+
+    /// Whether this renderer can provide a byte-exact fallback at this size.
+    /// This says nothing about the monitor or its ability to scan out a plane.
+    pub fn supports_xrgb_copy(&self, size: [u32; 2]) -> bool {
+        self.gpu
+            .output
+            .bytes
+            .is_some_and(|max| size[0] <= max.width && size[1] <= max.height)
+            && self.gpu.check_size(size).is_ok()
+    }
+
+    /// Copy an opaque XRGB8888 texture at native size, preserving every RGB
+    /// code and setting X to 255. The caller must have qualified the single
+    /// surface for an unadjusted SDR output, including privacy and effects.
+    /// The frame has packed readback but no working image or history.
+    pub fn copy_xrgb(
+        &mut self,
+        target: Target,
+        deadline: Instant,
+        texture: &Texture,
+    ) -> Result<Frame, Error> {
+        if texture.0.format != Format::Xrgb8888 || !self.supports_xrgb_copy(texture.size()) {
+            return Err(Error::UnsupportedFormat);
+        }
+        let plan = Plan {
+            target,
+            size: texture.size(),
+            deadline,
+            draws: &[Draw::new(texture, [0; 2])],
+            cursor: None,
+            readback: false,
+        };
+        self.submit_inner(Scene::new(plan, Destination::CopyXrgb, None)?)
     }
 
     /// Whether a 10-bit HDR10 resolve is available on this Vulkan device.
@@ -176,7 +212,11 @@ impl Renderer {
         target: yambaru_color::Target,
         seed: u32,
     ) -> Result<Frame, Error> {
-        self.submit_inner(Scene::new(plan, Some(Destination { target, seed }), None)?)
+        self.submit_inner(Scene::new(
+            plan,
+            Destination::Resolve { target, seed },
+            None,
+        )?)
     }
 
     /// Replace the bundled panel only after successful Vulkan creation.
@@ -217,7 +257,7 @@ impl Renderer {
     ) -> Result<Frame, Error> {
         self.submit_inner(Scene::windows(
             plan,
-            Some(Destination { target, seed }),
+            Destination::Resolve { target, seed },
             scene,
         )?)
     }
@@ -233,7 +273,7 @@ impl Renderer {
     ) -> Result<Frame, Error> {
         self.submit_inner(Scene::new(
             plan,
-            Some(Destination { target, seed }),
+            Destination::Resolve { target, seed },
             Some(panel),
         )?)
     }
@@ -248,16 +288,19 @@ impl Renderer {
         let start = Instant::now();
         let plan = scene.plan;
         self.gpu.check_size(plan.size)?;
-        let format = scene.dest.map(Destination::format);
-        if let Some(format) = format {
+        let format = scene.dest.format();
+        if let Some(format) = format
+            && matches!(scene.dest, Destination::Resolve { .. })
+        {
             self.gpu.output.check(format, plan.size)?;
         }
         self.retire()?;
-        let identity = scene.dest.filter(|_| !scene.capture()).map(|d| Identity {
+        let color = scene.dest.color();
+        let identity = color.filter(|_| !scene.capture()).map(|color| Identity {
             epoch: plan.target.epoch,
             output: plan.target.output,
             generation: plan.target.generation,
-            color: d.target,
+            color,
             revision: self.revision,
         });
         let full = scene.repaint;
@@ -284,6 +327,7 @@ impl Renderer {
         let matches = |f: &Flight| {
             f.reusable
                 && f.slot.target.size == plan.size
+                && f.slot.resolve.is_some() == color.is_some()
                 && f.slot.readback.is_some() == plan.readback
                 && f.slot.packed.as_ref().map(|p| p.format) == format
                 && f.slot.blur.is_some() == scene.glass.is_some()
@@ -551,7 +595,6 @@ impl Slot {
 
     fn new(gpu: &Rc<Gpu>, scene: &Scene<'_>) -> Result<Self, Error> {
         let plan = scene.plan;
-        let format = scene.dest.map(Destination::format);
         let blur = if scene.glass.is_some() {
             let size = plan.size.map(|n| n.div_ceil(2));
             Some([
@@ -561,21 +604,25 @@ impl Slot {
         } else {
             None
         };
-        let target = Image::target(gpu, plan.size, WORKING, format.is_some())?;
+        let target = match scene.dest {
+            Destination::CopyXrgb => Image::target(gpu, plan.size, BYTES, false)?,
+            Destination::Linear => Image::target(gpu, plan.size, WORKING, false)?,
+            Destination::Resolve { .. } => Image::target(gpu, plan.size, WORKING, true)?,
+        };
         let readback = plan.readback.then(|| Readback::new(&target)).transpose()?;
-        let packed = if let Some(format) = format {
-            let image = Image::target(gpu, plan.size, format.vk(), false)?;
-            let readback = Readback::new(&image)?;
-            Some(Packed {
-                image,
-                readback,
-                format,
-            })
+        let mut resolve = None;
+        let packed = if let Some(format) = scene.dest.format() {
+            if scene.dest.color().is_some() {
+                resolve = Some(Image::target(gpu, plan.size, format.vk(), false)?);
+            }
+            let readback = Readback::new(resolve.as_ref().unwrap_or(&target))?;
+            Some(Packed { format, readback })
         } else {
             None
         };
         let mut slot = Self {
             target,
+            resolve,
             readback,
             packed,
             blur,
@@ -676,7 +723,9 @@ impl Frame {
         self.slot.target.size
     }
 
-    /// The pinned offscreen RGBA16F image, not a scanout framebuffer.
+    /// The pinned offscreen image, not a scanout framebuffer. Composition
+    /// uses RGBA16F. [`Renderer::copy_xrgb`] uses R8G8B8A8_UINT with channels
+    /// in B, G, R, X order so readback yields XRGB8888 bytes.
     pub fn image(&self) -> vk::Image {
         self.slot.target.handle
     }

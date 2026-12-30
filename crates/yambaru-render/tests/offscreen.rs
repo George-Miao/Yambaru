@@ -250,6 +250,159 @@ fn full_range_sdr_keeps_the_linear_image_and_copies_only_visible_bytes() {
 
 #[test]
 #[ignore = "requires isolated Lavapipe"]
+fn copy_xrgb_preserves_every_channel_code_and_ignores_x() {
+    let mut renderer = renderer();
+    let layout = Layout {
+        size: [16, 17],
+        offset: 3,
+        stride: 72,
+        format: Format::Xrgb8888,
+    };
+    let mut pool = [37; 3 + 16 * 72 + 64];
+    let mut expected = [[0; 4]; 16 * 17];
+    for (i, pixel) in expected.iter_mut().enumerate() {
+        // Each channel spans all codes independently. Finish with a neutral
+        // ramp through the SDR shoulder, including full white.
+        let [b, g, r] = if i < 256 {
+            let v = i as u8;
+            [v, !v, v.rotate_left(3)]
+        } else {
+            [(i - 16) as u8; 3]
+        };
+        let start = 3 + i / 16 * 72 + i % 16 * 4;
+        pool[start..start + 4].copy_from_slice(&[b, g, r, (i as u8).wrapping_mul(73)]);
+        *pixel = [b, g, r, 255];
+    }
+    let texture = renderer.upload(layout, &pool).unwrap();
+    let request = plan(layout.size, &[]);
+    let frame = renderer
+        .copy_xrgb(request.target, request.deadline, &texture)
+        .unwrap();
+    drop(texture);
+    assert_eq!(frame.target, request.target);
+    assert_eq!(frame.deadline, request.deadline);
+    assert_eq!(frame.size(), layout.size);
+    assert_eq!(frame.repaint(), [0, 0, 16, 17]);
+    wait(&frame);
+    assert_eq!(renderer.retire().unwrap(), 1);
+    assert_eq!(renderer.retire().unwrap(), 0);
+    assert!(frame.pixels().unwrap().is_none());
+    assert!(frame.xrgb2101010().unwrap().is_none());
+    assert_eq!(frame.xrgb8888().unwrap().unwrap(), expected.as_flattened());
+
+    let mut dst = [91; 80 * 17];
+    assert!(frame.copy_xrgb8888(&mut dst, 80).unwrap());
+    for (row, pixels) in dst
+        .as_chunks::<80>()
+        .0
+        .iter()
+        .zip(expected.as_chunks::<16>().0)
+    {
+        assert_eq!(&row[..64], pixels.as_flattened());
+        assert_eq!(&row[64..], &[91; 16]);
+    }
+}
+
+#[test]
+#[ignore = "requires isolated Lavapipe"]
+fn copy_xrgb_does_not_publish_stale_linear_history_between_sdr_frames() {
+    let mut renderer = renderer();
+    let mut request = plan([1, 1], &[]);
+    request.readback = false;
+    let before = renderer.submit_sdr(request).unwrap();
+    check_sdr(&before, &[[0; 3]]);
+    assert!(before.history().is_some());
+    drop(before);
+
+    let texture = renderer
+        .upload(
+            Layout {
+                size: request.size,
+                offset: 0,
+                stride: 4,
+                format: Format::Xrgb8888,
+            },
+            &[17, 31, 251, 0],
+        )
+        .unwrap();
+    request.target.frame += 1;
+    let copy = renderer
+        .copy_xrgb(request.target, request.deadline, &texture)
+        .unwrap();
+    wait(&copy);
+    assert!(copy.history().is_none());
+    assert_eq!(copy.xrgb8888().unwrap().unwrap(), &[17, 31, 251, 255]);
+    drop(copy);
+
+    let red = solid(&renderer, [0, 0, 255, 255]);
+    let draws = [Draw::new(&red, [0, 0])];
+    request.target.frame += 1;
+    request.draws = &draws;
+    let after = renderer.submit_sdr(request).unwrap();
+    check_sdr(&after, &[[0, 0, 255]]);
+    assert!(after.history().is_some());
+}
+
+#[test]
+#[ignore = "requires isolated Lavapipe"]
+fn copy_xrgb_never_recycles_a_pinned_packed_image() {
+    let mut renderer = renderer();
+    let layout = Layout {
+        size: [1, 1],
+        offset: 0,
+        stride: 4,
+        format: Format::Xrgb8888,
+    };
+    let submit = |renderer: &mut Renderer, code| {
+        let texture = renderer.upload(layout, &[code, 8, 5, 0]).unwrap();
+        let mut request = plan(layout.size, &[]);
+        request.target.frame = u64::from(code);
+        renderer.copy_xrgb(request.target, request.deadline, &texture)
+    };
+    let mut frames = (1..=32)
+        .map(|code| submit(&mut renderer, code).unwrap())
+        .collect::<Vec<_>>();
+    wait(frames.last().unwrap());
+    assert!(matches!(submit(&mut renderer, 33), Err(Error::Busy)));
+    drop(frames.pop());
+    let replacement = submit(&mut renderer, 34).unwrap();
+    wait(&replacement);
+    assert_eq!(replacement.xrgb8888().unwrap().unwrap(), [34, 8, 5, 255]);
+    for (code, frame) in (1..).zip(frames) {
+        assert_eq!(frame.xrgb8888().unwrap().unwrap(), [code, 8, 5, 255]);
+    }
+}
+
+#[test]
+#[ignore = "requires isolated Lavapipe"]
+fn copy_xrgb_rejects_foreign_alpha_and_ten_bit_textures() {
+    let mut first = renderer();
+    let other = renderer();
+    let layout = Layout {
+        size: [1, 1],
+        offset: 0,
+        stride: 4,
+        format: Format::Xrgb8888,
+    };
+    let request = plan(layout.size, &[]);
+    let foreign = other.upload(layout, &[255; 4]).unwrap();
+    assert!(matches!(
+        first.copy_xrgb(request.target, request.deadline, &foreign),
+        Err(Error::ForeignTexture)
+    ));
+    for format in [Format::Argb8888, Format::Argb2101010, Format::Xrgb2101010] {
+        let texture = first
+            .upload(Layout { format, ..layout }, &[255; 4])
+            .unwrap();
+        assert!(matches!(
+            first.copy_xrgb(request.target, request.deadline, &texture),
+            Err(Error::UnsupportedFormat)
+        ));
+    }
+}
+
+#[test]
+#[ignore = "requires isolated Lavapipe"]
 fn encoded_alpha_and_opacity_blend_in_linear_light_over_blue_or_black() {
     let mut renderer = renderer();
     let blue = solid(&renderer, [255, 0, 0, 255]);

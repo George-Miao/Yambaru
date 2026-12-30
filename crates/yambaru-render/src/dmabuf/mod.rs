@@ -287,6 +287,7 @@ impl Renderer {
         })?;
         let texture = Texture::new(
             image,
+            layout.format,
             Backing::DmaBuf {
                 allocation,
                 read,

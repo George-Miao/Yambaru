@@ -23,6 +23,7 @@ impl DrmNode {
 }
 
 pub(crate) const RGB: vk::Format = vk::Format::B8G8R8A8_UNORM;
+pub(crate) const BYTES: vk::Format = vk::Format::R8G8B8A8_UINT;
 pub(crate) const WORKING: vk::Format = vk::Format::R16G16B16A16_SFLOAT;
 pub(crate) const RGB10: vk::Format = vk::Format::A2R10G10B10_UNORM_PACK32;
 pub(crate) const SYNC: vk::ExternalSemaphoreHandleTypeFlags =
@@ -89,6 +90,7 @@ impl Drop for Instance {
 pub(crate) struct Extents {
     pub rgb: vk::Extent3D,
     pub rgb10: Option<vk::Extent3D>,
+    pub bytes: Option<vk::Extent3D>,
 }
 
 impl Extents {
@@ -120,6 +122,11 @@ impl Extents {
         Ok(Some(Self {
             rgb,
             rgb10: max(RGB10)?,
+            bytes: if usage.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT) {
+                max(BYTES)?
+            } else {
+                None
+            },
         }))
     }
 
@@ -331,7 +338,7 @@ impl Gpu {
                 // feature.
                 gpu.ownership = unsafe { gpu.raw.create_semaphore(&info, None)? };
             }
-            gpu.pipeline.init(&gpu.raw, output.rgb10.is_some())?;
+            gpu.pipeline.init(&gpu.raw, output)?;
             return Ok(gpu);
         }
         Err(Error::NoDevice)
