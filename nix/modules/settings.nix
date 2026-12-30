@@ -194,8 +194,8 @@ let
       Changes require a new login.
     '';
     screencast = optional types.bool ''
-      Allow requests to share one monitor after confirmation. Disabled by
-      default. Changes require a new login. Use a portal-enabled system
+      Allow requests to share one monitor or window after confirmation.
+      Disabled by default. Changes require a new login. Use a portal-enabled system
       installation and keep a stop-sharing shortcut in each keyboard layout.
     '';
     xwayland = optional types.bool ''
@@ -566,7 +566,7 @@ let
     ) "Yambaru scratchpad bindings with the same name must use identical commands.";
     assert lib.assertMsg (
       !replaced || !(settings.desktop.screencast or false) || hasAction "stop-sharing"
-    ) "Yambaru monitor sharing requires a stop-sharing shortcut when replacing the default bindings.";
+    ) "Yambaru screen sharing requires a stop-sharing shortcut when replacing the default bindings.";
     assert lib.assertMsg (
       !replaced || !(hasAction "minimize") || hasAction "restore-minimized"
     ) "Yambaru minimize requires a restore-minimized shortcut when replacing the default bindings.";

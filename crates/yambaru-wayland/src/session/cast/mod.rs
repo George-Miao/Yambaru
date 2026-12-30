@@ -25,7 +25,7 @@ use wayland_protocols::ext::image_capture_source::v1::server::ext_output_image_c
 use wayland_protocols::ext::image_copy_capture::v1::server::ext_image_copy_capture_frame_v1::{ExtImageCopyCaptureFrameV1 as Capture, FailureReason};
 use wayland_protocols::ext::image_copy_capture::v1::server::ext_image_copy_capture_manager_v1::ExtImageCopyCaptureManagerV1 as Manager;
 use wayland_protocols::ext::image_copy_capture::v1::server::ext_image_copy_capture_session_v1::ExtImageCopyCaptureSessionV1 as Stream;
-use wayland_server::backend::ObjectId;
+use wayland_server::backend::{ClientId, DisconnectReason, ObjectId};
 use wayland_server::protocol::{wl_buffer::WlBuffer, wl_output, wl_shm, wl_surface::WlSurface};
 use wayland_server::{Client, Resource, Weak};
 use yambaru_core::control::Lifetime;
@@ -48,6 +48,7 @@ const TIMEOUT: Duration = Duration::from_secs(5);
 #[derive(Default)]
 pub(super) struct Cast {
     peer: Option<display::Peer>,
+    chooser: Option<ClientId>,
     windows: window::Catalog,
     epoch: u64,
     revision: u64,
@@ -364,6 +365,19 @@ impl State {
         }
     }
 
+    // The helper uses the desktop display. Retire its input and surfaces
+    // even if its process or the broker stalls with the socket still open.
+    pub(super) fn replace_chooser(&mut self, next: Option<ClientId>) {
+        if let Some(old) = std::mem::replace(&mut self.cast.chooser, next) {
+            let mut desktop = self.display.backend_handle();
+            desktop.kill_client(old.clone(), DisconnectReason::ConnectionClosed);
+            // The supervisor can retire a chooser after this turn's flush.
+            // A flush arms libwayland's wake for deferred destructors. Do
+            // not dispatch other requests or flush unrelated clients here.
+            let _ = desktop.flush(Some(old));
+        }
+    }
+
     // Even an idle peer might have a chooser open. It may not turn a delayed
     // selection into a new grant after this boundary.
     pub(super) fn stop_sharing(&mut self) {
@@ -372,6 +386,7 @@ impl State {
         self.cancel_screenshot();
         self.end_cast();
         self.cast.windows.clear();
+        self.replace_chooser(None);
         if let Some(peer) = self.cast.peer.take() {
             peer.disconnect();
         }

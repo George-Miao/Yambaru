@@ -884,6 +884,25 @@ let
       exec ${python}/bin/python "$@"
     '';
 
+  castVm =
+    sessionName: params:
+    sessionVm
+      {
+        inherit sessionName;
+        signalPolicy = "hdr";
+        sessionTest = ./cast.py;
+        sessionLog = false;
+      }
+      {
+        imports = [ castServices ];
+        boot.kernelParams = [ "yambaru.cast-test=1" ] ++ params;
+        environment.etc = {
+          "session-test/cast-guest".source = ./cast.py;
+          "session-test/cast-python".source = castPython;
+        };
+        virtualisation = offline;
+      };
+
   dropClient =
     pkgs.runCommandCC "yambaru-drop"
       {
@@ -1973,23 +1992,8 @@ in
   yambaru-x11-drag-vm = dragVm "yambaru-x11-drag-vm" [ ];
   yambaru-x11-to-wayland-vm = dragVm "yambaru-x11-to-wayland-vm" [ "yambaru.x11-source=1" ];
 
-  yambaru-cast-vm =
-    sessionVm
-      {
-        sessionName = "yambaru-cast-vm";
-        signalPolicy = "hdr";
-        sessionTest = ./cast.py;
-        sessionLog = false;
-      }
-      {
-        imports = [ castServices ];
-        boot.kernelParams = [ "yambaru.cast-test=1" ];
-        environment.etc = {
-          "session-test/cast-guest".source = ./cast.py;
-          "session-test/cast-python".source = castPython;
-        };
-        virtualisation = offline;
-      };
+  yambaru-cast-vm = castVm "yambaru-cast-vm" [ ];
+  yambaru-window-cast-vm = castVm "yambaru-window-cast-vm" [ "yambaru.windows=1" ];
 
   yambaru-sleep-vm =
     sessionVm

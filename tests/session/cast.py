@@ -1,4 +1,4 @@
-"""Real per-request monitor consent in the offline, single-VKMS login guest."""
+"""Real per-request monitor and window consent in the offline, single-VKMS login guest."""
 
 from configparser import ConfigParser
 from contextlib import ExitStack, contextmanager, redirect_stdout
@@ -14,7 +14,7 @@ from time import monotonic
 
 from evdev import ecodes as e
 
-from desktop import KEYS, PID, chord, desktop
+from desktop import KEYS, PID, capture, chord, desktop
 from lock import inventory, native, press, wait_for
 from login import CONFIG, INSTALLED, check_environment, publish_pid
 from native import devices, key
@@ -22,6 +22,7 @@ from pad import open_pad
 from session import DISPLAY, LOG, RUNTIME, diagnostic, pilot, start, vkms_port
 
 
+WINDOWS = "yambaru.windows=1" in Path("/proc/cmdline").read_text().split()
 ROOT = RUNTIME / "cast-test"
 ADVANCE = ROOT / "advance"
 RECOLOR = ROOT / "recolor"
@@ -79,6 +80,19 @@ def login(connector):
     clients = [["foot", f"--app-id=cast-{name}", f"--override=colors-dark.background={bytes(rgb).hex()}",
                 "--", sys.executable, __file__, "--tile", name]
                for name, rgb in (("public", PUBLIC[0]), ("private", PRIVATE))]
+    if WINDOWS:
+        # The first public root owns the lowest number. Launch its peer only
+        # after that map so keyboard choices do not depend on process order.
+        peer = clients.pop()
+        peer[1] = "--app-id=cast-peer"
+        peer[-1] = "peer"
+        settings += f"""
+[[keyboard.extra_bindings]]
+code = {e.KEY_Y}
+modifiers = ["super"]
+action = "spawn"
+command = {json.dumps(peer)}
+"""
     profile = ROOT / CONFIG
     profile.parent.mkdir(parents=True)
     settings += f'''
@@ -120,22 +134,30 @@ def tile(name):
         # Change the default too, not just the cells in the current grid.
         os.write(1, f"\033[?25l\033]11;#{bytes(rgb).hex()}\033\\\033[49m\033[2J".encode())
 
-    if name == "private":
+    if name in ("peer", "private"):
         fill(PRIVATE)
         os.mkfifo(RECOLOR, 0o600)
         with RECOLOR.open("rb", buffering=0) as updates:
+            if name == "peer":
+                assert updates.read(1) == b"x"
+                RECOLOR.unlink()
+                return
             assert updates.read(1) == b"+"
             fill(REVEALED)
     else:
         fill(PUBLIC[0])
         os.mkfifo(ADVANCE, 0o600)
         with ADVANCE.open("rb", buffering=0) as updates:
-            for color in PUBLIC[1:]:
+            # The window workflow keeps this terminal open after the
+            # receiver exits. Only monitor sharing drives the lock cycle.
+            colors = PUBLIC[1:2] if WINDOWS else PUBLIC[1:]
+            for color in colors:
                 assert updates.read(1) == b"+"
                 fill(color)
-            assert updates.read(1) == b"+"
-            fill((255, 0, 0))
-            (ROOT / "changed-under-cover").touch()
+            if not WINDOWS:
+                assert updates.read(1) == b"+"
+                fill((255, 0, 0))
+                (ROOT / "changed-under-cover").touch()
     signal.pause()
 
 
@@ -246,20 +268,29 @@ def denied(bus, session):
     print("denied", flush=True)
 
 
-def choose(bus, attempt, *, policy=None):
-    interrupt = policy == "swapped"
+def create(bus, attempt):
     code, result = request(bus, "CreateSession", f"create_{attempt}", "",
                            session_handle_token=GLib.Variant("s", f"session_{attempt}"))
     assert code == 0
-    session = result["session_handle"]
+    return result["session_handle"]
 
-    def reload_while_open(receive):
+
+def choose(bus, attempt, *, policy=None, types=1):
+    interrupt = policy in ("swapped", "withdraw")
+    session = create(bus, attempt)
+
+    def while_open(receive):
+        if policy == "withdraw":
+            assert input() == "withdraw"
+            remove_peer()
+            return
         # Wait for the keyboard driver to confirm the monitor is selected, but
         # not yet approved. Only the ordinary pilot owns and reloads the file.
-        assert input() == "reload"
-        reload_profile(f".{policy}")
-        print(policy, flush=True)
-        if policy == "reordered":
+        if policy != "unselected":
+            assert input() == "reload"
+            reload_profile(f".{policy}")
+            print(policy, flush=True)
+        if policy in ("reordered", "unselected"):
             assert input() == "check"
             # Order the last observation before Share after any Response the
             # frontend has already sent, even if its chooser is still visible.
@@ -271,11 +302,11 @@ def choose(bus, attempt, *, policy=None):
     def select_sources():
         print("prompt", flush=True)
         return request(bus, "SelectSources", f"select_{attempt}", "o", session,
-                       dispatched=reload_while_open if policy else None,
-                       types=GLib.Variant("u", 1), cursor_mode=GLib.Variant("u", 1),
+                       dispatched=while_open if policy else None,
+                       types=GLib.Variant("u", types), cursor_mode=GLib.Variant("u", 1),
                        multiple=GLib.Variant("b", False))
 
-    if attempt == 0 or interrupt:
+    if attempt in (0, "maximized", "fullscreen") or interrupt:
         # The public portal replies before it closes the cancelled session.
         # A merely unstarted session can also lack streams; require closure.
         with listen(bus, "org.freedesktop.portal.Session", "Closed", session) as closed:
@@ -300,7 +331,7 @@ def choose(bus, attempt, *, policy=None):
     return session
 
 
-def start_monitor(bus, session, attempt):
+def start_stream(bus, session, attempt, *, kind=1):
     code, result = request(bus, "Start", f"start_{attempt}", "os", session, "")
     print("start-reply", flush=True)
     assert code == 0
@@ -309,8 +340,9 @@ def start_monitor(bus, session, attempt):
     print("transient", flush=True)
     (node, properties), = result["streams"]
     print("single-stream", flush=True)
-    assert properties["source_type"] == 1
-    print("monitor", flush=True)
+    assert properties["source_type"] == kind
+    assert not {"mapping_id", "title", "app_id", "identifier"} & properties.keys()
+    print("monitor" if kind == 1 else "window", flush=True)
     return node
 
 
@@ -438,6 +470,13 @@ class Stream:
         except TimeoutError as error:
             raise FrameTimeout from error
 
+    def disconnected(self, color):
+        message = self.bus.timed_pop_filtered(8 * Gst.SECOND, Gst.MessageType.ERROR)
+        assert message is not None
+        assert media_error(message, self.sink) in (GST_DISCONNECTED, GST_RESOURCE)
+        self.revoked(color)
+        print("disconnected", flush=True)
+
     def revoked(self, queued=None):
         # The two non-dropping appsink slots can predate the stop chord. Never
         # allow another colored sample once that queue has been drained.
@@ -476,7 +515,7 @@ def under_cover(bus, paint):
 def detach(bus, backend, frontend, paint):
     session = choose(bus, 1)
     with listen(bus, "org.freedesktop.portal.Session", "Closed", session) as closed, ExitStack() as resources:
-        node = start_monitor(bus, session, 1)
+        node = start_stream(bus, session, 1)
         stream = Stream(resources, bus, session, node, backend)
         stream.expect(PUBLIC[0])
         stream.require_state(Gst.State.PLAYING)
@@ -552,7 +591,7 @@ def privacy(resources, bus, backend, frontend, original):
 
     # A fresh grant must show the opposite tile without remapping either root.
     session = choose(bus, "privacy", policy="reordered")
-    node = start_monitor(bus, session, "privacy")
+    node = start_stream(bus, session, "privacy")
     stream = Stream(resources, bus, session, node, backend, report_disconnect=True)
     stream.expect(PRIVATE)
     assert stream.mask[0] != original
@@ -574,12 +613,81 @@ def privacy(resources, bus, backend, frontend, original):
     reload_profile(".original")
     print("restored", flush=True)
     backend = replacement(bus, backend, frontend)
-    message = stream.bus.timed_pop_filtered(8 * Gst.SECOND, Gst.MessageType.ERROR)
-    assert message is not None
-    assert media_error(message, stream.sink) in (GST_DISCONNECTED, GST_RESOURCE)
-    stream.revoked(REVEALED)
-    print("disconnected", flush=True)
+    stream.disconnected(REVEALED)
     return backend, stream
+
+
+def remove_peer():
+    with RECOLOR.open("wb", buffering=0) as stop:
+        stop.write(b"x")
+    print("withdraw", flush=True)
+
+
+def window_requests(bus, backend, frontend):
+    # Window capture never embeds a cursor. A window-only caller requesting
+    # it must not be silently offered a monitor instead.
+    session = create(bus, "embedded")
+    with listen(bus, "org.freedesktop.portal.Session", "Closed", session) as closed:
+        code, reply = request(bus, "SelectSources", "embedded", "o", session,
+                              types=GLib.Variant("u", 2), cursor_mode=GLib.Variant("u", 2))
+        assert code in (1, 2) and not reply
+        closed()
+    denied(bus, session)
+    choose(bus, 0, types=2, policy="unselected")
+    session = choose(bus, "solo", types=2)
+    with ExitStack() as resources:
+        node = start_stream(bus, session, "solo", kind=2)
+        stream = Stream(resources, bus, session, node, backend)
+        pixels = stream.sample(8 * Gst.SECOND, announce=True)
+        assert pixels == (bytes(PUBLIC[0]),) * 4
+        print("monocle", flush=True)
+        assert input() == "stop"
+        backend = replacement(bus, backend, frontend)
+    assert input() == "pair"
+
+    for expansion in ("maximized", "fullscreen"):
+        assert input() == "expanded"
+        choose(bus, expansion, types=2)
+
+    # Closing a candidate invalidates an outstanding snapshot. Closing the
+    # approved window before Start must invalidate the session as well.
+    choose(bus, "lost", types=2, policy="withdraw")
+    assert input() == "pair"
+    session = choose(bus, "before_start", types=2)
+    with listen(bus, "org.freedesktop.portal.Session", "Closed", session) as closed:
+        remove_peer()
+        closed()
+    denied(bus, session)
+    assert input() == "pair"
+
+    # Both tiles are public. Only the holder of the selected handle may
+    # change the received pixels, including after an entirely new approval.
+    with ExitStack() as resources, ADVANCE.open("wb", buffering=0) as paint:
+        session = choose(bus, "mixed", types=3)
+        node = start_stream(bus, session, "mixed", kind=2)
+        first = Stream(resources, bus, session, node, backend)
+        first.expect(PUBLIC[0])
+        paint.write(b"+")
+        first.expect(PUBLIC[1], previous=PUBLIC[0])
+        print("mixed", flush=True)
+        assert input() == "stop"
+        backend = replacement(bus, backend, frontend)
+        first.revoked(PUBLIC[1])
+
+        session = choose(bus, "second", types=2)
+        with listen(bus, "org.freedesktop.portal.Session", "Closed", session) as closed:
+            node = start_stream(bus, session, "second", kind=2)
+            last = Stream(resources, bus, session, node, backend, report_disconnect=True)
+            last.expect(PRIVATE)
+            assert first.mask[0] != last.mask[0]
+            first.revoked()
+            remove_peer()
+            closed()
+        denied(bus, session)
+        last.disconnected(PRIVATE)
+        first.revoked()
+        assert owner(bus, PORTAL) == frontend
+        print("quiet", flush=True)
 
 
 def consume():
@@ -591,7 +699,10 @@ def consume():
     source_types = bus.call_sync(PORTAL, PATH, "org.freedesktop.DBus.Properties", "Get",
                                  GLib.Variant("(ss)", (CAST, "AvailableSourceTypes")), None,
                                  Gio.DBusCallFlags.NO_AUTO_START, 8000, None)
-    assert source_types.unpack() == (1,)
+    assert source_types.unpack() == (3,)
+    if WINDOWS:
+        window_requests(bus, backend, frontend)
+        return
     choose(bus, 0)
     with ExitStack() as resources, ADVANCE.open("wb", buffering=0) as paint:
         original = detach(bus, backend, frontend, paint)
@@ -600,7 +711,7 @@ def consume():
         previous = None
         for attempt, action in ((2, "stop"), (3, "lock")):
             session = choose(bus, attempt)
-            node = start_monitor(bus, session, attempt)
+            node = start_stream(bus, session, attempt)
             stream = Stream(resources, bus, session, node, backend)
             first, second = PUBLIC[2 * attempt - 2:2 * attempt]
             stream.expect(first)
@@ -643,18 +754,23 @@ def consume():
                 print("quiet", flush=True)
 
 
-def shown(count):
+def shown(count, layout="master-stack", *, hidden=0, dialog=False):
     state = inventory()["state"]
     head, = state["outputs"]
     view = head["displayed"]
-    if not view or view["overview"] or view["layout"] != "master-stack":
+    if not view or view["overview"] or view["layout"] != layout:
         return None
     workspace, = [w for w in head["workspaces"] if w["key"] == view["workspace"]]
-    placements = workspace["placements"]
-    if len(placements) == count and all(p["displayed"] and p["controller"] for p in placements):
+    if len(workspace["placements"]) != count + hidden:
+        return None
+    placements = [p for p in workspace["placements"] if p["displayed"]]
+    if len(placements) == count and all(p["controller"] for p in placements):
         focused = [p["window"] for p in placements if p["focused"]]
         if focused:
             assert len(focused) == 1 and state["keyboard"] == head["key"]
+            pinned = [p["window"] for p in placements if p.get("always_on_top")]
+            if pinned != (focused if dialog else []):
+                return None
             return [p["window"] for p in placements], focused[0]
 
 
@@ -673,7 +789,7 @@ def locked(before):
     return event["revision"]
 
 
-def workflow(keyboard, consumer, tiles):
+def workflow(keyboard, consumer, tiles, layout):
     # Separate call sites let the guest report the first failed contract by
     # traceback coordinates alone. No error/status payload is logged.
     def fail_media(kind):
@@ -734,7 +850,7 @@ def workflow(keyboard, consumer, tiles):
             assert expected.startswith(chunk, offset)
             offset += len(chunk)
 
-    def frame():
+    def frame_received():
         expect(b"sample")
         expect(b"negotiated")
         expect(b"sized")
@@ -742,22 +858,28 @@ def workflow(keyboard, consumer, tiles):
         expect(b"masked")
         expect(b"public")
 
-    def first_frame():
+    def first_frame(kind=b"monitor", *, full=False):
         expect(b"start-reply")
         expect(b"authorized")
         expect(b"transient")
         expect(b"single-stream")
-        expect(b"monitor")
+        expect(kind)
         expect(b"remote")
         expect(b"pipeline")
         expect(b"play-requested")
-        frame()
+        if full:
+            expect(b"sample")
+            expect(b"negotiated")
+            expect(b"sized")
+            expect(b"monocle")
+        else:
+            frame_received()
 
     def live(checkpoint):
         first_frame()
         expect(checkpoint)
         expect(b"updated")
-        frame()
+        frame_received()
         expect(b"owners")
         expect(b"live")
 
@@ -766,30 +888,39 @@ def workflow(keyboard, consumer, tiles):
         press(keyboard, code)
         key(keyboard, e.KEY_LEFTALT, False)
 
+    hidden = 0
+
     def prompt():
-        view = shown(3)
+        view = shown(len(tiles) + 1, layout, hidden=hidden, dialog=True)
         return view if view and view[1] not in tiles else None
 
     prompts = []
 
-    def choose_monitor(*, cancel=False, policy=None):
+    def choose_source(*, row=e.KEY_1, cancel=False, policy=None):
         expect(b"prompt")
         windows, chooser = wait_for(prompt)
         assert all(tile in windows for tile in tiles) and chooser not in tiles + prompts
         prompts.append(chooser)
         frame = desktop(None, focused=True)
-        # Select the sole listed monitor. Selection alone is not approval.
-        alt(e.KEY_1)
+        if policy == "unselected":
+            # Alt+S must not approve a default, even with a single window.
+            alt(e.KEY_S)
+            consumer.stdin.write(b"check\n")
+            expect(b"pending")
+        alt(row)
         desktop(frame, focused=True)
-        assert shown(3) == (windows, chooser)
-        if policy:
+        assert prompt() == (windows, chooser)
+        if policy == "withdraw":
+            consumer.stdin.write(b"withdraw\n")
+            expect(b"withdraw")
+        elif policy in ("swapped", "reordered"):
             consumer.stdin.write(b"reload\n")
             expect(policy.encode())
             if policy == "reordered":
-                assert shown(3) == (windows, chooser)
+                assert prompt() == (windows, chooser)
                 consumer.stdin.write(b"check\n")
                 expect(b"pending")
-        interrupt = policy == "swapped"
+        interrupt = policy in ("swapped", "withdraw")
         if cancel or interrupt:
             if cancel:
                 press(keyboard, e.KEY_ESC)
@@ -800,16 +931,92 @@ def workflow(keyboard, consumer, tiles):
         else:
             alt(e.KEY_S)
             expect(b"selected")
-        assert wait_for(lambda: shown(2))[0] == tiles
+        remaining = tiles[:1] if policy == "withdraw" else tiles
+        assert wait_for(lambda: shown(len(remaining), layout, hidden=hidden))[0] == remaining
         consumer.stdin.write(b"dismissed\n")
 
-    choose_monitor(cancel=True)
-    choose_monitor()
+    def add_peer():
+        nonlocal tiles
+        original = tiles[0]
+        wait_for(lambda: shown(1) and not RECOLOR.exists())
+        frame = desktop(None, focused=True)
+        chord(keyboard, e.KEY_Y)
+        desktop(frame, focused=True, ready=lambda: RECOLOR.is_fifo() and shown(2))
+        tiles, _ = shown(2)
+        assert tiles[0] == original
+        # Both are normal, public clients. The second must be visible on
+        # the physical desktop, never through a grant for the first.
+        from PIL import Image
+        path, _ = capture(keyboard, e.KEY_LEFTSHIFT, (1280, 720))
+        try:
+            with Image.open(path) as image:
+                assert {image.getpixel((x, 360))[:3] for x in (320, 960)} == {PUBLIC[0], PRIVATE}
+        finally:
+            path.unlink()
+        consumer.stdin.write(b"pair\n")
+
+    def stop_share():
+        chord(keyboard, e.KEY_LEFTSHIFT, e.KEY_S)
+        consumer.stdin.write(b"stop\n")
+        expect(b"replaced")
+
+    if WINDOWS:
+        expect(b"denied")
+        choose_source(cancel=True, policy="unselected")
+        choose_source()
+        first_frame(b"window", full=True)
+        stop_share()
+        frame = desktop(None, focused=True)
+        chord(keyboard, e.KEY_LEFTSHIFT, e.KEY_M)
+        layout = "master-stack"
+        desktop(frame, focused=True, ready=lambda: shown(1))
+        add_peer()
+        # The chooser must get a key while the other tile remains covered.
+        # Escape restores the expanded owner, not the previously hidden tile.
+        for code in (e.KEY_M, e.KEY_F):
+            pair, owner = wait_for(lambda: shown(2))
+            assert pair == tiles
+            frame = desktop(None, focused=True)
+            chord(keyboard, code)
+            hidden = 1
+            tiles = [owner]
+            desktop(frame, focused=True, ready=lambda: shown(1, hidden=1) == (tiles, owner))
+            consumer.stdin.write(b"expanded\n")
+            choose_source(cancel=True)
+            frame = desktop(None, focused=True)
+            chord(keyboard, code)
+            hidden = 0
+            tiles = pair
+            desktop(frame, focused=True, ready=lambda: shown(2) == (pair, owner))
+        choose_source(row=e.KEY_2, policy="withdraw")
+        add_peer()
+        choose_source(row=e.KEY_2)
+        expect(b"withdraw")
+        expect(b"denied")
+        add_peer()
+        # Monitor is row 1 in the mixed chooser, then the two windows.
+        choose_source(row=e.KEY_2)
+        first_frame(b"window")
+        frame_received()
+        expect(b"mixed")
+        stop_share()
+        choose_source(row=e.KEY_2)
+        first_frame(b"window")
+        expect(b"withdraw")
+        expect(b"denied")
+        expect(b"disconnected")
+        expect(b"quiet")
+        assert consumer.wait(timeout=10) == 0
+        assert wait_for(lambda: shown(1))[0] == tiles[:1]
+        return
+
+    choose_source(cancel=True)
+    choose_source()
     first_frame()
     expect(b"paused")
     expect(b"denied")
     expect(b"updated")
-    frame()
+    frame_received()
     expect(b"resumed")
     expect(b"owners")
     expect(b"detached")
@@ -817,20 +1024,20 @@ def workflow(keyboard, consumer, tiles):
     expect(b"denied")
     expect(b"owners")
 
-    choose_monitor(policy="swapped")
+    choose_source(policy="swapped")
     expect(b"replaced")
-    choose_monitor(policy="reordered")
+    choose_source(policy="reordered")
     first_frame()
     expect(b"repeated")
     expect(b"reload-rejected")
     expect(b"updated")
-    frame()
+    frame_received()
     expect(b"owners")
     expect(b"restored")
     expect(b"replaced")
     expect(b"disconnected")
 
-    choose_monitor()
+    choose_source()
     live(b"reload-rejected")
     chord(keyboard, e.KEY_LEFTSHIFT, e.KEY_S)
     consumer.stdin.write(b"stop\n")
@@ -838,7 +1045,7 @@ def workflow(keyboard, consumer, tiles):
     expect(b"drained")
     expect(b"replaced")
 
-    choose_monitor()
+    choose_source()
     live(b"retired")
     before = inventory()
     chord(keyboard, e.KEY_L)
@@ -857,16 +1064,21 @@ def main(keyboard):
     wait_for((RUNTIME / "bus").is_socket)
     start(export=False)
     check_environment()
-    frame = desktop(None, focused=True, ready=lambda: ADVANCE.is_fifo() and RECOLOR.is_fifo())
+    frame = desktop(None, focused=True, ready=lambda: ADVANCE.is_fifo() and (WINDOWS or RECOLOR.is_fifo()))
     chord(keyboard, e.KEY_SPACE)
-    desktop(frame, focused=True)
-    tiles, _ = wait_for(lambda: shown(2))
+    frame = desktop(frame, focused=True)
+    layout = "master-stack"
+    if WINDOWS:
+        chord(keyboard, e.KEY_LEFTSHIFT, e.KEY_M)
+        desktop(frame, focused=True)
+        layout = "monocle"
+    tiles, _ = wait_for(lambda: shown(1 if WINDOWS else 2, layout))
     options = pilot()
     options["env"].update(DBUS_SESSION_BUS_ADDRESS=BUS, PYTHONPATH=os.environ["PYTHONPATH"])
     with Popen([INSTALLED / "cast-python", __file__, "--consumer"], stdin=PIPE, stdout=PIPE,
                stderr=DEVNULL, bufsize=0, **options) as consumer:
         try:
-            workflow(keyboard, consumer, tiles)
+            workflow(keyboard, consumer, tiles, layout)
         finally:
             if consumer.poll() is None:
                 consumer.kill()
@@ -877,7 +1089,7 @@ if __name__ == "__main__":
     args = sys.argv[1:]
     if len(args) == 2 and args[0] == "--login":
         login(args[1])
-    elif len(args) == 2 and args[0] == "--tile" and args[1] in ("public", "private"):
+    elif len(args) == 2 and args[0] == "--tile" and args[1] in ("public", "private", "peer"):
         tile(args[1])
     elif args == ["--consumer"]:
         import gi
@@ -891,6 +1103,9 @@ if __name__ == "__main__":
     elif not args and os.getuid() == os.geteuid() == 0:
         with devices(keys=KEYS) as (keyboard, _), open_pad(), redirect_stdout(None):
             main(keyboard)
-        print("cast: equivalent reloads preserved consent and video; policy changes, stop and lock revoked access")
+        if WINDOWS:
+            print("cast: Monocle, maximized and fullscreen consent; masked public peer; three withdrawals")
+        else:
+            print("cast: equivalent reloads preserved consent and video; policy changes, stop and lock revoked access")
     else:
         raise SystemExit("invalid cast guest invocation")

@@ -706,6 +706,18 @@ impl Layout {
         !self.summoned(id) && matches!(self.layer(id), Some(Layer::Tile | Layer::Float))
     }
 
+    fn pin(&mut self, id: WindowId, origin: UnderPin) {
+        let tile = self.tiles.get_mut(&id).unwrap();
+        if tile.pinned_from.is_some() {
+            return;
+        }
+        if self.raised == Some(id) {
+            self.raised = None;
+        }
+        tile.pinned_from = Some(origin);
+        self.pins.push(id);
+    }
+
     fn unpin(&mut self, id: WindowId) {
         if self
             .tiles
@@ -741,11 +753,20 @@ impl Layout {
         } else {
             return false;
         };
-        if self.raised == Some(id) {
-            self.raised = None;
+        self.pin(id, origin);
+        true
+    }
+
+    /// Place an initial float above even an expanded neighbor. Updating a
+    /// pin's bounds keeps its stack position and original return layer.
+    pub fn set_pinned_bounds(&mut self, id: WindowId, bounds: Rect) -> bool {
+        if self.summoned(id) || self.expansion.is_some_and(|(window, _)| window == id) {
+            return false;
         }
-        self.tiles.get_mut(&id).unwrap().pinned_from = Some(origin);
-        self.pins.push(id);
+        if !self.set_float_bounds(id, Some(bounds)) {
+            return false;
+        }
+        self.pin(id, UnderPin::Float);
         true
     }
 

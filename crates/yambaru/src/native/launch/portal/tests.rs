@@ -1,7 +1,6 @@
 use std::fs;
-use std::io::Write;
-use std::net::Shutdown;
-use std::os::fd::FromRawFd;
+use std::io::{IoSlice, Write};
+use std::os::fd::{AsFd, FromRawFd};
 use std::os::unix::net::UnixListener;
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
@@ -12,6 +11,7 @@ use nix::errno::Errno;
 use nix::sys::wait::{WaitPidFlag, waitpid};
 use nix::unistd::Pid;
 use rustix::io::{FdFlags, dup, fcntl_setfd};
+use rustix::net::{SendAncillaryBuffer, SendAncillaryMessage, SendFlags, sendmsg};
 
 use super::*;
 
@@ -139,8 +139,24 @@ async fn exercise() {
     portal.wait().await;
     assert!(matches!(portal.reconcile(true, 3, true), Change::None));
     assert_eq!(running(&portal.desktop), frontend);
-    portal.shutdown().await.unwrap();
+
+    // Only the active epoch may admit the child's private dialog socket.
+    socket.write_all(b"?").unwrap();
+    portal.wait().await;
+    let Change::Chooser(mut dialog) = portal.reconcile(true, 3, true) else {
+        panic!("no chooser")
+    };
+    let mut marker = [0];
+    dialog.read_exact(&mut marker).unwrap();
+    assert_eq!(marker, *b"D");
+    assert!(matches!(portal.reconcile(true, 3, true), Change::None));
+    socket.write_all(b"?").unwrap();
+    portal.wait().await;
+    assert!(matches!(portal.reconcile(true, 4, true), Change::Revoke));
+    portal.wait().await;
     reaped(next);
+    assert_eq!(running(&portal.desktop), frontend);
+    portal.shutdown().await.unwrap();
     reaped(frontend);
 }
 
@@ -163,12 +179,12 @@ async fn admit(portal: &mut Portal, epoch: u64) -> (UnixStream, Pid) {
     assert_eq!(pid, running(&portal.backend));
     // The child has reached the protocol barrier. Discard libtest's own
     // startup banner before allowing the probe to emit the readiness byte.
-    let State::Admitted { name, .. } = &portal.state else {
+    let State::Admitted { control, .. } = &portal.state else {
         unreachable!()
     };
     loop {
-        match (&**name).read(&mut [0; 256]) {
-            Ok(0) => panic!("readiness pipe closed"),
+        match (&**control).read(&mut [0; 256]) {
+            Ok(0) => panic!("control socket closed"),
             Ok(_) => (),
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
             Err(error) => panic!("{error}"),
@@ -236,9 +252,28 @@ fn probe(ordinary: bool) {
     if !ordinary {
         let mut byte = [0];
         socket.read_exact(&mut byte).unwrap();
-        let mut name = UnixStream::from(dup(io::stdout()).unwrap());
-        name.write_all(&byte).unwrap();
-        name.shutdown(Shutdown::Write).unwrap();
+        let mut control = UnixStream::from(dup(io::stdout()).unwrap());
+        control.write_all(&byte).unwrap();
+        while socket.read_exact(&mut byte).is_ok() {
+            assert_eq!(byte, *b"?");
+            let (mut client, server) = UnixStream::pair().unwrap();
+            client.write_all(b"D").unwrap();
+            let fds = [server.as_fd()];
+            let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
+            let mut ancillary = SendAncillaryBuffer::new(&mut space);
+            assert!(ancillary.push(SendAncillaryMessage::ScmRights(&fds)));
+            assert_eq!(
+                sendmsg(
+                    &control,
+                    &[IoSlice::new(b"C")],
+                    &mut ancillary,
+                    SendFlags::empty()
+                )
+                .unwrap(),
+                1
+            );
+        }
+        return;
     }
     // Keep both direct children alive through settlement, without depending
     // on any other processes or on an external user session.

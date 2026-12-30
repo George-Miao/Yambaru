@@ -17,7 +17,7 @@ in
 {
   options.programs.yambaru = {
     enable = lib.mkEnableOption "the selectable Yambaru Wayland session and swaylock PAM service";
-    portals.enable = lib.mkEnableOption "Yambaru's monitor sharing portal" // {
+    portals.enable = lib.mkEnableOption "Yambaru's screen sharing portal" // {
       description = ''
         Register the ScreenCast backend for Yambaru sessions only. Requires
         Yambaru, XDG desktop portals, D-Bus, PipeWire and WirePlumber. Also

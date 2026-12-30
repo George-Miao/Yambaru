@@ -462,6 +462,58 @@ fn pins_keep_their_own_stack_and_restore_their_underlying_layers() {
 }
 
 #[test]
+fn initial_pin_over_an_expansion_returns_to_an_ordinary_float() {
+    let output = rect(-300, 10, 800, 600);
+    let bounds = rect(10, 20, 180, 160);
+    for kind in [Expansion::Maximized, Expansion::Fullscreen] {
+        let mut state = layout(&[A, B]);
+        state.reserved.top = 40;
+        assert!(state.expand(Some((A, kind))));
+        let resident = state.solve(output).unwrap();
+        assert!(state.insert(C, Limits::default()));
+        assert!(!state.toggle_always_on_top(C, output, bounds.size));
+        assert!(state.set_pinned_bounds(C, rect(0, 0, 120, 80)));
+        assert!(state.set_pinned_bounds(C, bounds));
+        let plan = state.solve(output).unwrap();
+        assert_eq!(order(&plan), [A, C]);
+        assert_eq!(slot(&plan, A), slot(&resident, A));
+        let pin = slot(&plan, C);
+        assert_eq!(pin.layer, Layer::Float);
+        assert_eq!(pin.rect, rect(-290, 70, 180, 160));
+        assert_eq!(pin.clip, Some(pin.rect));
+
+        assert!(state.toggle_always_on_top(C, output, bounds.size));
+        assert!(!state.always_on_top(C));
+        assert_eq!(state.expansion(), Some((A, kind)));
+        assert_eq!(state.solve(output).unwrap(), resident);
+        assert!(state.expand(None));
+        let ordinary = state.solve(output).unwrap();
+        assert_eq!(order(&ordinary), [A, B, C]);
+        assert_eq!(slot(&ordinary, C), pin);
+    }
+}
+
+#[test]
+fn initial_pin_rejects_missing_expanded_and_summoned_windows_without_moving_them() {
+    let mut state = layout(&[A, B]);
+    let output = rect(0, 0, 800, 600);
+    let bounds = rect(40, 30, 220, 180);
+    assert!(state.expand(Some((A, Expansion::Fullscreen))));
+    state.scratchpad = Some((B, rect(10, 20, 300, 200)));
+    let original = state.solve(output).unwrap();
+    for id in [A, B, C] {
+        assert!(!state.set_pinned_bounds(id, bounds));
+        assert!(!state.always_on_top(id));
+    }
+    assert_eq!(state.solve(output).unwrap(), original);
+    state.scratchpad = None;
+    assert!(state.expand(None));
+    let restored = state.solve(output).unwrap();
+    assert_eq!(slot(&restored, A).layer, Layer::Tile);
+    assert_eq!(slot(&restored, B).layer, Layer::Tile);
+}
+
+#[test]
 fn floating_respects_constraints_visibility_and_the_available_work_area() {
     let mut state = layout(&[A, B]);
     let output = rect(5, 30, 401, 201);

@@ -121,6 +121,7 @@ pub(super) struct Decision {
     output: PlacementOutput,
     new_workspace: bool,
     floating: Option<Size>,
+    pinned: bool,
     disclose: bool,
 }
 
@@ -194,16 +195,18 @@ impl Workspaces {
             if let Some(work) = layout.work(area) {
                 let width = size.width().min(work.size.width());
                 let height = size.height().min(work.size.height());
-                layout.set_float_bounds(
-                    id,
-                    Some(Rect {
-                        origin: Point {
-                            x: ((work.size.width() - width) / 2) as i32,
-                            y: ((work.size.height() - height) / 2) as i32,
-                        },
-                        size: Size::new(width, height).unwrap(),
-                    }),
-                )
+                let bounds = Rect {
+                    origin: Point {
+                        x: ((work.size.width() - width) / 2) as i32,
+                        y: ((work.size.height() - height) / 2) as i32,
+                    },
+                    size: Size::new(width, height).unwrap(),
+                };
+                if decision.pinned {
+                    layout.set_pinned_bounds(id, bounds)
+                } else {
+                    layout.set_float_bounds(id, Some(bounds))
+                }
             } else {
                 false
             }
@@ -282,23 +285,32 @@ impl State {
     // Return true only for the ordinary map-focus path. An eligible switch
     // instead leaves restoration to the normal confirmed workspace receipt.
     pub(in crate::session) fn place_initial(&mut self, window: &Window, may_focus: bool) -> bool {
-        if self.claim_scratchpad(window, may_focus) {
+        let role = top(window);
+        let peer = role.wl_surface().client();
+        let chooser = peer.as_ref().is_some_and(server::is_portal_chooser);
+        if !chooser && self.claim_scratchpad(window, may_focus) {
             return false;
         }
         let lab = self.workspaces.as_ref().unwrap();
-        let role = top(window);
-        if lab.rules.0.is_empty()
-            || role.parent().is_some()
-            || !role
-                .wl_surface()
-                .client()
-                .as_ref()
-                .is_some_and(server::is_ordinary)
-        {
-            return may_focus;
-        }
-        let Some(placement) = app::committed(window, |id| lab.rules.0.get(id)) else {
-            return may_focus;
+        // Keep approval visible without displacing a Monocle or expanded
+        // source. Only an admitted chooser connection gets this placement.
+        let placement = if chooser {
+            &InitialPlacement {
+                floating: true,
+                new_workspace: false,
+                output: None,
+            }
+        } else {
+            if lab.rules.0.is_empty()
+                || role.parent().is_some()
+                || !peer.as_ref().is_some_and(server::is_ordinary)
+            {
+                return may_focus;
+            }
+            let Some(rule) = app::committed(window, |id| lab.rules.0.get(id)) else {
+                return may_focus;
+            };
+            rule
         };
         let preferred = placement.output.as_deref().and_then(|name| {
             let desktop = lab.scene.desktop();
@@ -318,6 +330,7 @@ impl State {
             },
             new_workspace: placement.new_workspace,
             floating: placement.floating.then(|| client.committed_size()),
+            pinned: chooser,
             disclose: !self.private_window(window),
         };
         let Some(id) = client

@@ -2,11 +2,14 @@
 //! without sleeps. The renderer tests share this private socketpair client.
 
 use std::fs::File;
+use std::io::ErrorKind;
 use std::os::fd::AsFd;
 use std::os::unix::fs::FileExt;
-use std::os::unix::net::UnixStream;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::time::{Duration, Instant};
 
+use compio::runtime::Runtime;
+use compio::time::timeout;
 use smithay::wayland::shm::BufferData;
 use wayland_client::protocol::{wl_buffer, wl_callback, wl_output, wl_registry, wl_shm, wl_shm_pool};
 use wayland_client::{Connection, Dispatch, EventQueue, QueueHandle, delegate_noop, event_created_child};
@@ -21,7 +24,8 @@ use wayland_protocols::ext::image_copy_capture::v1::client::ext_image_copy_captu
 use wayland_server::ListeningSocket;
 
 use super::{Session, Size};
-use crate::session::Target;
+use yambaru_core::layout::Mode;
+use crate::session::{Target, tests as desktop};
 
 #[derive(Default)]
 struct Client {
@@ -342,7 +346,7 @@ fn exercise(test: impl FnOnce(&mut Session, Portal)) {
         || {},
     )
     .unwrap();
-    session.state.enable_render_workspaces().unwrap();
+    session.state.enable_desktop().unwrap();
     let output = &session.outputs[0].head;
     session
         .state
@@ -352,6 +356,97 @@ fn exercise(test: impl FnOnce(&mut Session, Portal)) {
     let mut portal = Portal::new(&mut session);
     portal.start(&mut session, 0, false);
     test(&mut session, portal);
+}
+
+#[test]
+fn portal_chooser_covers_a_monocle_resident_only_until_the_broker_is_revoked() {
+    exercise(|session, mut portal| {
+        let output = session.workspace_output(0).unwrap();
+        let active = session
+            .workspace_scene()
+            .unwrap()
+            .desktop()
+            .active(output)
+            .unwrap();
+        session.workspace_layout(active, Mode::Monocle).unwrap();
+        let file = tempfile::tempfile().unwrap();
+        file.write_all_at(&[94; 16384], 0).unwrap();
+        let _resident = desktop::attach(session, &file);
+        session.present_workspaces().unwrap();
+        let hit = |session: &Session| session.state.window_at((56., 40.).into()).unwrap();
+        let resident = hit(session);
+        let (server, peer) = UnixStream::pair().unwrap();
+        session.admit_portal_chooser(server).unwrap();
+        let conn = Connection::from_socket(peer).unwrap();
+        let mut queue = conn.new_event_queue();
+        let mut client = desktop::Client::default();
+        conn.display().get_registry(&queue.handle(), ());
+        conn.flush().unwrap();
+        session.dispatch().unwrap();
+        desktop::receive(&mut queue, &mut client);
+
+        let file = tempfile::tempfile().unwrap();
+        file.write_all_at(&[185; 16384], 0).unwrap();
+        let root = desktop::configure_window(session, &conn, &mut queue, &mut client);
+        root.set_buffer_scale(2);
+        client.attach_buffer(&queue.handle(), &root, &file);
+        conn.flush().unwrap();
+        session.next_frame = Instant::now();
+        session.dispatch().unwrap();
+        session.present_workspaces().unwrap();
+        let chooser = hit(session);
+        assert_ne!(resident, chooser);
+        assert_eq!(session.state.focused(), Some(&chooser));
+
+        portal.capture(session);
+        session.dispatch_cast().unwrap();
+        session.present_workspaces().unwrap();
+        session.dispatch_cast().unwrap();
+        assert!(portal.read(session));
+        assert_eq!(portal.client.entries.len(), 1);
+        // The 32x32 protected overlay masks even the pixels beneath it.
+        // The resident still contributes on the uncovered side.
+        assert_eq!(
+            session.state.window_at((40., 40.).into()).as_ref(),
+            Some(&resident)
+        );
+        assert_eq!(portal.pixel(40, 40), [94, 94, 94, 255]);
+        assert_eq!(portal.pixel(56, 40), super::paint::BACKGROUND.to_ne_bytes());
+
+        // Keep the dialog's socket open. Broker revocation must retire the
+        // protected overlay without waiting for its process to cooperate.
+        session.portal_exited();
+        Runtime::new().unwrap().block_on(async {
+            timeout(Duration::from_secs(1), session.ready())
+                .await
+                .unwrap()
+                .unwrap();
+        });
+        session.dispatch().unwrap();
+        session.present_workspaces().unwrap();
+        assert_eq!(hit(session), resident);
+        assert_ne!(session.state.focused(), Some(&chooser));
+    });
+}
+
+#[test]
+fn portal_chooser_rejects_named_sockets_and_late_handoffs() {
+    exercise(|session, _portal| {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("named");
+        let listener = UnixListener::bind(&path).unwrap();
+        let client = UnixStream::connect(path).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        for stream in [server, client] {
+            let error = session.admit_portal_chooser(stream).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::InvalidInput);
+        }
+
+        let (server, _peer) = UnixStream::pair().unwrap();
+        session.state.stop_sharing();
+        let error = session.admit_portal_chooser(server).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::PermissionDenied);
+    });
 }
 
 #[test]

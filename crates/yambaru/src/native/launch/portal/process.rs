@@ -27,7 +27,7 @@ pub(super) enum Process {
 
 pub(super) struct Channel {
     pub(super) socket: UnixStream,
-    pub(super) name: UnixStream,
+    pub(super) control: UnixStream,
 }
 
 pub(super) struct Launch {
@@ -38,13 +38,13 @@ pub(super) struct Launch {
 impl Process {
     pub(super) fn broker(mut command: Command) -> Self {
         Self::Starting(spawn_blocking(move || {
-            let (name, writer) = UnixStream::pair()?;
-            name.set_nonblocking(true)?;
-            command.stdout(OwnedFd::from(writer));
+            let (control, peer) = UnixStream::pair()?;
+            control.set_nonblocking(true)?;
+            command.stdout(OwnedFd::from(peer));
             let Peer { child, socket } = connect(command)?;
             Ok(Launch {
                 child: Some(child),
-                channel: Some(Channel { socket, name }),
+                channel: Some(Channel { socket, control }),
             })
         }))
     }

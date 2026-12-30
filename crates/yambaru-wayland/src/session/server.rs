@@ -76,6 +76,7 @@ enum Authority {
     Shell,
     Clipboard,
     Portal,
+    PortalChooser,
     Locker(AtomicBool),
 }
 
@@ -127,6 +128,12 @@ pub(super) fn is_portal(client: &wayland_server::Client) -> bool {
     client
         .get_data::<Client>()
         .is_some_and(|data| matches!(data.authority, Authority::Portal))
+}
+
+pub(super) fn is_portal_chooser(client: &wayland_server::Client) -> bool {
+    client
+        .get_data::<Client>()
+        .is_some_and(|data| matches!(data.authority, Authority::PortalChooser))
 }
 
 pub(super) fn is_input_method(client: &wayland_server::Client) -> bool {
@@ -181,6 +188,31 @@ impl Session {
             }),
         )?;
         ime.admitted = true;
+        Ok(())
+    }
+
+    /// Admit the current broker's chooser on the desktop display. The
+    /// launcher must supply the server end of that launch's socketpair.
+    /// Its surfaces are private, but it has no capture authority.
+    pub fn admit_portal_chooser(&mut self, stream: UnixStream) -> io::Result<()> {
+        self.state.sync_cast();
+        if !self.portal_ready() || !self.portal_attached() {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        if !stream.local_addr()?.is_unnamed() || !stream.peer_addr()?.is_unnamed() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "expected a private portal chooser socketpair",
+            ));
+        }
+        let chooser = self.server.display.handle().insert_client(
+            stream,
+            Arc::new(Client {
+                authority: Authority::PortalChooser,
+                ..Client::default()
+            }),
+        )?;
+        self.state.replace_chooser(Some(chooser.id()));
         Ok(())
     }
 }

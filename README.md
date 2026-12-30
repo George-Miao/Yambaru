@@ -309,7 +309,7 @@ shows the saved path. Move the file elsewhere before logging out to keep it.
 The image contains the ordinary windows of the confirmed workspace.
 [Protected apps](#output-color-and-protected-windows), transient windows,
 popups, shell panels and client cursors are excluded.
-Wait for a stable desktop and stop any active monitor share first.
+Wait for a stable desktop and stop any active screen share first.
 Locking, leaving the seat, changing protection or losing the output
 cancels a pending save. If a captured app becomes protected even briefly
 while the PNG is being saved, take a new screenshot. The directory must
@@ -489,7 +489,7 @@ profile, accessing a session or launching configured commands.
 Check your profile with the same `yambaru` binary you use at login.
 [X11](#optional-x11-applications) requires a fixed `xwayland-satellite`
 path built into the binary, as in the shipped Nix package.
-[Monitor sharing](#optional-monitor-sharing) requires the optional
+[Screen sharing](#optional-screen-sharing) requires the optional
 portal-enabled build. The check neither probes installed tool or daemon
 paths nor starts those programs.
 
@@ -935,7 +935,7 @@ delay inhibitor even on failure. If the hook fails or the delay expires,
 sleep can proceed without protection. Do not rely on this hook alone for
 a locked screen on resume.
 
-## Optional monitor sharing
+## Optional screen sharing
 
 Sharing is off by default. Use a fresh [Yambaru login](#optional-wayland-login)
 on Linux 5.11 or later with pidfd support. A competing desktop portal on
@@ -961,8 +961,24 @@ server cannot confirm exclusive access, sharing is unavailable.
    `action = "stop-sharing"`. Every layout needs a reachable stop key
    that acts on press without a command or cooldown.
 
-When an app requests XDG ScreenCast, choose a connector in **Share a
-monitor** and press **Share**. Nothing is preselected. **Escape** cancels.
+When an app requests XDG ScreenCast, choose a source and press **Share**.
+Nothing is preselected. **Alt + 1** through **Alt + 9** select rows.
+**Alt + S** confirms a selection. **Escape** cancels.
+
+- **Entire monitor** includes newly opened windows on that monitor. The
+  cursor appears only if requested and permitted.
+- **Window N** shares just that application window at its displayed
+  position on a monitor-sized canvas. Other windows and the pointer stay
+  hidden. Numbers match the desktop's window numbers, not row positions.
+  The chooser receives no application names or window titles. If the
+  selected window stops being eligible, sharing ends. Reopening a window
+  under the same number does not restore permission.
+
+The requesting app decides what kinds of sources to request. A request for
+an embedded pointer can only share a monitor. If a window disappears while
+it is offered, request sharing again rather than choosing a replacement by
+number.
+
 A red border appears on the selected monitor before the first frame is
 sent. The stop key (default **Super + Shift + S**) cancels a prompt or
 stops the stream even if an app inhibits shortcuts.
@@ -973,15 +989,14 @@ cancels pending and active requests.
 resume without asking again. Use the Stop Sharing shortcut to end it.
 Reconnecting after the stream ends requires fresh approval.
 
-One monitor streams over PipeWire at up to 15 fps in SDR. **New windows
-can appear in the stream.** Only ordinary top-level windows without a
-parent and their permitted content are eligible. The cursor appears only
-if requested and permitted. The stream excludes
+One source streams over PipeWire at up to 15 fps in SDR. Only ordinary
+top-level windows without a parent and their permitted content are
+eligible. The stream excludes
 [private apps](#output-color-and-protected-windows), transient windows,
 popups, shell panels and notifications, input methods, drag icons, workspace
 strips, previews, indicators and the lock screen. This cannot hide content
-drawn inside a shared window. App IDs are not proof of identity. There is
-no window selection or remote control.
+drawn inside a shared window. App IDs are not proof of identity. Sharing
+never gives the receiver control of your input devices.
 
 If a window or client cursor becomes protected while its pixels are on
 the way to the receiver, the compositor clears the pending copy and ends
@@ -1208,6 +1223,7 @@ nix build -L .#checks.x86_64-linux.yambaru-x11-mixed-vm
 nix build -L .#checks.x86_64-linux.yambaru-x11-drag-vm
 nix build -L .#checks.x86_64-linux.yambaru-x11-to-wayland-vm
 nix build -L .#checks.x86_64-linux.yambaru-cast-vm
+nix build -L .#checks.x86_64-linux.yambaru-window-cast-vm
 nix build -L .#checks.x86_64-linux.yambaru-navigation-vm
 nix build -L .#checks.x86_64-linux.yambaru-devices-vm
 nix build -L .#checks.x86_64-linux.yambaru-desktop-vm
@@ -1236,9 +1252,9 @@ to a 100% display and back across unplug and reconnect. It checks output
 pixels, click coordinates and typing. `yambaru-x11-drag-vm` and
 `yambaru-x11-to-wayland-vm` use real GTK applications to check file drops
 in each direction, cancellation and X server loss.
-Use `cast` for headless capture
-permissions and `yambaru-cast-vm`
-for portal approval, PipeWire delivery and revocation. VM checks need KVM.
+Use `cargo xtask cast` for headless capture permissions. The installed
+`yambaru-cast-vm` and `yambaru-window-cast-vm` guests check portal
+approval, PipeWire video, excluded pixels and revocation. VM checks need KVM.
 The navigation guest exercises four-finger switching
 and three-finger drag. The devices guest checks held keys across reload and
 unplug, pointer settings, typing suppression, and lid and tablet switches.
@@ -1672,7 +1688,7 @@ PQ. The desktop waits for a settled display before launching startup apps.
 On failure Yambaru renders a fresh SDR frame and restores the connector
 settings. Waking a locked monitor also requires a new verified cover.
 
-[Desktop screenshots](#desktop-screenshots) and [monitor sharing](#optional-monitor-sharing)
+[Desktop screenshots](#desktop-screenshots) and [screen sharing](#optional-screen-sharing)
 stay in SDR on HDR displays. Each capture uses a separate render that
 excludes protected content. A change of signal cancels pending captures
 and ends sharing. Start a new share after the display settles.
@@ -1702,7 +1718,7 @@ Leave `scene.effect` commented out in a desktop profile.
 Set `private_apps = []` to clear protection by app ID. Output settings
 still require a restart, as do protected ID changes outside desktop mode.
 
-Changing the set of IDs stops [monitor sharing](#optional-monitor-sharing)
+Changing the set of IDs stops [screen sharing](#optional-screen-sharing)
 and cancels pending share requests and PNG exports. Sharing again requires
 fresh approval. Yambaru cannot recall frames or files already delivered.
 Reordering IDs or repeating them keeps the chooser open without approving

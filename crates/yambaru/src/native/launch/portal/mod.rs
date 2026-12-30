@@ -3,17 +3,19 @@ mod process;
 mod tests;
 
 use std::future::pending;
-use std::io::Read;
+use std::io::{IoSliceMut, Read};
+use std::mem::MaybeUninit;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, Instant};
-use std::{env, io};
+use std::{env, io, mem};
 
 use compio::runtime::fd::PollFd;
 use compio::time::sleep_until;
 use futures_lite::future::{or, zip};
 use process::{Channel, Process};
+use rustix::net::{RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, ReturnFlags, recvmsg};
 use yambaru_wayland::Session;
 
 use super::prepare;
@@ -39,10 +41,14 @@ enum State {
     Starting,
     Pending(Option<Channel>),
     Admitted {
-        name: PollFd<UnixStream>,
+        control: PollFd<UnixStream>,
         deadline: Instant,
     },
-    Serving(Instant),
+    Serving {
+        control: PollFd<UnixStream>,
+        since: Instant,
+        chooser: Option<UnixStream>,
+    },
     Failed,
     Revoked,
     Retry(Instant),
@@ -53,6 +59,7 @@ enum Change {
     Start,
     Frontend,
     Admit(UnixStream),
+    Chooser(UnixStream),
     Revoke,
 }
 
@@ -116,6 +123,12 @@ impl Portal {
                     self.revoke();
                 }
             }
+            Change::Chooser(socket) => {
+                if session.admit_portal_chooser(socket).is_err() {
+                    self.revoke();
+                    session.portal_exited();
+                }
+            }
             Change::Revoke => session.portal_exited(),
         }
     }
@@ -134,17 +147,17 @@ impl Portal {
             State::Starting if !current => self.revoke(),
             State::Pending(_) if !current || attached => self.revoke(),
             State::Pending(channel) => {
-                let Channel { socket, name } = channel.take().expect("unclaimed broker");
-                if let Ok(name) = PollFd::new(name) {
+                let Channel { socket, control } = channel.take().expect("unclaimed broker");
+                if let Ok(control) = PollFd::new(control) {
                     self.state = State::Admitted {
-                        name,
+                        control,
                         deadline: Instant::now() + STARTUP,
                     };
                     return Change::Admit(socket);
                 }
                 self.revoke();
             }
-            State::Admitted { .. } | State::Serving(_) | State::Failed
+            State::Admitted { .. } | State::Serving { .. } | State::Failed
                 if !current || !attached || failed =>
             {
                 self.revoke();
@@ -152,7 +165,10 @@ impl Portal {
                     return Change::Revoke;
                 }
             }
-            State::Serving(_) if matches!(self.desktop, Process::Idle) => {
+            State::Serving { chooser, .. } if chooser.is_some() => {
+                return Change::Chooser(chooser.take().unwrap());
+            }
+            State::Serving { .. } if matches!(self.desktop, Process::Idle) => {
                 // Never pass WAYLAND_SOCKET, a bus replacement option or a
                 // service-manager activation environment to the frontend.
                 return Change::Frontend;
@@ -163,7 +179,7 @@ impl Portal {
     }
 
     fn revoke(&mut self) {
-        if let State::Serving(since) = self.state
+        if let State::Serving { since, .. } = self.state
             && since.elapsed() >= MAX_RETRY
         {
             self.delay = Duration::ZERO;
@@ -183,15 +199,16 @@ impl Portal {
             Broker(Option<Channel>),
             Frontend,
             Ready(bool),
+            Chooser(Option<UnixStream>),
             Retry,
         }
         let status = async {
             match &self.state {
-                State::Admitted { name, deadline } => {
+                State::Admitted { control, deadline } => {
                     let signal = async {
                         let mut byte = [0];
-                        name.read_ready().await.is_ok()
-                            && matches!((&**name).read(&mut byte), Ok(1))
+                        control.read_ready().await.is_ok()
+                            && matches!((&**control).read(&mut byte), Ok(1))
                             && byte == *b"1"
                     };
                     let expiry = async {
@@ -199,6 +216,17 @@ impl Portal {
                         false
                     };
                     Wake::Ready(or(signal, expiry).await)
+                }
+                State::Serving {
+                    control,
+                    chooser: None,
+                    ..
+                } => {
+                    let dialog = async {
+                        control.read_ready().await.ok()?;
+                        receive_chooser(control)
+                    };
+                    Wake::Chooser(dialog.await)
                 }
                 State::Retry(deadline) => {
                     sleep_until(*deadline).await;
@@ -216,8 +244,24 @@ impl Portal {
         match wake {
             Wake::Frontend => (),
             Wake::Retry => self.state = State::Idle,
-            Wake::Ready(true) => self.state = State::Serving(Instant::now()),
-            Wake::Ready(false) => self.state = State::Failed,
+            Wake::Ready(true) => {
+                let State::Admitted { control, .. } = mem::replace(&mut self.state, State::Failed)
+                else {
+                    unreachable!("only an admitted broker can signal readiness")
+                };
+                self.state = State::Serving {
+                    control,
+                    since: Instant::now(),
+                    chooser: None,
+                };
+            }
+            Wake::Chooser(Some(socket)) => {
+                let State::Serving { chooser, .. } = &mut self.state else {
+                    unreachable!("only the serving broker can send a chooser")
+                };
+                *chooser = Some(socket);
+            }
+            Wake::Ready(false) | Wake::Chooser(None) => self.state = State::Failed,
             Wake::Broker(_) if matches!(self.state, State::Revoked) => self.revoke(),
             Wake::Broker(Some(channel)) => self.state = State::Pending(Some(channel)),
             Wake::Broker(None) if matches!(self.state, State::Starting) => self.revoke(),
@@ -289,4 +333,28 @@ fn inherit(command: &mut Command, names: &[&str]) {
             command.env(name, value);
         }
     }
+}
+
+// The readiness socket stays private to this broker. Each approval dialog
+// gets a fresh display connection, never the broker's capture connection.
+fn receive_chooser(control: &UnixStream) -> Option<UnixStream> {
+    let mut tag = [0];
+    let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
+    let mut ancillary = RecvAncillaryBuffer::new(&mut space);
+    let msg = recvmsg(
+        control,
+        &mut [IoSliceMut::new(&mut tag)],
+        &mut ancillary,
+        RecvFlags::CMSG_CLOEXEC,
+    )
+    .ok()?;
+    if msg.bytes != 1 || tag != *b"C" || msg.flags.contains(ReturnFlags::CTRUNC) {
+        return None;
+    }
+    let mut messages = ancillary.drain();
+    let RecvAncillaryMessage::ScmRights(mut fds) = messages.next()? else {
+        return None;
+    };
+    let socket = fds.next()?;
+    (fds.next().is_none() && messages.next().is_none()).then(|| UnixStream::from(socket))
 }
