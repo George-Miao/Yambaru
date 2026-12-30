@@ -49,11 +49,20 @@ let
       "xstate::xdnd::body::tests::rejects_empty_body"
       "xstate::xdnd::body::tests::rejects_excess_before_eof"
       "xstate::xdnd::body::tests::rejects_late_byte_at_hard_cap"
+      "xstate::xdnd::writer::tests::resumes_partial_writes_until_exact_limit_then_eof"
+      "xstate::xdnd::writer::tests::reports_disconnected_reader"
+      "xstate::xdnd::writer::tests::rejects_empty_and_oversized_properties_without_writing"
+      "xstate::xdnd::property::tests::rejects_partial_or_byte_encoded_targets"
+      "xstate::xdnd::property::tests::requires_complete_bytes_of_the_requested_type"
     ];
     postPatch = old.postPatch + ''
       cp ${./xwayland/xdnd.rs} src/xstate/xdnd.rs
       mkdir -p src/xstate/xdnd
+      cp ${./xwayland/drag.rs} src/server/drag.rs
       cp ${./xwayland/xdnd/body.rs} src/xstate/xdnd/body.rs
+      cp ${./xwayland/xdnd/outgoing.rs} src/xstate/xdnd/outgoing.rs
+      cp ${./xwayland/xdnd/property.rs} src/xstate/xdnd/property.rs
+      cp ${./xwayland/xdnd/writer.rs} src/xstate/xdnd/writer.rs
       # Only the destination can retire a dropped offer. SCTK 0.20.0
       # otherwise destroys it on the next wl_data_device.enter.
       patch -d "$cargoDepsCopy/source-registry-0/smithay-client-toolkit-0.20.0" \

@@ -888,12 +888,15 @@ let
     pkgs.runCommandCC "yambaru-drop"
       {
         nativeBuildInputs = [ pkgs.pkg-config ];
-        buildInputs = [ pkgs.gtk3 ];
+        buildInputs = [
+          pkgs.gtk3
+          pkgs.libx11
+        ];
       }
       ''
         mkdir -p "$out/bin"
         $CC -std=c11 -Wall -Wextra -Werror ${./drag.c} \
-          $(pkg-config --cflags --libs gtk+-3.0) -o "$out/bin/yambaru-drop"
+          $(pkg-config --cflags --libs gtk+-3.0 x11) -o "$out/bin/yambaru-drop"
       '';
 
   listener =
@@ -962,6 +965,21 @@ let
           environment.etc."session-test/swaylock".source = "${pkgs.swaylock}/bin/swaylock";
         };
     };
+  dragVm =
+    sessionName: params:
+    sessionVm
+      {
+        inherit sessionName;
+        sessionTest = ./x11_drag.py;
+        sessionLog = false;
+      }
+      {
+        boot.kernelParams = [ "yambaru.x11-drag-test=1" ] ++ params;
+        environment.etc."session-test/x11-drag-guest".source = ./x11_drag.py;
+        environment.systemPackages = [ dropClient ];
+        virtualisation = offline;
+      };
+
 in
 {
   yambaru-session =
@@ -1952,19 +1970,8 @@ in
         virtualisation = offline;
       };
 
-  yambaru-x11-drag-vm =
-    sessionVm
-      {
-        sessionName = "yambaru-x11-drag-vm";
-        sessionTest = ./x11_drag.py;
-        sessionLog = false;
-      }
-      {
-        boot.kernelParams = [ "yambaru.x11-drag-test=1" ];
-        environment.etc."session-test/x11-drag-guest".source = ./x11_drag.py;
-        environment.systemPackages = [ dropClient ];
-        virtualisation = offline;
-      };
+  yambaru-x11-drag-vm = dragVm "yambaru-x11-drag-vm" [ ];
+  yambaru-x11-to-wayland-vm = dragVm "yambaru-x11-to-wayland-vm" [ "yambaru.x11-source=1" ];
 
   yambaru-cast-vm =
     sessionVm

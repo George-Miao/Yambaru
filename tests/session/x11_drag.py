@@ -22,6 +22,7 @@ from x11 import child, satellite
 
 
 START = Path("/run/start-yambaru")
+FROM_X11 = "yambaru.x11-source=1" in Path("/proc/cmdline").read_text().split()
 
 
 def require_guest():
@@ -40,13 +41,14 @@ def login(connector):
     entry.read(INSTALLED / "yambaru.desktop")
     settings = (RUNTIME / "output.toml").read_text()
     assert connector in settings
-    settings += startup(["yambaru-drop", "wayland", "source"])
+    source, target = ("x11", "wayland") if FROM_X11 else ("wayland", "x11")
+    settings += startup(["yambaru-drop", source, "source"])
     settings += f'''xwayland = true
 [[keyboard.extra_bindings]]
 code = {e.KEY_Y}
 modifiers = ["super"]
 action = "spawn"
-command = ["yambaru-drop", "x11", "target"]
+command = ["yambaru-drop", "{target}", "target"]
 [[keyboard.extra_bindings]]
 code = {e.KEY_Y}
 modifiers = ["super", "shift"]
@@ -131,6 +133,17 @@ def overlap(mouse, start, end):
     assert marked("other-failed") and not marked("other-offered") and not marked("other-sent")
 
 
+def stop_bridge():
+    bridge = satellite()
+    options = pilot()
+    options["env"]["PYTHONPATH"] = os.environ["PYTHONPATH"]
+    run([sys.executable, __file__, "--stop-server"], check=True, timeout=3, **options)
+    wait_for(lambda: not bridge.exists())
+    for line in LOG.read_text(errors="replace").splitlines():
+        if line.startswith("yambaru: xwayland-satellite exited:"):
+            raise AssertionError(line)
+
+
 def interrupt(mouse, operation, points):
     try:
         expect("source-waiting")
@@ -143,14 +156,7 @@ def interrupt(mouse, operation, points):
             expect("target-declined")
         else:
             assert operation == "server-exit"
-            bridge = satellite()
-            options = pilot()
-            options["env"]["PYTHONPATH"] = os.environ["PYTHONPATH"]
-            run([sys.executable, __file__, "--stop-server"], check=True, timeout=3, **options)
-            wait_for(lambda: not bridge.exists())
-            for line in LOG.read_text(errors="replace").splitlines():
-                if line.startswith("yambaru: xwayland-satellite exited:"):
-                    raise AssertionError(line)
+            stop_bridge()
         assert not marked("source-sent") and not marked("target-received")
     finally:
         (RUNTIME / "drop-hold").unlink()
@@ -159,12 +165,14 @@ def interrupt(mouse, operation, points):
 def drag(keyboard, mouse, operation):
     for event in ("source-begin", "source-sent", "source-offered", "source-failed", "source-end",
                   "source-copied", "target-accept", "target-reject", "target-leave", "target-drop",
-                  "target-received", "target-declined", "source-waiting"):
+                  "target-received", "target-declined", "source-waiting", "source-rejected"):
         (RUNTIME / f"drop-{event}").unlink(missing_ok=True)
     points = third_window(keyboard) if operation == "overlap" else None
     delayed = operation in ("overlap", "server-exit", "withdraw")
     if delayed:
         (RUNTIME / "drop-hold").touch()
+    if operation == "target-exit":
+        (RUNTIME / "drop-delay").touch()
     y = 85 if operation == "refuse" else 360
     start, end = points[:2] if points else ((240, y), (950, y))
     aim_pointer(mouse, start)
@@ -173,6 +181,9 @@ def drag(keyboard, mouse, operation):
         wait_for(lambda: native()["seat"]["buttons_down"] == 1)
         aim_pointer(mouse, (start[0] + 80, start[1]))
         expect("source-begin")
+        if FROM_X11:
+            # Let the X11 toolkit find the desktop beyond the source window.
+            aim_pointer(mouse, (830, y))
         wait_for(lambda: native()["seat"]["drag"])
         aim_pointer(mouse, end)
         if operation == "refuse":
@@ -187,8 +198,35 @@ def drag(keyboard, mouse, operation):
         assert held["drag"] and held["buttons_down"] == 1 and held["grab_owner"] == "data_device"
         assert not any(marked(event) for event in ("source-sent", "source-failed", "source-end",
                                                   "target-drop", "target-received"))
+        if operation == "early":
+            (RUNTIME / "drop-early").touch()
+            expect("source-rejected")
+            assert not marked("target-drop") and not marked("source-sent")
+            (RUNTIME / "drop-early").unlink()
+        if operation == "source-exit":
+            stop_bridge()
+        if operation in ("source-exit", "early"):
+            # The X reply can beat destruction of the Wayland source.
+            expect("target-leave")
+            wait_for(lambda: not native()["seat"]["drag"])
+            assert native()["seat"]["buttons_down"] == 1
     finally:
         key(mouse, e.BTN_LEFT, False)
+    if operation == "source-exit":
+        released(operation)
+        assert not marked("target-drop") and not marked("target-received")
+        return
+    if operation == "target-exit":
+        expect("source-waiting")
+        assert marked("target-drop") and not marked("target-received")
+        (RUNTIME / "drop-withdraw").touch()
+        expect("source-rejected")
+        expect("source-end")
+        assert not marked("source-sent") and not marked("target-received")
+        (RUNTIME / "drop-withdraw").unlink()
+        (RUNTIME / "drop-delay").unlink()
+        released(operation)
+        return
     if delayed:
         interrupt(mouse, operation, points)
     expect("source-end")
@@ -196,6 +234,8 @@ def drag(keyboard, mouse, operation):
         expect("target-received")
         assert marked("source-sent") and marked("source-copied") and marked("target-drop")
         assert not marked("source-failed")
+    elif operation == "early":
+        assert not marked("source-sent") and not marked("target-drop") and not marked("target-received")
     elif delayed:
         assert marked("source-failed") and not marked("target-received")
     else:
@@ -204,6 +244,10 @@ def drag(keyboard, mouse, operation):
         if operation == "refuse":
             assert not marked("source-offered")
     assert not marked("target-duplicate") and not marked("target-error")
+    released(operation)
+
+
+def released(operation):
     wait_for(lambda: not native()["seat"]["buttons_down"])
     seat = native()["seat"]
     assert not seat["drag"] and not seat["grabbed"] and seat["presses"] == seat["releases"]
@@ -241,24 +285,40 @@ def workflow(keyboard, mouse):
     source, = windows()
     pair, bridge = start_target(keyboard, source)
     verify_points(keyboard)
-    for operation in ("refuse", "leave", "copy", "overlap"):
+    for operation in ("refuse", "leave", "copy"):
         drag(keyboard, mouse, operation)
         wait_for(lambda: windows() == pair)
         assert satellite() == bridge
-    verify_points(keyboard)
-    drag(keyboard, mouse, "server-exit")
-    wait_for(lambda: windows() == [source])
-    pair, replacement = start_target(keyboard, source)
-    assert replacement != bridge
-    verify_points(keyboard)
-    drag(keyboard, mouse, "copy")
-    drag(keyboard, mouse, "withdraw")
-    wait_for(lambda: windows() == [source])
-    assert satellite() == replacement
+    if FROM_X11:
+        drag(keyboard, mouse, "target-exit")
+        wait_for(lambda: windows() == [source])
+        pair, same = start_target(keyboard, source)
+        assert same == bridge
+        verify_points(keyboard)
+        drag(keyboard, mouse, "copy")
+        assert marked("source-retired")
+        drag(keyboard, mouse, "early")
+        drag(keyboard, mouse, "source-exit")
+        wait_for(lambda: windows() == [window for window in pair if window != source])
+    else:
+        drag(keyboard, mouse, "overlap")
+        wait_for(lambda: windows() == pair)
+        assert satellite() == bridge
+        verify_points(keyboard)
+        drag(keyboard, mouse, "server-exit")
+        wait_for(lambda: windows() == [source])
+        pair, replacement = start_target(keyboard, source)
+        assert replacement != bridge
+        verify_points(keyboard)
+        drag(keyboard, mouse, "copy")
+        drag(keyboard, mouse, "withdraw")
+        wait_for(lambda: windows() == [source])
+        assert satellite() == replacement
+        bridge = replacement
     offset = LOG.stat().st_size
     chord(keyboard, e.KEY_LEFTSHIFT, e.KEY_Q)
     diagnostic(offset, "desktop: clean exit")
-    wait_for(lambda: not replacement.exists())
+    wait_for(lambda: not bridge.exists())
 
 
 if __name__ == "__main__":
@@ -270,6 +330,9 @@ if __name__ == "__main__":
     elif len(sys.argv) == 1 and os.getuid() == os.geteuid() == 0:
         with devices(keys=KEYS) as (keyboard, mouse), open_pad(), redirect_stdout(None):
             workflow(keyboard, mouse)
-        print("X11: native to X11 URI refusal, leave, copy, overlap, restart, withdrawal and shutdown")
+        if FROM_X11:
+            print("X11: X11 to native URI refusal, leave, copy, late reply, early drop, source exit and shutdown")
+        else:
+            print("X11: native to X11 URI refusal, leave, copy, overlap, restart, withdrawal and shutdown")
     else:
         raise SystemExit("invalid X11 drag guest invocation")

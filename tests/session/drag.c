@@ -60,11 +60,74 @@ static gboolean draw(GtkWidget *widget, cairo_t *cr, gpointer data) {
     return TRUE;
 }
 
+// A real X owner can answer after its previous conversion has already
+// been cancelled. Delay that one reply until the next request reaches us.
+static XSelectionRequestEvent delayed;
+static Window sender, recipient;
+
+static GdkFilterReturn inspect_xdnd(GdkXEvent *raw, GdkEvent *event, gpointer data) {
+    (void)event;
+    GdkDisplay *display = data;
+    XEvent *incoming = raw;
+    if (incoming->type != SelectionRequest)
+        return GDK_FILTER_CONTINUE;
+    XSelectionRequestEvent *request = &incoming->xselectionrequest;
+    if (request->selection != gdk_x11_get_xatom_by_name_for_display(display, "XdndSelection") ||
+        request->target != gdk_x11_atom_to_xatom_for_display(display, uri_type))
+        return GDK_FILTER_CONTINUE;
+    if (command("delay")) {
+        delayed = *request;
+        mark("waiting");
+        return GDK_FILTER_REMOVE;
+    }
+    if (delayed.requestor != None) {
+        const unsigned char old[] = "file:///tmp/retired.txt\r\n";
+        gdk_x11_display_error_trap_push(display);
+        XChangeProperty(delayed.display, delayed.requestor, delayed.property, delayed.target,
+                        8, PropModeReplace, old, sizeof(old) - 1);
+        int error = gdk_x11_display_error_trap_pop(display);
+        if (error != BadWindow || request->requestor == delayed.requestor)
+            exit(1);
+        delayed.requestor = None;
+        mark("retired");
+    }
+    return GDK_FILTER_CONTINUE;
+}
+
+// Having received Copy status is not equivalent to a physical release.
+static gboolean premature(gpointer data) {
+    GdkDisplay *display = data;
+    if (!sender || !command("early"))
+        return G_SOURCE_CONTINUE;
+    Display *x11 = gdk_x11_display_get_xdisplay(display);
+    XEvent drop = {0};
+    drop.xclient.type = ClientMessage;
+    drop.xclient.window = recipient;
+    drop.xclient.message_type = gdk_x11_get_xatom_by_name_for_display(display, "XdndDrop");
+    drop.xclient.format = 32;
+    drop.xclient.data.l[0] = sender;
+    drop.xclient.data.l[2] = CurrentTime;
+    if (!XSendEvent(x11, drop.xclient.window, False, NoEventMask, &drop))
+        exit(1);
+    XFlush(x11);
+    sender = None;
+    return G_SOURCE_REMOVE;
+}
+
 static void feedback(GdkDragContext *context, GdkDragAction action, gpointer data) {
-    (void)context;
     (void)data;
-    if (action == GDK_ACTION_COPY)
-        mark("offered");
+    sender = None;
+    if (action != GDK_ACTION_COPY)
+        return;
+    GdkWindow *origin = gdk_drag_context_get_source_window(context);
+    if (GDK_IS_X11_WINDOW(origin)) {
+        GdkWindow *destination = gdk_drag_context_get_dest_window(context);
+        if (!destination)
+            exit(1);
+        sender = GDK_WINDOW_XID(origin);
+        recipient = GDK_WINDOW_XID(destination);
+    }
+    mark("offered");
 }
 
 static void begin(GtkWidget *widget, GdkDragContext *context, gpointer data) {
@@ -79,9 +142,13 @@ static void begin(GtkWidget *widget, GdkDragContext *context, gpointer data) {
 }
 
 static void ended(GtkWidget *widget, GdkDragContext *context, gpointer data) {
-    (void)widget;
     (void)data;
-    if (gdk_drag_context_get_selected_action(context) == GDK_ACTION_COPY)
+    // GTK consumes XDND client messages in its own filter. The last
+    // selected action can remain Copy even after a failed XdndFinished.
+    sender = None;
+    if (GDK_IS_X11_DISPLAY(gtk_widget_get_display(widget)) && !gdk_drag_drop_succeeded(context))
+        mark("rejected");
+    else if (gdk_drag_context_get_selected_action(context) == GDK_ACTION_COPY)
         mark("copied");
     mark("end");
     if (strcmp(role, "other") == 0)
@@ -148,6 +215,10 @@ static gboolean motion(GtkWidget *widget, GdkDragContext *context, gint x, gint 
 static gboolean withdraw(gpointer window) {
     if (!command("withdraw"))
         return G_SOURCE_CONTINUE;
+    if (GDK_IS_WAYLAND_DISPLAY(gtk_widget_get_display(GTK_WIDGET(window)))) {
+        gtk_main_quit();
+        return G_SOURCE_REMOVE;
+    }
     gtk_widget_hide(GTK_WIDGET(window));
     gdk_display_sync(gtk_widget_get_display(GTK_WIDGET(window)));
     mark("hidden");
@@ -218,6 +289,10 @@ int main(int argc, char **argv) {
     gtk_container_add(GTK_CONTAINER(window), box);
     g_signal_connect(box, "draw", G_CALLBACK(draw), NULL);
     if (source) {
+        if (!wayland) {
+            gdk_window_add_filter(NULL, inspect_xdnd, display);
+            g_timeout_add(20, premature, display);
+        }
         gtk_drag_source_set(box, GDK_BUTTON1_MASK, &uri, 1, GDK_ACTION_COPY);
         g_signal_connect(box, "drag-begin", G_CALLBACK(begin), NULL);
         g_signal_connect(box, "drag-data-get", G_CALLBACK(send_uri), NULL);
@@ -226,8 +301,7 @@ int main(int argc, char **argv) {
     } else {
         // No implicit status, highlighting, retrieval or finish from GTK.
         gtk_drag_dest_set(box, 0, &uri, 1, GDK_ACTION_COPY);
-        if (!wayland)
-            g_timeout_add(20, withdraw, window);
+        g_timeout_add(20, withdraw, window);
         g_signal_connect(box, "drag-motion", G_CALLBACK(motion), NULL);
         g_signal_connect_swapped(box, "drag-leave", G_CALLBACK(mark), "leave");
         g_signal_connect(box, "drag-drop", G_CALLBACK(drop), NULL);

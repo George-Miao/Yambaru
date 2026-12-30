@@ -3,21 +3,27 @@
 //! authorize reading a native offer.
 
 mod body;
+mod outgoing;
+mod property;
+mod writer;
 
 use std::os::fd::{AsFd, BorrowedFd};
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use rustix::event::Timespec;
+pub(super) use outgoing::Outgoing;
+use rustix::event::{PollFlags, Timespec};
 use smithay_client_toolkit::data_device_manager::data_offer::DragOffer;
 use wayland_client::Proxy;
 use wayland_client::protocol::wl_data_device_manager::DndAction;
+use wayland_client::protocol::wl_data_source::{self, WlDataSource};
 use xcb::{Xid, res, x};
 
 use self::body::Body;
 use super::{WindowDims, XState};
 use crate::RealServerState;
 
-const URI: &str = "text/uri-list";
+pub(crate) const URI: &str = "text/uri-list";
 const FINISH_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub(crate) enum Message {
@@ -25,10 +31,55 @@ pub(crate) enum Message {
     Motion(DragOffer),
     Drop(DragOffer),
     Leave,
+    Source(WlDataSource, wl_data_source::Event),
+}
+
+// Property data arrives separately from SelectionNotify. Give each
+// conversion its own requestor, just as each visit gets its own XDND
+// source. A delayed owner can address neither the next property nor the
+// next recipient even when the proxy, application and MIME type match.
+struct Endpoint {
+    connection: Rc<xcb::Connection>,
+    id: x::Window,
+}
+
+impl Endpoint {
+    fn new(connection: &Rc<xcb::Connection>, parent: x::Window) -> Option<Self> {
+        let id = connection.generate_id();
+        connection
+            .send_and_check_request(&x::CreateWindow {
+                depth: 0,
+                wid: id,
+                parent,
+                x: 0,
+                y: 0,
+                width: 1,
+                height: 1,
+                border_width: 0,
+                class: x::WindowClass::InputOnly,
+                visual: x::COPY_FROM_PARENT,
+                value_list: &[],
+            })
+            .ok()?;
+        Some(Self {
+            connection: connection.clone(),
+            id,
+        })
+    }
+}
+
+impl Drop for Endpoint {
+    fn drop(&mut self) {
+        // Destroying our own window also releases its selection without
+        // disturbing any replacement owner.
+        let _ = self
+            .connection
+            .send_and_check_request(&x::DestroyWindow { window: self.id });
+    }
 }
 
 pub(super) struct Incoming {
-    source: x::Window,
+    source: Endpoint,
     target: x::Window,
     version: u32,
     offer: DragOffer,
@@ -104,15 +155,21 @@ impl Feedback {
 }
 
 impl XState {
-    pub(crate) fn drop_wait(&self) -> (Option<BorrowedFd<'_>>, Option<Timespec>) {
-        let Some(drop) = &self.incoming else {
+    pub(crate) fn drop_wait(&self) -> (Option<(BorrowedFd<'_>, PollFlags)>, Option<Timespec>) {
+        // Both directions use the same XdndSelection. There is only one
+        // active transfer, and the pipe lives no longer than its phase.
+        let (pipe, deadline) = if let Some(drop) = &self.incoming {
+            let pipe = match &drop.phase {
+                Phase::Reading { body, .. } => Some((body.as_fd(), PollFlags::IN)),
+                _ => None,
+            };
+            (pipe, drop.deadline)
+        } else if let Some(drag) = &self.outgoing {
+            drag.wait()
+        } else {
             return (None, None);
         };
-        let pipe = match &drop.phase {
-            Phase::Reading { body, .. } => Some(body.as_fd()),
-            _ => None,
-        };
-        let timeout = drop.deadline.map(|end| {
+        let timeout = deadline.map(|end| {
             let left = end.saturating_duration_since(Instant::now());
             Timespec {
                 tv_sec: left.as_secs() as _,
@@ -122,20 +179,28 @@ impl XState {
         (pipe, timeout)
     }
 
+    pub(crate) fn receiver_gone(&mut self, state: &mut RealServerState) {
+        self.end_export(state, false);
+    }
+
     pub(crate) fn drop_target_live(&self, state: &RealServerState) -> bool {
-        self.incoming.as_ref().is_none_or(|drop| {
-            drop.offer.inner().is_alive()
-                && state
-                    .drop_target(&drop.offer.surface)
-                    .is_some_and(|(window, ..)| window == drop.target)
-        })
+        self.outgoing.as_ref().is_none_or(|drag| drag.live(state))
+            && self.incoming.as_ref().is_none_or(|drop| {
+                drop.offer.inner().is_alive()
+                    && state
+                        .drop_target(&drop.offer.surface)
+                        .is_some_and(|(window, ..)| window == drop.target)
+            })
     }
 
     pub(super) fn pump_drops(&mut self, state: &mut RealServerState) {
         while let Some(event) = state.next_drop() {
             match event {
+                Message::Source(source, event) => self.source_event(state, source, event),
                 Message::Enter(offer) => {
-                    if self.incoming.as_ref().is_some_and(|d| d.offer.dropped) {
+                    if self.outgoing.is_some()
+                        || self.incoming.as_ref().is_some_and(|d| d.offer.dropped)
+                    {
                         // Only one XdndSelection can exist. A new drag cannot
                         // displace an accepted transfer, even during its read.
                         if offer.inner().is_alive() {
@@ -172,6 +237,7 @@ impl XState {
         if !self.drop_target_live(state) || self.drop_timed_out() {
             self.end_drop(false);
         }
+        self.progress_export(state);
     }
 
     // The X connection has already gone away. Destroy and flush while the
@@ -181,6 +247,7 @@ impl XState {
         // Make room for the destroy request even if both the kernel socket
         // and Wayland's outgoing buffer were full when the child exited.
         if state.flush_drop(end) {
+            self.outgoing = None;
             if let Some(drop) = self.incoming.take()
                 && drop.offer.inner().is_alive()
             {
@@ -229,28 +296,9 @@ impl XState {
             return;
         };
         let version = version.min(5);
-        // A fresh, unmapped source window for every entry prevents late X11
-        // replies for a previous visit from accepting the current offer.
-        let source = self.connection.generate_id();
-        if self
-            .connection
-            .send_and_check_request(&x::CreateWindow {
-                depth: 0,
-                wid: source,
-                parent: self.wm_window,
-                x: 0,
-                y: 0,
-                width: 1,
-                height: 1,
-                border_width: 0,
-                class: x::WindowClass::InputOnly,
-                visual: x::COPY_FROM_PARENT,
-                value_list: &[],
-            })
-            .is_err()
-        {
+        let Some(source) = Endpoint::new(&self.connection, self.wm_window) else {
             return;
-        }
+        };
         let incoming = Incoming {
             source,
             target,
@@ -332,7 +380,7 @@ impl XState {
         let selected = self
             .connection
             .send_and_check_request(&x::SetSelectionOwner {
-                owner: drop.source,
+                owner: drop.source.id,
                 selection: self.atoms.dnd_selection,
                 time: x::CURRENT_TIME,
             });
@@ -349,7 +397,7 @@ impl XState {
 
     fn message(&self, drop: &Incoming, kind: x::Atom, args: [u32; 4]) -> bool {
         let [a, b, c, d] = args;
-        let data = x::ClientMessageData::Data32([drop.source.resource_id(), a, b, c, d]);
+        let data = x::ClientMessageData::Data32([drop.source.id.resource_id(), a, b, c, d]);
         self.connection
             .send_and_check_request(&x::SendEvent {
                 propagate: false,
@@ -360,7 +408,10 @@ impl XState {
             .is_ok()
     }
 
-    pub(super) fn drop_event(&mut self, event: &xcb::Event, state: &RealServerState) -> bool {
+    pub(super) fn drop_event(&mut self, event: &xcb::Event, state: &mut RealServerState) -> bool {
+        if self.export_event(event, state) {
+            return true;
+        }
         let xcb::Event::X(event) = event else {
             return false;
         };
@@ -391,7 +442,7 @@ impl XState {
                 self.end_drop(false);
                 return false;
             }
-            x::Event::ClientMessage(e) if e.window() == drop.source => {
+            x::Event::ClientMessage(e) if e.window() == drop.source.id => {
                 let x::ClientMessageData::Data32(data) = e.data() else {
                     return true;
                 };
@@ -409,7 +460,7 @@ impl XState {
                 }
             }
             x::Event::SelectionClear(e)
-                if e.selection() == self.atoms.dnd_selection && e.owner() == drop.source =>
+                if e.selection() == self.atoms.dnd_selection && e.owner() == drop.source.id =>
             {
                 self.end_drop(false);
             }
@@ -444,12 +495,12 @@ impl XState {
         };
         let Some(drop) = self.incoming.as_ref().filter(|drop| {
             matches!(drop.phase, Phase::Dropped)
-                && drop.source == event.owner()
+                && drop.source.id == event.owner()
                 && request.property != x::ATOM_NONE
                 && recipient(
                     &self.connection,
                     self.atoms.dnd_selection,
-                    drop.source,
+                    drop.source.id,
                     drop.target,
                     request.window,
                 )
@@ -531,7 +582,7 @@ impl XState {
                     recipient(
                         connection,
                         atoms.dnd_selection,
-                        drop.source,
+                        drop.source.id,
                         drop.target,
                         request.window,
                     ) && connection
@@ -578,11 +629,6 @@ impl XState {
                 feedback(&drop.offer, false);
             }
         }
-        // Destroying our source also releases its selection, but cannot clear
-        // a replacement owner's selection.
-        let _ = self.connection.send_and_check_request(&x::DestroyWindow {
-            window: drop.source,
-        });
     }
 }
 

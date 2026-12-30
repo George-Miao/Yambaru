@@ -43,7 +43,7 @@
          server_state.run();
          display.flush_clients().unwrap();
  
-@@ -244,17 +265,33 @@
+@@ -244,17 +265,44 @@
              xstate.update_global_scale(scale);
          }
  
@@ -64,10 +64,21 @@
 +        let wait = |fds: &mut [PollFd<'_>]| {
 +            poll(fds, timeout.as_ref()).map(|_| !fds[3].revents().is_empty())
 +        };
-+        let result = if let Some(fd) = pipe {
++        let result = if let Some((fd, flags)) = pipe {
 +            let mut transfer = fds.clone();
-+            transfer[4] = PollFd::from_borrowed_fd(fd, PollFlags::IN);
-+            wait(&mut transfer)
++            transfer[4] = PollFd::from_borrowed_fd(fd, flags);
++            let result = wait(&mut transfer);
++            // Hangup on an incoming pipe is EOF: drain it normally. A
++            // closed outgoing reader, however, cancels the conversion.
++            if matches!(result, Ok(false))
++                && !flags.contains(PollFlags::IN)
++                && transfer[4]
++                    .revents()
++                    .intersects(PollFlags::ERR | PollFlags::HUP)
++            {
++                xstate.receiver_gone(server_state);
++            }
++            result
 +        } else {
 +            wait(&mut fds[..4])
 +        };
@@ -175,23 +186,40 @@
  use selection::{Selection, SelectionState};
  #[cfg(test)]
  mod tests;
-@@ -109,6 +110,7 @@
+@@ -109,6 +110,9 @@
      root: x::Window,
      wm_window: x::Window,
      selection_state: SelectionState,
 +    incoming: Option<xdnd::Incoming>,
++    drop_proxy: x::Window,
++    outgoing: Option<xdnd::Outgoing>,
      settings: Settings,
      max_req_bytes: usize,
  }
-@@ -229,6 +231,7 @@
+@@ -215,6 +219,7 @@
+         }
+ 
+         let wm_window = connection.generate_id();
++        let drop_proxy = connection.generate_id();
+         let selection_state = SelectionState::new(&connection, root, &atoms);
+         let window_atoms = WindowTypes::intern_all(&connection).unwrap();
+         let settings = Settings::new(&connection, &atoms, root);
+@@ -229,10 +234,14 @@
              atoms,
              window_atoms,
              selection_state,
 +            incoming: None,
++            drop_proxy,
++            outgoing: None,
              settings,
              max_req_bytes,
          };
-@@ -334,18 +337,21 @@
+         r.create_ewmh_window();
++        r.init_drop_proxy();
+         r.set_xsettings_owner();
+         r
+     }
+@@ -334,18 +343,21 @@
              .unwrap();
      }
  
@@ -216,7 +244,7 @@
                  continue;
              }
  
-@@ -431,18 +437,15 @@
+@@ -431,18 +443,15 @@
                  xcb::Event::X(x::Event::UnmapNotify(e)) => {
                      trace!("unmap event: {:?}", e.event());
                      server_state.unmap_window(e.window());
@@ -242,7 +270,7 @@
                          let restore_to = server_state.focus_restore_target();
                          server_state.connection.focus_window(restore_to, None);
                      }
-@@ -518,6 +521,7 @@
+@@ -518,6 +527,7 @@
  
              server_state.run();
          }
@@ -250,7 +278,7 @@
      }
  
      fn handle_client_message(
-@@ -923,6 +927,16 @@
+@@ -923,6 +933,18 @@
          primary => b"PRIMARY" only_if_exists = false,
          primary_targets => b"_primary_targets" only_if_exists = false,
          moveresize => b"_NET_WM_MOVERESIZE" only_if_exists = false,
@@ -264,12 +292,38 @@
 +        dnd_finished => b"XdndFinished" only_if_exists = false,
 +        dnd_copy => b"XdndActionCopy" only_if_exists = false,
 +        dnd_uri => b"text/uri-list" only_if_exists = false,
++        dnd_types => b"XdndTypeList" only_if_exists = false,
++        dnd_payload => b"_XWAYLAND_SATELLITE_URI" only_if_exists = false,
      }
  }
  
 --- a/src/server/mod.rs
 +++ b/src/server/mod.rs
-@@ -1402,6 +1402,95 @@
+@@ -1,6 +1,7 @@
+ mod clientside;
+ mod decoration;
+ mod dispatch;
++mod drag;
+ mod event;
+ pub(crate) mod selection;
+ #[cfg(test)]
+@@ -471,6 +472,7 @@
+     unfocus: bool,
+     last_focused_toplevel: Option<x::Window>,
+     last_hovered: Option<x::Window>,
++    drag_press: Option<drag::Press>,
+ 
+     xdg_wm_base: XdgWmBase,
+     compositor: client::wl_compositor::WlCompositor,
+@@ -573,6 +575,7 @@
+             unfocus: false,
+             last_focused_toplevel: None,
+             last_hovered: None,
++            drag_press: None,
+             xdg_wm_base,
+             compositor,
+             subcompositor,
+@@ -1402,6 +1405,95 @@
          }
      }
  
@@ -376,6 +430,15 @@
  wayland-client.workspace = true
  wayland-protocols = { workspace = true, features = ["client", "server", "staging", "unstable"] }
  wayland-server.workspace = true
+@@ -60,7 +60,7 @@
+ fontconfig = ["dep:fontconfig"]
+ 
+ [dev-dependencies]
+-rustix = { workspace = true, features = ["fs"] }
++rustix = { workspace = true, features = ["fs", "net"] }
+ testwl = { path = "testwl" }
+ 
+ [build-dependencies]
 --- a/src/xstate/settings.rs
 +++ b/src/xstate/settings.rs
 @@ -5,20 +5,29 @@
@@ -417,3 +480,146 @@
          if reply.owner() != self.settings.window {
              warn!(
                  "Could not get XSETTINGS selection (owned by {:?})",
+--- a/src/server/event.rs
++++ b/src/server/event.rs
+@@ -549,8 +549,51 @@
+ }
+ pub struct LastClickSerial(pub client::wl_seat::WlSeat, pub u32);
+ 
++// The native data-device grab consumes the physical release. Balance
++// just the original Xwayland button after sending its final XDND status,
++// then forward the real leave and any re-entry from that dispatch.
++impl<C: XConnection> ServerState<C> {
++    pub(crate) fn release_export(&mut self, serial: u32) {
++        let Some(press) = self.drag_press.take_if(|p| p.active && p.serial == serial) else {
++            return;
++        };
++        let Some(client::wl_pointer::Event::Leave { serial, .. }) = press.pending.first() else {
++            return;
++        };
++        let Ok(pointer) = self.world.get::<&WlPointer>(press.pointer) else {
++            return;
++        };
++        if !pointer.is_alive() {
++            return;
++        }
++        pointer.button(
++            *serial,
++            press.time,
++            drag::LEFT,
++            wayland_server::protocol::wl_pointer::ButtonState::Released,
++        );
++        drop(pointer);
++        for event in press.pending {
++            Event::handle(event, press.pointer, self);
++        }
++    }
++}
++
+ impl Event for client::wl_pointer::Event {
+     fn handle<C: XConnection>(self, target: Entity, state: &mut ServerState<C>) {
++        if let Some(press) = state.drag_press.as_mut().filter(|p| p.pointer == target) {
++            if press.active
++                && (!press.pending.is_empty()
++                    || matches!(&self, Self::Leave { surface, .. } if surface.data::<Entity>() == Some(&press.surface)))
++            {
++                press.pending.push(self);
++                return;
++            }
++            if let Self::Motion { time, .. } = &self {
++                press.time = *time;
++            }
++        }
++
+         // Workaround GTK (stupidly) autoclosing popups if it receives an wl_pointer.enter
+         // event shortly after creation.
+         // When Niri creates a popup, it immediately sends wl_pointer.enter on the new surface,
+@@ -675,6 +718,13 @@
+                 cmd.run_on(&mut state.world);
+             }
+             Self::Leave { serial, surface } => {
++                if state
++                    .drag_press
++                    .as_ref()
++                    .is_some_and(|p| p.pointer == target)
++                {
++                    state.drag_press = None;
++                }
+                 let _ = state.world.remove_one::<PendingEnter>(target);
+                 if !surface.is_alive() {
+                     return;
+@@ -737,9 +787,15 @@
+                 button,
+                 state: button_state,
+             } => {
++                // Left button from linux/input-event-codes.h. Do not use
++                // LastClickSerial: it intentionally survives the release.
++                if button == drag::LEFT {
++                    state.drag_press = None;
++                }
+                 if !handle_pending_enter(target, state, "click") {
+                     return;
+                 }
++                let mut press = None;
+                 let mut cmd = CommandBuffer::new();
+ 
+                 let Ok(mut query) =
+@@ -755,17 +811,20 @@
+ 
+                 let (server, seat, current_surface) = query.get().unwrap();
+ 
+-                // from linux/input-event-codes.h
+-                mod button_codes {
+-                    pub const LEFT: u32 = 0x110;
+-                }
+-
+                 if button_state == WEnum::Value(client::wl_pointer::ButtonState::Pressed)
+-                    && button == button_codes::LEFT
++                    && button == drag::LEFT
+                 {
+                     match current_surface {
+                         CurrentSurface::Xwayland(entity) => {
+                             cmd.insert(*entity, (LastClickSerial(seat.clone(), serial),));
++                            press = Some(drag::Press {
++                                pointer: target,
++                                surface: *entity,
++                                serial,
++                                time,
++                                active: false,
++                                pending: Vec::new(),
++                            });
+                         }
+                         CurrentSurface::Decoration(parent) => {
+                             let seat = seat.clone();
+@@ -780,6 +839,9 @@
+                 server.button(serial, time, button, convert_wenum(button_state));
+                 drop(query);
+                 cmd.run_on(&mut state.world);
++                if press.is_some() {
++                    state.drag_press = press;
++                }
+             }
+             _ => {
+                 let (server, current_surface) = state
+--- a/src/server/selection.rs
++++ b/src/server/selection.rs
+@@ -37,6 +37,19 @@
+                 .ok()
+                 .map(SelectionState::new),
+         }
++    }
++
++    pub(super) fn drag_device(
++        &self,
++    ) -> Option<(
++        &wayland_client::protocol::wl_data_device_manager::WlDataDeviceManager,
++        &DataDevice,
++    )> {
++        let selection = self.clipboard.as_ref()?;
++        Some((
++            selection.manager.data_device_manager(),
++            selection.device.as_ref()?,
++        ))
+     }
+ 
+     pub fn seat_created(&mut self, qh: &QueueHandle<MyWorld>, seat: &WlSeat) {

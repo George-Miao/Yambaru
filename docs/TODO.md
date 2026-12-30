@@ -4,7 +4,7 @@ Use the [delivery map](#delivery-map) to find a stage. Each checklist has expand
 
 See [AGENTS.md](../AGENTS.md) for ownership and review, and the README for the [target demo](../README.md#target-demo), [runtime contracts](../README.md#architecture) and [test fixtures](../README.md#test-pipeline).
 
-**Active: X11 file drops (S09.1) and window sharing (S09.2).** Exercise delayed X11 replies across cancelled drags. Bind sharing to one visible window, check the installed chooser and receiver, then require fresh approval to switch sources. Gate B and physical qualification remain open.
+**Active: window sharing (S09.2).** Check the authenticated chooser in Monocle and above expanded windows, then require fresh approval before switching a live receiver to another source. Gate B and physical qualification remain open.
 
 ## Delivery map
 
@@ -526,7 +526,7 @@ The picker waits for its prompt to appear and keeps input away from apps until t
 
 **Compatibility and authorized sharing** | Opt-in SDR compatibility preview. Gate B remains open. | Compatibility, Services
 
-- [ ] **S09.1** Associate rootless X11 surfaces in either order and preserve menu stacking, focus, selection, drag and privacy policy.
+- [x] **S09.1** Associate rootless X11 surfaces in either order and preserve menu stacking, focus, selection, drag and privacy policy.
 - [ ] **S09.2** Bind SDR PipeWire streams to grants with bounded buffers, indicators, source switching and immediate revocation.
 - [ ] **S09.3** Authorize virtual devices and shortcuts separately, restrict targets and release held inputs on loss of access.
 - [ ] **Exit** Test XWayland association, mixed scales and restart, then share, switch and revoke a tagged window through OBS or a browser.
@@ -554,7 +554,9 @@ The picker waits for its prompt to appear and keeps input away from apps until t
 
 **S09.1** [Capture privacy](../README.md#output-color-and-protected-windows) uses the X11 class when both parts of `WM_CLASS` are present. The installed guest saw the original window with a case-shifted rule. Reloading the exact class masked the window before any new edits and after a local paste. A different class stayed visible after the bridge restarted.
 
-**S09.1** `yambaru-x11-drag-vm` copies a URI list from a real GTK Wayland client into a GTK X11 client. The target checks the Copy action and exact bytes. Rejecting the drop or leaving the window reads no data. While a transfer is paused, a second drag cannot replace it. Closing the X server or hiding the destination cancels the source even if its helper remains alive. A new X server can copy again. Only `text/uri-list` up to 64 KiB is supported, not Move or arbitrary formats. The reverse direction remains open.
+**S09.1** `yambaru-x11-drag-vm` copies a URI list from a real GTK Wayland client into a GTK X11 client. The target checks the Copy action and exact bytes. Rejecting the drop or leaving the window reads no data. While a transfer is paused, a second drag cannot replace it. Closing the X server or hiding the destination cancels the source even if its helper remains alive. A new X server can copy again. Only `text/uri-list` up to 64 KiB is supported, not Move or arbitrary formats.
+
+**S09.1** `yambaru-x11-to-wayland-vm` passes the same URI list from GTK on X11 into a native GTK window. Only the primary press in the source app can initiate a drag. A refusal and a release back over the source read no data. On X server exit the native target saw the drag leave before the physical release. A delayed X selection reply could not write to the next conversion. Copy feedback alone did not authorize an early drop. Each case ended without a grab or an unbalanced button. The packaged bridge passed 33 focused checks across association and drag handling.
 
 **S09.2** [Monitor sharing](../README.md#optional-monitor-sharing) requires approval for each new stream. `cargo xtask cast` checks client isolation and protected content. `yambaru-cast-vm` exercises cancellation, approval, PipeWire video, pause and resume on the same connection, disconnect, manual stop and locking in a disposable login.
 
