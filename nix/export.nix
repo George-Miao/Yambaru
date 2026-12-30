@@ -94,6 +94,7 @@ pkgs.testers.runNixOSTest {
         print(output)
     assert "patches: refused unsupported color management" in output
     assert "patches: stable SDR editor before, during and after the PQ ramp" in output
+    assert "patches: six private exports, live 203 -> 400 -> 203 on SDR/XR24 EDID fallback" in output
     assert "window scene: accepted, retained and replaced pipeline verified" in output
     for fps in (5, 2):
         proof, = (line for line in output.splitlines() if line.startswith(f"background fps={fps} hidden_ms="))

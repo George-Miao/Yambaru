@@ -183,7 +183,7 @@ enum Request {
     Mirror(usize, Display),
     Resolve(usize, Kind),
     Protect(&'static str),
-    Capture,
+    Capture(usize),
     Metrics(usize),
     Automatic,
     Boundary(Boundary),
@@ -321,14 +321,18 @@ impl Host {
     }
 
     pub fn capture(&self) -> Vec<u8> {
-        let Reply::Captured(pixels) = self.request(Request::Capture) else {
+        self.capture_on(0)
+    }
+
+    pub fn capture_on(&self, output: usize) -> Vec<u8> {
+        let Reply::Captured(pixels) = self.request(Request::Capture(output)) else {
             unreachable!()
         };
         pixels.unwrap()
     }
 
     pub fn expect_capture_interrupted(&self) {
-        let Reply::Captured(Err(error)) = self.request(Request::Capture) else {
+        let Reply::Captured(Err(error)) = self.request(Request::Capture(0)) else {
             panic!("capture reused an invalidated receipt");
         };
         assert!(
@@ -525,8 +529,8 @@ async fn dispatch(
                 resolve = Some((id, kind));
                 None
             }
-            Request::Capture => {
-                session.capture_display(0).unwrap();
+            Request::Capture(id) => {
+                session.capture_display(id).unwrap();
                 assert!(!session.metrics_ready(), "pending export treated as idle");
                 capture = true;
                 None

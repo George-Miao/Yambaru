@@ -4,7 +4,7 @@ Use the [delivery map](#delivery-map) to find a stage. Each checklist has expand
 
 See [AGENTS.md](../AGENTS.md) for ownership and review, and the README for the [target demo](../README.md#target-demo), [runtime contracts](../README.md#architecture) and [test fixtures](../README.md#test-pipeline).
 
-**Active: mixed-color qualification (S04.3).** Check live reference-white changes against an unchanged tagged client and independent SDR captures. Make the single-display and mixed-display measurement checks reusable on other Linux systems. Physical HDR link, recovery and Framework pad evidence remain open. Keep Framework performance deferred.
+**Active: recorded signal qualification (S04.3).** Compare independent link and neutral-patch measurements with fresh, stable snapshots of the same session, displays and timing. Keep the physical HDR link, failure recovery and Framework pad checks open. Framework performance stays deferred.
 
 ## Delivery map
 
@@ -222,6 +222,8 @@ The complete atomic request passed simulated TEST_ONLY and commit checks. Inject
 **S04.3** The KMS transaction tests checked that waking a PQ output resubmits metadata and a new framebuffer before enabling scanout. A rejected request or failed readback requires fresh SDR on that connector. If SDR wake fails too, the next acquisition starts black without repeating the failed PQ request. Another head can finish waking independently. `signal.settled` distinguishes a verified policy from the last visible frame. These are software checks, not a physical HDR result.
 
 **S04.3** Live `mode` and `white_nits` changes now wait for outstanding rendering and a real flip on the affected output. In VKMS the old direct buffer received its own presentation feedback, stayed held until replacement and gave way to a verified SDR composition without changing the other display. Installed tests covered an unsupported HDR request, auto, adjusting only white, returning to SDR, rejected mixed settings, replug and VT return. A monitor stream stopped and a new one needed separate approval. Transaction tests covered accepted PQ, rejected modesets, failed readback and fixed-refresh recovery at the exact verified timing. No physical link was measured.
+
+**S04.3** Keeping both clients mapped, a 203 to 400 to 203 nit reference-white change shifted the untagged editor from PQ10 code 594 to 668 and back. Tagged PQ samples stayed absolute. The SDR peer could export while the changed head awaited presentation and kept its last frame. In the VKMS guest the same live changes remapped the 100-nit patch in the SDR PNG from about 179 to 131 and back, with a stable editor and verified SDR/XR24 fallback. These are rendered codes, not panel readings.
 
 ## S05
 

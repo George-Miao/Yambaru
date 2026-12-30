@@ -2377,7 +2377,11 @@ can pair a virtual DRM display with an unrelated software Vulkan device.
 The export guest runs the actual daemon, presents private and public windows,
 checks exported pixels and exercises failed requests. It also drives the same
 `yambaru-patches` client used below. This client runs from the checkout, not
-from the installed daemon package.
+from the installed daemon package. During the mixed scene, the guest changes
+only reference white from 203 to 400 nits and back without asking either
+client to redraw. Expect the editor to stay at the same relative white in
+SDR capture while the 100-nit video patch changes from about 179 to 131 and
+back. The dual-output check uses a simulated PQ target, not an HDR link.
 
 ### Physical HDR and mixed displays (pending)
 

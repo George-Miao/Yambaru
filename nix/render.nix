@@ -113,6 +113,7 @@ in
         done
         validated ${tests}/wire --ignored --exact mixed_color
         grep -Fq 'mixed color: tagged, captured and restored' results
+        grep -Fq 'live white 203 -> 400 -> 203: PQ10 editor 594 -> 668 -> 594' results
         validated ${tests}/wire --ignored --exact workspace_scene
         grep -Fq 'workspace scene: displayed motion and input verified' results
         # Keep --exact from silently skipping a renamed or mistyped case.

@@ -113,6 +113,7 @@ pub(super) fn exercise(socket: &Path, host: &mut Host) {
     check_capture(&public, EDITOR, 245);
     check_capture(&public, PATCHES[0], 179);
     check_capture(&public, PATCHES[2], 255);
+    retune(host, &pq, &sdr, &public);
 
     video.expect(Event::Release(1));
     video.commit(&image, 6);
@@ -193,6 +194,58 @@ pub(super) fn exercise(socket: &Path, host: &mut Host) {
     drop(tags);
     video.close();
     editor.close();
+}
+
+// Neither client commits during the round trip. The unchanged SDR head
+// can export even while the HDR receipt is outstanding.
+fn retune(host: &mut Host, pq: &Frame, sdr: &Frame, public: &[u8]) {
+    let mut previous = pq.target;
+    let peer = host.capture_on(1);
+    check_capture(&peer, PATCHES[0], 179);
+    for (white, paper, capture) in [(400, 668, [131, 245, 254]), (203, 594, [179, 254, 255])] {
+        let display = Display::hdr10(white, 2000).unwrap();
+        host.session(move |session| session.fixture_target(0, display))
+            .unwrap();
+        let left = Frame::read(host, 0, Kind::Hdr10);
+        assert_eq!(left.target.epoch, previous.epoch);
+        assert_eq!(left.target.output, previous.output);
+        assert_eq!(left.target.generation, previous.generation);
+        assert!(left.target.frame > previous.frame);
+        previous = left.target;
+        left.check(EDITOR, paper);
+        left.patches();
+        same(&peer, &host.capture_on(1));
+        if white == 400 {
+            let reset = Display::hdr10(203, 2000).unwrap();
+            let error = host
+                .session(move |session| session.fixture_target(0, reset))
+                .unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
+            left.unchanged(host);
+        } else {
+            same(&pq.pixels, &left.pixels);
+        }
+        host.flip(left.target);
+
+        // Capture has 10% headroom: 100 nits maps against 440 or 223.3
+        // nits, while the untagged editor stays at reference white.
+        let bytes = host.capture();
+        check_capture(&bytes, EDITOR, 245);
+        for (point, expected) in PATCHES.into_iter().zip(capture) {
+            check_capture(&bytes, point, expected);
+        }
+        if white == 203 {
+            same(public, &bytes);
+        }
+        // Drain scheduled work instead of relying on a timeout to show
+        // that the unchanged head retained its original presentation.
+        host.drain();
+        assert_eq!(host.session(|s| s.last_flip(1).unwrap().0), sdr.target);
+    }
+    eprintln!(
+        "live white 203 -> 400 -> 203: PQ10 editor 594 -> 668 -> 594, absolute patches, stable \
+         SDR mirror, 100-nit capture 179 -> 131 -> 179"
+    );
 }
 
 // Re-submitting the same content after capture must reproduce every byte,
@@ -359,6 +412,10 @@ impl Frame {
                 .zip(paper)
                 .all(|(a, b)| a.abs_diff(b) <= 1)
         );
+        self.patches();
+    }
+
+    fn patches(&self) {
         for (x, code) in PATCHES.into_iter().zip(CODES) {
             self.check(x, code);
         }

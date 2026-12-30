@@ -308,7 +308,7 @@ def window_scene():
     print("window scene: accepted, retained and replaced pipeline verified")
 
 
-def patch_samples(path, state):
+def patch_samples(path, state, white_nits):
     # Interior tiles span complete dither periods, clear of the default cursor.
     # These are mapped SDR codes, not measurements of an HDR signal.
     with capture(path) as image:
@@ -321,13 +321,47 @@ def patch_samples(path, state):
             return low, high
 
         white = neutral(64, 0 if state == "closed" else 245)
-        # XR30 PQ 0/520/594/616/636/668/712/769 through the SDR shoulder.
+        # Independent ST 2084 EOTF for XR30 0/520/594/616/636/668/712/769.
+        # For x = nits / white_nits, encode x / 1.1 as sRGB8, replacing x
+        # above white with 1 + 0.1 * (x - 1) / (x - 0.9) before encoding.
         # The brightest steps can coincide after 8-bit quantization.
-        targets = [0, 179, 244, 252, 253, 254, 255, 255] if state == "mixed" else [0] * 8
+        anchors = {
+            203: [0, 179, 244, 252, 253, 254, 255, 255],
+            400: [0, 131, 181, 198, 215, 245, 253, 254],
+        }
+        targets = anchors[white_nits] if state == "mixed" else [0] * 8
         ramp = [neutral(136 + 16 * n, value) for n, value in enumerate(targets)]
         assert all(a[0] <= b[0] and a[1] <= b[1] for a, b in zip(ramp, ramp[1:])), ramp
-        print(f"patches: {state} editor={white} ramp={ramp}")
+        print(f"patches: {state} white_nits={white_nits} editor={white} ramp={ramp}")
         return white
+
+
+def patch_config(white_nits):
+    CONFIG.write_text(f"""
+        version = 1
+        [outputs."{CONNECTOR}"]
+        mode = "hdr"
+        white_nits = {white_nits}
+    """)
+
+
+def patch_frame(white_nits, previous=None):
+    head = attached()
+    assert head
+    if previous is not None:
+        for key in ("generation", "refresh_mhz"):
+            assert head[key] == previous[key], (previous, head)
+    policy = head["signal"]
+    assert policy["requested"] == "hdr" and policy["sdr_white_nits"] == white_nits, head
+    assert policy["target"] == "sdr" and policy["link_bpc"] is None and policy["peak_nits"] is None, head
+    if not policy["settled"]:
+        return False
+    assert head["presented_frame"] is not None, head
+    if previous is not None:
+        assert head["presented_frame"] > previous["presented_frame"], (previous, head)
+    assert policy["presented"] == "sdr" and policy["format"] == "XR24", head
+    assert policy["fallback_reason"] == "edid" and policy["errno"] is None, head
+    return head
 
 
 def patches():
@@ -346,33 +380,42 @@ def patches():
         pixman.terminate()
     print("patches: refused unsupported color management")
 
-    CONFIG.write_text(f"""
-        version = 1
-        [outputs."{CONNECTOR}"]
-        mode = "hdr"
-        white_nits = 203
-    """)
+    patch_config(203)
     frames = []
     whites = []
-    with exports(True) as (_, request, _):
+    with exports(True) as (daemon, request, _):
         # Read only stdout as the transition protocol. Keep presentation
         # receipts on stderr in the guest transcript.
         with launch(log, command, env, stderr=None) as client:
             for state, step in [("editor", b"show"), ("mixed", b"hide"), ("editor", b"quit")]:
                 until(client, lambda: log.read_text().endswith(f"READY {state}\n"))
                 frames.append(request())
-                whites.append(patch_samples(frames[-1], state))
+                whites.append(patch_samples(frames[-1], state, 203))
+                if state == "mixed":
+                    previous = until(daemon, lambda: patch_frame(203))
+                    for white_nits in (400, 203):
+                        patch_config(white_nits)
+                        reload_config(daemon, accepted=True)
+                        verified = until(daemon, lambda: patch_frame(white_nits, previous))
+                        frames.append(request())
+                        whites.append(patch_samples(frames[-1], state, white_nits))
+                        previous = patch_frame(white_nits, previous)
+                        assert previous and previous["presented_frame"] == verified["presented_frame"]
+                        assert client.poll() is None
+                        assert log.read_text().endswith("READY mixed\n")
                 client.stdin.write(step + b"\n")
                 client.stdin.flush()
         assert log.read_text().splitlines() == ["READY editor", "READY mixed", "READY editor", "CLOSED"]
         assert max(high for _, high in whites) - min(low for low, _ in whites) <= 1, whites
         frames.append(request())
-        patch_samples(frames[-1], "closed")
+        patch_samples(frames[-1], "closed", 203)
+    assert len(set(frames)) == 6, "editor, three mixed, editor and closed exports required"
     archive = RUNTIME / "patches"
     archive.mkdir()
     for path in frames:
         path.rename(archive / path.name)
     print("patches: stable SDR editor before, during and after the PQ ramp")
+    print("patches: six private exports, live 203 -> 400 -> 203 on SDR/XR24 EDID fallback")
 
 
 assert os.getuid() != 0 and stat.S_IMODE(RUNTIME.stat().st_mode) == 0o700
