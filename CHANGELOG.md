@@ -30,6 +30,7 @@ Changes are grouped by [delivery stage](docs/TODO.md) and use the same item IDs 
   [Super+Tab](README.md#desktop-quickstart) switches a split column to tabs and back. Super+Up and Super+Down cycle its tabs. `yam desktop` reports the displayed tab position and Waybar shows it for the focused column.
   [Super+V](README.md#desktop-quickstart) switches to vertical scrolling. Swipe up or down with four fingers to pan and sideways to change workspaces. The overview and Waybar show the strip direction.
   [Super+B](README.md#desktop-quickstart) tiles the workspace in recursive splits. Super+Shift+B rotates the nearest split and Super+Ctrl+B cycles its proportions. Drag to an edge to split a tile there or resize its divider with Super and the secondary button.
+  Returning to a [layout](README.md#desktop-quickstart) after opening and closing windows preserves the order of surviving windows, the selected tab and saved row heights. A new window appears once in each layout.
 
 - **S08.2** [Super+H](README.md#desktop-quickstart) minimizes the focused window and its shared copies. Super+Shift+H restores the latest one on the current workspace. `yam desktop` marks minimized placements and Waybar shows their count. Reloading cannot remove the last restore shortcut while windows are minimized.
   [Super+Shift+F](README.md#desktop-quickstart) gives an app fullscreen state inside its tile or float, without hiding other windows or the panel. It can also bring an already fullscreen game back into its window.

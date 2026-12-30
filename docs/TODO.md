@@ -4,7 +4,7 @@ Use the [delivery map](#delivery-map) to find a stage. Each checklist has expand
 
 See [AGENTS.md](../AGENTS.md) for ownership and review, and the README for the [target demo](../README.md#target-demo), [runtime contracts](../README.md#architecture) and [test fixtures](../README.md#test-pipeline).
 
-**Active: verify layout restoration under client churn (S08.1).** Close one window and map a different one while layouts are inactive. Check each restored layout, tab selection and row height against the visible clients. Physical qualification and Gate B remain open.
+**Active: X11 menus (S09.1) and monitor sharing across equivalent reloads (S09.2).** Check cancellation, keyboard activation and focus before and after an X11 bridge restart. Verify a selected monitor and an existing PipeWire receiver survive reordering or repeating protected app IDs. Physical qualification and Gate B remain open.
 
 ## Delivery map
 
@@ -441,7 +441,7 @@ The picker waits for its prompt to appear and keeps input away from apps until t
 - [x] **S08.1** Add strips, tabs, grids, monocle, recursive splits and height presets with stable restoration.
 - [x] **S08.2** Add simulated fullscreen, minimize, sticky and always-on-top states and scratchpads with failed-launch recovery.
 - [x] **S08.3** Add jump labels, scoped switching, hot corners, shortcut help, accessibility, modes, touch and pickers.
-- [ ] **Exit** Round-trip layouts under client churn. Exercise launch failures, rapid toggles, keyboard access and privacy changes during transitions.
+- [x] **Exit** Software checks passed for layout changes under client churn, failed and repeated launches, rapid scratchpad reversals, keyboard navigation, AT-SPI delivery and privacy changes during transitions. This does not qualify the physical device or close [Gate B](#s07).
 
 <details>
 <summary>S08 requirements: Extend layouts and window workflows</summary>
@@ -473,6 +473,8 @@ The picker waits for its prompt to appear and keeps input away from apps until t
 **S08.1** [Super+V](../README.md#desktop-quickstart) scrolls bands vertically and splits them left to right. Checks covered independent saved tabs, sizes and pan, constrained arrow focus, mixed-output drags, overview arrows and [four-finger navigation](../README.md#workspace-lab-controls). Held and rejected Vulkan frames covered axis reversal, closing the outgoing tile and insertion after the confirmed owner. `yambaru-desktop-vm` checked focus, grouping, resizing and restoration against both clients' presented frames. The installed profile, shell, lock and navigation checks passed.
 
 **S08.1** [Super+B](../README.md#desktop-quickstart) tiles the workspace in recursive splits. Checks covered nested drops, constrained dividers, stationary grabs, one-pixel clips, hidden branches and tab restoration. Vulkan tests checked clicks and arrows during rejected and animated rotations, plus insertion after a close or minimize. `yambaru-desktop-vm` rotated and resized both sides, moved focus and restored the previous band and homes. The installed profile, shell, lock and navigation checks passed.
+
+**S08.1** [Layout restoration](../README.md#desktop-quickstart) was checked by closing a real Wayland window and mapping a different client, first in master-stack and then in a separate grid run. After returning, each layout kept both surviving windows and inserted the newcomer once. Software frames and hit tests agreed in both strips, the grid and the split tree. Monocle cycled in its own saved order. The horizontal strip returned to the second tab and restored its two-thirds height when untabbed.
 
 **S08.2** [Super+H and Super+Shift+H](../README.md#desktop-quickstart) minimize a family across all shared views and restore the latest eligible window on the keyboard workspace. Client checks covered focusless restore, fullscreen, dialogs, shared displays, denied background requests, grabs and a profile without a restore chord. A rejected Vulkan frame did not return the keyboard to the window. `yam desktop` and Waybar distinguish minimized and offscreen windows.
 

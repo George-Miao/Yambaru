@@ -23,6 +23,7 @@ mod capture;
 mod corners;
 mod feedback;
 mod help;
+mod layout;
 mod modes;
 mod occlusion;
 mod pick;
