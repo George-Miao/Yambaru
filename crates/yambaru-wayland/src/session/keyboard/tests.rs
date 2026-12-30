@@ -15,6 +15,7 @@ use super::{
 use crate::session::{Session, Target, TestInput};
 
 mod catalog;
+mod globals;
 mod modes;
 
 const OPEN: Gate = Gate::Open(Scope::Workspace);

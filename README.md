@@ -167,7 +167,7 @@ removes a character. Use Up, Down, Page Up, Page Down, Home and End to
 browse. Escape closes the list. Selecting a row never runs its action.
 
 The list follows keyboard focus, not the pointer. Search stays out of
-apps and input methods. Lock and stop-sharing shortcuts still work.
+apps and input methods. Lock and both portal stop shortcuts still work.
 Accepting a new profile closes the list. `yam snapshot` reports `help`
 only after the panel appears, without the query, labels or selection.
 Screenshots and shares omit the panel.
@@ -214,7 +214,7 @@ the list. Press the displayed chord to run a command, not Enter.
 Unbound keys and keys pressed before a list appears are ignored. A
 command runs once, after the list disappears. Changing keyboard focus,
 disconnecting the device or replacing the profile cancels a pending
-choice. Lock and stop-sharing shortcuts remain available.
+choice. Lock and both portal stop shortcuts remain available.
 
 The keyboard display shows the list. Apps, input methods and captures
 never receive its contents. `yam snapshot` reports `key-mode`, not the
@@ -230,9 +230,10 @@ Every layout that can open a list must have a usable shortcut in it.
 
 Mode entries and prefixes use press without a cooldown. A prefix needs
 `name` and no `command`. Inside a mode, Escape, Page Up, Page Down, F12,
-lock and stop-sharing chords are reserved. The Alt-Tab switcher requires
-a [base shortcut](#desktop-shortcuts), as do the recovery shortcuts for
-minimized and stashed windows.
+lock, `stop-sharing` and `stop-global-shortcuts` chords are reserved.
+The Alt-Tab switcher, [background shortcuts](#background-shortcuts) and
+recovery shortcuts for minimized and stashed windows require a
+[base shortcut](#desktop-shortcuts).
 
 ### Switch recent windows
 
@@ -521,8 +522,8 @@ profile, accessing a session or launching configured commands.
 Check your profile with the same `yambaru` binary you use at login.
 [X11](#optional-x11-applications) requires a fixed `xwayland-satellite`
 path built into the binary, as in the shipped Nix package.
-[Screen sharing](#optional-screen-sharing) requires the optional
-portal-enabled build. The check neither probes installed tool or daemon
+[Screen sharing](#optional-screen-sharing) and [background shortcuts](#background-shortcuts)
+require the optional portal-enabled build. The check neither probes installed tool or daemon
 paths nor starts those programs.
 
 Success prints `Desktop settings checked` and exits 0. A file or
@@ -1055,6 +1056,55 @@ the way to the receiver, the compositor clears the pending copy and ends
 that stream. Sharing again requires fresh approval. An app that was already
 masked does not end the stream.
 
+## Background shortcuts
+
+An app can use an action such as push-to-talk while another window has
+focus. This is **off by default**. Use the [portal-enabled package](#optional-screen-sharing)
+and a fresh login. You do not need to enable `desktop.screencast`.
+
+The profile is your permission. There is no additional prompt. Replace
+`org.example.Voice` and `talk` with the exact app and action IDs used by
+your app's XDG GlobalShortcuts request. For example:
+
+```toml
+version = 1
+
+[desktop]
+global_shortcuts = true
+
+[[keyboard.extra_bindings]]
+code = 21
+modifiers = ["super"]
+action = "global-shortcut"
+app_id = "org.example.Voice"
+name = "talk"
+
+[[keyboard.extra_bindings]]
+code = 23
+modifiers = ["super"]
+action = "stop-global-shortcuts"
+```
+
+- In this example **Super + Y** holds the action on a US keyboard.
+  **Super + I** revokes the grant even if the focused app inhibits shortcuts.
+  Neither binding has a default. Both must use a base key press without a
+  cooldown. The action requires Super. Every layout must have a stop key.
+  Configured chords stay reserved even when the app is not running.
+  If a key changes with your keyboard layout, the app gets the chord for
+  each layout in profile order.
+- Focus the requesting app before it binds. The portal caller must be the
+  process that owns the focused native Wayland window, with the same app ID.
+  Host app IDs are not proof of publisher identity. Use only trusted apps.
+  Background-only processes and helpers in a different process cannot bind.
+- One app session can bind at a time. Version 1 accepts up to 32 action IDs
+  per request. Only configured pairs bind. An app cannot choose a different
+  key or receive ordinary input through this interface.
+- Lock, seat loss, closing the window or changing its app ID, disconnecting
+  the client and replacing the keyboard profile end the grant. The app must
+  bind again after these events or a shortcut service restart.
+  To withdraw permission, remove the action and reload, keeping the stop
+  key. Changing `desktop.global_shortcuts` itself requires a new login.
+
 ## Pick a window
 
 To let a script ask which window you mean, put this in the [desktop
@@ -1278,6 +1328,8 @@ nix build -L .#checks.x86_64-linux.yambaru-cast-vm
 nix build -L .#checks.x86_64-linux.yambaru-window-cast-vm
 nix build -L .#checks.x86_64-linux.yambaru-output-cast-vm
 nix build -L .#checks.x86_64-linux.yambaru-browser-cast-vm
+nix build -L .#checks.x86_64-linux.yambaru-shortcuts-vm
+nix build -L .#checks.x86_64-linux.yambaru-portal-services-vm
 nix build -L .#checks.x86_64-linux.yambaru-navigation-vm
 nix build -L .#checks.x86_64-linux.yambaru-devices-vm
 nix build -L .#checks.x86_64-linux.yambaru-desktop-vm
@@ -1312,6 +1364,9 @@ approval, PipeWire video, excluded pixels and revocation. The two-head
 `yambaru-output-cast-vm` checks monitor changes on the same stream.
 `yambaru-browser-cast-vm` uses Firefox's normal permission prompt and
 checks the video seen by a local page when you switch windows or stop.
+`yambaru-shortcuts-vm` checks background actions without screen sharing,
+including revocation while a key is held. `yambaru-portal-services-vm`
+checks independent service recovery and logout with both features enabled.
 VM checks need KVM.
 The navigation guest exercises four-finger switching
 and three-finger drag. The devices guest checks held keys across reload and

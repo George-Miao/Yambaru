@@ -26,9 +26,11 @@ Changes are grouped by [delivery stage](docs/TODO.md) and use the same item IDs 
   Use the exact, case-sensitive X11 window class in `scene.private_apps` to exclude matching windows from captures. A privacy reload leaves local input working.
 - **S09.2** [Share a monitor or window](README.md#optional-screen-sharing) over PipeWire at up to 15 fps in SDR. Nothing is selected until you choose a row. The approval dialog stays visible over a fullscreen app. A red border marks the display before video starts. Newly opened windows can appear in a monitor stream. A paused stream can resume. To end sharing or cancel a prompt, press Super+Shift+S by default. Locking, leaving the seat or changing displays also cancels sharing.
   Bind [`switch-sharing`](README.md#switch-an-active-share) to choose a different source of the same kind during a call. The receiver gets black video until you approve a new source. Cancelling ends the stream.
-  The Firefox login check follows a tagged terminal through browser permission, system approval, a switch to a second window and Stop. Repainting either window after Stop produced no new colored video.
+  The Firefox login check follows a tagged terminal through browser permission, system approval, a switch to a second window and Stop. Repainting either window after Stop produced no new colored video. Losing the sharing service closes the session instead of leaving an idle receiver.
   A window grant now excludes other public windows and the pointer. Hiding or protecting the selected window ends that grant. Reopening a window under the same number does not restore access.
   Changing which applications are protected cancels the prompt or stream. A new share requires fresh approval. This cannot recall frames already delivered. Reordering or repeating the same app IDs leaves the chooser or stream open without granting new access.
+
+- **S09.3** [Background shortcuts](README.md#background-shortcuts) let a focused native app bind named actions such as push-to-talk for later use in the background. Authorize each action in your profile and bind `stop-global-shortcuts` to revoke access. This is independent of screen sharing and off by default.
 
 ## [S08](docs/TODO.md#s08) - Layouts and window workflows
 

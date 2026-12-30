@@ -90,9 +90,7 @@ pub(super) fn check(path: &Path) -> io::Result<()> {
     if config.screen_reader {
         launch::Reader::check_support()?;
     }
-    if config.screencast {
-        launch::Portal::check_support()?;
-    }
+    launch::Portal::check_support(config.screencast, config.global_shortcuts)?;
     if config.xwayland {
         launch::Xwayland::check_support()?;
     }
@@ -155,10 +153,6 @@ fn dispatch(
             if let Some(locker) = locker {
                 locker.sync(session);
             }
-            // Retire a pending chooser on lock, stop or topology changes.
-            if let Some(portal) = portal {
-                portal.sync(session);
-            }
             Ok(true)
         },
     )?;
@@ -179,6 +173,11 @@ fn dispatch(
             },
             apply,
         );
+    }
+    // A lock, stop or completed reload can invalidate an offer in this
+    // same turn. Publish the new epoch before admitting any pending peer.
+    if running && let Some(portal) = portal {
+        portal.sync(&mut session.borrow_mut());
     }
     Ok(running)
 }
@@ -227,9 +226,12 @@ pub(super) async fn run(
     let mut reader = screen_reader.then(launch::Reader::new).transpose()?;
     let speech = reader.as_ref().map(launch::Reader::handle);
     let screencast = config.screencast;
-    let mut portal = (desktop && screencast)
-        .then(|| launch::Portal::new(socket))
-        .transpose()?;
+    let global_shortcuts = config.global_shortcuts;
+    let mut portal = if desktop {
+        launch::Portal::new(socket, screencast, global_shortcuts)?
+    } else {
+        None
+    };
     let xwayland = config.xwayland;
     // Reserve the child environment before binding either server. A stop
     // cancels login, not the worker that must retire any paths it created.
@@ -315,6 +317,11 @@ pub(super) async fn run(
             if config.screencast != screencast {
                 return Err(io::Error::other(
                     "changing desktop.screencast requires restart",
+                ));
+            }
+            if config.global_shortcuts != global_shortcuts {
+                return Err(io::Error::other(
+                    "changing desktop.global_shortcuts requires restart",
                 ));
             }
             if config.xwayland != xwayland {
@@ -497,6 +504,7 @@ pub(super) async fn run(
                     return pending().await;
                 };
                 portal.wait().await;
+                portal.revoke_exited(&mut session.borrow_mut());
                 Ok(None)
             };
             let admission = async {
@@ -601,8 +609,8 @@ pub(super) async fn run(
     if let Some(speech) = speech {
         speech.revoke();
     }
-    // All snapshot and hot-reload callbacks are gone. Revoke capture before
-    // draining GPU and scanout uses, even on a failed display or IPC turn.
+    // Revoke portal grants before draining GPU and scanout uses, even on
+    // a failed display or IPC turn.
     let drained = {
         let mut session = session.into_inner();
         let stopped = match portal {

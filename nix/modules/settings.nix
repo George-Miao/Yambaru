@@ -193,6 +193,11 @@ let
       Disabled by default. Set false to override an included profile.
       Changes require a new login.
     '';
+    global_shortcuts = optional types.bool ''
+      Allow focused Wayland applications to bind only their configured global
+      shortcuts. Requires a portal-enabled installation and a stop-global-shortcuts
+      key in every layout. Disabled by default. Changes require a new login.
+    '';
     screencast = optional types.bool ''
       Allow requests to share one monitor or window after confirmation.
       Disabled by default. Changes require a new login. Use a portal-enabled system
@@ -301,6 +306,8 @@ let
           "move-to-previous-workspace"
           "move-to-next-workspace"
           "lock"
+          "global-shortcut"
+          "stop-global-shortcuts"
           "stop-sharing"
           "switch-sharing"
           "screenshot"
@@ -318,8 +325,11 @@ let
       Searchable shortcut help label instead of the action description.
       Use 1 to 96 UTF-8 bytes, with no control characters or surrounding whitespace.
     '';
+    app_id = optional (types.strMatching "[a-zA-Z0-9._-]{1,255}") ''
+      Exact Wayland application ID required only for global-shortcut.
+    '';
     name = optional (types.strMatching "[a-zA-Z0-9._-]{1,64}") ''
-      Case-sensitive scratchpad, shortcut mode or workspace tag.
+      Case-sensitive scratchpad, shortcut mode, global shortcut ID or workspace tag.
       Tags use 1 to 64 ASCII letters, digits, dots, underscores or dashes.
       Bindings for the same scratchpad must use identical commands.
     '';
@@ -411,10 +421,20 @@ let
       lib.elem b.action [
         "scratchpad"
         "enter-mode"
+        "global-shortcut"
         "toggle-window-tag"
         "toggle-workspace-subscription"
       ] == (b ? name)
-    ) "Set name only for a scratchpad, shortcut mode or workspace tag, and always for these actions.";
+    ) "Set name exactly for scratchpads, shortcut modes, global shortcuts and workspace tags.";
+    assert lib.assertMsg (
+      (b.action == "global-shortcut") == (b ? app_id)
+    ) "Only global-shortcut requires and accepts app_id.";
+    assert lib.assertMsg (
+      b.action != "global-shortcut" || lib.elem "super" (b.modifiers or [ ])
+    ) "Yambaru global shortcuts require Super.";
+    assert lib.assertMsg (
+      !inMode || (b.action != "global-shortcut" && b.action != "stop-global-shortcuts")
+    ) "Yambaru global shortcuts and their stop key cannot be bound in a mode.";
     assert lib.assertMsg (
       b.action != "enter-mode" || modeName.check b.name
     ) "Yambaru mode names require 1 to 32 ASCII letters, digits, underscores or dashes.";
@@ -439,6 +459,8 @@ let
           "lock"
           "stop-sharing"
           "switch-sharing"
+          "global-shortcut"
+          "stop-global-shortcuts"
           "enter-mode"
         ]
       )
@@ -524,6 +546,9 @@ let
       shortcuts = (keys.bindings or [ ]) ++ (keys.extra_bindings or [ ]);
       modes = builtins.attrValues (keys.modes or { });
       hasAction = action: lib.any (binding: binding.action == action) shortcuts;
+      grants = lib.filter (b: b.action == "global-shortcut") shortcuts;
+      stopGlobal = hasAction "stop-global-shortcuts";
+      inheritsBindings = settings ? include && (!(keys ? bindings) || !(keys ? extra_bindings));
       stash = hasAction "stash";
       scratchpads = lib.groupBy (b: b.name) (lib.filter (b: b.action == "scratchpad") shortcuts);
       toggleScratchpad = hasAction "toggle-scratchpad";
@@ -567,6 +592,15 @@ let
         variants == [ ] || builtins.length variants == builtins.length layouts
     ) "Yambaru keyboard variants must align with layouts.";
     assert lib.all (checkBinding false) shortcuts;
+    assert lib.assertMsg (
+      !(stopGlobal || grants != [ ]) || (settings.desktop.global_shortcuts or (settings ? include))
+    ) "Yambaru global shortcut bindings require desktop.global_shortcuts.";
+    assert lib.assertMsg (
+      !(settings.desktop.global_shortcuts or false) || stopGlobal || inheritsBindings
+    ) "Yambaru global shortcuts require a stop-global-shortcuts key.";
+    assert lib.assertMsg (lib.allUnique (
+      map (b: "${b.app_id}:${b.name}") grants
+    )) "Duplicate Yambaru global shortcut for the same application and action.";
     assert lib.assertMsg (builtins.length modes <= 32) "Yambaru supports up to 32 keyboard modes.";
     assert lib.assertMsg (lib.all (
       rows: builtins.length rows <= 64

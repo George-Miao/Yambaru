@@ -8,6 +8,7 @@ use smithay::utils::SERIAL_COUNTER;
 
 use super::inhibit::Inhibition;
 use super::release::Pending;
+use super::shortcuts::Global;
 use super::{State, Trigger};
 use crate::native;
 use crate::session::Session;
@@ -20,6 +21,7 @@ use crate::session::keyboard::{
 pub(in crate::session) struct Keys {
     pub(in crate::session) host: bool,
     pub(super) policy: Policy<ImeKeyboard>,
+    pub(super) global: Global,
     pub(super) inhibition: Inhibition,
     pub(super) releases: VecDeque<Pending>,
     requests: VecDeque<Request>,
@@ -87,6 +89,9 @@ impl State {
         self.cancel_menu();
         // The replacement can remove the only shortcut for ending a pause.
         self.set_presenting(false);
+        // Invalidate pending offers before the replacement map can be
+        // deferred behind an old, still held modifier.
+        self.revoke_global_shortcuts();
         self.keys.policy.install(prepared);
         self.sync_keyboard();
     }
@@ -116,6 +121,7 @@ impl State {
     pub(in crate::session) fn suppress_shortcuts(&mut self) {
         self.cancel_corner();
         self.keys.releases.clear();
+        self.keys.global.release(None);
         self.keys.policy.suppress();
     }
 
@@ -196,6 +202,7 @@ impl State {
     }
 
     pub(in crate::session) fn cancel_keys(&mut self) {
+        self.revoke_global_shortcuts();
         self.cancel_corner();
         self.cancel_dialog();
         self.cancel_pick();
@@ -270,6 +277,7 @@ impl State {
             };
             self.keys.policy.press(device, code, gate, mods, ime, now)
         } else {
+            self.keys.global.release(Some(code));
             self.keys.policy.release(device, code, cancelled, gate, now)
         };
         match route {

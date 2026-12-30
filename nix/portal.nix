@@ -1,5 +1,18 @@
 { pkgs }:
 let
+  # The shortcut backend only handles named actions. It has no display or
+  # capture socket and does not link the graphics or media stack.
+  shortcuts =
+    pkgs.runCommandCC "yambaru-portal-shortcuts"
+      {
+        nativeBuildInputs = [ pkgs.pkg-config ];
+        buildInputs = [ pkgs.systemdLibs ];
+      }
+      ''
+        mkdir -p "$out/libexec"
+        $CC -std=c11 -Wall -Wextra -Werror ${./portal-shortcuts.c} \
+          $(pkg-config --cflags --libs libsystemd) -o "$out/libexec/yambaru-portal-shortcuts"
+      '';
   # A native executable, not a shell command or an application found on PATH.
   chooser =
     pkgs.runCommandCC "yambaru-portal-chooser"
@@ -25,10 +38,11 @@ pkgs.xdg-desktop-portal-wlr.overrideAttrs (old: {
     "-Dsystemd=disabled"
     "-Dman-pages=disabled"
   ];
-  # Only the compositor launches the backend with a private Wayland socket.
+  # Only the compositor launches these backends with private connections.
   # Publish discovery metadata, never a D-Bus activation file or a unit.
   postInstall = ''
     mv "$out/libexec/xdg-desktop-portal-wlr" "$out/libexec/yambaru-portal"
+    ln -s ${shortcuts}/libexec/yambaru-portal-shortcuts "$out/libexec/"
     rm "$out/share/dbus-1/services/org.freedesktop.impl.portal.desktop.wlr.service"
     portals="$out/share/xdg-desktop-portal/portals"
     rm "$portals/wlr.portal"
@@ -38,16 +52,27 @@ pkgs.xdg-desktop-portal-wlr.overrideAttrs (old: {
     Interfaces=org.freedesktop.impl.portal.ScreenCast;
     UseIn=yambaru;
     EOF
+    cat > "$portals/yambaru-shortcuts.portal" <<'EOF'
+    [portal]
+    DBusName=org.freedesktop.impl.portal.desktop.yambaru.shortcuts
+    Interfaces=org.freedesktop.impl.portal.GlobalShortcuts;
+    UseIn=yambaru;
+    EOF
   '';
   doInstallCheck = true;
   installCheckPhase = ''
     runHook preInstallCheck
     test -x "$out/libexec/yambaru-portal"
+    test -x "$out/libexec/yambaru-portal-shortcuts"
     test -z "$(find "$out" -name '*.service' -print -quit)"
     test ! -d "$out/lib/systemd/user"
     test ! -d "$out/share/systemd/user"
-    metadata="$out/share/xdg-desktop-portal/portals/yambaru.portal"
-    test "$(find "$out" -name '*.portal')" = "$metadata"
+    portals="$out/share/xdg-desktop-portal/portals"
+    test "$(find "$out" -name '*.portal' | wc -l)" = 2
+    metadata="$portals/yambaru-shortcuts.portal"
+    grep -Fxq 'DBusName=org.freedesktop.impl.portal.desktop.yambaru.shortcuts' "$metadata"
+    test "$(grep '^Interfaces=' "$metadata")" = 'Interfaces=org.freedesktop.impl.portal.GlobalShortcuts;'
+    metadata="$portals/yambaru.portal"
     grep -Fxq 'DBusName=org.freedesktop.impl.portal.desktop.yambaru' "$metadata"
     test "$(grep '^Interfaces=' "$metadata")" = 'Interfaces=org.freedesktop.impl.portal.ScreenCast;'
     runHook postInstallCheck

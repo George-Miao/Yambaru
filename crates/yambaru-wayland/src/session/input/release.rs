@@ -75,6 +75,9 @@ impl State {
 
     pub(in crate::session) fn revoke_key(&mut self, device: u64, code: u32) {
         self.cancel_dialog();
+        if self.keys.policy.accepts(device, code, false) {
+            self.keys.global.release(Some(code));
+        }
         self.keys.policy.revoke(device, code);
         self.keys
             .releases

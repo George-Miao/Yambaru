@@ -179,12 +179,15 @@ def tile(name):
 
 
 def query(bus, method, name):
+    # Also used by the GTK-only portal guest. Its root controller has no GI.
+    from gi.repository import Gio, GLib
     return bus.call_sync("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus",
                          method, GLib.Variant("(s)", (name,)), None,
                          Gio.DBusCallFlags.NO_AUTO_START, 3000, None).unpack()[0]
 
 
 def owner(bus, name):
+    from gi.repository import Gio, GLib
     try:
         return query(bus, "GetNameOwner", name)
     except GLib.Error as error:
@@ -789,6 +792,9 @@ def consume():
     bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
     backend = launched(bus, BACKEND)
     frontend = launched(bus, PORTAL)
+    interfaces, = bus.call_sync(PORTAL, PATH, "org.freedesktop.DBus.Introspectable", "Introspect",
+                                None, None, Gio.DBusCallFlags.NO_AUTO_START, 3000, None).unpack()
+    assert 'interface name="org.freedesktop.portal.GlobalShortcuts"' not in interfaces
     source_types = bus.call_sync(PORTAL, PATH, "org.freedesktop.DBus.Properties", "Get",
                                  GLib.Variant("(ss)", (CAST, "AvailableSourceTypes")), None,
                                  Gio.DBusCallFlags.NO_AUTO_START, 8000, None)
@@ -807,6 +813,7 @@ def consume():
         previous = None
         for attempt, action in ((2, "stop"), (3, "lock")):
             session = choose(bus, attempt)
+            closed = resources.enter_context(listen(bus, "org.freedesktop.portal.Session", "Closed", session))
             node = start_stream(bus, session, attempt)
             stream = Stream(resources, bus, session, node, backend)
             first, second = PUBLIC[2 * attempt - 2:2 * attempt]
@@ -830,6 +837,10 @@ def consume():
             print("live", flush=True)
             assert input() == action
             wait_for(lambda: owner(bus, BACKEND) != backend)
+            # Disappearance of the PipeWire node alone can leave an idle
+            # browser track alive. The caller must also lose the XDP session.
+            closed()
+            denied(bus, session)
             print("withdrawn", flush=True)
             stream.revoked(second)
             print("drained", flush=True)
@@ -1195,6 +1206,7 @@ def workflow(keyboard, consumer, tiles, layout):
     live(b"reload-rejected")
     chord(keyboard, e.KEY_LEFTSHIFT, e.KEY_S)
     consumer.stdin.write(b"stop\n")
+    expect(b"denied")
     expect(b"withdrawn")
     expect(b"drained")
     expect(b"replaced")
@@ -1204,6 +1216,7 @@ def workflow(keyboard, consumer, tiles, layout):
     before = inventory()
     chord(keyboard, e.KEY_L)
     consumer.stdin.write(b"lock\n")
+    expect(b"denied")
     expect(b"withdrawn")
     expect(b"drained")
     revision = wait_for(lambda: locked(before))

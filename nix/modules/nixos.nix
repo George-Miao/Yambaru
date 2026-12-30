@@ -17,11 +17,12 @@ in
 {
   options.programs.yambaru = {
     enable = lib.mkEnableOption "the selectable Yambaru Wayland session and swaylock PAM service";
-    portals.enable = lib.mkEnableOption "Yambaru's screen sharing portal" // {
+    portals.enable = lib.mkEnableOption "Yambaru's screen sharing and global shortcut portals" // {
       description = ''
-        Register the ScreenCast backend for Yambaru sessions only. Requires
-        Yambaru, XDG desktop portals, D-Bus, PipeWire and WirePlumber. Also
-        set desktop.screencast in the user's profile to allow requests.
+        Register the ScreenCast and GlobalShortcuts backends for Yambaru only.
+        Requires Yambaru, XDG desktop portals, D-Bus, PipeWire and WirePlumber.
+        Enable requests separately in the user's profile with desktop.screencast
+        and desktop.global_shortcuts. Both are disabled by default.
         When using Home Manager, set wayland.windowManager.yambaru.package
         to null to use this system installation.
       '';
@@ -71,7 +72,10 @@ in
       security.pam.services.swaylock = { };
       xdg.portal = lib.mkIf cfg.portals.enable {
         extraPortals = [ portal ];
-        config.yambaru."org.freedesktop.impl.portal.ScreenCast" = [ "yambaru" ];
+        config.yambaru = {
+          "org.freedesktop.impl.portal.ScreenCast" = [ "yambaru" ];
+          "org.freedesktop.impl.portal.GlobalShortcuts" = [ "yambaru-shortcuts" ];
+        };
       };
     })
   ];

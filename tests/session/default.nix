@@ -321,6 +321,31 @@ let
     ];
     action = "switch-sharing";
   };
+  stopGlobal = {
+    code = 31;
+    action = "stop-global-shortcuts";
+  };
+  talk = {
+    code = 32;
+    modifiers = [ "super" ];
+    action = "global-shortcut";
+    app_id = "org.example.App";
+    name = "talk";
+  };
+  globalKeys = {
+    desktop.global_shortcuts = true;
+    keyboard.bindings = [ stopGlobal ];
+    keyboard.extra_bindings = [ talk ];
+  };
+  globalProfile = file globalKeys;
+  globalConflict = file (
+    lib.recursiveUpdate globalKeys {
+      keyboard.bindings = [
+        stopGlobal
+        (talk // { name = "mute"; })
+      ];
+    }
+  );
   castProfile = file {
     desktop.screencast = true;
     keyboard.bindings = (stopBinding { }).keyboard.bindings ++ [ switchBinding ];
@@ -895,13 +920,13 @@ let
     desktop.screencast = false;
   };
 
-  # Only the ordinary guest consumer needs GI and the PipeWire GStreamer source.
+  portalPython = pkgs.python3.withPackages (p: [
+    p.evdev
+    p.pygobject3
+  ]);
+  # Only the ordinary guest consumer needs the PipeWire GStreamer source.
   castPython =
     let
-      python = pkgs.python3.withPackages (p: [
-        p.evdev
-        p.pygobject3
-      ]);
       gst = [
         pkgs.gst_all_1.gstreamer.out
         pkgs.gst_all_1.gst-plugins-base
@@ -912,8 +937,53 @@ let
     pkgs.writeShellScript "cast-python" ''
       export GI_TYPELIB_PATH=${typelibs}
       export GST_PLUGIN_SYSTEM_PATH_1_0=${plugins}
-      exec ${python}/bin/python "$@"
+      exec ${portalPython}/bin/python "$@"
     '';
+
+  shortcutPython =
+    let
+      typelibs = lib.makeSearchPath "lib/girepository-1.0" (
+        map lib.getLib [
+          pkgs.glib
+          pkgs.gobject-introspection
+          pkgs.gtk3
+          pkgs.pango
+          pkgs.harfbuzz
+          pkgs.gdk-pixbuf
+          pkgs.at-spi2-core
+        ]
+      );
+    in
+    pkgs.writeShellScript "shortcuts-python" ''
+      export GI_TYPELIB_PATH=${typelibs}
+      exec ${portalPython}/bin/python "$@"
+    '';
+
+  shortcutsVm =
+    sessionName: params:
+    sessionVm
+      {
+        inherit sessionName;
+        signalPolicy = "sdr";
+        sessionTest = ./shortcuts.py;
+        sessionLog = false;
+      }
+      {
+        imports = [ castServices ];
+        boot.kernelParams = [ "yambaru.shortcuts-test=1" ] ++ params;
+        environment.systemPackages = [
+          (pkgs.makeDesktopItem {
+            name = "org.yambaru.ShortcutTest";
+            desktopName = "Shortcut test";
+            exec = "/etc/session-test/shortcuts-python /etc/session-test/shortcuts-guest --app";
+          })
+        ];
+        environment.etc = {
+          "session-test/shortcuts-guest".source = ./shortcuts.py;
+          "session-test/shortcuts-python".source = shortcutPython;
+        };
+        virtualisation = offline;
+      };
 
   castVm =
     sessionName: params:
@@ -1044,6 +1114,7 @@ in
     assert
       sharing.xdg.portal.config.yambaru == {
         "org.freedesktop.impl.portal.ScreenCast" = "yambaru";
+        "org.freedesktop.impl.portal.GlobalShortcuts" = "yambaru-shortcuts";
       };
     assert sharing.xdg.portal.config.common.default == "gtk";
     assert sharing.xdg.portal.config.niri.default == "gnome";
@@ -1298,6 +1369,65 @@ in
     assert !(rejected { desktop.show_fps = true; });
     assert rejected { desktop.xwayland = "true"; };
     assert rejected { desktop.screen_reader = "true"; };
+    assert rejected { desktop.global_shortcuts = true; };
+    assert rejected { keyboard.bindings = [ stopGlobal ]; };
+    assert rejected (lib.recursiveUpdate globalKeys { desktop.global_shortcuts = false; });
+    assert rejected (lib.recursiveUpdate globalKeys { keyboard.bindings = [ ]; });
+    assert !(rejected (lib.recursiveUpdate globalKeys { keyboard.extra_bindings = [ ]; }));
+    assert lib.all
+      (
+        binding:
+        rejected (lib.recursiveUpdate globalKeys { keyboard.modes.Arrange = [ binding ]; })
+        && rejected (
+          lib.recursiveUpdate globalKeys {
+            keyboard.extra_bindings = [
+              (
+                binding
+                // {
+                  code = 33;
+                  cooldown_ms = 1;
+                }
+              )
+            ];
+          }
+        )
+        && rejected (
+          lib.recursiveUpdate globalKeys {
+            keyboard.extra_bindings = [
+              (
+                binding
+                // {
+                  code = 33;
+                  trigger = "release";
+                }
+              )
+            ];
+          }
+        )
+      )
+      [
+        stopGlobal
+        talk
+      ];
+    assert lib.all
+      (binding: rejected (lib.recursiveUpdate globalKeys { keyboard.extra_bindings = [ binding ]; }))
+      [
+        (removeAttrs talk [ "app_id" ])
+        (removeAttrs talk [ "name" ])
+        (removeAttrs talk [ "modifiers" ])
+        (talk // { app_id = "org/example"; })
+        (talk // { name = "bad name"; })
+        (stopGlobal // { app_id = talk.app_id; })
+        (stopGlobal // { name = talk.name; })
+      ];
+    assert rejected (
+      lib.recursiveUpdate globalKeys {
+        keyboard.extra_bindings = [
+          talk
+          (talk // { code = 33; })
+        ];
+      }
+    );
     assert rejected { desktop.screencast = "true"; };
     assert !(rejected { desktop.screencast = true; });
     assert rejected {
@@ -1641,6 +1771,14 @@ in
       assert "xwayland" not in profile["desktop"]
       assert "screen_reader" not in profile["desktop"]
       assert "screencast" not in profile["desktop"]
+      assert "global_shortcuts" not in profile["desktop"]
+      grants = tomllib.loads(Path("${globalProfile}").read_text())
+      assert grants["desktop"] == {"global_shortcuts": True}
+      assert grants["keyboard"] == {
+          "bindings": [{"code": 31, "action": "stop-global-shortcuts"}],
+          "extra_bindings": [{"code": 32, "modifiers": ["super"], "action": "global-shortcut",
+                              "app_id": "org.example.App", "name": "talk"}],
+      }
       assert "rules" not in profile["desktop"]
       placement = tomllib.loads(Path("${placement}").read_text())
       assert "overview_corners" not in profile["desktop"]
@@ -1848,6 +1986,11 @@ in
       run([*check, opted_out], env={}, timeout=10, check=True)
 
       # The stock package lacks portal support. Check the effective value after includes.
+      unsupported = run([*check, "${globalProfile}"], env={}, timeout=10, capture_output=True)
+      assert unsupported.returncode == 1, unsupported.returncode
+      assert b"desktop.global_shortcuts" in unsupported.stderr and b"portal" in unsupported.stderr
+      conflict = run([*check, "${globalConflict}"], env={}, timeout=10, capture_output=True)
+      assert conflict.returncode == 1 and b"check keyboard settings" in conflict.stderr
       enabled = config.with_name("sharing.toml")
       enabled.symlink_to("${castProfile}")
       config.with_name("extra-stop.toml").symlink_to("${extraStop}")
@@ -1885,6 +2028,11 @@ in
           "session-test/base.toml".source = base;
         };
       };
+
+  yambaru-shortcuts-vm = shortcutsVm "yambaru-shortcuts-vm" [ ];
+  yambaru-portal-services-vm = shortcutsVm "yambaru-portal-services-vm" [
+    "yambaru.combined-portals=1"
+  ];
 
   yambaru-browser-cast-vm =
     sessionVm

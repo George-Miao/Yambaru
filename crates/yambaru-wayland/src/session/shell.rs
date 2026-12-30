@@ -195,6 +195,7 @@ impl State {
         // xdg_toplevel.set_parent promotes direct children on unmap and
         // role destruction. Remapping must not recreate the old hierarchy.
         let root = top(window).wl_surface();
+        self.retire_shortcut_owner(root);
         let parent = edit_parent(root, Option::take);
         for (child, _) in &self.windows {
             edit_parent(top(child).wl_surface(), |link| {
@@ -600,6 +601,7 @@ impl XdgShellHandler for State {
     }
 
     fn app_id_changed(&mut self, surface: ToplevelSurface) {
+        self.shortcut_identity_changed(surface.wl_surface());
         // A protected rename retires a listed window immediately. Returning
         // to a public name must not relist it before a fresh root commit.
         if !self.graphics.private_apps.is_empty()
@@ -614,8 +616,12 @@ impl XdgShellHandler for State {
     fn parent_changed(&mut self, surface: ToplevelSurface) {
         // A clipped or off-output ancestor is still mapped. A role awaiting
         // its first buffer is not, so assigning it is equivalent to null.
-        if surface.parent().is_some_and(|parent| !mapped(&parent)) {
-            edit_parent(surface.wl_surface(), |parent| *parent = None);
+        if let Some(parent) = surface.parent() {
+            if mapped(&parent) {
+                self.retire_shortcut_owner(surface.wl_surface());
+            } else {
+                edit_parent(surface.wl_surface(), |parent| *parent = None);
+            }
         }
         self.recheck_captures();
         if self.workspaces.is_some() {

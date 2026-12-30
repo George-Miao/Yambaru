@@ -544,7 +544,7 @@ impl State {
 
     // A popup can resolve to its parent and a promoted preview can still
     // be on screen. Require the live keyboard resource and presented owner.
-    fn window_source(&self) -> Option<Lifetime> {
+    pub(in crate::session) fn window_source(&self) -> Option<Lifetime> {
         let lab = self.workspaces.as_ref()?;
         if self.popup_grab.is_some()
             || lab.pending_focus.is_some()
@@ -873,6 +873,8 @@ impl State {
                     | Shortcut::ShortcutHelp
                     | Shortcut::EnterMode(_)
                     | Shortcut::StopSharing
+                    | Shortcut::StopGlobalShortcuts
+                    | Shortcut::GlobalShortcut { .. }
                     | Shortcut::SwitchWindow(_)
             )
         {
@@ -938,6 +940,12 @@ impl State {
                 self.request_lock();
             }
             Shortcut::StopSharing => self.stop_sharing(),
+            Shortcut::StopGlobalShortcuts => self.revoke_global_shortcuts(),
+            Shortcut::GlobalShortcut { app_id, name } => {
+                if let Some(code) = press {
+                    self.global_press(&app_id, &name, code);
+                }
+            }
             Shortcut::SwitchSharing => self.switch_sharing(),
             Shortcut::TogglePresentation => {
                 if self.shortcut_output().is_some() {

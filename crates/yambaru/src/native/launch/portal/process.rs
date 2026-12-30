@@ -12,6 +12,7 @@ use rustix::io::Errno;
 use rustix::process::{Pid, PidfdFlags, Signal, pidfd_open, pidfd_send_signal};
 
 use super::super::{Peer, connect, exited, monitor};
+use super::Kind;
 
 const SHUTDOWN: Duration = Duration::from_secs(2);
 
@@ -26,7 +27,7 @@ pub(super) enum Process {
 }
 
 pub(super) struct Channel {
-    pub(super) socket: UnixStream,
+    pub(super) socket: Option<UnixStream>,
     pub(super) control: UnixStream,
 }
 
@@ -36,12 +37,18 @@ pub(super) struct Launch {
 }
 
 impl Process {
-    pub(super) fn broker(mut command: Command) -> Self {
+    pub(super) fn broker(mut command: Command, kind: Kind) -> Self {
         Self::Starting(spawn_blocking(move || {
             let (control, peer) = UnixStream::pair()?;
             control.set_nonblocking(true)?;
             command.stdout(OwnedFd::from(peer));
-            let Peer { child, socket } = connect(command)?;
+            let (child, socket) = match kind {
+                Kind::Capture => {
+                    let Peer { child, socket } = connect(command)?;
+                    (child, Some(socket))
+                }
+                Kind::Shortcuts => (command.spawn()?, None),
+            };
             Ok(Launch {
                 child: Some(child),
                 channel: Some(Channel { socket, control }),

@@ -26,6 +26,7 @@ use crate::native::{FingerScroll, Owner};
 mod inhibit;
 mod keys;
 mod release;
+mod shortcuts;
 mod touch;
 
 pub(super) use touch::Contacts;

@@ -1,7 +1,9 @@
 //! Resolve the guide alongside the commands, before publishing the keymap.
 //! Only the effective group is selected on the input path.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
+use std::fmt::Write;
 use std::sync::Arc;
 use std::{fmt, io};
 
@@ -23,6 +25,13 @@ pub(super) struct Catalog(Vec<Layout>);
 struct Layout {
     rows: Arc<[GuideRow]>,
     modes: BTreeMap<Arc<str>, Mode>,
+    globals: Vec<Global>,
+}
+
+struct Global {
+    app_id: Arc<str>,
+    name: Arc<str>,
+    row: usize,
 }
 
 #[derive(Clone)]
@@ -56,9 +65,42 @@ impl fmt::Debug for Catalog {
     }
 }
 
+impl Layout {
+    fn global_trigger(&self, app_id: &str, name: &str) -> Option<&str> {
+        let entry = self
+            .globals
+            .iter()
+            .find(|entry| &*entry.app_id == app_id && &*entry.name == name)?;
+        Some(&self.rows[entry.row].keys)
+    }
+}
+
 impl<I> Policy<I> {
     pub(in crate::session) fn guide(&self, group: u32) -> Guide {
         Guide::new(self.bindings.catalog.0[group as usize].rows.clone())
+    }
+
+    // A grant outlives the focused window's current XKB group. Describe all
+    // differing layouts up front rather than retaining a stale caption.
+    pub(in crate::session) fn global_trigger(
+        &self,
+        app_id: &str,
+        name: &str,
+    ) -> Option<Cow<'_, str>> {
+        let layouts = &self.bindings.catalog.0;
+        let first = layouts.first()?.global_trigger(app_id, name)?;
+        if layouts[1..]
+            .iter()
+            .all(|l| l.global_trigger(app_id, name) == Some(first))
+        {
+            return Some(Cow::Borrowed(first));
+        }
+        let mut caption = format!("Layout 1: {first}");
+        for (index, layout) in layouts.iter().enumerate().skip(1) {
+            let keys = layout.global_trigger(app_id, name)?;
+            write!(&mut caption, "; Layout {}: {keys}", index + 1).unwrap();
+        }
+        Some(Cow::Owned(caption))
     }
 
     pub(in crate::session) fn mode(&self, group: u32, name: &str) -> Option<Mode> {
@@ -154,6 +196,7 @@ fn layout(
     group: u32,
 ) -> io::Result<Layout> {
     let mut rows = Vec::new();
+    let mut globals = Vec::new();
     let mut protected = Vec::new();
     let mut roots = Vec::new();
     let mut overview = false;
@@ -168,6 +211,7 @@ fn layout(
         _ => {}
     };
     for (binding, chords) in commands {
+        let first = rows.len();
         for &chord in chords {
             let (code, modifiers, layout) = chord;
             if group != layout || !reachable(map, blocked, chord) {
@@ -181,6 +225,15 @@ fn layout(
                 roots.push(name);
             }
             rows.push(binding.row(map, chord, "Desktop"));
+        }
+        if let Action::GlobalShortcut { app_id, name } = &binding.action
+            && rows.len() != first
+        {
+            globals.push(Global {
+                app_id: app_id.clone(),
+                name: name.clone(),
+                row: first,
+            });
         }
     }
 
@@ -315,6 +368,7 @@ fn layout(
     Ok(Layout {
         rows: rows.into(),
         modes,
+        globals,
     })
 }
 
@@ -473,6 +527,8 @@ impl Action {
             Self::Close => "Close window",
             Self::Lock => "Lock session",
             Self::StopSharing => "Stop sharing",
+            Self::GlobalShortcut { .. } => "Global shortcut",
+            Self::StopGlobalShortcuts => "Stop global shortcuts",
             Self::SwitchSharing => "Switch sharing source",
             Self::TogglePresentation => "Toggle presentation mode",
             Self::Screenshot => "Open screenshot picker",

@@ -99,6 +99,7 @@ impl Action {
                     | Self::ToggleMonocle
                     | Self::ToggleSplit
                     | Self::SwitchSharing
+                    | Self::GlobalShortcut { .. }
                     | Self::TogglePresentation
                     | Self::Screenshot
                     | Self::ScreenshotOutput
@@ -107,7 +108,10 @@ impl Action {
     }
 
     pub(super) fn protective(&self) -> bool {
-        matches!(self, Self::Lock | Self::StopSharing)
+        matches!(
+            self,
+            Self::Lock | Self::StopSharing | Self::StopGlobalShortcuts
+        )
     }
 }
 
@@ -209,6 +213,8 @@ pub(super) type Resolved = (Binding, Vec<Chord>);
 #[derive(Debug)]
 pub(super) struct Plan {
     pub(super) can_stop_sharing: bool,
+    pub(super) can_stop_global_shortcuts: bool,
+    pub(super) has_global_shortcuts: bool,
     pub(super) can_restore_minimized: bool,
     pub(super) can_recover_scratchpad: bool,
     commands: Vec<Resolved>,
@@ -298,6 +304,8 @@ impl Plan {
         let groups = map.num_layouts();
         Self {
             can_stop_sharing: false,
+            can_stop_global_shortcuts: false,
+            has_global_shortcuts: false,
             can_restore_minimized: false,
             can_recover_scratchpad: false,
             catalog: Catalog::default(),
@@ -344,6 +352,7 @@ impl Plan {
 
         let blocked = blocked_modifiers(map);
         let resolved = Table::Base { default_switches }.resolve(map, &blocked, commands)?;
+        let has_global_shortcuts = validate_globals(&resolved, map.num_layouts())?;
         let mut tables = BTreeMap::new();
         if !modes.is_empty() {
             let protected = resolved
@@ -385,6 +394,9 @@ impl Plan {
         }
         Ok(Self {
             can_stop_sharing: in_every_layout(Action::StopSharing),
+            can_stop_global_shortcuts: has_global_shortcuts
+                && in_every_layout(Action::StopGlobalShortcuts),
+            has_global_shortcuts,
             can_restore_minimized,
             can_recover_scratchpad: scratchpad,
             catalog: Catalog::compile(map, &blocked, &resolved, &tables)?,
@@ -392,6 +404,46 @@ impl Plan {
             blocked,
         })
     }
+}
+
+// Table resolution checks individual chords. A symbolic binding must also
+// have a realization in every layout, without a second grant for the pair.
+fn validate_globals(commands: &[Resolved], groups: u32) -> io::Result<bool> {
+    let mut pairs = BTreeSet::new();
+    let mut stop = false;
+    for (binding, chords) in commands {
+        match &binding.action {
+            Action::StopGlobalShortcuts => stop = true,
+            Action::GlobalShortcut { app_id, name } => {
+                if !(1..=255).contains(&app_id.len())
+                    || !app_id
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+                {
+                    return Err(invalid(
+                        "global shortcut app_id requires 1-255 ASCII letters, digits, dots, \
+                         hyphens or underscores",
+                    ));
+                }
+                if !valid_shortcut_name(name) {
+                    return Err(invalid(
+                        "global shortcut name requires 1-64 ASCII letters, digits, dots, hyphens \
+                         or underscores",
+                    ));
+                }
+                if !pairs.insert((app_id, name)) {
+                    return Err(invalid(
+                        "duplicate global shortcut for the same app_id and name",
+                    ));
+                }
+                if !(0..groups).all(|group| chords.iter().any(|chord| chord.2 == group)) {
+                    return Err(invalid("global shortcut must be reachable in every layout"));
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(stop || !pairs.is_empty())
 }
 
 // Chords are unique within a table. A mode can reuse a base shortcut
@@ -432,15 +484,22 @@ impl Table<'_> {
                     "shortcut label requires 1-96 bytes without controls or surrounding whitespace",
                 ));
             }
+            let global = matches!(binding.action, Action::GlobalShortcut { .. });
+            if nested && (global || binding.action == Action::StopGlobalShortcuts) {
+                return Err(invalid("global shortcuts require a base binding"));
+            }
+            if global && !binding.modifiers.logo {
+                return Err(invalid("global shortcuts require Super"));
+            }
             let mode_key = nested || matches!(binding.action, Action::EnterMode(_));
             if mode_key && (binding.trigger != Trigger::Press || binding.cooldown_ms != 0) {
                 return Err(invalid("mode shortcuts require a press without cooldown"));
             }
-            if binding.action.protective()
+            if (global || binding.action.protective())
                 && (binding.trigger != Trigger::Press || binding.cooldown_ms != 0)
             {
                 return Err(invalid(
-                    "lock and stop-sharing require a press without cooldown",
+                    "lock, stop-sharing and global shortcuts require a press without cooldown",
                 ));
             }
             if binding.action.desktop_press() && binding.trigger != Trigger::Press {
@@ -495,9 +554,11 @@ impl Table<'_> {
                 if let Self::Mode(protected) = self
                     && protected.contains(&chord)
                 {
-                    return Err(invalid("mode shortcut conflicts with lock or stop-sharing"));
+                    return Err(invalid(
+                        "mode shortcut conflicts with a protective shortcut",
+                    ));
                 }
-                if (switching || mode_key) && !reachable(map, blocked, chord) {
+                if (switching || mode_key || global) && !reachable(map, blocked, chord) {
                     if implicit {
                         continue;
                     }
@@ -774,7 +835,12 @@ impl<I> Policy<I> {
             && (scope == Scope::Desktop || !command.binding.action.desktop_press())
             && (scope != Scope::Plain || command.binding.action == Action::NextLayout)
         {
-            if !gate.admits(&command.binding.action) {
+            // A modal may have swallowed a modifier that XKB never saw.
+            // Such a key must neither complete nor alter an app's chord.
+            if !gate.admits(&command.binding.action)
+                || (matches!(command.binding.action, Action::GlobalShortcut { .. })
+                    && self.with_blocked(modifiers) != Some(modifiers))
+            {
                 (Route::Consume, End::Consume)
             } else if command.binding.trigger == Trigger::Release {
                 (Route::Consume, End::Release(command.clone()))

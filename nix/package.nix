@@ -3,6 +3,13 @@ let
   inherit (pkgs) lib;
   manifest = builtins.fromTOML (builtins.readFile ../crates/yambaru/Cargo.toml);
   announce = import ./announce.nix { inherit pkgs; };
+  # Only the daemon's direct, non-replacing child uses this build. Never
+  # install a replacement activation service for other desktop sessions.
+  frontend =
+    assert pkgs.xdg-desktop-portal.version == "1.22.1";
+    pkgs.xdg-desktop-portal.overrideAttrs (old: {
+      patches = (old.patches or [ ]) ++ [ ./patches/yambaru-portal-frontend.patch ];
+    });
   # With -listenfd, upstream sends private display details to syslog.
   # Keep this child's logs on stderr under the launcher's control.
   satellite = pkgs.xwayland-satellite.overrideAttrs (old: {
@@ -130,7 +137,8 @@ let
       }
       // lib.optionalAttrs (portal != null) {
         YAMBARU_PORTAL = "${portal}/libexec/yambaru-portal";
-        YAMBARU_PORTAL_FRONTEND = "${pkgs.xdg-desktop-portal}/libexec/xdg-desktop-portal";
+        YAMBARU_SHORTCUT_PORTAL = "${portal}/libexec/yambaru-portal-shortcuts";
+        YAMBARU_PORTAL_FRONTEND = "${frontend}/libexec/xdg-desktop-portal";
       };
     in
     pkgs.rustPlatform.buildRustPackage (

@@ -211,6 +211,11 @@ pub enum Action {
     Lock,
     StopSharing,
     SwitchSharing,
+    GlobalShortcut {
+        app_id: Arc<str>,
+        name: Arc<str>,
+    },
+    StopGlobalShortcuts,
     TogglePresentation,
     Screenshot,
     ScreenshotOutput,
@@ -294,6 +299,16 @@ impl Prepared {
     /// before a desktop can enable sharing.
     pub fn can_stop_sharing(&self) -> bool {
         self.bindings.can_stop_sharing
+    }
+
+    /// Every effective layout has a reachable base shortcut to revoke grants.
+    pub fn can_stop_global_shortcuts(&self) -> bool {
+        self.bindings.can_stop_global_shortcuts
+    }
+
+    /// Includes a stop-only profile, even if its stop chord is unreachable.
+    pub fn has_global_shortcuts(&self) -> bool {
+        self.bindings.has_global_shortcuts
     }
 
     /// Every effective layout has a reachable restore shortcut.

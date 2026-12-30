@@ -99,6 +99,18 @@ pub(super) fn current(data: &SurfaceData) -> Option<Ref<'_, App>> {
     Some(data.data_map.get::<RefCell<App>>()?.borrow())
 }
 
+// A named input grant requires agreement between the visible identity,
+// any commit waiting on a fence, and the live role.
+pub(super) fn matches(surface: &WlSurface, id: &str) -> bool {
+    with_states(surface, |data| {
+        current(data).is_some_and(|app| app.id == id && !matches!(app.next, Next::Change(_)))
+            && data
+                .data_map
+                .get::<XdgToplevelSurfaceData>()
+                .is_some_and(|role| role.lock().unwrap().app_id.as_deref() == Some(id))
+    })
+}
+
 pub(super) fn committed<T>(window: &Window, read: impl FnOnce(&str) -> Option<T>) -> Option<T> {
     with_states(top(window).wl_surface(), |data| {
         read(current(data)?.selector())

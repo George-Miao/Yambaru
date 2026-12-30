@@ -1,0 +1,720 @@
+--- a/src/global-shortcuts.c
++++ b/src/global-shortcuts.c
+@@ -69,6 +69,8 @@
+   XdpSession parent;
+ 
+   gboolean closed;
++  GHashTable *held;
++  XdpDbusImplGlobalShortcuts *backend;
+ } GlobalShortcutsSession;
+ 
+ typedef struct _GlobalShortcutsSessionClass
+@@ -100,18 +102,34 @@
+   GlobalShortcutsSession *global_shortcuts_session =
+     GLOBAL_SHORTCUTS_SESSION (session);
+ 
++  /* A killed broker cannot balance a final activation. Only release
++   * actions actually forwarded to this session, before its Closed. */
++  GHashTableIter iter;
++  gpointer id;
++
+   global_shortcuts_session->closed = TRUE;
++  g_hash_table_iter_init (&iter, global_shortcuts_session->held);
++  while (g_hash_table_iter_next (&iter, &id, NULL))
++    g_dbus_connection_emit_signal (session->connection, session->sender,
++                                   DESKTOP_DBUS_PATH, GLOBAL_SHORTCUTS_DBUS_IFACE,
++                                   "Deactivated",
++                                   g_variant_new ("(osta{sv})", session->id, (char *) id,
++                                                  (guint64) (g_get_monotonic_time () / 1000), NULL),
++                                   NULL);
+ }
+ 
+ static void
+ global_shortcuts_session_finalize (GObject *object)
+ {
++  g_hash_table_unref (GLOBAL_SHORTCUTS_SESSION (object)->held);
++  g_clear_object (&GLOBAL_SHORTCUTS_SESSION (object)->backend);
+   G_OBJECT_CLASS (global_shortcuts_session_parent_class)->finalize (object);
+ }
+ 
+ static void
+ global_shortcuts_session_init (GlobalShortcutsSession *global_shortcuts_session)
+ {
++  global_shortcuts_session->held = g_hash_table_new_full (g_str_hash, g_str_equal, g_free, NULL);
+ }
+ 
+ static void
+@@ -135,7 +153,7 @@
+ {
+   XdpSession *session;
+   GDBusInterfaceSkeleton *interface_skeleton =
+-    G_DBUS_INTERFACE_SKELETON (request);
++    G_DBUS_INTERFACE_SKELETON (global_shortcuts);
+   const char *session_token;
+   GDBusConnection *connection =
+     g_dbus_interface_skeleton_get_connection (interface_skeleton);
+@@ -195,6 +213,8 @@
+       goto out;
+     }
+ 
++  if (session->closed)
++    response = 2;
+   if (request->exported && response == 0)
+     {
+       if (!xdp_session_export (session, &error))
+@@ -270,22 +290,6 @@
+     }
+ 
+   options = g_variant_ref_sink (g_variant_builder_end (&options_builder));
+-  impl_request = xdp_dbus_impl_request_proxy_new_sync (
+-    g_dbus_proxy_get_connection (G_DBUS_PROXY (global_shortcuts->impl)),
+-    G_DBUS_PROXY_FLAGS_DO_NOT_LOAD_PROPERTIES,
+-    g_dbus_proxy_get_name (G_DBUS_PROXY (global_shortcuts->impl)),
+-    request->id,
+-    NULL, &error);
+-
+-  if (!impl_request)
+-    {
+-      g_dbus_method_invocation_return_gerror (invocation, error);
+-      return G_DBUS_METHOD_INVOCATION_HANDLED;
+-    }
+-
+-  xdp_request_set_impl_request (request, impl_request);
+-  xdp_request_export (request, g_dbus_method_invocation_get_connection (invocation));
+-
+   session = XDP_SESSION (global_shortcuts_session_new (global_shortcuts,
+                                                        options,
+                                                        request,
+@@ -296,12 +300,43 @@
+       return G_DBUS_METHOD_INVOCATION_HANDLED;
+     }
+ 
++  SESSION_AUTOLOCK_UNREF (g_object_ref (session));
++  if (session->closed)
++    {
++      g_dbus_method_invocation_return_error (invocation, G_DBUS_ERROR,
++                                             G_DBUS_ERROR_ACCESS_DENIED,
++                                             "Invalid session");
++      return G_DBUS_METHOD_INVOCATION_HANDLED;
++    }
++
++  /* Pin request cancellation and all pending calls to this session's owner. */
++  const char *endpoint = session->impl_owner ? session->impl_owner : session->impl_dbus_name;
++  GLOBAL_SHORTCUTS_SESSION (session)->backend = xdp_dbus_impl_global_shortcuts_proxy_new_sync (
++    session->impl_connection,
++    G_DBUS_PROXY_FLAGS_DO_NOT_LOAD_PROPERTIES | G_DBUS_PROXY_FLAGS_DO_NOT_CONNECT_SIGNALS,
++    endpoint, DESKTOP_DBUS_PATH, NULL, &error);
++  if (GLOBAL_SHORTCUTS_SESSION (session)->backend)
++    impl_request = xdp_dbus_impl_request_proxy_new_sync (
++      session->impl_connection, G_DBUS_PROXY_FLAGS_DO_NOT_LOAD_PROPERTIES,
++      endpoint, request->id, NULL, &error);
++  if (!impl_request)
++    {
++      g_clear_object (&session->impl_session);
++      xdp_session_close (session, FALSE);
++      g_dbus_method_invocation_return_gerror (invocation, error);
++      return G_DBUS_METHOD_INVOCATION_HANDLED;
++    }
++
++  g_dbus_proxy_set_default_timeout (G_DBUS_PROXY (GLOBAL_SHORTCUTS_SESSION (session)->backend), G_MAXINT);
++  xdp_request_set_impl_request (request, impl_request);
++  xdp_request_export (request, g_dbus_method_invocation_get_connection (invocation));
++
+   g_object_set_qdata_full (G_OBJECT (request),
+                            quark_request_session,
+                            g_object_ref (session),
+                            g_object_unref);
+ 
+-  xdp_dbus_impl_global_shortcuts_call_create_session (global_shortcuts->impl,
++  xdp_dbus_impl_global_shortcuts_call_create_session (GLOBAL_SHORTCUTS_SESSION (session)->backend,
+                                                       request->id,
+                                                       session->id,
+                                                       xdp_app_info_get_id (request->app_info),
+@@ -442,8 +477,9 @@
+   shortcuts = g_variant_ref_sink (g_variant_builder_end (&shortcuts_builder));
+ 
+   session = xdp_session_from_request (arg_session_handle, request);
+-  if (!session)
+-    {
++  if (!IS_GLOBAL_SHORTCUTS_SESSION (session))
++    {
++      g_clear_object (&session);
+       g_dbus_method_invocation_return_error (invocation,
+                                               G_DBUS_ERROR,
+                                               G_DBUS_ERROR_ACCESS_DENIED,
+@@ -452,11 +488,18 @@
+     }
+ 
+   SESSION_AUTOLOCK_UNREF (session);
++  if (session->closed)
++    {
++      g_dbus_method_invocation_return_error (invocation, G_DBUS_ERROR,
++                                             G_DBUS_ERROR_ACCESS_DENIED,
++                                             "Invalid session");
++      return G_DBUS_METHOD_INVOCATION_HANDLED;
++    }
+ 
+   impl_request = xdp_dbus_impl_request_proxy_new_sync (
+     g_dbus_proxy_get_connection (G_DBUS_PROXY (global_shortcuts->impl)),
+     G_DBUS_PROXY_FLAGS_DO_NOT_LOAD_PROPERTIES,
+-    g_dbus_proxy_get_name (G_DBUS_PROXY (global_shortcuts->impl)),
++    g_dbus_proxy_get_name (G_DBUS_PROXY (GLOBAL_SHORTCUTS_SESSION (session)->backend)),
+     request->id,
+     NULL, &error);
+ 
+@@ -474,7 +517,7 @@
+                            g_object_ref (session),
+                            g_object_unref);
+ 
+-  xdp_dbus_impl_global_shortcuts_call_bind_shortcuts (global_shortcuts->impl,
++  xdp_dbus_impl_global_shortcuts_call_bind_shortcuts (GLOBAL_SHORTCUTS_SESSION (session)->backend,
+                                                       request->id,
+                                                       arg_session_handle,
+                                                       shortcuts,
+@@ -562,8 +605,9 @@
+   options = g_variant_ref_sink (g_variant_builder_end (&options_builder));
+ 
+   session = xdp_session_from_request (arg_session_handle, request);
+-  if (!session)
+-    {
++  if (!IS_GLOBAL_SHORTCUTS_SESSION (session))
++    {
++      g_clear_object (&session);
+       g_dbus_method_invocation_return_error (invocation,
+                                              G_DBUS_ERROR,
+                                              G_DBUS_ERROR_ACCESS_DENIED,
+@@ -571,10 +615,19 @@
+       return G_DBUS_METHOD_INVOCATION_HANDLED;
+     }
+ 
++  SESSION_AUTOLOCK_UNREF (session);
++  if (session->closed)
++    {
++      g_dbus_method_invocation_return_error (invocation, G_DBUS_ERROR,
++                                             G_DBUS_ERROR_ACCESS_DENIED,
++                                             "Invalid session");
++      return G_DBUS_METHOD_INVOCATION_HANDLED;
++    }
++
+   impl_request = xdp_dbus_impl_request_proxy_new_sync (
+     g_dbus_proxy_get_connection (G_DBUS_PROXY (global_shortcuts->impl)),
+     G_DBUS_PROXY_FLAGS_DO_NOT_LOAD_PROPERTIES,
+-    g_dbus_proxy_get_name (G_DBUS_PROXY (global_shortcuts->impl)),
++    g_dbus_proxy_get_name (G_DBUS_PROXY (GLOBAL_SHORTCUTS_SESSION (session)->backend)),
+     request->id,
+     NULL, &error);
+ 
+@@ -592,7 +645,7 @@
+                            g_object_ref (session),
+                            g_object_unref);
+ 
+-  xdp_dbus_impl_global_shortcuts_call_list_shortcuts (global_shortcuts->impl,
++  xdp_dbus_impl_global_shortcuts_call_list_shortcuts (GLOBAL_SHORTCUTS_SESSION (session)->backend,
+                                                       request->id,
+                                                       arg_session_handle,
+                                                       NULL,
+@@ -728,18 +781,21 @@
+   GlobalShortcutsSession *global_shortcuts_session =
+     GLOBAL_SHORTCUTS_SESSION (session);
+ 
+-  g_debug ("Received activated %s for %s", session_id, shortcut_id);
+-
+-  if (global_shortcuts_session && !global_shortcuts_session->closed)
+-    g_dbus_connection_emit_signal (connection,
+-                                   session->sender,
+-                                   DESKTOP_DBUS_PATH,
+-                                   GLOBAL_SHORTCUTS_DBUS_IFACE,
+-                                   "Activated",
+-                                   g_variant_new ("(ost@a{sv})",
+-                                                  session_id, shortcut_id,
+-                                                  timestamp, options),
+-                                   NULL);
++  if (global_shortcuts_session == NULL)
++    return;
++  SESSION_AUTOLOCK (session);
++  if (global_shortcuts_session->closed)
++    return;
++  g_hash_table_add (global_shortcuts_session->held, g_strdup (shortcut_id));
++  g_dbus_connection_emit_signal (connection,
++                                 session->sender,
++                                 DESKTOP_DBUS_PATH,
++                                 GLOBAL_SHORTCUTS_DBUS_IFACE,
++                                 "Activated",
++                                 g_variant_new ("(ost@a{sv})",
++                                                session_id, shortcut_id,
++                                                timestamp, options),
++                                 NULL);
+ }
+ 
+ static void
+@@ -755,18 +811,21 @@
+   GlobalShortcutsSession *global_shortcuts_session =
+     GLOBAL_SHORTCUTS_SESSION (session);
+ 
+-  g_debug ("Received deactivated %s for %s", session_id, shortcut_id);
+-
+-  if (global_shortcuts_session && !global_shortcuts_session->closed)
+-    g_dbus_connection_emit_signal (connection,
+-                                   session->sender,
+-                                   DESKTOP_DBUS_PATH,
+-                                   GLOBAL_SHORTCUTS_DBUS_IFACE,
+-                                   "Deactivated",
+-                                   g_variant_new ("(ost@a{sv})",
+-                                                  session_id, shortcut_id,
+-                                                  timestamp, options),
+-                                   NULL);
++  if (global_shortcuts_session == NULL)
++    return;
++  SESSION_AUTOLOCK (session);
++  if (global_shortcuts_session->closed)
++    return;
++  g_hash_table_remove (global_shortcuts_session->held, shortcut_id);
++  g_dbus_connection_emit_signal (connection,
++                                 session->sender,
++                                 DESKTOP_DBUS_PATH,
++                                 GLOBAL_SHORTCUTS_DBUS_IFACE,
++                                 "Deactivated",
++                                 g_variant_new ("(ost@a{sv})",
++                                                session_id, shortcut_id,
++                                                timestamp, options),
++                                 NULL);
+ }
+ 
+ static void
+@@ -835,13 +894,21 @@
+   XdpImplConfig *impl_config;
+   g_autoptr(XdpDbusImplGlobalShortcuts) impl = NULL;
+   g_autoptr(GError) error = NULL;
++  GDBusProxyFlags flags = G_DBUS_PROXY_FLAGS_NONE;
++
++  if (g_getenv ("YAMBARU_SCREENCAST") && !g_getenv ("YAMBARU_GLOBAL_SHORTCUTS"))
++    return;
+ 
+   impl_config = xdp_portal_config_find (config, GLOBAL_SHORTCUTS_DBUS_IMPL_IFACE);
+   if (impl_config == NULL)
+     return;
+ 
++  /* This login only implements v1. Watch the bus name and signals, but
++   * never block startup waiting for a GetAll from a stalled backend. */
++  if (g_getenv ("YAMBARU_GLOBAL_SHORTCUTS"))
++    flags = G_DBUS_PROXY_FLAGS_DO_NOT_LOAD_PROPERTIES | G_DBUS_PROXY_FLAGS_DO_NOT_AUTO_START;
+   impl = xdp_dbus_impl_global_shortcuts_proxy_new_sync (connection,
+-                                                        G_DBUS_PROXY_FLAGS_NONE,
++                                                        flags,
+                                                         impl_config->dbus_name,
+                                                         "/org/freedesktop/portal/desktop",
+                                                         NULL, &error);
+--- a/src/screen-cast.c
++++ b/src/screen-cast.c
+@@ -97,6 +97,7 @@
+   XdpSession parent;
+ 
+   ScreenCastSessionState state;
++  XdpDbusImplScreenCast *backend;
+ 
+   GList *streams;
+   char *restore_token;
+@@ -148,6 +149,7 @@
+ {
+   ScreenCastSession *screen_cast_session = SCREEN_CAST_SESSION (object);
+ 
++  g_clear_object (&screen_cast_session->backend);
+   g_clear_pointer (&screen_cast_session->restore_token, g_free);
+   g_clear_pointer (&screen_cast_session->restore_data, g_variant_unref);
+ 
+@@ -183,7 +185,7 @@
+ {
+   XdpSession *session;
+   GDBusInterfaceSkeleton *interface_skeleton =
+-    G_DBUS_INTERFACE_SKELETON (request);
++    G_DBUS_INTERFACE_SKELETON (screen_cast);
+   const char *session_token;
+   GDBusConnection *connection =
+     g_dbus_interface_skeleton_get_connection (interface_skeleton);
+@@ -241,6 +243,8 @@
+       goto out;
+     }
+ 
++  if (session->closed)
++    response = 2;
+   if (request->exported && response == 0)
+     {
+       if (!xdp_session_export (session, &error))
+@@ -291,22 +295,6 @@
+ 
+   REQUEST_AUTOLOCK (request);
+ 
+-  impl_request = xdp_dbus_impl_request_proxy_new_sync (
+-    g_dbus_proxy_get_connection (G_DBUS_PROXY (screen_cast->impl)),
+-    G_DBUS_PROXY_FLAGS_DO_NOT_LOAD_PROPERTIES,
+-    g_dbus_proxy_get_name (G_DBUS_PROXY (screen_cast->impl)),
+-    request->id,
+-    NULL, &error);
+-
+-  if (!impl_request)
+-    {
+-      g_dbus_method_invocation_return_gerror (invocation, error);
+-      return G_DBUS_METHOD_INVOCATION_HANDLED;
+-    }
+-
+-  xdp_request_set_impl_request (request, impl_request);
+-  xdp_request_export (request, g_dbus_method_invocation_get_connection (invocation));
+-
+   session = XDP_SESSION (screen_cast_session_new (screen_cast,
+                                                   arg_options,
+                                                   request,
+@@ -319,12 +307,43 @@
+ 
+   options = g_variant_ref_sink (g_variant_builder_end (&options_builder));
+ 
++  SESSION_AUTOLOCK_UNREF (g_object_ref (session));
++  if (session->closed)
++    {
++      g_dbus_method_invocation_return_error (invocation, G_DBUS_ERROR,
++                                             G_DBUS_ERROR_ACCESS_DENIED,
++                                             "Invalid session");
++      return G_DBUS_METHOD_INVOCATION_HANDLED;
++    }
++
++  /* Pin request cancellation and all pending calls to this session's owner. */
++  const char *endpoint = session->impl_owner ? session->impl_owner : session->impl_dbus_name;
++  SCREEN_CAST_SESSION (session)->backend = xdp_dbus_impl_screen_cast_proxy_new_sync (
++    session->impl_connection,
++    G_DBUS_PROXY_FLAGS_DO_NOT_LOAD_PROPERTIES | G_DBUS_PROXY_FLAGS_DO_NOT_CONNECT_SIGNALS,
++    endpoint, DESKTOP_DBUS_PATH, NULL, &error);
++  if (SCREEN_CAST_SESSION (session)->backend)
++    impl_request = xdp_dbus_impl_request_proxy_new_sync (
++      session->impl_connection, G_DBUS_PROXY_FLAGS_DO_NOT_LOAD_PROPERTIES,
++      endpoint, request->id, NULL, &error);
++  if (!impl_request)
++    {
++      g_clear_object (&session->impl_session);
++      xdp_session_close (session, FALSE);
++      g_dbus_method_invocation_return_gerror (invocation, error);
++      return G_DBUS_METHOD_INVOCATION_HANDLED;
++    }
++
++  g_dbus_proxy_set_default_timeout (G_DBUS_PROXY (SCREEN_CAST_SESSION (session)->backend), G_MAXINT);
++  xdp_request_set_impl_request (request, impl_request);
++  xdp_request_export (request, g_dbus_method_invocation_get_connection (invocation));
++
+   g_object_set_qdata_full (G_OBJECT (request),
+                            quark_request_session,
+                            g_object_ref (session),
+                            g_object_unref);
+ 
+-  xdp_dbus_impl_screen_cast_call_create_session (screen_cast->impl,
++  xdp_dbus_impl_screen_cast_call_create_session (SCREEN_CAST_SESSION (session)->backend,
+                                                  request->id,
+                                                  session->id,
+                                                  xdp_app_info_get_id (request->app_info),
+@@ -367,6 +386,11 @@
+       g_warning ("A backend call failed: %s", error->message);
+     }
+ 
++  if (session->closed)
++    {
++      response = 2;
++      g_clear_pointer (&results, g_variant_unref);
++    }
+   should_close_session = !request->exported || response != 0;
+ 
+   if (request->exported)
+@@ -613,10 +637,12 @@
+       return G_DBUS_METHOD_INVOCATION_HANDLED;
+     }
+ 
++  XdpDbusImplScreenCast *backend = IS_SCREEN_CAST_SESSION (session)
++    ? SCREEN_CAST_SESSION (session)->backend : screen_cast->impl;
+   impl_request = xdp_dbus_impl_request_proxy_new_sync (
+     g_dbus_proxy_get_connection (G_DBUS_PROXY (screen_cast->impl)),
+     G_DBUS_PROXY_FLAGS_DO_NOT_LOAD_PROPERTIES,
+-    g_dbus_proxy_get_name (G_DBUS_PROXY (screen_cast->impl)),
++    g_dbus_proxy_get_name (G_DBUS_PROXY (backend)),
+     request->id,
+     NULL, &error);
+ 
+@@ -660,7 +686,7 @@
+         SCREEN_CAST_SESSION_STATE_SELECTING_SOURCES;
+     }
+ 
+-  xdp_dbus_impl_screen_cast_call_select_sources (screen_cast->impl,
++  xdp_dbus_impl_screen_cast_call_select_sources (backend,
+                                                  request->id,
+                                                  arg_session_handle,
+                                                  xdp_app_info_get_id (request->app_info),
+@@ -853,6 +879,11 @@
+       g_clear_error (&error);
+     }
+ 
++  if (session->closed)
++    {
++      response = 2;
++      g_clear_pointer (&results, g_variant_unref);
++    }
+   should_close_session = !request->exported || response != 0;
+ 
+   screen_cast_session = SCREEN_CAST_SESSION (session);
+@@ -916,8 +947,9 @@
+   REQUEST_AUTOLOCK (request);
+ 
+   session = xdp_session_from_request (arg_session_handle, request);
+-  if (!session)
+-    {
++  if (!IS_SCREEN_CAST_SESSION (session))
++    {
++      g_clear_object (&session);
+       g_dbus_method_invocation_return_error (invocation,
+                                              G_DBUS_ERROR,
+                                              G_DBUS_ERROR_ACCESS_DENIED,
+@@ -960,7 +992,7 @@
+   impl_request = xdp_dbus_impl_request_proxy_new_sync (
+     g_dbus_proxy_get_connection (G_DBUS_PROXY (screen_cast->impl)),
+     G_DBUS_PROXY_FLAGS_DO_NOT_LOAD_PROPERTIES,
+-    g_dbus_proxy_get_name (G_DBUS_PROXY (screen_cast->impl)),
++    g_dbus_proxy_get_name (G_DBUS_PROXY (screen_cast_session->backend)),
+     request->id,
+     NULL, &error);
+ 
+@@ -981,7 +1013,7 @@
+                            g_object_unref);
+   screen_cast_session->state = SCREEN_CAST_SESSION_STATE_STARTING;
+ 
+-  xdp_dbus_impl_screen_cast_call_start (screen_cast->impl,
++  xdp_dbus_impl_screen_cast_call_start (screen_cast_session->backend,
+                                         request->id,
+                                         arg_session_handle,
+                                         xdp_app_info_get_id (request->app_info),
+@@ -1023,6 +1055,13 @@
+     }
+ 
+   SESSION_AUTOLOCK_UNREF (session);
++  if (session->closed)
++    {
++      g_dbus_method_invocation_return_error (invocation, G_DBUS_ERROR,
++                                             G_DBUS_ERROR_ACCESS_DENIED,
++                                             "Invalid session");
++      return G_DBUS_METHOD_INVOCATION_HANDLED;
++    }
+ 
+   if (IS_SCREEN_CAST_SESSION (session))
+     {
+@@ -1122,6 +1161,16 @@
+     g_quark_from_static_string ("-xdp-request-screen-cast-session");
+ }
+ 
++/* A shortcut-only startup can precede a recovering capture broker. */
++static void
++sync_version (XdpDbusImplScreenCast *impl,
++              GParamSpec            *pspec,
++              ScreenCast            *screen_cast)
++{
++  xdp_dbus_screen_cast_set_version (XDP_DBUS_SCREEN_CAST (screen_cast),
++                                    MIN (xdp_dbus_impl_screen_cast_get_version (impl), 6));
++}
++
+ static ScreenCast *
+ screen_cast_new (XdpContext            *context,
+                  XdpDbusImplScreenCast *impl)
+@@ -1134,21 +1183,39 @@
+ 
+   g_dbus_proxy_set_default_timeout (G_DBUS_PROXY (screen_cast->impl), G_MAXINT);
+ 
+-  xdp_dbus_screen_cast_set_version (XDP_DBUS_SCREEN_CAST (screen_cast),
+-                                    MIN (xdp_dbus_impl_screen_cast_get_version (screen_cast->impl), 6));
++  g_signal_connect_object (impl, "notify::version", G_CALLBACK (sync_version),
++                           screen_cast, G_CONNECT_DEFAULT);
++  sync_version (impl, NULL, screen_cast);
+ 
+   g_object_bind_property (G_OBJECT (screen_cast->impl), "available-source-types",
+                           G_OBJECT (screen_cast), "available-source-types",
+                           G_BINDING_SYNC_CREATE);
+ 
+-  if (xdp_dbus_impl_screen_cast_get_version (screen_cast->impl) >= 2)
+-    {
+-      g_object_bind_property (G_OBJECT (screen_cast->impl), "available-cursor-modes",
+-                              G_OBJECT (screen_cast), "available-cursor-modes",
+-                              G_BINDING_SYNC_CREATE);
+-    }
++  g_object_bind_property (G_OBJECT (screen_cast->impl), "available-cursor-modes",
++                          G_OBJECT (screen_cast), "available-cursor-modes",
++                          G_BINDING_SYNC_CREATE);
+ 
+   return screen_cast;
++}
++
++static void
++capture_proxy_ready (GObject      *source,
++                     GAsyncResult *result,
++                     gpointer      data)
++{
++  g_autoptr(XdpContext) context = data;
++  g_autoptr(XdpDbusImplScreenCast) impl = NULL;
++  g_autoptr(GError) error = NULL;
++
++  impl = xdp_dbus_impl_screen_cast_proxy_new_finish (result, &error);
++  if (!impl)
++    {
++      g_warning ("Failed to create screen cast proxy: %s", error->message);
++      return;
++    }
++  xdp_context_take_and_export_portal (context,
++                                      G_DBUS_INTERFACE_SKELETON (screen_cast_new (context, impl)),
++                                      XDP_CONTEXT_EXPORT_FLAGS_NONE);
+ }
+ 
+ void
+@@ -1161,9 +1228,22 @@
+   g_autoptr(XdpDbusImplScreenCast) impl = NULL;
+   g_autoptr(GError) error = NULL;
+ 
++  if (g_getenv ("YAMBARU_GLOBAL_SHORTCUTS") && !g_getenv ("YAMBARU_SCREENCAST"))
++    return;
++
+   impl_config = xdp_portal_config_find (config, SCREEN_CAST_DBUS_IMPL_IFACE);
+   if (impl_config == NULL)
+     return;
++
++  /* A late or stalled capture provider must not hold up the shortcut API.
++   * Retain synchronous startup for a capture-only login. */
++  if (g_getenv ("YAMBARU_GLOBAL_SHORTCUTS"))
++    {
++      xdp_dbus_impl_screen_cast_proxy_new (connection, G_DBUS_PROXY_FLAGS_DO_NOT_AUTO_START,
++                                          impl_config->dbus_name, DESKTOP_DBUS_PATH, NULL,
++                                          capture_proxy_ready, g_object_ref (context));
++      return;
++    }
+ 
+   impl = xdp_dbus_impl_screen_cast_proxy_new_sync (connection,
+                                                    G_DBUS_PROXY_FLAGS_NONE,
+--- a/src/xdp-session.h
++++ b/src/xdp-session.h
+@@ -44,6 +44,8 @@
+   GDBusConnection *connection;
+ 
+   char *impl_dbus_name;
++  char *impl_owner;
++  XdpDbusImplSession *impl_watch;
+   GDBusConnection *impl_connection;
+   XdpDbusImplSession *impl_session;
+ } XdpSession;
+@@ -78,9 +80,10 @@
+ #define SESSION_AUTOLOCK(session) \
+   G_MUTEX_AUTO_LOCK (&session->mutex, G_PASTE (request_auto_locker, __LINE__));
+ 
++/* Take ownership once, then release the lock before the last reference. */
+ #define SESSION_AUTOLOCK_UNREF(session) \
+-  G_MUTEX_AUTO_LOCK (&session->mutex, G_PASTE (request_auto_locker, __LINE__)); \
+-  g_autoptr(XdpSession) G_PASTE (request_auto_unref, __LINE__) = session;
++  g_autoptr(XdpSession) G_PASTE (request_auto_unref, __LINE__) = (session); \
++  G_MUTEX_AUTO_LOCK (&G_PASTE (request_auto_unref, __LINE__)->mutex, G_PASTE (request_auto_locker, __LINE__));
+ 
+ const char * lookup_session_token (GVariant *options);
+ 
+--- a/src/xdp-session.c
++++ b/src/xdp-session.c
+@@ -127,10 +127,44 @@
+   return g_steal_pointer (&session);
+ }
+ 
++/* A managed broker is replaced on revocation. The old owner may be
++ * killed before its final Closed is sent. Never replay Close on the new
++ * broker, and notify the client even if the media link simply goes idle. */
++static void
++on_backend_changed (GDBusProxy *proxy,
++                    GParamSpec *spec,
++                    XdpSession *session)
++{
++  SESSION_AUTOLOCK_UNREF (g_object_ref (session));
++
++  g_autofree char *owner = g_dbus_proxy_get_name_owner (proxy);
++
++  if (!session->closed && g_strcmp0 (owner, session->impl_owner) != 0)
++    {
++      g_clear_object (&session->impl_session);
++      xdp_session_close (session, TRUE);
++    }
++}
++
+ gboolean
+ xdp_session_export (XdpSession  *session,
+                     GError     **error)
+ {
++  if (session->impl_owner)
++    {
++      g_autofree char *owner = NULL;
++
++      g_signal_connect_object (session->impl_watch, "notify::g-name-owner",
++                               G_CALLBACK (on_backend_changed), session, G_CONNECT_DEFAULT);
++      owner = g_dbus_proxy_get_name_owner (G_DBUS_PROXY (session->impl_watch));
++      if (g_strcmp0 (owner, session->impl_owner) != 0)
++        {
++          g_set_error_literal (error, G_DBUS_ERROR, G_DBUS_ERROR_NAME_HAS_NO_OWNER,
++                               "Portal service changed during session creation");
++          return FALSE;
++        }
++    }
++
+   if (!g_dbus_interface_skeleton_export (G_DBUS_INTERFACE_SKELETON (session),
+                                          session->connection,
+                                          session->id,
+@@ -333,15 +367,47 @@
+ 
+   if (session->impl_dbus_name)
+     {
++      gboolean managed =
++        g_str_equal (session->impl_dbus_name, "org.freedesktop.impl.portal.desktop.yambaru") ||
++        g_str_equal (session->impl_dbus_name, "org.freedesktop.impl.portal.desktop.yambaru.shortcuts");
++      GDBusProxyFlags flags = managed ? G_DBUS_PROXY_FLAGS_DO_NOT_LOAD_PROPERTIES |
++                                        G_DBUS_PROXY_FLAGS_DO_NOT_AUTO_START
++                                      : G_DBUS_PROXY_FLAGS_NONE;
++
+       impl_session =
+         xdp_dbus_impl_session_proxy_new_sync (session->impl_connection,
+-                                              G_DBUS_PROXY_FLAGS_NONE,
++                                              flags,
+                                               session->impl_dbus_name,
+                                               id,
+                                               NULL, error);
+       if (!impl_session)
+-        return FALSE;
+-
++        {
++          xdp_context_unclaim_object_path (session->context, id);
++          return FALSE;
++        }
++
++      if (managed)
++        {
++          session->impl_owner = g_dbus_proxy_get_name_owner (G_DBUS_PROXY (impl_session));
++          if (!session->impl_owner)
++            {
++              xdp_context_unclaim_object_path (session->context, id);
++              g_set_error_literal (error, G_DBUS_ERROR, G_DBUS_ERROR_NAME_HAS_NO_OWNER,
++                                   "Portal service unavailable");
++              return FALSE;
++            }
++          /* Watch the well-known name but deliver Session.Close and accept
++           * Closed only on the connection which received CreateSession. */
++          session->impl_watch = g_steal_pointer (&impl_session);
++          impl_session = xdp_dbus_impl_session_proxy_new_sync (session->impl_connection,
++                                                               flags, session->impl_owner,
++                                                               id, NULL, error);
++          if (!impl_session)
++            {
++              xdp_context_unclaim_object_path (session->context, id);
++              return FALSE;
++            }
++        }
+       g_signal_connect_object (impl_session, "closed",
+                                G_CALLBACK (on_closed),
+                                session,
+@@ -464,6 +530,8 @@
+ 
+   g_clear_object (&session->impl_connection);
+   g_free (session->impl_dbus_name);
++  g_free (session->impl_owner);
++  g_clear_object (&session->impl_watch);
+   g_clear_object (&session->impl_session);
+ 
+   g_free (session->app_id);

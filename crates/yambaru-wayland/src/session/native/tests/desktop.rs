@@ -30,6 +30,7 @@ mod pick;
 mod picker;
 mod rejected;
 mod scratchpad;
+mod shortcuts;
 mod switch;
 
 // Use the desktop policy and a real XDG client on a local software output.

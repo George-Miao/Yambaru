@@ -179,7 +179,11 @@ fn mode_limits_apply_to_reachable_definitions_and_distinct_chords() {
 fn aliases_conflict_within_a_table_and_cannot_take_global_protection() {
     let z = symbol("z", Action::Close);
     reject(arrange(vec![press(21, Action::ToggleGrid), z.clone()]));
-    for action in [Action::Lock, Action::StopSharing] {
+    for action in [
+        Action::Lock,
+        Action::StopSharing,
+        Action::StopGlobalShortcuts,
+    ] {
         let mut config = arrange(vec![z.clone()]);
         config.bindings.as_mut().unwrap().push(press(21, action));
         reject(config);

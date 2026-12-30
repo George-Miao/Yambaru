@@ -98,6 +98,43 @@ action='stop-sharing'
 }
 
 #[test]
+fn global_shortcuts_require_their_own_backend_without_screen_sharing() {
+    let tmp = scratch();
+    let dir = tmp.path();
+    let packaged = [
+        option_env!("YAMBARU_SHORTCUT_PORTAL"),
+        option_env!("YAMBARU_PORTAL_FRONTEND"),
+    ]
+    .into_iter()
+    .all(|path| path.is_some_and(|path| Path::new(path).is_absolute()));
+    fs::write(
+        dir.join("desktop.toml"),
+        r"version=1
+desktop.global_shortcuts=true
+[[keyboard.bindings]]
+code=31
+action='stop-global-shortcuts'
+[[keyboard.bindings]]
+code=21
+modifiers=['super']
+action='global-shortcut'
+app_id='org.example.Talk'
+name='private-argument'
+",
+    )
+    .unwrap();
+    if packaged {
+        check(dir, &CHECK, 0);
+    } else {
+        let error = check(dir, &CHECK, 1);
+        assert!(
+            error.contains("desktop.global_shortcuts") && error.contains("portal"),
+            "{error}"
+        );
+    }
+}
+
+#[test]
 fn xwayland_requires_a_packaged_satellite_unless_overridden() {
     let tmp = scratch();
     let dir = tmp.path();

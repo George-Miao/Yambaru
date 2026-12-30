@@ -34,6 +34,7 @@ pub(super) struct ProfileSet {
     pub lock_display_off: Option<Duration>,
     pub xwayland: bool,
     pub screencast: bool,
+    pub global_shortcuts: bool,
     pub screen_reader: bool,
     pub show_fps: bool,
     pub ipc_reload: bool,
@@ -189,6 +190,9 @@ struct Desktop {
     #[serde(default)]
     screencast: bool,
 
+    #[serde(default, deserialize_with = "parse_global_shortcuts")]
+    global_shortcuts: bool,
+
     #[serde(default)]
     screen_reader: bool,
 
@@ -203,6 +207,11 @@ struct Desktop {
 
     #[serde(default)]
     ipc_pick_color: bool,
+}
+
+fn parse_global_shortcuts<'de, D: serde::Deserializer<'de>>(value: D) -> Result<bool, D::Error> {
+    bool::deserialize(value)
+        .map_err(|_| serde::de::Error::custom("desktop.global_shortcuts requires a boolean"))
 }
 
 fn desktop_delay(name: &str, seconds: Option<u64>) -> io::Result<Option<Duration>> {
@@ -663,6 +672,7 @@ struct Binding {
     modifiers: Vec<Modifier>,
 
     action: Command,
+    app_id: Option<String>,
     workspace: Option<NonZeroU16>,
     name: Option<String>,
     command: Option<Vec<String>>,
@@ -729,6 +739,8 @@ enum Command {
     Quit,
     Lock,
     StopSharing,
+    GlobalShortcut,
+    StopGlobalShortcuts,
     SwitchSharing,
     TogglePresentation,
     Screenshot,
@@ -773,6 +785,7 @@ impl Command {
     fn resolve(
         self,
         desktop: bool,
+        app_id: Option<String>,
         name: Option<String>,
         argv: Option<Vec<String>>,
         workspace: Option<NonZeroU16>,
@@ -785,10 +798,14 @@ impl Command {
         {
             return Err(invalid("workspace requires a numbered workspace action"));
         }
+        if app_id.is_some() && !matches!(self, Self::GlobalShortcut) {
+            return Err(invalid("app_id requires a global-shortcut binding"));
+        }
         if name.is_some()
             && !matches!(
                 self,
                 Self::Scratchpad
+                    | Self::GlobalShortcut
                     | Self::EnterMode
                     | Self::ToggleWindowTag
                     | Self::ToggleWorkspaceSubscription
@@ -852,6 +869,16 @@ impl Command {
             Self::Quit => Action::Quit,
             Self::Lock => Action::Lock,
             Self::StopSharing => Action::StopSharing,
+            Self::GlobalShortcut => {
+                let app_id =
+                    app_id.ok_or_else(|| invalid("global-shortcut binding requires app_id"))?;
+                let name = name.ok_or_else(|| invalid("global-shortcut binding requires name"))?;
+                Action::GlobalShortcut {
+                    app_id: app_id.into(),
+                    name: name.into(),
+                }
+            }
+            Self::StopGlobalShortcuts => Action::StopGlobalShortcuts,
             Self::SwitchSharing => Action::SwitchSharing,
             Self::TogglePresentation => Action::TogglePresentation,
             Self::Screenshot => Action::Screenshot,
@@ -951,9 +978,13 @@ impl Binding {
         Ok(keyboard::Binding {
             key,
             modifiers,
-            action: self
-                .action
-                .resolve(desktop, self.name, self.command, self.workspace)?,
+            action: self.action.resolve(
+                desktop,
+                self.app_id,
+                self.name,
+                self.command,
+                self.workspace,
+            )?,
             label: self.label.map(Into::into),
             trigger: self.trigger,
             cooldown_ms: self.cooldown_ms,
@@ -1083,6 +1114,14 @@ fn resolve(file: File, policy: Policy, stage: &mut &'static str) -> io::Result<P
             "desktop.screencast requires a reachable stop-sharing binding in every keyboard layout",
         ));
     }
+    if settings.global_shortcuts && !keyboard.can_stop_global_shortcuts() {
+        *stage = "desktop.global_shortcuts requires stop-global-shortcuts in every layout";
+        return Err(invalid(*stage));
+    }
+    if !settings.global_shortcuts && keyboard.has_global_shortcuts() {
+        *stage = "global shortcut bindings require desktop.global_shortcuts=true";
+        return Err(invalid(*stage));
+    }
     *stage = "check window appearance, motion and background frame rates";
     let window = window.map(Window::resolve).transpose()?;
     if let Some(path) = effect {
@@ -1101,6 +1140,7 @@ fn resolve(file: File, policy: Policy, stage: &mut &'static str) -> io::Result<P
         lock_display_off,
         xwayland: settings.xwayland,
         screencast: settings.screencast,
+        global_shortcuts: settings.global_shortcuts,
         screen_reader: settings.screen_reader,
         show_fps: settings.show_fps,
         ipc_reload: settings.ipc_reload,
@@ -1126,6 +1166,7 @@ mod tests {
     mod cast;
     mod corners;
     mod desktop;
+    mod global_shortcuts;
     mod ipc_pick;
     mod ipc_reload;
     mod lock;
