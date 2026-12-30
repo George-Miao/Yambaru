@@ -51,7 +51,7 @@ impl Peer {
             xdg,
             input,
             drag,
-            commits: None,
+            commits: (mode == Probe::Devices).then_some(client),
         };
         peer.apply(initial, trace)?;
         let deadline = Instant::now() + Duration::from_secs(5);

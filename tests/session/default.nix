@@ -287,6 +287,10 @@ let
     scene.window.rules = [ ];
   };
 
+  touchProfile = file {
+    touchscreens."USB Touch Panel".output = "Virtual-1";
+    touchscreens."pci-0000:00:14.0-usb-0:2:1.0".output = "DP-2";
+  };
   x11Profile = file { desktop.xwayland = true; };
   readerProfile = file {
     desktop.screen_reader = true;
@@ -1001,6 +1005,17 @@ in
     assert rejected { outputs."DP-1 ".mode = "auto"; };
     assert rejected { pads." ".tap = false; };
     assert rejected { mice."".left_handed = false; };
+    assert rejected { touchscreens." ".output = "Virtual-1"; };
+    assert rejected { touchscreens.Panel = { }; };
+    assert rejected { touchscreens.Panel.output = ""; };
+    assert rejected { touchscreens.Panel.output = " DP-1"; };
+    assert rejected { touchscreens.Panel.output = 1; };
+    assert rejected {
+      touchscreens.Panel = {
+        output = "DP-1";
+        rotation = 90;
+      };
+    };
     assert rejected { outputs.DP-1.mode = "pq"; };
     assert rejected { outputs.DP-1.white_nits = 0; };
     assert rejected { outputs.DP-1.white_nits = 9091; };
@@ -1606,6 +1621,11 @@ in
       assert missing.returncode == 1, missing.returncode
       config.with_name("base.toml").symlink_to("${base}")
       run([*check, config], env={}, timeout=10, check=True)
+      assert tomllib.loads(Path("${touchProfile}").read_text())["touchscreens"] == {
+          "USB Touch Panel": {"output": "Virtual-1"},
+          "pci-0000:00:14.0-usb-0:2:1.0": {"output": "DP-2"},
+      }
+      run([*check, "${touchProfile}"], env={}, timeout=10, check=True)
       run([*check, "${x11Profile}"], env={}, timeout=10, check=True)
       moves_path = config.with_name("moves.toml")
       moves_path.symlink_to("${moveProfile}")

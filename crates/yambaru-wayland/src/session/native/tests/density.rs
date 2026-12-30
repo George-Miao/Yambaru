@@ -62,7 +62,7 @@ fn scaled() -> Fixture {
     panel(0)
 }
 
-fn panel(rotation: u16) -> Fixture {
+pub(super) fn panel(rotation: u16) -> Fixture {
     panel_with_size(rotation, (95, 63))
 }
 

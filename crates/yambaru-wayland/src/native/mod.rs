@@ -8,6 +8,7 @@ mod seat;
 mod switches;
 #[cfg(test)]
 mod tests;
+mod touch;
 
 use std::cell::RefCell;
 use std::io;
@@ -32,6 +33,8 @@ pub(crate) use seat::FingerScroll;
 use seat::Seat;
 pub use seat::{Event, Gesture, GestureInfo, GestureState, Owner, Phase, Stats};
 pub use switches::Switches;
+pub use touch::Touch;
+use touch::Touchscreen;
 
 use crate::TrackpadError;
 
@@ -61,6 +64,7 @@ struct Connection {
     device: Device,
     pointer: Pointer,
     switches: Switches,
+    touchscreen: Option<Touchscreen>,
 }
 
 fn retire_source(
@@ -215,6 +219,7 @@ impl Input {
                 self.devices.push(Connection {
                     pointer: Pointer::add(&mut device, binding.id, hardware, &self.seat),
                     switches: Switches::probe(&device),
+                    touchscreen: Touchscreen::probe(&device),
                     binding,
                     device,
                 });
@@ -232,7 +237,13 @@ impl Input {
             self.devices[index].translate(&mut self.seat, event, &self.nodes)
         {
             let nodes = self.nodes.borrow();
-            let sources = self.devices[index].binding.sources(&nodes, &event);
+            let connection = &self.devices[index];
+            let mut sources = connection.binding.sources(&nodes, &event);
+            if let Event::Touch { .. } = event
+                && let Some(screen) = &connection.touchscreen
+            {
+                sources.touch_output = screen.output(&self.seat.applied);
+            }
             emit(event, sources);
         }
     }
@@ -264,6 +275,15 @@ impl Input {
                 .filter(|d| d.binding.active())
                 .map(|d| d.switches),
         )
+    }
+
+    pub fn has_touchscreen(&self) -> bool {
+        let nodes = self.nodes.borrow();
+        self.devices.iter().any(|device| {
+            device.touchscreen.is_some()
+                && device.binding.active()
+                && !device.binding.closing(&nodes)
+        })
     }
 
     /// True only after draining and reconciling the complete libinput queue.

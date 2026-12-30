@@ -2,7 +2,7 @@ use std::io;
 
 use serde::Serialize;
 use wayland_client::protocol::wl_pointer::{Axis, AxisRelativeDirection, AxisSource};
-use yambaru_harness::ClientEvent;
+use yambaru_harness::{ClientEvent, Surface};
 
 use crate::trace::{Client, Event, Trace};
 
@@ -253,6 +253,26 @@ fn device(event: ClientEvent) -> Option<Event<'static>> {
             time,
         },
         ClientEvent::AxisFrame => Event::AxisFrame,
+        ClientEvent::TouchCapability(present) => Event::TouchCapability { present },
+        ClientEvent::TouchDown {
+            serial,
+            time,
+            surface,
+            id,
+            x,
+            y,
+        } => Event::TouchDown {
+            serial,
+            time,
+            toplevel: surface == Surface::Toplevel,
+            id,
+            x,
+            y,
+        },
+        ClientEvent::TouchMotion { time, id, x, y } => Event::TouchMotion { time, id, x, y },
+        ClientEvent::TouchUp { serial, time, id } => Event::TouchUp { serial, time, id },
+        ClientEvent::TouchFrame => Event::TouchFrame,
+        ClientEvent::TouchCancel => Event::TouchCancel,
         _ => return None,
     })
 }

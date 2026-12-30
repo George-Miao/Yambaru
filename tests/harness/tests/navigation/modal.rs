@@ -247,6 +247,47 @@ fn outside_click_dismisses_popup_before_role_destruction() {
     );
 }
 
+#[test]
+#[ignore = "requires the opt-in headless workspace session"]
+fn outside_touch_never_restores_the_blocked_popup_parent() {
+    use yambaru_wayland::native::Touch;
+
+    super::run(
+        "modal::outside_touch_never_restores_the_blocked_popup_parent",
+        |runtime, server| {
+            popup(runtime, server, |app, server| {
+                server.call(|s| s.set_touch_capability(true));
+                app.expect(Event::TouchCapability(true));
+                app.sync();
+                // The mouse is still over the popup. Only the physical touch
+                // position decides dismissal. No transient key may leak to the
+                // parent in this batch, before the modal's first receipt.
+                server.refresh(|s| {
+                    for phase in [
+                        Touch::Down {
+                            slot: 0,
+                            position: (620. / 640., 420. / 480.),
+                            time: 11,
+                        },
+                        Touch::Frame,
+                        Touch::Up { slot: 0, time: 12 },
+                        Touch::Frame,
+                    ] {
+                        s.workspace_touch(8, Some("Yambaru-0"), phase);
+                    }
+                    s.input(Key(30, true, 12));
+                    s.input(Key(30, false, 13));
+                });
+                app.sync();
+                assert!(!app.pending.iter().any(|ev| matches!(
+                    ev,
+                    Event::TouchDown { .. } | Event::TouchUp { .. } | Event::TouchFrame
+                )));
+            });
+        },
+    );
+}
+
 fn popup(runtime: &Path, server: &Server, dismiss: fn(&mut Client, &Server)) {
     let mut app = window(runtime, server, 0, "Popup family", RED);
     app.expect(Event::KeyboardFocus(true));

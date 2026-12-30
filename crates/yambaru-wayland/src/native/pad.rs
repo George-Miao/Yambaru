@@ -44,6 +44,9 @@ pub struct Config {
 
     pub mouse: MouseProfile,
     pub mice: BTreeMap<String, MouseProfile>,
+
+    /// Exact output connector by udev ID_PATH or device name, in that order.
+    pub touchscreens: BTreeMap<String, String>,
 }
 
 impl Config {

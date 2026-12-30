@@ -166,6 +166,7 @@ struct State {
     shortcuts: Option<KeyboardShortcutsInhibitState>,
     ime: Option<ime::Ime>,
     pointer: PointerHandle<Self>,
+    touch: Option<input::Contacts>,
     scroll: input::Scroll,
     pointer_origin: Option<Point<f64, Logical>>,
     pointer_inside: bool,
@@ -513,6 +514,7 @@ impl Session {
             self.state.pace_background();
         }
         self.state.sync_data_control();
+        self.state.sync_touches();
         self.state.publish_workspace_lists();
         self.server.flush(&mut self.state)?;
         Ok(true)
@@ -608,6 +610,7 @@ impl State {
             shortcuts: None,
             ime: None,
             pointer,
+            touch: None,
             scroll: input::Scroll::default(),
             pointer_origin: None,
             pointer_inside: true,

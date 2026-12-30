@@ -54,19 +54,65 @@ diff --git a/src/evdev-fallback.c b/src/evdev-fallback.c
 +		fallback_process_key(dispatch, device, event, time, reset);
  		break;
  	case EV_SW:
-@@ -1150,4 +1155,23 @@
- 		break;
+@@ -1151,4 +1156,10 @@
  	}
-+}
+ }
 +
++static void
++cancel_touches(struct fallback_dispatch *dispatch,
++	       struct evdev_device *device,
++	       const struct device_coord_rect *rect,
++	       usec_t time);
+ 
+ static void
+@@ -1160,7 +1171,13 @@
+ 	size_t nevents;
+ 	struct evdev_event *events = evdev_frame_get_events(frame, &nevents);
++	bool reset = evdev_frame_is_key_reset(frame);
++
++	/* Retire seat slots before either BTN_TOUCH or a converted
++	 * ABS_MT_TRACKING_ID can complete a tap on a disappearing device. */
++	if (reset && (device->seat_caps & EVDEV_DEVICE_TOUCH))
++		cancel_touches(fallback_dispatch(dispatch), device, NULL, time);
+ 
+ 	for (size_t i = 0; i < nevents; i++) {
+-		fallback_interface_process_event(dispatch, device, &events[i], time);
++		fallback_interface_process_event(dispatch, device, &events[i], time, reset);
+ 	}
+ }
+@@ -1223,5 +1240,6 @@
+ 						     time,
+ 						     usage,
+-						     LIBINPUT_KEY_STATE_RELEASED);
++						     LIBINPUT_KEY_STATE_RELEASED,
++						     true);
+ 		} else if (evdev_usage_is_button(usage)) {
+ 			/* Note: the left-handed configuration is nonzero for
+diff --git a/src/evdev-frame.h b/src/evdev-frame.h
+--- a/src/evdev-frame.h
++++ b/src/evdev-frame.h
+@@ -433,4 +433,5 @@
+ struct evdev_frame {
+ 	int refcount;
++	bool mtdev_reset;
+ 	size_t max_size;
+ 	size_t count;
+@@ -499,7 +500,32 @@
+ }
+ 
 +/* Linux can flush all held keys before evdev reports hangup. Its
 + * input_dev_release_keys() batch ends in SYN_REPORT 1. The same marker
 + * also terminates buffer flushes: input_estimate_events_per_packet()
 + * reserves at least eight events. Leave ambiguous batches to the
 + * compositor's independent descriptor checks. */
-+static bool
-+is_key_reset(const struct evdev_event *events, size_t nevents)
++static inline bool
++evdev_frame_is_key_reset(const struct evdev_frame *frame)
 +{
++	if (frame->mtdev_reset)
++		return true;
++
++	const struct evdev_event *events = frame->events;
++	size_t nevents = frame->count;
 +	/* nevents includes the trailing SYN_REPORT. */
 +	if (nevents < 2 || nevents > 8 || events[nevents - 1].value != 1)
 +		return false;
@@ -76,26 +122,37 @@ diff --git a/src/evdev-fallback.c b/src/evdev-fallback.c
 +			return false;
 +	}
 +	return true;
- }
++}
++
+ static inline int
+ evdev_frame_reset(struct evdev_frame *frame)
+ {
++	frame->mtdev_reset = false;
+ 	memset(frame->events, 0, frame->max_size * sizeof(*frame->events));
+ 	frame->count = 1; /* SYN_REPORT is always there */
+@@ -649,4 +675,5 @@
  
-@@ -1160,7 +1184,8 @@
+ 	evdev_frame_append(clone, events, nevents);
++	clone->mtdev_reset = frame->mtdev_reset;
+ 	evdev_frame_set_time(clone, evdev_frame_get_time(frame));
+ 
+diff --git a/src/libinput-plugin-mtdev.c b/src/libinput-plugin-mtdev.c
+--- a/src/libinput-plugin-mtdev.c
++++ b/src/libinput-plugin-mtdev.c
+@@ -90,4 +90,7 @@
+ 				 struct evdev_frame *frame)
+ {
++	/* A Type A reset can become a list of ordinary tracking ID
++	 * endings. Classify the raw report before converting it to slots. */
++	bool reset = evdev_frame_is_key_reset(frame);
+ 	usec_t time = evdev_frame_get_time(frame);
  	size_t nevents;
- 	struct evdev_event *events = evdev_frame_get_events(frame, &nevents);
-+	bool reset = is_key_reset(events, nevents);
- 
- 	for (size_t i = 0; i < nevents; i++) {
--		fallback_interface_process_event(dispatch, device, &events[i], time);
-+		fallback_interface_process_event(dispatch, device, &events[i], time, reset);
+@@ -99,4 +102,5 @@
  	}
- }
-@@ -1223,5 +1248,6 @@
- 						     time,
- 						     usage,
--						     LIBINPUT_KEY_STATE_RELEASED);
-+						     LIBINPUT_KEY_STATE_RELEASED,
-+						     true);
- 		} else if (evdev_usage_is_button(usage)) {
- 			/* Note: the left-handed configuration is nonzero for
+ 	evdev_frame_reset(frame);
++	frame->mtdev_reset = reset;
+ 
+ 	while (!mtdev_empty(device->mtdev)) {
 diff --git a/src/libinput-private.h b/src/libinput-private.h
 --- a/src/libinput-private.h
 +++ b/src/libinput-private.h

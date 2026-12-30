@@ -234,6 +234,7 @@ impl State {
         };
         self.stop_sharing();
         self.cancel_corner();
+        self.touch_output_lost(id);
         self.retire_workspace_targets(id);
         let head = self.heads.remove(index);
         for item in head.shell {

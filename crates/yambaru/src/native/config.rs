@@ -153,6 +153,10 @@ struct File {
     #[serde(default)]
     mice: BTreeMap<String, Mouse>,
 
+    // Require a table, not a positional array of struct fields.
+    #[serde(default)]
+    touchscreens: BTreeMap<String, BTreeMap<String, String>>,
+
     #[serde(default)]
     keyboard: Keyboard,
 
@@ -934,6 +938,13 @@ impl Binding {
     }
 }
 
+fn exact_connector(name: &str) -> io::Result<()> {
+    if name.is_empty() || name.trim() != name {
+        return Err(invalid("expected an exact connector name"));
+    }
+    Ok(())
+}
+
 fn resolve(file: File, policy: Policy, stage: &mut &'static str) -> io::Result<ProfileSet> {
     *stage = "check desktop idle lock, autostart and shell commands";
     let desktop = policy != Policy::Native;
@@ -970,7 +981,7 @@ fn resolve(file: File, policy: Policy, stage: &mut &'static str) -> io::Result<P
             .try_insert(connector, &corners)
             .map_err(|error| invalid(format_args!("desktop.overview_corners: {error}")))?;
     }
-    *stage = "check touchpad and mouse settings";
+    *stage = "check touchpad, mouse and touchscreen settings";
     let default = file.touchpad.resolve(Profile::default());
     let mouse = file.mouse.resolve(MouseProfile::default());
     let mut config = Config {
@@ -990,13 +1001,24 @@ fn resolve(file: File, policy: Policy, stage: &mut &'static str) -> io::Result<P
         }
         config.mice.insert(name, settings.resolve(mouse));
     }
+    for (name, mut mapping) in file.touchscreens {
+        if name.trim().is_empty() {
+            return Err(invalid("empty touchscreen identifier"));
+        }
+        let output = mapping
+            .remove("output")
+            .ok_or_else(|| invalid("missing touchscreen output"))?;
+        if !mapping.is_empty() {
+            return Err(invalid("unknown touchscreen setting"));
+        }
+        exact_connector(&output)?;
+        config.touchscreens.insert(name, output);
+    }
     config.validate().map_err(invalid)?;
     *stage = "check output names, mode, scale and white_nits";
     let mut outputs = BTreeMap::new();
     for (connector, output) in file.outputs {
-        if connector.trim().is_empty() || connector.trim() != connector {
-            return Err(invalid("expected an exact connector name"));
-        }
+        exact_connector(&connector)?;
         outputs.insert(connector, output.resolve(desktop)?);
     }
     *stage = "check private app IDs and remove unsupported desktop shader hooks";
@@ -1090,6 +1112,7 @@ mod tests {
     mod profile;
     mod screen_reader;
     mod shell;
+    mod touchscreens;
     mod xwayland;
 
     use compio::runtime::fd::PollFd;

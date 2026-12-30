@@ -26,6 +26,9 @@ use crate::native::{FingerScroll, Owner};
 mod inhibit;
 mod keys;
 mod release;
+mod touch;
+
+pub(super) use touch::Contacts;
 
 type Position = Point<f64, Logical>;
 type Hit = (WlSurface, Position);
@@ -102,6 +105,7 @@ impl State {
     }
 
     pub(super) fn cancel_input(&mut self) {
+        self.cancel_touches();
         if self.locked() {
             self.detach_keyboard();
             // Ending a grab would otherwise apply its deferred transfer.

@@ -8,18 +8,20 @@ import re
 from subprocess import Popen, check_output, run
 import sys
 
-from evdev import ecodes as e
+from evdev import UInput, ecodes as e
 
 from desktop import (
-    FORBIDDEN, KEYS, PID, binding, capture, chord, desktop, framed, quit_with_terminal, released,
-    startup,
+    FORBIDDEN, KEYS, PID, binding, capture, chord, desktop, empty_tail, framed, idle_head,
+    quit_with_terminal, released, startup,
 )
-from native import devices
+from devices import check_udev
+from native import devices, key
 from navigation import identity
 from pad import open_pad
+from panel import SINGLE_TOUCH, contact
 from session import (
-    INSTALLED_PID, LOG, RUNTIME, check_signal, diagnostic, lifecycle, pilot, presented, seat, single_head,
-    snapshot, start,
+    INSTALLED_PID, LOG, RUNTIME, check_signal, clients, diagnostic, lifecycle, pilot, presented, seat,
+    single_head, snapshot, start,
 )
 
 
@@ -27,6 +29,8 @@ INSTALLED = Path("/etc/session-test")
 CONFIG = Path("yambaru/config.toml")
 XDG = RUNTIME / "user settings"
 PLACEMENT = RUNTIME / "placement"
+PANEL = "Yambaru Login Touchscreen"
+PANEL_PATH = "pci-0000:00:14.0-usb-0:2:1.0"
 
 
 def publish_pid(pid):
@@ -85,15 +89,16 @@ def login(connector):
     # Do not write through either of the generated settings links.
     config = PLACEMENT / CONFIG
     config.parent.mkdir(parents=True)
-    config.write_text(rule_profile(31, f'output = "{connector}"', connector))
     env["XDG_CONFIG_HOME"] = str(PLACEMENT)
-    with open("/run/start-yambaru") as gate:
-        assert gate.readline().strip() == connector
-    launch(command, env)
-    config.write_text(rule_profile(31, f'output = "{connector}"', connector, scale=1.5, rotation=90))
-    with open("/run/start-yambaru") as gate:
-        assert gate.readline().strip() == connector
-    launch(command, env)
+    for profile in (
+        rule_profile(31, f'output = "{connector}"', connector),
+        rule_profile(31, f'output = "{connector}"', connector, scale=1.5, rotation=90),
+        panel_profile(connector),
+    ):
+        config.write_text(profile)
+        with open("/run/start-yambaru") as gate:
+            assert gate.readline().strip() == connector
+        launch(command, env)
 
 
 def check_environment():
@@ -444,6 +449,74 @@ def portrait(keyboard, mouse):
     print(diagnostic(offset, "desktop: clean exit"))
 
 
+def panel_profile(connector):
+    return (f'version = 1\n[touchscreens."{PANEL_PATH}"]\noutput = "{connector}"\n'
+            f'[touchscreens."{PANEL}"]\noutput = "DP-1"\n')
+
+
+def panel_tap(pair, screen, keyboard, *, delivered):
+    pair.events.clear()
+    contact(screen, True)
+    if delivered:
+        pair.wait("touch_frame", client="A")
+    contact(screen, False)
+    if delivered:
+        pair.wait("touch_frame", client="A")
+    else:
+        # Fence a muted stroke with subsequent input on the same seat.
+        for down in (True, False):
+            key(keyboard, e.KEY_G, down)
+            pair.wait("key", client="A", key=e.KEY_G, pressed=down)
+    pair.sync()
+    events = [ev for ev in pair.events if ev["event"].startswith("touch_")]
+    if not delivered:
+        assert not events, events
+        return
+    assert [(ev["client"], ev["event"]) for ev in events] == [
+        ("A", "touch_down"), ("A", "touch_frame"), ("A", "touch_up"), ("A", "touch_frame"),
+    ], events
+    down, _, up, _ = events
+    assert down["toplevel"] and down["id"] == up["id"], events
+
+
+def panel_mapping(keyboard):
+    # Enumerate before releasing the installed Exec, not as a hotplug.
+    with UInput(SINGLE_TOUCH, name=PANEL, bustype=e.BUS_USB,
+                input_props=[e.INPUT_PROP_DIRECT]) as screen:
+        node = screen.device.path
+        run(["udevadm", "wait", "--initialized=yes", "--timeout=10", node], check=True)
+        check_udev(node, "ID_INPUT_TOUCHSCREEN=1", f"ID_PATH={PANEL_PATH}", "WL_OUTPUT=DP-2")
+        start(export=False)
+        check_environment()
+        connector = single_head(snapshot())["connector"]
+        with clients(devices=True) as pair:
+            pair.send("frame")
+            pair.wait("frame", client="A", id=0)
+            pair.sync()
+            assert sorted((ev["client"], ev["present"]) for ev in pair.all("touch_capability")) == [
+                ("A", True), ("B", True),
+            ]
+            # The path beats the missing name target and hardware assignment.
+            panel_tap(pair, screen, keyboard, delivered=True)
+            by_name = f'version = 1\n[touchscreens."{PANEL}"]\noutput = "{connector}"\n'
+            reload_rules(by_name + f'[touchscreens."{PANEL_PATH}"]\noutput = "DP-1"\n', "accepted")
+            panel_tap(pair, screen, keyboard, delivered=False)
+            reload_rules(by_name, "accepted")
+            panel_tap(pair, screen, keyboard, delivered=True)
+            # The connector named by WL_OUTPUT is absent. It must still
+            # preempt automatic single-head selection. Restore as a control.
+            reload_rules("version = 1\n", "accepted")
+            panel_tap(pair, screen, keyboard, delivered=False)
+            reload_rules(panel_profile(connector), "accepted")
+            panel_tap(pair, screen, keyboard, delivered=True)
+            head = idle_head(None, focused=True)
+        empty_tail(head)
+        print("session: single-touch path, name and hardware precedence on", connector)
+        offset = LOG.stat().st_size
+        chord(keyboard, e.KEY_LEFTSHIFT, e.KEY_Q)
+        print(diagnostic(offset, "desktop: clean exit"))
+
+
 def main():
     with devices(keys=KEYS) as (keyboard, mouse), open_pad():
         start(export=False)
@@ -467,6 +540,7 @@ def main():
         print(diagnostic(offset, "desktop: clean exit"))
         placement(keyboard)
         portrait(keyboard, mouse)
+        panel_mapping(keyboard)
 
 
 if __name__ == "__main__":

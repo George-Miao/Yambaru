@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use input::LibinputInterface;
 use rustix::ioctl::{Getter, Opcode, ioctl, opcode};
 
+use super::Touch;
 use super::seat::{Control, Event, Seat};
 
 pub(super) type Resolution = Result<u32, &'static str>;
@@ -92,6 +93,7 @@ pub struct Release {
 pub struct Sources<'a> {
     nodes: &'a Nodes,
     release: Option<Release>,
+    pub(super) touch_output: Option<&'a str>,
 }
 
 impl<'a> Sources<'a> {
@@ -99,7 +101,14 @@ impl<'a> Sources<'a> {
         Self {
             nodes,
             release: None,
+            touch_output: None,
         }
+    }
+
+    /// Exact connector for this touch source. Only an unassigned device may
+    /// use the sole available output; a missing named connector stays missing.
+    pub fn touch_output(self) -> Option<&'a str> {
+        self.touch_output
     }
 
     pub fn release(self) -> Option<Release> {
@@ -165,6 +174,22 @@ impl Binding {
         {
             node.connection = None;
         }
+    }
+
+    pub fn touch(&self, nodes: &Nodes, phase: Touch) -> Option<Event> {
+        let node = self.node(nodes)?;
+        // Unplug can queue a synthetic lift before DeviceRemoved. Check the
+        // original descriptor at both edges, not on every motion sample.
+        let phase = match phase {
+            Touch::Down { .. } if !node.live() => return None,
+            Touch::Up { .. } if !node.live() => Touch::Cancel,
+            Touch::Motion { .. } | Touch::Frame if node.fd.is_none() => return None,
+            _ => phase,
+        };
+        Some(Event::Touch {
+            device: self.id,
+            phase,
+        })
     }
 
     pub fn control(
@@ -368,6 +393,51 @@ mod tests {
         assert!(!multitouch(single | positions | slots | reserved));
         assert!(!multitouch(single));
         assert!(!multitouch(single | slots | (1 << ABS_MT_POSITION_X)));
+    }
+
+    #[test]
+    fn unplug_cannot_start_a_contact_or_turn_a_held_contact_into_a_tap() {
+        let mut nodes = Nodes::default();
+        let (reader, writer) = UnixStream::pair().unwrap();
+        let fd = reader.as_raw_fd();
+        nodes.opened("event1".into(), fd, Ok(10));
+        let (mut screen, _) = nodes.bind("event1").unwrap();
+        let down = Touch::Down {
+            slot: 3,
+            position: (0.2, 0.7),
+            time: 15,
+        };
+        let up = Touch::Up { slot: 3, time: 0 };
+        assert!(matches!(
+            screen.touch(&nodes, down),
+            Some(Event::Touch { device, phase }) if device == screen.id && phase == down
+        ));
+
+        drop(writer);
+        assert!(screen.touch(&nodes, down).is_none());
+        assert!(matches!(
+            screen.touch(&nodes, up),
+            Some(Event::Touch {
+                phase: Touch::Cancel,
+                ..
+            })
+        ));
+
+        nodes.closed(fd);
+        assert!(screen.touch(&nodes, Touch::Frame).is_none());
+        assert!(screen.touch(&nodes, down).is_none());
+        assert!(matches!(
+            screen.touch(&nodes, up),
+            Some(Event::Touch {
+                phase: Touch::Cancel,
+                ..
+            })
+        ));
+        assert_eq!(
+            screen.reconcile(&mut nodes, "event1"),
+            Some(Change::Suspended)
+        );
+        assert!(screen.touch(&nodes, up).is_none());
     }
 
     #[test]

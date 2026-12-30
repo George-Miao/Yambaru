@@ -6,12 +6,13 @@ from contextlib import ExitStack, contextmanager
 from struct import pack
 from subprocess import run
 
-from evdev import UInput, ecodes as e
+from evdev import AbsInfo, UInput, ecodes as e
 
 from devices import KEYBOARD, MOUSE, check_udev
 from native import controls, idle, key
 from navigation import center_y
 from pad import open_pad
+from panel import PROTOCOL_A, SINGLE_TOUCH, contact
 from session import (
     RUNTIME, clients, diagnostic, pilot, presented, reload_profile, seat,
     single_head, snapshot, start,
@@ -20,6 +21,8 @@ from session import (
 
 WHEEL = {**MOUSE, e.EV_REL: [*MOUSE[e.EV_REL], e.REL_WHEEL_HI_RES]}
 POINTER = "Yambaru USB Mouse"
+SCREEN = "Yambaru USB Touchscreen"
+COUNTS_PER_PIXEL = 32
 PROVIDER = RUNTIME / "provider.jsonl"
 STANDARD = """
 [touchpad]
@@ -51,9 +54,9 @@ action = "next-layout"
 
 
 @contextmanager
-def device(caps, name, bus, *tags):
+def device(caps, name, bus, *tags, input_props=()):
     run(["udevadm", "settle", "--timeout=10"], check=True)
-    with UInput(caps, name=name, bustype=bus) as dev:
+    with UInput(caps, name=name, bustype=bus, input_props=input_props) as dev:
         node = dev.device.path
         run(["udevadm", "wait", "--initialized=yes", "--timeout=10", node], check=True)
         check_udev(node, *tags)
@@ -86,6 +89,154 @@ def admission(pair):
     assert {(ev["client"], ev["rate"], ev["delay"]) for ev in pair.all("repeat_info")} == {
         ("A", 25, 400), ("B", 25, 400)}
     provider_sync()
+
+
+def screen_caps(head):
+    x, y = (AbsInfo(0, 0, head[axis] * COUNTS_PER_PIXEL - 1, 0, 0, 128)
+            for axis in ("width", "height"))
+    return {
+        e.EV_KEY: [e.BTN_TOUCH],
+        e.EV_ABS: [
+            (e.ABS_X, x), (e.ABS_Y, y),
+            (e.ABS_MT_SLOT, AbsInfo(0, 0, 1, 0, 0, 0)),
+            (e.ABS_MT_TRACKING_ID, AbsInfo(0, 0, 65535, 0, 0, 0)),
+            (e.ABS_MT_POSITION_X, x), (e.ABS_MT_POSITION_Y, y),
+        ],
+    }
+
+
+def touch_report(screen, *points, tracking=None):
+    # Type B slots. Mirror the first contact on the single-touch axes.
+    write = screen.write
+    write(e.EV_KEY, e.BTN_TOUCH, int(points[0] is not None))
+    for slot, point in enumerate(points):
+        write(e.EV_ABS, e.ABS_MT_SLOT, slot)
+        if point is None:
+            write(e.EV_ABS, e.ABS_MT_TRACKING_ID, -1)
+            continue
+        if tracking is not None:
+            write(e.EV_ABS, e.ABS_MT_TRACKING_ID, tracking + slot)
+        x, y = point
+        write(e.EV_ABS, e.ABS_MT_POSITION_X, x * COUNTS_PER_PIXEL)
+        write(e.EV_ABS, e.ABS_MT_POSITION_Y, y * COUNTS_PER_PIXEL)
+        if slot == 0:
+            write(e.EV_ABS, e.ABS_X, x * COUNTS_PER_PIXEL)
+            write(e.EV_ABS, e.ABS_Y, y * COUNTS_PER_PIXEL)
+    screen.syn()
+
+
+def check_contacts(pair, head, sizes, start, moved):
+    column, height = head["width"] // 2, head["height"]
+    ids = set()
+    for index, client in enumerate("AB"):
+        events = [ev for ev in pair.events if ev["client"] == client
+                  and ev["event"].startswith("touch_") and ev["event"] != "touch_capability"]
+        assert [ev["event"] for ev in events] == [
+            "touch_down", "touch_frame", "touch_motion", "touch_frame", "touch_up", "touch_frame",
+        ], events
+        down, motion, up = events[::2]
+        assert down["toplevel"] and down["id"] == motion["id"] == up["id"]
+        ids.add(down["id"])
+        # Each column centers the client's actual framed buffer, including
+        # any letterbox. Motion across the seam keeps the original transform.
+        w, h = sizes[client]
+        scale = min(column / w, height / h)
+        tolerance = 1 / (COUNTS_PER_PIXEL * scale) + 1 / 256
+        for event, (x, y) in ((down, start[index]), (motion, moved[index])):
+            local_x = w / 2 + (x - (index + 0.5) * column) / scale
+            local_y = h / 2 + (y - height / 2) / scale
+            assert abs(event["x"] - local_x) <= tolerance, (event, local_x)
+            assert abs(event["y"] - local_y) <= tolerance, (event, local_y)
+    assert len(ids) == 2, ids
+
+
+def touchscreen(pair, usb):
+    def both(name, **fields):
+        # Independent sockets can become readable in either order.
+        peers = [pair.wait(name, **fields)["client"] for _ in range(2)]
+        assert sorted(peers) == ["A", "B"], peers
+
+    pair.send("frame")
+    pair.wait("frame", client="A", id=0)
+    pair.sync()
+    commits = {(ev["client"], ev["id"]): (ev["width"], ev["height"]) for ev in pair.all("commit")}
+    sizes = {ev["client"]: commits[ev["client"], ev["id"]] for ev in pair.all("frame") if ev["id"]}
+    pair.mode("observe")
+    state = snapshot()
+    head, before = single_head(state), state["seat"]
+    with device(screen_caps(head), SCREEN, e.BUS_USB, "ID_INPUT_TOUCHSCREEN=1",
+                input_props=[e.INPUT_PROP_DIRECT]) as screen:
+        both("touch_capability", present=True)
+        pair.sync()  # Both wl_seat.get_touch requests must reach the compositor.
+        start = ((160, 240), (1120, 480))
+        moved = ((800, 432), (480, 288))
+        touch_report(screen, *start, tracking=1)
+        both("touch_frame")
+        touch_report(screen, *moved)
+        both("touch_frame")
+        touch_report(screen, None, None)
+        both("touch_frame")
+        pair.sync()
+        check_contacts(pair, head, sizes, start, moved)
+
+        # A configured miss cannot fall back to the sole head. Fence the
+        # muted stroke with USB key edges on this seat, not a quiet interval.
+        profile = f'\n[touchscreens."{SCREEN}"]\n'
+        reload_profile(profile + 'output = "Virtual-999"\n')
+        offset = len(pair.events)
+        touch_report(screen, start[0], tracking=3)
+        touch_report(screen, None)
+        edges(pair, usb, e.KEY_G)
+        pair.sync()
+        assert not any(ev["event"].startswith("touch_") for ev in pair.events[offset:])
+
+        reload_profile(profile + f'output = "{head["connector"]}"\n')
+        touch_report(screen, start[0], tracking=4)
+        pair.wait("touch_down", client="A", toplevel=True)
+        pair.wait("touch_frame", client="A")
+        # Close the device without ever reporting a lift.
+    both("touch_capability", present=False)
+    pair.sync()
+    lost = [(ev["client"], ev["event"]) for ev in pair.events[offset:]
+            if ev["event"] in ("touch_down", "touch_motion", "touch_up", "touch_cancel")]
+    assert lost == [("A", "touch_down"), ("A", "touch_cancel")], lost
+    after = seat()
+    idle(after)
+    for field in ("pointer", "motions", "presses", "releases", "focus"):
+        assert after[field] == before[field], (field, before, after)
+    for name in ("pointer_enter", "pointer_leave", "motion", "relative", "button"):
+        assert not pair.all(name), pair.all(name)
+    print("devices: two independent touch routes, live mapping and unplug cancellation")
+    for protocol_a in (False, True):
+        touch_reset(pair, both, protocol_a=protocol_a)
+
+
+def touch_reset(pair, both, *, protocol_a):
+    # Linux releases the touch button in a reset report before it exposes
+    # evdev hangup. Keep the node open to prove the marker, not an fd race,
+    # distinguishes cancellation from a completed tap.
+    name = "Yambaru Protocol A" if protocol_a else "Yambaru Single Touch"
+    caps = PROTOCOL_A if protocol_a else SINGLE_TOUCH
+    with device(caps, name, e.BUS_USB, "ID_INPUT_TOUCHSCREEN=1",
+                input_props=[e.INPUT_PROP_DIRECT]) as screen:
+        both("touch_capability", present=True)
+        pair.sync()
+        offset = len(pair.events)
+        contact(screen, True, protocol_a=protocol_a)
+        pair.wait("touch_frame", client="A")
+        screen.write(e.EV_KEY, e.BTN_TOUCH, 0)
+        screen.write(e.EV_SYN, e.SYN_REPORT, 1)
+        pair.wait("touch_cancel", client="A")
+        contact(screen, True, protocol_a=protocol_a)
+        pair.wait("touch_frame", client="A")
+        contact(screen, False, protocol_a=protocol_a)
+        pair.wait("touch_frame", client="A")
+        pair.sync()
+        reports = [ev["event"] for ev in pair.events[offset:] if ev["event"].startswith("touch_")]
+        assert reports == ["touch_down", "touch_frame", "touch_cancel",
+                           "touch_down", "touch_frame", "touch_up", "touch_frame"], reports
+    both("touch_capability", present=False)
+    print(f"devices: {name} reset cancelled; subsequent tap completed")
 
 
 def preferences(state, reverse, dwt, *, pending=False):
@@ -522,6 +673,7 @@ def main():
                 snapshot(lambda n: presented(n, frame))
                 center_y(mouse)
                 controls(pair, mouse)
+                touchscreen(pair, usb)
                 identity = hold_across_reload(pair, mouse, pad)
             snapshot(lambda n: not n["pads"])
             pad = session.enter_context(open_pad())

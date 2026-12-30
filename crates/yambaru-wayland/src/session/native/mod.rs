@@ -539,6 +539,7 @@ impl Native {
                 state.source_event(event, Some(sources));
                 locked || !state.locked()
             })?;
+            state.touch_capability(input.has_touchscreen());
         }
         self.apply_config(state)
     }
@@ -732,6 +733,7 @@ impl Native {
         if let Some(input) = &mut self.input {
             input.suspend(|event| state.native_event(event));
         }
+        state.touch_capability(false);
         self.seat = Activation::Disabled;
         while let Some(screen) = self.screens.last() {
             self.remove(state, gpu.as_deref_mut(), screen.mode.id);

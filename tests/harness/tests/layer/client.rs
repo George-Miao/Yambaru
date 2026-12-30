@@ -15,6 +15,7 @@ use wayland_client::protocol::wl_seat::WlSeat;
 use wayland_client::protocol::wl_shm::{Format, WlShm};
 use wayland_client::protocol::wl_subcompositor::WlSubcompositor;
 use wayland_client::protocol::wl_surface::WlSurface;
+use wayland_client::protocol::wl_touch;
 use wayland_client::{Connection, EventQueue, Proxy};
 use wayland_protocols::ext::session_lock::v1::client::ext_session_lock_manager_v1::ExtSessionLockManagerV1;
 use wayland_protocols::ext::session_lock::v1::client::ext_session_lock_v1::ExtSessionLockV1;
@@ -377,6 +378,16 @@ impl Shell {
     pub(super) fn show(&mut self) {
         self.submit();
         self.presented();
+    }
+
+    pub(super) fn listen_touch(&mut self) {
+        self.seat.get_touch(&self.wire.queue.handle(), ());
+        self.sync();
+    }
+
+    pub(super) fn touches(&mut self) -> Vec<wl_touch::Event> {
+        self.sync();
+        std::mem::take(&mut self.wire.events.touches)
     }
 
     pub(super) fn buttons(&mut self, expected: &[(u32, bool, u32)]) {

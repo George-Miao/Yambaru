@@ -4,7 +4,7 @@ Use the [delivery map](#delivery-map) to find a stage. Each checklist has expand
 
 See [AGENTS.md](../AGENTS.md) for ownership and review, and the README for the [target demo](../README.md#target-demo), [runtime contracts](../README.md#architecture) and [test fixtures](../README.md#test-pipeline).
 
-**Active: touchscreen input (S08.3).** Route native contacts to the confirmed surface on the mapped output. Check multiple contacts, cancellation and scale or rotation changes. Keep [overview gestures](references/Wayland-Feature-Plan.md#5-trackpad-touch-and-pointer) separate from application touch. Gate B and physical qualification remain open.
+**Active: touchscreen overview controls (S08.3).** Navigate with two fingers and reorder a tile within a displayed card with one. Keep touch out of applications until the workspace is visible again. Gate B and physical qualification remain open.
 
 ## Delivery map
 
@@ -503,6 +503,8 @@ The picker waits for its prompt to appear and keeps input away from apps until t
 **S08.3** [Window selection](../README.md#pick-a-window) requires `desktop.ipc_pick` at login. The installed `yam pick-window` guest exercised cancellation, competing requests and peer loss, then returned only the selected window and placement keys while a different client kept keyboard focus. No file was created. Scale 1 and 1.5 virtual heads showed the two prompts and the unavailable state. Pixman and validated Vulkan covered protected targets and unconfirmed or stale frames. IPC tests covered deadlines, disconnects and interrupted delivery. The optional login rejected enabling selection on reload. The existing named scratchpad launch timed out once before the picker test. A diagnostic guest and a fresh run of the unchanged complete desktop guest both passed. The cause is unconfirmed.
 
 **S08.3** [Color selection](../README.md#pick-a-color) has its own login permission. In the installed VKMS guest `yam pick-color` matched an independent sRGB PNG of translucent content. The reader announced the two prompts but not the color, and the guest checked cancellation, focus, event isolation and that no image remained. Login checks rejected both opt-ins on reload and tested each permission without the other. The software checks covered half-pixel rounding on a 1.5x rotated display and repaint after preview. Validated Vulkan checked the same private masking on SDR and virtual HDR, a refused preview flip and a late flip after revocation. The private chip and crosshair were inspected on virtual displays.
+
+**S08.3** [Native touchscreen mapping](../README.md#touchscreen-mapping) follows the selected connector's scale and rotation. Real Wayland clients checked independent contacts across windows, layer menus, a modal popup, late and released bindings, rejected flips and cancellation on lock or output loss. In `yambaru-devices-vm`, two simultaneous contacts crossed without pointer events. A missing mapping muted new touches. Disconnect and kernel resets on single-touch and protocol A devices cancelled instead of completing taps. `yambaru-session-vm` checked path, name and hardware assignment precedence from login through reload. These are virtual devices, not a physical panel test.
 
 ## S09
 

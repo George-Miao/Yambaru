@@ -3,7 +3,7 @@ use std::io;
 use std::os::fd::OwnedFd;
 use std::os::unix::fs::FileExt;
 
-use wayland_client::protocol::{wl_keyboard, wl_pointer, wl_seat};
+use wayland_client::protocol::{wl_keyboard, wl_pointer, wl_seat, wl_touch};
 use wayland_client::{Connection, Dispatch, Proxy, QueueHandle, WEnum, delegate_noop};
 use wayland_protocols::wp::keyboard_shortcuts_inhibit::zv1::client::{
     zwp_keyboard_shortcuts_inhibit_manager_v1::ZwpKeyboardShortcutsInhibitManagerV1,
@@ -29,12 +29,12 @@ pub(super) struct Seat {
     axis: bool,
     pointer: Option<wl_pointer::WlPointer>,
     keyboard: Option<wl_keyboard::WlKeyboard>,
+    touch: Option<wl_touch::WlTouch>,
     focus: Option<Surface>,
 }
 
 impl XdgClient {
-    /// The first seat advertised to this client, shared with its pointer and
-    /// keyboard.
+    /// The first seat advertised to this client, shared with its input devices.
     pub fn seat(&self) -> Option<&wl_seat::WlSeat> {
         self.window.seat.proxy.as_ref()
     }
@@ -159,6 +159,59 @@ impl Dispatch<wl_seat::WlSeat, ()> for Window {
         if caps.contains(wl_seat::Capability::Keyboard) && window.seat.keyboard.is_none() {
             window.seat.keyboard = Some(seat.get_keyboard(qh, ()));
         }
+        if caps.contains(wl_seat::Capability::Touch) {
+            if window.seat.touch.is_none() {
+                window.seat.touch = Some(seat.get_touch(qh, ()));
+                window.events.push(ClientEvent::TouchCapability(true));
+            }
+        } else if let Some(touch) = window.seat.touch.take() {
+            if touch.version() >= 3 {
+                touch.release();
+            }
+            window.events.push(ClientEvent::TouchCapability(false));
+        }
+    }
+}
+
+impl Dispatch<wl_touch::WlTouch, ()> for Window {
+    fn event(
+        window: &mut Self,
+        _: &wl_touch::WlTouch,
+        event: wl_touch::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        let event = match event {
+            wl_touch::Event::Down {
+                serial,
+                time,
+                surface,
+                id,
+                x,
+                y,
+            } => {
+                let Some(surface) = surface.data::<Surface>().copied() else {
+                    return;
+                };
+                ClientEvent::TouchDown {
+                    serial,
+                    time,
+                    surface,
+                    id,
+                    x,
+                    y,
+                }
+            }
+            wl_touch::Event::Motion { time, id, x, y } => {
+                ClientEvent::TouchMotion { time, id, x, y }
+            }
+            wl_touch::Event::Up { serial, time, id } => ClientEvent::TouchUp { serial, time, id },
+            wl_touch::Event::Frame => ClientEvent::TouchFrame,
+            wl_touch::Event::Cancel => ClientEvent::TouchCancel,
+            _ => return,
+        };
+        window.events.push(event);
     }
 }
 

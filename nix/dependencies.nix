@@ -5,7 +5,7 @@ let
   libinput = pkgs.libinput.overrideAttrs (old: {
     patches = (old.patches or [ ]) ++ [
       ./patches/libinput-3fg-drag.patch
-      # Preserve Linux keyboard resets before device hangup.
+      # Preserve keyboard and touchscreen resets before device hangup.
       ./patches/libinput-key-reset.patch
     ];
   });

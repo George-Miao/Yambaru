@@ -91,7 +91,11 @@ impl State {
         self.layer.input.menu.is_some()
     }
 
-    fn layer_at_point(&self, band: Band, point: Position) -> Option<&Rc<Surface>> {
+    pub(in crate::session) fn layer_at_point(
+        &self,
+        band: Band,
+        point: Position,
+    ) -> Option<&Rc<Surface>> {
         if self.layer.roles.is_empty()
             || self.transfer.grab.is_some()
             || self.popup_grab.is_some()
@@ -205,7 +209,16 @@ impl State {
             self.dismiss_menu();
             return true;
         }
-        if let Some(item) = &hit {
+        self.focus_layer_hit(hit.as_deref());
+        self.layer.input.press = hit.map(|target| Press {
+            target,
+            serial: None,
+        });
+        false
+    }
+
+    pub(in crate::session) fn focus_layer_hit(&mut self, hit: Option<&Surface>) {
+        if let Some(item) = hit {
             if self.keyboard_active
                 && item.keyboard == KeyboardInteractivity::OnDemand
                 && self.exclusive_layer().is_none()
@@ -218,11 +231,6 @@ impl State {
             self.layer.input.saved = None;
             self.sync_layer_input();
         }
-        self.layer.input.press = hit.map(|target| Press {
-            target,
-            serial: None,
-        });
-        false
     }
 
     pub(in crate::session) fn grab_layer_popup(
@@ -276,7 +284,7 @@ impl State {
         true
     }
 
-    fn dismiss_menu(&mut self) {
+    pub(in crate::session) fn dismiss_menu(&mut self) {
         if let Some(menu) = self.layer.input.menu.take() {
             self.trigger = None;
             self.dismiss_layer_popups(&menu.root);

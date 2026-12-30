@@ -599,7 +599,7 @@ impl State {
             .is_some_and(|(layer, _)| !self.modal_allows(&layer.window))
     }
 
-    fn front(&self, location: Point<f64, Logical>) -> Option<(&Layer, Hit)> {
+    pub(super) fn front(&self, location: Point<f64, Logical>) -> Option<(&Layer, Hit)> {
         if self.locked() || self.navigation_blocked() {
             return None;
         }

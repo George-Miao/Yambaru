@@ -46,7 +46,7 @@ impl State {
         let free = !self.grabbed() && !self.keyboard.is_grabbed();
         // An outside dismissal must not restore a blocked popup parent or
         // send either edge of this click to the newly revealed surface.
-        if self.dismiss_blocked_popup()
+        if self.dismiss_blocked_popup(self.pointer.current_focus().as_ref())
             || (free && self.pointer_inside && self.modal_blocked(self.pointer.current_location()))
         {
             self.control_mut().unwrap().consume(code);
@@ -89,7 +89,7 @@ impl State {
             }
             Click::Forward => {
                 if free {
-                    self.press_workspace(target);
+                    self.press_workspace(target, self.pointer.current_location());
                     self.transfer.grab = self
                         .control_mut()
                         .unwrap()

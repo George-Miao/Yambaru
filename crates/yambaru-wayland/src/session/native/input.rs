@@ -9,7 +9,7 @@ use smithay::input::pointer::{
 use smithay::utils::SERIAL_COUNTER;
 
 use super::{Activation, Native, State};
-use crate::native::{Event, Gesture, Owner, Phase, Sources};
+use crate::native::{Event, Gesture, Owner, Phase, Sources, Touch};
 
 #[cfg(test)]
 mod tests;
@@ -32,6 +32,7 @@ pub(super) fn activity(event: &Event) -> bool {
     match event {
         Event::Key { cancelled, .. } | Event::Button { cancelled, .. } => !cancelled,
         Event::DeviceLost { .. } | Event::KeyRevoked { .. } => false,
+        Event::Touch { phase, .. } => !matches!(phase, Touch::Frame | Touch::Cancel),
         Event::Motion { delta, raw, .. } => *delta != (0., 0.) || *raw != (0., 0.),
         Event::Axis { frame, .. } => {
             frame.axis != (0., 0.) || frame.v120.is_some_and(|v| v != (0, 0))
@@ -47,6 +48,19 @@ impl crate::session::Session {
         assert!(self.native.is_none() && self.state.workspaces.is_some());
         self.state.native_event(event);
     }
+
+    /// Simulate touchscreen hotplug on an isolated workspace seat only.
+    pub fn set_touch_capability(&mut self, present: bool) {
+        assert!(self.native.is_none() && self.state.workspaces.is_some());
+        self.state.touch_capability(present);
+    }
+
+    /// Inject a contact with the same connector routing as a native device.
+    pub fn workspace_touch(&mut self, device: u64, output: Option<&str>, phase: Touch) {
+        assert!(self.native.is_none() && self.state.workspaces.is_some());
+        self.state
+            .route_event(Event::Touch { device, phase }, None, output);
+    }
 }
 
 impl State {
@@ -55,6 +69,10 @@ impl State {
     }
 
     pub(super) fn source_event(&mut self, event: Event, sources: Option<Sources<'_>>) {
+        self.route_event(event, sources, sources.and_then(Sources::touch_output));
+    }
+
+    fn route_event(&mut self, event: Event, sources: Option<Sources<'_>>, output: Option<&str>) {
         if !self.keyboard_active || (sources.is_some() && self.lock_reset_pending()) {
             return;
         }
@@ -73,6 +91,7 @@ impl State {
         if matches!(
             event,
             Event::Axis { .. }
+                | Event::Touch { .. }
                 | Event::Gesture { .. }
                 | Event::DeviceLost { .. }
                 | Event::KeyRevoked { .. }
@@ -119,7 +138,11 @@ impl State {
                 self.native_key(device, code, down, time, cancelled, terminal);
             }
             Event::KeyRevoked { device, code } => self.revoke_key(device, code),
-            Event::DeviceLost { device } => self.retire_navigation_device(device),
+            Event::DeviceLost { device } => {
+                self.touch_lost(device);
+                self.retire_navigation_device(device);
+            }
+            Event::Touch { device, phase } => self.touch_input(device, output, phase),
             Event::Axis { device, frame } => {
                 if self.navigation_axis(device, &frame) {
                     return;

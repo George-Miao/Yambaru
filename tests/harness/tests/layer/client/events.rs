@@ -2,7 +2,7 @@ use wayland_client::globals::GlobalListContents;
 use wayland_client::protocol::wl_surface::WlSurface;
 use wayland_client::protocol::{
     wl_buffer, wl_callback, wl_compositor, wl_keyboard, wl_output, wl_pointer, wl_region,
-    wl_registry, wl_seat, wl_shm, wl_shm_pool, wl_subcompositor, wl_subsurface,
+    wl_registry, wl_seat, wl_shm, wl_shm_pool, wl_subcompositor, wl_subsurface, wl_touch,
 };
 use wayland_client::{Connection, Dispatch, QueueHandle, WEnum, delegate_noop};
 use wayland_protocols::ext::session_lock::v1::client::ext_session_lock_v1;
@@ -19,6 +19,7 @@ pub(super) struct Events {
     pub(super) frame: bool,
     pub(super) locked: bool,
     pub(super) press: Option<u32>,
+    pub(super) touches: Vec<wl_touch::Event>,
     pub(super) popup_geometry: bool,
     pub(super) popup_configured: bool,
     pub(super) popup_done: bool,
@@ -204,6 +205,23 @@ impl Dispatch<wl_seat::WlSeat, ()> for Events {
             seat.get_pointer(qh, ());
             seat.get_keyboard(qh, ());
         }
+    }
+}
+
+impl Dispatch<wl_touch::WlTouch, ()> for Events {
+    fn event(
+        events: &mut Self,
+        _: &wl_touch::WlTouch,
+        event: wl_touch::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wl_touch::Event::Down { serial, .. } = event {
+            events.press = Some(serial);
+        }
+        events.touches.push(event);
+        events.activity = true;
     }
 }
 

@@ -9,10 +9,12 @@ use super::super::{Target, TestInput};
 use super::Session;
 use crate::native::Event;
 
+mod contact_focus;
 mod density;
 mod desktop;
 mod icon;
 mod restore;
+mod touch;
 mod workspace;
 
 const HEAD: usize = 0;

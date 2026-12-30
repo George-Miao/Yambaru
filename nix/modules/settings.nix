@@ -49,6 +49,13 @@ let
     }
   );
 
+  touchscreen = table {
+    output = mkOption {
+      type = addCheck types.str exact;
+      description = "Exact connector name. Ignore touches while this output is unavailable.";
+    };
+  };
+
   scale = addCheck types.number (
     n: n >= 1 && n <= 3 && (builtins.floor (n * 120 + 0.5)) / 120.0 == n
   );
@@ -601,6 +608,9 @@ mkOption {
     pads = named nonBlank pad "Touchpad overrides by device path or name.";
     mouse = optional (table mouse) "Default mouse settings.";
     mice = named nonBlank (table mouse) "Mouse overrides by device path or name.";
+    touchscreens = named nonBlank touchscreen ''
+      Touchscreen mappings by ID_PATH or device name. ID_PATH takes precedence.
+    '';
     outputs = named exact output "Output settings by exact connector name.";
     keyboard = optional keyboard "Keyboard and shortcut settings.";
     desktop = optional desktop "Desktop startup, idle lock, overview and initial window placement settings.";

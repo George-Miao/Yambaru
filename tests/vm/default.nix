@@ -168,6 +168,9 @@ pkgs.testers.runNixOSTest {
       SUBSYSTEM=="input", KERNEL=="event*", ATTRS{name}=="Yambaru Touchpad", ENV{ID_INTEGRATION}="internal"
       SUBSYSTEM=="input", KERNEL=="event*", ATTRS{name}=="Yambaru External Touchpad", ENV{ID_INTEGRATION}="external"
     ''
+    + pkgs.lib.optionalString (installed && sessionName == "yambaru-session-vm") ''
+      SUBSYSTEM=="input", KERNEL=="event*", ATTRS{name}=="Yambaru Login Touchscreen", ENV{ID_PATH}="pci-0000:00:14.0-usb-0:2:1.0", ENV{WL_OUTPUT}="DP-2"
+    ''
     + pkgs.lib.optionalString devices ''
       SUBSYSTEM=="input", KERNEL=="event*", ATTRS{name}=="Yambaru Internal Keyboard", ENV{ID_INTEGRATION}="internal"
       SUBSYSTEM=="input", KERNEL=="event*", ATTRS{name}=="Yambaru USB Keyboard", ENV{ID_INTEGRATION}="external"

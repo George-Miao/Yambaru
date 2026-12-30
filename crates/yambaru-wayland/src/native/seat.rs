@@ -1,7 +1,7 @@
 use smithay::backend::input::{Axis, AxisSource};
 use smithay::input::pointer::AxisFrame;
 
-use super::Config;
+use super::{Config, Touch};
 use crate::{Trackpad, TrackpadError};
 
 const BTN_LEFT: u32 = 0x110;
@@ -47,6 +47,10 @@ pub enum Event {
     Axis {
         device: u64,
         frame: AxisFrame,
+    },
+    Touch {
+        device: u64,
+        phase: Touch,
     },
     Gesture {
         device: u64,

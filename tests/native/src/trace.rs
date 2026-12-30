@@ -73,6 +73,30 @@ pub enum Event<'a> {
         time: u32,
     },
     AxisFrame,
+    TouchCapability {
+        present: bool,
+    },
+    TouchDown {
+        serial: u32,
+        time: u32,
+        toplevel: bool,
+        id: i32,
+        x: f64,
+        y: f64,
+    },
+    TouchMotion {
+        time: u32,
+        id: i32,
+        x: f64,
+        y: f64,
+    },
+    TouchUp {
+        serial: u32,
+        time: u32,
+        id: i32,
+    },
+    TouchFrame,
+    TouchCancel,
     KeyboardEnter,
     KeyboardLeave,
     Key {

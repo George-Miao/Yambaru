@@ -318,7 +318,7 @@ impl State {
         }
     }
 
-    pub(super) fn dismiss_blocked_popup(&mut self) -> bool {
+    pub(super) fn dismiss_blocked_popup(&mut self, hit: Option<&WlSurface>) -> bool {
         let Some(grab) = &self.popup_grab else {
             return false;
         };
@@ -328,7 +328,7 @@ impl State {
         if self.locked()
             || grab.has_ended()
             || !self.pointer.has_grab(grab.serial())
-            || self.pointer.current_focus().is_some_and(|surface| {
+            || hit.is_some_and(|surface| {
                 grab.current_grab()
                     .is_some_and(|popup| surface.id().same_client_as(&popup.id()))
             })
@@ -634,6 +634,9 @@ impl XdgShellHandler for State {
         let Ok(root) = find_popup_root_surface(&popup) else {
             return;
         };
+        // A final wl_touch.release and xdg_popup.grab can share a dispatch.
+        // Revoke orphaned serials before either kind of popup can use them.
+        self.sync_touches();
         let blocked = self.locked()
             || Seat::<Self>::from_resource(&seat).as_ref() != Some(&self.seat)
             || self.transfer_active();

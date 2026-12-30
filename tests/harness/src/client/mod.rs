@@ -130,6 +130,28 @@ pub enum ClientEvent {
     },
     ShortcutsInhibited(bool),
     KeyboardFocus(bool),
+    TouchCapability(bool),
+    TouchDown {
+        serial: u32,
+        time: u32,
+        surface: Surface,
+        id: i32,
+        x: f64,
+        y: f64,
+    },
+    TouchMotion {
+        time: u32,
+        id: i32,
+        x: f64,
+        y: f64,
+    },
+    TouchUp {
+        serial: u32,
+        time: u32,
+        id: i32,
+    },
+    TouchFrame,
+    TouchCancel,
     PointerFocus(Option<Surface>),
     /// Surface-local coordinates immediately following a pointer focus gain.
     PointerEnter {

@@ -4,6 +4,7 @@
 use smithay::delegate_xdg_dialog;
 use smithay::desktop::{Space, Window};
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
+use smithay::utils::{Logical, Point};
 use smithay::wayland::compositor::with_states;
 use smithay::wayland::shell::xdg::dialog::XdgDialogHandler;
 use smithay::wayland::shell::xdg::{ToplevelSurface, XdgToplevelSurfaceData};
@@ -259,8 +260,12 @@ impl State {
         }
     }
 
-    pub(in crate::session) fn press_workspace(&mut self, target: Target) {
-        let clicked = self.window_at(self.pointer.current_location());
+    pub(in crate::session) fn press_workspace(
+        &mut self,
+        target: Target,
+        location: Point<f64, Logical>,
+    ) {
+        let clicked = self.window_at(location);
         self.focus_target(target, clicked);
     }
 

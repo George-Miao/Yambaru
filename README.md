@@ -1234,7 +1234,7 @@ HDR signaling. For the sandboxed desktop checks use
 The package checks its loaded libinput path and keyboard reset support without
 the development environment. Only Yambaru, its development shell and tests use
 the [three-finger drag change](https://github.com/George-Miao/nix-config/blob/main/unit/sys/niri/macbook-touchpad.patch#L1-L15)
-and [keyboard reset detection](nix/patches/libinput-key-reset.patch).
+and [keyboard and touchscreen reset detection](nix/patches/libinput-key-reset.patch).
 Acceleration stays in Rust.
 
 `nix flake check` also boots NixOS guests. Use a Linux builder with KVM access
@@ -1688,6 +1688,31 @@ The runtime directory must support unnamed temporary files. Missing
 or replaced heads, write failures and unsupported sizes (over 8192 x 4320
 pixels in total) cannot publish a partial image. Use only non-sensitive test
 content and remove the image when finished.
+
+### Touchscreen mapping
+
+A native seat advertises `wl_touch` while a touchscreen is connected. With
+one display an unassigned device maps to that display. With several displays,
+map each device in the version 1 profile unless libinput already identifies
+its output. Use the connector name from `yam snapshot`:
+
+```toml
+[touchscreens."USB Touch Panel"]
+output = "DP-1"
+```
+
+The exact udev `ID_PATH` takes precedence over the exact device name, then
+libinput's output assignment. A missing or ambiguous destination receives
+no new contacts. A mapping change applies to new touches, not a finger
+already down. Coordinates follow the panel's rotation and fractional scale.
+
+The first contact focuses the touched window. Touching a non-controlling
+copy gives it control without passing that tap to the app. Each contact
+stays on its original surface, even across a window edge. Removing the
+device or output, losing the target or locking cancels the affected touch
+sequence. The packaged libinput treats a kernel button reset as a cancellation,
+not a tap, including on single-touch and slotless multi-touch panels. Touch
+does not move the mouse pointer or synthesize clicks.
 
 ### Touchpad settings
 

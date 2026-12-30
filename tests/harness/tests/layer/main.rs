@@ -626,6 +626,78 @@ fn keyboard_follows_committed_intent_and_real_clicks() {
 
 #[test]
 #[ignore = "requires the opt-in headless workspace session"]
+fn touch_targets_the_presented_menu_and_consumes_its_outside_dismissal() {
+    use wayland_client::protocol::wl_touch::Event::{Down, Frame, Up};
+    use yambaru_wayland::native::Touch;
+
+    run(
+        "touch_targets_the_presented_menu_and_consumes_its_outside_dismissal",
+        |runtime, server| {
+            server.call(|s| s.set_touch_capability(true));
+            let (mut app, output) = window(runtime, server, 1, BLUE);
+            let mut menu = notice(server, output);
+            menu.listen_touch();
+            let touch = |x: f64, y: f64, time| {
+                server.call(move |s| {
+                    for phase in [
+                        Touch::Down {
+                            slot: 0,
+                            position: (x / 640., y / 480.),
+                            time,
+                        },
+                        Touch::Frame,
+                        Touch::Up {
+                            slot: 0,
+                            time: time + 1,
+                        },
+                        Touch::Frame,
+                    ] {
+                        s.workspace_touch(8, Some("Yambaru-1"), phase);
+                    }
+                });
+            };
+            // The same tap that produces the layer's press serial must not be
+            // seen by the underlying client, even at 150% scale.
+            touch(112., 40., 1);
+            assert!(
+                matches!(menu.touches().as_slice(), [Down {surface, x: 48., y: 40., ..}, Frame, Up {..}, Frame] if *surface == menu.surface)
+            );
+            let popup = menu.popup();
+            touch(128., 112., 3);
+            assert!(
+                matches!(menu.touches().as_slice(), [Down {surface, x: 24., y: 16., ..}, Frame, Up {..}, Frame] if *surface == popup.surface)
+            );
+            touch(128., 200., 5);
+            menu.dismiss(popup);
+            app.sync();
+            assert!(!app.pending.iter().any(|ev| matches!(
+                ev,
+                Event::TouchDown { .. }
+                    | Event::TouchUp { .. }
+                    | Event::TouchFrame
+                    | Event::Button { .. }
+            )));
+            // A fresh contact in the transparent padding goes through the
+            // panel's input region, not through its opaque action button.
+            touch(80., 40., 7);
+            app.sync();
+            assert!(app.pending.iter().any(|ev| matches!(
+                ev,
+                Event::TouchDown {
+                    time: 7,
+                    x: 80.,
+                    y: 40.,
+                    ..
+                }
+            )));
+            assert!(menu.touches().is_empty());
+            menu.buttons(&[]);
+        },
+    );
+}
+
+#[test]
+#[ignore = "requires the opt-in headless workspace session"]
 fn grabbed_layer_popup_consumes_only_the_dismissing_click() {
     run(
         "grabbed_layer_popup_consumes_only_the_dismissing_click",
