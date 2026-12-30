@@ -4,7 +4,7 @@ Use the [delivery map](#delivery-map) to find a stage. Each checklist has expand
 
 See [AGENTS.md](../AGENTS.md) for ownership and review, and the README for the [target demo](../README.md#target-demo), [runtime contracts](../README.md#architecture) and [test fixtures](../README.md#test-pipeline).
 
-**Active: recorded signal qualification (S04.3).** Compare independent link and neutral-patch measurements with fresh, stable snapshots of the same session, displays and timing. Keep the physical HDR link, failure recovery and Framework pad checks open. Framework performance stays deferred.
+**Active: deck layout (S11.1), working ahead of gate C.** Keep master windows visible while cycling a separate tabbed stack. Preserve focus, the stack selection and each layout’s order across switches, member changes and output loss. Use existing actions and status surfaces, with no added compositor UI. Gate A still needs Framework pad and physical HDR evidence, B needs the native demo and C needs the deferred performance work.
 
 ## Delivery map
 
@@ -224,6 +224,8 @@ The complete atomic request passed simulated TEST_ONLY and commit checks. Inject
 **S04.3** Live `mode` and `white_nits` changes now wait for outstanding rendering and a real flip on the affected output. In VKMS the old direct buffer received its own presentation feedback, stayed held until replacement and gave way to a verified SDR composition without changing the other display. Installed tests covered an unsupported HDR request, auto, adjusting only white, returning to SDR, rejected mixed settings, replug and VT return. A monitor stream stopped and a new one needed separate approval. Transaction tests covered accepted PQ, rejected modesets, failed readback and fixed-refresh recovery at the exact verified timing. No physical link was measured.
 
 **S04.3** Keeping both clients mapped, a 203 to 400 to 203 nit reference-white change shifted the untagged editor from PQ10 code 594 to 668 and back. Tagged PQ samples stayed absolute. The SDR peer could export while the changed head awaited presentation and kept its last frame. In the VKMS guest the same live changes remapped the 100-nit patch in the SDR PNG from about 179 to 131 and back, with a stable editor and verified SDR/XR24 fallback. These are rendered codes, not panel readings.
+
+**S04.3** The [offline link reader](../README.md#checking-recorded-link-readings) checks three pairs of saved `yam snapshot` reports against independently supplied RGB levels, timing, bit depth, colorimetry, transfer function and metadata. Its synthetic fixtures include full and limited range, a 6-bit SDR peer, mismatched displays, stale frames, missing measurements, unstable white and insufficient highlights. `yambaru-hdr-readings` does not collect or authenticate hardware evidence. The active link, real failure, reconnect and seat-resume checks remain open.
 
 ## S05
 

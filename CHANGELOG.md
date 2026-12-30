@@ -136,6 +136,7 @@ Changes are grouped by [delivery stage](docs/TODO.md) and use the same item IDs 
   `yam snapshot` now reports `signal.settled` so a retained frame cannot be mistaken for completed HDR activation or SDR recovery. Locked displays can enter standby on either signal and require a fresh verified cover after wake.
   Reload `mode` or `white_nits` for one monitor without logging out. An active share stops and needs fresh approval. Wait for `signal.settled` and a new `presented_frame` before reading the result. A display without HDR support stays on verified SDR. Changing timing, rotation or scale still requires a new session.
   The [color checks](README.md#color-qualification) now compare an unchanged editor and tagged HDR ramp across live reference-white changes. They check the second display and separate SDR export as well as the main output.
+  Compare saved `yam snapshot` pairs with independent analyzer readings using the [offline link reader](README.md#checking-recorded-link-readings). It reports inconsistencies without opening any display, seat or control socket.
 
 ## [S03](docs/TODO.md#s03) - Rendering and buffer lifetime
 

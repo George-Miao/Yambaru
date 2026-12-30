@@ -89,6 +89,12 @@
         // {
           inherit yambaru;
           yambaru-headless = headless;
+          yambaru-hdr-readings = pkgs.runCommand "yambaru-hdr-readings" { } ''
+            ln -s ${./tests/host/hdr.py} hdr.py
+            ln -s ${./tests/host/test_hdr.py} test_hdr.py
+            ${pkgs.python3}/bin/python3 -I -B -m unittest discover -s . -p test_hdr.py
+            touch "$out"
+          '';
           yambaru-native-smoke = import ./tests/host/vm.nix {
             inherit pkgs yambaru;
             inherit (self.packages.${system}) native-smoke;

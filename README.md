@@ -2479,7 +2479,8 @@ the top left, at scale 1.
    across the three readings. Type `quit` and wait for `CLOSED`.
 
 Bracket each reading with `./result/bin/yam snapshot` from a separate shell.
-Save the snapshots and analyzer trace together. Check the same connector,
+Use the [offline checker](#checking-recorded-link-readings) for the file
+names and measurement format. Save the snapshots and analyzer trace together. Check the same connector,
 generation, confirmed encoding and timing before and after. Record the
 presented frame IDs, white, peak and format. Client readiness alone does
 not establish HDR. Require confirmed PQ and XR30 on the HDR head and
@@ -2498,6 +2499,53 @@ the HDR-requesting connector, check the specific fallback, confirmed SDR,
 default colorimetry, no HDR metadata and continued operation of the other
 head. A parked head or lost signal is not a successful fallback. No physical
 link or panel measurement is implied by the software checks.
+
+### Checking recorded link readings
+
+Use a fresh private directory for each run, first HDR alone, then HDR with
+one SDR peer. Set `run=$(mktemp -d "$HOME/yambaru-color.XXXXXXXX")` in the
+control terminal and keep the original analyzer trace there. The checker
+reads files only. It cannot authenticate the trace, measure a panel, prove recovery or
+replace the physical checks above.
+
+For each reading, save a `yam snapshot` immediately before and after it.
+Use `editor` for the initial white patch, `mixed` after `show`, and
+`restored` after `hide`. For example, after `READY mixed`:
+
+```sh
+umask 077
+./result/bin/yam snapshot > "$run/mixed-before.json"
+# Measure both displays without moving the pointer or changing the scene.
+./result/bin/yam snapshot > "$run/mixed-after.json"
+```
+
+Keep the same link settings throughout. In `$run/readings.toml` add a
+`[hdr]` table and, for a second display, a `[sdr]` table. Transcribe these
+fields from the analyzer for each connector, not from KMS capabilities:
+
+| Field | Recorded value |
+|---|---|
+| `connector`, `timing` | Connector name as a string and `[width, height, refresh_mHz]` matching the measured mode |
+| `encoding`, `range`, `bpc` | `"rgb"`, `"full"` or `"limited"`, and measured bits per component as an integer |
+| `colorimetry`, `eotf`, `metadata` | HDR: `"bt2020-rgb"`, `"st2084"`, `"type1"`. SDR: `"default"`, `"sdr"`, `"none"` |
+| `white` | Three integer `[R, G, B]` triplets in `editor`, `mixed`, `restored` order, as an array |
+| `ramp` | Eight integer `[R, G, B]` triplets in one array, left to right in `mixed` |
+
+Use raw link codes, not normalized floats or values sampled from an SDR
+PNG. Run with Python 3.11 or newer:
+
+```sh
+python3 -I -B tests/host/hdr.py "$run"
+```
+
+A passing file check cannot rule out an intervening mode change. Inspect
+the full trace as well. Each pair must identify the same confirmed frame. Each phase must advance
+on every output. Retry the measurement if the frame changes inside a pair.
+Use unrotated scale-1 displays, neutral temperature, fixed refresh, Vulkan
+composition and 203-nit white. The checker compares the RGB levels with
+the expected transforms, including the HDR shoulder. It needs two distinct
+highlight patches above reference white and below the reported peak. A
+6-bit SDR peer must use full-range RGB. HDR still requires at least 10 bits.
 
 ## Native probes
 
