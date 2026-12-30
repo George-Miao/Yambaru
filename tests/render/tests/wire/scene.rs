@@ -51,7 +51,7 @@ pub(super) fn exercise(socket: &Path, host: &mut Host) {
             image::capture(host, STABLE);
         }
         appearance(host, &mut client, head, &path, timing);
-        resize(host, &mut client, head, start, &path, timing);
+        resize(host, &mut client, head, start);
         close(host, client, head, start);
     }
     advance(host, 2000);
@@ -183,7 +183,7 @@ fn appearance(host: &mut Host, client: &mut Client, head: usize, path: &Path, ti
     pending.check(180, 180, STYLED);
     host.fail(pending.target);
     if head == 0 {
-        // Reinstalling a guest hook invalidates the old capture history.
+        // Changing the style rules invalidates the old capture history.
         // A rejected replacement cannot authorize either set of pixels.
         host.expect_capture_interrupted();
     }
@@ -213,14 +213,7 @@ fn appearance(host: &mut Host, client: &mut Client, head: usize, path: &Path, ti
     present(host, STABLE, BLACK);
 }
 
-fn resize(
-    host: &mut Host,
-    client: &mut Client,
-    head: usize,
-    start: u64,
-    path: &Path,
-    timing: Timing,
-) {
+fn resize(host: &mut Host, client: &mut Client, head: usize, start: u64) {
     advance(host, start + 200);
     host.session(move |s| {
         let desktop = s.workspace_scene().unwrap().desktop();
@@ -277,9 +270,15 @@ fn resize(
     end.check_damage(damage);
     host.drain();
     active(host, head, false);
-    // Reinstall the identical profile to invalidate scanout history, without
-    // advancing the clock. Compare the entire partial repaint with a fresh one.
-    configure(host, path, timing, false);
+    // A change of privacy interval forces a fresh scene. Use an unmapped
+    // ID so the image and animation tick stay the same for the comparison.
+    host.session(|s| {
+        s.configure_graphics(GraphicsConfig {
+            private_apps: vec!["org.example.Unmapped".into()],
+            ..GraphicsConfig::default()
+        })
+        .unwrap();
+    });
     let full = Image::read(host, head);
     full.compare(&end);
     host.flip(full.target);

@@ -121,6 +121,8 @@ in
           session::gpu::tests::workspace::damage::destroying_a_child_refits_the_root_without_committing_its_app_id_or_configure \
           session::gpu::tests::layer::fullscreen_restores_the_latest_panel_only_on_a_confirmed_flip \
           session::gpu::tests::layer::failed_panel_upload_keeps_its_origin_but_publishes_a_synchronized_grandchild \
+          session::gpu::tests::export::export_uses_a_fresh_permitted_scene_and_does_not_publish_a_flip \
+          session::gpu::tests::cast::a_late_neutral_flip_cannot_reuse_old_display_pixels_or_retint_a_stream \
           session::gpu::tests::export::workspace_export_and_damage_follow_only_the_confirmed_generation \
           session::gpu::tests::export::export_keeps_private_pixels_out_of_panel_blur_until_a_public_root_commit \
           session::gpu::tests::export::workspace_export_cannot_regain_permission_before_or_after_take \

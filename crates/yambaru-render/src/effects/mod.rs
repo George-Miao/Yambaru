@@ -60,7 +60,7 @@ const MAX_BYTES: usize = 16 * 1024;
 
 /// Immutable SPIR-V candidate. Compile away from the frame loop and only
 /// replace the active program after the new Vulkan pipeline is ready.
-#[derive(Debug)]
+#[derive(Debug, Eq, PartialEq)]
 pub struct Program(Vec<u32>);
 
 impl Program {

@@ -268,6 +268,7 @@ fn snapshot_exposes_the_current_native_sample_at_the_top_level() {
             refresh_mhz: 60_000,
             timing_fallback: Some(TimingFallback::Presentation),
             rotation: 270,
+            temperature_kelvin: Some(3200),
             scale: 1.0,
             signal: Signal {
                 requested: SignalPolicy::Hdr,
@@ -380,6 +381,7 @@ fn snapshot_exposes_the_current_native_sample_at_the_top_level() {
     assert_eq!(outputs[0]["backend"], "vulkan");
     assert_eq!(outputs[0]["timing_fallback"], "presentation");
     assert_eq!(outputs[0]["rotation"], 270);
+    assert_eq!(outputs[0]["temperature_kelvin"], 3200);
     assert!(outputs[0].get("workspace").is_none());
     assert_eq!(
         outputs[0]["signal"],

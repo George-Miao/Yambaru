@@ -19,7 +19,7 @@ from lock import inventory, native, press, wait_for
 from login import CONFIG, INSTALLED, check_environment, publish_pid
 from native import devices, key
 from pad import open_pad
-from session import DISPLAY, LOG, RUNTIME, diagnostic, pilot, start, vkms_port
+from session import DISPLAY, LOG, RUNTIME, diagnostic, pilot, scanout, start, vkms_port
 
 
 PARAMS = Path("/proc/cmdline").read_text().split()
@@ -127,6 +127,11 @@ autostart = {json.dumps(clients)}
     run(["/run/current-system/sw/bin/yambaru", "--check-config", profile], env={},
         stdin=DEVNULL, stdout=DEVNULL, stderr=DEVNULL, timeout=10, check=True)
     profile.with_suffix(".original").write_text(settings)
+    if not (WINDOWS or OUTPUTS):
+        for suffix in ("", "-shot"):
+            profile.with_suffix(".warm" + suffix).write_text(settings.replace(
+                "white_nits = 203", "white_nits = 203\ntemperature_kelvin = 3000"))
+            profile.with_suffix(".neutral" + suffix).write_text(settings)
     for suffix, ids in ((".swapped", ["cast-public", "cast-unused"]),
                         (".reordered", ["cast-unused", "cast-public"]),
                         (".repeated", ["cast-unused", "cast-public", "cast-public"])):
@@ -826,6 +831,10 @@ def consume():
             else:
                 reload_profile(".off", reject=True)
                 print("reload-rejected", flush=True)
+                assert input() == "warm"
+                reload_profile(".warm")
+                print("warm", flush=True)
+                assert input() == "displayed"
             paint.write(b"+")
             print("updated", flush=True)
             stream.expect(second, previous=first)
@@ -834,6 +843,13 @@ def consume():
             retired.revoked()
             if previous:
                 previous.revoked()
+            else:
+                # This same receiver saw full blue, not the warmed display.
+                assert input() == "neutral"
+                reload_profile(".neutral")
+                print("neutral", flush=True)
+                assert input() == "displayed"
+                stream.require_state(Gst.State.PLAYING)
             print("live", flush=True)
             assert input() == action
             wait_for(lambda: owner(bus, BACKEND) != backend)
@@ -845,6 +861,13 @@ def consume():
             stream.revoked(second)
             print("drained", flush=True)
             if action == "stop":
+                # Local capture and a grant are mutually exclusive. Keep
+                # the blue patch stationary until the screenshot is saved.
+                for preset in ("warm-shot", "neutral-shot"):
+                    assert input() == preset
+                    reload_profile("." + preset)
+                    print(preset, flush=True)
+                    assert input() == "displayed"
                 paint.write(b"+")
                 replacement = launched(bus, BACKEND)
                 assert replacement != backend
@@ -982,12 +1005,31 @@ def workflow(keyboard, consumer, tiles, layout):
         else:
             frame_received()
 
-    def live(checkpoint):
+    def retint(command, kelvin):
+        head, = native()["outputs"]
+        before = scanout()
+        consumer.stdin.write(command + b"\n")
+        expect(command)
+
+        def changed():
+            current, = native()["outputs"]
+            assert current["generation"] == head["generation"] and current["signal"] == head["signal"]
+            return (current["temperature_kelvin"] == kelvin and
+                    current["presented_frame"] != head["presented_frame"] and scanout() != before)
+
+        wait_for(changed)
+        consumer.stdin.write(b"displayed\n")
+
+    def live(checkpoint, *, temperature=False):
         first_frame()
         expect(checkpoint)
+        if temperature:
+            retint(b"warm", 3000)
         expect(b"updated")
         frame_received()
         expect(b"owners")
+        if temperature:
+            retint(b"neutral", 6500)
         expect(b"live")
 
     def alt(code):
@@ -1203,12 +1245,24 @@ def workflow(keyboard, consumer, tiles, layout):
     expect(b"disconnected")
 
     choose_source()
-    live(b"reload-rejected")
+    live(b"reload-rejected", temperature=True)
     chord(keyboard, e.KEY_LEFTSHIFT, e.KEY_S)
     consumer.stdin.write(b"stop\n")
     expect(b"denied")
     expect(b"withdrawn")
     expect(b"drained")
+    retint(b"warm-shot", 3000)
+    # Same public blue patch as the live receiver. The other tile must
+    # still be masked on the local PNG after Stop.
+    from PIL import Image
+    path, _ = capture(keyboard, e.KEY_LEFTSHIFT, (1280, 720))
+    try:
+        with Image.open(path) as image:
+            pixels = {image.getpixel((x, 360))[:3] for x in (320, 960)}
+            assert PUBLIC[3] in pixels and PRIVATE not in pixels
+    finally:
+        path.unlink()
+    retint(b"neutral-shot", 6500)
     expect(b"replaced")
 
     choose_source()

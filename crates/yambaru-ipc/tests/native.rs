@@ -91,6 +91,7 @@ fn output(generation: u64) -> Output {
         timing_fallback: None,
         rotation: 0,
         scale: 1.0,
+        temperature_kelvin: None,
         signal: SDR,
         presented_frame: None,
         fps: None,
@@ -141,6 +142,7 @@ fn explicit_queries_sample_local_state_without_publishing_motion_revisions() {
             for key in [
                 "drm_primary",
                 "timing_fallback",
+                "temperature_kelvin",
                 "fps",
                 "last_frame_us",
                 "backend",
@@ -151,6 +153,7 @@ fn explicit_queries_sample_local_state_without_publishing_motion_revisions() {
             let original: Report = serde_json::from_value(legacy.clone()).unwrap();
             assert_eq!(original.outputs[0].drm_primary, None);
             assert_eq!(original.outputs[0].rotation, 0);
+            assert_eq!(original.outputs[0].temperature_kelvin, None);
             assert_eq!(original.outputs[0].signal.settled, None);
             for key in ["initial_placement", "grab_owner", "last_gesture"] {
                 assert!(legacy["seat"].get(key).is_none());
@@ -169,6 +172,7 @@ fn explicit_queries_sample_local_state_without_publishing_motion_revisions() {
                 current.outputs[0].last_frame_us = Some(16_667);
                 current.outputs[0].backend = Some(Backend::Pixman);
                 current.outputs[0].rotation = 90;
+                current.outputs[0].temperature_kelvin = Some(3850);
                 current.outputs[0].signal = PRESENTED_SDR;
                 current.keyboard = Some(Keyboard {
                     group: 1,

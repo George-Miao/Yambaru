@@ -7,6 +7,7 @@ use std::ops::Range;
 
 use wayland_server::Resource;
 use wayland_server::protocol::wl_surface::WlSurface;
+use yambaru_color::Temperature;
 
 use super::privacy::Node;
 use super::{Head, color};
@@ -117,8 +118,11 @@ pub(super) fn flipped(heads: &mut [Head], index: usize) {
 }
 
 fn publish(head: &mut Head) {
-    if head.presented != Some(head.destination) {
-        color::output(&head.output, Some(head.destination));
-        head.presented = Some(head.destination);
+    // A local white-point adjustment must not change a client's preferred
+    // color description, even on a late flip from before the adjustment.
+    let signal = head.destination.with_temperature(Temperature::NEUTRAL);
+    if head.presented != Some(signal) {
+        color::output(&head.output, Some(signal));
+        head.presented = Some(signal);
     }
 }

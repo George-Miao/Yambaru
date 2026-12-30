@@ -4,12 +4,12 @@ use std::time::Duration;
 use compio::runtime::Runtime;
 use compio::time::{timeout, timeout_at};
 use wayland_server::ListeningSocket;
-use yambaru_color::Target;
+use yambaru_color::{Target, Temperature};
 use yambaru_render::Renderer;
 use yambaru_render::effects::Program;
 
 use super::{Session, TestInput, attach, pixel, wait, workspace};
-use crate::{Export, GraphicsConfig};
+use crate::{Export, GraphicsConfig, OutputConfig};
 
 mod coverage;
 mod masked;
@@ -496,6 +496,35 @@ async fn exercise() {
     let later = session.take_export().unwrap().unwrap();
     assert!(sample(&later, 40, 40)[0] > sample(&image, 40, 40)[0]);
     assert_eq!(sample(&later, 80, 12), sample(&image, 80, 12));
+
+    // Recompile the same hook on each reload. Neither a request waiting
+    // for GPU completion nor a ready PNG source depends on a display tint.
+    for (name, kelvin, completed) in [("test", 3000, false), ("peer", 10000, true)] {
+        session.fixture_export(0).unwrap();
+        if completed {
+            ready(&mut session).await;
+        }
+        let output = OutputConfig {
+            temperature: Temperature::new(kelvin).unwrap(),
+            ..OutputConfig::default()
+        };
+        session
+            .configure_graphics(GraphicsConfig {
+                effect: Some(Program::bundled().unwrap()),
+                outputs: [(name.into(), output)].into(),
+                ..GraphicsConfig::default()
+            })
+            .unwrap();
+        if !completed {
+            ready(&mut session).await;
+        }
+        let export = session.take_export().unwrap().unwrap();
+        assert!(
+            export.bgra == later.bgra,
+            "a display tint changed an SDR export"
+        );
+        assert_eq!(session.pending_target(0), Some(queued));
+    }
 
     // A completed but uncollected result is still revocable. Replacing a
     // policy or removing a source never leaves old pixels for a future turn.

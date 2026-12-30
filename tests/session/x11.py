@@ -12,7 +12,6 @@ import signal
 import stat
 from subprocess import DEVNULL, PIPE, Popen, run
 import sys
-from time import monotonic
 import tty
 
 from evdev import ecodes as e
@@ -24,7 +23,7 @@ from login import CONFIG, INSTALLED, launch, publish_pid
 from native import devices
 from navigation import identity
 from pad import open_pad
-from session import DISPLAY, LOG, RUNTIME, diagnostic, pilot, start, vkms_port
+from session import DISPLAY, LOG, RUNTIME, diagnostic, pilot, scanout, start, vkms_port
 
 
 SCRIPT = [sys.executable, __file__]
@@ -321,26 +320,6 @@ def shown(after, marker, *, retired=()):
     owner, = [p for p in workspace["placements"] if p["displayed"]]
     assert owner["focused"] and owner["controller"]
     return head, owner["window"]
-
-
-def scanout():
-    # Observe only this guest's VKMS head. Normal captures deliberately omit
-    # popups. Compare live checksums, never export pixels or log their values.
-    minor = vkms_port().parent.parent.name.removeprefix("card")
-    assert minor.isdecimal()
-    crc = Path("/sys/kernel/debug/dri") / minor / "crtc-0/crc"
-    (crc / "control").write_text("auto\n")
-    # Open after the confirmed flip. Closing data stops the VKMS sampler.
-    with (crc / "data").open("rb", buffering=0) as data:
-        previous = None
-        deadline = monotonic() + 3
-        while (remaining := deadline - monotonic()) > 0 and select([data], [], [], remaining)[0]:
-            sample = data.read(128).split()[1:]  # discard vblank number
-            assert sample
-            if previous == sample:
-                return sample
-            previous = sample
-        raise TimeoutError("no stable VKMS scanout")
 
 
 def widget(keyboard, name, after):

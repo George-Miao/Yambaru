@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use compio::time::timeout_at;
 use smithay::output::Output;
-use yambaru_color::Target as Destination;
+use yambaru_color::{Target as Destination, Temperature};
 use yambaru_render::{Error, Format, Layout, Renderer, Target, Texture, lease};
 
 use super::native::Native;
@@ -205,6 +205,16 @@ impl Pipeline {
         Ok(())
     }
 
+    pub(super) fn set_temperature(&mut self, state: &mut State, id: usize, next: Temperature) {
+        let index = self
+            .heads
+            .iter()
+            .position(|h| h.id == id)
+            .expect("mapped output");
+        let target = self.heads[index].destination.with_temperature(next);
+        self.retarget_at(state, index, Some(target));
+    }
+
     pub fn retarget(&mut self, state: &mut State, id: usize, next: Option<Destination>) {
         if let Some(index) = self.heads.iter().position(|head| head.id == id) {
             self.retarget_at(state, index, next);
@@ -216,6 +226,17 @@ impl Pipeline {
     fn retarget_at(&mut self, state: &mut State, index: usize, next: Option<Destination>) {
         let head = &mut self.heads[index];
         if next == Some(head.destination) {
+            return;
+        }
+        // A temperature change is not a signal transition. Keep captures,
+        // coverage and pending flips. The next composition cannot reuse an
+        // old display resolve, even if that frame is still in flight.
+        if let Some(next) = next
+            && head.destination.with_temperature(next.temperature()) == next
+        {
+            head.destination = next;
+            head.image = None;
+            state.dirty = true;
             return;
         }
         debug_assert!(head.queue.submitted().is_none());

@@ -663,8 +663,9 @@ repeat_rate_hz = 31
 ```
 
 Only `--desktop` accepts `scale`. It defaults to 1 and ranges from 1 to 3
-in steps of 1/120. Changing output settings, including scale, on reload
-rejects the entire update. Restart the session instead.
+in steps of 1/120. You can reload [color temperature](#display-temperature).
+Changing any other output setting, including scale, rejects the entire
+update. Restart the session for those changes.
 
 Each file needs `version = 1`. Include paths are absolute or relative to
 the file that lists them, without shell or wildcard expansion. Tables merge
@@ -675,6 +676,27 @@ non-table or vice versa. The limits are 64 KiB per regular file, 256 KiB
 total, eight levels including the root and 32 file visits including repeats.
 Missing includes, cycles, invalid settings or files changed during loading
 reject the whole update. A rejected reload keeps the previous settings.
+
+### Display temperature
+
+Set the white point separately for each connector. For example, to warm
+one monitor while leaving the others at their normal white:
+
+```toml
+[outputs."DP-1"]
+temperature_kelvin = 3500
+```
+
+Use whole kelvins from 2000 to 10000. Lower values look warmer and higher
+values look cooler. Remove the setting or use `6500` for no adjustment.
+[Reload the desktop profile](#reload-desktop-settings) after saving.
+`yam snapshot` reports each connector's setting under
+`native.outputs[].temperature_kelvin`.
+
+The adjustment dims selected color channels. It works on SDR and HDR
+outputs without changing reference white, the monitor mode or colors sent
+to screenshots or screen sharing. A temperature change alone does not
+interrupt a share. It does not calibrate the panel.
 
 ### Display timing
 

@@ -16,7 +16,7 @@ use smithay::{
     reexports::wayland_protocols::wp::presentation_time::server::wp_presentation_feedback::Kind,
     wayland::pointer_gestures::PointerGesturesState,
 };
-use yambaru_color::Target as Destination;
+use yambaru_color::{Target as Destination, Temperature};
 use yambaru_kms::{Display, Encoding, Event, OutputId, SignalFailure, SignalState, TimingFallback};
 use yambaru_render::{DrmNode, Frame, Renderer};
 
@@ -25,7 +25,7 @@ pub(in crate::session) use rate::sample_fps;
 pub(in crate::session) use rate::{fps, reset_fps};
 
 use super::{
-    GrabOwner, OutputConfig, Session, State, WorkspaceStatus, gpu::Pipeline, keyboard,
+    GrabOwner, GraphicsConfig, OutputConfig, Session, State, WorkspaceStatus, gpu::Pipeline, keyboard,
     presentation::Stamp, server,
 };
 use crate::native::{Config, Input, Mouse, Pad, Stats, Switches};
@@ -35,6 +35,7 @@ mod power;
 mod present;
 mod rate;
 pub(super) mod slot;
+mod temperature;
 
 #[cfg(test)]
 mod tests;
@@ -58,6 +59,8 @@ pub struct NativeOutput<'a> {
     pub scale: f64,
     pub signal: SignalState,
     pub white_nits: u16,
+    /// Requested display adjustment, not a panel measurement or flip receipt.
+    pub temperature_kelvin: u16,
 
     /// Last confirmed flip in this generation, never a submitted frame.
     pub presented_frame: Option<u64>,
@@ -121,6 +124,7 @@ impl NativeStatus<'_> {
                 workspace: self.state.workspace_status(screen.mode.id.get() as usize),
                 signal: screen.signal,
                 white_nits: screen.white_nits,
+                temperature_kelvin: screen.temperature.kelvin(),
             }
         })
     }
@@ -189,6 +193,8 @@ struct Screen {
     canvas: Option<Image<'static, 'static>>,
     signal: SignalState,
     white_nits: u16,
+    temperature: Temperature,
+    filter: Option<Box<temperature::Filter>>,
     presented: Option<u64>,
     // Only a matching, confirmed flip lets the next alternating slot reuse
     // these pixels. The display never lends it before then.
@@ -369,6 +375,31 @@ impl Native {
         self.seat == Activation::Ready
             && !self.screens.is_empty()
             && self.screens.iter().all(Screen::ready)
+    }
+
+    pub(super) fn update_temperatures(
+        &mut self,
+        state: &mut State,
+        mut gpu: Option<&mut Pipeline>,
+        config: &GraphicsConfig,
+    ) {
+        for screen in &mut self.screens {
+            let next = config
+                .outputs
+                .get(&screen.mode.connector)
+                .map_or(Temperature::NEUTRAL, |output| output.temperature);
+            if screen.temperature == next {
+                continue;
+            }
+            screen.temperature = next;
+            if let Some(gpu) = gpu.as_deref_mut() {
+                screen.damage = None;
+                gpu.set_temperature(state, screen.mode.id.get() as usize, next);
+            } else {
+                screen.filter = temperature::Filter::new(next);
+                state.dirty = true;
+            }
+        }
     }
 
     pub(super) fn started(&self) -> bool {
@@ -624,7 +655,13 @@ impl Native {
                     index,
                     &screen.head,
                     &mut screen.canvas,
-                )
+                )?;
+                // Pixman's complete display copy, including overlays and
+                // rotation, is independent of the retained canvas and exports.
+                if let Some(filter) = &screen.filter {
+                    filter.apply(&mut bytes[..stride * h as usize], w as usize, stride);
+                }
+                Ok(())
             });
             if state.submitted(index, id.get(), frame, result)? {
                 screen.dirty = false;
@@ -810,6 +847,12 @@ impl Native {
             canvas: None,
             signal,
             white_nits: config.white_nits,
+            temperature: config.temperature,
+            filter: if gpu.is_none() {
+                temperature::Filter::new(config.temperature)
+            } else {
+                None
+            },
             presented: None,
             damage: None,
             dirty: true,
@@ -945,7 +988,7 @@ impl Screen {
                     .ok_or_else(|| io::Error::other("missing PQ peak"))?,
             ),
         }
-        .map(Some)
+        .map(|target| Some(target.with_temperature(self.temperature)))
         .map_err(io::Error::other)
     }
 }

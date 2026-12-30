@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use smithay::reexports::pixman::Region32;
 use wayland_server::protocol::wl_surface::WlSurface;
-use yambaru_color::Target as Destination;
+use yambaru_color::{Target as Destination, Temperature};
 use yambaru_render::{
     Damage, Draw, Error, Format, Frame, History, Layout, Plan, Renderer, Target, Texture, Window,
     WindowScene,
@@ -122,6 +122,7 @@ struct Receipt {
     picker: Option<(cast::Mark, Rc<Texture>)>,
     clock: Option<f32>,
     history: Option<History>,
+    temperature: Temperature,
     current: bool,
     #[cfg(feature = "test-input")]
     repaint: [i32; 4],
@@ -213,6 +214,7 @@ impl Head {
             picker,
             clock,
             history: None,
+            temperature: self.destination.temperature(),
             current: true,
             #[cfg(feature = "test-input")]
             repaint: [0; 4],
@@ -284,7 +286,12 @@ impl Head {
         // A new commit may carry callbacks, feedback or input regions even
         // if it kept the old texture. It still needs a real presentation.
         if rect.is_none()
-            && prior.is_some_and(|old| old.scene.image.surfaces == next.scene.image.surfaces)
+            // A white point change needs a real resolve, not a redraw of
+            // the linear image. Compare the last *presented* temperature.
+            && prior.is_some_and(|old| {
+                old.temperature == next.temperature
+                    && old.scene.image.surfaces == next.scene.image.surfaces
+            })
             && !plan.needs_receipt(state, &queued.layers)
             && !queued.needs_surface_receipt(state, self.id, passive)
         {

@@ -51,7 +51,7 @@ impl Animation {
 
 /// A pointwise, event-time RGB transform. The compositor supplies values,
 /// never texture handles, coordinates for further fetches, or output coverage.
-#[derive(Debug)]
+#[derive(Debug, Eq, PartialEq)]
 pub struct WindowProgram {
     words: Vec<u32>,
     backdrop: bool,

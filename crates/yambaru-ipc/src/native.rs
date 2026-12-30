@@ -113,6 +113,10 @@ pub struct Output {
     #[serde(default)]
     pub rotation: u32,
     pub scale: f64,
+    /// Requested display temperature, not a measurement. Older providers
+    /// omit this even on a neutral display.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temperature_kelvin: Option<u16>,
     pub signal: Signal,
 
     /// Last completed page flip, not the most recent submission. Cleared on

@@ -268,7 +268,7 @@ def rollback(mouse):
     assert scaled_state(31) == active
 
 
-def rule_profile(rate, effect, connector, *, scale=1, refresh=60000, rotation=0, mode="sdr"):
+def rule_profile(rate, effect, connector, *, scale=1, refresh=60000, rotation=0, mode="sdr", kelvin=6500):
     foot = ["foot", "--app-id=placed"]
     return f'''version = 1
 [outputs."{connector}"]
@@ -276,6 +276,7 @@ timing = {{ width = 1920, height = 1080, refresh_mhz = {refresh} }}
 mode = "{mode}"
 scale = {scale}
 rotation = {rotation}
+temperature_kelvin = {kelvin}
 [keyboard]
 repeat_rate_hz = {rate}
 {startup(foot)}
@@ -366,13 +367,14 @@ def placement(keyboard):
     # when the same transaction attempts to rescale a running output.
     protect = '\n[scene]\nprivate_apps = ["placed"]\n'
     clear = "\n[scene]\nprivate_apps = []\n"
-    rejected = rule_profile(33, "floating = true", connector, scale=1.5)
+    rejected = rule_profile(33, "floating = true", connector, scale=1.5, kelvin=3000)
     reason = "rejected: output policy cannot change during a native session"
     reload_rules(rule_profile(33, "floating = true", connector, mode="hdr") + protect, reason)
     assert shown(later, 32, after_reload=True) == second
     reload_rules(rule_profile(33, "floating = true", connector, refresh=59940) + protect, reason)
     assert shown(later, 32, after_reload=True) == second
     reload_rules(rejected + protect, reason)
+    assert single_head(snapshot())["temperature_kelvin"] == 6500
     assert shown(later, 32, after_reload=True) == second
     chord(keyboard, e.KEY_ENTER)
     third = shown(later, 32, second)
@@ -419,11 +421,21 @@ def portrait(keyboard, mouse):
     current = snapshot()
     connector = single_head(current)["connector"]
     focus = current["seat"]["focus"]
+    active = rule_profile(31, f'output = "{connector}"', connector, scale=1.5, rotation=90)
+    cool = rule_profile(31, f'output = "{connector}"', connector, scale=1.5, rotation=90, kelvin=10000)
+    reload_rules(cool, "accepted")
+    assert single_head(snapshot())["temperature_kelvin"] == 10000
     other = rule_profile(32, 'workspace = "new"', connector, scale=1.5, rotation=270)
     reload_rules(other, "rejected: output policy cannot change during a native session")
     assert snapshot()["keyboard"]["repeat_rate_hz"] == 31
+    assert single_head(snapshot())["temperature_kelvin"] == 10000
     lifecycle()
     desktop(None, focused=True)
+    head = single_head(snapshot())
+    assert head["temperature_kelvin"] == 10000
+    assert head["generation"] != single_head(current)["generation"]
+    reload_rules(active, "accepted")
+    assert single_head(snapshot())["temperature_kelvin"] == 6500
     before = seat()
     assert before["focus"] == focus
     for axis in (e.REL_X, e.REL_Y):

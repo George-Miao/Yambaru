@@ -4,7 +4,7 @@ use std::time::Duration;
 use compio::time::timeout_at;
 use wayland_client::Connection;
 use wayland_protocols::xdg::shell::client::xdg_toplevel::XdgToplevel;
-use yambaru_color::Kind;
+use yambaru_color::{Kind, Temperature};
 use yambaru_core::control::Target;
 use yambaru_core::geometry::{Point, Rect, Size};
 use yambaru_kms::SignalPolicy;
@@ -95,6 +95,47 @@ fn cast_needs_its_own_indicator_flip_and_does_not_consume_the_cli_export() {
         assert!(pixels.iter().all(|pixel| *pixel == BLACK));
         assert!(session.flip(cover, Duration::from_secs(21), 5));
         assert_eq!(portal.pixel(520, 280), BLACK);
+    });
+}
+
+#[test]
+#[ignore = "requires isolated Lavapipe"]
+fn a_late_neutral_flip_cannot_reuse_old_display_pixels_or_retint_a_stream() {
+    workspace::render_desktop(async |session| {
+        session.input(TestInput::Motion(400., 280., 1));
+        workspace::settle(session).await;
+        let mut portal = Portal::new(session);
+        portal.start(session, 0, true);
+        let old = wait(session, 0).await;
+        let white = pixel(session, 0, 400, 280);
+        assert!(white[..3].iter().all(|v| *v >= 254));
+        // The indicator is already queued. Changing the monitor must not
+        // revoke it, require client damage or republish color feedback.
+        let warm = Temperature::new(3200).unwrap();
+        session
+            .gpu
+            .as_mut()
+            .unwrap()
+            .set_temperature(&mut session.state, 0, warm);
+        assert!(session.flip(old, STAMP, old.frame));
+        let adjusted = wait(session, 0).await;
+        let [b, g, r, _] = pixel(session, 0, 400, 280);
+        assert!(b < g && g < r && r == white[2]);
+        assert!(session.flip(adjusted, STAMP, adjusted.frame));
+        assert_eq!(session.workspace_gpu_damage(0), Some([0, 0, 640, 480]));
+        portal.capture(session);
+        receive(session, &mut portal).await;
+        let capture = portal.pixel(400, 280);
+        assert!(capture[..3].iter().all(|v| v.abs_diff(245) <= 1));
+
+        session
+            .fixture_target(0, yambaru_color::Target::SDR)
+            .unwrap();
+        let restored = wait(session, 0).await;
+        assert_eq!(pixel(session, 0, 400, 280), white);
+        assert!(session.flip(restored, STAMP, restored.frame));
+        assert!(session.portal_attached());
+        assert_eq!(session.workspace_gpu_damage(0), Some([0, 0, 640, 480]));
     });
 }
 

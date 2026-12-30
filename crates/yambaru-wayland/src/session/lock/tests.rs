@@ -92,6 +92,7 @@ fn parked_or_unverified_scanout_cannot_reuse_a_previous_flip() {
             ..SignalState::default()
         },
         white_nits: 203,
+        temperature_kelvin: 6500,
         presented_frame: Some(3),
         fps: None,
         last_frame_us: None,

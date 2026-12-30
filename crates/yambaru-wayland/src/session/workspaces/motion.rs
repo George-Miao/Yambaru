@@ -95,7 +95,7 @@ impl State {
         &mut self,
         profile: Option<SceneProfile>,
         appearance: AppearanceRules,
-    ) {
+    ) -> bool {
         let lab = self.workspaces.as_mut().expect("workspace session");
         if lab.appearance != appearance {
             for client in lab.clients.values_mut() {
@@ -103,7 +103,7 @@ impl State {
             }
             lab.appearance = appearance;
         } else if lab.profile == profile {
-            return;
+            return false;
         }
         lab.profile = profile;
         if profile.is_none() {
@@ -113,6 +113,7 @@ impl State {
             }
         }
         self.dirty = true;
+        true
     }
 
     pub(in crate::session) fn scene_profile(&self) -> Option<SceneProfile> {

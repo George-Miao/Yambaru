@@ -145,6 +145,26 @@ def vkms_port():
     return port
 
 
+def scanout():
+    # Only the disposable guest's VKMS head. Compare the actual display,
+    # including content omitted from captures. Never log sampled checksums.
+    minor = vkms_port().parent.parent.name.removeprefix("card")
+    assert minor.isdecimal()
+    crc = Path("/sys/kernel/debug/dri") / minor / "crtc-0/crc"
+    (crc / "control").write_text("auto\n")
+    # Open after the confirmed flip. Closing data stops the VKMS sampler.
+    with (crc / "data").open("rb", buffering=0) as data:
+        previous = None
+        deadline = monotonic() + 3
+        while (remaining := deadline - monotonic()) > 0 and select([data], [], [], remaining)[0]:
+            sample = data.read(128).split()[1:]  # discard vblank number
+            assert sample
+            if previous == sample:
+                return sample
+            previous = sample
+        raise TimeoutError("no stable VKMS scanout")
+
+
 def installed_ready():
     try:
         marker = INSTALLED_PID.lstat()

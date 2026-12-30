@@ -16,7 +16,7 @@ use yambaru_wayland::keyboard::{self, Action, Key, Memory, Modifiers, Trigger};
 use yambaru_wayland::native::{Config, MouseProfile, Profile};
 use yambaru_wayland::{
     AppearanceRules, Background, GraphicsConfig, InitialPlacement, OutputConfig, OutputRotation,
-    OverviewCorners, PlacementRules, SceneProfile, Style, Timing, WindowConfig,
+    OverviewCorners, PlacementRules, SceneProfile, Style, Temperature, Timing, WindowConfig,
 };
 
 mod include;
@@ -444,6 +444,7 @@ struct Output {
     mode: Mode,
 
     white_nits: Option<u16>,
+    temperature_kelvin: Option<u16>,
     scale: Option<f64>,
     rotation: Option<u16>,
     timing: Option<OutputTiming>,
@@ -505,6 +506,11 @@ impl Output {
         if !(1..=9090).contains(&white_nits) {
             return Err(invalid("white_nits must allow 10% headroom (1 to 9090)"));
         }
+        let temperature = match self.temperature_kelvin {
+            None => default.temperature,
+            Some(kelvin) => Temperature::new(kelvin)
+                .ok_or_else(|| invalid("expected temperature_kelvin in 2000..=10000"))?,
+        };
         let mode = match self.mode {
             Mode::Sdr => SignalPolicy::Sdr,
             Mode::Auto => SignalPolicy::Auto,
@@ -515,6 +521,7 @@ impl Output {
             timing,
             rotation,
             white_nits,
+            temperature,
             scale,
         })
     }
@@ -1069,7 +1076,7 @@ fn resolve(file: File, policy: Policy, stage: &mut &'static str) -> io::Result<P
         config.touchscreens.insert(name, output);
     }
     config.validate().map_err(invalid)?;
-    *stage = "check output names, mode, scale and white_nits";
+    *stage = "check output names, mode, scale, white_nits and temperature_kelvin";
     let mut outputs = BTreeMap::new();
     for (connector, output) in file.outputs {
         exact_connector(&connector)?;
@@ -1484,10 +1491,11 @@ mod tests {
         let text = br#"
             version = 1
             [outputs]
-            DP-1 = { mode = "hdr", white_nits = 180 }
+            DP-1 = { mode = "hdr", white_nits = 180, temperature_kelvin = 2000 }
             DP-2 = {}
             DP-3.mode = "auto"
             DP-4.mode = "sdr"
+            DP-4.temperature_kelvin = 10000
             [scene]
             private_apps = ["bank"]
         "#;
@@ -1497,6 +1505,9 @@ mod tests {
             let heads = config.graphics.outputs;
             assert_eq!(heads["DP-1"].mode, SignalPolicy::Hdr);
             assert_eq!(heads["DP-1"].white_nits, 180);
+            assert_eq!(heads["DP-1"].temperature.kelvin(), 2000);
+            assert_eq!(heads["DP-2"].temperature.kelvin(), 6500);
+            assert_eq!(heads["DP-4"].temperature.kelvin(), 10_000);
             assert_eq!(heads["DP-2"].mode, SignalPolicy::Sdr);
             assert_eq!(heads["DP-3"].mode, SignalPolicy::Auto);
             assert_eq!(heads["DP-3"].white_nits, 203);

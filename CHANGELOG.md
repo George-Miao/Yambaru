@@ -12,7 +12,7 @@ Changes are grouped by [delivery stage](docs/TODO.md) and use the same item IDs 
   - On the Framework at 120 Hz and 170% scale, the initial trials measured about 60 FPS with shared memory and 14 to 17 FPS with GPU buffers. [Medians of three repeat trials](docs/TODO.md#s10) were 118 and 113 FPS for small and full shared-memory updates, and 81 and 60 FPS for GPU updates. Further [frame pacing and latency work](docs/TODO.md#deferred-scope) is deferred.
   - `cargo xtask render` reports input, CPU and GPU timings and missed deadlines per output. The wire guest measures scrolling, SDR capture and a slow subscriber on virtual 120 Hz PQ and 60 Hz SDR outputs. Split rotation checks distinguish an intermediate frame from the final keyboard target. Set [background callback limits](README.md#hidden-window-callbacks) by app ID in the window scene lab. Limits range from 1 to 30 fps. Unlisted hidden windows stay paused. A callback does not count as a presentation.
 
-- **S10.2** The [color checks](README.md#color-qualification) now compare warm and cool whites on SDR and HDR displays and verify that exported colors are unchanged.
+- **S10.2** [Adjust display temperature](README.md#display-temperature) per monitor without restarting. Use `temperature_kelvin` from 2000 to 10000 or leave it at 6500 for no change. Screenshots and live streams keep the original colors.
   - Super+Escape now releases a locked or confined pointer, even when a game inhibits shortcuts. Scaled windows can no longer pull the pointer across a gap in an input region.
 
 ## [S09](docs/TODO.md#s09) - Compatibility and sharing

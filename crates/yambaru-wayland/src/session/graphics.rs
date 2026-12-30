@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::io;
 
 use smithay::utils::Transform;
-use yambaru_color::Target;
+use yambaru_color::{Target, Temperature};
 use yambaru_core::geometry::Scale;
 use yambaru_kms::{SignalPolicy, VideoMode};
 use yambaru_render::effects::{Program, WindowProgram};
@@ -29,7 +29,7 @@ impl OutputRotation {
     }
 }
 
-/// Display policy is selected once per connector generation, never per window.
+/// Signal and geometry are fixed per connector generation. Temperature is live.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct OutputConfig {
     pub mode: SignalPolicy,
@@ -37,6 +37,8 @@ pub struct OutputConfig {
     pub timing: Option<VideoMode>,
     pub rotation: OutputRotation,
     pub white_nits: u16,
+    /// Post-composition display white point, separate from signal policy.
+    pub temperature: Temperature,
     /// Physical pixels per logical pixel. Only the desktop permits a value
     /// other than 1×.
     pub scale: Scale,
@@ -60,6 +62,7 @@ impl Default for OutputConfig {
             timing: None,
             rotation: OutputRotation::default(),
             white_nits: Target::SDR.white(),
+            temperature: Temperature::NEUTRAL,
             scale: Scale::new(120).unwrap(),
         }
     }
@@ -73,6 +76,18 @@ pub struct GraphicsConfig {
 }
 
 impl GraphicsConfig {
+    // An entry containing only a temperature may appear or disappear on
+    // reload. Compare the effective fixed policy, including unplugged heads.
+    fn fixed_outputs(&self) -> impl Iterator<Item = (&str, OutputConfig)> {
+        self.outputs.iter().filter_map(|(name, config)| {
+            let fixed = OutputConfig {
+                temperature: Temperature::NEUTRAL,
+                ..*config
+            };
+            (fixed != OutputConfig::default()).then_some((name.as_str(), fixed))
+        })
+    }
+
     /// Prepare exact, case-sensitive app ID hints for desktop set comparison.
     /// Profiles do this off the session thread; direct callers may supply an
     /// unordered list. Neither duplicates nor order affect capture permission.
@@ -113,8 +128,8 @@ impl Session {
         self.state.privacy_revision
     }
 
-    /// Install before the first native dispatch. A new display policy requires
-    /// a new session, even when all outputs are temporarily unplugged.
+    /// Install before the first native dispatch. Changing anything but
+    /// temperature in the output policy requires a new session.
     pub fn configure_graphics(&mut self, config: GraphicsConfig) -> io::Result<()> {
         self.install_graphics(config, Windows::Keep)
     }
@@ -182,18 +197,22 @@ impl Session {
                 .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
         }
         if self.native.as_ref().is_some_and(|native| native.started())
-            && config.outputs != self.state.graphics.outputs
+            && config
+                .fixed_outputs()
+                .ne(self.state.graphics.fixed_outputs())
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "output policy cannot change during a native session",
             ));
         }
+        // Compare the actual compiled hooks. A reload may have rebuilt
+        // identical programs just to change one connector's white point.
+        let effects_changed =
+            config.effect != self.state.graphics.effect || hook != self.state.window_hook.as_ref();
         if desktop {
             config.normalize_desktop_privacy()?;
-        } else if self.gpu.is_some() {
-            // Desktop hooks are always disabled. Reinstalling the bundled
-            // shaders would retire valid history even on an unchanged reload.
+        } else if effects_changed && self.gpu.is_some() {
             self.state
                 .buffers
                 .renderer()
@@ -208,20 +227,7 @@ impl Session {
             self.state.stop_sharing();
             self.state.privacy_revision += 1;
         }
-        if (!desktop || privacy_changed)
-            && let Some(gpu) = &mut self.gpu
-        {
-            gpu.revoke(None);
-            if self.state.workspaces.is_some()
-                || self.state.graphics.effect.is_some()
-                || config.effect.is_some()
-            {
-                // Invalidate both shown and in-flight receipts. A late flip
-                // can settle its resources, not authorize the next export.
-                gpu.invalidate(&mut self.state);
-            }
-        }
-        if let Windows::Replace(next) = windows
+        let scene_changed = if let Windows::Replace(next) = windows
             && self.state.workspaces.is_some()
         {
             let (profile, appearance, hook, background) = next
@@ -234,9 +240,28 @@ impl Session {
                     )
                 })
                 .unwrap_or_default();
-            self.state.install_workspace_scene(profile, appearance);
+            let changed = self.state.install_workspace_scene(profile, appearance);
             self.state.window_hook = hook;
             self.state.install_background(background);
+            changed
+        } else {
+            false
+        };
+        if (privacy_changed || effects_changed || (!desktop && scene_changed))
+            && let Some(gpu) = &mut self.gpu
+        {
+            gpu.revoke(None);
+            if self.state.workspaces.is_some()
+                || self.state.graphics.effect.is_some()
+                || config.effect.is_some()
+            {
+                // Invalidate both shown and in-flight receipts. A late flip
+                // can settle its resources, not authorize the next export.
+                gpu.invalidate(&mut self.state);
+            }
+        }
+        if let Some(native) = &mut self.native {
+            native.update_temperatures(&mut self.state, self.gpu.as_deref_mut(), &config);
         }
         self.state.graphics = config;
         Ok(())

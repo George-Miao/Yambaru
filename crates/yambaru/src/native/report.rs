@@ -160,6 +160,7 @@ pub(super) fn sample(session: &Session) -> Report {
                     kms::TimingFallback::Presentation => TimingFallback::Presentation,
                 }),
                 scale: out.scale,
+                temperature_kelvin: Some(out.temperature_kelvin),
                 presented_frame: out.presented_frame,
                 fps: out.fps,
                 last_frame_us: out.last_frame_us,

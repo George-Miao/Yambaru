@@ -72,6 +72,10 @@ let
           HDR with SDR fallback. Changes require a new login.
         '';
     white_nits = optional (between 1 9090) "Reference white in nits.";
+    temperature_kelvin = optional (between 2000 10000) ''
+      Display temperature in kelvins. Defaults to 6500. Reload to apply;
+      screenshots and shared video keep their original colors.
+    '';
     scale = optional scale "Logical scale from 1 to 3 in steps of 1/120.";
     rotation =
       optional
