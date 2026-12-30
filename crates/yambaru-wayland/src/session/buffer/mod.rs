@@ -44,6 +44,7 @@ use yambaru_color::Color;
 use yambaru_render::Renderer;
 use yambaru_render::lease::Commit;
 
+use super::input::Regions;
 use super::presentation::{Feedback, Wake};
 use super::{REFRESH, State, color};
 
@@ -78,7 +79,7 @@ pub(super) struct Sample {
     pub view: SurfaceView,
     pub scale: i32,
     pub transform: Transform,
-    pub input: Option<RegionAttributes>,
+    pub regions: Regions,
     pub opaque: Option<RegionAttributes>,
     pub geometry: Option<Rectangle<i32, Logical>>,
 }
@@ -133,6 +134,15 @@ type Local = RefCell<Slot>;
 pub(super) fn mapping(data: &SurfaceData) -> Option<u64> {
     let slot = data.data_map.get::<Local>()?.borrow();
     slot.current.as_ref().map(|_| slot.mapped_at)
+}
+
+pub(super) fn regions(data: &SurfaceData) -> Regions {
+    if let Some(slot) = data.data_map.get::<Local>()
+        && let Some(sample) = &slot.borrow().current
+    {
+        return sample.regions.clone();
+    }
+    Regions::current(data)
 }
 
 pub(super) fn sample(data: &SurfaceData) -> Option<Sample> {

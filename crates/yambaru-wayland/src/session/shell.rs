@@ -450,6 +450,7 @@ impl CompositorHandler for State {
     }
 
     fn destroyed(&mut self, surface: &WlSurface) {
+        self.forget_constraint(surface);
         self.lock_destroyed(surface);
         self.layer_destroyed(surface);
         self.retire_tree(surface);

@@ -3,14 +3,18 @@ use std::io;
 use std::os::fd::OwnedFd;
 use std::os::unix::fs::FileExt;
 
+use wayland_client::protocol::wl_region::WlRegion;
 use wayland_client::protocol::{wl_keyboard, wl_pointer, wl_seat, wl_touch};
 use wayland_client::{Connection, Dispatch, Proxy, QueueHandle, WEnum, delegate_noop};
 use wayland_protocols::wp::keyboard_shortcuts_inhibit::zv1::client::{
     zwp_keyboard_shortcuts_inhibit_manager_v1::ZwpKeyboardShortcutsInhibitManagerV1,
     zwp_keyboard_shortcuts_inhibitor_v1::{self, ZwpKeyboardShortcutsInhibitorV1},
 };
+use wayland_protocols::wp::pointer_constraints::zv1::client::zwp_pointer_constraints_v1::{
+    Lifetime, ZwpPointerConstraintsV1,
+};
 use wayland_protocols::wp::pointer_constraints::zv1::client::{
-    zwp_locked_pointer_v1, zwp_pointer_constraints_v1,
+    zwp_confined_pointer_v1, zwp_locked_pointer_v1,
 };
 use wayland_protocols::wp::relative_pointer::zv1::client::{
     zwp_relative_pointer_manager_v1, zwp_relative_pointer_v1,
@@ -22,7 +26,7 @@ use super::{ClientEvent, Surface, Window, XdgClient};
 pub(super) struct Seat {
     pub(super) proxy: Option<wl_seat::WlSeat>,
     pub(super) relative: Option<zwp_relative_pointer_manager_v1::ZwpRelativePointerManagerV1>,
-    pub(super) constraints: Option<zwp_pointer_constraints_v1::ZwpPointerConstraintsV1>,
+    pub(super) constraints: Option<ZwpPointerConstraintsV1>,
     pub(super) shortcuts: Option<ZwpKeyboardShortcutsInhibitManagerV1>,
     inhibitor: Option<ZwpKeyboardShortcutsInhibitorV1>,
     keymap: Option<String>,
@@ -88,22 +92,53 @@ impl XdgClient {
         self.queue.flush().map_err(io::Error::other)
     }
 
+    fn constraint_target(&self) -> io::Result<(&ZwpPointerConstraintsV1, &wl_pointer::WlPointer)> {
+        let seat = &self.window.seat;
+        seat.constraints
+            .as_ref()
+            .zip(seat.pointer.as_ref())
+            .ok_or_else(|| io::Error::other("missing pointer or pointer constraints"))
+    }
+
     /// Request a lock on this window. Wait for `Locked(true)` before sending
     /// motion.
     pub fn lock_pointer(&self) -> io::Result<()> {
-        let seat = &self.window.seat;
-        let (Some(constraints), Some(pointer)) = (&seat.constraints, &seat.pointer) else {
-            return Err(io::Error::other("no lockable pointer"));
-        };
-        constraints.lock_pointer(
+        self.lock_pointer_with(Lifetime::Oneshot, None)?;
+        self.queue.flush().map_err(io::Error::other)
+    }
+
+    /// Queue a lock. Keep the proxy to change the region or destroy the lock.
+    pub fn lock_pointer_with(
+        &self,
+        lifetime: Lifetime,
+        region: Option<&WlRegion>,
+    ) -> io::Result<zwp_locked_pointer_v1::ZwpLockedPointerV1> {
+        let (manager, pointer) = self.constraint_target()?;
+        Ok(manager.lock_pointer(
             &self.surface,
             pointer,
-            None,
-            zwp_pointer_constraints_v1::Lifetime::Oneshot,
+            region,
+            lifetime,
             &self.queue.handle(),
             (),
-        );
-        self.queue.flush().map_err(io::Error::other)
+        ))
+    }
+
+    /// Queue confinement. Wait for `Confined(true)` before testing motion.
+    pub fn confine_pointer(
+        &self,
+        lifetime: Lifetime,
+        region: Option<&WlRegion>,
+    ) -> io::Result<zwp_confined_pointer_v1::ZwpConfinedPointerV1> {
+        let (manager, pointer) = self.constraint_target()?;
+        Ok(manager.confine_pointer(
+            &self.surface,
+            pointer,
+            region,
+            lifetime,
+            &self.queue.handle(),
+            (),
+        ))
     }
 }
 
@@ -127,7 +162,7 @@ impl Dispatch<ZwpKeyboardShortcutsInhibitorV1, ()> for Window {
     }
 }
 
-delegate_noop!(Window: zwp_pointer_constraints_v1::ZwpPointerConstraintsV1);
+delegate_noop!(Window: ZwpPointerConstraintsV1);
 delegate_noop!(Window: zwp_relative_pointer_manager_v1::ZwpRelativePointerManagerV1);
 
 impl Dispatch<wl_seat::WlSeat, ()> for Window {
@@ -401,6 +436,23 @@ impl Dispatch<zwp_locked_pointer_v1::ZwpLockedPointerV1, ()> for Window {
         window.events.push(match event {
             zwp_locked_pointer_v1::Event::Locked => ClientEvent::Locked(true),
             zwp_locked_pointer_v1::Event::Unlocked => ClientEvent::Locked(false),
+            _ => return,
+        });
+    }
+}
+
+impl Dispatch<zwp_confined_pointer_v1::ZwpConfinedPointerV1, ()> for Window {
+    fn event(
+        window: &mut Self,
+        _: &zwp_confined_pointer_v1::ZwpConfinedPointerV1,
+        event: zwp_confined_pointer_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        window.events.push(match event {
+            zwp_confined_pointer_v1::Event::Confined => ClientEvent::Confined(true),
+            zwp_confined_pointer_v1::Event::Unconfined => ClientEvent::Confined(false),
             _ => return,
         });
     }

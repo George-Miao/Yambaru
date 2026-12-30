@@ -18,6 +18,14 @@ pub(super) fn run(runtime: &Path, input: &Input, subscription: &ipc::Subscriptio
     // B's initial configure remains unacknowledged. A popup can draw, but a
     // synchronized child of A cannot latch until the next commit of A itself.
     let mut b = Client::new(runtime, "B");
+    input.send(Motion(81., 81., 1));
+    a.client.lock_pointer().unwrap();
+    a.expect(Event::Locked(true));
+    input.send(Button(BTN_LEFT, true, 2));
+    a.left_button(true, 2);
+    a.sync();
+    a.pending
+        .retain(|event| !matches!(event, Event::Motion { .. } | Event::PointerFocus(_)));
     let (sibling_a, sibling_b, popup) = a.client.show_children().unwrap();
     a.expect(Event::PopupConfigured {
         x: 65,
@@ -27,9 +35,15 @@ pub(super) fn run(runtime: &Path, input: &Input, subscription: &ipc::Subscriptio
     });
     a.expect(Event::Frame(popup));
     a.sync();
-    a.pending
-        .retain(|event| !matches!(event, Event::PointerFocus(_)));
-    input.send(Motion(81.0, 81.0, 4));
+    // A plain seat uses Smithay's click grab, not a projected workspace
+    // grab. The one-shot remains active until a real change of recipient.
+    assert!(!a.pending.iter().any(|e| matches!(
+        e,
+        Event::Motion { .. } | Event::PointerFocus(_) | Event::Locked(false)
+    )));
+    input.send(Button(BTN_LEFT, false, 3));
+    a.left_button(false, 3);
+    a.expect(Event::Locked(false));
     a.expect(Event::PointerFocus(Some(Surface::Popup)));
     a.client.dismiss_popup().unwrap();
     a.expect(Event::PointerFocus(Some(Surface::Toplevel)));

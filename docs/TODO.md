@@ -4,7 +4,7 @@ Use the [delivery map](#delivery-map) to find a stage. Each checklist has expand
 
 See [AGENTS.md](../AGENTS.md) for ownership and review, and the README for the [target demo](../README.md#target-demo), [runtime contracts](../README.md#architecture) and [test fixtures](../README.md#test-pipeline).
 
-**Active: pointer recovery and display controls (S10.2).** Release locks and confinement with Super+Escape, apply live per-monitor color temperature and verify opt-in variable refresh with fixed-rate fallback. Virtual devices, physical qualification and the deferred Framework measurements remain open.
+**Active: live per-monitor temperature and opt-in variable refresh (S10.2).** Check static content and unchanged capture colors, and require confirmed fullscreen eligibility and tested fixed-refresh fallback on each connector. Virtual devices, physical qualification and the deferred Framework measurements remain open.
 
 ## Delivery map
 
@@ -665,6 +665,8 @@ Keep rendering on the session thread. The misses include software rendering and 
 **Background callbacks.** Hidden windows stay paused unless the [window scene lab](../README.md#hidden-window-callbacks) lists their exact app ID at 1 to 30 fps. In the VKMS guest a rejected 31 fps reload retained 5 fps (201 and 201 ms between callbacks). A valid reload applied 2 fps (502 and 503 ms). Both runs kept the same callback clock across hide and reveal. The hidden commits received no presentation feedback claiming they were on screen. The last commit was presented on return.
 
 **S10.2** The [color checks](../README.md#color-qualification) cover warm, neutral and cool white on SDR and PQ targets. Channel gains never exceed one from 2000 to 10000 K. Pinned Lavapipe matched the optical reference for highlights and midtones, preserved neutral pixels exactly and kept captures unchanged. With no changes to the scene, returning from warm to neutral repainted the entire output and restored the original bytes. The checks do not qualify panel hardware.
+
+**S10.2** Super+Escape releases a locked or confined pointer with or without shortcut inhibition. A real Wayland client saw relative deltas but no absolute movement while locked. Requesting a new constraint could not bypass release before a new pointer enter. Clipping followed the original movement through scaled tiles, input holes and rounded corners. A single surface commit changed both masks without consuming an inactive one-shot. The client checks also covered held clicks under popups, fractional child edges, an exclusive panel and the nested seat’s modifier masks. Direct scanout and VRR remain open.
 
 ## S11
 

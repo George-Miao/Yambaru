@@ -58,7 +58,7 @@ struct Menu {
 }
 
 impl State {
-    fn displayed_layer(&self, surface: &WlSurface) -> Option<&Rc<Surface>> {
+    pub(in crate::session) fn displayed_layer(&self, surface: &WlSurface) -> Option<&Rc<Surface>> {
         self.visible_layers(Band::Above)
             .chain(self.visible_layers(Band::Below))
             .find(|item| item.surface == *surface && item.current(self))

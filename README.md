@@ -1480,8 +1480,10 @@ through extra workspaces or tags. A red border marks an invalid target.
 Release the button that started the drag to apply a valid preview, or press
 **Escape** to cancel.
 
-If the focused app inhibits shortcuts, **Super + Escape** with no other
-modifiers restores them until keyboard focus changes.
+Press **Super + Escape** with no other modifiers to release a locked or
+confined pointer. The app cannot grab the pointer again on that surface
+until the pointer leaves and returns. If the app inhibits shortcuts, the
+same chord restores them until keyboard focus changes.
 
 ### Window scene lab
 

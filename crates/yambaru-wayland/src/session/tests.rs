@@ -14,6 +14,12 @@ use wayland_client::protocol::{
     wl_subcompositor, wl_subsurface, wl_surface,
 };
 use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum, delegate_noop};
+use wayland_protocols::wp::pointer_constraints::zv1::client::zwp_locked_pointer_v1::{
+    self as locked, ZwpLockedPointerV1,
+};
+use wayland_protocols::wp::pointer_constraints::zv1::client::zwp_pointer_constraints_v1::{
+    Lifetime, ZwpPointerConstraintsV1,
+};
 use wayland_protocols::xdg::dialog::v1::client::{xdg_dialog_v1, xdg_wm_dialog_v1};
 use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
 
@@ -100,6 +106,8 @@ pub(super) struct Client {
     pub(super) xdg: Option<xdg_surface::XdgSurface>,
     pub(super) subcompositor: Option<wl_subcompositor::WlSubcompositor>,
     keys: Vec<(u32, wl_keyboard::KeyState)>,
+    constraints: Option<ZwpPointerConstraintsV1>,
+    locks: Vec<bool>,
     buttons: Vec<(u32, wl_pointer::ButtonState)>,
     shm: Option<wl_shm::WlShm>,
     releases: usize,
@@ -122,6 +130,7 @@ impl Dispatch<wl_registry::WlRegistry, ()> for Client {
                 "wl_compositor" => state.compositor = Some(reg.bind(name, 4, qh, ())),
                 "wl_subcompositor" => state.subcompositor = Some(reg.bind(name, 1, qh, ())),
                 "wl_seat" => state.seat = Some(reg.bind(name, 1, qh, ())),
+                "zwp_pointer_constraints_v1" => state.constraints = Some(reg.bind(name, 1, qh, ())),
                 "xdg_wm_base" => state.shell = Some(reg.bind(name, 1, qh, ())),
                 "xdg_wm_dialog_v1" => state.dialogs = Some(reg.bind(name, 1, qh, ())),
                 "wl_shm" => state.shm = Some(reg.bind(name, 1, qh, ())),
@@ -546,4 +555,103 @@ fn truncated_shm_disconnects_only_the_offending_client() {
     let (_, mut queue, mut client, _) = attach(&mut session, &file);
     receive(&mut queue, &mut client);
     assert!(session.state.keyboard.current_focus().is_some());
+}
+
+impl Dispatch<ZwpLockedPointerV1, ()> for Client {
+    fn event(
+        client: &mut Self,
+        _: &ZwpLockedPointerV1,
+        event: locked::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            locked::Event::Locked => client.locks.push(true),
+            locked::Event::Unlocked => client.locks.push(false),
+            _ => {}
+        }
+    }
+}
+
+delegate_noop!(Client: ZwpPointerConstraintsV1);
+
+#[test]
+fn nested_escape_respects_host_masks_and_balances_the_consumed_key() {
+    use smithay::input::keyboard::SerializedMods;
+    use wl_keyboard::KeyState::{Pressed, Released};
+
+    let dir = tempfile::tempdir().unwrap();
+    let listener = ListeningSocket::bind_absolute(dir.path().join("host")).unwrap();
+    let mut session = Session::new(
+        listener,
+        Target::Virtual {
+            width: 64,
+            height: 64,
+        },
+        || {},
+    )
+    .unwrap();
+    let file = tempfile::tempfile().unwrap();
+    file.set_len(16384).unwrap();
+    let (conn, mut queue, mut client, surface) = attach(&mut session, &file);
+    let qh = queue.handle();
+    let seat = client.seat.as_ref().unwrap();
+    seat.get_keyboard(&qh, ());
+    let pointer = seat.get_pointer(&qh, ());
+    let _lock = client.constraints.as_ref().unwrap().lock_pointer(
+        &surface,
+        &pointer,
+        None,
+        Lifetime::Persistent,
+        &qh,
+        (),
+    );
+    conn.flush().unwrap();
+    session.dispatch().unwrap();
+    receive(&mut queue, &mut client);
+    assert_eq!(client.locks, [true]);
+    let state = &mut session.state;
+    // Obtain the host keymap's mask instead of assuming a modifier index.
+    state.key(125, true, 1);
+    let logo = state.keyboard.modifier_state().serialized;
+    state.key(42, true, 2);
+    let both = state.keyboard.modifier_state().serialized;
+    state.key(42, false, 3);
+    state.key(125, false, 4);
+    // The host, not the nested physical key set, has a latched modifier.
+    state.host_modifiers = Some(both);
+    state.key(1, true, 5);
+    state.key(1, false, 6);
+    session.dispatch().unwrap();
+    receive(&mut queue, &mut client);
+    assert_eq!(client.locks, [true]);
+    assert_eq!(client.keys.last(), Some(&(1, Released)));
+    let state = &mut session.state;
+    state.host_modifiers = Some(SerializedMods {
+        latched: logo.depressed,
+        ..Default::default()
+    });
+    state.key(1, true, 7);
+    state.host_modifiers = Some(SerializedMods::default());
+    state.key(1, true, 8);
+    state.key(1, false, 9);
+    state.key(1, true, 10);
+    state.key(1, false, 11);
+    session.dispatch().unwrap();
+    receive(&mut queue, &mut client);
+    assert_eq!(client.locks, [true, false]);
+    assert_eq!(
+        client.keys,
+        [
+            (125, Pressed),
+            (42, Pressed),
+            (42, Released),
+            (125, Released),
+            (1, Pressed),
+            (1, Released),
+            (1, Pressed),
+            (1, Released)
+        ]
+    );
 }

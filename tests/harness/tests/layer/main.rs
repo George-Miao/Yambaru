@@ -315,6 +315,72 @@ fn composition(runtime: &Path, server: &Server) {
     });
 }
 
+#[test]
+#[ignore = "requires the opt-in headless workspace session"]
+fn overlay_confinement_tracks_input_and_escapes_with_exclusive_keyboard() {
+    run(
+        "overlay_confinement_tracks_input_and_escapes_with_exclusive_keyboard",
+        |runtime, server| {
+            let profile = Profile::desktop().prepare().unwrap();
+            server.call(move |s| s.install_keyboard(profile));
+            let (mut app, output) = window(runtime, server, 1, BLUE);
+            let mut menu = notice(server, output);
+            menu.role.set_margin(24, 0, 0, 64);
+            menu.show();
+
+            // The overlay starts at (704,24). Only local x in [32,96)
+            // accepts input, independently of keyboard focus.
+            server.input(Motion(752., 64., 1));
+            menu.sync();
+            assert_eq!(menu.pointer(), Some((&menu.surface, 48., 40.)));
+            assert_eq!(menu.keyboard(), None);
+            let constraint = menu.confine();
+            menu.confinement(&[true]);
+            server.input(Motion(768., 72., 2));
+            menu.sync();
+            assert_eq!(menu.pointer(), Some((&menu.surface, 64., 48.)));
+
+            menu.surface.set_input_region(None);
+            menu.role
+                .set_keyboard_interactivity(KeyboardInteractivity::Exclusive);
+            menu.sync();
+            server.input(Motion(720., 72., 3));
+            menu.confinement(&[]);
+            assert_eq!(menu.pointer(), Some((&menu.surface, 32., 48.)));
+            menu.show();
+            server.input(Motion(720., 72., 4));
+            menu.confinement(&[]);
+            assert_eq!(menu.keyboard(), Some(&menu.surface));
+            assert_eq!(menu.pointer(), Some((&menu.surface, 16., 48.)));
+
+            server.input(Key(SUPER, true, 5));
+            server.input(Key(SHIFT, true, 6));
+            server.input(Key(ESC, true, 7));
+            server.input(Key(ESC, false, 8));
+            server.input(Key(SHIFT, false, 9));
+            server.input(Motion(680., 72., 10));
+            menu.confinement(&[]);
+            assert_eq!(menu.pointer(), Some((&menu.surface, 0., 48.)));
+
+            server.input(Key(ESC, true, 11));
+            menu.confinement(&[false]);
+            assert_eq!(menu.pointer(), Some((&menu.surface, 0., 48.)));
+            server.input(Key(ESC, false, 12));
+            server.input(Key(SUPER, false, 13));
+            server.input(Motion(680., 72., 14));
+            menu.confinement(&[]);
+            assert_eq!(menu.pointer(), None);
+            app.expect(Event::PointerEnter { x: 40., y: 72. });
+
+            server.input(Motion(752., 64., 15));
+            menu.confinement(&[true]);
+            assert_eq!(menu.pointer(), Some((&menu.surface, 48., 40.)));
+            constraint.destroy();
+            menu.sync();
+        },
+    );
+}
+
 fn expanded(app: &mut Client, height: i32) {
     app.configure(640, height);
     assert_eq!(app.client.fullscreen_configured(), height == 480);

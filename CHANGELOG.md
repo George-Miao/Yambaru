@@ -13,6 +13,7 @@ Changes are grouped by [delivery stage](docs/TODO.md) and use the same item IDs 
   - `cargo xtask render` reports input, CPU and GPU timings and missed deadlines per output. The wire guest measures scrolling, SDR capture and a slow subscriber on virtual 120 Hz PQ and 60 Hz SDR outputs. Split rotation checks distinguish an intermediate frame from the final keyboard target. Set [background callback limits](README.md#hidden-window-callbacks) by app ID in the window scene lab. Limits range from 1 to 30 fps. Unlisted hidden windows stay paused. A callback does not count as a presentation.
 
 - **S10.2** The [color checks](README.md#color-qualification) now compare warm and cool whites on SDR and HDR displays and verify that exported colors are unchanged.
+  - Super+Escape now releases a locked or confined pointer, even when a game inhibits shortcuts. Scaled windows can no longer pull the pointer across a gap in an input region.
 
 ## [S09](docs/TODO.md#s09) - Compatibility and sharing
 

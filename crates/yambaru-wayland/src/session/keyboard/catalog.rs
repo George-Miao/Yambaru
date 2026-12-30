@@ -270,7 +270,7 @@ fn layout(
         &mut rows,
         "Desktop",
         SUPER,
-        &[(ESC, "Restore inhibited shortcuts")],
+        &[(ESC, "Release pointer and restore shortcuts")],
     );
     if !modes.is_empty() {
         controls(

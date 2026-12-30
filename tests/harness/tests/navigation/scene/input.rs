@@ -1,5 +1,6 @@
 use std::time::Duration;
 
+use wayland_protocols::wp::pointer_constraints::zv1::client::zwp_pointer_constraints_v1::Lifetime;
 use yambaru::TestInput::{Button, Key, Motion};
 use yambaru_core::layout::Mode;
 use yambaru_harness::{ClientEvent as Event, Surface};
@@ -210,6 +211,45 @@ fn stationary_drop_rejects_changed_guide() {
             });
             no_buttons(&mut source);
             no_buttons(&mut anchor);
+        },
+    );
+}
+
+#[test]
+#[ignore = "requires the opt-in headless workspace session"]
+fn confinement_stops_on_the_painted_round_corner() {
+    run(
+        "scene::input::confinement_stops_on_the_painted_round_corner",
+        |runtime, server| {
+            scene(server, profile(Timing::REDUCED));
+            let mut app = window(runtime, server, 0, "Rounded", RED);
+            server.input(Motion(16., 64., 1));
+            reset(&mut app);
+            let _confinement = app
+                .client
+                .confine_pointer(Lifetime::Persistent, None)
+                .unwrap();
+            app.expect(Event::Confined(true));
+            server.input(Motion(16., -20., 2));
+            let Event::Motion { x, y } = app.take("corner contact", |event| {
+                matches!(event, Event::Motion { .. })
+            }) else {
+                unreachable!()
+            };
+            assert_eq!(x, 16.);
+            let edge = 32. - (32_f64.powi(2) - 16_f64.powi(2)).sqrt();
+            assert!(
+                (edge..=edge + 1. / 256.).contains(&y),
+                "wrong corner contact: {y}"
+            );
+            server.input(Motion(25., 85., 3));
+            app.expect(Event::Motion { x: 25., y: 85. });
+            app.sync();
+            assert!(
+                !app.pending
+                    .iter()
+                    .any(|e| matches!(e, Event::PointerFocus(None) | Event::Confined(false)))
+            );
         },
     );
 }

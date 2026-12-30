@@ -1,30 +1,31 @@
 use std::rc::Rc;
 use std::time::Instant;
 
+pub(super) use constraints::{Constraints, Regions};
 pub(super) use keys::Keys;
 use smithay::backend::input::ButtonState;
 use smithay::desktop::Window;
 use smithay::input::keyboard::{KeyboardTarget, ModifiersState};
 use smithay::input::pointer::{
-    AxisFrame, ButtonEvent, CursorImageStatus, MotionEvent, PointerHandle, RelativeMotionEvent,
+    AxisFrame, ButtonEvent, CursorImageStatus, MotionEvent, RelativeMotionEvent,
 };
 use smithay::input::{Seat, SeatHandler, SeatState};
 use smithay::reexports::wayland_server::Resource;
 use smithay::reexports::wayland_server::backend::ObjectId;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::utils::{Logical, Point, SERIAL_COUNTER, Serial};
-use smithay::wayland::pointer_constraints::{
-    PointerConstraint, PointerConstraintsHandler, with_pointer_constraint,
-};
-use smithay::{delegate_pointer_constraints, delegate_relative_pointer, delegate_seat};
+use smithay::{delegate_relative_pointer, delegate_seat};
 use yambaru_core::control::Click;
 
 use super::State;
 use super::layer::{Band, Surface};
 use crate::native::{FingerScroll, Owner};
 
+mod confine;
+mod constraints;
 mod inhibit;
 mod keys;
+mod plane;
 mod release;
 mod shortcuts;
 mod touch;
@@ -297,6 +298,7 @@ impl State {
             self.activation_press(&root, serial);
         }
         self.sync_grab();
+        self.sync_constraint();
         if !down && !pointer.is_grabbed() {
             if !self.pointer_inside && self.control().is_some() {
                 self.leave_pointer();
@@ -304,27 +306,6 @@ impl State {
                 self.refocus();
             }
         }
-    }
-
-    fn pointer_hit(&self, location: Position) -> Option<Hit> {
-        if self.drag_active() || self.picker_blocks() {
-            return None;
-        }
-        self.layer_hit(Band::Above, location)
-            .or_else(|| {
-                let layer = self.pointer_layer(location)?;
-                let origin = if layer.projection.is_some() {
-                    location - layer.local(location)
-                } else {
-                    layer.bounds.loc.to_f64()
-                };
-                Some((layer.surface.clone(), origin))
-            })
-            .or_else(|| {
-                self.layer_hit(Band::Below, location)
-                    .filter(|_| self.workspace_target_at(location).is_none())
-            })
-            .filter(|(surface, _)| self.menu_target(surface))
     }
 
     fn clamp(&self, location: Position) -> Position {
@@ -356,13 +337,15 @@ impl State {
         let old = self.pointer.current_location();
         let location = self.clamp(old);
         let hit = self.pointer_hit(location);
-        // A fit change must not send absolute motion while a lock is active.
-        // A real focus change still leaves the surface, deactivating the lock.
-        if self.control().is_some()
-            && hit.as_ref().is_some_and(|(surface, _)| {
-                self.pointer.current_focus().as_ref() == Some(surface)
-                    && self.pointer_locked(surface)
-            })
+        // A stationary pointer may now lie outside the region. Reconcile
+        // before sending remapped coordinates, including during a click grab
+        // whose actual recipient differs from the newly visible surface.
+        self.sync_constraint();
+        if self
+            .pointer
+            .current_focus()
+            .as_ref()
+            .is_some_and(|s| self.pointer_locked(s))
         {
             return;
         }
@@ -376,8 +359,6 @@ impl State {
             || previous.as_ref() != hit.as_ref().map(|(surface, _)| surface)
         {
             self.move_pointer(location, hit, self.time());
-        } else {
-            self.activate_constraint();
         }
     }
 
@@ -470,7 +451,7 @@ impl State {
             },
         );
         pointer.frame(self);
-        self.activate_constraint();
+        self.sync_constraint();
         self.dirty = true;
     }
 
@@ -479,54 +460,9 @@ impl State {
             return;
         }
         self.pointer_inside = true;
-        let mut location = self.clamp(location);
-        let mut hit = self.pointer_hit(location);
-        if let Some(surface) = self.pointer.current_focus() {
-            let locked = with_pointer_constraint(&surface, &self.pointer, |constraint| {
-                constraint
-                    .filter(|c| c.is_active())
-                    .map(|c| matches!(*c, PointerConstraint::Locked(_)))
-            });
-            match locked {
-                Some(true) => return,
-                Some(false) => {
-                    let Some(layer) = self
-                        .layer_at(self.pointer.current_location())
-                        .filter(|layer| layer.surface == surface)
-                    else {
-                        return;
-                    };
-                    let size = layer.bounds.size;
-                    let local = layer.local(location);
-                    if local.x < 0.0
-                        || local.y < 0.0
-                        || local.x >= f64::from(size.w)
-                        || local.y >= f64::from(size.h)
-                    {
-                        let edge = Position::from((
-                            local.x.clamp(0.0, f64::from(size.w - 1)),
-                            local.y.clamp(0.0, f64::from(size.h - 1)),
-                        ));
-                        location = layer.global(edge);
-                        hit = self.pointer_hit(location);
-                    }
-                    if self
-                        .layer_at(location)
-                        .is_none_or(|layer| layer.surface != surface)
-                        || with_pointer_constraint(&surface, &self.pointer, |constraint| {
-                            constraint.is_some_and(|c| {
-                                c.region().is_some_and(|r| {
-                                    !r.contains(layer.local(location).to_i32_floor())
-                                })
-                            })
-                        })
-                    {
-                        return;
-                    }
-                }
-                None => {}
-            }
-        }
+        let Some((location, hit)) = self.motion_target(location) else {
+            return;
+        };
         self.click_motion(location.x, location.y);
         let before = self.pointer_corner();
         self.move_pointer(location, hit, time);
@@ -560,48 +496,6 @@ impl State {
         self.motion(start + delta, (utime / 1000) as u32);
     }
 
-    fn activate_constraint(&mut self) {
-        if self.locked() || self.navigation_blocked() {
-            return;
-        }
-        let location = self.pointer.current_location();
-        let Some(layer) = self.layer_at(location) else {
-            return;
-        };
-        if self.pointer.current_focus().as_ref() != Some(&layer.surface) {
-            return;
-        }
-        let activated = with_pointer_constraint(&layer.surface, &self.pointer, |constraint| {
-            if let Some(constraint) = constraint
-                && !constraint.is_active()
-                && constraint
-                    .region()
-                    .is_none_or(|region| region.contains(layer.local(location).to_i32_floor()))
-            {
-                constraint.activate();
-                return true;
-            }
-            false
-        });
-        if activated {
-            self.suppress_shortcuts();
-        }
-    }
-
-    pub(super) fn pointer_constrained(&self) -> bool {
-        self.pointer.current_focus().is_some_and(|surface| {
-            with_pointer_constraint(&surface, &self.pointer, |constraint| {
-                constraint.is_some_and(|c| c.is_active())
-            })
-        })
-    }
-
-    fn pointer_locked(&self, surface: &WlSurface) -> bool {
-        with_pointer_constraint(surface, &self.pointer, |constraint| {
-            constraint.is_some_and(|c| c.is_active() && matches!(*c, PointerConstraint::Locked(_)))
-        })
-    }
-
     pub(super) fn visible_cursor(&self) -> &CursorImageStatus {
         let locked = self
             .pointer
@@ -613,17 +507,6 @@ impl State {
             &self.cursor
         }
     }
-}
-
-impl PointerConstraintsHandler for State {
-    fn new_constraint(&mut self, _: &WlSurface, _: &PointerHandle<Self>) {
-        self.activate_constraint();
-        self.dirty = true;
-    }
-
-    // Cursor position hints are advisory. Keep the real seat position on
-    // unlock.
-    fn cursor_position_hint(&mut self, _: &WlSurface, _: &PointerHandle<Self>, _: Position) {}
 }
 
 impl SeatHandler for State {
@@ -657,4 +540,3 @@ impl SeatHandler for State {
 
 delegate_seat!(State);
 delegate_relative_pointer!(State);
-delegate_pointer_constraints!(State);

@@ -12,6 +12,7 @@ use yambaru_harness::{ClientEvent as Event, XdgClient};
 
 #[path = "../support/common.rs"]
 mod common;
+mod constraints;
 mod corners;
 mod help;
 mod modes;

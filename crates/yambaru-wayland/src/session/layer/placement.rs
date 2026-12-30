@@ -5,8 +5,7 @@ use std::rc::Rc;
 use smithay::desktop::{PopupKind, PopupManager, find_popup_root_surface};
 use smithay::utils::{IsAlive, Logical, Point, Transform};
 use smithay::wayland::compositor::{
-    RegionAttributes, SurfaceAttributes, SurfaceData, TraversalAction, get_role,
-    send_surface_state, with_states,
+    SurfaceData, TraversalAction, get_role, send_surface_state, with_states,
 };
 use smithay::wayland::fractional_scale::with_fractional_scale;
 use smithay::wayland::shell::wlr_layer::{KeyboardInteractivity, Layer};
@@ -17,6 +16,7 @@ use wayland_protocols::xdg::shell::server::xdg_popup::XdgPopup;
 use wayland_server::protocol::wl_surface::WlSurface;
 use wayland_server::{Resource, Weak};
 
+use super::super::input::Regions;
 use super::super::{scene, subsurface};
 use super::{Bounds, Location, Role, Settings, State, buffer};
 
@@ -45,8 +45,8 @@ pub(in crate::session) struct Surface {
     pub bounds: Bounds,
     pub layer: Layer,
     pub keyboard: KeyboardInteractivity,
-    clip: Bounds,
-    input: Option<RegionAttributes>,
+    pub(in crate::session) clip: Bounds,
+    pub(in crate::session) regions: Regions,
     lifetime: u64,
 }
 
@@ -70,6 +70,7 @@ impl Surface {
         self.clip.to_f64().contains(point)
             && self.bounds.to_f64().contains(point)
             && self
+                .regions
                 .input
                 .as_ref()
                 .is_none_or(|region| region.contains(self.local(point).to_i32_floor()))
@@ -208,21 +209,13 @@ impl Trees {
                         self.generation
                     }
                 };
-                let input = match buffer::sample(data) {
-                    Some(sample) => sample.input,
-                    None => data
-                        .cached_state
-                        .get::<SurfaceAttributes>()
-                        .current()
-                        .input_region
-                        .clone(),
-                };
+                let regions = buffer::regions(data);
                 self.scratch.push(Rc::new(Surface {
                     surface: surface.clone(),
                     root: owner.clone(),
                     bounds,
                     clip: placement.clip,
-                    input,
+                    regions,
                     layer: settings.layer,
                     keyboard,
                     lifetime,

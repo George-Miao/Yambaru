@@ -25,7 +25,6 @@ use smithay::wayland::compositor::CompositorState;
 use smithay::wayland::fractional_scale::FractionalScaleManagerState;
 use smithay::wayland::keyboard_shortcuts_inhibit::KeyboardShortcutsInhibitState;
 use smithay::wayland::output::OutputManagerState;
-use smithay::wayland::pointer_constraints::PointerConstraintsState;
 use smithay::wayland::relative_pointer::RelativePointerManagerState;
 use smithay::wayland::shell::xdg::XdgShellState;
 use smithay::wayland::shell::xdg::decoration::XdgDecorationState;
@@ -171,6 +170,7 @@ struct State {
     scroll: input::Scroll,
     pointer_origin: Option<Point<f64, Logical>>,
     pointer_inside: bool,
+    constraints: input::Constraints,
     keyboard_active: bool,
     disconnected_focus: Option<WlSurface>,
     host_modifiers: Option<SerializedMods>,
@@ -499,6 +499,7 @@ impl Session {
         // Resolve the entire topology and presentation batch before sampling
         // inhibitors. An expiring lock must precede any background callbacks.
         self.state.sync_lock();
+        self.state.sync_constraint();
         let now = Instant::now();
         self.state.retired.expire(&self.state.display, now);
         if self.state.dispatch_idle(now) {
@@ -588,7 +589,7 @@ impl State {
         let pointer = seat.add_pointer();
         pointer.set_location((32.0, 32.0).into());
         RelativePointerManagerState::new::<Self>(&display);
-        PointerConstraintsState::new::<Self>(&display);
+        let constraints = input::Constraints::new(&display);
         FractionalScaleManagerState::new::<Self>(&display);
         ViewporterState::new::<Self>(&display);
         OutputManagerState::new_with_xdg_output::<Self>(&display);
@@ -616,6 +617,7 @@ impl State {
             scroll: input::Scroll::default(),
             pointer_origin: None,
             pointer_inside: true,
+            constraints,
             keyboard_active: true,
             disconnected_focus: None,
             host_modifiers: None,

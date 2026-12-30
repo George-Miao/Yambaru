@@ -747,6 +747,10 @@ impl<I> Policy<I> {
         self.with_blocked(Modifiers::default().with(mods)?)
     }
 
+    pub(in crate::session) fn escape_modifiers(&self, mods: &ModifiersState) -> bool {
+        self.modal_modifiers(mods) == Some(SUPER)
+    }
+
     fn with_blocked(&self, mut modifiers: Modifiers) -> Option<Modifiers> {
         for held in self.held.values() {
             if let End::BlockedModifier(mods, _) = &held.end {
@@ -814,8 +818,7 @@ impl<I> Policy<I> {
             (Route::Consume, end)
         } else if matches!(gate, Gate::Inhibited | Gate::InhibitedDesktop)
             && code == ESC
-            && exact
-            && modifiers == SUPER
+            && self.escape_modifiers(&mods)
         {
             (Route::Escape, End::Consume)
         } else if code == F12

@@ -14,7 +14,7 @@ use wayland_server::Resource;
 use wayland_server::protocol::wl_surface::{Error as SurfaceError, WlSurface};
 
 use super::super::subsurface;
-use super::{Local, Sample, Update};
+use super::{Local, Regions, Sample, Update};
 
 pub(super) fn offset(data: &SurfaceData) -> Point<i32, Logical> {
     if data.role == Some("subsurface") {
@@ -29,13 +29,12 @@ pub(super) fn offset(data: &SurfaceData) -> Point<i32, Logical> {
 
 pub(super) fn build(data: &SurfaceData, update: Update) -> Option<Sample> {
     let content = update.content?;
-    let (scale, transform, input, opaque) = {
+    let (scale, transform, opaque) = {
         let mut attrs = data.cached_state.get::<SurfaceAttributes>();
         let attrs = attrs.current();
         (
             attrs.buffer_scale,
             Transform::from(attrs.buffer_transform),
-            attrs.input_region.clone(),
             attrs.opaque_region.clone(),
         )
     };
@@ -63,7 +62,7 @@ pub(super) fn build(data: &SurfaceData, update: Update) -> Option<Sample> {
         view,
         scale,
         transform,
-        input,
+        regions: Regions::current(data),
         opaque,
         geometry: data
             .cached_state

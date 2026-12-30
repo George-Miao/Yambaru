@@ -19,6 +19,10 @@ use wayland_client::protocol::wl_touch;
 use wayland_client::{Connection, EventQueue, Proxy};
 use wayland_protocols::ext::session_lock::v1::client::ext_session_lock_manager_v1::ExtSessionLockManagerV1;
 use wayland_protocols::ext::session_lock::v1::client::ext_session_lock_v1::ExtSessionLockV1;
+use wayland_protocols::wp::pointer_constraints::zv1::client::zwp_confined_pointer_v1::ZwpConfinedPointerV1;
+use wayland_protocols::wp::pointer_constraints::zv1::client::zwp_pointer_constraints_v1::{
+    Lifetime, ZwpPointerConstraintsV1,
+};
 use wayland_protocols::xdg::shell::client::xdg_popup::XdgPopup;
 use wayland_protocols::xdg::shell::client::xdg_positioner;
 use wayland_protocols::xdg::shell::client::xdg_surface::XdgSurface;
@@ -394,6 +398,26 @@ impl Shell {
         self.sync();
         assert_eq!(self.wire.events.buttons, expected);
         self.wire.events.buttons.clear();
+    }
+
+    pub(super) fn confine(&self) -> ZwpConfinedPointerV1 {
+        let qh = self.wire.queue.handle();
+        let manager: ZwpPointerConstraintsV1 = self.wire.globals.bind(&qh, 1..=1, ()).unwrap();
+        let pointer = self.wire.events.pointer_device.as_ref().unwrap();
+        let constraint =
+            manager.confine_pointer(&self.surface, pointer, None, Lifetime::Persistent, &qh, ());
+        manager.destroy();
+        constraint
+    }
+
+    pub(super) fn confinement(&mut self, expected: &[bool]) {
+        self.sync();
+        assert_eq!(self.wire.events.confinement, expected);
+        self.wire.events.confinement.clear();
+    }
+
+    pub(super) fn keyboard(&self) -> Option<&WlSurface> {
+        self.wire.events.keyboard.as_ref()
     }
 
     pub(super) fn pointer(&self) -> Option<(&WlSurface, f64, f64)> {

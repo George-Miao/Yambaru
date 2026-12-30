@@ -24,7 +24,7 @@ pub(in crate::session) use self::guide::{Guide, GuideRow};
 pub(super) use self::policy::{Masks, Policy};
 
 const F12: u32 = 88;
-const ESC: u32 = 1;
+pub(in crate::session) const ESC: u32 = 1;
 const SUPER: Modifiers = Modifiers {
     logo: true,
     ctrl: false,

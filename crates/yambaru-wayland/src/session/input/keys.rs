@@ -14,12 +14,13 @@ use crate::native;
 use crate::session::Session;
 use crate::session::ime::ImeKeyboard;
 use crate::session::keyboard::{
-    Action, Gate, Guide, Masks, Mode, Policy, Prepared, Request, Route, Scope, Status,
+    Action, ESC, Gate, Guide, Masks, Mode, Policy, Prepared, Request, Route, Scope, Status,
 };
 
 #[derive(Default)]
 pub(in crate::session) struct Keys {
     pub(in crate::session) host: bool,
+    pub(in crate::session) host_escape: Option<bool>,
     pub(super) policy: Policy<ImeKeyboard>,
     pub(super) global: Global,
     pub(super) inhibition: Inhibition,
@@ -191,6 +192,29 @@ impl State {
         if down {
             self.clear_resize_click();
         }
+        if code == ESC {
+            // Never reinterpret a key seeded on host enter or a repeated
+            // down. Whichever side got the press owns its release too.
+            if down && self.keys.host_escape.is_none() {
+                let recover =
+                    self.keyboard_active && !self.locked() && self.pointer_constrained() && {
+                        let mods = self.host_modifier_state();
+                        self.keys.policy.escape_modifiers(&mods)
+                    };
+                self.keys.host_escape = Some(recover);
+                if recover {
+                    self.escape_constraint();
+                }
+            }
+            let consumed = if down {
+                self.keys.host_escape
+            } else {
+                self.keys.host_escape.take()
+            };
+            if consumed == Some(true) {
+                return;
+            }
+        }
         if code == Self::KEY_F12 {
             if down && !self.binding_down {
                 (self.binding)();
@@ -275,6 +299,18 @@ impl State {
             } else {
                 self.ime_keyboard()
             };
+            // A constrained pointer guards ordinary shortcuts. Escape still
+            // has the same reserved pair and exact modifiers as inhibition.
+            let gate = match gate {
+                Gate::Guarded(scope) if code == ESC && self.pointer_constrained() => {
+                    if scope == Scope::Desktop {
+                        Gate::InhibitedDesktop
+                    } else {
+                        Gate::Inhibited
+                    }
+                }
+                _ => gate,
+            };
             self.keys.policy.press(device, code, gate, mods, ime, now)
         } else {
             self.keys.global.release(Some(code));
@@ -299,7 +335,10 @@ impl State {
                     self.shortcut(action, None);
                 }
             }
-            Route::Escape => self.keys.inhibition.recover(),
+            Route::Escape => {
+                self.keys.inhibition.recover();
+                self.escape_constraint();
+            }
             Route::Consume if down && matches!(gate, Gate::Block | Gate::BlockedDesktop) => {
                 let modifiers = self
                     .keys

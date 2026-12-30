@@ -17,6 +17,7 @@ mod activation;
 mod budget;
 #[path = "../support/common.rs"]
 mod common;
+mod constraints;
 mod drag;
 mod focus;
 mod ime;

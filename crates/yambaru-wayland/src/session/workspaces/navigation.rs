@@ -13,7 +13,7 @@ use yambaru_core::{OutputId, Placement, WorkspaceId};
 use super::State;
 use crate::native::{Gesture, Owner, Phase};
 use crate::session::cast::Selection;
-use crate::session::keyboard::{Action as Shortcut, Gate, Modifiers, Request, Scope};
+use crate::session::keyboard::{Action as Shortcut, ESC, Gate, Modifiers, Request, Scope};
 use crate::session::scene::mapped_under;
 use crate::session::shell::top;
 
@@ -21,7 +21,6 @@ mod columns;
 mod desktops;
 mod touch;
 
-const KEY_ESC: u32 = 1;
 const KEY_ENTER: u32 = 28;
 pub(super) const KEY_UP: u32 = 103;
 pub(super) const KEY_DOWN: u32 = 108;
@@ -467,12 +466,12 @@ impl State {
             return;
         }
         if self.drag_active() {
-            if code == KEY_ESC {
+            if code == ESC {
                 self.cancel_drag();
             }
             return;
         }
-        if code == KEY_ESC {
+        if code == ESC {
             self.cancel_navigation();
             return;
         }

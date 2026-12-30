@@ -2,7 +2,7 @@ use std::io;
 
 use smithay::backend::input::Axis;
 use smithay::backend::renderer::pixman::PixmanRenderer;
-use smithay::input::keyboard::{KeyboardTarget, ModifiersState, SerializedMods};
+use smithay::input::keyboard::{KeyboardTarget, ModifiersState, SerializedMods, xkb};
 use smithay::input::pointer::AxisFrame;
 use smithay::output::{Mode, Output};
 use smithay::reexports::pixman::{FormatCode, Image};
@@ -146,6 +146,31 @@ impl State {
         self.dirty = true;
     }
 
+    pub(super) fn host_modifier_state(&mut self) -> ModifiersState {
+        let Some(mask) = self.host_modifiers else {
+            return self.keyboard.modifier_state();
+        };
+        // The host's latched modifiers need not be in our physical key set.
+        // Decode only the rare recovery chord, without mutating seat XKB.
+        self.keyboard.clone().with_xkb_state(self, |ctx| {
+            let keyboard = ctx.xkb().lock().unwrap();
+            // SAFETY: the borrowed keymap and derived state stay under the
+            // keyboard lock. Only the resulting scalar masks escape.
+            let mut state = xkb::State::new(unsafe { keyboard.keymap() });
+            state.update_mask(
+                mask.depressed,
+                mask.latched,
+                mask.locked,
+                0,
+                0,
+                mask.layout_effective,
+            );
+            let mut mods = ModifiersState::default();
+            mods.update_with(&state);
+            mods
+        })
+    }
+
     fn leave_keyboard(&mut self) {
         self.dismiss_popup();
         self.keyboard_active = false;
@@ -153,6 +178,7 @@ impl State {
         for key in self.keyboard.pressed_keys() {
             self.key(key.raw() - 8, false, self.time());
         }
+        self.keys.host_escape = None;
         self.binding_down = false;
         self.host_modifiers = None;
         self.trigger = None;

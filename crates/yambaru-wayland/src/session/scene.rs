@@ -12,12 +12,13 @@ use smithay::reexports::wayland_server::protocol::wl_callback::WlCallback;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::utils::{Logical, Point, Rectangle};
 use smithay::wayland::compositor::{
-    RegionAttributes, SurfaceAttributes, SurfaceData, TraversalAction, get_parent, with_states,
+    SurfaceAttributes, SurfaceData, TraversalAction, get_parent, with_states,
     with_surface_tree_downward,
 };
 use yambaru_core::control::{Lifetime, Target};
 use yambaru_core::presented::Hit;
 
+use super::input::Regions;
 use super::projected::Projection;
 use super::workspaces::WorkspaceFrame;
 use super::{State, buffer, cast, layer, lock};
@@ -28,7 +29,7 @@ pub(super) struct Layer {
     pub surface: WlSurface,
     pub bounds: Rectangle<i32, Logical>,
     pub(super) window: Window,
-    input: Option<RegionAttributes>,
+    pub(super) regions: Regions,
     pub output: Option<usize>,
     pub projection: Option<Projection>,
     pub(super) lifetime: Option<Lifetime>,
@@ -102,7 +103,8 @@ impl Layer {
     // client input or issuing a serial.
     pub(super) fn contains(&self, point: Point<f64, Logical>) -> bool {
         self.body(point).is_some_and(|local| {
-            self.input
+            self.regions
+                .input
                 .as_ref()
                 .is_none_or(|region| region.contains(local.to_i32_floor()))
         })
@@ -348,20 +350,12 @@ pub(super) fn tree(layers: &mut Vec<Layer>, window: &Window, root: &WlSurface, o
         },
         |surface, data, origin| {
             if let Some(bounds) = bounds(data, origin) {
-                let input = match buffer::sample(data) {
-                    Some(sample) => sample.input,
-                    None => data
-                        .cached_state
-                        .get::<SurfaceAttributes>()
-                        .current()
-                        .input_region
-                        .clone(),
-                };
+                let regions = buffer::regions(data);
                 layers.push(Layer {
                     surface: surface.clone(),
                     bounds,
                     window: window.clone(),
-                    input,
+                    regions,
                     output: None,
                     projection: None,
                     lifetime: None,
@@ -634,7 +628,7 @@ impl State {
                 }
             };
             if let Hit::Owner { x, y } = hit
-                && layer.input.as_ref().is_some_and(|region| {
+                && layer.regions.input.as_ref().is_some_and(|region| {
                     !region.contains(Point::<f64, Logical>::from((x, y)).to_i32_floor())
                 })
             {

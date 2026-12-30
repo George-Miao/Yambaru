@@ -10,8 +10,8 @@ use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::fs::{MemfdFlags, memfd_create};
 use wayland_client::backend::WaylandError;
 use wayland_client::protocol::{
-    wl_buffer, wl_callback, wl_compositor, wl_display, wl_output, wl_registry, wl_shm, wl_shm_pool,
-    wl_subcompositor, wl_surface,
+    wl_buffer, wl_callback, wl_compositor, wl_display, wl_output, wl_region, wl_registry, wl_shm,
+    wl_shm_pool, wl_subcompositor, wl_surface,
 };
 use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, delegate_noop};
 use wayland_protocols::wp::fractional_scale::v1::client::{
@@ -191,6 +191,7 @@ pub enum ClientEvent {
     },
     AxisFrame,
     Locked(bool),
+    Confined(bool),
     Motion {
         x: f64,
         y: f64,
@@ -337,6 +338,11 @@ impl XdgClient {
 
     pub fn surface(&self) -> &wl_surface::WlSurface {
         &self.surface
+    }
+
+    /// Create an empty region on this window's connection.
+    pub fn region(&self) -> wl_region::WlRegion {
+        self.compositor.create_region(&self.queue.handle(), ())
     }
 
     /// Queue an application identity for the next toplevel commit.
@@ -563,6 +569,7 @@ impl Window {
 }
 
 delegate_noop!(Window: wl_compositor::WlCompositor);
+delegate_noop!(Window: wl_region::WlRegion);
 delegate_noop!(Window: ignore wl_shm::WlShm);
 delegate_noop!(Window: wl_shm_pool::WlShmPool);
 delegate_noop!(Window: wl_subcompositor::WlSubcompositor);
