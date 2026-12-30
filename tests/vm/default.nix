@@ -194,9 +194,21 @@ pkgs.testers.runNixOSTest {
     print(machine.succeed("compare-input", timeout=timedelta(seconds=30)))
     machine.succeed("udevadm settle --timeout=10")
   ''
-  + pkgs.lib.optionalString (installed && (lock || sessionName == "yambaru-sleep-vm")) ''
-    machine.succeed("mountpoint -q /sys/kernel/debug || mount -t debugfs debugfs /sys/kernel/debug")
-  ''
+  +
+    pkgs.lib.optionalString
+      (
+        installed
+        && (
+          lock
+          || builtins.elem sessionName [
+            "yambaru-sleep-vm"
+            "yambaru-x11-vm"
+          ]
+        )
+      )
+      ''
+        machine.succeed("mountpoint -q /sys/kernel/debug || mount -t debugfs debugfs /sys/kernel/debug")
+      ''
   + pkgs.lib.optionalString (native && !publishLog) ''
     print(machine.succeed("check-native", timeout=timedelta(seconds=90)))
   ''

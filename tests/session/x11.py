@@ -12,6 +12,7 @@ import signal
 import stat
 from subprocess import DEVNULL, PIPE, Popen, run
 import sys
+from time import monotonic
 import tty
 
 from evdev import ecodes as e
@@ -51,7 +52,7 @@ WIDGET = r'''
 if {[tk windowingsystem] ne "x11"} {exit 1}
 set name [lindex $argv 0]
 proc mark {event} {close [open "$::name.$event" w]}
-entry .input
+entry .input -insertofftime 0
 pack .input -fill both -expand 1
 bind .input <FocusIn> {mark focused}
 bind .input <KeyRelease-c> {
@@ -64,6 +65,44 @@ bind .input <KeyRelease-d> {
     if {[.input get] ne "abcd"} {exit 1}
     mark typed
 }
+
+# A real X11 override-redirect menu and Tk's native keyboard grab. Escape,
+# Down and Return must use the class bindings, not a test key handler.
+menu .actions -tearoff 0 -background red -activebackground red
+.actions add command -label Ignore -command {exit 1}
+.actions add command -label Choose -command {set ::chosen 1}
+set popup 0
+set chosen 0
+set escaped 0
+proc opened {} {
+    set x [expr {[winfo rootx .actions] + 8}]
+    set y [expr {[winfo rooty .actions] + 8}]
+    if {![winfo ismapped .actions] || [winfo containing $x $y] ne ".actions" ||
+            [grab current .input] ne ".actions"} {exit 1}
+    foreach axis {x y} extent {width height} {
+        set offset [expr {[winfo root$axis .actions] - [winfo root$axis .input]}]
+        if {$offset < 0 || $offset + [winfo $extent .actions] > [winfo $extent .input]} {exit 1}
+    }
+    mark menu$::popup
+}
+proc dismissed {} {
+    if {[winfo ismapped .actions] || [grab current .input] ne "" ||
+            $::escaped != ($::popup == 1) || $::chosen != ($::popup == 2)} {exit 1}
+    mark dismissed$::popup
+}
+bind .actions <KeyPress-Escape> {set ::escaped 1}
+bind .actions <Unmap> {after idle dismissed}
+bind .input <KeyRelease-F2> {
+    incr ::popup
+    set ::escaped 0
+    if {$::popup == 2} {.actions configure -background blue -activebackground blue}
+    set x [expr {[winfo rootx .input] + 16}]
+    set y [expr {[winfo rooty .input] + 16}]
+    tk_popup .actions $x $y 0
+    .actions activate 0
+    after idle opened
+}
+
 wm protocol . WM_DELETE_WINDOW {mark closed; destroy .}
 focus .input
 
@@ -224,6 +263,26 @@ def shown(after, marker, *, retired=()):
     return head, owner["window"]
 
 
+def scanout():
+    # Observe only this guest's VKMS head. Normal captures deliberately omit
+    # popups. Compare live checksums, never export pixels or log their values.
+    minor = vkms_port().parent.parent.name.removeprefix("card")
+    assert minor.isdecimal()
+    crc = Path("/sys/kernel/debug/dri") / minor / "crtc-0/crc"
+    (crc / "control").write_text("auto\n")
+    # Open after the confirmed flip. Closing data stops the VKMS sampler.
+    with (crc / "data").open("rb", buffering=0) as data:
+        previous = None
+        deadline = monotonic() + 3
+        while (remaining := deadline - monotonic()) > 0 and select([data], [], [], remaining)[0]:
+            sample = data.read(128).split()[1:]  # discard vblank number
+            assert sample
+            if previous == sample:
+                return sample
+            previous = sample
+        raise TimeoutError("no stable VKMS scanout")
+
+
 def widget(keyboard, name, after):
     focus = ROOT / f"{name}.focused"
     head, window = shown(after, focus.name)
@@ -232,6 +291,26 @@ def widget(keyboard, name, after):
     assert bridge
     server = child(bridge, ("Xwayland", ".Xwayland-wrapped"))
     assert server
+    if name != "locked":
+        # Only the popup paint differs between attempts. A focus or grab
+        # change alone therefore cannot pass for a menu above its parent.
+        entry = scanout()
+        previous = None
+        for attempt in (1, 2):
+            press(keyboard, e.KEY_F2)
+            menu, current = shown(head["presented_frame"], f"{name}.menu{attempt}")
+            assert current == window
+            popup = scanout()
+            assert popup != entry and popup != previous
+            previous = popup
+            if attempt == 1:
+                press(keyboard, e.KEY_ESC)
+            else:
+                press(keyboard, e.KEY_DOWN)
+                press(keyboard, e.KEY_ENTER)
+            head, current = shown(menu["presented_frame"], f"{name}.dismissed{attempt}")
+            assert current == window
+            assert scanout() == entry
     for code in (e.KEY_A, e.KEY_B, e.KEY_C):
         press(keyboard, code)
     wait_for((ROOT / f"{name}.copied").exists)
@@ -332,11 +411,10 @@ if __name__ == "__main__":
     elif args == ["--fault"]:
         fault()
     elif not args and os.getuid() == os.geteuid() == 0:
-        keys = {e.EV_KEY: [*KEYS[e.EV_KEY], e.KEY_PAGEUP, e.KEY_PAGEDOWN]}
-        with devices(keys=keys) as (keyboard, _), open_pad():
+        with devices(keys=KEYS) as (keyboard, _), open_pad():
             with redirect_stdout(None):
                 workflow(keyboard)
-            print("X11: focused input, paste into foot, restart, close and shutdown")
+            print("X11: visible menus, Escape, activation, focus, paste into foot, restart, close and shutdown")
             with redirect_stdout(None):
                 lock_phase(keyboard)
             print("X11: locked inventory hidden and live entry unchanged")

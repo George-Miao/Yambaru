@@ -4,7 +4,7 @@ Use the [delivery map](#delivery-map) to find a stage. Each checklist has expand
 
 See [AGENTS.md](../AGENTS.md) for ownership and review, and the README for the [target demo](../README.md#target-demo), [runtime contracts](../README.md#architecture) and [test fixtures](../README.md#test-pipeline).
 
-**Active: rootless X11 (S09.1).** Check menu stacking, dismissal and keyboard focus across a bridge restart. Exercise real selections in both directions and delay each half of the X11 and Wayland surface association. Physical qualification and Gate B remain open.
+**Active: rootless X11 (S09.1).** Exercise real clipboard transfers in both directions and delay each half of the X11 and Wayland surface association. Physical qualification and Gate B remain open.
 
 ## Delivery map
 
@@ -546,7 +546,7 @@ The picker waits for its prompt to appear and keeps input away from apps until t
 
 </details>
 
-**S09.1** The [optional X11 bridge](../README.md#optional-x11-applications) starts on demand for ordinary desktop applications. `yambaru-x11-vm` exercises native and X11 applications at 150%, selection transfer and bridge restart in a disposable login. This does not qualify mixed-scale displays, both association orders, menus or drag and drop.
+**S09.1** The [optional X11 bridge](../README.md#optional-x11-applications) starts on demand for ordinary desktop applications. `yambaru-x11-vm` exercises native and X11 applications at 150% in a disposable login. Before and after a bridge restart, two differently colored Tk menus changed the VKMS scanout over the same entry. Escape and keyboard selection each restored its original image and typing reached the entry. The guest also pasted its selection into foot and kept input out of a live X11 client while locked. Mixed scales, both association orders and drag and drop still need checks.
 
 **S09.2** [Monitor sharing](../README.md#optional-monitor-sharing) requires approval for each new stream. `cargo xtask cast` checks client isolation and protected content. `yambaru-cast-vm` exercises cancellation, approval, PipeWire video, pause and resume on the same connection, disconnect, manual stop and locking in a disposable login.
 
