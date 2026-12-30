@@ -8,6 +8,7 @@ use super::common::{BTN_LEFT, Client};
 use super::overview::wheel;
 use super::{GREEN, RED, Server, head, pixel, reset, run, send, window};
 
+mod edges;
 mod split;
 mod strip;
 

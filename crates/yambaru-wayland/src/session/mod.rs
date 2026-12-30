@@ -536,7 +536,7 @@ impl Session {
         match input {
             TestInput::Motion(x, y, time) => state.motion((x, y).into(), time),
             TestInput::Relative(dx, dy, time_us) => state.relative((dx, dy), (dx, dy), time_us),
-            TestInput::Button(code, down, time) => state.button(code, down, time),
+            TestInput::Button(code, down, time) => state.button(0, code, down, time),
             TestInput::CancelButton(code, time) => state.cancel_button(code, time),
             TestInput::Key(code, down, time) if self.nested.is_some() => {
                 state.key(code, down, time)

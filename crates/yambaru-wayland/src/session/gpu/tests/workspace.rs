@@ -470,6 +470,44 @@ fn gray(session: &Session, x: u32, y: u32, expected: u8) {
 
 #[test]
 #[ignore = "requires isolated Lavapipe"]
+fn lost_scanout_separates_clicks_even_when_the_same_edge_returns() {
+    render_desktop(async |session| {
+        let [_left, mut right] = columns(session).await;
+        let click = |session: &mut Session, time| {
+            session.input(TestInput::Button(0x111, true, time));
+            session.input(TestInput::Button(0x111, false, time + 1));
+        };
+        session.input(TestInput::Motion(326., 240., 10));
+        session.input(TestInput::Key(125, true, 11));
+        settle(session).await;
+        click(session, 12);
+        // Cursor damage alone produces a new image without moving the edge.
+        session.input(TestInput::Motion(327., 240., 14));
+        let lost = wait(session, 0).await;
+        let gpu = session.gpu.as_mut().unwrap();
+        assert!(gpu.discarded(&mut session.state, 0, lost.frame));
+        gpu.retarget(&mut session.state, 0, Some(Target::SDR));
+        settle(session).await;
+
+        click(session, 20);
+        session.input(TestInput::Motion(328., 240., 22));
+        let narrow = wait(session, 0).await;
+        gray(session, 160, 240, 73);
+        gray(session, 480, 240, 185);
+        assert!(session.flip(narrow, session.state.started.elapsed(), narrow.frame));
+        settle(session).await;
+        click(session, 30);
+        session.input(TestInput::Key(125, false, 32));
+        let wide = wait(session, 0).await;
+        gray(session, 160, 240, 185);
+        gray(session, 480, 240, 185);
+        assert!(session.flip(wide, session.state.started.elapsed(), wide.frame));
+        right.focus(session, true);
+    });
+}
+
+#[test]
+#[ignore = "requires isolated Lavapipe"]
 fn rejected_monocle_frames_cannot_publish_layout_or_focus() {
     render_desktop(async |session| {
         let [mut first, second] = columns(session).await;

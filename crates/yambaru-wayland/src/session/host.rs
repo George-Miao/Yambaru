@@ -33,7 +33,7 @@ impl Nested {
                 Event::Resize(w, h) => state.resize_host(&self.output, w, h),
                 Event::Motion(x, y, time) => state.motion((x, y).into(), time),
                 Event::Leave => state.leave_pointer(),
-                Event::Button(code, down, time) => state.button(code, down, time),
+                Event::Button(code, down, time) => state.button(0, code, down, time),
                 Event::Axis {
                     dx,
                     dy,
@@ -41,6 +41,7 @@ impl Nested {
                     stop_x,
                     stop_y,
                 } => {
+                    state.clear_resize_click();
                     let mut frame = AxisFrame::new(time);
                     for (axis, delta, stop) in
                         [(Axis::Horizontal, dx, stop_x), (Axis::Vertical, dy, stop_y)]

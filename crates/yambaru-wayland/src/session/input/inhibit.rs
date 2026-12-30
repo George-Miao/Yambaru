@@ -57,6 +57,7 @@ impl State {
         {
             inhibitor.activate();
             self.keys.inhibition = Inhibition::Active(inhibitor);
+            self.clear_resize_click();
             self.cancel_dialog();
             self.suppress_shortcuts();
         }

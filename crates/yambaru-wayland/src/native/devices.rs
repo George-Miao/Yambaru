@@ -219,7 +219,14 @@ impl Binding {
         // A restricted close still cancels undelivered ups of this generation
         // at their queue position, including on stock libinput.
         let nodes = nodes.borrow();
-        let mut event = seat.release(self.id, control, time_us, reset || self.closing(&nodes))?;
+        let cancelled = reset
+            || match control {
+                // A synthetic up can precede close_restricted. A button
+                // release, unlike a deferred key action, commits immediately.
+                Control::Button(_) => !self.node(&nodes).is_some_and(Node::live),
+                Control::Key(_) => self.closing(&nodes),
+            };
+        let mut event = seat.release(self.id, control, time_us, cancelled)?;
         // Only a terminal logical key-up can commit a release action.
         // A second keyboard can deliver it ahead of the origin's removal.
         if let Event::Key {
@@ -444,7 +451,9 @@ mod tests {
     fn lid_close_keeps_queued_controls_ordered_and_reuses_the_device_on_resume() {
         let mut nodes = RefCell::new(Nodes::default());
         let mut seat = Seat::default();
-        nodes.get_mut().opened("event3".into(), 11, Ok(31));
+        let (socket, _peer) = UnixStream::pair().unwrap();
+        let fd = socket.as_raw_fd();
+        nodes.get_mut().opened("event3".into(), fd, Ok(31));
         let (mut pad, _) = nodes.get_mut().bind("event3").unwrap();
         nodes.get_mut().finish();
         let id = pad.id;
@@ -457,7 +466,7 @@ mod tests {
 
         // close_restricted ran in dispatch(), but a full turn of input from
         // a surviving keyboard precedes the synthetic releases.
-        nodes.get_mut().closed(11);
+        nodes.get_mut().closed(fd);
         for i in 0..super::super::BATCH {
             let down = i % 2 == 0;
             let event = seat.control(500, Control::Key(30), down, 12_000 + i as u64);
@@ -494,7 +503,7 @@ mod tests {
         assert!(events.is_empty());
 
         // No DeviceAdded, and the kernel can reuse an fd number.
-        nodes.get_mut().opened("event3".into(), 11, Ok(38));
+        nodes.get_mut().opened("event3".into(), fd, Ok(38));
         assert_eq!(
             pad.reconcile(nodes.get_mut(), "event3"),
             Some(Change::Resumed(Ok(38)))
@@ -529,34 +538,62 @@ mod tests {
     }
 
     #[test]
+    fn unplug_before_restricted_close_cancels_the_secondary_release() {
+        let mut nodes = RefCell::new(Nodes::default());
+        let mut seat = Seat::default();
+        let (socket, peer) = UnixStream::pair().unwrap();
+        nodes
+            .get_mut()
+            .opened("event1".into(), socket.as_raw_fd(), Ok(35));
+        let (mouse, _) = nodes.get_mut().bind("event1").unwrap();
+        assert!(matches!(
+            mouse.control(&nodes, &mut seat, RIGHT, true, 1_000),
+            Some(Event::Button { device, down: true, .. }) if device == mouse.id
+        ));
+        drop(peer);
+        assert!(matches!(
+            mouse.control(&nodes, &mut seat, RIGHT, false, 2_000),
+            Some(Event::Button { device, down: false, cancelled: true, .. }) if device == mouse.id
+        ));
+        seat.cancel(mouse.id, 3_000, &mut |_| panic!("duplicate release"));
+        assert!(!seat.busy());
+    }
+
+    #[test]
     fn only_a_release_delivered_before_device_loss_can_commit() {
         for delivered_before_close in [true, false] {
             let mut nodes = RefCell::new(Nodes::default());
             let mut seat = Seat::default();
-            nodes.get_mut().opened("event8".into(), 3, Ok(35));
+            let (first, _peer) = UnixStream::pair().unwrap();
+            let (second, _other_peer) = UnixStream::pair().unwrap();
+            let fd = first.as_raw_fd();
+            nodes.get_mut().opened("event8".into(), fd, Ok(35));
             let (pad, _) = nodes.get_mut().bind("event8").unwrap();
-            nodes.get_mut().opened("event9".into(), 4, Ok(38));
+            nodes
+                .get_mut()
+                .opened("event9".into(), second.as_raw_fd(), Ok(38));
             let (other, _) = nodes.get_mut().bind("event9").unwrap();
             pad.control(&nodes, &mut seat, LEFT, true, 1_000);
             other.control(&nodes, &mut seat, RIGHT, true, 1_100);
             if !delivered_before_close {
-                nodes.get_mut().closed(3);
+                nodes.get_mut().closed(fd);
             }
             let release = pad.control(&nodes, &mut seat, LEFT, false, 2_000);
             if delivered_before_close {
-                nodes.get_mut().closed(3);
+                nodes.get_mut().closed(fd);
             }
             assert!(
-                matches!(release, Some(Event::Button { down: false, cancelled, .. })
-                if cancelled != delivered_before_close)
+                matches!(release, Some(Event::Button { device, down: false, cancelled, .. })
+                if device == pad.id && cancelled != delivered_before_close)
             );
             assert!(matches!(
                 other.control(&nodes, &mut seat, RIGHT, false, 2_100),
                 Some(Event::Button {
+                    device,
                     down: false,
                     cancelled: false,
                     ..
-                })
+                }) if device == other.id
             ));
             let mut later = Vec::new();
             seat.cancel(pad.id, 3_000, &mut |event| later.push(event));
@@ -817,11 +854,13 @@ mod tests {
     fn suspend_and_reopen_in_one_queue_does_not_hide_the_lost_grab() {
         let mut nodes = RefCell::new(Nodes::default());
         let mut seat = Seat::default();
-        nodes.get_mut().opened("event1".into(), 8, Ok(40));
+        let (socket, _peer) = UnixStream::pair().unwrap();
+        let fd = socket.as_raw_fd();
+        nodes.get_mut().opened("event1".into(), fd, Ok(40));
         let (mut pad, _) = nodes.get_mut().bind("event1").unwrap();
         pad.control(&nodes, &mut seat, LEFT, true, 500);
-        nodes.get_mut().closed(8);
-        nodes.get_mut().opened("event1".into(), 8, Ok(40));
+        nodes.get_mut().closed(fd);
+        nodes.get_mut().opened("event1".into(), fd, Ok(40));
         assert!(matches!(
             pad.control(&nodes, &mut seat, LEFT, false, 0),
             Some(Event::Button {

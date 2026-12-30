@@ -146,15 +146,16 @@ impl State {
 
     pub(super) fn cancel_button(&mut self, code: u32, time: u32) {
         self.picker_release(code, true);
-        self.drag_release(code, true);
+        self.clear_resize_click();
+        self.drag_release(code, None);
         if self.transfer.presses.iter().any(|&(held, _)| held == code) {
             self.cancel_transfer(time);
             self.trigger = None;
         }
-        self.button(code, false, time);
+        self.button(0, code, false, time);
     }
 
-    pub(super) fn button(&mut self, code: u32, down: bool, time: u32) {
+    pub(super) fn button(&mut self, device: u64, code: u32, down: bool, time: u32) {
         if down && self.locked() {
             return;
         }
@@ -164,6 +165,7 @@ impl State {
             .iter()
             .position(|&(key, _)| key == code);
         if down {
+            let press = self.button_press(code, device, time);
             if held.is_some() {
                 return;
             }
@@ -171,7 +173,7 @@ impl State {
             if self.picker_press(code)
                 || self.navigation_press(code)
                 || self.layer_press(code)
-                || (self.pressed_layer().is_none() && self.workspace_press(code))
+                || (self.pressed_layer().is_none() && self.workspace_press(&press))
             {
                 return;
             }
@@ -180,7 +182,7 @@ impl State {
             .is_some_and(|control| control.release(code) == Click::Consume)
         {
             self.picker_release(code, false);
-            self.drag_release(code, false);
+            self.drag_release(code, Some(device));
             return;
         } else if held.is_none() {
             return;
@@ -514,6 +516,7 @@ impl State {
                 None => {}
             }
         }
+        self.click_motion(location.x, location.y);
         let before = self.pointer_corner();
         self.move_pointer(location, hit, time);
         self.corner_motion(before);

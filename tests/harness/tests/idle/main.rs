@@ -130,6 +130,7 @@ fn only_seat_activity_resumes() {
 
         server.call(|s| {
             s.workspace_input(Event::Button {
+                device: 2,
                 code: BTN_LEFT,
                 down: true,
                 time: 10,
@@ -140,6 +141,7 @@ fn only_seat_activity_resumes() {
         probe.expect(&mut app, &[Resumed(0), Idle(0)]);
         server.call(|s| {
             s.workspace_input(Event::Button {
+                device: 2,
                 code: BTN_LEFT,
                 down: false,
                 time: 11,

@@ -15,6 +15,7 @@ use std::num::{NonZeroU32, NonZeroUsize};
 pub use column::ColumnEdit;
 pub use plan::{Direction, Layer, Plan, Slot, Tab, Target};
 pub use resize::Resize;
+pub(crate) use resize::ResizePress;
 pub use solve::CoordinateOverflow;
 pub use split::SplitEdit;
 
@@ -201,6 +202,7 @@ impl Tile {
 #[derive(Debug)]
 struct Column {
     rows: Vec<WindowId>,
+    grouping: u64,
     preset: Preset,
     // One requested share. The other visible rows divide the remainder.
     height: Option<(WindowId, Ratio)>,
@@ -211,9 +213,10 @@ struct Column {
 }
 
 impl Column {
-    fn new(window: WindowId, preset: Preset) -> Self {
+    fn new(window: WindowId, preset: Preset, grouping: u64) -> Self {
         Self {
             rows: vec![window],
+            grouping,
             preset,
             height: None,
             selected: window,
@@ -232,6 +235,9 @@ struct Reveal {
 #[derive(Debug, Default)]
 struct Strip {
     columns: Vec<Column>,
+    // Independent of placement lifetimes: regrouping only retires edge
+    // requests for the columns whose membership changed.
+    next_grouping: u64,
     // The viewport can still be centered on A when a restored layout
     // keeps B as its visible keyboard owner. Open the next tile after B.
     focus: Option<WindowId>,
@@ -281,7 +287,13 @@ impl Strip {
             .insert_after
             .and_then(|focus| self.column(focus))
             .map_or(self.columns.len(), |i| i + 1);
-        self.columns.insert(index, Column::new(id, preset));
+        self.add_column(index, id, preset);
+    }
+
+    fn add_column(&mut self, index: usize, id: WindowId, preset: Preset) {
+        self.next_grouping += 1;
+        self.columns
+            .insert(index, Column::new(id, preset, self.next_grouping));
     }
 
     /// Prefer the same column, then the next visible column, then the previous.
@@ -340,6 +352,8 @@ impl Strip {
             self.columns.remove(index);
             return;
         }
+        self.next_grouping += 1;
+        column.grouping = self.next_grouping;
         if column.rows.len() == 1 {
             column.tabbed = false;
         }
@@ -364,8 +378,10 @@ impl Strip {
         self.detach(source, id);
         let index = self.column(target.window).unwrap();
         if split {
-            self.columns.insert(index + after, Column::new(id, preset));
+            self.add_column(index + after, id, preset);
         } else {
+            self.next_grouping += 1;
+            self.columns[index].grouping = self.next_grouping;
             let rows = &mut self.columns[index].rows;
             let index = rows.iter().position(|&w| w == target.window).unwrap();
             rows.insert(index + after, id);

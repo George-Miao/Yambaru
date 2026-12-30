@@ -343,13 +343,74 @@ fn latest_begin_survives_overlapping_devices_but_not_a_private_interval() {
 }
 
 #[test]
+fn shared_secondary_press_reports_overlap_and_only_the_last_physical_up() {
+    let right = Control::Button(0x111);
+    for (first_up, last_up) in [(1, 2), (2, 1)] {
+        let mut seat = Seat::default();
+        assert!(matches!(
+            seat.control(1, right, true, 1_000),
+            Some(Event::Button {
+                device: 1,
+                code: 0x111,
+                down: true,
+                ..
+            })
+        ));
+        assert!(seat.control(1, right, true, 2_000).is_none());
+        assert!(matches!(
+            seat.control(2, right, true, 3_000),
+            Some(Event::ButtonShared { code: 0x111 })
+        ));
+        assert_eq!(seat.count(true), 1);
+        assert!(seat.control(first_up, right, false, 4_000).is_none());
+        assert_eq!(seat.count(true), 1);
+        assert!(matches!(
+            seat.control(last_up, right, false, 5_000),
+            Some(Event::Button {
+                device, code: 0x111, down: false, time: 5, cancelled: false,
+            }) if device == last_up
+        ));
+        assert!(!seat.busy());
+    }
+}
+
+#[test]
+fn disconnect_after_button_handoff_cancels_from_the_remaining_mouse() {
+    let mut seat = Seat::default();
+    let right = Control::Button(0x111);
+    seat.control(1, right, true, 1_000);
+    seat.control(2, right, true, 2_000);
+    assert!(seat.control(1, right, false, 3_000).is_none());
+    seat.cancel(1, 4_000, &mut |_| {
+        panic!("former holder released the button")
+    });
+    let mut events = Vec::new();
+    seat.cancel(2, 5_000, &mut |event| events.push(event));
+    assert!(matches!(
+        events.as_slice(),
+        [Event::Button {
+            device: 2,
+            code: 0x111,
+            down: false,
+            time: 5,
+            cancelled: true,
+        }]
+    ));
+    assert!(seat.control(2, right, false, 6_000).is_none());
+    assert!(!seat.busy());
+}
+
+#[test]
 fn cancelling_a_shared_button_revokes_a_transfer_but_preserves_other_keys() {
     let mut seat = Seat::default();
     let key = Control::Key(42);
-    for control in [LEFT, key] {
-        assert!(seat.control(1, control, true, 5_000).is_some());
-        assert!(seat.control(2, control, true, 6_000).is_none());
-    }
+    assert!(seat.control(1, LEFT, true, 5_000).is_some());
+    assert!(seat.control(1, key, true, 5_000).is_some());
+    assert!(matches!(
+        seat.control(2, LEFT, true, 6_000),
+        Some(Event::ButtonShared { code: 0x110 })
+    ));
+    assert!(seat.control(2, key, true, 6_000).is_none());
     assert_eq!((seat.count(true), seat.count(false)), (1, 1));
     let mut events = Vec::new();
     seat.cancel(1, 7_000, &mut |event| events.push(event));
@@ -357,6 +418,7 @@ fn cancelling_a_shared_button_revokes_a_transfer_but_preserves_other_keys() {
         events.as_slice(),
         [
             Event::Button {
+                device: 1,
                 cancelled: true,
                 down: false,
                 ..

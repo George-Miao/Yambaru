@@ -74,6 +74,10 @@ impl Session {
 impl State {
     pub(in crate::session) const KEY_F12: u32 = 88;
 
+    pub(in crate::session) fn shortcuts_inhibited(&self) -> bool {
+        self.keys.inhibition.active()
+    }
+
     pub(in crate::session) fn init_keyboard(&mut self) {
         let keyboard = self.keyboard.clone();
         self.keys.policy = keyboard.with_xkb_state(self, |ctx| Policy::new(&ctx));
@@ -98,7 +102,7 @@ impl State {
     pub(in crate::session) fn desktop_keys_open(&self) -> bool {
         !self.keys.policy.pending()
             && matches!(
-                self.keyboard_gate(self.keys.inhibition.active()),
+                self.keyboard_gate(self.shortcuts_inhibited()),
                 Gate::Open(Scope::Desktop)
             )
     }
@@ -132,7 +136,7 @@ impl State {
     }
 
     pub(super) fn prepare_keys(&mut self) -> Gate {
-        let gate = self.keyboard_gate(self.keys.inhibition.active());
+        let gate = self.keyboard_gate(self.shortcuts_inhibited());
         if !matches!(gate, Gate::Open(_)) {
             self.suppress_shortcuts();
         } else {
@@ -168,7 +172,7 @@ impl State {
     }
 
     pub(in crate::session) fn tick_keyboard(&mut self, now: Instant) {
-        let gate = self.keyboard_gate(self.keys.inhibition.active());
+        let gate = self.keyboard_gate(self.shortcuts_inhibited());
         if let Some(action) = self.keys.policy.tick(gate, now) {
             self.shortcut(action, None);
             self.sync_keyboard();
@@ -178,6 +182,9 @@ impl State {
     // Host enter may seed keys while unfocused. Its map, held set and
     // modifier masks are authoritative, not subject to native shortcuts.
     pub(in crate::session) fn key(&mut self, code: u32, down: bool, time: u32) {
+        if down {
+            self.clear_resize_click();
+        }
         if code == Self::KEY_F12 {
             if down && !self.binding_down {
                 (self.binding)();
@@ -192,6 +199,7 @@ impl State {
         self.cancel_corner();
         self.cancel_dialog();
         self.cancel_pick();
+        self.clear_resize_click();
         self.keys.inhibition = Inhibition::None;
         self.keys.requests.clear();
         self.keys.releases.clear();
@@ -229,6 +237,9 @@ impl State {
             || !self.keys.policy.accepts(device, code, down)
         {
             return;
+        }
+        if down {
+            self.clear_resize_click();
         }
         let gate = if self.locked() {
             // Publication and input can interleave within a native batch.

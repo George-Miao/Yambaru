@@ -109,12 +109,16 @@ fn lock_aborts_pointer_capture_and_orphan_input_cannot_reacquire_it() {
         let owner = state.pointer.current_focus().unwrap();
         assert_eq!(state.keyboard.current_focus().as_ref(), Some(&owner));
         state.native_event(Event::Button {
+            device: 2,
             code: 0x110,
             down: true,
             time: 1,
             cancelled: false,
         });
         assert!(state.grabbed());
+        let shared = Event::ButtonShared { code: 0x110 };
+        assert!(!super::activity(&shared));
+        state.native_event(shared);
         assert_eq!(state.implicit_surface(), Some(owner));
         assert!(state.control().unwrap().grab().is_some());
         assert!(state.trigger.is_some());
@@ -124,6 +128,7 @@ fn lock_aborts_pointer_capture_and_orphan_input_cannot_reacquire_it() {
         assert!(state.pointer.current_focus().is_none());
         assert!(state.trigger.is_none());
         state.native_event(Event::Button {
+            device: 2,
             code: 0x110,
             down: false,
             time: 2,

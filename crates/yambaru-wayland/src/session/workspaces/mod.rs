@@ -23,6 +23,7 @@ use self::client::Client;
 pub use self::corners::OverviewCorners;
 pub use self::feedback::{Announcement, Feedback};
 pub(super) use self::hud::Hud;
+pub(super) use self::interaction::ButtonPress;
 pub use self::motion::SceneProfile;
 pub(super) use self::motion::Visual;
 use self::paint::Targets;

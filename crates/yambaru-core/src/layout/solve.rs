@@ -454,15 +454,22 @@ pub(crate) struct Projection {
 }
 
 impl Layout {
-    /// Project one logical output. No anchor or pan is consumed on failure.
-    /// Use `Scale::pixels` on the resulting rectangles and clips per output.
-    pub fn solve(&mut self, output: Rect) -> Result<Plan, CoordinateOverflow> {
-        let projection = self.project(
+    pub(super) fn current_projection(
+        &self,
+        output: Rect,
+    ) -> Result<Projection, CoordinateOverflow> {
+        self.project(
             output,
             None,
             |_, p| p.visible.then_some(p.limits),
             |id| self.tiles[&id].mapped,
-        )?;
+        )
+    }
+
+    /// Project one logical output. No anchor or pan is consumed on failure.
+    /// Use `Scale::pixels` on the resulting rectangles and clips per output.
+    pub fn solve(&mut self, output: Rect) -> Result<Plan, CoordinateOverflow> {
+        let projection = self.current_projection(output)?;
         if let Some(anchor) = projection.anchor {
             self.strip.anchor = Some(anchor);
             self.strip.offset = projection.offset;

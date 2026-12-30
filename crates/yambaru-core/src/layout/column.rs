@@ -44,6 +44,10 @@ impl Ratio {
 }
 
 impl Column {
+    fn reset_height(&mut self) -> bool {
+        !self.tabbed && self.height.take().is_some()
+    }
+
     fn active(&self, mut live: impl FnMut(WindowId) -> bool) -> Option<WindowId> {
         if live(self.selected) {
             Some(self.selected)
@@ -54,6 +58,10 @@ impl Column {
 }
 
 impl Layout {
+    pub(crate) fn grouping(&self, window: WindowId) -> Option<u64> {
+        Some(self.strip.columns[self.tile_column(window)?].grouping)
+    }
+
     fn tile_column(&self, window: WindowId) -> Option<usize> {
         if !self.mode.is_strip() || self.layer(window) != Some(Layer::Tile) {
             return None;
@@ -102,9 +110,95 @@ impl Layout {
     pub(super) fn fit_column(&mut self, index: usize, window: WindowId) {
         let column = &mut self.strip.columns[index];
         column.preset.fit = !column.preset.fit;
+        self.remember_fit(index, window);
+    }
+
+    fn remember_fit(&mut self, index: usize, window: WindowId) {
+        let column = &self.strip.columns[index];
         if column.rows.len() == 1 {
             self.tiles.get_mut(&window).unwrap().presets[self.mode.strip_index()] = column.preset;
         }
+    }
+
+    // A pointed tile is not a request for keyboard focus. Reject the edit
+    // if even a corrected viewport would hide the current owner's content.
+    pub(crate) fn activate_edge(
+        &mut self,
+        window: WindowId,
+        edge: Direction,
+        output: Rect,
+        guard: Option<(WindowId, impl Fn(Rect, Rect) -> bool)>,
+    ) -> bool {
+        let Some(index) = self.tile_column(window) else {
+            return false;
+        };
+        let column = &mut self.strip.columns[index];
+        let old_height = column.height;
+        let old_fit = column.preset.fit;
+        let fit = matches!(
+            self.mode.direction(edge),
+            Direction::Left | Direction::Right
+        );
+        if fit {
+            column.preset.fit = !old_fit;
+        } else if !column.reset_height() {
+            return false;
+        }
+        if let Some((owner, visible)) = guard
+            && self.tile_column(owner).is_some()
+            && !self.keep_visible(output, owner, visible)
+        {
+            let column = &mut self.strip.columns[index];
+            column.preset.fit = old_fit;
+            column.height = old_height;
+            return false;
+        }
+        if fit {
+            self.remember_fit(index, window);
+        }
+        true
+    }
+
+    fn keep_visible(
+        &mut self,
+        output: Rect,
+        owner: WindowId,
+        visible: impl Fn(Rect, Rect) -> bool,
+    ) -> bool {
+        let project = |layout: &Layout| {
+            let p = layout.current_projection(output).ok()?;
+            let slot = p.plan.slots.into_iter().find(|s| s.window == owner)?;
+            Some((
+                p.view?,
+                slot.rect,
+                slot.clip.is_some_and(|clip| visible(slot.rect, clip)),
+            ))
+        };
+        let Some((view, rect, shown)) = project(self) else {
+            return false;
+        };
+        if shown {
+            return true;
+        }
+        // Preserve a deliberate pan when any pixels remain. Otherwise show
+        // the row again, centering it if it cannot fit in the viewport.
+        let view = self.mode.rect(view);
+        let rect = self.mode.rect(rect);
+        let slack = i64::from(view.size.width()) - i64::from(rect.size.width());
+        let x = if slack < 0 {
+            slack.div_euclid(2)
+        } else {
+            (i64::from(rect.origin.x) - i64::from(view.origin.x)).clamp(0, slack)
+        };
+        let anchor = self.strip.anchor.replace((owner, x));
+        let pan = self.strip.pan.replace(0);
+        if project(self).is_some_and(|(_, _, shown)| shown) {
+            return true;
+        }
+        // Bars across the other axis cannot be fixed by panning.
+        self.strip.anchor = anchor;
+        self.strip.pan = pan;
+        false
     }
 
     pub(crate) fn edit_column(
@@ -259,7 +353,7 @@ impl Layout {
                 self.strip.columns[index].height = Some((window, ratio));
             }
             ColumnEdit::ResetHeight => {
-                if column.tabbed || self.strip.columns[index].height.take().is_none() {
+                if !self.strip.columns[index].reset_height() {
                     return false;
                 }
             }

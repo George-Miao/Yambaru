@@ -140,7 +140,8 @@ pub struct Tile {
     pub(super) slot: Slot,
     pub(super) pinned: bool,
     pub(super) scratchpad: bool,
-    fit: Fit,
+    pub(super) fit: Fit,
+    pub(super) canonical_clip: Option<Rect>,
     source: Source,
 }
 
@@ -196,6 +197,7 @@ impl Tile {
                 clip: Some(clip),
             },
             fit,
+            canonical_clip: (slot == view.slot).then_some(view.clip),
             source,
         };
         (view.content == Content::Mapped && tile.current(scene)).then_some(tile)

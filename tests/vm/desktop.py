@@ -514,7 +514,25 @@ def window_frame(pair, maximized, fullscreen, client="B"):
     return window_frames(pair, maximized, fullscreen, client)[client]
 
 
-def column_roundtrip(pair, keyboard, head, epoch, owner):
+def move_pointer(mouse, state, dx, dy):
+    mouse.write(e.EV_REL, e.REL_X, dx)
+    mouse.write(e.EV_REL, e.REL_Y, dy)
+    mouse.syn()
+    return seat(lambda s: s["motions"] > state["motions"])
+
+
+def aim_pointer(mouse, target, tolerance=2):
+    # Correct for libinput acceleration using the observed logical position.
+    state = seat()
+    for _ in range(32):
+        dx, dy = (round(a - b) for a, b in zip(target, state["pointer"]))
+        if max(abs(dx), abs(dy)) <= tolerance:
+            return
+        state = move_pointer(mouse, state, round(dx / 3), round(dy / 3))
+    raise AssertionError(state)
+
+
+def column_roundtrip(pair, keyboard, mouse, head, epoch, owner):
     _, _, spaces, _ = inventory(head)
     home, = [w for w in spaces if w["placements"]]
     peer, = [p["window"] for p in home["placements"] if p["window"] != owner]
@@ -523,14 +541,49 @@ def column_roundtrip(pair, keyboard, head, epoch, owner):
     row, tall, short = height // 2, height * 2 // 3, height // 3
     cycle_height = (e.KEY_LEFTSHIFT, e.KEY_R)
 
-    def step(codes, tile_width, height_a, height_b, *, width_b=None, layout="scroll", focused="B"):
+    def double_click(side):
+        # Start inside B, then steer by its own surface coordinates. Fitting
+        # the column can move its origin even when the mouse hasn't moved.
+        aim_pointer(mouse, (half, height - tall // 2), tolerance=48)
+        pair.sync()
+        axis, coord = {"left": (e.REL_X, "x"), "top": (e.REL_Y, "y")}[side]
+        delta = -4
+        for _ in range(32):
+            mouse.write(e.EV_REL, axis, delta)
+            mouse.syn()
+            distance = pair.wait("motion", client="B")[coord]
+            if 0 <= distance <= 10:
+                break
+            delta = round((6 - distance) / 3)
+        else:
+            raise AssertionError((side, distance))
+
+        key(keyboard, e.KEY_LEFTMETA, True)
+        try:
+            pair.wait("key", client="B", key=e.KEY_LEFTMETA, pressed=True)
+            # Fence each physical edge, including libinput's debounced up,
+            # before the next press or releasing Super on the other device.
+            for _ in range(2):
+                key(mouse, e.BTN_RIGHT, True)
+                seat(lambda s: s["buttons_down"] == 1)
+                key(mouse, e.BTN_RIGHT, False)
+                seat(lambda s: not s["buttons_down"])
+        finally:
+            key(keyboard, e.KEY_LEFTMETA, False)
+
+    def step(action, tile_width, height_a, height_b, *, width_b=None, layout="scroll", focused="B"):
         nonlocal head
         pair.events.clear()
-        chord(keyboard, *codes)
+        if isinstance(action, tuple):
+            chord(keyboard, *action)
+            shortcut = action[-1]
+        else:
+            double_click(action)
+            shortcut = None
         widths = {"A": tile_width, "B": tile_width if width_b is None else width_b}
         heights = {"A": height_a, "B": height_b}
         visible = [client for client, size in heights.items() if size is not None]
-        switching = codes[-1] in (e.KEY_LEFT, e.KEY_RIGHT, e.KEY_UP, e.KEY_DOWN)
+        switching = shortcut in (e.KEY_LEFT, e.KEY_RIGHT, e.KEY_UP, e.KEY_DOWN)
         if switching and len(visible) == 2:
             # Moving focus between visible tiles need not resize either app.
             # Request a callback on A only after the new owner gets focus.
@@ -562,13 +615,14 @@ def column_roundtrip(pair, keyboard, head, epoch, owner):
         pair.sync()
         for client, commit in window_frames(pair, False, False, *visible, closing=True).items():
             size = (widths[client], heights[client])
-            assert (commit["width"], commit["height"]) == size, (codes, commit)
+            assert (commit["width"], commit["height"]) == size, (action, commit)
         if switching:
             pair.one("keyboard_enter", focused)
             pair.one("keyboard_leave", "B" if focused == "A" else "A")
         else:
             assert not pair.all("keyboard_leave")
-        assert not any(ev["key"] == codes[-1] for ev in pair.all("key"))
+        assert not pair.all("button")
+        assert not any(ev["key"] == shortcut for ev in pair.all("key"))
         assert all(ev["client"] == focused for ev in pair.all("key") if ev["key"] == e.KEY_A)
         assert all(ev["client"] in visible for ev in pair.all("frame"))
         assert not any(ev["maximized"] or ev["fullscreen"] for ev in pair.all("commit"))
@@ -619,6 +673,14 @@ def column_roundtrip(pair, keyboard, head, epoch, owner):
     step(cycle_height, wide, height - row, row)
     step(cycle_height, wide, height - tall, tall)
     step((e.KEY_LEFTCTRL, e.KEY_R), wide, row, row)
+
+    step(cycle_height, wide, height - tall, tall)
+    step("left", width, height - tall, tall)
+    step("left", wide, height - tall, tall)
+    step("top", wide, row, row)
+    print(f"desktop: Super+secondary double-click width {wide}->{width}->{wide}, "
+          f"rows {height - tall}/{tall}->{row}/{row}")
+
     step((e.KEY_R,), width // 3, row, row)
     step((e.KEY_R,), half, row, row)
     step((e.KEY_RIGHTBRACE,), half, height, height)
@@ -655,10 +717,10 @@ def cycle_monocle(pair, keyboard, head, epoch, owner, peer):
     return head
 
 
-def window_states(pair, keyboard, epoch, owner):
+def window_states(pair, keyboard, mouse, epoch, owner):
     pair.send("commits")
     pair.wait("synced")
-    head = column_roundtrip(pair, keyboard, idle_head(None, focused=True), epoch, owner)
+    head = column_roundtrip(pair, keyboard, mouse, idle_head(None, focused=True), epoch, owner)
     previous = None
     toggle_float = (e.KEY_LEFTSHIFT, e.KEY_SPACE)
     simulate = (e.KEY_LEFTSHIFT, e.KEY_F)
@@ -1038,27 +1100,11 @@ def overview_corner(pair, keyboard, mouse, head):
         pair.wait("frame", client="A", id=0)
         return idle_head(None, focused=True)
 
-    def move(state, dx, dy):
-        mouse.write(e.EV_REL, e.REL_X, dx)
-        mouse.write(e.EV_REL, e.REL_Y, dy)
-        mouse.syn()
-        return seat(lambda s: s["motions"] > state["motions"])
-
-    def restore_pointer():
-        # Correct for libinput acceleration using the observed logical position.
-        state = seat()
-        for _ in range(32):
-            dx, dy = (round(a - b) for a, b in zip(origin, state["pointer"]))
-            if max(abs(dx), abs(dy)) <= 2:
-                return
-            state = move(state, round(dx / 3), round(dy / 3))
-        raise AssertionError(state)
-
     def enter():
         before = seat()
         assert max(before["pointer"]) >= 3
         start = monotonic()
-        edge = move(before, -4000, -4000)
+        edge = move_pointer(mouse, before, -4000, -4000)
         assert edge["pointer"] == [0, 0], edge
         return start
 
@@ -1089,10 +1135,10 @@ def overview_corner(pair, keyboard, mouse, head):
         key(keyboard, e.KEY_ESC, False)
         assert restored["workspace"] == head["workspace"] and held["focus"] == owner
         released = seat(lambda s: not s["keys_down"])
-        move(released, -24, -24)
+        move_pointer(mouse, released, -24, -24)
         stays_idle()
 
-        inside = move(seat(), 24, 24)
+        inside = move_pointer(mouse, seat(), 24, 24)
         assert min(inside["pointer"]) >= 3, inside
         chord(keyboard, e.KEY_F)
         game = window_frame(pair, False, True, "A")
@@ -1105,7 +1151,7 @@ def overview_corner(pair, keyboard, mouse, head):
         head = focus(e.KEY_RIGHT, "B")
     finally:
         reload_profile("")
-        restore_pointer()
+        aim_pointer(mouse, origin)
     print("desktop: overview corner opened once and stayed off in fullscreen")
     return head
 
@@ -1282,7 +1328,7 @@ def shortcuts(keyboard, mouse, frame):
             key(keyboard, e.KEY_F12, down)
             pair.wait("key", client="B", key=e.KEY_F12, pressed=down)
         epoch, owner = workspace_moves(pair, keyboard, head)
-        head = window_states(pair, keyboard, epoch, owner)
+        head = window_states(pair, keyboard, mouse, epoch, owner)
         head = sticky_roundtrip(pair, keyboard, head, epoch, owner)
         head = switch_windows(pair, keyboard, head)
         head = shortcut_help(pair, keyboard, head)

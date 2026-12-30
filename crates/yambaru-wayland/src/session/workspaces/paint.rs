@@ -971,6 +971,8 @@ impl State {
             && let Some(shown) = lab.displayed.get_mut(output)
         {
             lab.input.retire_touch(id);
+            lab.interaction.retire_click(*output);
+            shown.targets.head = None;
             shown.targets.invalidate_overview();
             if let Some(mut mark) = rejected.or(shown.targets.dialog) {
                 mark.painted = false;
@@ -1026,16 +1028,18 @@ impl State {
             });
         // Keep these layers in the pending queue through admission. An
         // unmap before the fence retires must still withdraw the image.
-        if let Some(cards) = &mut plan.targets.overview {
-            if queued.withdrawn {
-                // KMS already accepted the unpruned pixels. A disappearing
-                // overlay must not make the tile behind it interactive.
+        if queued.withdrawn {
+            // KMS already accepted the unpruned pixels. A disappearing
+            // overlay must not make the tile behind it interactive.
+            lab.interaction.retire_click(output);
+            plan.targets.head = None;
+            if plan.targets.overview.is_some() {
                 lab.input.retire_touch(id);
                 plan.targets.invalidate_overview();
-                self.dirty = true;
-            } else {
-                cards.present(&mut plan.pass, &mut queued.layers);
             }
+            self.dirty = true;
+        } else if let Some(cards) = &mut plan.targets.overview {
+            cards.present(&mut plan.pass, &mut queued.layers);
         }
         lab.resolve(*plan, true);
         // A queued frame can change the visible axis even after policy
@@ -1103,6 +1107,7 @@ impl State {
         }
         self.sync_seat();
         self.confirm_methods(id, methods, time);
+        self.confirm_click(output);
         // Hover uses the presented layers. A window can move under a
         // stationary pointer, or the prompt can be dismissed mid-flight.
         if (picker.is_some() || self.picking()) && picker != self.picker_mark(id) {

@@ -11,9 +11,9 @@ use std::fmt;
 pub use focus::{Neighbor, Reveal, ScratchChange, valid_scratchpad_name};
 pub use recent::{Choice, Visit, WindowScope};
 
-use crate::control::{Change, ColorKey, Content, Control, GrabId, Target, View};
+use crate::control::{Change, ColorKey, Content, Control, GrabId, Lifetime, Target, View};
 use crate::geometry::{Rect, Scale};
-use crate::layout::{CoordinateOverflow, Layout, Limits, Plan};
+use crate::layout::{CoordinateOverflow, Direction, Layout, Limits, Mode, Plan};
 use crate::presented::Fit;
 use crate::{Desktop, Error, OutputId, Placement, WindowId, WorkspaceId};
 
@@ -57,6 +57,18 @@ impl std::error::Error for SolveError {
 struct WorkspaceLayout {
     layout: Layout,
     last_join: u64,
+    edges: Vec<EdgeRequest>,
+}
+
+// A release and a client commit may arrive in the same dispatch. Resolve
+// the edit once against the limits and geometry about to be published.
+#[derive(Debug)]
+struct EdgeRequest {
+    source: Lifetime,
+    mode: Mode,
+    grouping: u64,
+    side: Direction,
+    keyboard: Option<Lifetime>,
 }
 
 #[derive(Debug)]
@@ -117,6 +129,34 @@ impl Scene {
         let state = self.layouts.entry(workspace).or_default();
         state.sync_members(&self.desktop, workspace);
         Some(&mut state.layout)
+    }
+
+    pub(crate) fn request_edge(
+        &mut self,
+        target: Target,
+        side: Direction,
+        grouping: u64,
+        keyboard: Option<Target>,
+    ) -> bool {
+        let Some(source) = self.control.lifetime(target) else {
+            return false;
+        };
+        let workspace = target.placement.workspace;
+        let keyboard = keyboard
+            .filter(|t| t.placement.workspace == workspace && t.output == target.output)
+            .and_then(|t| self.control.lifetime(t));
+        let state = self
+            .layouts
+            .get_mut(&workspace)
+            .expect("validated edge workspace");
+        state.edges.push(EdgeRequest {
+            source,
+            mode: state.layout.mode(),
+            grouping,
+            side,
+            keyboard,
+        });
+        true
     }
 
     /// Remember local focus and reveal the placement in the current layout.
@@ -203,6 +243,7 @@ impl Scene {
         for workspace in desktop.workspaces() {
             let state = self.layouts.entry(workspace).or_default();
             state.sync_members(desktop, workspace);
+            let edges = state.edges.drain(..);
             let layout = &mut state.layout;
             let Some(first) = desktop.eligible(workspace).next() else {
                 continue;
@@ -220,6 +261,24 @@ impl Scene {
             for window in desktop.eligible(workspace) {
                 let state = clients.entry(window).or_insert_with(|| client(window));
                 layout.set_client(window, state.limits, state.geometry.is_some());
+            }
+            for edge in edges {
+                let window = edge.source.target().placement.window;
+                if edge.mode != layout.mode()
+                    || layout.grouping(window) != Some(edge.grouping)
+                    || !edge.source.current(desktop)
+                    || clients[&window].geometry.is_none()
+                {
+                    continue;
+                }
+                let guard = edge.keyboard.filter(|k| k.current(desktop)).and_then(|k| {
+                    let owner = k.target().placement.window;
+                    let geometry = clients[&owner].geometry?;
+                    Some((owner, move |rect, clip| {
+                        Fit::new(geometry, rect, clip).is_some()
+                    }))
+                });
+                layout.activate_edge(window, edge.side, head.area, guard);
             }
             let plan = layout.solve(head.area).map_err(|source| {
                 self.order.clear();

@@ -3,19 +3,21 @@
 //! `finish`. On Escape or capture loss simply drop the drag. Never apply a
 //! preview to canonical layout or grant input from its passive views.
 
+mod edge;
 mod evidence;
 mod landing;
 mod scroll;
 
 use std::time::Duration;
 
+pub use edge::ResizeEdge;
 pub use evidence::{Head, Hit, Indicator, Sample, Tile};
 use landing::Landing;
 use scroll::Scroll;
 
 use crate::control::{Grab, GrabId};
 use crate::geometry::{Point, Rect};
-use crate::layout::{Layer, Mode, Resize};
+use crate::layout::{Layer, Mode, ResizePress};
 use crate::scene::Scene;
 use crate::{OutputId, Placement, WorkspaceId};
 
@@ -83,7 +85,7 @@ pub struct Drag {
     source: Option<Tile>,
     home: Option<WorkspaceId>,
     press: (f64, f64),
-    resize: Option<Resize>,
+    resize: Option<ResizePress>,
     scroll: Scroll,
     hover: Option<Head>,
     landing: Option<Landing>,
@@ -127,7 +129,15 @@ impl Drag {
             return None;
         }
         let resize = if kind == Kind::Resize {
-            Some(layout.begin_resize(origin.head.area, source?.slot, point)?)
+            let tile = source?;
+            let press = layout.resize_press(origin.head.area, tile.slot, point)?;
+            if matches!(press, ResizePress::Fixed { .. })
+                && (tile.canonical_clip != Some(press.clip())
+                    || tile.nearest(sample.x, sample.y).is_none())
+            {
+                return None;
+            }
+            Some(press)
         } else {
             None
         };
@@ -151,12 +161,22 @@ impl Drag {
     /// Revalidate on scene reconciliation even if the pointer is stationary.
     pub fn current(&self, scene: &Scene) -> bool {
         self.live(scene)
-            && self.resize.is_none_or(|drag| {
-                self.origin.active.mode != Mode::Split
-                    || scene
-                        .layout(self.origin.active.id)
-                        .is_some_and(|layout| layout.still_pressed(drag))
+            && self.resize.is_none_or(|press| {
+                (self.origin.active.mode != Mode::Split
+                    && matches!(press, ResizePress::Adjustable(_)))
+                    || self.press_current(scene, press)
             })
+    }
+
+    fn press_current(&self, scene: &Scene, press: ResizePress) -> bool {
+        let point = Point {
+            x: self.press.0.floor() as i32,
+            y: self.press.1.floor() as i32,
+        };
+        scene
+            .layout(self.origin.active.id)
+            .and_then(|layout| layout.resize_press(self.origin.head.area, self.source?.slot, point))
+            == Some(press)
     }
 
     // Resize motion and release validate the press while computing their
@@ -240,7 +260,9 @@ impl Drag {
                 preview.valid = preview.pan.is_some();
             }
             Kind::Resize => {
-                let resize = self.resize?;
+                let Some(resize) = self.resize?.grip() else {
+                    return Some(preview);
+                };
                 let layout = scene.layout(self.origin.active.id)?;
                 let (ghost, guides) = layout.resize_feedback(resize, point)?;
                 preview.guides = guides;
@@ -287,8 +309,9 @@ impl Drag {
             Kind::Resize => {
                 let source = self.source?;
                 let placement = source.target.placement;
+                let resize = self.resize?.grip()?;
                 let layout = scene.layout_mut(placement.workspace)?;
-                if !layout.resize(self.resize?, point) {
+                if !layout.resize(resize, point) {
                     return None;
                 }
                 if source.scratchpad {

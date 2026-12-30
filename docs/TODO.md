@@ -4,7 +4,7 @@ Use the [delivery map](#delivery-map) to find a stage. Each checklist has expand
 
 See [AGENTS.md](../AGENTS.md) for ownership and review, and the README for the [target demo](../README.md#target-demo), [runtime contracts](../README.md#architecture) and [test fixtures](../README.md#test-pipeline).
 
-**Active: double-click resize edges (S08.3).** Use the existing compositor resize chord to restore row sizes and toggle full-width columns without taking double-clicks from applications. Check the transposed behavior in vertical strips. Physical qualification and Gate B remain open.
+**Active: capture privacy during transitions (S08.3).** Keep protected content out of blur, animated frames, readbacks and PNG delivery as a window changes its application ID. Physical qualification and Gate B remain open.
 
 ## Delivery map
 
@@ -507,6 +507,8 @@ The picker waits for its prompt to appear and keeps input away from apps until t
 **S08.3** [Native touchscreen mapping](../README.md#touchscreen-mapping) follows the selected connector's scale and rotation. Real Wayland clients checked independent contacts across windows, layer menus, a modal popup, late and released bindings, rejected flips and cancellation on lock or output loss. In `yambaru-devices-vm`, two simultaneous contacts crossed without pointer events. A missing mapping muted new touches. Disconnect and kernel resets on single-touch and protocol A devices cancelled instead of completing taps. `yambaru-session-vm` checked path, name and hardware assignment precedence from login through reload. These are virtual devices, not a physical panel test.
 
 **S08.3** [Touchscreen overview controls](../README.md#workspace-lab-controls) browse with two fingers, activate a tapped card on lift and reorder tiles within one card. Headless clients checked both directions, cancellation, overlapping panels and isolation from applications. Vulkan checks rejected taps after readback loss and drops through overlapping windows. They covered unmapping both before and after submission, plus inactive splits with unchanged pixels. In `yambaru-navigation-vm`, an emulated two-slot panel browsed to the second workspace and confirmed on a fresh tap. The device and desktop guests passed.
+
+**S08.3** [Resize-edge double clicks](../README.md#workspace-lab-controls) fit and restore a column or reset row heights, with the axes reversed in a vertical strip. Real clients checked clipped edges, popups, interrupted pairs, device changes, a wrapping clock and application-owned clicks. Layout checks kept the keyboard owner visible through panning, letterboxing and late size constraints. A failed Vulkan frame broke the click pair. In `yambaru-desktop-vm` the width went from 853 to 1280 and back. Rows of 240 and 480 became two rows of 360. One run timed out waiting for the earlier named scratchpad launch. The unchanged guest passed on replay, as did the device and navigation guests.
 
 ## S09
 

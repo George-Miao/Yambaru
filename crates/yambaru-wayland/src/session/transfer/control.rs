@@ -8,6 +8,7 @@ use yambaru_core::control::{Click, Grab, GrabId, Role, Target, Transfer};
 
 use super::{Action, Capture, State};
 use crate::session::scene::Layer;
+use crate::session::workspaces::ButtonPress;
 
 impl State {
     pub(in super::super) fn take_control(&mut self, target: Target) -> Transfer {
@@ -34,7 +35,8 @@ impl State {
 
     // This runs before issuing a serial or touching the seat's pressed set.
     // Always test the physical hit, even while a grab redirects motion.
-    pub(in super::super) fn workspace_press(&mut self, code: u32) -> bool {
+    pub(in super::super) fn workspace_press(&mut self, press: &ButtonPress) -> bool {
+        let code = press.code;
         let Some(control) = self.control() else {
             return false;
         };
@@ -53,7 +55,7 @@ impl State {
             self.trigger = None;
             return true;
         }
-        if self.drag_press(code) {
+        if self.drag_press(press) {
             return true;
         }
         let target = self

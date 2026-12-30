@@ -14,12 +14,21 @@ pub enum Event {
         time_us: u64,
     },
 
-    /// On cancellation, abort any transfer before balancing the button.
+    /// The physical connection producing this logical edge. The last
+    /// holder may differ from the first. On cancellation, abort any
+    /// transfer before balancing the button.
     Button {
+        device: u64,
         code: u32,
         down: bool,
         time: u32,
         cancelled: bool,
+    },
+
+    /// Another connection pressed an already held button. Disqualify
+    /// single-device clicks without changing the logical grab.
+    ButtonShared {
+        code: u32,
     },
 
     /// First down and last up share the original connection even when
@@ -414,7 +423,11 @@ impl Seat {
                 Claim::Duplicate
             },
         });
-        first.then(|| self.edge(device, control, true, time_us, false))
+        match (first, control) {
+            (true, _) => Some(self.edge(device, control, true, time_us, false)),
+            (false, Control::Button(code)) => Some(Event::ButtonShared { code }),
+            (false, Control::Key(_)) => None,
+        }
     }
 
     pub fn release(
@@ -506,6 +519,7 @@ impl Seat {
                     }
                 }
                 Event::Button {
+                    device,
                     code,
                     down,
                     time,

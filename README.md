@@ -1305,7 +1305,11 @@ attention status. Only the controlling view of a window accepts input.
 - **Shift + Super + primary drag** shares a window without changing its
   home. Drop it on a tag the destination workspace subscribes to.
 - **Super + secondary drag** resizes from the nearest adjustable edge or
-  divider.
+  divider. To resize a column, hold **Super** and double-click the secondary
+  button within 12 logical pixels of a tile edge. The left or right edge
+  toggles full width and restores the previous width. The top or bottom edge
+  restores automatic row heights. In a vertical strip, swap those axes.
+  Without **Super**, the application still receives both clicks.
 - **Super + middle drag** pans along the strip. When moving a tile, hold
   it near the leading or trailing edge to scroll the destination.
 

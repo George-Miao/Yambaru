@@ -9,6 +9,9 @@ use yambaru_core::presented::{Fit, Surface};
 use yambaru_core::scene::{Client, Output, Scene, ScratchChange};
 use yambaru_core::{OutputId, Placement, SavedOutput, Subscription, WindowId, WorkspaceId};
 
+#[path = "drag/edge.rs"]
+mod edge;
+
 fn rect(x: i32, y: i32, w: u32, h: u32) -> Rect {
     Rect {
         origin: Point { x, y },

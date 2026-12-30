@@ -264,6 +264,7 @@ fn unplug_cancels_grabs_and_replug_retires_callbacks_on_the_new_flip() {
         time_us: 5000,
     });
     f.session.state.native_event(Event::Button {
+        device: 1,
         code: 0x110,
         down: true,
         time: 6,

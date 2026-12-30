@@ -31,7 +31,7 @@ impl Native {
 pub(super) fn activity(event: &Event) -> bool {
     match event {
         Event::Key { cancelled, .. } | Event::Button { cancelled, .. } => !cancelled,
-        Event::DeviceLost { .. } | Event::KeyRevoked { .. } => false,
+        Event::DeviceLost { .. } | Event::KeyRevoked { .. } | Event::ButtonShared { .. } => false,
         Event::Touch { phase, .. } => !matches!(phase, Touch::Frame | Touch::Cancel),
         Event::Motion { delta, raw, .. } => *delta != (0., 0.) || *raw != (0., 0.),
         Event::Axis { frame, .. } => {
@@ -97,6 +97,7 @@ impl State {
                 | Event::KeyRevoked { .. }
         ) {
             self.cancel_corner();
+            self.clear_resize_click();
         }
         match event {
             Event::Motion {
@@ -111,8 +112,13 @@ impl State {
                 ..
             } => self.cancel_button(code, time),
             Event::Button {
-                code, down, time, ..
-            } => self.button(code, down, time),
+                device,
+                code,
+                down,
+                time,
+                ..
+            } => self.button(device, code, down, time),
+            Event::ButtonShared { .. } => self.clear_resize_click(),
             Event::Key {
                 device,
                 code,

@@ -60,6 +60,35 @@ pub struct Resize {
     grip: Grip,
 }
 
+/// A fixed-size row still has clickable edges. It cannot supply a drag
+/// grip, but another member of its column may respond to a fit toggle.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ResizePress {
+    Adjustable(Resize),
+    Fixed {
+        clip: Rect,
+        bounds: Rect,
+        limits: Limits,
+        minimum: u32,
+    },
+}
+
+impl ResizePress {
+    pub(crate) fn grip(self) -> Option<Resize> {
+        match self {
+            Self::Adjustable(grip) => Some(grip),
+            Self::Fixed { .. } => None,
+        }
+    }
+
+    pub(crate) fn clip(self) -> Rect {
+        match self {
+            Self::Adjustable(grip) => grip.canonical_clip,
+            Self::Fixed { clip, .. } => clip,
+        }
+    }
+}
+
 impl Resize {
     /// Physical edges for the resize guides. A float corner has two;
     /// a tile adjusts one strip extent or one visible divider.
@@ -168,6 +197,15 @@ impl Layout {
     /// Start on the accepted visible subset of a current placement. Reject
     /// stale geometry, expansion, and tiles with no adjustable edge.
     pub fn begin_resize(&self, output: Rect, slot: Slot, press: Point) -> Option<Resize> {
+        self.resize_press(output, slot, press)?.grip()
+    }
+
+    pub(crate) fn resize_press(
+        &self,
+        output: Rect,
+        slot: Slot,
+        press: Point,
+    ) -> Option<ResizePress> {
         let clip = slot.clip?;
         if !clip.contains(press) || !matches!(slot.layer, Layer::Tile | Layer::Float) {
             return None;
@@ -254,7 +292,12 @@ impl Layout {
                 .max()?;
             let max = limits.max.width().min(bounds.size.width());
             if min >= max {
-                return None;
+                return Some(ResizePress::Fixed {
+                    clip: actual.clip?,
+                    bounds,
+                    limits,
+                    minimum: min,
+                });
             }
             limits.min = Size::new(min, limits.min.height())?;
             limits.max = Size::new(max, limits.max.height())?;
@@ -269,7 +312,7 @@ impl Layout {
             );
             Grip::Strip(edge)
         };
-        Some(Resize {
+        Some(ResizePress::Adjustable(Resize {
             output,
             slot,
             canonical_clip: actual.clip?,
@@ -278,7 +321,7 @@ impl Layout {
             bounds,
             limits,
             grip,
-        })
+        }))
     }
 
     pub(crate) fn still_pressed(&self, drag: Resize) -> bool {

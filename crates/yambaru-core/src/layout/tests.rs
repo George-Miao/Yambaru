@@ -137,6 +137,38 @@ fn sizing_keeps_automatic_centering_and_a_deliberate_pan_distinct() {
 }
 
 #[test]
+fn rejecting_a_fit_preserves_the_rows_own_width_after_leaving_a_fitted_group() {
+    let output = rect(0, 0, 600, 300);
+    let mut state = layout(&[A, B, C]);
+    assert!(state.place(B, at(A, Direction::Down)));
+    assert!(state.edit_column(A, ColumnEdit::ToggleFit, |_| true));
+    assert!(state.remove(B));
+    assert_eq!(
+        slot(&state.solve(output).unwrap(), A).rect.size.width(),
+        600
+    );
+
+    // The remaining singleton still remembers its original half-width.
+    let geometry = rect(0, 0, 1350, 450);
+    state.set_client(
+        A,
+        Limits::new(Size::new(1, 750).unwrap(), Size::new(1500, 750).unwrap()).unwrap(),
+        true,
+    );
+    let visible = |rect, clip| crate::presented::Fit::new(geometry, rect, clip).is_some();
+    assert!(!state.activate_edge(A, Direction::Right, output, Some((A, visible))));
+    assert_eq!(
+        slot(&state.solve(output).unwrap(), A).rect.size.width(),
+        600
+    );
+    assert!(state.place(A, at(C, Direction::Right)));
+    assert_eq!(
+        slot(&state.solve(output).unwrap(), A).rect.size.width(),
+        300
+    );
+}
+
+#[test]
 fn unstack_after_pan_shows_both_columns_when_their_resolved_widths_fit() {
     let output = rect(0, 0, 800, 400);
     for width in [400, 690, 800] {
