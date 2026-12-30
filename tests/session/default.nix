@@ -1925,6 +1925,21 @@ in
         virtualisation = offline;
       };
 
+  yambaru-x11-mixed-vm =
+    sessionVm
+      {
+        sessionName = "yambaru-x11-mixed-vm";
+        sessionTest = ./x11_mixed.py;
+        sessionLog = false;
+      }
+      {
+        boot.kernelParams = [ "yambaru.x11-mixed-test=1" ];
+        environment.etc."session-test/x11-mixed-guest".source = ./x11_mixed.py;
+        environment.etc."session-test/x11-scale.tcl".source = ./x11_scale.tcl;
+        environment.systemPackages = [ pkgs.tk ];
+        virtualisation = offline;
+      };
+
   yambaru-cast-vm =
     sessionVm
       {

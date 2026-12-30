@@ -796,6 +796,11 @@ and authorization, not `shell` clients or the locker. Yambaru does not
 update systemd or D-Bus activation environments. **X11 clients share one
 X server and are not isolated from each other.**
 
+Monitor scales affect X11 window geometry and pointer coordinates. X11
+apps can still use a single DPI for text: the bridge advertises the lowest
+detected scale to those apps. On a higher-density monitor their text may
+look smaller than in a native Wayland app.
+
 The bridge starts on demand while the desktop is active and unlocked.
 If it exits, new connections can restart it, but existing X11 apps may
 need relaunching. For source builds, set `YAMBARU_XWAYLAND_SATELLITE`
@@ -1193,6 +1198,7 @@ nix build -L .#checks.x86_64-linux.yambaru-sleep-vm
 nix build -L .#checks.x86_64-linux.yambaru-shell-vm
 nix build -L .#checks.x86_64-linux.yambaru-accessibility-vm
 nix build -L .#checks.x86_64-linux.yambaru-x11-vm
+nix build -L .#checks.x86_64-linux.yambaru-x11-mixed-vm
 nix build -L .#checks.x86_64-linux.yambaru-cast-vm
 nix build -L .#checks.x86_64-linux.yambaru-navigation-vm
 nix build -L .#checks.x86_64-linux.yambaru-devices-vm
@@ -1217,7 +1223,10 @@ layout updates, panel space and dismissing a mako notification.
 `yambaru-accessibility-vm` listens for desktop announcements over a real
 AT-SPI bus without requiring audio or a physical display. Use
 `yambaru-x11-vm` for rootless X11 applications alongside native Wayland
-clients. Use `cast` for headless capture permissions and `yambaru-cast-vm`
+clients. `yambaru-x11-mixed-vm` follows one X11 window from a 125% display
+to a 100% display and back across unplug and reconnect. It checks output
+pixels, click coordinates and typing. Use `cast` for headless capture
+permissions and `yambaru-cast-vm`
 for portal approval, PipeWire delivery and revocation. VM checks need KVM.
 The navigation guest exercises four-finger switching
 and three-finger drag. The devices guest checks held keys across reload and

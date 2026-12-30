@@ -18,6 +18,11 @@
 let
   workspaces = navigation || devices || desktop;
   installed = sessionTest != null;
+  mixed = installed && sessionName == "yambaru-x11-mixed-vm";
+  dual = import ../../nix/dual-vkms.nix { inherit pkgs; };
+  # The general capability probe requires a default single-head card. In
+  # this guest create two routes on one card before unlocking the tty.
+  prepare = if mixed then dual.topology else "check-input";
   # Never export a PAM test log, even if a caller requests session diagnostics.
   publishLog = sessionLog && !lock;
   test =
@@ -134,12 +139,14 @@ pkgs.testers.runNixOSTest {
 
   nodes.machine = {
     imports =
-      pkgs.lib.optional (compare || workspaces) login ++ pkgs.lib.optional installed sessionModule;
+      pkgs.lib.optional (compare || workspaces) login
+      ++ pkgs.lib.optional installed sessionModule
+      ++ pkgs.lib.optional mixed dual.module;
     # Keep the disposable seat awake while libinput handles the real lid switch.
     services.logind.settings.Login = pkgs.lib.optionalAttrs devices {
       HandleLidSwitch = "ignore";
     };
-    boot.kernelModules = [ "vkms" ];
+    boot.kernelModules = pkgs.lib.optional (!mixed) "vkms";
     hardware.uinput.enable = true;
     # Only the installed compositor package supplies the desktop's terminal.
     fonts = pkgs.lib.optionalAttrs desktop {
@@ -181,7 +188,7 @@ pkgs.testers.runNixOSTest {
     from datetime import timedelta
 
     machine.wait_for_unit("multi-user.target")
-    print(machine.succeed("check-input", timeout=timedelta(seconds=30)))
+    print(machine.succeed("${prepare}", timeout=timedelta(seconds=30)))
   ''
   + pkgs.lib.optionalString (compare || workspaces) ''
     machine.wait_for_file("/run/user/1000/tty-session", timeout=timedelta(seconds=30))
