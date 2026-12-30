@@ -434,16 +434,24 @@ impl Session {
         let deadline = self.paint_deadline();
         let now = Instant::now();
         let due = deadline.is_some_and(|time| time <= now);
-        if due && self.state.workspaces.is_some() {
-            // Applying focus on a confirmed frame may dirty a later activation
-            // configure. Never consume that change as part of the old frame.
-            let all = self.layout_deadline().is_some_and(|at| at <= now);
-            if all {
-                self.state.dirty = false;
-                self.next_frame = now + REFRESH;
+        if self.state.workspaces.is_some() {
+            // A virtual desktop waiting for configure acknowledgements
+            // must keep its last presented tiles. Publishing ordinary
+            // Space coordinates here would replace their input regions.
+            if due {
+                // Applying focus on a confirmed frame may dirty a later
+                // activation configure. Never consume that change as part of
+                // the old frame.
+                let all = self.layout_deadline().is_some_and(|at| at <= now);
+                if all {
+                    self.state.dirty = false;
+                    self.next_frame = now + REFRESH;
+                }
+                self.present_workspace_heads(all, now)?;
             }
-            self.present_workspace_heads(all, now)?;
-        } else if self.state.dirty && (due || self.synchronous) {
+            return self.finish_dispatch();
+        }
+        if self.state.dirty && (due || self.synchronous) {
             self.state.publish();
             for output in &mut self.outputs {
                 self.state
@@ -453,7 +461,7 @@ impl Session {
             self.delayed_callbacks =
                 !due && (self.state.has_callbacks() || self.state.icon_callbacks());
         }
-        if due && self.state.workspaces.is_none() {
+        if due {
             for output in &self.outputs {
                 self.state.frame(&output.head);
             }

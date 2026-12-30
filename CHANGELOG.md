@@ -123,7 +123,7 @@ Changes are grouped by [delivery stage](docs/TODO.md) and use the same item IDs 
 - **S05.3** Super+Space switches between scrolling columns and master-stack. Each layout remembers its own ordering and sizes. Floating, maximizing and fullscreen preserve the layout to restore on return.
   Press Super+M to maximize or restore and Super+F for fullscreen. Leaving fullscreen restores a previously maximized window. New windows opening behind it cannot block these shortcuts or claim focus on restore.
   Super+Shift+Space floats a window and returns it to its tile. Floating it again restores its last position and size on that workspace.
-- **S05.4** The last committed image stays fitted while the client resizes. Pointer coordinates follow the displayed image, including after a scale or rotation change without a new buffer. Popups stay with the controlling placement.
+- **S05.4** The last committed image stays fitted while the client resizes. Pointer coordinates follow the displayed image, including after a scale or rotation change without a new buffer. Popups stay with the controlling placement. On a virtual desktop, a pending window no longer shifts pointer input away from the visible tiles before the layout is displayed.
 
 ## [S04](docs/TODO.md#s04) - HDR, effects and SDR capture
 

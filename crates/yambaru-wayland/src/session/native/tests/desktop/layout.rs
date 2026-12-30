@@ -1,6 +1,9 @@
 use std::fs::File;
 use std::io::Write;
+use std::time::{Duration, Instant};
 
+use wayland_client::Proxy;
+use wayland_server::Resource;
 use yambaru_core::control::Target;
 
 use super::Action::{
@@ -8,6 +11,7 @@ use super::Action::{
     ToggleSplit, ToggleTabs, ToggleVertical,
 };
 use super::{Action, Fixture, HEAD, Mode, TestInput, add_right, attach, desktop, ms, two_tiles};
+use crate::session::tests::configure_window;
 
 fn buffer(gray: u8) -> File {
     let mut file = tempfile::tempfile().unwrap();
@@ -36,6 +40,41 @@ fn show(f: &mut Fixture, frame: &mut u32) {
 fn act(f: &mut Fixture, frame: &mut u32, action: Action) {
     f.session.state.shortcut(action, None);
     show(f, frame);
+}
+
+#[test]
+fn a_virtual_desktop_keeps_the_visible_tile_until_the_next_workspace_frame() {
+    let mut f = two_tiles();
+    let right = f.session.state.keyboard.current_focus().unwrap();
+    f.session.input(TestInput::Motion(72., 48., 1));
+    assert_eq!(f.session.state.pointer.current_focus(), Some(right.clone()));
+
+    // The cursor lies outside both clients' unprojected 64x64 buffers.
+    // Register a third tile, but leave the displayed stack untouched.
+    f.session.next_frame = Instant::now() + Duration::from_secs(5);
+    let third = configure_window(&mut f.session, &f.conn, &mut f.queue, &mut f.client);
+    f.session.input(TestInput::Motion(73., 48., 2));
+    assert_eq!(f.session.state.pointer.current_focus(), Some(right));
+
+    f.client
+        .attach_buffer(&f.queue.handle(), &third, &buffer(209));
+    f.dispatch();
+    f.session.state.update_workspaces().unwrap();
+    f.session.present_workspaces().unwrap();
+    assert_eq!(
+        f.session.state.pointer.current_focus(),
+        f.session.state.keyboard.current_focus()
+    );
+    assert_eq!(
+        f.session
+            .state
+            .pointer
+            .current_focus()
+            .unwrap()
+            .id()
+            .protocol_id(),
+        third.id().protocol_id()
+    );
 }
 
 #[test]

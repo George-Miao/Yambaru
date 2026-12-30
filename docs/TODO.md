@@ -256,7 +256,7 @@ The complete atomic request passed simulated TEST_ONLY and commit checks. Inject
 
 **S05.1** [Window tags](../README.md#window-tags) and saved subscriptions can now be toggled from desktop shortcuts. The real-client navigation check used two case-sensitive names on one window, removed one match and retained the same visible controller. Removing the last match stopped input to the borrowed placement. Clearing the last saved subscription retired the empty workspace and restored the original home.
 
-The headless checks compare displayed pixels and pointer coordinates after panning, cropping, changing scale or rotating a retained buffer. They also check popup visibility, floating and fullscreen restoration, and that a resize on one output cannot postpone another output's expired frame.
+**S05.4** The headless checks compare displayed pixels and pointer coordinates after panning, cropping, changing scale or rotating a retained buffer. They also check popup visibility, floating and fullscreen restoration, and that a resize on one output cannot postpone another output's expired frame. In the virtual desktop, the cursor now stays on the visible tile while a new window waits for its first frame. The client receives focus only after its tile is presented.
 
 **S05.3** Super+M maximizes the focused window in the work area. Super+F toggles fullscreen on its controlling display. Leaving fullscreen restores the previous state, including maximized. Windows that open behind it cannot take focus or block the restore shortcut. The private desktop checks match XDG state to its configure serial and check displayed pixels, not just requested sizes.
 
