@@ -111,8 +111,18 @@ impl Peer {
     }
 
     fn paint(&self, panel: &Panel, bgra: [u8; 4], feedback: Option<u32>) {
+        self.attach(&panel.surface, panel.size, bgra, feedback);
+    }
+
+    fn attach(
+        &self,
+        surface: &wl_surface::WlSurface,
+        size: [u32; 2],
+        bgra: [u8; 4],
+        feedback: Option<u32>,
+    ) {
         let qh = self.queue.handle();
-        let [w, h] = panel.size.map(|v| v as i32);
+        let [w, h] = size.map(|v| v as i32);
         let mut file = tempfile::tempfile().unwrap();
         file.write_all(&bgra.repeat((w * h) as usize)).unwrap();
         let pool = self
@@ -122,7 +132,6 @@ impl Peer {
             .unwrap()
             .create_pool(file.as_fd(), w * h * 4, &qh, ());
         let buffer = pool.create_buffer(0, w, h, w * 4, wl_shm::Format::Xrgb8888, &qh, ());
-        let surface = &panel.surface;
         surface.attach(Some(&buffer), 0, 0);
         surface.damage(0, 0, w, h);
         if let Some(id) = feedback {
@@ -175,6 +184,67 @@ fn assert_primary(pixel: [u8; 4], expected: [u8; 4]) {
             .all(|(&a, b)| a.abs_diff(b) <= 1),
         "{pixel:?} vs {expected:?}"
     );
+}
+
+#[test]
+#[ignore = "requires isolated Lavapipe"]
+fn failed_panel_upload_keeps_its_origin_but_publishes_a_synchronized_grandchild() {
+    workspace::render(1, async |session| {
+        session.input(TestInput::Motion(580., 410., 1));
+        let mut shell = Peer::new(session);
+        let panel = shell.panel(Layer::Top, [100, 64]);
+        shell.sync(session);
+        workspace::settle(session).await;
+        let qh = shell.queue.handle();
+        let child_of = |parent| {
+            let surface = shell
+                .client
+                .compositor
+                .as_ref()
+                .unwrap()
+                .create_surface(&qh, ());
+            let role = shell
+                .client
+                .sub
+                .as_ref()
+                .unwrap()
+                .get_subsurface(&surface, parent, &qh, ());
+            role.set_position(32, 0);
+            (surface, role)
+        };
+        let (child, _child_role) = child_of(&panel.surface);
+        shell.attach(&child, [64, 64], GREEN, None);
+        shell.paint(&panel, RED, None);
+        shell.conn.flush().unwrap();
+        let initial = wait(session, 0).await;
+        assert_primary(pixel(session, 0, 80, 24), GREEN);
+        assert!(session.flip(initial, Duration::from_millis(20), initial.frame));
+
+        // The parent's own upload fails. Its direct child still publishes
+        // its new stack, which now includes the blue grandchild.
+        let (leaf, _role) = child_of(&child);
+        shell.attach(&leaf, [32, 64], BLUE, None);
+        child.commit();
+        panel.role.set_margin(0, 0, 0, 144);
+        shell.paint(&panel, GREEN, None);
+        shell.conn.flush().unwrap();
+        session.server.dispatch(&mut session.state).unwrap();
+        session.state.buffers.drop_root_upload_source();
+        session.input(TestInput::Motion(500., 410., 2));
+        let retained = wait(session, 0).await;
+        for (x, expected) in [(16, RED), (48, GREEN), (80, BLUE)] {
+            assert_primary(pixel(session, 0, x, 24), expected);
+        }
+        assert!(session.flip(retained, Duration::from_millis(40), retained.frame));
+
+        // Only a successful commit can move the tree and recolor its root.
+        shell.paint(&panel, GREEN, None);
+        shell.conn.flush().unwrap();
+        let moved = wait(session, 0).await;
+        assert_primary(pixel(session, 0, 160, 24), GREEN);
+        assert_primary(pixel(session, 0, 224, 24), BLUE);
+        assert!(session.flip(moved, Duration::from_millis(60), moved.frame));
+    });
 }
 
 #[test]

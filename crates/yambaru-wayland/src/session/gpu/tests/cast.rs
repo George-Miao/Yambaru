@@ -322,6 +322,140 @@ fn cast_masks_the_confirmed_application_before_resolve_and_honors_cursor_opt_out
     });
 }
 
+#[test]
+#[ignore = "requires isolated Lavapipe"]
+fn failed_public_root_upload_keeps_retained_pixels_private() {
+    workspace::render(1, async |session| {
+        session
+            .configure_graphics(GraphicsConfig {
+                private_apps: vec!["org.test.Private".into()],
+                ..Default::default()
+            })
+            .unwrap();
+        session.input(TestInput::Motion(540., 410., 1));
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(&[173; 16384]).unwrap();
+        let (conn, queue, client, surface) = attach(session, &file);
+        let top = client.toplevel.as_ref().unwrap();
+        top.set_app_id("org.test.Private".into());
+        surface.commit();
+        conn.flush().unwrap();
+        position(session).await;
+
+        let replacement = tempfile::tempfile().unwrap();
+        replacement.set_len(16384).unwrap();
+        top.set_app_id("org.test.Public".into());
+        client.attach_buffer(&queue.handle(), &surface, &replacement);
+        conn.flush().unwrap();
+        session.server.dispatch(&mut session.state).unwrap();
+        session.state.buffers.drop_root_upload_source();
+
+        // The indicator forces a fresh display plan even if the rejected
+        // attachment caused no damage. The old gray image is still on screen.
+        let mut portal = Portal::new(session);
+        portal.start(session, 0, false);
+        portal.capture(session);
+        let retained = wait(session, 0).await;
+        assert_eq!(pixel(session, 0, 48, 48), [173, 173, 173, 255]);
+        assert!(session.flip(retained, STAMP, retained.frame));
+        receive(session, &mut portal).await;
+        assert_eq!(portal.presented(), Some(STAMP));
+        assert_eq!(portal.pixel(48, 48), BLACK);
+
+        // A successful metadata-only commit can authorize that same image.
+        surface.commit();
+        conn.flush().unwrap();
+        session.input(TestInput::Motion(500., 410., 2));
+        let public = wait(session, 0).await;
+        assert_eq!(pixel(session, 0, 48, 48), [173, 173, 173, 255]);
+        let stamp = Duration::from_secs(20);
+        assert!(session.flip(public, stamp, public.frame));
+        portal.capture(session);
+        receive(session, &mut portal).await;
+        assert_eq!(portal.presented(), Some(stamp));
+        let visible = portal.pixel(48, 48);
+        assert!(visible[..3].iter().all(|v| (165..=166).contains(v)));
+    });
+}
+
+#[test]
+#[ignore = "requires isolated Lavapipe"]
+fn moving_private_root_needs_a_presented_public_commit_to_unmask() {
+    workspace::render_desktop(async |session| {
+        // The placement hint cannot distinguish these two XDG IDs.
+        let prefix = "a".repeat(255);
+        let private = format!("{prefix}.Private");
+        session
+            .configure_graphics(GraphicsConfig {
+                private_apps: vec![private.clone()],
+                ..Default::default()
+            })
+            .unwrap();
+        session.input(TestInput::Motion(540., 410., 1));
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(&[173; 16384]).unwrap();
+        let (conn, _queue, client, surface) = attach(session, &file);
+        let top = client.toplevel.as_ref().unwrap();
+        top.set_app_id(private.clone());
+        surface.commit();
+        conn.flush().unwrap();
+        position(session).await;
+        session
+            .set_workspace_scene(crate::SceneProfile {
+                timing: crate::Timing::new(0, 200, 0, 0, 0).unwrap(),
+                style: Default::default(),
+            })
+            .unwrap();
+        workspace::settle(session).await;
+
+        // Move the float from x=16 to x=336 without committing the public ID.
+        top.set_app_id(format!("{prefix}.Public"));
+        conn.flush().unwrap();
+        session.dispatch().unwrap();
+        let target = session.state.focused_target().unwrap();
+        session
+            .workspace_float(
+                target.placement,
+                Some(Rect {
+                    origin: Point { x: 336, y: 16 },
+                    size: Size::new(64, 64).unwrap(),
+                }),
+            )
+            .unwrap();
+        workspace::settle(session).await;
+        session.workspace_time(Duration::from_millis(100)).unwrap();
+        let middle = wait(session, 0).await;
+        let center = 48 * 640 + 208;
+        assert_eq!(pixel(session, 0, 48, 48), BLACK);
+        assert_eq!(pixel(session, 0, 208, 48), [173, 173, 173, 255]);
+        assert_eq!(pixel(session, 0, 368, 48), BLACK);
+        assert!(session.flip(middle, STAMP, middle.frame));
+        assert_eq!(session.workspace_scene_active(0), Some(true));
+        let masked = capture(session).await;
+        assert_eq!(masked.as_chunks::<4>().0[center], BLACK);
+        assert!(masked[(410 * 640 + 540) * 4] > 235);
+
+        // Keep both the animation sample and the client pixels identical.
+        // Even an applied commit cannot authorize the previous receipt.
+        surface.commit();
+        conn.flush().unwrap();
+        session.input(TestInput::Motion(500., 410., 2));
+        let public = wait(session, 0).await;
+        assert_eq!(pixel(session, 0, 208, 48), [173, 173, 173, 255]);
+        assert!(capture(session).await == masked);
+        assert!(session.flip(public, Duration::from_secs(20), public.frame));
+        let allowed = capture(session).await;
+        let visible = allowed.as_chunks::<4>().0[center];
+        assert!(visible[..3].iter().all(|v| (165..=166).contains(v)));
+
+        // The reverse change restricts that same receipt immediately.
+        top.set_app_id(private);
+        conn.flush().unwrap();
+        session.dispatch().unwrap();
+        assert_eq!(capture(session).await.as_chunks::<4>().0[center], BLACK);
+    });
+}
+
 fn click(session: &mut Session, time: u32) {
     session.input(TestInput::Button(0x110, true, time));
     session.input(TestInput::Button(0x110, false, time + 1));

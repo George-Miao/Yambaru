@@ -42,6 +42,7 @@ Changes are grouped by [delivery stage](docs/TODO.md) and use the same item IDs 
   [Touchscreens](README.md#touchscreen-mapping) send native touches without moving the pointer. Assign a device to an output by path or name. Each finger stays with its original surface as windows move. Locking or losing the device, display or surface cancels the affected touch sequence.
   In the [overview](README.md#workspace-lab-controls), slide two fingers to browse, tap a workspace to open it or drag one tile onto another in the same card. Releasing a swipe never activates the highlighted workspace.
   Hold **Super** and [double-click the secondary button](README.md#workspace-lab-controls) at a column’s side to fit it to the screen or restore its width. Use the top or bottom edge to reset row heights. Vertical strips swap the two actions.
+  [Protected windows](README.md#output-color-and-protected-windows) stay out of captures and their blurred backgrounds during movement or app-ID changes. A public ID must be committed successfully and, on the desktop, displayed before those pixels can be shared.
 
 ## [S07](docs/TODO.md#s07) - Desktop session
 

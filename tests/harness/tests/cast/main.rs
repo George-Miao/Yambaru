@@ -625,6 +625,42 @@ fn desktop_privacy_rechecks_existing_pixels_and_the_focused_receipt() {
 
 #[test]
 #[ignore = "requires the opt-in headless desktop session"]
+fn desktop_privacy_requires_a_public_commit_to_unmask_a_window() {
+    desktop(
+        "desktop_privacy_requires_a_public_commit_to_unmask_a_window",
+        |runtime, server| {
+            server.call(|s| s.configure_graphics(private()).unwrap());
+            let mut control = mapped(runtime, "private", GREEN);
+            let mut editor = mapped(runtime, "Private", BLUE);
+            let (mut portal, grant) = approve(server);
+            let mut check = |left, right| {
+                let image = portal.copy(&grant, LEFT);
+                assert_eq!(image.pixel(100, 220), left);
+                assert_eq!(image.pixel(450, 220), right);
+                server.call(|s| assert_eq!(pixel(s, 0, 450, 220), BLUE));
+            };
+            check(GREEN, MASK);
+
+            // Only the control commits. Its new color proves the stream
+            // sampled a fresh presentation after the editor's ID changed.
+            editor.client.set_app_id("Public");
+            editor.sync();
+            attach(&mut control, 320, YELLOW);
+            check(YELLOW, MASK);
+
+            // A public commit may paint exactly the same pixels.
+            attach(&mut editor, 320, BLUE);
+            check(YELLOW, BLUE);
+
+            editor.client.set_app_id("Private");
+            editor.sync();
+            check(YELLOW, MASK);
+        },
+    );
+}
+
+#[test]
+#[ignore = "requires the opt-in headless desktop session"]
 fn desktop_privacy_revokes_an_unconfirmed_frame_and_idle_peer() {
     desktop(
         "desktop_privacy_revokes_an_unconfirmed_frame_and_idle_peer",

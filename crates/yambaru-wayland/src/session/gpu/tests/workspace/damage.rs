@@ -132,6 +132,92 @@ fn a_static_child_does_not_force_a_repaint_or_swallow_its_parents_callbacks() {
 
 #[test]
 #[ignore = "requires isolated Lavapipe"]
+fn destroying_a_child_refits_the_root_without_committing_its_app_id_or_configure() {
+    use super::super::cast::capture;
+    use super::{gray, settle};
+    use crate::GraphicsConfig;
+
+    render_desktop(async |session| {
+        session
+            .configure_graphics(GraphicsConfig {
+                private_apps: vec!["Vault".into()],
+                ..Default::default()
+            })
+            .unwrap();
+        plain_tiles(session);
+        session.input(TestInput::Motion(540., 410., 1));
+        let mut tile = Tile::map(session, 173).await;
+        let shown = |session: &Session| {
+            session
+                .workspace_surface(tile.owner.placement.window)
+                .unwrap()
+                .displayed(tile.owner.output)
+                .unwrap()
+                .commit()
+        };
+        let bare = shown(session);
+        let mut client = Client::default();
+        let mut queue = tile.conn.new_event_queue();
+        let qh = queue.handle();
+        tile.conn.display().get_registry(&qh, ());
+        sync(session, &tile.conn, &mut queue, &mut client);
+        let child = client.compositor.as_ref().unwrap().create_surface(&qh, ());
+        let role = client
+            .sub
+            .as_ref()
+            .unwrap()
+            .get_subsurface(&child, &tile.root, &qh, ());
+        role.set_position(64, 0);
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(&[85; 16384]).unwrap();
+        tile.app.attach_buffer(&tile.queue.handle(), &child, &file);
+        tile.app
+            .toplevel
+            .as_ref()
+            .unwrap()
+            .set_app_id("Vault".into());
+        tile.root.commit();
+        // Request a fresh configure without changing the tile's layout.
+        tile.app.toplevel.as_ref().unwrap().unset_fullscreen();
+        tile.conn.flush().unwrap();
+        let wide = wait(session, 0).await;
+        gray(session, 240, 240, 85);
+        assert!(session.flip(wide, session.state.started.elapsed(), wide.frame));
+        let tree = shown(session);
+        assert_eq!(tree.geometry.size.width(), 128);
+
+        // Dispatch the configure and send its ack, but no root commit.
+        sync(session, &tile.conn, &mut queue, &mut client);
+        tile.queue.dispatch_pending(&mut tile.app).unwrap();
+        tile.app
+            .toplevel
+            .as_ref()
+            .unwrap()
+            .set_app_id("Public".into());
+        role.destroy();
+        tile.conn.flush().unwrap();
+        let narrow = wait(session, 0).await;
+        // Removing the child's draw alone would leave the right half empty.
+        gray(session, 240, 240, 173);
+        assert_eq!(shown(session), tree);
+        assert!(session.flip(narrow, session.state.started.elapsed(), narrow.frame));
+        let root = shown(session);
+        assert_eq!(root.geometry, bare.geometry);
+        assert_eq!((root.id, root.serial), (tree.id, tree.serial));
+        let sample = 240 * 640 + 240;
+        let masked = capture(session).await;
+        assert_eq!(masked.as_chunks::<4>().0[sample], [0, 0, 0, 255]);
+
+        tile.root.commit();
+        tile.conn.flush().unwrap();
+        settle(session).await;
+        assert_ne!(shown(session).serial, tree.serial);
+        assert!(capture(session).await[sample * 4] > 150);
+    });
+}
+
+#[test]
+#[ignore = "requires isolated Lavapipe"]
 fn a_clipped_parent_can_move_a_child_without_moving_either_pixel_edge() {
     use wayland_client::Proxy;
     use wayland_server::Resource;

@@ -283,7 +283,7 @@ impl State {
         }
     }
 
-    pub(super) fn layer_applied(&mut self, surface: &WlSurface) {
+    pub(super) fn layer_applied(&mut self, surface: &WlSurface, change: buffer::Root) {
         if self.layer.roles.is_empty()
             || !surface
                 .client()
@@ -317,8 +317,11 @@ impl State {
         {
             let _ = PopupManager::dismiss_popup(&root, &popup);
         }
+        // Consume the staged settings even when the root upload failed.
+        // Its children may have published new pixels or a different stack.
         if role.root == *surface
             && let Some(commit) = role.mapping.apply()
+            && change == buffer::Root::Applied
         {
             let changed = match commit {
                 Commit::Unmap => {

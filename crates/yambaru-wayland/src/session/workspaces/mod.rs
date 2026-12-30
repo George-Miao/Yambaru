@@ -37,7 +37,6 @@ use super::shell::key;
 use super::{KeyboardShortcutsInhibitState, Session, State, ime};
 
 mod activation;
-mod app;
 mod background;
 mod client;
 mod commands;

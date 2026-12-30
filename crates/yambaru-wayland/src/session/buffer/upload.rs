@@ -281,6 +281,26 @@ impl Content {
     }
 }
 
+#[cfg(all(test, feature = "test-input"))]
+impl super::Buffers {
+    // Remove one staged root's SHM source without faulting the client's
+    // mapping. Its lease has no DMA-BUF plane, so the copy is rejected.
+    pub(in crate::session) fn drop_root_upload_source(&mut self) {
+        let mut removed = 0;
+        for (&root, batch) in &self.gpu_mut().batches {
+            batch.visit(root, |content| {
+                if content.id.generation == root
+                    && let Storage::Client { shm, .. } = &mut *content.storage.borrow_mut()
+                    && shm.take().is_some()
+                {
+                    removed += 1;
+                }
+            });
+        }
+        assert_eq!(removed, 1);
+    }
+}
+
 fn upload_shm(
     renderer: &Renderer,
     buffer: &WlBuffer,

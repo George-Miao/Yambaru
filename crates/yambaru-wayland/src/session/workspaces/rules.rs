@@ -13,9 +13,9 @@ use yambaru_core::geometry::{Point, Rect, Size};
 use yambaru_core::navigation::Action;
 use yambaru_core::{OutputId, WindowId, WorkspaceId};
 
-use super::super::server;
 use super::super::shell::{key, top};
-use super::{Focus, Policy, Session, State, Workspaces, app, invalid};
+use super::super::{app, server};
+use super::{Focus, Policy, Session, State, Workspaces, invalid};
 
 /// Resolved styles for exact XDG app IDs. A match is cosmetic only.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -297,12 +297,7 @@ impl State {
         {
             return may_focus;
         }
-        let Some((placement, private)) = app::committed(window, |id| {
-            Some((
-                lab.rules.0.get(id)?,
-                self.graphics.private_apps.contains(id),
-            ))
-        }) else {
+        let Some(placement) = app::committed(window, |id| lab.rules.0.get(id)) else {
             return may_focus;
         };
         let preferred = placement.output.as_deref().and_then(|name| {
@@ -323,7 +318,7 @@ impl State {
             },
             new_workspace: placement.new_workspace,
             floating: placement.floating.then(|| client.committed_size()),
-            disclose: !private && !self.private_window(window),
+            disclose: !self.private_window(window),
         };
         let Some(id) = client
             .family()

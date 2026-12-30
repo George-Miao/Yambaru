@@ -7,7 +7,7 @@ use smithay::wayland::shell::xdg::XdgToplevelSurfaceData;
 use wayland_server::Resource;
 use wayland_server::protocol::wl_surface::WlSurface;
 
-use super::super::server;
+use super::super::{app, server};
 use super::State;
 
 // A privileged peer can provide an ordinary-looking toplevel or cursor too.
@@ -49,7 +49,11 @@ impl State {
                     .get::<XdgToplevelSurfaceData>()?
                     .lock()
                     .unwrap();
-                if role.app_id.as_ref().is_some_and(|app| apps.contains(app)) {
+                // A change of live metadata can tighten privacy immediately,
+                // never release pixels still owned by a protected commit.
+                if role.app_id.as_ref().is_some_and(|id| apps.contains(id))
+                    || app::current(data).is_some_and(|app| app.private(apps))
+                {
                     return None;
                 }
                 Some(role.parent.clone())

@@ -20,7 +20,7 @@ use yambaru_core::{OutputId, Placement, WindowId, WorkspaceId, scene};
 use super::super::buffer;
 use super::super::shell::{key, top};
 use super::rules::Initial;
-use super::{Focus, PlacementEffect, Policy, State, Workspaces, app, rect};
+use super::{Focus, PlacementEffect, Policy, State, Workspaces, rect};
 
 const LAYOUT_WAIT: Duration = Duration::from_millis(70);
 
@@ -437,7 +437,7 @@ impl Workspaces {
         }
     }
 
-    pub(in crate::session) fn commit(&mut self, window: &Window) {
+    pub(in crate::session) fn commit(&mut self, window: &Window, app_changed: bool) {
         let geometry = rect(buffer::projected_geometry(window));
         let client = self.clients.get_mut(&key(window)).expect("configured role");
         let committed = match &mut client.role {
@@ -451,7 +451,7 @@ impl Workspaces {
             }
         };
         committed.expect("attach requires an acknowledged configure");
-        if app::apply(window) {
+        if app_changed {
             client.style = self.appearance.matched(window);
         }
         self.background.watch(window);
@@ -461,9 +461,7 @@ impl Workspaces {
         let Some(client) = self.clients.get_mut(&key(window)) else {
             return;
         };
-        if with_states(top(window).wl_surface(), buffer::projected_view).is_none()
-            || buffer::has_explicit_geometry(window)
-        {
+        if !buffer::mapped(top(window).wl_surface()) || buffer::has_explicit_geometry(window) {
             return;
         }
         let geometry = rect(buffer::projected_geometry(window));

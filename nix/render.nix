@@ -117,12 +117,17 @@ in
           session::gpu::tests::workspace::damage::subtexel_source_expands_rounding_error_with_the_viewport \
           session::gpu::tests::workspace::damage::patches_match_a_full_repaint_in_surface_and_buffer_coordinates \
           session::gpu::tests::workspace::damage::rejected_patch_must_be_repaired_even_if_the_next_commit_damages_elsewhere \
+          session::gpu::tests::workspace::damage::destroying_a_child_refits_the_root_without_committing_its_app_id_or_configure \
           session::gpu::tests::layer::fullscreen_restores_the_latest_panel_only_on_a_confirmed_flip \
+          session::gpu::tests::layer::failed_panel_upload_keeps_its_origin_but_publishes_a_synchronized_grandchild \
           session::gpu::tests::export::workspace_export_and_damage_follow_only_the_confirmed_generation \
+          session::gpu::tests::export::export_keeps_private_pixels_out_of_panel_blur_until_a_public_root_commit \
+          session::gpu::tests::cast::moving_private_root_needs_a_presented_public_commit_to_unmask \
+          session::gpu::tests::cast::failed_public_root_upload_keeps_retained_pixels_private \
           session::gpu::tests::cast::desktop_screenshot_masks_private_pixels_and_excludes_the_cursor \
           session::gpu::tests::cast::window_screenshot_redacts_the_backdrop_before_blending \
           session::gpu::tests::cast::screenshot_picker_requires_a_visible_prompt_but_never_copies_it
-        grep -Fq 'test result: ok. 10 passed; 0 failed; 0 ignored;' results
+        grep -Fq 'test result: ok. 15 passed; 0 failed; 0 ignored;' results
         touch "$out"
       '';
   yambaru-export = import ./export.nix {

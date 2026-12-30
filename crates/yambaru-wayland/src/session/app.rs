@@ -1,5 +1,6 @@
-//! XDG updates the role immediately on set_app_id. Placement, appearance and
-//! hidden-frame policy follow the ID of the last applied root commit instead.
+//! XDG updates set_app_id immediately. Keep the exact ID of the last applied
+//! root and the pending transaction. Placement only sees the bounded selector;
+//! capture must honor every restrictive ID, including the live role.
 
 use std::cell::{Ref, RefCell};
 use std::mem;
@@ -9,12 +10,11 @@ use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::wayland::compositor::{SurfaceData, with_states};
 use smithay::wayland::shell::xdg::XdgToplevelSurfaceData;
 
-use super::super::shell::top;
-use super::State;
+use super::shell::top;
 
 #[derive(Default)]
 pub(super) struct App {
-    pub id: String,
+    id: String,
     pub revision: u64,
     next: Next,
 }
@@ -42,6 +42,14 @@ impl App {
         }
     }
 
+    pub fn selector(&self) -> &str {
+        if self.id.len() <= 255 { &self.id } else { "" }
+    }
+
+    pub fn private(&self, apps: &[String]) -> bool {
+        apps.contains(&self.id) || matches!(&self.next, Next::Change(id) if apps.contains(id))
+    }
+
     pub fn waiting(&self) -> bool {
         !matches!(self.next, Next::Idle)
     }
@@ -56,24 +64,25 @@ impl App {
     }
 }
 
-impl State {
-    pub(in crate::session) fn latch_app(surface: &WlSurface) {
-        with_states(surface, |data| {
-            let Some(role) = data.data_map.get::<XdgToplevelSurfaceData>() else {
-                return;
-            };
-            let role = role.lock().unwrap();
-            let id = role
-                .app_id
-                .as_deref()
-                .filter(|id| id.len() <= 255)
-                .unwrap_or_default();
-            data.data_map
-                .get_or_insert(RefCell::<App>::default)
-                .borrow_mut()
-                .latch(id);
-        });
-    }
+pub(super) fn latch(surface: &WlSurface) {
+    with_states(surface, |data| {
+        let Some(role) = data.data_map.get::<XdgToplevelSurfaceData>() else {
+            return;
+        };
+        let role = role.lock().unwrap();
+        data.data_map
+            .get_or_insert(RefCell::<App>::default)
+            .borrow_mut()
+            .latch(role.app_id.as_deref().unwrap_or_default());
+    });
+}
+
+pub(super) fn discard(surface: &WlSurface) {
+    with_states(surface, |data| {
+        if let Some(app) = data.data_map.get::<RefCell<App>>() {
+            app.borrow_mut().next = Next::Idle;
+        }
+    });
 }
 
 pub(super) fn apply(window: &Window) -> bool {
@@ -90,13 +99,32 @@ pub(super) fn current(data: &SurfaceData) -> Option<Ref<'_, App>> {
     Some(data.data_map.get::<RefCell<App>>()?.borrow())
 }
 
-pub(super) fn committed<T>(window: &Window, read: impl FnOnce(&String) -> Option<T>) -> Option<T> {
-    with_states(top(window).wl_surface(), |data| read(&current(data)?.id))
+pub(super) fn committed<T>(window: &Window, read: impl FnOnce(&str) -> Option<T>) -> Option<T> {
+    with_states(top(window).wl_surface(), |data| {
+        read(current(data)?.selector())
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_waiting_root_can_only_tighten_capture_permission() {
+        let mut app = App::default();
+        let protected = ["vault".to_owned()];
+        app.latch("editor");
+        app.apply();
+        app.latch("vault");
+        assert!(app.private(&protected));
+        assert_eq!(app.selector(), "editor");
+        app.apply();
+        app.latch("editor");
+        assert!(app.private(&protected));
+        assert_eq!(app.selector(), "vault");
+        app.apply();
+        assert!(!app.private(&protected));
+    }
 
     #[test]
     fn superseded_ids_never_change_the_visible_match_or_restart_the_budget() {

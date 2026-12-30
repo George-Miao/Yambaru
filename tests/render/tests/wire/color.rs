@@ -219,6 +219,10 @@ fn clipped_parent(host: &mut Host, video: &mut Client) {
             y: 64,
         });
     }
+    // Change the clipped root's live ID, but commit only its transient.
+    // The applied parent must still protect the visible child.
+    video.set_app_id("org.example.Public");
+    video.sync();
     for id in [10, 11] {
         if id == 11 {
             dialog.set_parent(None);

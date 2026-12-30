@@ -32,7 +32,7 @@ use yambaru_core::layout::Expansion;
 
 pub(super) use super::buffer::mapped;
 use super::keyboard::{Gate, Scope};
-use super::{State, buffer, configure, server, subsurface};
+use super::{State, app, buffer, configure, server, subsurface};
 
 struct Identity {
     id: u64,
@@ -268,8 +268,9 @@ impl State {
         let top = top(window);
         let visible = self.space.element_location(window).is_some();
         if mapped(top.wl_surface()) {
+            let app_changed = app::apply(window);
             if let Some(lab) = &mut self.workspaces {
-                lab.commit(window);
+                lab.commit(window, app_changed);
             }
             if !visible {
                 if self.workspaces.is_none() {
@@ -434,12 +435,9 @@ impl CompositorHandler for State {
         if self.workspaces.is_some() && !buffer::prepare_projection(surface) {
             return;
         }
-        let applied = self.buffers.apply(surface);
-        if self.workspaces.is_some() {
-            Self::latch_app(surface);
-        }
-        if applied {
-            self.applied(surface);
+        app::latch(surface);
+        if let Some(root) = self.buffers.apply(surface) {
+            self.published(surface, root);
         }
     }
 
@@ -456,21 +454,26 @@ impl CompositorHandler for State {
 
 impl State {
     // A commit waiting on an acquire fence must not change shell state.
-    pub(super) fn applied(&mut self, surface: &WlSurface) {
+    pub(super) fn published(&mut self, surface: &WlSurface, root: buffer::Root) {
         self.check_press_mapping();
         self.dirty = true;
-        self.popups.commit(surface);
-        self.layer_applied(surface);
-        if let Some(PopupKind::Xdg(popup)) = self.popups.find_popup(surface) {
+        match root {
+            buffer::Root::Applied => self.popups.commit(surface),
+            buffer::Root::Retained => app::discard(surface),
+        }
+        self.layer_applied(surface, root);
+        if root == buffer::Root::Applied
+            && let Some(PopupKind::Xdg(popup)) = self.popups.find_popup(surface)
+        {
             if !mapped(surface) && !popup.is_initial_configure_sent() {
                 let _ = popup.send_configure();
             }
             return;
         }
-        self.surface_changed(surface);
+        self.surface_changed(surface, root);
     }
 
-    pub(super) fn surface_changed(&mut self, surface: &WlSurface) {
+    pub(super) fn surface_changed(&mut self, surface: &WlSurface, change: buffer::Root) {
         self.dirty = true;
         let mut root = surface.clone();
         while let Some(parent) = get_parent(&root) {
@@ -492,7 +495,10 @@ impl State {
         } else {
             origin
         };
-        let mapping = &root == surface && mapped(&root);
+        // Destroying a direct subsurface also updates the root's bounding
+        // box. It cannot apply root metadata still waiting on a fence.
+        let root_commit = change == buffer::Root::Applied && &root == surface;
+        let mapping = root_commit && mapped(&root);
         let first = mapping && !identity(&window).placed.replace(true);
         if mapping {
             let old = location;
@@ -510,7 +516,7 @@ impl State {
         {
             self.space.map_element(window.clone(), location, false);
         }
-        if &root == surface {
+        if root_commit {
             self.commit_window(&window, location, first);
         } else if let Some(lab) = &mut self.workspaces {
             lab.subsurface_changed(&window);

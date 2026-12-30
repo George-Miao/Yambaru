@@ -4,7 +4,9 @@ Use the [delivery map](#delivery-map) to find a stage. Each checklist has expand
 
 See [AGENTS.md](../AGENTS.md) for ownership and review, and the README for the [target demo](../README.md#target-demo), [runtime contracts](../README.md#architecture) and [test fixtures](../README.md#test-pipeline).
 
-**Active: capture privacy during transitions (S08.3).** Keep protected content out of blur, animated frames, readbacks and PNG delivery as a window changes its application ID. Physical qualification and Gate B remain open.
+**Active: revoke outstanding captures (S08.3).** Carry permission for the actual visible sources through GPU readback and PNG publication, even if a private ID changes back before delivery. Physical qualification and Gate B remain open.
+
+Outstanding acceptance cases: announce the confirmed overview selection when a panel hides jump labels (**S08.3**), and let a second scratchpad toggle reverse its own pending dismissal before the next presentation (**S08.2**). The layout churn and launch-recovery fixtures cover the other layout exit checks.
 
 ## Delivery map
 
@@ -509,6 +511,8 @@ The picker waits for its prompt to appear and keeps input away from apps until t
 **S08.3** [Touchscreen overview controls](../README.md#workspace-lab-controls) browse with two fingers, activate a tapped card on lift and reorder tiles within one card. Headless clients checked both directions, cancellation, overlapping panels and isolation from applications. Vulkan checks rejected taps after readback loss and drops through overlapping windows. They covered unmapping both before and after submission, plus inactive splits with unchanged pixels. In `yambaru-navigation-vm`, an emulated two-slot panel browsed to the second workspace and confirmed on a fresh tap. The device and desktop guests passed.
 
 **S08.3** [Resize-edge double clicks](../README.md#workspace-lab-controls) fit and restore a column or reset row heights, with the axes reversed in a vertical strip. Real clients checked clipped edges, popups, interrupted pairs, device changes, a wrapping clock and application-owned clicks. Layout checks kept the keyboard owner visible through panning, letterboxing and late size constraints. A failed Vulkan frame broke the click pair. In `yambaru-desktop-vm` the width went from 853 to 1280 and back. Rows of 240 and 480 became two rows of 360. One run timed out waiting for the earlier named scratchpad launch. The unchanged guest passed on replay, as did the device and navigation guests.
+
+**S08.3** [Protected windows](../README.md#output-color-and-protected-windows) stay masked until a public main-surface commit applies. On the desktop a fresh presentation is required too. A live change to a protected ID takes effect at once. The cast and color checks exercised an unrelated redraw, exact IDs with the same 255-byte prefix, motion halfway through a move, a delayed flip, a clipped parent, panel blur and an unread replacement buffer. Removing a child refitted its parent without accepting the pending configure or app ID. A rejected panel upload kept the old position but a new synchronized grandchild appeared. The wire, export, sharing and desktop guests passed.
 
 ## S09
 

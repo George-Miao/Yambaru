@@ -10,9 +10,9 @@ use smithay::reexports::wayland_server::Resource;
 use smithay::wayland::compositor::{SurfaceAttributes, with_states};
 use yambaru_core::WindowId;
 
-use super::super::scene;
 use super::super::shell::{key, top};
-use super::{State, app, invalid};
+use super::super::{app, scene};
+use super::{State, invalid};
 
 /// Exact, case-sensitive XDG app IDs. Unlisted windows stay paused offscreen.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -112,7 +112,7 @@ impl Budget {
         let surface = top(window).wl_surface();
         let matched = with_states(surface, |data| {
             let app = app::current(data)?;
-            let fps = *self.policy.0.get(&app.id)?;
+            let fps = *self.policy.0.get(app.selector())?;
             data.cached_state
                 .get::<SurfaceAttributes>()
                 .current()

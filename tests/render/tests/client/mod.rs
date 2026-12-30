@@ -223,6 +223,10 @@ impl Client {
         self.window.surface().id().protocol_id()
     }
 
+    pub fn set_app_id(&self, id: &str) {
+        self.window.set_app_id(id);
+    }
+
     pub fn transient(&mut self, app: &str) -> Transient {
         let qh = self.queue.handle();
         let (shell, parent) = self.window.shell();

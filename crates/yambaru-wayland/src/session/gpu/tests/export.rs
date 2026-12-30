@@ -115,6 +115,95 @@ fn parking_revokes_pending_and_completed_exports_only_from_the_affected_head() {
 
 #[test]
 #[ignore = "requires isolated Lavapipe"]
+fn export_keeps_private_pixels_out_of_panel_blur_until_a_public_root_commit() {
+    use std::io::Write;
+
+    use yambaru_core::geometry::{Point, Rect, Size};
+
+    use super::{attach, pixel, workspace};
+
+    async fn capture(session: &mut Session) -> Export {
+        session.fixture_export(0).unwrap();
+        ready(session).await;
+        session.take_export().unwrap().unwrap()
+    }
+
+    workspace::render(1, async |session| {
+        session
+            .configure_graphics(GraphicsConfig {
+                effect: Some(Program::bundled().unwrap()),
+                private_apps: vec!["Vault".into()],
+                ..GraphicsConfig::default()
+            })
+            .unwrap();
+        session.fixture_time(0);
+        session.input(TestInput::Motion(540., 410., 1));
+
+        // The top half is white and the bottom half is black. At y=240
+        // only the preceding 2x2 block contributes white to the blur.
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(&[255; 64 * 32 * 4]).unwrap();
+        file.set_len(64 * 64 * 4).unwrap();
+        let (conn, queue, client, root) = attach(session, &file);
+        let top = client.toplevel.as_ref().unwrap();
+        top.set_app_id("Vault".into());
+        client.attach_buffer(&queue.handle(), &root, &file);
+        conn.flush().unwrap();
+        workspace::settle(session).await;
+        let target = session.state.focused_target().unwrap();
+        session
+            .workspace_float(
+                target.placement,
+                Some(Rect {
+                    origin: Point { x: 288, y: 208 },
+                    size: Size::new(64, 64).unwrap(),
+                }),
+            )
+            .unwrap();
+        workspace::settle(session).await;
+
+        // Dispatch just the metadata, then present an unrelated cursor move.
+        top.set_app_id("Public".into());
+        conn.flush().unwrap();
+        workspace::settle(session).await;
+        session.input(TestInput::Motion(500., 410., 2));
+        let frame = wait(session, 0).await;
+        let bright = pixel(session, 0, 320, 224)[0];
+        let edge = pixel(session, 0, 320, 240)[0];
+        let dark = pixel(session, 0, 320, 256)[0];
+        assert!(bright > 210);
+        assert!(edge.saturating_sub(dark) > 30 && bright.saturating_sub(edge) > 30);
+        assert!(session.flip(frame, session.state.started.elapsed(), frame.frame));
+
+        let masked = capture(session).await;
+        let tint = sample(&masked, 400, 240);
+        assert!(tint[0] > 40 && tint[0] > tint[2]);
+        assert_eq!(sample(&masked, 320, 224), tint);
+        assert_eq!(sample(&masked, 320, 240), tint);
+        assert!(sample(&masked, 500, 410)[0] > 235);
+
+        // Repaint exactly the same bytes under the public ID.
+        client.attach_buffer(&queue.handle(), &root, &file);
+        conn.flush().unwrap();
+        workspace::settle(session).await;
+        let public = capture(session).await;
+        assert!(sample(&public, 320, 224)[0] > 210);
+        let filtered = sample(&public, 320, 240)[0];
+        let dark = sample(&public, 320, 256);
+        assert_eq!(dark, sample(&public, 400, 240));
+        assert!(filtered.saturating_sub(dark[0]) > 30 && filtered < 200);
+
+        // Tightening the live ID must mask even this confirmed public frame.
+        top.set_app_id("Vault".into());
+        conn.flush().unwrap();
+        session.dispatch().unwrap();
+        let restricted = capture(session).await;
+        assert_eq!(sample(&restricted, 320, 240), sample(&restricted, 400, 240));
+    });
+}
+
+#[test]
+#[ignore = "requires isolated Lavapipe"]
 fn workspace_export_and_damage_follow_only_the_confirmed_generation() {
     use yambaru_color::style::Style;
 

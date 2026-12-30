@@ -1656,7 +1656,11 @@ evidence. If SDR restoration fails, do not treat the head as usable.
 `private_apps` matches exact, case-sensitive Wayland app IDs, not window
 titles. Clients supply these IDs; they are not proof of identity. Protected
 windows and their transients are excluded from exports and their effect
-inputs.
+inputs. Changing a window's ID to a protected one hides it immediately.
+Pixels committed under a protected ID stay hidden until the client commits
+a public ID on its main surface. A rejected buffer does not count. On the
+desktop, that commit must also reach the display before capture can include
+the window.
 
 Only `--native --desktop` can reload `private_apps` with SIGHUP.
 Leave `scene.effect` commented out in a desktop profile.

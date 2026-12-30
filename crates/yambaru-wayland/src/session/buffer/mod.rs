@@ -213,6 +213,14 @@ impl Slot {
     }
 }
 
+/// An upload may fail for the root while synchronized descendants still
+/// change. In that case keep the root's previous pixels and role state.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Root {
+    Applied,
+    Retained,
+}
+
 struct Batch {
     root: Weak<WlSurface>,
     members: Vec<Weak<WlSurface>>,
@@ -235,7 +243,8 @@ impl Batch {
         }
     }
 
-    fn publish(self, root: u64) -> Option<WlSurface> {
+    fn publish(self, root: u64) -> Root {
+        let mut change = Root::Applied;
         for member in self.members {
             let Ok(surface) = member.upgrade() else {
                 continue;
@@ -245,11 +254,15 @@ impl Batch {
                 let Some(mut pending) = slot.pending.take_if(|pending| pending.root == root) else {
                     return;
                 };
-                if !pending
+                if pending
                     .sample
                     .as_ref()
                     .is_some_and(|sample| sample.content.failed())
                 {
+                    if slot.generation == root {
+                        change = Root::Retained;
+                    }
+                } else {
                     pending.stack.publish();
                     slot.stack = pending.stack;
                     slot.current = pending.sample;
@@ -261,7 +274,7 @@ impl Batch {
                     .append(&mut pending.callbacks);
             });
         }
-        self.root.upgrade().ok()
+        change
     }
 }
 
@@ -380,19 +393,19 @@ impl Buffers {
     }
 
     /// Called after Smithay has applied the root and all synchronized children.
-    /// False defers role handling until dispatch returns this root. In
-    /// particular a detach must take effect before the next client request.
-    pub fn apply(&mut self, surface: &WlSurface) -> bool {
+    /// None defers role handling until dispatch returns this root. A
+    /// detach must take effect before the next client request.
+    pub fn apply(&mut self, surface: &WlSurface) -> Option<Root> {
         let Some(gpu) = &mut self.0 else {
             on_commit_buffer_handler::<State>(surface);
-            return true;
+            return Some(Root::Applied);
         };
         let Some(root) = with_states(surface, |data| {
             data.data_map
                 .get::<Local>()
                 .map(|slot| slot.borrow().generation)
         }) else {
-            return true;
+            return Some(Root::Applied);
         };
         let mut deferred = false;
         let mut unmapped = false;
@@ -441,11 +454,10 @@ impl Buffers {
                 });
             }
             gpu.batches.insert(root, batch);
-            unmapped
+            unmapped.then_some(Root::Applied)
         } else {
             gpu.batches.remove(&root);
-            batch.publish(root);
-            true
+            Some(batch.publish(root))
         }
     }
 
@@ -528,8 +540,9 @@ impl Buffers {
         self.gpu_mut().information.push(information);
     }
 
-    /// Return exactly the roots whose complete transaction became drawable.
-    pub fn dispatch(&mut self) -> io::Result<Vec<WlSurface>> {
+    /// Report completed transactions, including retained roots whose
+    /// pending role state must be discarded.
+    pub fn dispatch(&mut self) -> io::Result<Vec<(WlSurface, Root)>> {
         let mut changed = Vec::new();
         let Some(gpu) = &mut self.0 else {
             return Ok(changed);
@@ -557,8 +570,10 @@ impl Buffers {
             });
             complete
         }) {
-            if let Some(surface) = batch.publish(root) {
-                changed.push(surface);
+            let surface = batch.root.upgrade();
+            let change = batch.publish(root);
+            if let Ok(surface) = surface {
+                changed.push((surface, change));
             }
         }
         result?;

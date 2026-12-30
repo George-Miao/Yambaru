@@ -40,6 +40,7 @@ pub use workspaces::{
 
 use crate::Trackpad;
 
+mod app;
 mod buffer;
 mod cast;
 mod color;
@@ -400,8 +401,8 @@ impl Session {
             self.dispatch_desktop();
         }
         if let Some(gpu) = &mut self.gpu {
-            for surface in self.state.buffers.dispatch()? {
-                self.state.applied(&surface);
+            for (surface, root) in self.state.buffers.dispatch()? {
+                self.state.published(&surface, root);
             }
             gpu.dispatch(&mut self.state, self.native.as_deref_mut())?;
         } else if let Some(native) = &mut self.native {

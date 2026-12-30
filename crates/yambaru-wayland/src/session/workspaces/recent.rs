@@ -13,11 +13,11 @@ use yambaru_core::scene::{Choice, WindowScope};
 pub(super) use self::switch::Switch;
 use super::dialog::{Dialog, Page};
 use super::navigation::{KEY_DOWN, KEY_UP};
-use super::{Client, Focus, State, Workspaces, app};
+use super::{Client, Focus, State, Workspaces};
 use crate::native::Release;
-use crate::session::REFRESH;
 use crate::session::keyboard::Modifiers;
 use crate::session::shell::{mapped, top};
+use crate::session::{REFRESH, app};
 
 mod switch;
 
@@ -130,7 +130,7 @@ impl Workspaces {
                 let prefix = row.len();
                 with_states(top(root).wl_surface(), |data| {
                     if let Some(application) = app::current(data) {
-                        append(&mut row, &application.id, 30);
+                        append(&mut row, application.selector(), 30);
                     }
                     if let Some(role) = data.data_map.get::<XdgToplevelSurfaceData>()
                         && let Some(title) = &role.lock().unwrap().title
@@ -180,7 +180,9 @@ impl State {
         let focus = self.focused_target().map(|t| t.placement.window);
         let app_id = if scope == WindowScope::App {
             let Some(id) = focus.and_then(|id| lab.recent_client(id)).and_then(|root| {
-                app::committed(&root.window, |app| (!app.is_empty()).then(|| app.clone()))
+                app::committed(&root.window, |app| {
+                    (!app.is_empty()).then(|| app.to_owned())
+                })
             }) else {
                 return;
             };
