@@ -6,6 +6,7 @@ struct Draw {
     opacity: f32,
     selector: u32,
     white: f32,
+    gains: vec3f,
     kind: u32,
     peak: f32,
     seed: u32,
@@ -52,5 +53,5 @@ fn retain(@builtin(position) position: vec4f) -> @location(0) vec4f {
 fn resolve(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
     let pixel = vec2<u32>(position.xy);
     let rgb = textureLoad(source, pixel, 0).rgb;
-    return color_resolve(rgb, draw.kind, draw.peak, pixel, draw.seed);
+    return color_resolve(rgb, draw.kind, draw.peak, pixel, draw.seed, draw.gains);
 }

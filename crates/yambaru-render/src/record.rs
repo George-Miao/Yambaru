@@ -153,9 +153,19 @@ impl Slot {
             } else {
                 pipeline.sdr
             });
+            // Draw.gains starts on a 16-byte boundary; kind fills its fourth
+            // word.
+            let [r, g, b] = target.gains().map(f32::to_bits);
             self.push(
                 48,
-                [target.kind() as u32, target.peak().to_bits(), dest.seed],
+                [
+                    r,
+                    g,
+                    b,
+                    target.kind() as u32,
+                    target.peak().to_bits(),
+                    dest.seed,
+                ],
             );
             self.draw(&self.target, rect);
             self.end();

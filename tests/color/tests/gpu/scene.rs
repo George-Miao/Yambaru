@@ -395,3 +395,58 @@ fn history_matches_full_redraw() {
     assert_eq!(fresh.repaint(), [0, 0, 48, 32]);
     identical(&fresh, &render(&mut gpu, request, scene), dest);
 }
+
+#[test]
+#[ignore = "requires isolated validated Lavapipe"]
+fn temperature_resolves_the_complete_retained_image_without_repainting_layers() {
+    let mut gpu = renderer();
+    let size = [8, 6];
+    let white = upload(&gpu, Format::Xrgb8888, [1, 1], &[[255; 4]]);
+    let draws = [patch(&white, [0, 0], size, 1.0)];
+    let scene = WindowScene {
+        windows: &[],
+        panel: None,
+        damage: None,
+    };
+    for dest in [Destination::Display, Destination::Hdr] {
+        let neutral = target(dest);
+        let warm = neutral.with_temperature(Temperature::new(2800).unwrap());
+        let mut full = plan(size, &draws);
+        full.readback = false;
+        let prior = ready(gpu.windows(full, neutral, SEED, scene).unwrap());
+        let history = prior.history().unwrap();
+        // No layer has changed. Empty surface damage must preserve white
+        // instead of clearing it, but every scanout pixel needs a new tint.
+        let mut unchanged = plan(size, &[]);
+        unchanged.readback = false;
+        unchanged.target.frame += 1;
+        let retained = WindowScene {
+            damage: Some(Damage {
+                previous: &history,
+                rect: [0; 4],
+            }),
+            ..scene
+        };
+        let adjusted = ready(gpu.windows(unchanged, warm, SEED, retained).unwrap());
+        assert_eq!(adjusted.repaint(), [0, 0, 8, 6]);
+        let expected = ready(gpu.windows(plan(size, &draws), warm, SEED, scene).unwrap());
+        assert_eq!(bytes(&adjusted, dest), bytes(&expected, dest));
+        assert_ne!(bytes(&adjusted, dest), bytes(&prior, dest));
+        drop(expected);
+
+        // The warm frame must publish its own output identity. Otherwise
+        // returning to neutral would leave the scanout tinted indefinitely.
+        let history = adjusted.history().unwrap();
+        unchanged.target.frame += 1;
+        let retained = WindowScene {
+            damage: Some(Damage {
+                previous: &history,
+                rect: [0; 4],
+            }),
+            ..scene
+        };
+        let restored = ready(gpu.windows(unchanged, neutral, SEED, retained).unwrap());
+        assert_eq!(restored.repaint(), [0, 0, 8, 6]);
+        assert_eq!(bytes(&restored, dest), bytes(&prior, dest));
+    }
+}

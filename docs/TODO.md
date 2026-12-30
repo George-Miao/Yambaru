@@ -4,7 +4,7 @@ Use the [delivery map](#delivery-map) to find a stage. Each checklist has expand
 
 See [AGENTS.md](../AGENTS.md) for ownership and review, and the README for the [target demo](../README.md#target-demo), [runtime contracts](../README.md#architecture) and [test fixtures](../README.md#test-pipeline).
 
-**Active: authorized background shortcuts (S09.3).** Keep shortcut grants independent of video and revoke held actions on loss of authority. Virtual devices and the stage exit remain open. Hardware qualification is unchanged.
+**Active: authorized background shortcuts (S09.3) and pointer and display controls (S10.2).** The installed shortcut and mixed-service workflows passed. After Stop, Firefox did not consistently report a closed track. Recheck closure, denial of reuse and independent portal recovery. Work in parallel on Super+Escape and per-monitor color temperature. Virtual devices, hardware checks and the deferred Framework performance work remain open.
 
 ## Delivery map
 
@@ -661,6 +661,8 @@ Each measured frame had a GPU sample. Times are p50/p99 in microseconds. Misses 
 Keep rendering on the session thread. The misses include software rendering and validation overhead. They do not establish that CPU rendering or driver stalls delayed input. Repeat on the same physical setup before deciding whether to trial a render thread. Neither the refresh rates nor PQ output here qualify a physical display.
 
 **Background callbacks.** Hidden windows stay paused unless the [window scene lab](../README.md#hidden-window-callbacks) lists their exact app ID at 1 to 30 fps. In the VKMS guest a rejected 31 fps reload retained 5 fps (201 and 201 ms between callbacks). A valid reload applied 2 fps (502 and 503 ms). Both runs kept the same callback clock across hide and reveal. The hidden commits received no presentation feedback claiming they were on screen. The last commit was presented on return.
+
+**S10.2** The [color checks](../README.md#color-qualification) cover warm, neutral and cool white on SDR and PQ targets. Channel gains never exceed one from 2000 to 10000 K. Pinned Lavapipe matched the optical reference for highlights and midtones, preserved neutral pixels exactly and kept captures unchanged. With no changes to the scene, returning from warm to neutral repainted the entire output and restored the original bytes. The checks do not qualify panel hardware.
 
 ## S11
 

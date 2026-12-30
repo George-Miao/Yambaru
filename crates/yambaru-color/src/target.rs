@@ -1,5 +1,7 @@
 use std::fmt;
 
+use crate::Temperature;
+
 /// Destination selector passed to `color_resolve`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(u32)]
@@ -37,6 +39,8 @@ impl std::error::Error for InvalidTarget {}
 pub struct Target {
     kind: Kind,
     white: u16,
+    temperature: Temperature,
+
     // Keep 10% capture headroom exact, including in cache keys.
     peak_tenths: u32,
 }
@@ -45,11 +49,13 @@ impl Target {
     pub const CAPTURE: Self = Self {
         kind: Kind::Capture,
         white: 203,
+        temperature: Temperature::NEUTRAL,
         peak_tenths: 2233,
     };
     pub const SDR: Self = Self {
         kind: Kind::Sdr,
         white: 203,
+        temperature: Temperature::NEUTRAL,
         peak_tenths: 2030,
     };
 
@@ -84,8 +90,29 @@ impl Target {
         Ok(Self {
             kind,
             white,
+            temperature: Temperature::NEUTRAL,
             peak_tenths,
         })
+    }
+
+    /// Changes only the display white point. Capture targets stay neutral.
+    pub const fn with_temperature(self, temperature: Temperature) -> Self {
+        match self.kind {
+            Kind::Capture => self,
+            Kind::Sdr | Kind::Hdr10 => Self {
+                temperature,
+                ..self
+            },
+        }
+    }
+
+    pub const fn temperature(self) -> Temperature {
+        self.temperature
+    }
+
+    /// Linear destination RGB multipliers applied after gamut and tone mapping.
+    pub fn gains(self) -> [f32; 3] {
+        self.temperature.gains(self.kind)
     }
 
     pub const fn kind(self) -> Kind {

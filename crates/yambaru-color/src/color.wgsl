@@ -117,9 +117,10 @@ fn color_threshold(pixel: vec2u, seed: u32) -> f32 {
     return (f32(rank) + 0.5) / 16.0;
 }
 
-fn color_resolve(rgb: vec3f, kind: u32, peak: f32, pixel: vec2u, seed: u32) -> vec4f {
+fn color_resolve(rgb: vec3f, kind: u32, peak: f32, pixel: vec2u, seed: u32, gains: vec3f) -> vec4f {
     let limit = peak * 0.01;
-    let mapped = color_map(rgb, kind, limit);
+    // Attenuate destination light, never the scene or the encoded signal.
+    let mapped = color_map(rgb, kind, limit) * gains;
     var encoded: vec3f;
     var codes: f32;
     if kind == 1u {

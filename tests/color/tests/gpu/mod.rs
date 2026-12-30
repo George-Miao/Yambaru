@@ -1,10 +1,10 @@
 use std::time::{Duration, Instant};
 use std::{env, thread};
 
-use yambaru_color::{Alpha as Representation, Color, Target};
+use yambaru_color::{Alpha as Representation, Color, Target, Temperature};
 use yambaru_render::{Draw, Format, Frame, Layout, Plan, Renderer, Texture};
 
-use crate::oracle::{Alpha, Destination, Light, Source, WHITE};
+use crate::oracle::{Alpha, Destination, Light, Source, WHITE, pq_code, pq_nits};
 
 mod privacy;
 mod scene;
@@ -218,6 +218,64 @@ fn pq10_full_ramp_and_wide_gamut() {
                     .unwrap(),
             );
             assert_eq!(bytes(&dimmer, destination), hdr);
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires isolated validated Lavapipe"]
+fn temperature_attenuates_mapped_display_light_once() {
+    let mut gpu = renderer();
+    // A midtone and a highlight above both knees distinguish attenuation
+    // after mapping from changing exposure before the shoulder.
+    let signals = [520, 1023];
+    let pixels = signals.map(|v| ar30([v; 3], 3));
+    let size = [2, 1];
+    let texture = upload(&gpu, Format::Xrgb2101010, size, &pixels);
+    let mut draw = Draw::new(&texture, [0, 0]);
+    draw.color = Color::PQ;
+    draw.opacity = 0.5;
+    let draws = [draw];
+    let scene = plan(size, &draws);
+    for destination in TARGETS {
+        let base = target(destination);
+        let neutral = ready(gpu.resolve(scene, base, SEED).unwrap());
+        check(&neutral, destination, size, 1, |x, _| {
+            let code = f64::from(signals[x as usize]) / 1023.0;
+            Light::decode(Source::Pq, Alpha::Straight, [code; 3], 0.5)
+        });
+        for kelvin in [3500, 6500, 10_000] {
+            let temperature = Temperature::new(kelvin).unwrap();
+            let output = base.with_temperature(temperature);
+            let frame = ready(gpu.resolve(scene, output, SEED).unwrap());
+            assert_eq!(frame.pixels().unwrap(), neutral.pixels().unwrap());
+            let packed = bytes(&frame, destination);
+            if destination == Destination::Capture || kelvin == 6500 {
+                assert_eq!(packed, bytes(&neutral, destination));
+                continue;
+            }
+            assert_ne!(packed, bytes(&neutral, destination));
+            let gains = temperature.gains(base.kind()).map(f64::from);
+            for (pixel, signal) in packed.iter().zip(signals) {
+                let nits = pq_nits(f64::from(signal) / 1023.0) * 0.5;
+                let [gray, ..] = destination.codes([nits; 3]);
+                // Undo the oracle's transfer before applying each gain.
+                // Both SDR patches stay on the nonlinear sRGB branch.
+                let expected = gains.map(|gain| match destination {
+                    Destination::Hdr => pq_code(pq_nits(gray / 1023.0) * gain),
+                    Destination::Display => {
+                        (gray + 255.0 * 0.055) * gain.powf(1.0 / 2.4) - 255.0 * 0.055
+                    }
+                    Destination::Capture => unreachable!(),
+                });
+                let got = unpack(pixel, destination);
+                for (actual, ideal) in got.into_iter().zip(expected) {
+                    assert!(
+                        actual.abs_diff(ideal.round() as u16) <= 1,
+                        "{destination:?} {kelvin} K {signal}: {got:?} vs {expected:?}"
+                    );
+                }
+            }
         }
     }
 }

@@ -260,13 +260,26 @@ impl Renderer {
             color: d.target,
             revision: self.revision,
         });
+        let full = scene.repaint;
         let compatible = scene.damage.is_some_and(|damage| {
             let slot = &damage.previous.slot;
-            slot.identity == identity
-                && slot.target.size == plan.size
+            slot.identity.zip(identity).is_some_and(|(old, next)| {
+                let color = old.color.with_temperature(next.color.temperature());
+                Identity { color, ..old } == next
+            }) && slot.target.size == plan.size
                 && Rc::ptr_eq(&slot.target.gpu, &self.gpu)
         });
         scene.retain(compatible);
+        // A white point change affects every packed pixel but no linear
+        // pixels. Do not sample undamaged layers or reapply overlays.
+        let repaint = if scene
+            .damage
+            .is_some_and(|d| d.previous.slot.identity != identity)
+        {
+            full
+        } else {
+            scene.repaint
+        };
         // Prefer a compatible slot when outputs use different sizes or paths.
         let matches = |f: &Flight| {
             f.reusable
@@ -314,7 +327,7 @@ impl Renderer {
             flight.hook.clone_from(&self.hook);
         }
         flight.previous = scene.damage.map(|d| d.previous.clone());
-        let result = flight.submit(scene, start, identity);
+        let result = flight.submit(scene, start, identity, repaint);
         if !flight.pending {
             // Ordinary errors leave the queue unchanged. Device loss during
             // submission is different: the driver may already own the work.
@@ -337,6 +350,7 @@ impl Flight {
         scene: Scene<'_>,
         start: Instant,
         identity: Option<Identity>,
+        repaint: vk::Rect2D,
     ) -> Result<Frame, Error> {
         let plan = scene.plan;
         let slot = Rc::get_mut(&mut self.slot).expect("admission selected an idle, unpinned slot");
@@ -463,7 +477,7 @@ impl Flight {
             },
             slot: Rc::clone(&self.slot),
             sync_file,
-            repaint: crate::window::edges(scene.repaint),
+            repaint: crate::window::edges(repaint),
         })
     }
 }
@@ -628,7 +642,7 @@ impl Drop for Slot {
 }
 
 impl Frame {
-    /// Actual physical LTRB repaint after damage qualification and expansion.
+    /// Physical LTRB output damage after composition and display adjustment.
     pub fn repaint(&self) -> [i32; 4] {
         self.repaint
     }

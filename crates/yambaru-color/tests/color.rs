@@ -48,7 +48,7 @@ fn optical_functions_lower_to_vulkan_without_optional_features() {
         @fragment
         fn output(@location(0) pixel: vec4f, @builtin(position) pos: vec4f) -> @location(0) vec4f {
             let decoded = color_decode(pixel, 0u, 203.0);
-            return color_resolve(decoded.rgb, 1u, 1000.0, vec2u(pos.xy), 0u);
+            return color_resolve(decoded.rgb, 1u, 1000.0, vec2u(pos.xy), 0u, vec3f(1.0));
         }
     "#;
     let source = [WGSL, fragment].concat();
