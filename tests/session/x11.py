@@ -54,7 +54,10 @@ set name [lindex $argv 0]
 proc mark {event} {close [open "$::name.$event" w]}
 entry .input -insertofftime 0
 pack .input -fill both -expand 1
-bind .input <FocusIn> {mark focused}
+bind .input <FocusIn> {
+    mark focused
+    if {$::name eq "first" && [.input get] eq "abcd"} {after idle offered}
+}
 bind .input <KeyRelease-c> {
     if {[.input get] ne "abc"} {exit 1}
     clipboard clear
@@ -64,6 +67,22 @@ bind .input <KeyRelease-c> {
 bind .input <KeyRelease-d> {
     if {[.input get] ne "abcd"} {exit 1}
     mark typed
+}
+# The second paste must go through Tk's class binding. Wait for X11 to
+# lose ownership of its original selection before accepting the chord.
+proc offered {} {
+    if {[selection own -selection CLIPBOARD] ne "" ||
+            [catch {clipboard get -type UTF8_STRING} text]} {after 20 offered; return}
+    if {$text ne "xyz"} {exit 1}
+    mark offered
+}
+if {$name eq "first"} {
+    # The toplevel bind tag follows Entry, even if fetching the selection
+    # dispatched a nested event loop before insertion finished.
+    bind . <<Paste>> {
+        if {[.input get] ne "abcdxyz"} {exit 1}
+        mark pasted
+    }
 }
 
 # A real X11 override-redirect menu and Tk's native keyboard grab. Escape,
@@ -164,6 +183,10 @@ def reader():
         for byte in expected:
             if os.read(0, 1) != bytes([byte]):
                 raise SystemExit(1)
+        if event == "pasted":
+            # OSC 52 asks the focused Wayland terminal, not a separate
+            # clipboard process, to offer the synthetic reply (xyz).
+            os.write(1, b"\033]52;c;eHl6\033\\")
         os.write(1, b".")
         (ROOT / event).touch()
     signal.pause()
@@ -194,6 +217,8 @@ def client(name):
             for line in foot.stderr:
                 if re.search(rb"wl_data_device[@#]\d+\.selection\(wl_data_offer", line):
                     (ROOT / "offer").touch()
+                elif re.search(rb"wl_data_device[@#]\d+\.set_selection\(wl_data_source", line):
+                    (ROOT / "reply").touch()
         wait_for(lambda: not any(os.path.lexists(path) for path in paths))
         (ROOT / "released").touch()
     else:
@@ -342,6 +367,16 @@ def workflow(keyboard):
     ctrl(keyboard, e.KEY_LEFTSHIFT, e.KEY_V)
     home, current = shown(home["presented_frame"], "pasted")
     assert current == terminal
+    wait_for((ROOT / "reply").exists)
+    chord(keyboard, e.KEY_PAGEDOWN)
+    away, current = shown(home["presented_frame"], "first.offered", retired={identity(home["workspace"])})
+    assert current == first
+    ctrl(keyboard, e.KEY_V)
+    away, current = shown(away["presented_frame"], "first.pasted")
+    assert current == first
+    chord(keyboard, e.KEY_PAGEUP)
+    home, current = shown(away["presented_frame"], "reply", retired={identity(away["workspace"])})
+    assert current == terminal
 
     # Lose a live X window. Its server and placement must disappear without
     # taking the original native application or its keyboard focus with them.
@@ -414,7 +449,7 @@ if __name__ == "__main__":
         with devices(keys=KEYS) as (keyboard, _), open_pad():
             with redirect_stdout(None):
                 workflow(keyboard)
-            print("X11: visible menus, Escape, activation, focus, paste into foot, restart, close and shutdown")
+            print("X11: visible menus, Escape, activation, focus, clipboard both ways, restart, close and shutdown")
             with redirect_stdout(None):
                 lock_phase(keyboard)
             print("X11: locked inventory hidden and live entry unchanged")
