@@ -195,6 +195,7 @@ impl State {
         // xdg_toplevel.set_parent promotes direct children on unmap and
         // role destruction. Remapping must not recreate the old hierarchy.
         let root = top(window).wl_surface();
+        self.retire_assistance(root);
         self.retire_shortcut_owner(root);
         let parent = edit_parent(root, Option::take);
         for (child, _) in &self.windows {
@@ -602,6 +603,7 @@ impl XdgShellHandler for State {
     }
 
     fn app_id_changed(&mut self, surface: ToplevelSurface) {
+        self.assist_identity_changed(surface.wl_surface());
         self.shortcut_identity_changed(surface.wl_surface());
         // A protected rename retires a listed window immediately. Returning
         // to a public name must not relist it before a fresh root commit.
@@ -623,6 +625,7 @@ impl XdgShellHandler for State {
         // its first buffer is not, so assigning it is equivalent to null.
         if let Some(parent) = surface.parent() {
             if mapped(&parent) {
+                self.retire_assistance(surface.wl_surface());
                 self.retire_shortcut_owner(surface.wl_surface());
             } else {
                 edit_parent(surface.wl_surface(), |parent| *parent = None);
@@ -708,6 +711,7 @@ impl XdgShellHandler for State {
         let Ok(grab) = self.popups.grab_popup(root, popup, &self.seat, serial) else {
             return;
         };
+        self.revoke_assistance();
         let keyboard = self.keyboard.clone();
         keyboard.set_focus(self, grab.current_grab(), serial);
         keyboard.set_grab(self, PopupKeyboardGrab::new(&grab), serial);

@@ -19,6 +19,7 @@ use crate::session::cast::tests::Portal;
 use crate::session::tests::attach_window;
 use crate::{GrabOwner, GraphicsConfig, OutputConfig, SceneProfile, SignalPolicy, WindowConfig};
 
+mod assist;
 mod capture;
 mod corners;
 mod feedback;
@@ -136,6 +137,8 @@ fn desktop_exposes_activation_and_forwards_f12_without_ime_admission() {
         queue.dispatch_pending(&mut client).unwrap();
     }
     assert!(client.globals.contains("xdg_activation_v1"));
+    assert!(!client.globals.contains("zwp_virtual_keyboard_manager_v1"));
+    assert!(!client.globals.contains("zwlr_virtual_pointer_manager_v1"));
     assert!(client.globals.contains("xdg_wm_dialog_v1"));
     assert!(
         client

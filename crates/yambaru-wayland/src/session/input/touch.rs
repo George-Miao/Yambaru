@@ -162,8 +162,12 @@ impl State {
             && (self.popup_grab.is_some() || (!self.grabbed() && !self.keyboard.is_grabbed()))
     }
 
+    pub(super) fn touch_active(&self) -> bool {
+        self.touch.as_ref().is_some_and(|touch| !touch.idle())
+    }
+
     pub(in crate::session) fn sync_touches(&mut self) {
-        if self.touch.as_ref().is_none_or(Contacts::idle) {
+        if !self.touch_active() {
             return;
         }
         let mut touch = self.touch.take().unwrap();

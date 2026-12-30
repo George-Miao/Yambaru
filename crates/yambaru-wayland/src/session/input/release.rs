@@ -1,5 +1,6 @@
 //! During unplug, a key up can precede removal of its input source. Only a
-//! release command waits for reconciliation. All client ups are immediate.
+//! release action or approval waits for reconciliation. Client ups are
+//! immediate.
 
 use std::time::Instant;
 
@@ -93,6 +94,7 @@ impl State {
             .front()
             .map(|r| r.due)
             .into_iter()
+            .chain(self.assistance.release_deadline())
             .chain(self.recent_release().map(|(due, _)| due))
             .chain(self.switch_release().map(|_| self.started))
             .min()
@@ -104,6 +106,9 @@ impl State {
         force: bool,
         mut live: impl FnMut(native::Release) -> bool,
     ) {
+        if !force {
+            self.settle_assistance(now, &mut live);
+        }
         if !force && let Some(source) = self.switch_release() {
             if live(source) {
                 self.enter_switch();

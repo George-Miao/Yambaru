@@ -543,9 +543,24 @@ impl State {
     // A popup can resolve to its parent and a promoted preview can still
     // be on screen. Require the live keyboard resource and presented owner.
     pub(in crate::session) fn window_source(&self) -> Option<Lifetime> {
+        if self.window_focus_pending() {
+            return None;
+        }
+        self.presented_window_source()
+    }
+
+    pub(in crate::session) fn window_focus_pending(&self) -> bool {
+        self.workspaces
+            .as_ref()
+            .is_some_and(|lab| lab.pending_focus.is_some())
+    }
+
+    // A pending ordinary map has not earned the keyboard yet. It can
+    // suspend an existing grant, never authorize a new one.
+    pub(in crate::session) fn presented_window_source(&self) -> Option<Lifetime> {
         let lab = self.workspaces.as_ref()?;
         if self.popup_grab.is_some()
-            || lab.pending_focus.is_some()
+            || !matches!(lab.pending_focus, None | Some(super::Focus::Window(_)))
             || lab.reveal.is_some()
             || lab.follow.is_some()
         {
@@ -939,6 +954,11 @@ impl State {
             }
             Shortcut::StopSharing => self.stop_sharing(),
             Shortcut::StopGlobalShortcuts => self.revoke_global_shortcuts(),
+            Shortcut::AssistWindow { app_id, command } => {
+                if press.is_some() {
+                    self.arm_assistance(app_id, command);
+                }
+            }
             Shortcut::GlobalShortcut { app_id, name } => {
                 if let Some(code) = press {
                     self.global_press(&app_id, &name, code);

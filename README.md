@@ -231,8 +231,9 @@ Every layout that can open a list must have a usable shortcut in it.
 Mode entries and prefixes use press without a cooldown. A prefix needs
 `name` and no `command`. Inside a mode, Escape, Page Up, Page Down, F12,
 lock, `stop-sharing` and `stop-global-shortcuts` chords are reserved.
-The Alt-Tab switcher, [background shortcuts](#background-shortcuts) and
-recovery shortcuts for minimized and stashed windows require a
+The Alt-Tab switcher, [background shortcuts](#background-shortcuts),
+[window assistance](#window-assistance) and recovery shortcuts for
+minimized and stashed windows require a
 [base shortcut](#desktop-shortcuts).
 
 ### Switch recent windows
@@ -1192,6 +1193,58 @@ action = "stop-global-shortcuts"
   To withdraw permission, remove the action and reload, keeping the stop
   key. Changing `desktop.global_shortcuts` itself requires a new login.
 
+## Window assistance
+
+For a local navigation aid, bind a trusted program to an exact app ID.
+There is no default binding, public input socket or network service.
+You do not need portals, screen sharing or background shortcuts.
+
+```toml
+version = 1
+
+[[keyboard.extra_bindings]]
+code = 49
+modifiers = ["super"]
+action = "assist-window"
+app_id = "org.example.Reader"
+command = ["/absolute/path/to/your-navigation-helper"]
+```
+
+Replace both the app ID and executable. This example uses **Super + N**
+on a US keyboard. Use a free base chord containing Super, on press with
+no cooldown. Arguments are literal. A helper runs as your user, not in a
+sandbox. Only configure a program you trust. An app ID is a selector,
+not proof of who published the app.
+
+Focus the intended native window, press the chord and release every key
+within ten seconds. The chord must come from a live physical keyboard.
+The window must be visible, public and still focused. A preview, popup,
+attached dialog, grabbed or inhibited seat, active input method field or
+managed X11 client cannot receive a grant. An unconfirmed focus change
+pauses delivery. **Use the physical keyboard, pointer or touchpad to take
+over.** Losing focus, changing the app ID or its privacy status, replacing
+the keyboard profile, locking, leaving the seat or disconnecting the helper
+ends the grant. It never follows another window of the same application.
+Each use needs fresh approval. A grant lasts at most five minutes.
+
+This is a restricted navigation interface, not general desktop control:
+
+- The direct child receives `WAYLAND_SOCKET` for a private registry, not
+  the desktop display. It sees only a keymap seat and version 1 of
+  `zwp_virtual_keyboard_manager_v1` and `zwlr_virtual_pointer_manager_v1`.
+  Use one device of each kind at most. Return the supplied sealed XKB
+  keymap descriptor unchanged. The seat sends no physical input events.
+- Use one unmodified arrow, Home, End, Page Up or Page Down at a time.
+  Its symbol must match the current layout. A key held for two seconds
+  ends the grant. No text, modifier keys or compositor commands.
+- With the pointer already over the approved root surface, send a single
+  relative motion or wheel axis per frame. Motion stays on that surface
+  and is limited to 64 logical pixels per axis. No clicks, absolute
+  positioning or focus changes. Unsupported input ends the grant.
+- Bind each manager once. A helper may send up to 240 device requests
+  per second, with at most 32 input events queued and 16 recipients per
+  device. Exceeding a limit ends the grant.
+
 ## Pick a window
 
 To let a script ask which window you mean, put this in the [desktop
@@ -1415,6 +1468,7 @@ nix build -L .#checks.x86_64-linux.yambaru-cast-vm
 nix build -L .#checks.x86_64-linux.yambaru-window-cast-vm
 nix build -L .#checks.x86_64-linux.yambaru-output-cast-vm
 nix build -L .#checks.x86_64-linux.yambaru-browser-cast-vm
+nix build -L .#checks.x86_64-linux.yambaru-assist-vm
 nix build -L .#checks.x86_64-linux.yambaru-shortcuts-vm
 nix build -L .#checks.x86_64-linux.yambaru-portal-services-vm
 nix build -L .#checks.x86_64-linux.yambaru-navigation-vm
@@ -1451,6 +1505,10 @@ approval, PipeWire video, excluded pixels and revocation. The two-head
 `yambaru-output-cast-vm` checks monitor changes on the same stream.
 `yambaru-browser-cast-vm` uses Firefox's normal permission prompt and
 checks the video seen by a local page when you switch windows or stop.
+`yambaru-assist-vm` checks the approval chord, private registry, wrong-window
+refusal, local takeover, permission withdrawal and lock. Its helper only
+inspects the registry. The headless check exercises delivery and balanced
+releases on separate client connections.
 `yambaru-shortcuts-vm` checks background actions without screen sharing,
 including revocation while a key is held. `yambaru-portal-services-vm`
 checks independent service recovery and logout with both features enabled.

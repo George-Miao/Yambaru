@@ -135,6 +135,29 @@ name='private-argument'
 }
 
 #[test]
+fn assist_window_checks_literal_argv_without_a_portal_or_an_installed_helper() {
+    let tmp = scratch();
+    let dir = tmp.path();
+    for (program, status) in [
+        ("/private-argument/helper", 0),
+        ("private-argument/helper", 1),
+    ] {
+        let profile = format!(
+            r"version=1
+[[keyboard.bindings]]
+code=49
+modifiers=['super']
+action='assist-window'
+app_id='org.example.private-argument'
+command=['{program}', 'private-argument']
+"
+        );
+        fs::write(dir.join("desktop.toml"), profile).unwrap();
+        check(dir, &CHECK, status);
+    }
+}
+
+#[test]
 fn xwayland_requires_a_packaged_satellite_unless_overridden() {
     let tmp = scratch();
     let dir = tmp.path();

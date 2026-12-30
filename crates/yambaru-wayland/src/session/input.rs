@@ -1,6 +1,7 @@
 use std::rc::Rc;
 use std::time::Instant;
 
+pub(super) use assist::Assistance;
 pub(super) use constraints::{Constraints, Regions};
 pub(super) use keys::Keys;
 use smithay::backend::input::ButtonState;
@@ -21,6 +22,7 @@ use super::State;
 use super::layer::{Band, Surface};
 use crate::native::{FingerScroll, Owner};
 
+mod assist;
 mod confine;
 mod constraints;
 mod inhibit;
@@ -100,6 +102,9 @@ impl State {
         let surface = window
             .and_then(Window::toplevel)
             .map(|top| top.wl_surface().clone());
+        if self.assistance.armed() && self.keyboard.current_focus() != surface {
+            self.revoke_assistance();
+        }
         self.keyboard
             .clone()
             .set_focus(self, surface, SERIAL_COUNTER.next_serial());
@@ -117,6 +122,7 @@ impl State {
     }
 
     pub(super) fn cancel_input(&mut self) {
+        self.revoke_assistance();
         self.cancel_touches();
         if self.locked() {
             self.detach_keyboard();

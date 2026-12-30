@@ -12,7 +12,7 @@ use std::task::Poll;
 use std::time::Instant;
 
 pub(super) use config::Source;
-use futures_lite::future::or;
+use futures_lite::future::{or, zip};
 use yambaru::next;
 use yambaru_ipc::{Handle, Pick, PickKind, Server};
 use yambaru_wayland::keyboard::Request;
@@ -264,6 +264,7 @@ pub(super) async fn run(
     }
     let launcher = desktop.then(|| launch::Launcher::new(socket, bridge.as_ref()));
     let mut locker = desktop.then(launch::Locker::default);
+    let mut assist = launch::Assist::default();
     let mut shell = None;
     let publisher = server.handle();
 
@@ -471,6 +472,16 @@ pub(super) async fn run(
                 for request in requests {
                     match request {
                         Request::Spawn(command) => launcher.spawn(command),
+                        Request::Assist { id, command } => {
+                            let mut session = session.borrow_mut();
+                            if session.assistance_recipient(id).is_some_and(|pid| {
+                                bridge.as_ref().is_none_or(|bridge| bridge.independent(pid))
+                            }) {
+                                assist.request(&mut session, id, command);
+                            } else {
+                                session.end_assistance(id);
+                            }
+                        }
                         Request::Scratchpad { name, command } => {
                             match session.borrow_mut().open_scratchpad(&name) {
                                 Ok(Some(peer)) => launcher.scratchpad(command, peer),
@@ -483,6 +494,9 @@ pub(super) async fn run(
                         Request::Quit => return Ok(()),
                     }
                 }
+                // Recheck offers after dispatch and reload, even when a lock
+                // or seat change prevented any new requests.
+                assist.sync(&mut session.borrow_mut());
             }
             export.dispatch(&mut session.borrow_mut(), event);
             let deadline = session.borrow().deadline();
@@ -497,6 +511,14 @@ pub(super) async fn run(
                     return pending().await;
                 };
                 locker.wait().await;
+                Ok(None)
+            };
+            let assistance = async {
+                if let Some(id) = assist.wait().await {
+                    // Withdraw before dispatching any buffered requests from
+                    // a connection inherited past the direct child's exit.
+                    session.borrow_mut().end_assistance(id);
+                }
                 Ok(None)
             };
             let broker = async {
@@ -566,7 +588,7 @@ pub(super) async fn run(
                 loading.set(prepare());
                 Ok(None)
             };
-            let services = or(broker, or(admission, or(satellite, image)));
+            let services = or(assistance, or(broker, or(admission, or(satellite, image))));
             let wake = or(supervisor, or(selection, or(announcements, services)));
             event = next(ready, deadline, or(settings, wake))
                 .await?
@@ -609,9 +631,10 @@ pub(super) async fn run(
     if let Some(speech) = speech {
         speech.revoke();
     }
+    assist.revoke(&mut session.borrow_mut());
     // Revoke portal grants before draining GPU and scanout uses, even on
-    // a failed display or IPC turn.
-    let drained = {
+    // a failed display or IPC turn. A late helper exec must not delay this.
+    let drain = async {
         let mut session = session.into_inner();
         let stopped = match portal {
             Some(portal) => portal.settle(&mut session).await,
@@ -619,6 +642,7 @@ pub(super) async fn run(
         };
         stopped.and(session.drain().await)
     };
+    let ((), drained) = zip(assist.settle(), drain).await;
     if let Some(locker) = locker {
         locker.settle().await;
     }

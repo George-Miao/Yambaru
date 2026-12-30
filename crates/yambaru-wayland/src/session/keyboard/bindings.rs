@@ -1,6 +1,7 @@
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
+use std::path::Path;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -99,6 +100,7 @@ impl Action {
                     | Self::ToggleMonocle
                     | Self::ToggleSplit
                     | Self::SwitchSharing
+                    | Self::AssistWindow { .. }
                     | Self::GlobalShortcut { .. }
                     | Self::TogglePresentation
                     | Self::Screenshot
@@ -415,16 +417,6 @@ fn validate_globals(commands: &[Resolved], groups: u32) -> io::Result<bool> {
         match &binding.action {
             Action::StopGlobalShortcuts => stop = true,
             Action::GlobalShortcut { app_id, name } => {
-                if !(1..=255).contains(&app_id.len())
-                    || !app_id
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
-                {
-                    return Err(invalid(
-                        "global shortcut app_id requires 1-255 ASCII letters, digits, dots, \
-                         hyphens or underscores",
-                    ));
-                }
                 if !valid_shortcut_name(name) {
                     return Err(invalid(
                         "global shortcut name requires 1-64 ASCII letters, digits, dots, hyphens \
@@ -484,23 +476,38 @@ impl Table<'_> {
                     "shortcut label requires 1-96 bytes without controls or surrounding whitespace",
                 ));
             }
-            let global = matches!(binding.action, Action::GlobalShortcut { .. });
-            if nested && (global || binding.action == Action::StopGlobalShortcuts) {
-                return Err(invalid("global shortcuts require a base binding"));
+            let app = match &binding.action {
+                Action::GlobalShortcut { app_id, .. } | Action::AssistWindow { app_id, .. } => {
+                    Some(app_id)
+                }
+                _ => None,
+            };
+            if nested && (app.is_some() || binding.action == Action::StopGlobalShortcuts) {
+                return Err(invalid("this shortcut requires a base binding"));
             }
-            if global && !binding.modifiers.logo {
-                return Err(invalid("global shortcuts require Super"));
+            if let Some(app_id) = app {
+                if !binding.modifiers.logo {
+                    return Err(invalid("application shortcuts require Super"));
+                }
+                if !(1..=255).contains(&app_id.len())
+                    || !app_id
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+                {
+                    return Err(invalid(
+                        "shortcut app_id requires 1-255 ASCII letters, digits, dots, hyphens or \
+                         underscores",
+                    ));
+                }
             }
             let mode_key = nested || matches!(binding.action, Action::EnterMode(_));
             if mode_key && (binding.trigger != Trigger::Press || binding.cooldown_ms != 0) {
                 return Err(invalid("mode shortcuts require a press without cooldown"));
             }
-            if (global || binding.action.protective())
+            if (app.is_some() || binding.action.protective())
                 && (binding.trigger != Trigger::Press || binding.cooldown_ms != 0)
             {
-                return Err(invalid(
-                    "lock, stop-sharing and global shortcuts require a press without cooldown",
-                ));
+                return Err(invalid("this shortcut requires a press without cooldown"));
             }
             if binding.action.desktop_press() && binding.trigger != Trigger::Press {
                 return Err(invalid("this desktop action requires a press"));
@@ -518,6 +525,14 @@ impl Table<'_> {
             }
             if let Action::Spawn(argv) = &binding.action {
                 validate_command(argv)?;
+            }
+            if let Action::AssistWindow { command, .. } = &binding.action {
+                validate_command(command)?;
+                if !Path::new(&command[0]).is_absolute() {
+                    return Err(invalid(
+                        "assist-window requires an absolute executable path",
+                    ));
+                }
             }
             if let Action::ToggleWindowTag(name) | Action::ToggleWorkspaceSubscription(name) =
                 &binding.action
@@ -558,7 +573,7 @@ impl Table<'_> {
                         "mode shortcut conflicts with a protective shortcut",
                     ));
                 }
-                if (switching || mode_key || global) && !reachable(map, blocked, chord) {
+                if (switching || mode_key || app.is_some()) && !reachable(map, blocked, chord) {
                     if implicit {
                         continue;
                     }
@@ -760,6 +775,19 @@ impl<I> Policy<I> {
         Some(modifiers)
     }
 
+    // XKB can retain a latched or locked modifier after the physical up.
+    // Only keys passed to XKB can supply a modifier for an assistance grant.
+    fn held_modifiers(&self, group: u32) -> Option<Modifiers> {
+        let mut modifiers = Modifiers::default();
+        for (&code, held) in &self.held {
+            if !matches!(held.end, End::Forward) {
+                return None;
+            }
+            modifiers = modifiers.with(self.bindings.blocked.get(&(code, group))?)?;
+        }
+        Some(modifiers)
+    }
+
     fn guarded_chord(&self, gate: Gate, (code, modifiers, group): Chord) -> Option<Route<I>> {
         let physical = self.with_blocked(modifiers)?;
         let command = self.bindings.commands.get(&(code, physical, group))?;
@@ -843,6 +871,8 @@ impl<I> Policy<I> {
             if !gate.admits(&command.binding.action)
                 || (matches!(command.binding.action, Action::GlobalShortcut { .. })
                     && self.with_blocked(modifiers) != Some(modifiers))
+                || (matches!(command.binding.action, Action::AssistWindow { .. })
+                    && (self.pending() || self.held_modifiers(chord.2) != Some(modifiers)))
             {
                 (Route::Consume, End::Consume)
             } else if command.binding.trigger == Trigger::Release {

@@ -95,6 +95,10 @@ impl<I> Policy<I> {
         }
     }
 
+    pub(in crate::session) fn keymap(&self) -> &str {
+        &self.text
+    }
+
     pub(in crate::session) fn status(&self) -> Status<'_> {
         Status {
             group: self.group,

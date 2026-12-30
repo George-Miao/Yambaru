@@ -13,7 +13,7 @@ drm-ffi.workspace = true
 input = { workspace = true, features = ["udev"] }
 libc.workspace = true
 memmap2.workspace = true
-rustix = { workspace = true, features = ["fs", "net", "process", "time"] }
+rustix = { workspace = true, features = ["event", "fs", "net", "process", "time"] }
 smithay = { workspace = true, features = ["desktop", "renderer_pixman", "wayland_frontend"] }
 wayland-client.workspace = true
 wayland-protocols = { workspace = true, features = ["server"] }
@@ -25,4 +25,5 @@ yambaru-render.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+wayland-protocols-misc.workspace = true
 wayland-protocols-wlr.workspace = true

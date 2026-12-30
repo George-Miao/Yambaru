@@ -38,7 +38,7 @@ fn idle_release_uses_the_original_command_at_the_boundary() {
         with_release(|sources, _peer| {
             state.native_key(1, F, true, 1, false, None);
             let before = Instant::now();
-            state.native_key(1, F, false, 2, false, sources.release());
+            state.native_key(1, F, false, 2, false, Some(sources));
             let due = state.release_deadline().unwrap();
             assert!((before + REFRESH..=Instant::now() + REFRESH).contains(&due));
             let next = Profile {
@@ -69,9 +69,9 @@ fn a_lost_batch_spends_neither_cooldown() {
             with_release(|sources, peer| {
                 state.native_key(1, F, true, 1, false, None);
                 state.native_key(1, G, true, 2, false, None);
-                state.native_key(1, F, false, 3, false, sources.release());
+                state.native_key(1, F, false, 3, false, Some(sources));
                 let first = state.release_deadline().unwrap();
-                state.native_key(1, G, false, 4, false, sources.release());
+                state.native_key(1, G, false, 4, false, Some(sources));
                 assert_eq!(state.release_deadline(), Some(first));
                 if lost {
                     drop(peer);
@@ -89,14 +89,14 @@ fn revoke_and_seat_loss_disarm_only_pending_commands() {
     with_keyboard(|state| {
         with_release(|sources, _peer| {
             state.native_key(1, F, true, 1, false, None);
-            state.native_key(1, F, false, 2, false, sources.release());
+            state.native_key(1, F, false, 2, false, Some(sources));
             let old = state.release_deadline().unwrap();
             state.revoke_key(2, F);
             assert_eq!(state.release_deadline(), Some(old));
             state.revoke_key(1, F);
             assert_eq!(state.release_deadline(), None);
             state.native_key(1, F, true, 3, false, None);
-            state.native_key(1, F, false, 4, false, sources.release());
+            state.native_key(1, F, false, 4, false, Some(sources));
             let due = state.release_deadline().unwrap();
             for layout in ["fr", "de"] {
                 let next = Profile {

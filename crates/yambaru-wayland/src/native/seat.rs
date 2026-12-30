@@ -309,6 +309,7 @@ pub(super) struct Seat {
     private: bool,
     held: Vec<Press>,
     sequences: Vec<Sequence>,
+    consumed_gesture: bool,
     scroll: FingerScroll<()>,
     awaiting_motion: Option<u64>,
 }
@@ -347,6 +348,12 @@ impl Seat {
                 .any(|press| matches!(press.control, Control::Button(_)))
     }
 
+    // A reserved swipe has no recipient. Remember the local interaction
+    // only until this event has been translated.
+    pub(super) fn take_consumed_gesture(&mut self) -> bool {
+        std::mem::take(&mut self.consumed_gesture)
+    }
+
     pub fn count(&self, buttons: bool) -> usize {
         self.held
             .iter()
@@ -362,6 +369,7 @@ impl Seat {
     pub fn measure(&mut self, enabled: bool) {
         self.private = !enabled;
         if self.private {
+            self.consumed_gesture = false;
             self.awaiting_motion = None;
             self.stats.last_gesture = None;
         }
@@ -590,6 +598,7 @@ impl Seat {
                 }
             }
         };
+        self.consumed_gesture |= sequence.owner.is_none() && !self.private;
         sequence.event(phase, time)
     }
 

@@ -163,6 +163,7 @@ struct State {
     seat: Seat<Self>,
     keyboard: KeyboardHandle<Self>,
     keys: input::Keys,
+    assistance: input::Assistance,
     shortcuts: Option<KeyboardShortcutsInhibitState>,
     ime: Option<ime::Ime>,
     pointer: PointerHandle<Self>,
@@ -280,6 +281,7 @@ impl Session {
                 self.gpu.as_ref().map(|gpu| gpu.poll_ready(cx)),
                 self.gpu.as_ref().map(|_| self.state.buffers.poll_ready(cx)),
                 Some(self.server.poll_ready(cx)),
+                Some(self.state.assistance.poll_ready(cx)),
                 self.nested
                     .as_ref()
                     .map(|nested| nested.host.poll_ready(cx)),
@@ -296,6 +298,7 @@ impl Session {
             .desktop_deadline()
             .into_iter()
             .chain(self.state.idle_deadline())
+            .chain(self.state.assistance.deadline())
             .chain(self.native.as_deref().and_then(native::Native::deadline))
             .chain(self.state.retired.deadline())
             .chain(self.state.scratchpad_deadline())
@@ -529,6 +532,13 @@ impl Session {
         }
         self.state.sync_data_control();
         self.state.sync_touches();
+        if self.state.assistance.armed() {
+            let drained = self
+                .native
+                .as_ref()
+                .is_none_or(|native| native.drained_input().is_some());
+            self.state.dispatch_assistance(drained);
+        }
         self.state.publish_workspace_lists();
         // Expiry, admission and retirement can all drop a final primary
         // read after buffer dispatch, including the last source of a wake.
@@ -550,6 +560,7 @@ impl Session {
             gpu.input(input);
         }
         let state = &mut self.state;
+        state.revoke_assistance();
         match input {
             TestInput::Motion(x, y, time) => state.motion((x, y).into(), time),
             TestInput::Relative(dx, dy, time_us) => state.relative((dx, dy), (dx, dy), time_us),
@@ -624,6 +635,7 @@ impl State {
             seat,
             keyboard,
             keys: input::Keys::default(),
+            assistance: input::Assistance::default(),
             shortcuts: None,
             ime: None,
             pointer,

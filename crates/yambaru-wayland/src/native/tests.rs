@@ -263,6 +263,8 @@ fn residual_swipes_are_consumed_and_other_sequences_keep_their_owner() {
     };
     for phase in [Phase::Begin, update, Phase::End { cancelled: false }] {
         assert!(seat.gesture(1, Gesture::Swipe, 3, phase, 1).is_none());
+        assert!(seat.take_consumed_gesture());
+        assert!(!seat.take_consumed_gesture());
     }
     assert_eq!(seat.stats.swipes_3, 1);
     let reserved = seat.stats.last_gesture.unwrap();
@@ -333,6 +335,9 @@ fn latest_begin_survives_overlapping_devices_but_not_a_private_interval() {
     assert_eq!((latest.fingers, latest.state), (4, GestureState::Cancelled));
 
     seat.measure(false);
+    seat.gesture(2, Gesture::Swipe, 3, Phase::Begin, 5);
+    seat.gesture(2, Gesture::Swipe, 3, Phase::End { cancelled: false }, 5);
+    assert!(!seat.take_consumed_gesture());
     seat.gesture(1, Gesture::Hold, 2, Phase::Begin, 5);
     seat.cancel(1, 6_000, &mut drop);
     seat.measure(true);

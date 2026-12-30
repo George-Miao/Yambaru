@@ -35,6 +35,7 @@ Changes are grouped by [delivery stage](docs/TODO.md) and use the same item IDs 
   Changing which applications are protected cancels the prompt or stream. A new share requires fresh approval. This cannot recall frames already delivered. Reordering or repeating the same app IDs leaves the chooser or stream open without granting new access.
 
 - **S09.3** [Background shortcuts](README.md#background-shortcuts) let a focused native app bind named actions such as push-to-talk for later use in the background. Authorize each action in your profile and bind `stop-global-shortcuts` to revoke access. This is independent of screen sharing and off by default.
+  [Window assistance](README.md#window-assistance) lets you authorize a trusted local navigation helper for the focused Wayland window. It is off by default. Use physical input to take over. A grant ends on focus loss, lock, permission withdrawal, helper exit or after five minutes. It cannot click, type text, change focus or control other windows.
 
 ## [S08](docs/TODO.md#s08) - Layouts and window workflows
 

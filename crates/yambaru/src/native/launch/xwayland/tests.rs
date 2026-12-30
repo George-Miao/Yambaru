@@ -75,8 +75,11 @@ async fn exercise() {
     bridge.wait().await.unwrap();
     let local = connect(&bridge, 0);
     start_probe(&mut bridge);
+    assert!(!bridge.independent(std::process::id()));
     bridge.wait().await.unwrap();
     let pid = handshake(&local, &file).await;
+    assert!(!bridge.independent(pid.as_raw() as u32));
+    assert!(bridge.independent(std::process::id()));
     for listener in bridge.display.listeners() {
         assert!(fcntl_getfd(listener).unwrap().contains(FdFlags::CLOEXEC));
     }

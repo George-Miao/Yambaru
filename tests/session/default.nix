@@ -340,6 +340,18 @@ let
     keyboard.bindings = [ stopGlobal ];
     keyboard.extra_bindings = [ talk ];
   };
+  assist = {
+    code = 21;
+    modifiers = [ "super" ];
+    action = "assist-window";
+    app_id = "org.yambaru.AssistTest";
+    command = [ "/etc/session-test/assist-probe" ];
+  };
+  assistProfile = file {
+    desktop.screencast = false;
+    desktop.global_shortcuts = false;
+    keyboard.extra_bindings = [ assist ];
+  };
   globalProfile = file globalKeys;
   globalConflict = file (
     lib.recursiveUpdate globalKeys {
@@ -1007,6 +1019,17 @@ let
         virtualisation = offline;
       };
 
+  assistProbe =
+    pkgs.runCommandCC "yambaru-assist-probe"
+      {
+        nativeBuildInputs = [ pkgs.pkg-config ];
+        buildInputs = [ pkgs.wayland ];
+      }
+      ''
+        $CC -std=c11 -Wall -Wextra -Werror ${./assist.c} \
+          $(pkg-config --cflags --libs wayland-client) -o "$out"
+      '';
+
   dropClient =
     pkgs.runCommandCC "yambaru-drop"
       {
@@ -1378,6 +1401,18 @@ in
     assert !(rejected { desktop.show_fps = true; });
     assert rejected { desktop.xwayland = "true"; };
     assert rejected { desktop.screen_reader = "true"; };
+    assert rejected { keyboard.modes.Arrange = [ assist ]; };
+    assert lib.all (binding: rejected { keyboard.extra_bindings = [ binding ]; }) [
+      (removeAttrs assist [ "app_id" ])
+      (removeAttrs assist [ "command" ])
+      (removeAttrs assist [ "modifiers" ])
+      (assist // { modifiers = [ "ctrl" ]; })
+      (assist // { command = [ "relative" ]; })
+      (assist // { app_id = "org/example"; })
+      (assist // { trigger = "release"; })
+      (assist // { trigger = "repeat"; })
+      (assist // { cooldown_ms = 1; })
+    ];
     assert rejected { desktop.global_shortcuts = true; };
     assert rejected { keyboard.bindings = [ stopGlobal ]; };
     assert rejected (lib.recursiveUpdate globalKeys { desktop.global_shortcuts = false; });
@@ -1997,6 +2032,15 @@ in
       opted_out.symlink_to("${disableReload}")
       run([*check, opted_out], env={}, timeout=10, check=True)
 
+      # A window grant needs neither of the portal services.
+      assist = tomllib.loads(Path("${assistProfile}").read_text())
+      assert assist["desktop"] == {"screencast": False, "global_shortcuts": False}
+      assert assist["keyboard"]["extra_bindings"] == [
+          {"code": 21, "modifiers": ["super"], "action": "assist-window",
+           "app_id": "org.yambaru.AssistTest", "command": ["/etc/session-test/assist-probe"]}
+      ]
+      run([*check, "${assistProfile}"], env={}, timeout=10, check=True)
+
       # The stock package lacks portal support. Check the effective value after includes.
       unsupported = run([*check, "${globalProfile}"], env={}, timeout=10, capture_output=True)
       assert unsupported.returncode == 1, unsupported.returncode
@@ -2039,6 +2083,26 @@ in
           "session-test/config.toml".source = profile;
           "session-test/base.toml".source = base;
         };
+      };
+
+  yambaru-assist-vm =
+    sessionVm
+      {
+        sessionName = "yambaru-assist-vm";
+        sessionTest = ./assist.py;
+        sessionLog = false;
+      }
+      {
+        boot.kernelParams = [ "yambaru.assist-test=1" ];
+        # The controller starts the case-only decoy as the logged-in user,
+        # outside the compositor's private launcher PATH.
+        environment.systemPackages = [ pkgs.foot ];
+        environment.etc = {
+          "session-test/assist-guest".source = ./assist.py;
+          "session-test/assist-probe".source = assistProbe;
+          "session-test/assist.toml".source = assistProfile;
+        };
+        virtualisation = offline;
       };
 
   yambaru-shortcuts-vm = shortcutsVm "yambaru-shortcuts-vm" [ ];

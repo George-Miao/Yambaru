@@ -649,16 +649,19 @@ impl Session {
     /// Terminal operation after the driver has stopped accepting requests.
     /// Preserve GPU reads even if display or client teardown happened first.
     pub async fn drain(&mut self) -> io::Result<()> {
+        self.state.revoke_assistance();
         if let Some(mut native) = self.native.take() {
             native.suspend(&mut self.state, self.gpu.as_deref_mut());
         }
         // Suspension can retire more globals. No registry binds can arrive
         // after terminal shutdown, so their grace periods can end together.
         self.state.retired.clear(&self.state.display);
-        let Some(gpu) = &mut self.gpu else {
-            return Ok(());
+        // Suspension and helper retirement can queue final keyboard ups
+        // after the last ordinary dispatch, including on software seats.
+        let result = match &mut self.gpu {
+            Some(gpu) => gpu.drain(&mut self.state).await,
+            None => Ok(()),
         };
-        let result = gpu.drain(&mut self.state).await;
         result.and(self.server.display.flush_clients())
     }
 }

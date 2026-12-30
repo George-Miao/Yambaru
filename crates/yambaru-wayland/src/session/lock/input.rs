@@ -72,6 +72,7 @@ impl State {
     }
 
     pub(in crate::session) fn clear_keyboard(&mut self) {
+        self.revoke_assistance();
         self.trigger = None;
         self.invalidate_activation();
         // Popup grabs can restore their parent on the next key or pointer

@@ -211,6 +211,10 @@ pub enum Action {
     Lock,
     StopSharing,
     SwitchSharing,
+    AssistWindow {
+        app_id: Arc<str>,
+        command: Arc<[String]>,
+    },
     GlobalShortcut {
         app_id: Arc<str>,
         name: Arc<str>,
@@ -231,14 +235,29 @@ impl fmt::Debug for Action {
 }
 
 /// A committed shortcut whose effect belongs to the session host.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum Request {
     Spawn(Arc<[String]>),
     Scratchpad {
         name: Arc<str>,
         command: Arc<[String]>,
     },
+    Assist {
+        id: u64,
+        command: Arc<[String]>,
+    },
     Quit,
+}
+
+impl fmt::Debug for Request {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Spawn(_) => "Spawn",
+            Self::Scratchpad { .. } => "Scratchpad",
+            Self::Assist { .. } => "Assist",
+            Self::Quit => "Quit",
+        })
+    }
 }
 
 /// Validate an executable and its literal arguments, without shell parsing.

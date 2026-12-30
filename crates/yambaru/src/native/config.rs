@@ -763,6 +763,7 @@ enum Command {
     Quit,
     Lock,
     StopSharing,
+    AssistWindow,
     GlobalShortcut,
     StopGlobalShortcuts,
     SwitchSharing,
@@ -822,8 +823,8 @@ impl Command {
         {
             return Err(invalid("workspace requires a numbered workspace action"));
         }
-        if app_id.is_some() && !matches!(self, Self::GlobalShortcut) {
-            return Err(invalid("app_id requires a global-shortcut binding"));
+        if app_id.is_some() && !matches!(self, Self::GlobalShortcut | Self::AssistWindow) {
+            return Err(invalid("unexpected app_id for this keyboard action"));
         }
         if name.is_some()
             && !matches!(
@@ -837,8 +838,8 @@ impl Command {
         {
             return Err(invalid("unexpected name for this keyboard action"));
         }
-        if argv.is_some() && !matches!(self, Self::Spawn | Self::Scratchpad) {
-            return Err(invalid("command requires a spawn or scratchpad binding"));
+        if argv.is_some() && !matches!(self, Self::Spawn | Self::Scratchpad | Self::AssistWindow) {
+            return Err(invalid("unexpected command for this keyboard action"));
         }
         Ok(match self {
             Self::Overview => Action::Overview,
@@ -893,6 +894,16 @@ impl Command {
             Self::Quit => Action::Quit,
             Self::Lock => Action::Lock,
             Self::StopSharing => Action::StopSharing,
+            Self::AssistWindow => {
+                let app_id =
+                    app_id.ok_or_else(|| invalid("assist-window binding requires app_id"))?;
+                let command =
+                    argv.ok_or_else(|| invalid("assist-window binding requires command"))?;
+                Action::AssistWindow {
+                    app_id: app_id.into(),
+                    command: command.into(),
+                }
+            }
             Self::GlobalShortcut => {
                 let app_id =
                     app_id.ok_or_else(|| invalid("global-shortcut binding requires app_id"))?;
@@ -1188,6 +1199,7 @@ fn invalid(error: impl std::fmt::Display) -> io::Error {
 #[cfg(test)]
 mod tests {
     mod appearance;
+    mod assist;
     mod cast;
     mod corners;
     mod desktop;

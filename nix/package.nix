@@ -203,12 +203,20 @@ in
         export CARGO_NET_OFFLINE=true CARGO_BUILD_JOBS="$NIX_BUILD_CORES"
         export CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0
         cargo test --locked -p yambaru --lib --test session -- --nocapture
-        # Re-exec the test binary on private listeners, never start an X server.
+        # Both helpers re-exec the test binary on private descriptors.
+        # Neither starts an X server nor opens a real input device.
         cargo test --locked -p yambaru --bin yambaru -- --ignored --exact \
-          native::launch::xwayland::tests::satellite_lifecycle --nocapture \
-          > satellite.log 2>&1 || { cat satellite.log; exit 1; }
-        cat satellite.log
-        grep -Fq 'test result: ok. 1 passed;' satellite.log
+          native::launch::xwayland::tests::satellite_lifecycle \
+          native::launch::assist::tests::private_assistance --nocapture --test-threads=1 \
+          > supervisors.log 2>&1 || { cat supervisors.log; exit 1; }
+        cat supervisors.log
+        grep -Fq 'test result: ok. 2 passed;' supervisors.log
+        cargo test --locked -p yambaru-wayland --lib -- \
+          session::native::tests::desktop::assist:: session::keyboard::tests::assist:: \
+          --test-threads=1 > assistance.log 2>&1 || { cat assistance.log; exit 1; }
+        cat assistance.log
+        grep -Fq 'one_navigation_pair_bypasses_quit_and_uses_only_the_original_resources ... ok' assistance.log
+        grep -Fq 'only_an_open_desktop_can_fire_assistance_not_the_public_workspace_lab ... ok' assistance.log
         cargo run --locked --quiet -p xtask -- headless
         cargo run --locked --quiet -p xtask -- workspaces
         cargo run --locked --quiet -p xtask -- navigation

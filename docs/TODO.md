@@ -4,7 +4,7 @@ Use the [delivery map](#delivery-map) to find a stage. Each checklist has expand
 
 See [AGENTS.md](../AGENTS.md) for ownership and review, and the README for the [target demo](../README.md#target-demo), [runtime contracts](../README.md#architecture) and [test fixtures](../README.md#test-pipeline).
 
-**Active: window-scoped input assistance (S09.3).** Authorize a trusted helper separately from screen sharing and shortcuts. Require a physical user action, bind the grant to one focused native window and release held input on revocation or disconnect. Keep physical qualification and deferred Framework performance measurements separate.
+**Active: live display signal policy (S04.3).** Change SDR, auto or HDR and reference white per connector without logging out. Wait for a fresh verified frame, protect sharing and input, and preserve the other displays on fallback. Physical HDR link measurements and recovery remain open. Framework performance work stays deferred.
 
 ## Delivery map
 
@@ -526,12 +526,12 @@ The picker waits for its prompt to appear and keeps input away from apps until t
 
 ## S09
 
-**Compatibility and authorized sharing** | Opt-in SDR compatibility preview. Gate B remains open. | Compatibility, Services
+**Compatibility and authorized sharing** | Software checks passed. Gate B remains open. | Compatibility, Services
 
 - [x] **S09.1** Associate rootless X11 surfaces in either order and preserve menu stacking, focus, selection, drag and privacy policy.
 - [x] **S09.2** Bind SDR PipeWire streams to grants with bounded buffers, indicators, source switching and immediate revocation.
-- [ ] **S09.3** Authorize virtual devices and shortcuts separately, restrict targets and release held inputs on loss of access.
-- [ ] **Exit** Test XWayland association, mixed scales and restart, then share, switch and revoke a tagged window through OBS or a browser.
+- [x] **S09.3** Authorize virtual devices and shortcuts separately, restrict targets and release held inputs on loss of access.
+- [x] **Exit** Test XWayland association, mixed scales and restart, then share, switch and revoke a tagged window through OBS or a browser.
 
 <details>
 <summary>S09 requirements: Connect X11 applications and authorized sharing</summary>
@@ -572,7 +572,9 @@ Changing which applications are protected cancels both pending prompts and activ
 
 **S09.2** In the offline `yambaru-browser-cast-vm`, Firefox requested display capture from a local page and received the tagged terminal through the normal browser and system permissions. The video contained that terminal but neither its neighbor nor the browser. The page observed black while the next decision was pending, then only the second terminal. After Stop, Firefox observed revocation and repainting both terminals sent no new colored frames. The PipeWire client also received `Closed` and could not reopen the old session after Stop or lock. The [installed sharing checks](../README.md#optional-screen-sharing) cover video only. The receiver has no keyboard or pointer authority.
 
-**S09.3** [Background shortcuts](../README.md#background-shortcuts) require an explicit app and action, a separate stop binding and the requesting process's focused native window. `yambaru-shortcuts-vm` checks XDG GlobalShortcuts v1 with ScreenCast off. A second process showing the same ID cannot authorize the request. The receiver gets the configured press and release while another window has focus. Stop, a profile withdrawal and lock release a held action before closing. A new connection gets no previous grant. With both services enabled, `yambaru-portal-services-vm` checks release before closure after a shortcut broker crash and on logout, and keeps the grant through capture broker replacement. Headless tests cover physical modifiers held through modal exit, layout-specific captions, device removal, inhibition, ownership transfer, deferred keymap changes, delayed offers and a stalled receiver. Virtual-device permission, target restriction and balanced input are still open.
+**S09.3** [Background shortcuts](../README.md#background-shortcuts) require an explicit app and action, a separate stop binding and the requesting process's focused native window. `yambaru-shortcuts-vm` checks XDG GlobalShortcuts v1 with ScreenCast off. A second process showing the same ID cannot authorize the request. The receiver gets the configured press and release while another window has focus. Stop, a profile withdrawal and lock release a held action before closing. A new connection gets no previous grant. With both services enabled, `yambaru-portal-services-vm` checks release before closure after a shortcut broker crash and on logout, and keeps the grant through capture broker replacement. Headless tests cover physical modifiers held through modal exit, layout-specific captions, device removal, inhibition, ownership transfer, deferred keymap changes, delayed offers and a stalled receiver.
+
+**S09.3** [Window assistance](../README.md#window-assistance) is a separate, default-off shortcut for one trusted local program and one public, focused Wayland toplevel. It permits navigation keys, limited relative motion and scrolling, not clicks, typing, focus changes or compositor commands. The private connection advertises a keymap seat and version 1 virtual keyboard and pointer managers. The installed `yambaru-assist-vm` checked the real child registry, partial chord, a case-only app ID mismatch, physical takeover, removing the binding and lock. Real headless clients checked held-key release before a focus change on the same connection, a pending map, source loss, a stalled helper, exit with an open socket, a crossed tile and shutdown. These checks do not establish general remote desktop support.
 
 ## S10
 

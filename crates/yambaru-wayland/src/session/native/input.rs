@@ -85,8 +85,13 @@ impl State {
                 }
                 _ => return,
             }
-        } else if activity(&event) {
-            self.activity(Instant::now());
+        } else {
+            if !matches!(event, Event::Key { .. }) && self.assistance.armed() {
+                self.revoke_assistance();
+            }
+            if activity(&event) {
+                self.activity(Instant::now());
+            }
         }
         if matches!(
             event,
@@ -136,12 +141,7 @@ impl State {
                 {
                     self.settle_releases(Instant::now(), true, |release| sources.live(release));
                 }
-                let terminal = if down {
-                    None
-                } else {
-                    sources.and_then(Sources::release)
-                };
-                self.native_key(device, code, down, time, cancelled, terminal);
+                self.native_key(device, code, down, time, cancelled, sources);
             }
             Event::KeyRevoked { device, code } => self.revoke_key(device, code),
             Event::DeviceLost { device } => {

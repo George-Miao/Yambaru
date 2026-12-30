@@ -1,3 +1,4 @@
+mod assist;
 mod locker;
 mod portal;
 mod reader;
@@ -17,6 +18,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use std::{env, io};
 
+pub(super) use assist::Assist;
 use compio::runtime::fd::PollFd;
 use compio::runtime::{JoinHandle, spawn, spawn_blocking};
 use compio::time::sleep;

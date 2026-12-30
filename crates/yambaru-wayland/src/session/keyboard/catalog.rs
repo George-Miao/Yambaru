@@ -527,6 +527,7 @@ impl Action {
             Self::Close => "Close window",
             Self::Lock => "Lock session",
             Self::StopSharing => "Stop sharing",
+            Self::AssistWindow { .. } => "Assist focused window",
             Self::GlobalShortcut { .. } => "Global shortcut",
             Self::StopGlobalShortcuts => "Stop global shortcuts",
             Self::SwitchSharing => "Switch sharing source",

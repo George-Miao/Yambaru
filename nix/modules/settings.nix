@@ -325,6 +325,7 @@ let
           "move-to-previous-workspace"
           "move-to-next-workspace"
           "lock"
+          "assist-window"
           "global-shortcut"
           "stop-global-shortcuts"
           "stop-sharing"
@@ -345,14 +346,18 @@ let
       Use 1 to 96 UTF-8 bytes, with no control characters or surrounding whitespace.
     '';
     app_id = optional (types.strMatching "[a-zA-Z0-9._-]{1,255}") ''
-      Exact Wayland application ID required only for global-shortcut.
+      Exact case-sensitive Wayland application ID for global-shortcut or assist-window.
     '';
     name = optional (types.strMatching "[a-zA-Z0-9._-]{1,64}") ''
       Case-sensitive scratchpad, shortcut mode, global shortcut ID or workspace tag.
       Tags use 1 to 64 ASCII letters, digits, dots, underscores or dashes.
       Bindings for the same scratchpad must use identical commands.
     '';
-    command = optional argv "Argument vector required for spawn and scratchpad and forbidden otherwise.";
+    command = optional argv ''
+      Literal argument vector for spawn, scratchpad or assist-window only.
+      For assist-window, use a trusted helper with an absolute executable path.
+      Press its base Super shortcut while the matching window is focused.
+    '';
   };
   xkbName = types.strMatching "[a-zA-Z0-9_-]+";
   keyboard = table {
@@ -431,6 +436,9 @@ let
       value;
   checkBinding =
     inMode: b:
+    let
+      targeted = b.action == "global-shortcut" || b.action == "assist-window";
+    in
     assert lib.assertMsg (
       (b ? code) != (b ? symbol)
     ) "Yambaru bindings require exactly one of code or symbol.";
@@ -446,20 +454,27 @@ let
       ] == (b ? name)
     ) "Set name exactly for scratchpads, shortcut modes, global shortcuts and workspace tags.";
     assert lib.assertMsg (
-      (b.action == "global-shortcut") == (b ? app_id)
-    ) "Only global-shortcut requires and accepts app_id.";
+      targeted == (b ? app_id)
+    ) "Set app_id exactly for global-shortcut and assist-window.";
     assert lib.assertMsg (
-      b.action != "global-shortcut" || lib.elem "super" (b.modifiers or [ ])
-    ) "Yambaru global shortcuts require Super.";
+      !targeted || lib.elem "super" (b.modifiers or [ ])
+    ) "Yambaru global-shortcut and assist-window require Super.";
     assert lib.assertMsg (
-      !inMode || (b.action != "global-shortcut" && b.action != "stop-global-shortcuts")
-    ) "Yambaru global shortcuts and their stop key cannot be bound in a mode.";
+      !inMode || (!targeted && b.action != "stop-global-shortcuts")
+    ) "Yambaru global shortcuts, their stop key and assist-window cannot be bound in a mode.";
     assert lib.assertMsg (
       b.action != "enter-mode" || modeName.check b.name
     ) "Yambaru mode names require 1 to 32 ASCII letters, digits, underscores or dashes.";
     assert lib.assertMsg (
-      (b.action == "spawn" || b.action == "scratchpad") == (b ? command)
-    ) "Yambaru bindings must set command if and only if the action is spawn or scratchpad.";
+      lib.elem b.action [
+        "spawn"
+        "scratchpad"
+        "assist-window"
+      ] == (b ? command)
+    ) "Set command exactly for spawn, scratchpad and assist-window.";
+    assert lib.assertMsg (
+      b.action != "assist-window" || lib.hasPrefix "/" (builtins.head b.command)
+    ) "Yambaru assist-window requires an absolute executable path.";
     assert lib.assertMsg (
       !(b ? label) || validText 96 b.label
     ) "Yambaru shortcut labels require 1 to 96 UTF-8 bytes without controls or surrounding whitespace.";
@@ -474,11 +489,11 @@ let
     assert lib.assertMsg (
       !(
         inMode
+        || targeted
         || lib.elem b.action [
           "lock"
           "stop-sharing"
           "switch-sharing"
-          "global-shortcut"
           "stop-global-shortcuts"
           "enter-mode"
         ]

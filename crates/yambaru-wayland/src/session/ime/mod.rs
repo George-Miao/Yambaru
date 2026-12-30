@@ -163,6 +163,10 @@ impl State {
         }
     }
 
+    pub(super) fn ime_active(&self) -> bool {
+        self.ime_field().is_some()
+    }
+
     fn ime_field(&self) -> Option<(&WlSurface, &Provider, &Field)> {
         let ime = self.ime.as_ref()?;
         let provider = ime.provider.as_ref()?;

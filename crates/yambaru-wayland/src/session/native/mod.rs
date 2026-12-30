@@ -28,7 +28,7 @@ use super::{
     GrabOwner, GraphicsConfig, OutputConfig, Session, State, VrrMode, WorkspaceStatus, gpu::Pipeline, keyboard,
     presentation::Stamp, server,
 };
-use crate::native::{Config, Input, Mouse, Pad, Stats, Switches};
+use crate::native::{Config, Delivery, Input, Mouse, Pad, Stats, Switches};
 
 mod input;
 mod power;
@@ -702,7 +702,11 @@ impl Native {
             input.measure(!locked);
             // A lock shortcut can revoke this very batch. Leave the tail
             // for reset_lock_input rather than measuring or forwarding it.
-            input.dispatch_while(|event, sources| {
+            input.dispatch_while(|delivery| {
+                let Delivery::Routed(event, sources) = delivery else {
+                    state.interrupt_assistance();
+                    return true;
+                };
                 if sleeping {
                     // Consume the wake edge and stop this batch. The new
                     // cover must take keyboard ownership from scratch.
@@ -721,6 +725,9 @@ impl Native {
                 state.source_event(event, Some(sources));
                 locked || !state.locked()
             })?;
+            if state.assistance.armed() && input.pointer_busy() {
+                state.interrupt_assistance();
+            }
             state.touch_capability(input.has_touchscreen());
         }
         self.apply_config(state)

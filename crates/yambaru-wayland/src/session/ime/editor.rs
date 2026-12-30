@@ -176,6 +176,9 @@ impl Dispatch<Text, ()> for State {
             }
             Request::Commit => {
                 state.dirty |= editor.commit(ime.provider.as_mut().unwrap(), &mut ime.generation);
+                if state.ime_active() {
+                    state.revoke_assistance();
+                }
             }
             Request::Destroy => {}
             _ => unreachable!("only version 1 is advertised"),

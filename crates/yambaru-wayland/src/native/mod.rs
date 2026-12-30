@@ -79,6 +79,13 @@ fn retire_source(
     emit(Event::DeviceLost { device }, Sources::new(nodes));
 }
 
+// An unowned swipe interrupts an input grant just like a routed event.
+// Keep its exact queue position without exposing it on the public seat.
+pub(crate) enum Delivery<'a> {
+    Routed(Event, Sources<'a>),
+    ConsumedGesture,
+}
+
 /// Owns the context and the only registration for its readiness descriptor.
 /// Use `poll_ready` even after a dispatch: queued work need not wake the fd.
 pub struct Input {
@@ -133,8 +140,10 @@ impl Input {
     /// Drain at most one batch. Configure additions already in the queue
     /// before letting libinput read the first motion from those devices.
     pub fn dispatch(&mut self, mut emit: impl FnMut(Event, Sources<'_>)) -> io::Result<()> {
-        self.dispatch_while(|event, sources| {
-            emit(event, sources);
+        self.dispatch_while(|delivery| {
+            if let Delivery::Routed(event, sources) = delivery {
+                emit(event, sources);
+            }
             true
         })
     }
@@ -143,7 +152,7 @@ impl Input {
     // Its owner will cancel the context, including unread kernel frames.
     pub(crate) fn dispatch_while(
         &mut self,
-        mut emit: impl FnMut(Event, Sources<'_>) -> bool,
+        mut emit: impl FnMut(Delivery<'_>) -> bool,
     ) -> io::Result<()> {
         if self.ready.is_none() {
             return Ok(());
@@ -155,7 +164,12 @@ impl Input {
         self.queue = Queue::drain(|| {
             let event = self.context.next()?;
             if !self.stale {
-                self.process(event, &mut |event, sources| keep &= emit(event, sources));
+                self.process(event, &mut |event, sources| {
+                    keep &= emit(Delivery::Routed(event, sources))
+                });
+                if self.seat.take_consumed_gesture() {
+                    keep &= emit(Delivery::ConsumedGesture);
+                }
             }
             keep.then_some(())
         });
@@ -174,7 +188,7 @@ impl Input {
             self.queue = Queue::Pending;
         } else {
             self.reconcile(&mut |event, sources| {
-                emit(event, sources);
+                emit(Delivery::Routed(event, sources));
             });
             // Libinput inverts wheel values at enqueue time. Readback must
             // still describe those values when the last frame is translated.
@@ -309,6 +323,10 @@ impl Input {
 
     pub(crate) fn measure(&mut self, enabled: bool) {
         self.seat.measure(enabled);
+    }
+
+    pub(crate) fn pointer_busy(&self) -> bool {
+        self.seat.busy()
     }
 
     pub fn stats(&self) -> Stats {

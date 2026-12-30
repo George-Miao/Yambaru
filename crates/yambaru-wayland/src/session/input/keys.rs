@@ -26,9 +26,14 @@ pub(in crate::session) struct Keys {
     pub(super) inhibition: Inhibition,
     pub(super) releases: VecDeque<Pending>,
     requests: VecDeque<Request>,
+    physical: bool,
 }
 
 impl Keys {
+    pub(super) fn physical_chord(&self) -> bool {
+        self.physical && self.policy.first_held().is_some()
+    }
+
     pub(in crate::session) fn status(&self) -> Status<'_> {
         self.policy.status()
     }
@@ -87,6 +92,7 @@ impl State {
     }
 
     pub(in crate::session) fn install_keyboard(&mut self, prepared: Prepared) {
+        self.interrupt_assistance();
         self.cancel_menu();
         // The replacement can remove the only shortcut for ending a pause.
         self.set_presenting(false);
@@ -119,7 +125,13 @@ impl State {
             && self.desktop_keys_open()
     }
 
+    pub(in crate::session) fn interrupt_assistance(&mut self) {
+        self.revoke_assistance();
+        self.keys.physical = false;
+    }
+
     pub(in crate::session) fn suppress_shortcuts(&mut self) {
+        self.interrupt_assistance();
         self.cancel_corner();
         self.keys.releases.clear();
         self.keys.global.release(None);
@@ -226,6 +238,7 @@ impl State {
     }
 
     pub(in crate::session) fn cancel_keys(&mut self) {
+        self.interrupt_assistance();
         self.revoke_global_shortcuts();
         self.cancel_corner();
         self.cancel_dialog();
@@ -260,8 +273,21 @@ impl State {
         down: bool,
         time: u32,
         cancelled: bool,
-        terminal: Option<native::Release>,
+        sources: Option<native::Sources<'_>>,
     ) {
+        let terminal = if down {
+            None
+        } else {
+            sources.and_then(native::Sources::release)
+        };
+        if self.assistance.armed()
+            && (cancelled
+                || !sources
+                    .zip(terminal)
+                    .is_some_and(|(nodes, release)| nodes.live(release)))
+        {
+            self.revoke_assistance();
+        }
         self.cancel_corner();
         if (down && cancelled)
             || code.checked_add(8).is_none()
@@ -269,6 +295,12 @@ impl State {
         {
             return;
         }
+        // Only the native device callback has Sources. A laboratory event
+        // can carry a real-looking device number but proves no user action.
+        if self.keys.policy.first_held().is_none() {
+            self.keys.physical = true;
+        }
+        self.keys.physical &= sources.is_some() && !cancelled;
         if down {
             self.clear_resize_click();
         }
@@ -347,6 +379,11 @@ impl State {
                 self.navigation_key(device, code, modifiers)
             }
             Route::Consume => {}
+        }
+        if let Some(source) = terminal
+            && self.assistance.armed()
+        {
+            self.assist_release(source, now);
         }
         if cancelled {
             self.cancel_dialog();

@@ -54,6 +54,16 @@ struct Satellite {
 }
 
 impl Xwayland {
+    // A satellite presents several X11 clients through one native peer.
+    // Do not approve it by WM_CLASS, even while exec is still in flight.
+    pub(in crate::native) fn independent(&self, pid: u32) -> bool {
+        match &self.state {
+            State::Starting(_) => false,
+            State::Running(satellite) => satellite.child.id() != pid,
+            _ => true,
+        }
+    }
+
     pub(in crate::native) fn check_support() -> io::Result<()> {
         packaged().map(|_| ())
     }

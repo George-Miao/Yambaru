@@ -14,6 +14,7 @@ use super::{
 };
 use crate::session::{Session, Target, TestInput};
 
+mod assist;
 mod catalog;
 mod globals;
 mod modes;
