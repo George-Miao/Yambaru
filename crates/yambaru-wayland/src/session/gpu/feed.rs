@@ -18,6 +18,17 @@ pub(super) struct Feed {
 }
 
 impl Feed {
+    // Hand a submitted resolve back to the real delivery path without
+    // polling it first. A software driver can finish within one dispatch.
+    #[cfg(all(test, feature = "test-input"))]
+    pub(super) fn submitted(job: Job, ticket: Ticket, evidence: Evidence) -> Self {
+        Self {
+            job,
+            ticket,
+            evidence: Some(evidence),
+        }
+    }
+
     fn advance(
         &mut self,
         state: &mut State,

@@ -118,7 +118,7 @@ impl Shot {
         )
     }
 
-    fn current(&self, state: &State) -> bool {
+    pub(super) fn current(&self, state: &State) -> bool {
         let head = self.source.frame.head;
         let now = Instant::now();
         now < self.expires
@@ -154,7 +154,14 @@ impl Shot {
         self.phase = Phase::Rendering(destination);
         Some(Ticket {
             frame: self.source.frame,
-            recipient: Recipient::Local(self.window),
+            recipient: Recipient::Local {
+                window: self.window,
+                area: self.area,
+                cross: match destination {
+                    Destination::File { cursor } => cursor,
+                    Destination::Sample => None,
+                },
+            },
             size: self.source.size,
             cursor: false,
         })
@@ -289,6 +296,7 @@ impl State {
         };
         // Invalidate any competing chooser source for this same interval.
         self.cast.revision = source.frame.revision;
+        self.cast.sampled.clear();
         self.cast.shot = Some(Box::new(Shot {
             source,
             page,

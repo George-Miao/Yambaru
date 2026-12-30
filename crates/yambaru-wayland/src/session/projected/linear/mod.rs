@@ -49,11 +49,18 @@ pub(in crate::session) struct Scene<'a> {
     pub cast: Option<&'a mut Draft>,
 }
 
-// A cached body may be reused for opacity, focus or backdrop changes. Compare
-// the complete sampled subtree, including cropping and metadata-only commits.
+struct Cached {
+    keys: Vec<Key>,
+    snapshot: Snapshot,
+}
+
+// Smithay advances the damage serial only for non-empty damage. Match the
+// attachment too: a new buffer can change coverage (ARGB to XRGB) without
+// changing geometry. Never combine a cached body with a new opacity proof.
 #[derive(PartialEq)]
 struct Key {
     id: Id,
+    buffer: Id,
     commit: CommitCounter,
     alpha: f32,
     visible: Pixels,
@@ -62,42 +69,20 @@ struct Key {
     source: Rectangle<f64, Physical>,
 }
 
-impl From<&Sample> for Key {
-    fn from((element, raster, transform, source): &Sample) -> Self {
+impl Key {
+    fn new(renderer: &mut PixmanRenderer, (element, raster, transform, source): &Sample) -> Self {
+        let Some(UnderlyingStorage::Wayland(buffer)) = element.underlying_storage(renderer) else {
+            unreachable!("Wayland surface element without Wayland storage")
+        };
         Self {
             id: element.id().clone(),
+            buffer: Id::from_wayland_resource(&**buffer),
             commit: element.current_commit(),
             alpha: element.alpha(),
             visible: raster.visible,
             full: raster.full,
             transform: *transform,
             source: *source,
-        }
-    }
-}
-
-struct Cached {
-    keys: Vec<Key>,
-    snapshot: Snapshot,
-}
-
-// Smithay advances its damage serial only for non-empty damage. A fresh
-// attachment can still replace a backdrop at exactly the same coordinates.
-// Keep resource identities, not the sample or its client buffer.
-#[derive(PartialEq)]
-struct Panel {
-    key: Key,
-    buffer: Id,
-}
-
-impl Panel {
-    fn new(renderer: &mut PixmanRenderer, sample: &Sample) -> Self {
-        let Some(UnderlyingStorage::Wayland(buffer)) = sample.0.underlying_storage(renderer) else {
-            unreachable!("Wayland surface element without Wayland storage")
-        };
-        Self {
-            key: Key::from(sample),
-            buffer: Id::from_wayland_resource(&**buffer),
         }
     }
 
@@ -122,18 +107,18 @@ impl Panel {
 // Traverse front-to-back. An insertion/removal doesn't damage every surface
 // whose index shifted. Only reversed pairs of otherwise unchanged surfaces
 // can change their overlap. Keep at most one such box per surface.
-fn panel_damage(previous: &[Panel], current: &[Panel]) -> Vec<Pixels> {
+fn panel_damage(previous: &[Key], current: &[Key]) -> Vec<Pixels> {
     let mut damage = Vec::new();
     // Aligned ends cannot cross another panel. Account for revisions there
     // even when a different surface was inserted or retired in the middle.
-    let mut aligned = |old: &Panel, new: &Panel| {
-        if old.key.id != new.key.id {
+    let mut aligned = |old: &Key, new: &Key| {
+        if old.id != new.id {
             return false;
         }
         if old != new {
-            damage.push(old.key.visible);
-            if old.key.visible != new.key.visible {
-                damage.push(new.key.visible);
+            damage.push(old.visible);
+            if old.visible != new.visible {
+                damage.push(new.visible);
             }
         }
         true
@@ -158,7 +143,7 @@ fn panel_damage(previous: &[Panel], current: &[Panel]) -> Vec<Pixels> {
     // counts as a new placement here; retire its unmatched old box below.
     let mut seen = BTreeMap::<usize, Pixels>::new();
     for panel in current {
-        let visible = panel.key.visible;
+        let visible = panel.visible;
         let Some(z) = previous.iter().position(|old| old == panel) else {
             damage.push(visible);
             continue;
@@ -174,7 +159,7 @@ fn panel_damage(previous: &[Panel], current: &[Panel]) -> Vec<Pixels> {
     }
     for (z, old) in previous.iter().enumerate() {
         if !seen.contains_key(&z) {
-            damage.push(old.key.visible);
+            damage.push(old.visible);
         }
     }
     damage
@@ -185,7 +170,7 @@ fn panel_damage(previous: &[Panel], current: &[Panel]) -> Vec<Pixels> {
 #[derive(Default)]
 pub(in crate::session) struct Canvas {
     base: Option<Bitmap>,
-    backdrop: Vec<Panel>,
+    backdrop: Vec<Key>,
     scratch: Option<Bitmap>,
     live: BTreeMap<Target, Cached>,
 }
@@ -228,7 +213,7 @@ impl Canvas {
         }
         let mut painter = Painter::new(renderer, output, &mut self.scratch, full);
         let mut repaint = loop {
-            let changed = Panel::changed(painter.renderer, &self.backdrop, scene.backdrop);
+            let changed = Key::changed(painter.renderer, &self.backdrop, scene.backdrop);
             let mut repaint = if fresh {
                 Repaint::single(Plane::new(full, background())?)
             } else {
@@ -308,6 +293,9 @@ struct Cache<'a> {
 struct Monitor<'a> {
     draft: &'a mut Draft,
     pixels: Repaint,
+    // Store depth alongside the actual mask, not the display sample: a
+    // texture may fail rasterization after its redaction has been painted.
+    blocks: Vec<(usize, Pixels)>,
 }
 
 impl<'a> Monitor<'a> {
@@ -319,16 +307,58 @@ impl<'a> Monitor<'a> {
         Some(Self {
             draft,
             pixels: Repaint::single(plane),
+            blocks: Vec::new(),
         })
     }
 
-    fn mask(&mut self, samples: &[Option<Sample>]) {
+    fn mask(&mut self, depth: usize, samples: &[Option<Sample>]) {
         for (_, raster, ..) in samples.iter().flatten() {
             let area = raster.visible;
+            self.blocks.push((depth, area));
             for mut dst in self.pixels.planes() {
                 for y in area.loc.y..area.loc.y + area.size.h {
                     dst.row(area.loc.x, y, area.size.w).fill(background());
                 }
+            }
+        }
+    }
+
+    fn occlude(
+        &mut self,
+        depth: usize,
+        view: View,
+        visual: &Visual,
+        viewport: [f32; 4],
+        body: &[Option<Sample>],
+    ) {
+        let style = visual.style;
+        if visual.opacity < 1. || style.opacity < 255 {
+            return;
+        }
+        let Some(clip) = super::hard_clip(viewport, screen(&self.draft.image)) else {
+            return;
+        };
+        let bounds = view.bounds(visual.fit);
+        let radius = visual.fit.radius() * view.scale;
+        let push = |area| self.blocks.push((depth, area));
+        if style.backdrop_dim == 255 {
+            super::solid_parts(bounds, radius, None, clip, push);
+            return;
+        }
+        if style.ring != 0 {
+            super::solid_parts(
+                bounds,
+                radius,
+                Some(f64::from(style.ring) * view.scale),
+                clip,
+                push,
+            );
+        }
+        for (element, raster, ..) in body.iter().flatten() {
+            if super::opaque(element) {
+                super::solid_parts(bounds, radius, None, raster.visible, |area| {
+                    self.blocks.push((depth, area))
+                });
             }
         }
     }
@@ -407,6 +437,7 @@ impl<'a> Painter<'a> {
                 {
                     start -= 1;
                 }
+                let behind = end;
                 let group = &mut samples[start..end];
                 let split = layers[start..end]
                     .partition_point(|layer| layer.projection.is_some_and(|p| p.popup));
@@ -415,9 +446,9 @@ impl<'a> Painter<'a> {
                 if let Some(monitor) = cache
                     .as_deref_mut()
                     .and_then(|cache| cache.monitor.as_mut())
-                    && !monitor.draft.allowed.contains(&visual.target)
+                    && !monitor.draft.allowed.contains_key(&visual.target)
                 {
-                    monitor.mask(body);
+                    monitor.mask(start + split, body);
                 }
                 if visual.opacity == 0. || visual.style.opacity == 0 {
                     body.fill_with(|| None);
@@ -428,11 +459,12 @@ impl<'a> Painter<'a> {
                     if let Some(monitor) = cache
                         .as_deref_mut()
                         .and_then(|cache| cache.monitor.as_mut())
-                        && monitor.draft.allowed.contains(&visual.target)
+                        && monitor.draft.allowed.contains_key(&visual.target)
                     {
                         for mut dst in monitor.pixels.planes() {
                             view.paint(&mut dst, visual, &copy, viewport);
                         }
+                        monitor.occlude(behind, view, visual, viewport, body);
                     }
                 }
                 // Menus and dialogs follow the pose but do not inherit the
@@ -442,7 +474,7 @@ impl<'a> Painter<'a> {
                         .as_deref_mut()
                         .and_then(|cache| cache.monitor.as_mut())
                     {
-                        monitor.mask(popups);
+                        monitor.mask(start, popups);
                     }
                     for mut dst in repaint.planes() {
                         self.layers(&mut dst, popups)?;
@@ -460,6 +492,27 @@ impl<'a> Painter<'a> {
             .upscale_filter(TextureFilter::Linear)
             .map_err(io::Error::other)?;
         result?;
+        if let Some(monitor) = cache.and_then(|cache| cache.monitor.as_mut()) {
+            monitor.draft.record(
+                layers,
+                &samples,
+                mem::take(&mut monitor.blocks),
+                |p, area, covered| {
+                    let ring = f64::from(p.style.expect("styled projection").ring);
+                    if p.fit.radius() == 0. && ring == 0. {
+                        return !super::occluded(covered, area);
+                    }
+                    let view = self.view;
+                    super::body_exposed(covered, area, view.bounds(p.fit), |x, y| {
+                        let d = p.fit.distance(
+                            view.origin.x + x / view.scale,
+                            view.origin.y + y / view.scale,
+                        );
+                        (d + ring) * view.scale < 0.5
+                    })
+                },
+            );
+        }
         let mut drawn = samples.into_iter();
         layers.retain(|_| drawn.next().unwrap().is_some());
         Ok(())
@@ -485,7 +538,7 @@ impl<'a> Painter<'a> {
                 .keys
                 .iter()
                 .zip(samples.iter().flatten())
-                .all(|(k, s)| *k == Key::from(s))
+                .all(|(k, s)| *k == Key::new(self.renderer, s))
         {
             cache.remaining -= old.snapshot.bytes();
             let copy = old.snapshot.clone();
@@ -508,7 +561,11 @@ impl<'a> Painter<'a> {
             cache.current.insert(
                 visual.target,
                 Cached {
-                    keys: samples.iter().flatten().map(Key::from).collect(),
+                    keys: samples
+                        .iter()
+                        .flatten()
+                        .map(|sample| Key::new(self.renderer, sample))
+                        .collect(),
                     snapshot: copy.clone(),
                 },
             );

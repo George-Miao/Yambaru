@@ -802,7 +802,8 @@ impl State {
         queued: &mut Queued,
     ) -> io::Result<()> {
         let mut plan = self.prepare_workspace(id, queued);
-        let mut cast = self.begin_cast(id, &queued.layers, plan.passive());
+        let marker = self.cursor_marker(head);
+        let mut cast = self.begin_cast(id, &queued.layers, plan.passive(), marker);
         let mut below = queued.sample_panels(
             self.layer_surfaces(id, Band::Below, false),
             head,
@@ -900,13 +901,13 @@ impl State {
         if let Some(mark) = plan.picker() {
             self.draw_picker(mark, head, image)?;
         }
-        let overlays = self.finish_layers(renderer, head, image, None)?;
+        let overlays = self.finish_layers(renderer, head, image, None, marker)?;
         if !plan.passive() {
             queued.overlays(self, &overlays);
             queued.pace_layers(id, self.control());
         }
         if let Some(draft) = cast {
-            self.stage_cast(draft, &queued.layers, &overlays, renderer);
+            self.stage_cast(draft, &overlays, renderer);
         }
         // Unbounded client cursor images must never obscure the selection.
         if plan.dialog() {

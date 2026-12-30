@@ -2,7 +2,7 @@ use std::rc::Rc;
 use std::time::Instant;
 
 use smithay::input::pointer::{CursorImageStatus, CursorImageSurfaceData};
-use smithay::reexports::pixman::{Box32, Overlap, Region32};
+use smithay::reexports::pixman::Region32;
 use smithay::utils::{Buffer, Logical, Physical, Point, Rectangle, Size, Transform};
 use smithay::wayland::compositor::{
     RectangleKind, RegionAttributes, SurfaceData, TraversalAction, with_states,
@@ -16,6 +16,7 @@ use yambaru_render::{
 };
 
 use super::super::presentation::Feedback;
+use super::super::projected::{occluded, union_rect};
 use super::super::render::crosshair;
 use super::super::scene::Queued;
 use super::super::{State, buffer, cast, shell, subsurface};
@@ -338,8 +339,10 @@ impl Scene {
         let mut sources = Sources::default();
         self.contributors(
             &[],
-            panel,
-            None,
+            coverage::Stack::File {
+                glass: panel,
+                hook: None,
+            },
             |i| self.samples[i].private,
             |i| {
                 if i < self.overlays {
@@ -586,24 +589,6 @@ impl Scene {
         self.image.surfaces.push((sample.commit, destination));
         true
     }
-}
-
-fn occluded(covered: &Region32, rect: Pixels) -> bool {
-    covered.contains_rectangle(Box32 {
-        x1: rect.loc.x,
-        y1: rect.loc.y,
-        x2: rect.loc.x + rect.size.w,
-        y2: rect.loc.y + rect.size.h,
-    }) == Overlap::In
-}
-
-fn union_rect(region: &Region32, rect: Pixels) -> Region32 {
-    region.union_rect(
-        rect.loc.x,
-        rect.loc.y,
-        rect.size.w as u32,
-        rect.size.h as u32,
-    )
 }
 
 // Opaque regions are already in surface coordinates, after the transform

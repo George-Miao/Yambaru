@@ -5,20 +5,47 @@
 use yambaru_render::effects::WindowProgram;
 use yambaru_render::{Format, Window};
 
-use super::{Opacity, Pixels, Region32, Scene, crosshair, occluded, panel, union_rect, workspace};
+use super::{
+    Opacity, Pixels, Region32, Scene, cast, crosshair, occluded, panel, union_rect, workspace,
+};
+use crate::session::projected::{body_exposed, solid_parts};
+
+pub(super) enum Stack<'a> {
+    File {
+        glass: bool,
+        hook: Option<&'a WindowProgram>,
+    },
+    // Monitor and shortcut passes remove hooks, glass and shell overlays.
+    // A denied cursor is omitted, not a mask over the window behind it.
+    Shared {
+        limit: usize,
+        ticket: &'a cast::Ticket,
+    },
+}
+
+impl Stack<'_> {
+    fn mask(&self, mut window: Window, size: [u32; 2]) -> Option<[i32; 4]> {
+        if matches!(self, Self::Shared { .. }) {
+            window.animation = None;
+        }
+        window.redaction_rect(size)
+    }
+}
 
 impl Scene {
     pub(super) fn contributors(
         &self,
         mut windows: &[Window],
-        glass: bool,
-        hook: Option<&WindowProgram>,
+        stack: Stack<'_>,
         denied: impl Fn(usize) -> bool,
         mut visit: impl FnMut(usize),
     ) {
         let size = [self.clip.size.w as u32, self.clip.size.h as u32];
-        let mut covered = Region32::default();
-        if let Some(hot) = self.image.cross {
+        let (glass, hook, cursor, mut covered) = match stack {
+            Stack::File { glass, hook } => (glass, hook, true, Region32::default()),
+            Stack::Shared { ticket, .. } => (false, None, ticket.cursor(), ticket.covered()),
+        };
+        if cursor && let Some(hot) = self.image.cross {
             for rect in crosshair(hot) {
                 covered = union_rect(&covered, rect);
             }
@@ -32,9 +59,12 @@ impl Scene {
             }
             let group = windows.last().filter(|w| i < w.first + w.count);
             let blocked = denied(i);
+            if blocked && matches!(stack, Stack::Shared { limit, .. } if i >= limit) {
+                continue;
+            }
             let mut rect = self.image.surfaces[i].1.intersection(self.clip).unwrap();
             if let Some(window) = group {
-                if blocked && let Some([l, t, r, b]) = window.redaction_rect(size) {
+                if blocked && let Some([l, t, r, b]) = stack.mask(*window, size) {
                     if i == window.first {
                         covered = covered.union_rect(l, t, r.abs_diff(l), b.abs_diff(t));
                     }
@@ -45,14 +75,38 @@ impl Scene {
                 }
                 let [x, y, right, bottom] = window.clip.map(|v| (v - 0.5).ceil() as i32);
                 let viewport = Pixels::from_extremities((x, y), (right, bottom));
-                let clipped = rect.intersection(viewport);
+                // The compositor paints the ring even if no client sample
+                // reaches the crop. It occludes both this group and the
+                // windows behind it, but not during a translucent fade.
+                if !blocked
+                    && i + 1 == window.first + window.count
+                    && window.style.ring != 0
+                    && window.opacity == 1.
+                    && window.style.opacity == 255
+                {
+                    solid_parts(
+                        window.bounds.map(f64::from),
+                        f64::from(f32::from(window.style.radius) * window.scale),
+                        Some(f64::from(f32::from(window.style.ring) * window.scale)),
+                        viewport,
+                        |area| covered = union_rect(&covered, area),
+                    );
+                }
+                let clipped = rect.intersection(viewport).filter(|&area| {
+                    if window.style.radius == 0 && window.style.ring == 0 {
+                        return !occluded(&covered, area);
+                    }
+                    body_exposed(&covered, area, window.bounds.map(f64::from), |x, y| {
+                        window.samples_at([x as f32, y as f32])
+                    })
+                });
                 if !blocked
                     && window.style.backdrop_dim == 255
                     && (window.animation.is_none() || !hook.is_some_and(WindowProgram::backdrop))
                 {
                     // Full dim supplies alpha for the whole group interior,
                     // even outside the client's buffer or through ARGB holes.
-                    if clipped.is_some_and(|r| !occluded(&covered, r)) {
+                    if clipped.is_some() {
                         visit(i);
                     }
                     if i == window.first {
@@ -62,8 +116,7 @@ impl Scene {
                 }
                 let Some(clipped) = clipped else { continue };
                 rect = clipped;
-            }
-            if occluded(&covered, rect) {
+            } else if occluded(&covered, rect) {
                 continue;
             }
             if !blocked {

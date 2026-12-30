@@ -4,7 +4,7 @@ Use the [delivery map](#delivery-map) to find a stage. Each checklist has expand
 
 See [AGENTS.md](../AGENTS.md) for ownership and review, and the README for the [target demo](../README.md#target-demo), [runtime contracts](../README.md#architecture) and [test fixtures](../README.md#test-pipeline).
 
-**Active: revoke held screenshots and shared frames (S08.3).** Reject an in-flight sample if one of its sources becomes protected, even if the client restores the previous ID before delivery. Preserve unrelated approvals. Physical qualification and Gate B remain open.
+**Active: announce the confirmed overview selection (S08.3).** Keep screen-reader feedback available when a panel hides the number badges, without enabling invisible jump shortcuts. Physical qualification and Gate B remain open.
 
 Outstanding acceptance cases: announce the confirmed overview selection when a panel hides jump labels (**S08.3**), and let a second scratchpad toggle reverse its own pending dismissal before the next presentation (**S08.2**). The layout churn and launch-recovery fixtures cover the other layout exit checks.
 
@@ -515,6 +515,8 @@ The picker waits for its prompt to appear and keeps input away from apps until t
 **S08.3** [Protected windows](../README.md#output-color-and-protected-windows) stay masked until a public main-surface commit applies. On the desktop a fresh presentation is required too. A live change to a protected ID takes effect at once. The cast and color checks exercised an unrelated redraw, exact IDs with the same 255-byte prefix, motion halfway through a move, a delayed flip, a clipped parent, panel blur and an unread replacement buffer. Removing a child refitted its parent without accepting the pending configure or app ID. A rejected panel upload kept the old position but a new synchronized grandchild appeared. The wire, export, sharing and desktop guests passed.
 
 **S08.3** [Signal exports](../README.md#one-shot-sdr-export) follow public windows and client overlays through readback and PNG publication. Real clients changed ID twice in one dispatch, replaced a window, detached and remapped a clipped cursor tree and lost pointer focus in overview. Full XRGB coverage, a black mask or full backdrop dimming excluded the window underneath. A single exposed pixel, a false opacity claim or a visible blur tap kept its permission necessary. The native encoder discarded an unnamed PNG after revocation and saved a subsequent request. The color check and wire, export, sharing and desktop guests passed.
+
+**S08.3** [Desktop screenshots](../README.md#desktop-screenshots) and [monitor sharing](../README.md#optional-monitor-sharing) reject a held frame if a contributing app briefly becomes private or takes a parent. Tests held a software copy on either side of a flip, a completed Vulkan readback and a PNG receipt. Revoked streams returned black without a timestamp. Crops checked one exposed pixel at a mask, crosshair, border and antialiased corner. Swapping between an opaque and transparent buffer without reporting damage changed both the pixels and the decision to stop sharing. The color check and sharing, desktop and export guests passed. The desktop guest again timed out at the first named scratchpad launch and passed on an unchanged replay. The intermittent startup failure remains open under S08.2.
 
 ## S09
 

@@ -44,6 +44,7 @@ Changes are grouped by [delivery stage](docs/TODO.md) and use the same item IDs 
   Hold **Super** and [double-click the secondary button](README.md#workspace-lab-controls) at a column’s side to fit it to the screen or restore its width. Use the top or bottom edge to reset row heights. Vertical strips swap the two actions.
   [Protected windows](README.md#output-color-and-protected-windows) stay out of captures and their blurred backgrounds during movement or app-ID changes. A public ID must be committed successfully and, on the desktop, displayed before those pixels can be shared.
   [Signal exports](README.md#one-shot-sdr-export) cancel if a captured window closes or becomes protected before the PNG is saved, even if it changes back immediately. A window that was already masked cannot cancel the file.
+  [Screenshots](README.md#desktop-screenshots) cancel if a captured window becomes private or transient during a save, even briefly. [Monitor sharing](README.md#optional-monitor-sharing) clears the pending frame and stops that stream if it loses permission before delivery.
 
 ## [S07](docs/TODO.md#s07) - Desktop session
 

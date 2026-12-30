@@ -5,13 +5,13 @@
 use std::io;
 use std::time::{Duration, Instant};
 
-use smithay::desktop::Window;
 use smithay::input::pointer::CursorImageStatus;
 use smithay::wayland::compositor::get_parent;
 use wayland_server::Resource;
 use wayland_server::protocol::wl_surface::WlSurface;
 use yambaru_core::control::Lifetime;
 
+use super::super::coverage::Stack;
 use super::{
     Content, Destination, Error, Frame, Head, Pass, Receipt, State, Target, Texture, Workspace,
 };
@@ -24,12 +24,6 @@ enum Request<'a> {
     Cast(&'a mut Evidence, &'a cast::Ticket),
 }
 
-#[derive(Clone, Copy)]
-enum Source<'a> {
-    Window(&'a Window),
-    Overlay(&'a [Node]),
-}
-
 // Only identities cross the asynchronous readback fence. A subsequent flip
 // may advance an animation, but must not authorize a replacement window.
 pub(in crate::session::gpu) struct Evidence {
@@ -40,7 +34,7 @@ pub(in crate::session::gpu) struct Evidence {
 #[derive(PartialEq)]
 struct Owner {
     generation: u64,
-    window: Option<Lifetime>,
+    window: Option<(Lifetime, u64)>,
 }
 
 fn visible_cursor(state: &State, surface: &WlSurface) -> bool {
@@ -62,19 +56,19 @@ fn visible_cursor(state: &State, surface: &WlSurface) -> bool {
 
 impl Owner {
     fn permitted<'a>(
-        state: &'a State,
+        state: &State,
         members: &'a Members,
         id: usize,
         generation: u64,
         overlay: bool,
         portal: bool,
-    ) -> Option<(Self, Source<'a>)> {
-        let (window, source) = if overlay {
+    ) -> Option<(Self, &'a [Node])> {
+        let (window, path) = if overlay {
             let (path, surface) = members.overlay(generation)?;
             if state.private_overlay(&surface) || portal && !visible_cursor(state, &surface) {
                 return None;
             }
-            (None, Source::Overlay(path))
+            (None, path)
         } else {
             let surface = members.surface(generation).filter(|s| s.is_alive())?;
             let layer = state.layers.iter().find(|layer| {
@@ -87,9 +81,9 @@ impl Owner {
             {
                 return None;
             }
-            (Some(layer.lifetime?), Source::Window(&layer.window))
+            (Some((layer.lifetime?, shell::key(&layer.window))), &[][..])
         };
-        Some((Self { generation, window }, source))
+        Some((Self { generation, window }, path))
     }
 }
 
@@ -113,7 +107,7 @@ impl Evidence {
 impl Receipt {
     fn mask(&self, state: &State, head: &Head, mut request: Request<'_>) -> Vec<bool> {
         let mut denied = Vec::with_capacity(self.scene.samples.len());
-        let mut public = Vec::new();
+        let mut public = Vec::with_capacity(self.scene.samples.len());
         let ticket = match &request {
             Request::File(_) => None,
             Request::Cast(_, ticket) => Some(*ticket),
@@ -122,7 +116,7 @@ impl Receipt {
             let sample = &self.scene.samples[index];
             let omit = ticket.is_some_and(|ticket| {
                 sample.transient
-                    || (index < self.cursor && (self.passive || index >= self.scene.overlays))
+                    || (index < self.cursor && index >= self.cast_limit())
                     || (index >= self.cursor && !ticket.cursor())
             });
             let owner = if sample.private || omit {
@@ -138,19 +132,14 @@ impl Receipt {
                 )
                 .filter(|(owner, _)| {
                     ticket.is_none_or(|ticket| {
-                        owner.window.is_none_or(|window| ticket.includes(window))
+                        owner
+                            .window
+                            .is_none_or(|(window, _)| ticket.includes(window))
                     })
                 })
             };
             denied.push(owner.is_none());
-            match &mut request {
-                Request::File(_) => public.push(owner.map(|(_, source)| source)),
-                Request::Cast(evidence, _) => {
-                    if let Some((owner, _)) = owner {
-                        evidence.owners.push(owner);
-                    }
-                }
-            }
+            public.push(owner);
         }
         for window in &self.windows {
             let group = &mut denied[window.first..window.first + window.count];
@@ -158,18 +147,32 @@ impl Receipt {
                 group.fill(true);
             }
         }
-        if let Request::File(sources) = request {
-            self.scene.contributors(
-                &self.windows,
-                self.clock.is_some(),
-                state.window_hook.as_ref(),
-                |i| denied[i],
-                |i| match public[i].expect("permitted sample") {
-                    Source::Window(window) => sources.window(shell::key(window)),
-                    Source::Overlay(nodes) => sources.overlay(nodes.iter().cloned()),
-                },
-            );
-        }
+        let stack = if let Some(ticket) = ticket {
+            Stack::Shared {
+                limit: self.cast_limit(),
+                ticket,
+            }
+        } else {
+            Stack::File {
+                glass: self.clock.is_some(),
+                hook: state.window_hook.as_ref(),
+            }
+        };
+        self.scene.contributors(
+            &self.windows,
+            stack,
+            |i| denied[i],
+            |i| {
+                let (owner, path) = public[i].take().expect("permitted sample");
+                match &mut request {
+                    Request::File(sources) => match owner.window {
+                        Some((_, key)) => sources.window(key),
+                        None => sources.overlay(path.iter().cloned()),
+                    },
+                    Request::Cast(evidence, _) => evidence.owners.push(owner),
+                }
+            },
+        );
         denied
     }
 }
@@ -252,6 +255,13 @@ impl Head {
             None,
             Content::Cast(&denied, ticket.cursor()),
         )?;
+        state.record_cast(
+            evidence
+                .owners
+                .iter()
+                .filter_map(|owner| owner.window.map(|(_, key)| key)),
+            evidence.owners.iter().any(|owner| owner.window.is_none()),
+        );
         Ok((frame, evidence))
     }
 }

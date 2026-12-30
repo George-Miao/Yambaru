@@ -353,6 +353,10 @@ impl Head {
 }
 
 impl Receipt {
+    fn cast_limit(&self) -> usize {
+        if self.passive { 0 } else { self.scene.overlays }
+    }
+
     fn render(
         &self,
         renderer: &mut Renderer,
@@ -380,10 +384,10 @@ impl Receipt {
         }
         // A portal receives neither the navigation stack nor the trailing
         // ghost, drag icon or arbitrary HUD. Cursor is separately negotiated.
-        let limit = match cast {
-            Some(_) if self.passive => 0,
-            Some(_) => scene.overlays,
-            None => scene.samples.len(),
+        let limit = if cast.is_some() {
+            self.cast_limit()
+        } else {
+            scene.samples.len()
         };
         let offset = draws.len();
         for index in 0..=limit {

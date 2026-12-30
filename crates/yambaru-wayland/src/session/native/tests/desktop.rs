@@ -19,12 +19,15 @@ use crate::session::cast::tests::Portal;
 use crate::session::tests::attach_window;
 use crate::{GrabOwner, GraphicsConfig, OutputConfig, SceneProfile, SignalPolicy, WindowConfig};
 
+mod capture;
 mod corners;
 mod feedback;
 mod help;
 mod modes;
+mod occlusion;
 mod pick;
 mod picker;
+mod rejected;
 mod scratchpad;
 mod switch;
 
@@ -212,7 +215,7 @@ fn two_tiles() -> Fixture {
     add_tile(desktop())
 }
 
-fn add_tile(mut f: Fixture) -> Fixture {
+fn left_tile(f: &mut Fixture) {
     let workspace = f
         .session
         .state
@@ -230,7 +233,10 @@ fn add_tile(mut f: Fixture) -> Fixture {
         .set_app_id("Left".into());
     f.client.attach_buffer(&f.queue.handle(), &f.surface, &left);
     f.dispatch();
+}
 
+fn add_tile(mut f: Fixture) -> Fixture {
+    left_tile(&mut f);
     let mut right = tempfile::tempfile().unwrap();
     right.write_all(&[185; 16384]).unwrap();
     let surface = attach_window(&mut f.session, &right, &f.conn, &mut f.queue, &mut f.client);

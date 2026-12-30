@@ -3,10 +3,13 @@
 
 use std::io;
 
+use smithay::backend::allocator::Fourcc;
 use smithay::backend::renderer::element::Kind;
-use smithay::backend::renderer::element::surface::WaylandSurfaceRenderElement;
+use smithay::backend::renderer::element::surface::{
+    WaylandSurfaceRenderElement, WaylandSurfaceTexture,
+};
 use smithay::backend::renderer::pixman::{PixmanError, PixmanFrame, PixmanRenderer};
-use smithay::backend::renderer::{Bind, Color32F, Frame, Renderer, TextureFilter};
+use smithay::backend::renderer::{Bind, Color32F, Frame, Renderer, Texture, TextureFilter};
 use smithay::output::Output;
 use smithay::reexports::pixman::{FormatCode, Image, Operation, Solid};
 use smithay::utils::{Logical, Physical, Point, Rectangle, Transform};
@@ -22,9 +25,11 @@ use super::buffer;
 use super::cast::paint::{BACKGROUND, Draft};
 use super::scene::Layer;
 
+mod coverage;
 mod linear;
 mod sampling;
 
+pub(super) use coverage::{body_exposed, occluded, solid_parts, union_rect};
 pub(super) use linear::{Canvas, Scene, Snapshot, Visual, overlay};
 
 #[cfg(test)]
@@ -322,7 +327,12 @@ pub(super) fn compose(
     if paint.is_ok()
         && let Some(draft) = cast
     {
-        draft.failed = paint_monitor(renderer, draft, layers, &elements, screen).is_err();
+        match paint_monitor(renderer, draft, layers, &elements, screen) {
+            Ok(blocks) => draft.record(layers, &elements, blocks, |_, area, covered| {
+                !occluded(covered, area)
+            }),
+            Err(_) => draft.failed = true,
+        }
     }
     renderer
         .upscale_filter(TextureFilter::Linear)
@@ -345,6 +355,12 @@ pub(super) fn compose(
     Ok(())
 }
 
+// These formats force alpha to one on import. In particular, do not
+// consult the wl_surface opaque region for an ARGB buffer.
+fn opaque(element: &WaylandSurfaceRenderElement<PixmanRenderer>) -> bool {
+    matches!(element.texture(), WaylandSurfaceTexture::Texture(texture) if matches!(texture.format(),Some(Fourcc::Xrgb8888 | Fourcc::Xbgr8888)))
+}
+
 // Reuse the successful imports and the exact display crop while the source
 // buffers are still held. Never import an excluded surface for the monitor.
 fn paint_monitor(
@@ -353,25 +369,30 @@ fn paint_monitor(
     layers: &[Layer],
     elements: &[Option<Sample>],
     screen: Pixels,
-) -> Result<(), PixmanError> {
+) -> Result<Vec<(usize, Pixels)>, PixmanError> {
+    let mut blocks = Vec::new();
     let mut target = renderer.bind(&mut draft.image)?;
     let mut frame = renderer.render(&mut target, screen.size, Transform::Normal)?;
-    for (layer, sample) in layers.iter().zip(elements).rev() {
+    for (index, (layer, sample)) in layers.iter().zip(elements).enumerate().rev() {
         let Some((element, raster, orientation, source)) = sample else {
             continue;
         };
         if layer
             .projection
-            .is_some_and(|p| !p.popup && draft.allowed.contains(&p.target))
+            .is_some_and(|p| !p.popup && draft.allowed.contains_key(&p.target))
         {
             raster.paint(element, &mut frame, orientation.invert(), *source)?;
+            if opaque(element) {
+                blocks.push((index + 1, raster.visible));
+            }
         } else {
+            blocks.push((index + 1, raster.visible));
             let [_, r, g, b] = BACKGROUND.to_be_bytes().map(|c| f32::from(c) / 255.);
             frame.clear(Color32F::new(r, g, b, 1.), &[raster.visible])?;
         }
     }
     let _ = frame.finish()?;
-    Ok(())
+    Ok(blocks)
 }
 
 pub(super) fn front(

@@ -12,6 +12,9 @@ use crate::session::cast::tests::Portal;
 use crate::session::native::slot::Slot;
 use crate::{GraphicsConfig, OutputConfig, OutputRotation};
 
+mod corners;
+mod permission;
+mod ring;
 mod sample;
 mod window;
 

@@ -98,6 +98,25 @@ impl Window {
         Ok(())
     }
 
+    /// Whether this pixel center inside the viewport can sample the subtree.
+    /// Ring and shadow pixels alone reveal nothing about its contents. Match
+    /// `window_fragment` and keep ambiguous antialiased fragments protected.
+    pub fn samples_at(&self, [x, y]: [f32; 2]) -> bool {
+        let [l, t, r, b] = self.bounds;
+        let (w, h) = (0.5 * (r - l), 0.5 * (b - t));
+        let radius = (f32::from(self.style.radius) * self.scale).min(w.min(h));
+        let ring = f32::from(self.style.ring) * self.scale;
+        let qx = ((x - l) - w).abs() - w + radius;
+        let qy = ((y - t) - h).abs() - h + radius;
+        if qx <= 0. || qy <= 0. {
+            return 0.5 - (qx.max(qy) - radius) > ring;
+        }
+        // Allow for rounding of length() at the arc, not a hard cutoff
+        // at the geometric outline (which would drop the outer half pixel).
+        let length = (qx * qx + qy * qy).sqrt();
+        0.5 - (length - radius) + 8. * f32::EPSILON * length >= ring
+    }
+
     /// Solid clear for an entire protected group in an export. Direct draws
     /// instead mask their individual rectangles, and clipped groups draw
     /// nothing.

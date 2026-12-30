@@ -309,7 +309,9 @@ The image contains the ordinary windows of the confirmed workspace.
 popups, shell panels and client cursors are excluded.
 Wait for a stable desktop and stop any active monitor share first.
 Locking, leaving the seat, changing protection or losing the output
-cancels a pending save. The directory must support unnamed files.
+cancels a pending save. If a captured app becomes protected even briefly
+while the PNG is being saved, take a new screenshot. The directory must
+support unnamed files.
 The maximum is 8192 pixels per side and 16,777,216 pixels in total.
 
 These shortcuts neither arm [signal export](#one-shot-sdr-export) nor
@@ -965,6 +967,11 @@ popups, shell panels and notifications, input methods, drag icons, workspace
 strips, previews, indicators and the lock screen. This cannot hide content
 drawn inside a shared window. App IDs are not proof of identity. There is
 no window selection or remote control.
+
+If a window or client cursor becomes protected while its pixels are on
+the way to the receiver, the compositor clears the pending copy and ends
+that stream. Sharing again requires fresh approval. An app that was already
+masked does not end the stream.
 
 ## Pick a window
 

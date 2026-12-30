@@ -136,10 +136,17 @@ in
           session::gpu::tests::export::masked::full_backdrop_dim_occludes_even_under_a_transparent_client \
           session::gpu::tests::cast::moving_private_root_needs_a_presented_public_commit_to_unmask \
           session::gpu::tests::cast::failed_public_root_upload_keeps_retained_pixels_private \
+          session::gpu::tests::cast::permission::a_briefly_private_app_id_revokes_a_resolved_monitor_frame \
+          session::gpu::tests::cast::permission::a_brief_parent_assignment_revokes_a_resolved_monitor_frame \
+          session::gpu::tests::cast::permission::a_private_sibling_revokes_only_monitor_frames_with_the_client_cursor \
+          session::gpu::tests::cast::permission::a_cropped_file_observes_only_windows_inside_the_selected_pixels \
+          session::gpu::tests::cast::permission::the_frozen_picker_crosshair_excludes_only_pixels_it_overwrites \
+          session::gpu::tests::cast::corners::a_rounded_crop_revokes_only_for_client_coverage_not_the_ring \
+          session::gpu::tests::cast::ring::an_opaque_float_ring_excludes_the_tile_beneath_it_from_screenshot_permissions \
           session::gpu::tests::cast::desktop_screenshot_masks_private_pixels_and_excludes_the_cursor \
           session::gpu::tests::cast::window_screenshot_redacts_the_backdrop_before_blending \
           session::gpu::tests::cast::screenshot_picker_requires_a_visible_prompt_but_never_copies_it
-        grep -Fq 'test result: ok. 27 passed; 0 failed; 0 ignored;' results
+        grep -Fq 'test result: ok. 34 passed; 0 failed; 0 ignored;' results
         touch "$out"
       '';
   yambaru-export = import ./export.nix {

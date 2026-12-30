@@ -65,16 +65,13 @@ impl Sources {
     }
 
     fn permitted(&self, state: &State) -> bool {
-        self.windows.iter().all(|id| {
-            state.windows.iter().any(|(window, _)| {
-                shell::key(window) == *id
-                    && state.space.element_location(window).is_some()
-                    && !state.private_window(window)
+        self.windows
+            .iter()
+            .all(|id| state.public_window(*id).is_some())
+            && self.overlays.iter().all(|node| {
+                node.current()
+                    .is_some_and(|surface| node.role.is_some() || !state.private_overlay(&surface))
             })
-        }) && self.overlays.iter().all(|node| {
-            node.current()
-                .is_some_and(|surface| node.role.is_some() || !state.private_overlay(&surface))
-        })
     }
 }
 
@@ -146,6 +143,15 @@ fn protected(surface: &WlSurface) -> bool {
 }
 
 impl State {
+    pub(in crate::session) fn public_window(&self, key: u64) -> Option<&Window> {
+        let (window, _) = self
+            .windows
+            .iter()
+            .find(|(window, _)| shell::key(window) == key)?;
+        (self.space.element_location(window).is_some() && !self.private_window(window))
+            .then_some(window)
+    }
+
     pub(in crate::session) fn transient_window(&self, window: &Window) -> bool {
         let root = window.toplevel().unwrap().wl_surface();
         !root.is_alive()

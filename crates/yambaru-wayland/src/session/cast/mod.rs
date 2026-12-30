@@ -16,15 +16,17 @@ use std::io;
 use std::os::unix::net::UnixStream;
 use std::time::{Duration, Instant};
 
+use smithay::input::pointer::CursorImageStatus;
 use smithay::output::{Mode, Output};
-use smithay::utils::Transform;
+use smithay::reexports::pixman::Region32;
+use smithay::utils::{Physical, Point, Rectangle, Transform};
 use wayland_protocols::ext::image_capture_source::v1::server::ext_output_image_capture_source_manager_v1::ExtOutputImageCaptureSourceManagerV1 as Outputs;
 use wayland_protocols::ext::image_copy_capture::v1::server::ext_image_copy_capture_frame_v1::{ExtImageCopyCaptureFrameV1 as Capture, FailureReason};
 use wayland_protocols::ext::image_copy_capture::v1::server::ext_image_copy_capture_manager_v1::ExtImageCopyCaptureManagerV1 as Manager;
 use wayland_protocols::ext::image_copy_capture::v1::server::ext_image_copy_capture_session_v1::ExtImageCopyCaptureSessionV1 as Stream;
 use wayland_server::backend::ObjectId;
-use wayland_server::protocol::{wl_buffer::WlBuffer, wl_output, wl_shm};
-use wayland_server::{Client, Resource};
+use wayland_server::protocol::{wl_buffer::WlBuffer, wl_output, wl_shm, wl_surface::WlSurface};
+use wayland_server::{Client, Resource, Weak};
 use yambaru_core::control::Lifetime;
 
 pub(super) use self::display::Portal;
@@ -35,7 +37,8 @@ use self::shm::Size;
 pub use self::shot::Screenshot;
 pub(super) use self::shot::Selection;
 use self::shot::Shot;
-use super::render::{Head, upright_mode};
+use super::projected::union_rect;
+use super::render::{Head, crosshair, upright_mode};
 use super::{Session, State, server};
 
 const PERIOD: Duration = Duration::from_nanos(1_000_000_000_u64.div_ceil(15));
@@ -50,6 +53,7 @@ pub(super) struct Cast {
     picker: Option<Box<picker::Picker>>,
     shot: Option<Box<Shot>>,
     paint: Option<paint::Job>,
+    sampled: Sampled,
     next: Option<Instant>,
 }
 
@@ -108,6 +112,32 @@ struct Grant {
     pending: Option<Pending>,
 }
 
+// Keep only the roots that supplied public pixels to the outstanding copy.
+// A client can tighten and restore its role before the next event-loop turn.
+#[derive(Default)]
+struct Sampled {
+    windows: Vec<u64>,
+    cursor: Option<Weak<WlSurface>>,
+}
+
+impl Sampled {
+    fn clear(&mut self) {
+        self.windows.clear();
+        self.cursor = None;
+    }
+
+    fn permitted(&self, state: &State) -> bool {
+        self.windows.iter().all(|key| {
+            state
+                .public_window(*key)
+                .is_some_and(|window| !state.transient_window(window))
+        }) && self.cursor.as_ref().is_none_or(|root| {
+            root.upgrade()
+                .is_ok_and(|surface| !state.private_overlay(&surface))
+        })
+    }
+}
+
 struct Pending {
     resource: Capture,
     buffer: WlBuffer,
@@ -118,7 +148,11 @@ struct Pending {
 #[derive(Debug)]
 enum Recipient {
     Portal(ObjectId),
-    Local(Option<Lifetime>),
+    Local {
+        window: Option<Lifetime>,
+        area: Rectangle<i32, Physical>,
+        cross: Option<Point<i32, Physical>>,
+    },
 }
 
 #[derive(Debug)]
@@ -143,12 +177,35 @@ impl Ticket {
     }
 
     pub(super) fn local(&self) -> bool {
-        matches!(self.recipient, Recipient::Local(_))
+        matches!(self.recipient, Recipient::Local { .. })
+    }
+
+    // Exclude the crop exterior and the opaque, frozen picker crosshair.
+    // Neither can carry client pixels into the local file or color sample.
+    pub(super) fn covered(&self) -> Region32 {
+        let Recipient::Local { area, cross, .. } = self.recipient else {
+            return Region32::default();
+        };
+        let [w, h] = self.size();
+        let mut covered = if area.size.w as u32 == w && area.size.h as u32 == h {
+            Region32::default()
+        } else {
+            Region32::init_rect(0, 0, w, h).subtract(&union_rect(&Region32::default(), area))
+        };
+        if let Some(hot) = cross {
+            for stroke in crosshair(hot) {
+                covered = union_rect(&covered, stroke);
+            }
+        }
+        covered
     }
 
     pub(super) fn includes(&self, window: Lifetime) -> bool {
         match self.recipient {
-            Recipient::Local(Some(selected)) => selected == window,
+            Recipient::Local {
+                window: Some(selected),
+                ..
+            } => selected == window,
             _ => true,
         }
     }
@@ -391,6 +448,7 @@ impl State {
         {
             return None;
         }
+        self.cast.sampled.clear();
         pending.rendering = true;
         self.cast.next = Some(Instant::now() + PERIOD);
         Some(Ticket {
@@ -399,6 +457,40 @@ impl State {
             size: grant.source.size,
             cursor: grant.cursor,
         })
+    }
+
+    // Only one copy can be active, either for a grant or for a local still.
+    // Retries disarm the previous list before painting a replacement.
+    pub(super) fn record_cast(&mut self, windows: impl Iterator<Item = u64>, cursor: bool) {
+        let cursor = if cursor && let CursorImageStatus::Surface(surface) = self.visible_cursor() {
+            Some(surface.downgrade())
+        } else {
+            None
+        };
+        let sampled = &mut self.cast.sampled;
+        for key in windows {
+            if sampled.windows.last() != Some(&key) {
+                sampled.windows.push(key);
+            }
+        }
+        sampled.cursor = cursor;
+    }
+
+    // A later commit or a restored app ID cannot redeem a revoked copy.
+    pub(super) fn recheck_captures(&mut self) {
+        self.recheck_export();
+        // Scene equality is a delivery check. Only a loss of permission
+        // for pixels we actually copied must latch between dispatches.
+        if self.cast.shot.is_some() {
+            if !self.cast.sampled.permitted(self) {
+                self.cancel_screenshot();
+            }
+        } else if let Some(grant) = &self.cast.grant
+            && grant.pending.as_ref().is_some_and(|p| p.rendering)
+            && !self.cast.sampled.permitted(self)
+        {
+            self.end_cast();
+        }
     }
 
     pub(super) fn cast_current(&self, ticket: &Ticket) -> bool {

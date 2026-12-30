@@ -385,7 +385,22 @@ impl State {
                 Err(error) => return Err(io::Error::other(error)),
             }
         }
-        self.finish_layers(renderer, output, image, Some(&elements))
+        self.finish_layers(
+            renderer,
+            output,
+            image,
+            Some(&elements),
+            self.cursor_marker(output),
+        )
+    }
+
+    pub(super) fn cursor_marker(&self, output: &Output) -> Option<Point<i32, Physical>> {
+        matches!(self.visible_cursor(), CursorImageStatus::Named(_)).then(|| {
+            let position = self.pointer.current_location() - output.current_location().to_f64();
+            position
+                .to_physical(output.current_scale().fractional_scale())
+                .to_i32_round()
+        })
     }
 
     // None preserves an already rendered projected scene under the overlays.
@@ -395,6 +410,7 @@ impl State {
         output: &Output,
         image: &mut Image<'static, 'static>,
         elements: Option<&[WaylandSurfaceRenderElement<PixmanRenderer>]>,
+        marker: Option<Point<i32, Physical>>,
     ) -> io::Result<DrawnOverlays> {
         let size = (image.width() as i32, image.height() as i32).into();
         let damage = [Rectangle::from_size(size)];
@@ -470,8 +486,6 @@ impl State {
         if cursor_failed {
             cursor_elements.clear();
         }
-        let marker = matches!(cursor, CursorImageStatus::Named(_))
-            .then(|| position.to_physical(scale).to_i32_round::<i32>());
         if let Some(hot) = marker {
             cross(&mut frame, damage[0], hot).map_err(io::Error::other)?;
         }
