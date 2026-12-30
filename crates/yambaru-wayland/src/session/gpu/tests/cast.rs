@@ -2,6 +2,8 @@ use std::io::Write;
 use std::time::Duration;
 
 use compio::time::timeout_at;
+use wayland_client::Connection;
+use wayland_protocols::xdg::shell::client::xdg_toplevel::XdgToplevel;
 use yambaru_color::Kind;
 use yambaru_core::control::Target;
 use yambaru_core::geometry::{Point, Rect, Size};
@@ -607,7 +609,7 @@ fn desktop_screenshot_masks_private_pixels_and_excludes_the_cursor() {
     });
 }
 
-fn translucent(test: impl AsyncFnOnce(&mut Session, Target)) {
+fn translucent(test: impl AsyncFnOnce(&mut Session, Target, (&Connection, &XdgToplevel))) {
     workspace::render_desktop(async |session| {
         session.install_keyboard(crate::keyboard::Profile::desktop().prepare().unwrap());
         session
@@ -630,7 +632,8 @@ fn translucent(test: impl AsyncFnOnce(&mut Session, Target)) {
         let mut base = tempfile::tempfile().unwrap();
         base.write_all(&[238; 16384]).unwrap();
         let (conn, _queue, under, surface) = attach(session, &base);
-        under.toplevel.as_ref().unwrap().set_app_id("Vault".into());
+        let role = under.toplevel.as_ref().unwrap();
+        role.set_app_id("Vault".into());
         surface.commit();
         conn.flush().unwrap();
         workspace::settle(session).await;
@@ -654,14 +657,14 @@ fn translucent(test: impl AsyncFnOnce(&mut Session, Target)) {
             )
             .unwrap();
         workspace::settle(session).await;
-        test(session, selected).await;
+        test(session, selected, (&conn, role)).await;
     });
 }
 
 #[test]
 #[ignore = "requires isolated Lavapipe"]
 fn window_screenshot_redacts_the_backdrop_before_blending() {
-    translucent(async |session, _| {
+    translucent(async |session, _, _| {
         let (all, display) = screenshot(session, 42).await;
         assert!(session.finish_screenshot(all));
         let (only, window) = screenshot(session, 29).await;

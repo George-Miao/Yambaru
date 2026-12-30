@@ -15,6 +15,20 @@ fn place() -> Fixture {
     f
 }
 
+fn place_with_private_app(app: &str) -> Fixture {
+    let mut f = place();
+    f.session
+        .configure_scene(
+            GraphicsConfig {
+                private_apps: vec![app.into()],
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+    f
+}
+
 fn click(s: &mut Session) {
     s.input(TestInput::Button(LEFT, true, 2));
     s.input(TestInput::Button(LEFT, false, 3));
@@ -33,6 +47,15 @@ fn present_sample(s: &mut Session) {
     s.state.paint_cast();
     assert!(s.take_screenshot().is_none());
     assert!(s.take_export().is_none());
+}
+
+fn confirm_color(s: &mut Session) {
+    assert!(s.begin_color_pick());
+    s.present_workspaces().unwrap();
+    click(s);
+    present_sample(s);
+    s.present_workspaces().unwrap();
+    press(s, ENTER);
 }
 
 #[test]
@@ -85,13 +108,60 @@ fn only_the_sample_the_user_saw_can_be_shared() {
     assert_eq!(s.poll_pick(), Poll::Ready(None));
     s.present_workspaces().unwrap();
     assert_eq!(s.workspace_keyboard(), focus);
-    assert!(s.begin_color_pick());
-    s.present_workspaces().unwrap();
-    click(s);
-    present_sample(s);
-    s.present_workspaces().unwrap();
-    press(s, ENTER);
+    confirm_color(s);
     assert_eq!(s.poll_pick(), result([211, 36, 12]));
+}
+
+#[test]
+fn a_transient_private_id_after_enter_revokes_only_the_confirmed_color() {
+    let mut f = place_with_private_app("Vault");
+    let s = &mut f.session;
+    s.input(TestInput::Motion(240., 120., 1));
+    let target = s.state.workspace_target_at((240., 120.).into()).unwrap();
+    let focus = s.workspace_keyboard();
+    confirm_color(s);
+
+    // Both changes reach the compositor in one flush before the caller polls.
+    let right = f.client.toplevel.as_ref().unwrap();
+    right.set_app_id("Vault".into());
+    right.set_app_id("Right".into());
+    f.dispatch();
+    let s = &mut f.session;
+    assert_eq!(s.poll_pick(), Poll::Ready(None));
+    s.present_workspaces().unwrap();
+    assert_eq!(s.workspace_keyboard(), focus);
+
+    confirm_color(s);
+    assert_eq!(
+        s.poll_pick(),
+        Poll::Ready(Some(Picked::Color {
+            target,
+            rgb: [185; 3],
+        }))
+    );
+}
+
+#[test]
+fn a_confirmed_color_survives_an_unrelated_tile_becoming_private() {
+    let mut f = place_with_private_app("Vault");
+    let s = &mut f.session;
+    let target = s.state.workspace_target_at((80., 120.).into()).unwrap();
+    let focus = s.workspace_keyboard();
+    confirm_color(s);
+
+    let right = f.client.toplevel.as_ref().unwrap();
+    right.set_app_id("Vault".into());
+    f.dispatch();
+    let s = &mut f.session;
+    assert_eq!(
+        s.poll_pick(),
+        Poll::Ready(Some(Picked::Color {
+            target,
+            rgb: [73; 3],
+        }))
+    );
+    s.present_workspaces().unwrap();
+    assert_eq!(s.workspace_keyboard(), focus);
 }
 
 #[test]
@@ -128,16 +198,8 @@ fn an_abandoned_sample_cannot_consume_the_next_capture() {
 
 #[test]
 fn a_private_target_or_stale_pixel_never_opens_color_review() {
-    let mut f = place();
+    let mut f = place_with_private_app("Left");
     let s = &mut f.session;
-    s.configure_scene(
-        GraphicsConfig {
-            private_apps: vec!["Left".into()],
-            ..Default::default()
-        },
-        None,
-    )
-    .unwrap();
     assert!(s.begin_color_pick());
     s.present_workspaces().unwrap();
     click(s);
@@ -208,16 +270,8 @@ fn only_a_fresh_enter_on_the_visible_selection_returns_the_clicked_owner() {
 
 #[test]
 fn private_window_and_out_and_back_drag_never_arm_a_selection() {
-    let mut f = place();
+    let mut f = place_with_private_app("Left");
     let s = &mut f.session;
-    s.configure_scene(
-        GraphicsConfig {
-            private_apps: vec!["Left".into()],
-            ..Default::default()
-        },
-        None,
-    )
-    .unwrap();
     consent(s);
     press(s, ENTER);
     assert_eq!(s.poll_pick(), Poll::Pending);

@@ -1026,6 +1026,8 @@ keep the pointer still. Check the **sRGB #RRGGBB** preview. Press **Enter**
 to share that exact color, not a later refresh of the window. Escape,
 right-click, moving to a different pixel or a 60-second timeout cancels it.
 A protected window, a panel or the desktop background cannot be selected.
+If any window that contributed to the pixel becomes private before confirmation,
+the request is cancelled. This includes windows behind a translucent surface.
 
 The command returns one `picked-color` JSON reply on success. `space` is
 `"srgb"`; `rgb` holds red, green and blue bytes in that order. The sample

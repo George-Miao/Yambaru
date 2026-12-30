@@ -485,6 +485,10 @@ impl State {
             if !self.cast.sampled.permitted(self) {
                 self.cancel_screenshot();
             }
+        } else if let Some(picker) = &self.cast.picker {
+            if !picker.sample_permitted(self) {
+                self.cancel_picker();
+            }
         } else if let Some(grant) = &self.cast.grant
             && grant.pending.as_ref().is_some_and(|p| p.rendering)
             && !self.cast.sampled.permitted(self)

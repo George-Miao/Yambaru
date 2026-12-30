@@ -45,6 +45,7 @@ Changes are grouped by [delivery stage](docs/TODO.md) and use the same item IDs 
   [Protected windows](README.md#output-color-and-protected-windows) stay out of captures and their blurred backgrounds during movement or app-ID changes. A public ID must be committed successfully and, on the desktop, displayed before those pixels can be shared.
   [Signal exports](README.md#one-shot-sdr-export) cancel if a captured window closes or becomes protected before the PNG is saved, even if it changes back immediately. A window that was already masked cannot cancel the file.
   [Screenshots](README.md#desktop-screenshots) cancel if a captured window becomes private or transient during a save, even briefly. [Monitor sharing](README.md#optional-monitor-sharing) clears the pending frame and stops that stream if it loses permission before delivery.
+  [Color selection](README.md#pick-a-color) cancels if a window that contributed to the preview becomes private, even briefly. This includes windows visible through a translucent one. Other windows changing privacy do not cancel the selection.
 
 ## [S07](docs/TODO.md#s07) - Desktop session
 

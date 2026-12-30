@@ -145,8 +145,11 @@ in
           session::gpu::tests::cast::ring::an_opaque_float_ring_excludes_the_tile_beneath_it_from_screenshot_permissions \
           session::gpu::tests::cast::desktop_screenshot_masks_private_pixels_and_excludes_the_cursor \
           session::gpu::tests::cast::window_screenshot_redacts_the_backdrop_before_blending \
-          session::gpu::tests::cast::screenshot_picker_requires_a_visible_prompt_but_never_copies_it
-        grep -Fq 'test result: ok. 34 passed; 0 failed; 0 ignored;' results
+          session::gpu::tests::cast::screenshot_picker_requires_a_visible_prompt_but_never_copies_it \
+          session::gpu::tests::cast::sample::color_pick_needs_fresh_consent_after_a_rejected_preview \
+          session::gpu::tests::cast::sample::color_pick_revokes_a_shown_sample_when_the_underlay_briefly_becomes_private \
+          session::gpu::tests::cast::sample::color_pick_revokes_a_stale_preview_and_matches_masked_srgb_on_hdr
+        grep -Fq 'test result: ok. 37 passed; 0 failed; 0 ignored;' results
         touch "$out"
       '';
   yambaru-export = import ./export.nix {

@@ -57,7 +57,7 @@ fn share(session: &mut Session, target: Target, rgb: [u8; 3]) {
 #[test]
 #[ignore = "requires isolated Lavapipe"]
 fn color_pick_needs_fresh_consent_after_a_rejected_preview() {
-    translucent(async |session, target| {
+    translucent(async |session, target, _| {
         session.input(TestInput::Motion(155., 242., 1));
         workspace::settle(session).await;
         let rgb = reference(session).await;
@@ -72,8 +72,43 @@ fn color_pick_needs_fresh_consent_after_a_rejected_preview() {
 
 #[test]
 #[ignore = "requires isolated Lavapipe"]
+fn color_pick_revokes_a_shown_sample_when_the_underlay_briefly_becomes_private() {
+    for (app, confirmed) in [("Reader", true), ("Private", false), ("Private", true)] {
+        translucent(async |session, target, (conn, under)| {
+            session
+                .configure_graphics(GraphicsConfig {
+                    private_apps: vec!["Private".into()],
+                    ..Default::default()
+                })
+                .unwrap();
+            session.input(TestInput::Motion(155., 242., 1));
+            workspace::settle(session).await;
+            let rgb = reference(session).await;
+            let frame = preview(session, rgb).await;
+            assert!(session.flip(frame, STAMP, frame.frame));
+            let (_, shown) = session.state.shown_picker().unwrap();
+            assert_eq!(shown, Prompt::ShareColor(rgb));
+            if confirmed {
+                enter(session, 26);
+            }
+
+            // Restore the public ID in the same dispatch, without a commit.
+            under.set_app_id(app.into());
+            under.set_app_id("Vault".into());
+            conn.flush().unwrap();
+            session.dispatch().unwrap();
+            assert_eq!(session.state.focused_target(), Some(target));
+            let expected = (app == "Reader").then_some(Picked::Color { target, rgb });
+            assert_eq!(session.poll_pick(), Poll::Ready(expected));
+            assert_eq!(session.poll_pick(), Poll::Ready(None));
+        });
+    }
+}
+
+#[test]
+#[ignore = "requires isolated Lavapipe"]
 fn color_pick_revokes_a_stale_preview_and_matches_masked_srgb_on_hdr() {
-    translucent(async |session, target| {
+    translucent(async |session, target, _| {
         session.input(TestInput::Motion(155., 242., 1));
         workspace::settle(session).await;
         let public = reference(session).await;

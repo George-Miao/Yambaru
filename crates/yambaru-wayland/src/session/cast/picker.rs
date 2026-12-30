@@ -169,6 +169,12 @@ impl Source {
 }
 
 impl Picker {
+    // Readback retires the shot, not its contributors. No other copy can
+    // start while the color is awaiting review or delivery.
+    pub(super) fn sample_permitted(&self, state: &State) -> bool {
+        !matches!(self.task.prompt(), Prompt::ShareColor(_)) || state.cast.sampled.permitted(state)
+    }
+
     fn output(&self, state: &State) -> OutputId {
         self.drag
             .as_ref()
@@ -553,8 +559,9 @@ impl Session {
             unreachable!()
         };
         let target = window.target();
-        let current =
-            picker.shown(&self.state).is_some() && self.displayed_role(target) == Some(Role::Owner);
+        let current = picker.shown(&self.state).is_some()
+            && self.displayed_role(target) == Some(Role::Owner)
+            && picker.sample_permitted(&self.state);
         self.state.cancel_picker();
         Poll::Ready(current.then(|| match mark.prompt {
             Prompt::ShareWindow => Picked::Window(target),

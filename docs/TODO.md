@@ -4,7 +4,7 @@ Use the [delivery map](#delivery-map) to find a stage. Each checklist has expand
 
 See [AGENTS.md](../AGENTS.md) for ownership and review, and the README for the [target demo](../README.md#target-demo), [runtime contracts](../README.md#architecture) and [test fixtures](../README.md#test-pipeline).
 
-**Active: protect a color sample until confirmation (S08.3).** A window behind a translucent surface can become private after readback. Check that a brief change cancels the sample, then verify layout restoration under client churn. Physical qualification and Gate B remain open.
+**Active: verify layout restoration under client churn (S08.1).** Close one window and map a different one while layouts are inactive. Check each restored layout, tab selection and row height against the visible clients. Physical qualification and Gate B remain open.
 
 ## Delivery map
 
@@ -517,6 +517,8 @@ The picker waits for its prompt to appear and keeps input away from apps until t
 **S08.3** [Signal exports](../README.md#one-shot-sdr-export) follow public windows and client overlays through readback and PNG publication. Real clients changed ID twice in one dispatch, replaced a window, detached and remapped a clipped cursor tree and lost pointer focus in overview. Full XRGB coverage, a black mask or full backdrop dimming excluded the window underneath. A single exposed pixel, a false opacity claim or a visible blur tap kept its permission necessary. The native encoder discarded an unnamed PNG after revocation and saved a subsequent request. The color check and wire, export, sharing and desktop guests passed.
 
 **S08.3** [Desktop screenshots](../README.md#desktop-screenshots) and [monitor sharing](../README.md#optional-monitor-sharing) reject a held frame if a contributing app briefly becomes private or takes a parent. Tests held a software copy on either side of a flip, a completed Vulkan readback and a PNG receipt. Revoked streams returned black without a timestamp. Crops checked one exposed pixel at a mask, crosshair, border and antialiased corner. Swapping between an opaque and transparent buffer without reporting damage changed both the pixels and the decision to stop sharing. The color check and sharing, desktop and export guests passed. The desktop guest timed out at the first named scratchpad launch and passed on an unchanged replay. See the stronger presentation check under S08.2.
+
+**S08.3** [Color selection](../README.md#pick-a-color) also requires permission from every window that supplied the sampled pixel. In the Vulkan check, a translucent window stayed in front while the window behind it briefly changed to a private ID without committing a buffer. This cancelled the sample both before and after Enter, even when the public ID returned in the same dispatch. An ordinary rename preserved the preview. Software clients covered fresh consent after cancellation, repaint and a separate tile becoming private. The color check and the accessibility, desktop and sharing guests passed.
 
 ## S09
 
