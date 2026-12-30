@@ -1666,7 +1666,9 @@ setting do not measure the link. `link_bpc` stays null without independent
 evidence. If SDR restoration fails, do not treat the head as usable.
 
 `private_apps` matches exact, case-sensitive Wayland app IDs, not window
-titles. Clients supply these IDs; they are not proof of identity. Protected
+titles. For [X11 applications](#optional-x11-applications) the packaged bridge
+uses the class part of `WM_CLASS`, not the instance when both are present.
+Clients supply these values; they are not proof of identity. Protected
 windows and their transients are excluded from exports and their effect
 inputs. Changing a window's ID to a protected one hides it immediately.
 Pixels committed under a protected ID stay hidden until the client commits

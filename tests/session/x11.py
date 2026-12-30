@@ -18,7 +18,7 @@ import tty
 from evdev import ecodes as e
 
 from apps import ctrl, running
-from desktop import KEYS, PID, binding, chord, idle_head, startup
+from desktop import KEYS, PID, binding, capture, chord, idle_head, startup
 from lock import Status, Stream, covered, inventory, press, wait_for
 from login import CONFIG, INSTALLED, launch, publish_pid
 from native import devices
@@ -53,6 +53,12 @@ if {[tk windowingsystem] ne "x11"} {exit 1}
 set name [lindex $argv 0]
 proc mark {event} {close [open "$::name.$event" w]}
 entry .input -insertofftime 0
+if {$name eq "first"} {
+    if {[winfo name .] ne "xentry" || [winfo class .] ne "Xentry"} {exit 1}
+    .input configure -background magenta
+} elseif {$name eq "second"} {
+    .input configure -background cyan
+}
 pack .input -fill both -expand 1
 bind .input <FocusIn> {
     mark focused
@@ -151,15 +157,19 @@ def login(connector):
     settings += binding(e.KEY_F, [*SCRIPT, "--client", "first"])
     settings += binding(e.KEY_G, [*SCRIPT, "--client", "second"])
     for code, action in ((e.KEY_PAGEDOWN, "next-workspace"), (e.KEY_PAGEUP, "previous-workspace"),
-                         (e.KEY_Q, "close"), (e.KEY_Q, "quit")):
-        modifiers = ["super", "shift"] if action == "quit" else ["super"]
+                         (e.KEY_P, "screenshot-output"), (e.KEY_Q, "close"), (e.KEY_Q, "quit")):
+        modifiers = ["super", "shift"] if action in ("screenshot-output", "quit") else ["super"]
         settings += f'''
 [[keyboard.bindings]]
 code = {code}
 modifiers = {json.dumps(modifiers)}
 action = "{action}"
 '''
-    PROFILE.write_text(settings)
+    # Tk's instance differs from its WM_CLASS class by case. Only the latter
+    # should protect this window, including the pixels already on screen.
+    PROFILE.write_text(settings + '\n[scene]\nprivate_apps = ["xentry"]\n')
+    settings += '\n[scene]\nprivate_apps = ["Xentry"]\n'
+    PROFILE.with_suffix(".private").write_text(settings)
     PROFILE.with_suffix(".off").write_text(settings.replace("xwayland = true", "xwayland = false"))
     launch(command, env)
 
@@ -226,7 +236,8 @@ def client(name):
             assert endpoint.read_text() == identities
         os.chdir(ROOT)
         Path(f"{name}.pid").write_text(str(os.getpid()))
-        os.execvp("wish", ["wish", "entry.tcl", name])
+        options = ["-name", "xentry"] if name == "first" else []
+        os.execvp("wish", ["wish", "entry.tcl", *options, name])
 
 
 def child(parent, names):
@@ -254,7 +265,7 @@ def satellite():
     return child(Path("/proc") / PID.read_text(), SATELLITE)
 
 
-def fault():
+def reload_profile(*, fault):
     # Run as pilot, not as the uinput controller. Pin the two processes before
     # signaling; never match by argv or signal a process group.
     assert os.getuid() == 1000
@@ -268,12 +279,36 @@ def fault():
         handles.callback(os.close, peer)
         assert satellite() == bridge and daemon.stat().st_uid == 1000
         offset = LOG.stat().st_size
-        PROFILE.with_suffix(".off").replace(PROFILE)
+        PROFILE.with_suffix(".off" if fault else ".private").replace(PROFILE)
         signal.pidfd_send_signal(owner, signal.SIGHUP)
-        diagnostic(offset, "changing desktop.xwayland requires restart")
+        diagnostic(offset, "changing desktop.xwayland requires restart" if fault
+                   else "yambaru: config reload accepted")
         assert satellite() == bridge
-        signal.pidfd_send_signal(peer, signal.SIGKILL)
-        assert select([peer], [], [], 5)[0]
+        if fault:
+            signal.pidfd_send_signal(peer, signal.SIGKILL)
+            assert select([peer], [], [], 5)[0]
+
+
+def as_pilot(action):
+    options = pilot()
+    options["env"]["PYTHONPATH"] = os.environ["PYTHONPATH"]
+    run([*SCRIPT, action], timeout=12, check=True, **options)
+
+
+def screenshot(keyboard, head, *, color=None):
+    from PIL import Image
+
+    width, height = head["width"], head["height"]
+    path, extrema = capture(keyboard, e.KEY_LEFTSHIFT, (width, height))
+    try:
+        if color is None:
+            assert extrema == ((13, 13), (18, 18), (23, 23))
+        else:
+            # Inside the sole tile, away from its border, caret and text.
+            with Image.open(path) as image:
+                assert image.getpixel((width // 3, height // 3))[:3] == color
+    finally:
+        path.unlink()
 
 
 def shown(after, marker, *, retired=()):
@@ -336,6 +371,16 @@ def widget(keyboard, name, after):
             head, current = shown(menu["presented_frame"], f"{name}.dismissed{attempt}")
             assert current == window
             assert scanout() == entry
+        if name == "first":
+            screenshot(keyboard, head, color=(255, 0, 255))
+            as_pilot("--protect")
+            # No client redraw or focus round trip before the first mask.
+            screenshot(keyboard, head)
+        else:
+            # The same rule must not blanket-mask the replacement client.
+            screenshot(keyboard, head, color=(0, 255, 255))
+        head, current = shown(None, focus.name)
+        assert current == window
     for code in (e.KEY_A, e.KEY_B, e.KEY_C):
         press(keyboard, code)
     wait_for((ROOT / f"{name}.copied").exists)
@@ -374,15 +419,14 @@ def workflow(keyboard):
     ctrl(keyboard, e.KEY_V)
     away, current = shown(away["presented_frame"], "first.pasted")
     assert current == first
+    screenshot(keyboard, away)
     chord(keyboard, e.KEY_PAGEUP)
     home, current = shown(away["presented_frame"], "reply", retired={identity(away["workspace"])})
     assert current == terminal
 
     # Lose a live X window. Its server and placement must disappear without
     # taking the original native application or its keyboard focus with them.
-    options = pilot()
-    options["env"]["PYTHONPATH"] = os.environ["PYTHONPATH"]
-    run([*SCRIPT, "--fault"], timeout=12, check=True, **options)
+    as_pilot("--fault")
     wait_for(lambda: not any(p.exists() for p in (app, bridge, server)))
     retired = identity(away["workspace"])
     wait_for(lambda: all(identity(w["key"]) != retired
@@ -443,13 +487,13 @@ if __name__ == "__main__":
         client(args[1])
     elif args == ["--reader"]:
         reader()
-    elif args == ["--fault"]:
-        fault()
+    elif args in (["--protect"], ["--fault"]):
+        reload_profile(fault=args == ["--fault"])
     elif not args and os.getuid() == os.geteuid() == 0:
         with devices(keys=KEYS) as (keyboard, _), open_pad():
             with redirect_stdout(None):
                 workflow(keyboard)
-            print("X11: visible menus, Escape, activation, focus, clipboard both ways, restart, close and shutdown")
+            print("X11: visible menus, Escape, activation, focus, capture privacy, clipboard both ways, restart, close and shutdown")
             with redirect_stdout(None):
                 lock_phase(keyboard)
             print("X11: locked inventory hidden and live entry unchanged")

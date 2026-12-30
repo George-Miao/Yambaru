@@ -4,7 +4,7 @@ Use the [delivery map](#delivery-map) to find a stage. Each checklist has expand
 
 See [AGENTS.md](../AGENTS.md) for ownership and review, and the README for the [target demo](../README.md#target-demo), [runtime contracts](../README.md#architecture) and [test fixtures](../README.md#test-pipeline).
 
-**Active: rootless X11 (S09.1).** Match the X11 window with its Wayland surface in either order without losing the first image. Check teardown, remapping and protection of X11 content in captures. Physical qualification and Gate B remain open.
+**Active: rootless X11 (S09.1).** Match the X11 window with its committed Wayland surface in either order. Preserve first images, callbacks and synchronization across delayed configuration. Check teardown and remapping. Physical qualification and Gate B remain open.
 
 ## Delivery map
 
@@ -547,6 +547,8 @@ The picker waits for its prompt to appear and keeps input away from apps until t
 </details>
 
 **S09.1** The [optional X11 bridge](../README.md#optional-x11-applications) starts on demand for ordinary desktop applications. `yambaru-x11-vm` exercises native and X11 applications at 150% in a disposable login. Before and after a bridge restart, two differently colored Tk menus changed the VKMS scanout over the same entry. Escape and keyboard selection each restored its original image and typing reached the entry. The guest pasted its selection into native foot, then pasted different text from that terminal back into the same X11 entry. Returning to foot restored its original keyboard focus. A locked login kept input out of a live X11 client. Mixed scales, both association orders and drag and drop still need checks.
+
+**S09.1** [Capture privacy](../README.md#output-color-and-protected-windows) uses the X11 class when both parts of `WM_CLASS` are present. The installed guest saw the original window with a case-shifted rule. Reloading the exact class masked the window before any new edits and after a local paste. A different class stayed visible after the bridge restarted.
 
 **S09.2** [Monitor sharing](../README.md#optional-monitor-sharing) requires approval for each new stream. `cargo xtask cast` checks client isolation and protected content. `yambaru-cast-vm` exercises cancellation, approval, PipeWire video, pause and resume on the same connection, disconnect, manual stop and locking in a disposable login.
 
