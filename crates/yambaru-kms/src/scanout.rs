@@ -11,9 +11,9 @@ use memmap2::{MmapMut, MmapOptions};
 use crate::atomic::Request;
 use crate::card::{Card, Link, Nodes};
 use crate::modeset::{Check, Modeset, Readback, Route};
-use crate::signal::Signal;
+use crate::signal::{Recovery, Signal};
 use crate::stamp::Counter;
-use crate::timing::refresh;
+use crate::timing::{Start, refresh};
 use crate::vrr::Vrr;
 use crate::{
     Encoding, Event, FrameRefresh, Output, OutputId, SignalFailure, SignalPolicy, SignalState,
@@ -179,6 +179,10 @@ struct Flips {
 }
 
 impl Flips {
+    fn can_switch(&self, vrr: &Vrr) -> bool {
+        self.pending.is_none() && !vrr.unverified()
+    }
+
     fn submit(
         &mut self,
         id: OutputId,
@@ -280,7 +284,7 @@ pub(super) struct Scanout {
 pub(super) struct Rollback {
     signal: Signal,
     timing: Option<TimingFallback>,
-    default_timing: bool,
+    start: Start,
     pub inhibit_vrr: bool,
     pub exhausted: bool,
 }
@@ -301,25 +305,31 @@ impl Rollback {
         signal: &Signal,
         vrr: &Vrr,
         timing: Option<TimingFallback>,
-        custom: impl Fn() -> bool,
+        current: impl Fn() -> (Mode, bool),
     ) -> Option<Self> {
-        // A failed refresh-only restore keeps the selected timing. A wake
-        // that failed before verifying fixed refresh needs the same bounded
-        // recovery, but still honors the signal's timing fallback.
-        let (signal, default_timing) = if let Some(restart) = signal.rollback(&custom) {
-            (restart, true)
-        } else if vrr.retiring() {
-            (signal.restart(), !custom())
-        } else {
-            return None;
+        let (signal, start, exhausted) = match signal.rollback(|| current().1) {
+            Some((next, Recovery::Live)) => (next, Start::Retain(current().0), false),
+            Some((next, recovery)) => (next, Start::Default, recovery == Recovery::Exhausted),
+            // A fixed-refresh readback may fail on the very flip that
+            // verified a new signal. Its timing was already proven.
+            None if vrr.retiring() => (
+                signal.restart(Recovery::Live),
+                Start::Retain(current().0),
+                false,
+            ),
+            None => return None,
         };
         Some(Self {
             signal,
             timing,
-            default_timing,
+            start,
             inhibit_vrr: vrr.unverified() || vrr.inhibited(),
-            exhausted: vrr.unverified() && vrr.inhibited(),
+            exhausted: exhausted || (vrr.unverified() && vrr.inhibited()),
         })
+    }
+
+    pub fn park_on_failure(&self) -> bool {
+        self.inhibit_vrr || matches!(self.start, Start::Retain(_))
     }
 }
 
@@ -331,7 +341,7 @@ impl Scanout {
         rollback: Option<Rollback>,
     ) -> io::Result<Self> {
         let ((modeset, front, back), mode, timing_fallback) = link.timings.start(
-            rollback.as_ref().is_some_and(|r| r.default_timing),
+            rollback.as_ref().map_or(Start::Requested, |r| r.start),
             |mode| {
                 let (width, height) = mode.size();
                 let size = (u32::from(width), u32::from(height));
@@ -414,7 +424,7 @@ impl Scanout {
 
     pub fn rollback(&self) -> Option<Rollback> {
         Rollback::for_output(&self.signal, &self.vrr, self.timing_fallback, || {
-            self.link.timings.custom(self.mode)
+            (self.mode, self.link.timings.custom(self.mode))
         })
     }
 
@@ -449,6 +459,22 @@ impl Scanout {
             renderer_pq,
             self.link.edid.as_deref(),
             self.modeset.hdr(),
+        )
+    }
+
+    pub fn request_signal(
+        &mut self,
+        policy: SignalPolicy,
+        white: u16,
+        renderer_pq: bool,
+    ) -> Option<SignalState> {
+        self.signal.request(
+            policy,
+            white,
+            renderer_pq,
+            self.link.edid.as_deref(),
+            self.modeset.hdr(),
+            self.flips.can_switch(&self.vrr),
         )
     }
 

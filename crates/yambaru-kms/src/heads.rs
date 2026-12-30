@@ -31,7 +31,7 @@ pub(super) struct Heads {
     power: Power,
 }
 
-// An optional VRR failure must not take down the seat if the replacement
+// A refresh or signal recovery must not take down the seat if the replacement
 // black modeset also fails. Keep the card watch, not a phantom output. A
 // property notification alone must not trigger another modeset on that link.
 #[derive(Default)]
@@ -313,7 +313,7 @@ impl Heads {
                 .map(|index| rollback.swap_remove(index).1);
             let restoring = restore
                 .as_ref()
-                .filter(|r| r.inhibit_vrr)
+                .filter(|r| r.park_on_failure())
                 .map(|_| link.connector.to_string());
             let available = routes.and_then(|mut routes| {
                 self.exclude_active(&mut routes);

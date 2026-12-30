@@ -4,7 +4,7 @@ Use the [delivery map](#delivery-map) to find a stage. Each checklist has expand
 
 See [AGENTS.md](../AGENTS.md) for ownership and review, and the README for the [target demo](../README.md#target-demo), [runtime contracts](../README.md#architecture) and [test fixtures](../README.md#test-pipeline).
 
-**Active: live display signal policy (S04.3).** Change SDR, auto or HDR and reference white per connector without logging out. Wait for a fresh verified frame, protect sharing and input, and preserve the other displays on fallback. Physical HDR link measurements and recovery remain open. Framework performance work stays deferred.
+**Active: mixed-color qualification (S04.3).** Check live reference-white changes against an unchanged tagged client and independent SDR captures. Make the single-display and mixed-display measurement checks reusable on other Linux systems. Physical HDR link, recovery and Framework pad evidence remain open. Keep Framework performance deferred.
 
 ## Delivery map
 
@@ -220,6 +220,8 @@ With animation time and dithering fixed, changing protected pixels under blur le
 The complete atomic request passed simulated TEST_ONLY and commit checks. Injecting `ENOSPC` at either step required fresh SDR recovery. VKMS confirmed only SDR/XR24 flips, including after replug. Neither the framebuffer format nor `max bpc` proves link depth.
 
 **S04.3** The KMS transaction tests checked that waking a PQ output resubmits metadata and a new framebuffer before enabling scanout. A rejected request or failed readback requires fresh SDR on that connector. If SDR wake fails too, the next acquisition starts black without repeating the failed PQ request. Another head can finish waking independently. `signal.settled` distinguishes a verified policy from the last visible frame. These are software checks, not a physical HDR result.
+
+**S04.3** Live `mode` and `white_nits` changes now wait for outstanding rendering and a real flip on the affected output. In VKMS the old direct buffer received its own presentation feedback, stayed held until replacement and gave way to a verified SDR composition without changing the other display. Installed tests covered an unsupported HDR request, auto, adjusting only white, returning to SDR, rejected mixed settings, replug and VT return. A monitor stream stopped and a new one needed separate approval. Transaction tests covered accepted PQ, rejected modesets, failed readback and fixed-refresh recovery at the exact verified timing. No physical link was measured.
 
 ## S05
 

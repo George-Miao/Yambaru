@@ -6,7 +6,7 @@ pub(crate) use sink::metadata;
 #[cfg(test)]
 pub(crate) use sink::tests::display;
 
-/// Connection-time policy. Even an explicit HDR request requires a verified
+/// Per-output policy. Even an explicit HDR request requires a verified
 /// sink and pipeline and a working composed SDR frame first.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SignalPolicy {
@@ -97,20 +97,32 @@ pub struct SignalState {
 enum Phase {
     #[default]
     New,
+    Reacquiring,
     Priming,
-    Activating,
-    Restoring,
+    Rechecking,
+    Switching,
+    Retuning,
+    Recovering,
     Waking,
     Stable,
     Blocked {
-        wake: bool,
+        recovery: Recovery,
         errno: Option<i32>,
     },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Recovery {
+    TimingTrial,
+    Wake,
+    Live,
+    Exhausted,
 }
 
 #[derive(Default)]
 pub(super) struct Signal {
     state: SignalState,
+    white: u16,
     phase: Phase,
 }
 
@@ -123,15 +135,58 @@ impl Signal {
         edid: Option<&[u8]>,
         pipeline: Result<(), SignalFailure>,
     ) -> io::Result<SignalState> {
-        if self.phase != Phase::New {
-            return Err(io::ErrorKind::AlreadyExists.into());
+        self.phase = match self.phase {
+            Phase::New => Phase::Priming,
+            Phase::Reacquiring => Phase::Rechecking,
+            _ => return Err(io::ErrorKind::AlreadyExists.into()),
+        };
+        self.negotiate(policy, white, renderer_pq, edid, pipeline);
+        Ok(self.snapshot())
+    }
+
+    pub fn request(
+        &mut self,
+        policy: SignalPolicy,
+        white: u16,
+        renderer_pq: bool,
+        edid: Option<&[u8]>,
+        pipeline: Result<(), SignalFailure>,
+        ready: bool,
+    ) -> Option<SignalState> {
+        if !ready || self.phase != Phase::Stable {
+            return None;
         }
-        self.phase = Phase::Priming;
-        self.state.policy = policy;
-        if policy == SignalPolicy::Sdr {
+        // Only an explicit change may forget a rejected activation. Keep
+        // the last proved image until another flip replaces it.
+        self.state = SignalState {
+            presented: self.state.presented,
+            ..SignalState::default()
+        };
+        self.negotiate(policy, white, renderer_pq, edid, pipeline);
+        if self.wants_pq() {
+            self.state.target = Encoding::Pq;
+        }
+        self.phase = Phase::Retuning;
+        Some(self.snapshot())
+    }
+
+    fn negotiate(
+        &mut self,
+        policy: SignalPolicy,
+        white: u16,
+        renderer_pq: bool,
+        edid: Option<&[u8]>,
+        pipeline: Result<(), SignalFailure>,
+    ) {
+        // A replacement inherits a refusal for the request that failed,
+        // never for a newer policy or white point queued during recovery.
+        if policy == SignalPolicy::Sdr || self.state.policy != policy || self.white != white {
             self.state.failure = None;
             self.state.errno = None;
-        } else {
+        }
+        self.state.policy = policy;
+        self.white = white;
+        if policy != SignalPolicy::Sdr {
             match sink::peak(edid.unwrap_or_default(), white) {
                 Err(failure) => {
                     self.state.failure = Some(failure);
@@ -149,7 +204,10 @@ impl Signal {
                 }
             }
         }
-        Ok(self.snapshot())
+    }
+
+    fn wants_pq(&self) -> bool {
+        self.state.policy != SignalPolicy::Sdr && self.state.failure.is_none()
     }
 
     pub fn snapshot(&self) -> SignalState {
@@ -178,18 +236,20 @@ impl Signal {
         self.phase = Phase::Waking;
     }
 
-    // A failed wake may leave the CRTC inactive. Reacquire black even at
-    // the default timing. Other blocked heads stay parked unless there is a
-    // custom mode to roll back. On the same link a new black generation is
-    // not permission to retry a rejected PQ target.
-    pub fn rollback(&self, custom: impl FnOnce() -> bool) -> Option<Self> {
-        let Phase::Blocked { wake, .. } = self.phase else {
+    // Reacquire black after a failed wake or exhausted live recovery. A
+    // live color change says nothing about an already verified timing.
+    // Only the initial trial may fall back solely because it was custom.
+    pub fn rollback(&self, custom: impl FnOnce() -> bool) -> Option<(Self, Recovery)> {
+        let Phase::Blocked { recovery, .. } = self.phase else {
             return None;
         };
-        (wake || custom()).then(|| self.restart())
+        if recovery == Recovery::TimingTrial && !custom() {
+            return None;
+        }
+        Some((self.restart(recovery), recovery))
     }
 
-    pub fn restart(&self) -> Self {
+    pub fn restart(&self, recovery: Recovery) -> Self {
         Self {
             state: SignalState {
                 policy: self.state.policy,
@@ -197,33 +257,50 @@ impl Signal {
                 errno: self.state.errno,
                 ..SignalState::default()
             },
-            phase: Phase::New,
+            white: self.white,
+            phase: if recovery == Recovery::Live {
+                Phase::Reacquiring
+            } else {
+                Phase::New
+            },
         }
     }
 
     pub fn transition(&self) -> bool {
         matches!(
             self.phase,
-            Phase::Activating | Phase::Restoring | Phase::Waking
+            Phase::Switching
+                | Phase::Retuning
+                | Phase::Recovering
+                | Phase::Rechecking
+                | Phase::Waking
         )
     }
 
     pub fn reject(&mut self, failure: SignalFailure, errno: Option<i32>) {
-        let wake = self.phase == Phase::Waking;
-        if self.state.target == Encoding::Pq {
-            // Even a rejected test requires fresh SDR. During wake this is
-            // still a re-enable, not a reason to retire the retained route.
-            if !wake {
-                self.phase = Phase::Restoring;
-            }
+        let pq = self.state.target == Encoding::Pq;
+        if pq {
             self.state.failure = Some(failure);
             self.state.errno = errno;
             self.state.target = Encoding::Sdr;
-        } else {
-            // Report Restore on this generation without losing the original
-            // PQ rejection if the same link needs a black replacement.
-            self.phase = Phase::Blocked { wake, errno };
         }
+        self.phase = match self.phase {
+            // A live request starts from a working route. Give even an
+            // SDR-to-SDR change one verified restore on that same route.
+            // Keep the original sink refusal when no PQ trial was possible.
+            Phase::Retuning => Phase::Recovering,
+            Phase::Waking if pq => Phase::Waking,
+            _ if pq => Phase::Switching,
+            other => Phase::Blocked {
+                recovery: match other {
+                    Phase::Waking => Recovery::Wake,
+                    Phase::Recovering => Recovery::Live,
+                    Phase::Rechecking => Recovery::Exhausted,
+                    _ => Recovery::TimingTrial,
+                },
+                errno,
+            },
+        };
     }
 
     // Only called after the CRTC and non-reused cookie both match. Steady
@@ -237,12 +314,13 @@ impl Signal {
             return false;
         }
         self.state.presented = Some(self.state.target);
-        if self.phase == Phase::Priming
-            && self.state.policy != SignalPolicy::Sdr
-            && self.state.failure.is_none()
-        {
+        if matches!(self.phase, Phase::Priming | Phase::Rechecking) && self.wants_pq() {
             self.state.target = Encoding::Pq;
-            self.phase = Phase::Activating;
+            self.phase = if self.phase == Phase::Rechecking {
+                Phase::Retuning
+            } else {
+                Phase::Switching
+            };
         } else {
             self.phase = Phase::Stable;
         }
@@ -274,6 +352,68 @@ mod tests {
         assert!(!signal.snapshot().settled);
         assert!(signal.accepts(Encoding::Pq));
         signal
+    }
+
+    #[test]
+    fn reacquisition_retries_pq_only_for_a_newer_live_request() {
+        let display = sink::tests::display();
+        for (policy, white, retry) in [
+            (SignalPolicy::Hdr, 203, false),
+            (SignalPolicy::Auto, 203, true),
+            (SignalPolicy::Hdr, 220, true),
+        ] {
+            let mut head = activating();
+            assert!(head.flipped(|| Ok(())));
+            head.request(SignalPolicy::Hdr, 203, true, Some(&display), Ok(()), true)
+                .unwrap();
+            head.reject(SignalFailure::Test, None);
+            head.reject(SignalFailure::Commit, None);
+            let (mut replacement, _) = head.rollback(|| true).unwrap();
+            let state = replacement
+                .configure(policy, white, true, Some(&display), Ok(()))
+                .unwrap();
+            assert_eq!(state.target, Encoding::Sdr);
+            assert_eq!(state.failure, (!retry).then_some(SignalFailure::Test));
+            assert!(replacement.flipped(|| Ok(())));
+            assert_eq!(replacement.accepts(Encoding::Pq), retry);
+            assert_eq!(replacement.snapshot().settled, !retry);
+            if retry {
+                assert!(replacement.flipped(|| Ok(())));
+                assert_eq!(replacement.snapshot().presented, Some(Encoding::Pq));
+                assert!(replacement.snapshot().settled);
+            }
+        }
+    }
+
+    #[test]
+    fn live_requests_cannot_bypass_first_acquisition_or_reuse_pipeline_support() {
+        let mut head = Signal::default();
+        let display = sink::tests::display();
+        let request = |head: &mut Signal| {
+            head.request(
+                SignalPolicy::Hdr,
+                203,
+                true,
+                Some(&display),
+                Err(SignalFailure::Plane),
+                true,
+            )
+        };
+        assert_eq!(request(&mut head), None);
+        let initial = head
+            .configure(SignalPolicy::Auto, 203, true, Some(&display), Ok(()))
+            .unwrap();
+        assert_eq!(request(&mut head), None);
+        assert_eq!(head.snapshot(), initial);
+        assert!(head.flipped(|| Ok(())));
+        assert_eq!(request(&mut head), None);
+        assert!(head.flipped(|| Ok(())));
+
+        let state = request(&mut head).unwrap();
+        assert_eq!(state.presented, Some(Encoding::Pq));
+        assert_eq!(state.target, Encoding::Sdr);
+        assert_eq!(state.failure, Some(SignalFailure::Plane));
+        assert!(!state.settled);
     }
 
     #[test]
@@ -339,7 +479,8 @@ mod tests {
         assert!(!head.accepts(Encoding::Sdr));
         assert!(!head.accepts(Encoding::Pq));
         assert!(head.rollback(|| false).is_none());
-        let mut replacement = head.rollback(|| true).unwrap();
+        let (mut replacement, recovery) = head.rollback(|| true).unwrap();
+        assert!(recovery == Recovery::TimingTrial);
         let state = replacement
             .configure(
                 SignalPolicy::Auto,

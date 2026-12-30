@@ -501,6 +501,30 @@ impl Display {
             .configure_signal(policy, white_nits, renderer_pq)
     }
 
+    /// Request a changed policy or reference white on an existing output.
+    /// `None` leaves the generation untouched; retry after pending work or
+    /// recovery completes. Only an unknown generation returns `NotFound`.
+    /// On acceptance, compose a fresh frame even if the encoding is unchanged.
+    pub fn request_signal(
+        &mut self,
+        id: OutputId,
+        policy: SignalPolicy,
+        white_nits: u16,
+        renderer_pq: bool,
+    ) -> io::Result<Option<SignalState>> {
+        let heads = self.heads.as_mut().ok_or(io::ErrorKind::NotFound)?;
+        let awake = self.seat.active() && !self.hotplug.more && !heads.sleeping();
+        let head = heads
+            .active
+            .iter_mut()
+            .find(|head| head.id() == id)
+            .ok_or(io::ErrorKind::NotFound)?;
+        if !awake || head.lost {
+            return Ok(None);
+        }
+        Ok(head.request_signal(policy, white_nits, renderer_pq))
+    }
+
     /// Read cached state for this generation without probing devices.
     /// Use [`SignalState::settled`] to distinguish an active signal from
     /// the previous image while a change or recovery is pending.

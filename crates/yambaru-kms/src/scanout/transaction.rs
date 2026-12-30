@@ -197,6 +197,198 @@ fn pq10_and_both_enospc_paths_submit_whole_verified_frames() {
 }
 
 #[test]
+fn live_signal_switches_both_ways_and_reestablishes_fixed_refresh_on_the_flip() {
+    let mut panel = Panel::new(SignalPolicy::Sdr, true);
+    assert!(panel.request(true));
+    assert!(panel.refresh(41, Some(true), None).unwrap());
+    panel.complete_refresh(Some(1));
+
+    let pq = panel.retune(SignalPolicy::Auto, 203).unwrap();
+    assert_eq!(pq.policy, SignalPolicy::Auto);
+    assert_eq!(pq.presented, Some(Encoding::Sdr));
+    assert_eq!(pq.target, Encoding::Pq);
+    assert_eq!(pq.peak_nits, Some(800));
+    assert!(!pq.settled);
+    assert!(panel.vrr.snapshot().active);
+    panel.transition(3, Encoding::Pq, 61, None);
+    assert!(!panel.vrr.snapshot().active);
+    assert!(panel.request(true));
+
+    let sdr = panel.retune(SignalPolicy::Sdr, 203).unwrap();
+    assert_eq!(sdr.presented, Some(Encoding::Pq));
+    assert_eq!(sdr.target, Encoding::Sdr);
+    assert_eq!(sdr.peak_nits, None);
+    assert!(!sdr.settled);
+    panel.transition(4, Encoding::Sdr, 41, None);
+    assert!(panel.vrr.snapshot().pending);
+}
+
+#[test]
+fn live_white_changes_need_full_transactions_even_when_the_encoding_matches() {
+    let mut panel = Panel::new(SignalPolicy::Sdr, true);
+    let sdr = panel.retune(SignalPolicy::Sdr, 220).unwrap();
+    assert_eq!(sdr.presented, Some(sdr.target));
+    assert!(!sdr.settled);
+    panel.transition(2, Encoding::Sdr, 41, None);
+
+    panel.retune(SignalPolicy::Hdr, 220).unwrap();
+    panel.transition(3, Encoding::Pq, 61, None);
+    let pq = panel.retune(SignalPolicy::Hdr, 720).unwrap();
+    assert_eq!(pq.presented, Some(Encoding::Pq));
+    assert!(!pq.settled);
+    panel.transition(4, Encoding::Pq, 60, None);
+
+    let fallback = panel.retune(SignalPolicy::Hdr, 721).unwrap();
+    assert_eq!(fallback.presented, Some(Encoding::Pq));
+    assert_eq!(fallback.failure, Some(SignalFailure::Luminance));
+    assert_eq!(fallback.peak_nits, None);
+    panel.transition(5, Encoding::Sdr, 40, None);
+}
+
+#[test]
+fn live_sdr_rejection_recovers_on_the_same_timing_before_reacquisition() {
+    for custom in [false, true] {
+        for failure in [SignalFailure::Test, SignalFailure::Commit] {
+            let mut panel = Panel::new(SignalPolicy::Sdr, true);
+            panel.retune(SignalPolicy::Sdr, 220).unwrap();
+            let before = panel.flips.id;
+            assert!(!panel.submit(2, Encoding::Sdr, &values(41, false), Some(failure)));
+            let signal = panel.signal.snapshot();
+            assert!(!signal.settled);
+            assert_eq!(signal.presented, Some(Encoding::Sdr));
+            assert!(panel.rollback(custom).is_none());
+            assert!(panel.retune(SignalPolicy::Hdr, 203).is_none());
+            panel.transition(3, Encoding::Sdr, 41, None);
+            assert_eq!(panel.flips.id, before);
+            assert!(panel.signal.snapshot().settled);
+
+            // If the recovery itself fails, reacquire black without
+            // reverting a known-good custom timing or retrying forever.
+            panel.retune(SignalPolicy::Sdr, 240).unwrap();
+            assert!(!panel.submit(4, Encoding::Sdr, &values(40, false), Some(failure)));
+            panel.transition(5, Encoding::Sdr, 40, Some(SignalFailure::Verification));
+            let retry = panel.rollback(custom).unwrap();
+            assert!(!panel.signal.accepts(Encoding::Sdr));
+            verify_retained_timing(&retry, custom);
+            let mut black = Panel::new(SignalPolicy::Sdr, true);
+            black.signal = retry.signal;
+            black
+                .signal
+                .configure(SignalPolicy::Sdr, 240, true, None, Ok(()))
+                .unwrap();
+            black.transition(6, Encoding::Sdr, 41, Some(failure));
+            assert!(black.rollback(custom).unwrap().exhausted);
+        }
+    }
+}
+
+fn verify_retained_timing(retry: &Rollback, custom: bool) {
+    assert!(retry.park_on_failure() && !retry.exhausted);
+    let modes = crate::timing::tests::panel();
+    let verified = modes[usize::from(custom)];
+    let requested = crate::VideoMode::new(1920, 1080, 59_940);
+    let timings = crate::timing::Timings::select("vkms", &modes, requested).unwrap();
+    let mut attempts = Vec::new();
+    let refused = timings.start(retry.start, |mode| {
+        attempts.push(mode);
+        Err::<(), _>(Errno::NOSPC.into())
+    });
+    assert!(refused.is_err());
+    assert_eq!(attempts, [verified]);
+
+    let (_, actual, fallback) = timings.start(retry.start, |_| Ok(())).unwrap();
+    assert_eq!((actual, fallback), (verified, None));
+}
+
+#[test]
+fn a_verified_live_signal_retains_timing_if_fixed_refresh_recovery_fails() {
+    for failure in [VrrFailure::Test, VrrFailure::Commit] {
+        let mut panel = Panel::new(SignalPolicy::Sdr, true);
+        panel.retune(SignalPolicy::Hdr, 203).unwrap();
+        panel.transition_with_refresh(2, Encoding::Pq, 60, None, false);
+        assert_eq!(panel.signal.snapshot().presented, Some(Encoding::Pq));
+        assert_eq!(panel.vrr.snapshot().failure, Some(VrrFailure::Verification));
+        assert!(matches!(
+            panel.refresh(61, Some(false), Some((failure, Errno::NOSPC))),
+            Err(PresentError::Retired)
+        ));
+        let retry = panel.rollback(true).unwrap();
+        assert!(retry.inhibit_vrr);
+        verify_retained_timing(&retry, true);
+    }
+}
+
+#[test]
+fn live_signal_on_an_unsupported_sink_requires_verified_sdr() {
+    let mut panel = Panel::new(SignalPolicy::Sdr, false);
+    let fallback = panel
+        .signal
+        .request(SignalPolicy::Hdr, 203, false, None, panel.mode.hdr(), true)
+        .unwrap();
+    assert_eq!(fallback.failure, Some(SignalFailure::Edid));
+    assert_eq!(fallback.presented, Some(Encoding::Sdr));
+    assert!(!fallback.settled);
+    panel.transition(2, Encoding::Sdr, 41, None);
+}
+
+#[test]
+fn live_signal_waits_for_flips_refresh_recovery_wake_and_color_recovery() {
+    let mut panel = Panel::new(SignalPolicy::Sdr, true);
+    let deferred = |panel: &mut Panel| {
+        let before = panel.signal.snapshot();
+        assert_eq!(panel.retune(SignalPolicy::Auto, 250), None);
+        assert_eq!(panel.signal.snapshot(), before);
+    };
+    assert!(panel.refresh(41, None, None).unwrap());
+    deferred(&mut panel);
+    panel.complete_refresh(None);
+    assert!(panel.request(true));
+    assert!(panel.refresh(40, Some(true), None).unwrap());
+    panel.complete_refresh(Some(0));
+    deferred(&mut panel);
+    assert!(panel.refresh(41, Some(false), None).unwrap());
+    panel.complete_refresh(Some(0));
+
+    panel.standby();
+    deferred(&mut panel);
+    panel.transition(5, Encoding::Sdr, 40, None);
+    panel.retune(SignalPolicy::Hdr, 203).unwrap();
+    deferred(&mut panel);
+    panel.transition(6, Encoding::Pq, 60, Some(SignalFailure::Test));
+    deferred(&mut panel);
+    panel.transition(7, Encoding::Sdr, 41, Some(SignalFailure::Commit));
+    deferred(&mut panel);
+    assert!(!panel.signal.accepts(Encoding::Sdr));
+    assert!(!panel.signal.accepts(Encoding::Pq));
+}
+
+#[test]
+fn live_pq_rejection_requires_fresh_sdr_before_an_explicit_retry() {
+    for failure in [
+        SignalFailure::Test,
+        SignalFailure::Commit,
+        SignalFailure::Verification,
+    ] {
+        let mut panel = Panel::new(SignalPolicy::Sdr, true);
+        panel.retune(SignalPolicy::Auto, 203).unwrap();
+        panel.transition(2, Encoding::Pq, 60, Some(failure));
+        let latched = failure == SignalFailure::Verification;
+        let state = panel.signal.snapshot();
+        assert_eq!(state.presented, (!latched).then_some(Encoding::Sdr));
+        assert_eq!(state.target, Encoding::Sdr);
+        assert_eq!(panel.retune(SignalPolicy::Auto, 204), None);
+        panel.transition(3, Encoding::Sdr, if latched { 40 } else { 41 }, None);
+        assert_eq!(panel.signal.snapshot().failure, Some(failure));
+
+        let retry = panel.retune(SignalPolicy::Auto, 204).unwrap();
+        assert_eq!(retry.failure, None);
+        assert_eq!(retry.errno, None);
+        assert_eq!(retry.presented, Some(Encoding::Sdr));
+        panel.transition(4, Encoding::Pq, if latched { 60 } else { 61 }, None);
+    }
+}
+
+#[test]
 fn pq_wake_retests_metadata_and_recovers_on_the_retained_route() {
     for failure in [
         None,
@@ -249,7 +441,8 @@ fn only_failed_sdr_reenable_reacquires_black_and_a_sibling_can_finish_waking() {
     assert!(panel.signal.rollback(|| false).is_none());
     panel.transition(3, Encoding::Sdr, 40, Some(SignalFailure::Commit));
     assert!(!panel.signal.accepts(Encoding::Sdr));
-    let mut replacement = panel.signal.rollback(|| false).unwrap();
+    let (mut replacement, recovery) = panel.signal.rollback(|| false).unwrap();
+    assert!(recovery == Recovery::Wake);
     let state = replacement
         .configure(
             SignalPolicy::Hdr,
@@ -402,9 +595,9 @@ fn vrr_failed_standby_readback_and_rejected_wake_bound_fixed_recovery() {
             assert!(panel.standby_readback(actual).is_err());
             let unverified = actual[1] != 0;
             assert_eq!(panel.vrr.snapshot().active, unverified);
-            assert!(Rollback::for_output(&panel.signal, &panel.vrr, None, || false).is_none());
+            assert!(panel.rollback(false).is_none());
             panel.transition(3, Encoding::Sdr, 40, Some(failure));
-            let retry = Rollback::for_output(&panel.signal, &panel.vrr, None, || false).unwrap();
+            let retry = panel.rollback(false).unwrap();
             assert_eq!(retry.inhibit_vrr, unverified);
             assert!(!retry.exhausted);
         }
@@ -420,9 +613,9 @@ fn vrr_disagreement_keeps_custom_timing_only_when_the_wake_signal_was_verified()
         panel.complete_refresh(Some(1));
         assert!(panel.standby_readback([0, 1]).is_err());
         panel.transition_with_refresh(3, Encoding::Sdr, 40, signal_failure, false);
-        let retry = Rollback::for_output(&panel.signal, &panel.vrr, None, || true).unwrap();
+        let retry = panel.rollback(true).unwrap();
         assert!(retry.inhibit_vrr);
-        assert_eq!(retry.default_timing, signal_failure.is_some());
+        assert_eq!(retry.start == Start::Default, signal_failure.is_some());
     }
 }
 
@@ -717,6 +910,23 @@ impl Panel {
         assert_eq!(self.signal.snapshot().presented, None);
         assert!(!self.signal.snapshot().settled);
         standby_result(&mut self.vrr, self.mode.controller(&sleep, &props, &values))
+    }
+
+    fn rollback(&self, custom: bool) -> Option<Rollback> {
+        Rollback::for_output(&self.signal, &self.vrr, None, || {
+            (crate::timing::tests::panel()[usize::from(custom)], custom)
+        })
+    }
+
+    fn retune(&mut self, policy: SignalPolicy, white: u16) -> Option<SignalState> {
+        self.signal.request(
+            policy,
+            white,
+            true,
+            Some(&signal::display()),
+            self.mode.hdr(),
+            self.flips.can_switch(&self.vrr),
+        )
     }
 
     fn request(&mut self, enable: bool) -> bool {

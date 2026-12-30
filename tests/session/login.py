@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 from subprocess import Popen, check_output, run
 import sys
+from time import monotonic, sleep
 
 from evdev import UInput, ecodes as e
 
@@ -21,7 +22,7 @@ from pad import open_pad
 from panel import SINGLE_TOUCH, contact
 from session import (
     INSTALLED_PID, LOG, RUNTIME, check_signal, clients, diagnostic, lifecycle, pilot, presented, seat,
-    single_head, snapshot, start,
+    scanout, single_head, snapshot, start,
 )
 
 
@@ -269,12 +270,13 @@ def rollback(mouse):
 
 
 def rule_profile(rate, effect, connector, *, scale=1, refresh=60000, rotation=0,
-                 mode="sdr", kelvin=6500, vrr="off", direct=False):
+                 mode="sdr", white_nits=203, kelvin=6500, vrr="off", direct=False):
     foot = ["foot", "--app-id=placed"]
     return f'''version = 1
 [outputs."{connector}"]
 timing = {{ width = 1920, height = 1080, refresh_mhz = {refresh} }}
 mode = "{mode}"
+white_nits = {white_nits}
 scale = {scale}
 rotation = {rotation}
 temperature_kelvin = {kelvin}
@@ -314,6 +316,55 @@ def reload_rules(profile, expected):
     ''', "reload", str(PLACEMENT / CONFIG.parent)],
         input=profile, text=True, check=True, **pilot())
     assert f"yambaru: config reload {expected}" in diagnostic(offset, "yambaru: config reload ")
+
+
+def running_head(expected):
+    # The shared snapshot checker assumes the fixed startup policy.
+    reply = json.loads(check_output(["yam", "snapshot"], timeout=3, **pilot()))
+    assert reply["type"] == "snapshot"
+    state = reply["native"]
+    assert state["active"] and "output" not in state
+    head = single_head(state)
+    assert (head["connector"], head["generation"]) == expected["head"]
+    return state, head
+
+
+def quiet_frame(expected):
+    # Pixman has one outstanding flip at most. Require an unchanged receipt
+    # across two matching VKMS vblanks, not just workspace mode = idle.
+    deadline = monotonic() + 8
+    _, head = running_head(expected)
+    while monotonic() < deadline:
+        frame = head["presented_frame"]
+        scanout()
+        _, head = running_head(expected)
+        if frame is not None and head["presented_frame"] == frame and head["signal"]["settled"]:
+            return frame
+    raise TimeoutError("no quiescent pre-reload scanout")
+
+
+def signal_frame(mode, white_nits, after, expected):
+    deadline = monotonic() + 8
+    while monotonic() < deadline:
+        state, head = running_head(expected)
+        signal = head["signal"]
+        assert signal["requested"] == mode and signal["sdr_white_nits"] == white_nits
+        assert signal["target"] == "sdr"
+        assert signal["link_bpc"] is None and signal["peak_nits"] is None
+        if signal["settled"] is True:
+            assert head["presented_frame"] is not None and head["presented_frame"] > after
+            assert signal["presented"] == "sdr" and signal["format"] == "XR24"
+            assert signal["fallback_reason"] == (None if mode == "sdr" else "edid")
+            assert signal["errno"] is None
+            assert head["workspace"]["mode"] == "idle"
+            assert identity(head["workspace"]) == expected["home"]
+            assert state["seat"]["focus"] == expected["root"]
+            assert state["keyboard"]["repeat_rate_hz"] == 32
+            assert state["seat"]["initial_placement"]["workspace"] == "new"
+            return head
+        assert signal["settled"] is False
+        sleep(0.01)
+    raise TimeoutError(f"no verified {mode}/{white_nits} frame after {after}")
 
 
 def placement(keyboard):
@@ -362,7 +413,12 @@ def placement(keyboard):
     connector, _ = initial["head"]
     assert single_head(snapshot())["vrr"]["inactive_reason"] == "disabled"
     assert single_head(snapshot())["direct_scanout"] == dict(requested=False, active=False, reason="disabled")
-    active = rule_profile(32, 'workspace = "new"', connector, vrr="always", direct=True)
+
+    def running(mode, white_nits):
+        return (rule_profile(32, 'workspace = "new"', connector, mode=mode, white_nits=white_nits,
+                             vrr="always", direct=True) + "\n[scene.window]\nmotion.reduced = true\n")
+
+    active = running("sdr", 203)
     reload_rules(active, "accepted")
     fixed = single_head(snapshot())["vrr"]
     assert fixed["requested"] == "always" and fixed["inactive_reason"] == "unsupported"
@@ -373,20 +429,30 @@ def placement(keyboard):
     chord(keyboard, e.KEY_ENTER)
     second = shown(later, 32, initial)
 
-    # Valid changes to repeat, placement and privacy must all roll back
-    # when the same transaction attempts to rescale a running output.
+    def controls(head):
+        assert head["temperature_kelvin"] == 6500 and head["vrr"] == fixed
+        assert head["direct_scanout"] == software
+
+    # No input or other settings change between flips. Isolate mode alone
+    # and white alone even though VKMS must stay in SDR for both.
+    for mode, white in (("hdr", 180), ("auto", 180), ("auto", 203), ("sdr", 203)):
+        baseline = quiet_frame(second)
+        reload_rules(running(mode, white), "accepted")
+        head = signal_frame(mode, white, baseline, second)
+        controls(head)
+        frame = head["presented_frame"]
+
+    # Valid changes to signal, repeat, placement and privacy must all roll
+    # back when the same transaction attempts to rescale a running output.
     protect = '\n[scene]\nprivate_apps = ["placed"]\n'
     clear = "\n[scene]\nprivate_apps = []\n"
-    rejected = rule_profile(33, "floating = true", connector, scale=1.5, kelvin=3000)
+    rejected = rule_profile(33, "floating = true", connector, scale=1.5, kelvin=3000,
+                            mode="hdr", white_nits=180)
     reason = "rejected: output policy cannot change during a native session"
-    reload_rules(rule_profile(33, "floating = true", connector, mode="hdr") + protect, reason)
-    assert shown(later, 32, after_reload=True) == second
     reload_rules(rule_profile(33, "floating = true", connector, refresh=59940) + protect, reason)
     assert shown(later, 32, after_reload=True) == second
     reload_rules(rejected + protect, reason)
-    retained = single_head(snapshot())
-    assert retained["temperature_kelvin"] == 6500 and retained["vrr"] == fixed
-    assert retained["direct_scanout"] == software
+    controls(single_head(snapshot()))
     assert shown(later, 32, after_reload=True) == second
     chord(keyboard, e.KEY_ENTER)
     third = shown(later, 32, second)
@@ -413,12 +479,20 @@ def placement(keyboard):
         assert current == prior
     print("session: confirmed distinct foot homes and retained placement after rejected reload")
 
-    # Both a physical disconnect and a new VT lease must negotiate the
-    # configured mode again without moving input to another terminal.
+    # Reacquire immediately after a mixed rejection. No accepted reload
+    # may repair leaked settings before hotplug and VT return consume them.
+    reload_rules(rejected + protect, reason)
+    assert shown(first, 32, after_reload=True) == initial
     for _ in range(3):
         lifecycle()
         desktop(None, focused=True)
-        assert seat()["focus"] == initial["root"]
+        state = snapshot()
+        head = single_head(state)
+        assert head["connector"] == connector and head["generation"] > initial["head"][1]
+        assert head["signal"]["settled"] is True
+        controls(head)
+        assert state["seat"]["focus"] == initial["root"]
+    print("session: live hdr/auto fell back to SDR/XR24 (edid), restored sdr/203 survived hotplug and VT")
     path, _ = capture(keyboard, e.KEY_LEFTSHIFT, (1920, 1080))
     path.unlink()
     print("session: timing 1920x1080 survived rejected reload, hotplug and VT return")

@@ -664,9 +664,10 @@ repeat_rate_hz = 31
 ```
 
 Only `--desktop` accepts `scale`. It defaults to 1 and ranges from 1 to 3
-in steps of 1/120. You can reload [color temperature](#display-temperature)
-and [variable refresh](#variable-refresh). Changing any other output setting,
-including scale, rejects the entire update. Restart the session for those changes.
+in steps of 1/120. You can reload [signal mode and reference white](#output-color-and-protected-windows),
+[color temperature](#display-temperature), [variable refresh](#variable-refresh)
+and [direct scanout](#direct-scanout). Changing scale, rotation or timing
+rejects the entire update. Restart the session for those changes.
 
 Each file needs `version = 1`. Include paths are absolute or relative to
 the file that lists them, without shell or wildcard expansion. Tables merge
@@ -1942,21 +1943,36 @@ PQ onto an unsupported display. `white_nits` sets SDR reference white
 with room for highlights. Unknown or insufficient capabilities keep that
 head in SDR, independently of its neighbors.
 
-Both requests start with a verified SDR frame. Only after a complete
-modeset passes testing, commits and passes readback can the output report
-PQ. The desktop waits for a settled display before launching startup apps.
-On failure Yambaru renders a fresh SDR frame and restores the connector
-settings. Waking a locked monitor also requires a new verified cover.
+At login, each connector starts with a verified SDR frame. Yambaru reports
+PQ only after a complete modeset passes testing, commits and passes readback.
+The desktop waits for a settled display before launching startup apps. If
+PQ fails, Yambaru renders fresh SDR and restores the connector settings.
+Waking a locked monitor also requires a new verified cover.
+
+To switch a running monitor, change `mode` or `white_nits` and [reload the
+desktop profile](#reload-desktop-settings), or send SIGHUP to the native
+session using that file. Keep scale, rotation and timing unchanged. A
+normal switch keeps the output generation and window layout. If even the
+SDR restore fails, Yambaru tries a new generation at the same timing. If
+it cannot verify that recovery, the monitor stays offline until reconnect
+or seat recovery. The last request waiting for a busy monitor wins. A
+repeated reload with unchanged settings does not retry a rejected HDR
+mode. To try again, switch to `sdr`, wait for it to settle, then request
+`hdr` or `auto`.
 
 [Desktop screenshots](#desktop-screenshots) and [screen sharing](#optional-screen-sharing)
 stay in SDR on HDR displays. Each capture uses a separate render that
-excludes protected content. A change of signal cancels pending captures
-and ends sharing. Start a new share after the display settles.
+excludes protected content. Changing mode or reference white on a connected
+monitor ends sharing and cancels pending captures there, even if the new
+request also falls back to SDR. Start a new share after the display settles.
 
 Read `native.outputs[].signal` in an explicit snapshot. `requested` is policy,
 `target` is the next render encoding, and `presented` and `format` describe
 a confirmed flip, not a pending submission. Wait for `settled = true`:
 the previous frame can still be visible during activation or recovery.
+While an old frame drains, `requested` and `sdr_white_nits` already show
+new settings, but `target` and the fallback details can still refer to the
+old one. Check the new `presented_frame` on that output.
 Check `fallback_reason` and `errno` after a rejected request.
 An `XR30` framebuffer and a `max bpc`
 setting do not measure the link. `link_bpc` stays null without independent
@@ -1975,8 +1991,8 @@ the window.
 
 Only `--native --desktop` can reload `private_apps` with SIGHUP.
 Leave `scene.effect` commented out in a desktop profile.
-Set `private_apps = []` to clear protection by app ID. Output settings
-still require a restart, as do protected ID changes outside desktop mode.
+Set `private_apps = []` to clear protection by app ID. Protected ID
+changes outside desktop mode still require a restart.
 
 Changing the set of IDs stops [screen sharing](#optional-screen-sharing)
 and cancels pending share requests and PNG exports. Sharing again requires
@@ -2365,7 +2381,8 @@ from the installed daemon package.
 
 ### Physical HDR and mixed displays (pending)
 
-Use an authorized, otherwise empty native session on the Radeon RX 6900 XT.
+Use an authorized, otherwise empty native session on a system with a
+measurable HDR link. Use only the intended display controller.
 Start with one PQ display at scale 1 and at least 640 x 480. Use its actual
 connector in the [output settings](#output-color-and-protected-windows).
 Request `hdr` with 203 nits reference white. Leave `scene.effect` off and
@@ -2388,7 +2405,7 @@ nix build
 sh -c 'export YAMBARU_SOCKET="$XDG_RUNTIME_DIR/yambaru-hdr-$$.sock"
   echo "$YAMBARU_SOCKET"
   exec ./result/bin/yambaru --native \
-  --socket yambaru-0 --drm-driver amdgpu --config "$PWD/session.toml" \
+  --socket yambaru-0 --config "$PWD/session.toml" \
   --export-sdr DP-1'
 ```
 
@@ -2467,7 +2484,10 @@ BT.2020 RGB, ST 2084 EOTF and static metadata type 1 with an inline DP or
 HDMI analyzer at that timing.
 
 Repeat with a second display configured for `sdr`, checking both displays
-and the SDR export. Try `panel.wgsl` separately to check the animated panel
+and the SDR export. Change only the HDR connector to `sdr`, reload, and
+require a fresh verified SDR frame. Restore `hdr` and verify the new signal
+and independent link readings again. The other display must remain usable.
+Try `panel.wgsl` separately to check the animated panel
 without changing the baseline. Restart the client after a topology change
 or VT switch. Repeat after replug and seat resume. With an SDR-only sink on
 the HDR-requesting connector, check the specific fallback, confirmed SDR,

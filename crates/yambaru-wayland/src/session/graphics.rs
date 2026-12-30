@@ -38,8 +38,8 @@ pub enum VrrMode {
     Fullscreen,
 }
 
-/// Signal and geometry are fixed per connector generation. White point
-/// and presentation policy may change on reload.
+/// Geometry is fixed per connector generation. Signal and presentation
+/// policy can be reloaded without changing the display layout.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct OutputConfig {
     pub mode: SignalPolicy,
@@ -96,10 +96,10 @@ impl GraphicsConfig {
     fn fixed_outputs(&self) -> impl Iterator<Item = (&str, OutputConfig)> {
         self.outputs.iter().filter_map(|(name, config)| {
             let fixed = OutputConfig {
-                vrr: VrrMode::Off,
-                direct_scanout: false,
-                temperature: Temperature::NEUTRAL,
-                ..*config
+                timing: config.timing,
+                rotation: config.rotation,
+                scale: config.scale,
+                ..OutputConfig::default()
             };
             (fixed != OutputConfig::default()).then_some((name.as_str(), fixed))
         })
@@ -145,8 +145,8 @@ impl Session {
         self.state.privacy_revision
     }
 
-    /// Install before the first native dispatch. Geometry and signal policy
-    /// require a new session; presentation and temperature can change live.
+    /// Set initial geometry before the first native dispatch. A new signal
+    /// request is not confirmation: wait for the native output to settle.
     pub fn configure_graphics(&mut self, config: GraphicsConfig) -> io::Result<()> {
         self.install_graphics(config, Windows::Keep)
     }

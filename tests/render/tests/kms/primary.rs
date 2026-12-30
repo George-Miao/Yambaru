@@ -237,6 +237,26 @@ pub(super) fn exercise(socket: &Path, host: &Host) {
     client.expect(Event::Release(17));
     checkpoint("disabled-composed");
     host.configure(true, false, 6500);
+    // Reconfigure with an accepted direct flip outstanding. No subsequent
+    // client commit or capture may be needed to vacate that plane.
+    let switching = client.plane(26, size, WHITE);
+    switching.image.mark_corners();
+    host.hold_primary(&first);
+    switching.commit(&mut client, 26);
+    host.retune_pending(&first, |time, msc| {
+        let displayed = client.take(|e| matches!(e, Event::Displayed { .. } | Event::Discarded(_)));
+        assert!(
+            matches!(displayed, Event::Displayed { id: 26, time: stamp, sequence, flags, .. }
+        if (stamp, sequence, flags) == (time, msc, Kind::ZeroCopy.bits()))
+        );
+        client.expect(Event::Output(26, global));
+        client.expect(Event::Frame(26, time.as_millis() as u32));
+        client.drain_available();
+        assert!(!client.events().contains(&Event::Release(26)));
+    });
+    client.expect(Event::Release(26));
+    checkpoint("signal-composed");
+    println!("VKMS signal: pending primary retired before verified SDR fallback");
     let protected = client.plane(20, size, WHITE);
     protected.commit(&mut client, 20);
     presented(&mut client, host, &first, global, 20, true);

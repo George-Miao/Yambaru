@@ -41,6 +41,15 @@ pub enum TimingFallback {
 
 pub(super) type Preferences<'a> = &'a dyn Fn(&str) -> Option<VideoMode>;
 
+/// Retain is only issued for a proven route on an unchanged link. In
+/// particular, a color restore may not try another timing if black fails.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Start {
+    Requested,
+    Default,
+    Retain(Mode),
+}
+
 #[derive(Debug, PartialEq)]
 enum Choice {
     Default,
@@ -94,13 +103,16 @@ impl Timings {
     /// advertise a default whose own modeset failed.
     pub fn start<T>(
         &self,
-        rollback: bool,
+        start: Start,
         mut enable: impl FnMut(Mode) -> io::Result<T>,
     ) -> io::Result<(T, Mode, Option<TimingFallback>)> {
+        if let Start::Retain(mode) = start {
+            return Ok((enable(mode)?, mode, None));
+        }
         let fallback = match self.choice {
             Choice::Default => None,
             Choice::Unavailable => Some(TimingFallback::Unavailable),
-            Choice::Custom(_) if rollback => Some(TimingFallback::Presentation),
+            Choice::Custom(_) if start == Start::Default => Some(TimingFallback::Presentation),
             Choice::Custom(mode) => match enable(mode) {
                 Ok(active) => return Ok((active, mode, None)),
                 Err(e) if card::gone(&e) || crate::scanout::denied(&e) => return Err(e),
@@ -122,13 +134,13 @@ pub(super) fn refresh(mode: Mode) -> u32 {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use drm_ffi::drm_mode_modeinfo;
     use rustix::io::Errno;
 
     use super::*;
 
-    fn panel() -> [Mode; 2] {
+    pub(crate) fn panel() -> [Mode; 2] {
         [
             Mode::from(drm_mode_modeinfo {
                 hdisplay: 1280,
@@ -160,7 +172,7 @@ mod tests {
         let modes = [interlaced, small, native];
         let pick = |driver, modes: &[Mode], request| {
             Timings::select(driver, modes, request)?
-                .start(false, |_| Ok(()))
+                .start(Start::Requested, |_| Ok(()))
                 .ok()
         };
         assert_eq!(pick("amdgpu", &modes, None), Some(((), native, None)));
@@ -192,8 +204,8 @@ mod tests {
         let [small, native] = modes;
         let timings = Timings::select("amdgpu", &modes, VideoMode::new(1280, 720, 60_000)).unwrap();
         for (rollback, reason) in [
-            (false, TimingFallback::Rejected),
-            (true, TimingFallback::Presentation),
+            (Start::Requested, TimingFallback::Rejected),
+            (Start::Default, TimingFallback::Presentation),
         ] {
             let mut attempts = Vec::new();
             let (_, actual, failure) = timings
@@ -208,7 +220,7 @@ mod tests {
                 .unwrap();
             assert_eq!(
                 attempts,
-                if rollback {
+                if rollback == Start::Default {
                     vec![native]
                 } else {
                     vec![small, native]
@@ -222,7 +234,7 @@ mod tests {
         }
         for loss in [Errno::NODEV, Errno::ACCESS] {
             let error = timings
-                .start(false, |mode| {
+                .start(Start::Requested, |mode| {
                     assert_eq!(mode, small);
                     Err::<(), _>(loss.into())
                 })

@@ -68,8 +68,9 @@ let
           "hdr"
         ])
         ''
-          Output signal policy at login. Defaults to sdr. Both auto and hdr request
-          HDR with SDR fallback. Changes require a new login.
+          Output signal policy. Defaults to sdr. Both auto and hdr request
+          HDR with SDR fallback. Reload to apply. Changing this setting or
+          reference white ends screen sharing.
         '';
     vrr =
       optional
@@ -86,7 +87,7 @@ let
       Allow direct scanout of eligible fullscreen windows on this output.
       Defaults to false. Reload to apply. Software rendering keeps composing.
     '';
-    white_nits = optional (between 1 9090) "Reference white in nits.";
+    white_nits = optional (between 1 9090) "SDR reference white in nits. Reload to apply.";
     temperature_kelvin = optional (between 2000 10000) ''
       Display temperature in kelvins. Defaults to 6500. Reload to apply;
       screenshots and shared video keep their original colors.

@@ -117,6 +117,7 @@ pkgs.testers.runNixOSTest {
         assert checksums("private-composed") == white
         assert checksums("renamed-composed") == white
         assert checksums("disabled-composed") == white
+        assert checksums("signal-composed") == white
         print("VKMS primary: composed and direct CRCs match; peer unchanged")
         covered = checksums("primary-covered")
         changed, = (i for i, (a, b) in enumerate(zip(white, black)) if a != b)
@@ -136,6 +137,7 @@ pkgs.testers.runNixOSTest {
     assert "dual VKMS: HDR and auto fell back to SDR (Edid) through replug" in output
     assert "VKMS primary: acquire, replacement, capture, cursor, fit, color, privacy, disable and lock verified" in output
     assert "VKMS primary: unplug released the active plane and preserved its peer" in output
+    assert "VKMS signal: pending primary retired before verified SDR fallback" in output
     assert "test result: ok. 1 passed; 0 failed; 0 ignored" in output
   '';
 }

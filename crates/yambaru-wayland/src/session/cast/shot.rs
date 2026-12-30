@@ -347,7 +347,7 @@ impl State {
 }
 
 impl Session {
-    pub(super) fn sync_screenshot(&mut self) {
+    pub(in crate::session) fn sync_screenshot(&mut self) {
         if let Some(shot) = &self.state.cast.shot
             && (!self.portal_ready()
                 || !shot.current(&self.state)

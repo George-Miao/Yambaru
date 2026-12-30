@@ -134,6 +134,7 @@ Changes are grouped by [delivery stage](docs/TODO.md) and use the same item IDs 
 - **S04.2** Added local WGSL panels and one-shot SDR export. Start a native Vulkan session with `--export-sdr CONNECTOR`, then send SIGUSR1 for a private PNG. Protected windows and their transients stay out of the export, including its blurred backdrop. A failed effect reload keeps the previous panel.
 - **S04.3** Added per-connector `sdr`, `auto` and `hdr` policies with SDR as the default. `yam snapshot` distinguishes the requested setting, render target and confirmed signal, and reports fallback reasons. A failed SDR restore stops that output and cancels pending exports. The Framework run confirmed SDR/XR24 only. The RX 6900 XT was skipped and link depth remains unmeasured.
   `yam snapshot` now reports `signal.settled` so a retained frame cannot be mistaken for completed HDR activation or SDR recovery. Locked displays can enter standby on either signal and require a fresh verified cover after wake.
+  Reload `mode` or `white_nits` for one monitor without logging out. An active share stops and needs fresh approval. Wait for `signal.settled` and a new `presented_frame` before reading the result. A display without HDR support stays on verified SDR. Changing timing, rotation or scale still requires a new session.
 
 ## [S03](docs/TODO.md#s03) - Rendering and buffer lifetime
 

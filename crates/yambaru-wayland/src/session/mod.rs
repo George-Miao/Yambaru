@@ -355,10 +355,8 @@ impl Session {
     }
 
     fn paint_deadline(&self) -> Option<Instant> {
-        if let Some(native) = &self.native
-            && self.state.workspaces.is_some()
-        {
-            return native.workspace_deadline(&self.state);
+        if let Some(native) = &self.native {
+            return native.paint_deadline(&self.state);
         }
         if self.outputs.is_empty() {
             return None;
@@ -408,7 +406,10 @@ impl Session {
             gpu.publish(&mut self.state, self.native.as_deref())?;
         }
         if let Some(native) = &mut self.native {
-            native.sync_vrr(&mut self.state, self.gpu.as_deref_mut())?;
+            native.sync_outputs(&mut self.state, self.gpu.as_deref_mut())?;
+            // A same-turn screenshot must not turn a previous direct image
+            // into the composition that verifies a new signal.
+            self.sync_screenshot();
         }
         if let Some(gpu) = &mut self.gpu {
             gpu.dispatch(&mut self.state, self.native.as_deref_mut())?;

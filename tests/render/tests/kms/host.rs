@@ -83,6 +83,7 @@ enum Request {
     Counter(bool),
     PauseAfterSubmit(usize),
     Resume,
+    Retune,
     Profile {
         enabled: bool,
         private: bool,
@@ -95,6 +96,7 @@ enum Request {
 enum Reply {
     Ready,
     Submitted(Target),
+    PrimaryDisplayed(Duration, u64),
     Outputs(Vec<Output>),
     Presented(Option<Presented>),
     Export(Vec<u8>),
@@ -148,6 +150,20 @@ impl Host {
         inspect();
         self.requests.try_send(Request::Resume).unwrap();
         target
+    }
+
+    pub fn retune_pending(&self, output: &Output, inspect: impl FnOnce(Duration, u64)) {
+        let Reply::Submitted(target) = self.reply() else {
+            unreachable!()
+        };
+        assert_eq!(target.output, output.id);
+        self.requests.try_send(Request::Retune).unwrap();
+        let Reply::PrimaryDisplayed(time, msc) = self.reply() else {
+            unreachable!()
+        };
+        inspect(time, msc);
+        self.requests.try_send(Request::Resume).unwrap();
+        assert!(matches!(self.reply(), Reply::Ready));
     }
 
     pub fn lock(&self) {
@@ -310,6 +326,103 @@ impl Observations {
     }
 }
 
+// Hold the event loop, not KMS. The old DMA-BUF must retire under its
+// own feedback before the reload can submit a new composited framebuffer.
+async fn retune(
+    session: &mut Session,
+    pending: Target,
+    commands: &async_channel::Receiver<Request>,
+    replies: &mpsc::SyncSender<Reply>,
+) -> io::Result<()> {
+    let id = pending.output as usize;
+    let before = session.native_status().unwrap();
+    let output = before
+        .outputs()
+        .find(|out| out.generation == pending.output)
+        .unwrap();
+    let connector = output.connector.to_owned();
+    assert_eq!(output.signal.policy, SignalPolicy::Auto);
+    let peer = before
+        .outputs()
+        .find(|out| out.generation != pending.output)
+        .unwrap()
+        .generation;
+    // Replace a deferred change before the old primary's flip. The last
+    // request still needs a fresh modeset despite identical SDR encoding.
+    for (policy, white) in [(SignalPolicy::Sdr, 180), (SignalPolicy::Hdr, 203)] {
+        let mut config = display_config(true)?;
+        let requested = config.outputs.get_mut(&connector).unwrap();
+        requested.mode = policy;
+        requested.white_nits = white;
+        let epoch = session.portal_epoch();
+        session.configure_graphics(config)?;
+        // No event dispatch or replacement submission has happened yet.
+        // Even a chooser or launch already in flight has lost its grant.
+        assert_ne!(session.portal_epoch(), epoch);
+        let status = session.native_status().unwrap();
+        let head = status
+            .outputs()
+            .find(|out| out.connector == connector)
+            .unwrap();
+        assert_eq!(head.generation, pending.output);
+        assert_eq!((head.signal.policy, head.white_nits), (policy, white));
+        assert_eq!(head.signal.presented, Some(Encoding::Sdr));
+        assert!(!head.signal.settled && !session.portal_ready());
+        assert_eq!(
+            session.export_generation(&connector).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert_eq!(session.pending_primary(id), Some(pending));
+    }
+    let mut displayed = false;
+    let mut composed = None;
+    while session.dispatch()? {
+        let status = session.native_status().unwrap();
+        let other = status.outputs().find(|out| out.generation == peer).unwrap();
+        assert!(other.signal.settled && other.signal.presented == Some(Encoding::Sdr));
+        let head = status
+            .outputs()
+            .find(|out| out.generation == pending.output)
+            .unwrap();
+        assert_eq!(
+            (head.signal.policy, head.white_nits),
+            (SignalPolicy::Hdr, 203)
+        );
+        let (done, time, msc, _) = session.last_flip(id).unwrap();
+        if done == pending && !displayed {
+            assert!(head.direct_active && !head.signal.settled);
+            // The client must see the original frame and feedback, but not
+            // a release, before we can process the composited flip.
+            replies
+                .try_send(Reply::PrimaryDisplayed(time, msc))
+                .map_err(|_| io::ErrorKind::BrokenPipe)?;
+            assert!(matches!(commands.recv().await, Ok(Request::Resume)));
+            displayed = true;
+        }
+        if let Some((frame, _)) = session.submission(id, 88, 100) {
+            assert!(displayed);
+            composed = Some(frame);
+        }
+        if head.signal.settled {
+            assert_eq!(Some(done), composed);
+            assert!(done.frame > pending.frame && !head.direct_active);
+            assert_eq!(head.signal.failure, Some(SignalFailure::Edid));
+            assert_eq!(head.signal.presented, Some(Encoding::Sdr));
+            assert_eq!(head.signal.link_bpc, None);
+            assert_eq!(session.export_generation(&connector)?, pending.output);
+            assert!(displayed);
+            return Ok(());
+        }
+        next(
+            session.ready(),
+            session.deadline(),
+            std::future::pending::<()>(),
+        )
+        .await?;
+    }
+    Err(io::ErrorKind::BrokenPipe.into())
+}
+
 async fn serve(
     session: &mut Session,
     commands: async_channel::Receiver<Request>,
@@ -336,7 +449,21 @@ async fn serve(
             let Ok(request) = commands.recv().await else {
                 break;
             };
-            assert!(matches!(request, Request::Resume));
+            match request {
+                Request::Resume => (),
+                Request::Retune => {
+                    compio::time::timeout(
+                        Duration::from_secs(8),
+                        retune(session, target, &commands, &replies),
+                    )
+                    .await
+                    .unwrap()?;
+                    if replies.try_send(Reply::Ready).is_err() {
+                        break;
+                    }
+                }
+                _ => unreachable!("expected primary inspection"),
+            }
             continue;
         }
         let reply = match command.take() {
@@ -368,7 +495,7 @@ async fn serve(
                 hold = Some(id);
                 Some(Reply::Ready)
             }
-            Some(Request::Resume) => unreachable!("no paused primary"),
+            Some(Request::Resume | Request::Retune) => unreachable!("no paused primary"),
             Some(Request::Lock) => {
                 assert!(session.request_lock());
                 covering = true;

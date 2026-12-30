@@ -35,6 +35,7 @@ mod power;
 mod present;
 mod primary;
 mod rate;
+mod signal;
 pub use primary::DirectReason;
 pub(super) mod slot;
 mod temperature;
@@ -133,12 +134,13 @@ impl NativeStatus<'_> {
                 fps: sample.map(|s| s.fps),
                 last_frame_us: sample.map(|s| s.last_frame_us),
                 workspace: self.state.workspace_status(screen.mode.id.get() as usize),
-                signal: screen.signal,
-                white_nits: screen.white_nits,
+                signal: screen.reported_signal(),
+                white_nits: screen.requested_white(),
                 temperature_kelvin: screen.temperature.kelvin(),
                 direct_scanout: screen.direct_scanout,
+                // Policy gates new submissions, not the last confirmed plane.
                 direct_active: measure
-                    && screen.ready()
+                    && screen.receipt.frame().is_some()
                     && self
                         .display
                         .direct(screen.mode.id)
@@ -247,6 +249,7 @@ struct Screen {
     canvas: Option<Image<'static, 'static>>,
     signal: SignalState,
     white_nits: u16,
+    pending_signal: Option<signal::Request>,
     temperature: Temperature,
     vrr_mode: VrrMode,
     direct_scanout: bool,
@@ -449,25 +452,28 @@ impl Native {
             && !self.screens.is_empty()
             && self.screens.iter().all(|screen| {
                 screen.ready()
-                    || (screen.signal.settled
+                    || (screen.settled()
                         && screen
                             .receipt
                             .preserves_grant(state, screen.mode.id.get() as usize))
             })
     }
 
-    pub(super) fn sync_vrr(
+    pub(super) fn sync_outputs(
         &mut self,
         state: &mut State,
         mut gpu: Option<&mut Pipeline>,
     ) -> io::Result<()> {
-        if self.seat != Activation::Ready || self.paused() {
+        if self.seat == Activation::Disabled || self.paused() {
             return Ok(());
         }
         for screen in &mut self.screens {
+            // A reload can arrive during acquisition. Reconcile it before
+            // waiting for a settled screen to admit input on that seat.
+            screen.sync_signal(&mut self.display, state, gpu.as_deref_mut())?;
             // A withheld receipt is not a policy change. Keep any failure
             // latched until the recovery frame itself has been verified.
-            if !screen.ready() {
+            if self.seat != Activation::Ready || !screen.ready() {
                 continue;
             }
             let enable = screen.vrr_eligible(state);
@@ -493,12 +499,19 @@ impl Native {
         mut gpu: Option<&mut Pipeline>,
         config: &GraphicsConfig,
     ) {
+        let mut switching = false;
         for screen in &mut self.screens {
             let output = config
                 .outputs
                 .get(&screen.mode.connector)
                 .copied()
                 .unwrap_or_default();
+            if screen.stage_signal(output) {
+                switching = true;
+                if let Some(gpu) = gpu.as_deref_mut() {
+                    gpu.revoke(Some(screen.mode.id.get() as usize));
+                }
+            }
             screen.vrr_mode = output.vrr;
             if screen.direct_scanout != output.direct_scanout {
                 screen.direct_scanout = output.direct_scanout;
@@ -521,6 +534,12 @@ impl Native {
                 screen.filter = temperature::Filter::new(next);
                 state.dirty = true;
             }
+        }
+        if switching {
+            // A chooser may name any display. Revoke it at acceptance, not
+            // after an old flip or GPU fence eventually finishes.
+            state.stop_sharing();
+            state.dirty = true;
         }
     }
 
@@ -606,9 +625,10 @@ impl Native {
                     if discarded || refresh_only {
                         if let Some(pipeline) = gpu.as_mut() {
                             pipeline.retarget(state, head, screen.destination()?);
-                            if refresh_only && screen.signal.settled {
-                                // Recovery needs a real flip even without scene
-                                // damage.
+                            if !screen.parked() {
+                                // Refresh recovery and a failed SDR readback
+                                // need a new flip even if the target is
+                                // unchanged.
                                 pipeline.request_scanout(state, head);
                             }
                         } else {
@@ -741,7 +761,7 @@ impl Native {
 
     // A busy head already has a KMS wake. Never arm a layout timer for an
     // outputless seat or a generation parked after signal verification.
-    pub(super) fn workspace_deadline(&self, state: &State) -> Option<Instant> {
+    pub(super) fn paint_deadline(&self, state: &State) -> Option<Instant> {
         if self.paused() {
             return None;
         }
@@ -756,8 +776,10 @@ impl Native {
                 }
                 let id = screen.mode.id.get() as usize;
                 if screen.dirty {
-                    state.workspace_barrier_for(id)
-                } else if state.covering() {
+                    // A rejected modeset has no flip to wake Pixman, even
+                    // in a basic session with no workspaces or layout timer.
+                    Some(state.workspace_barrier_for(id).unwrap_or(state.started))
+                } else if state.covering() || state.workspaces.is_none() {
                     None
                 } else {
                     state.scene_deadline(id)
@@ -1005,6 +1027,7 @@ impl Native {
             canvas: None,
             signal,
             white_nits: config.white_nits,
+            pending_signal: None,
             temperature: config.temperature,
             vrr_mode: config.vrr,
             direct_scanout: config.direct_scanout,
@@ -1121,7 +1144,7 @@ impl Screen {
     }
 
     fn ready(&self) -> bool {
-        self.receipt.frame().is_some() && self.signal.settled
+        self.receipt.frame().is_some() && self.settled()
     }
 
     fn vrr_eligible(&self, state: &State) -> bool {

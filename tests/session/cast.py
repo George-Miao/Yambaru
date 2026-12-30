@@ -128,6 +128,9 @@ autostart = {json.dumps(clients)}
         stdin=DEVNULL, stdout=DEVNULL, stderr=DEVNULL, timeout=10, check=True)
     profile.with_suffix(".original").write_text(settings)
     if not (WINDOWS or OUTPUTS):
+        assert 'mode = "hdr"' in settings
+        profile.with_suffix(".sdr").write_text(settings.replace('mode = "hdr"', 'mode = "sdr"'))
+        profile.with_suffix(".hdr").write_text(settings)
         for suffix in ("", "-shot"):
             profile.with_suffix(".warm" + suffix).write_text(settings.replace(
                 "white_nits = 203", "white_nits = 203\ntemperature_kelvin = 3000"))
@@ -814,6 +817,25 @@ def consume():
     with ExitStack() as resources, ADVANCE.open("wb", buffering=0) as paint:
         original = detach(bus, backend, frontend, paint)
         backend, retired = privacy(resources, bus, backend, frontend, original)
+        # VKMS stays SDR in both modes. Check actual Closed/AccessDenied
+        # and a dead PipeWire node here. The held-primary test independently
+        # checks grant invalidation before dispatching a replacement.
+        session = choose(bus, "signal")
+        with listen(bus, "org.freedesktop.portal.Session", "Closed", session) as closed:
+            node = start_stream(bus, session, "signal")
+            changed = Stream(resources, bus, session, node, backend, report_disconnect=True)
+            changed.expect(PUBLIC[1])
+            assert input() == "sdr"
+            reload_profile(".sdr")
+            print("sdr", flush=True)
+            closed()
+        denied(bus, session)
+        backend = replacement(bus, backend, frontend)
+        changed.disconnected(PUBLIC[1])
+        assert input() == "hdr"
+        reload_profile(".hdr")
+        print("hdr", flush=True)
+        backend = replacement(bus, backend, frontend)
         paint.write(b"+")
         previous = None
         for attempt, action in ((2, "stop"), (3, "lock")):
@@ -823,6 +845,7 @@ def consume():
             stream = Stream(resources, bus, session, node, backend)
             first, second = PUBLIC[2 * attempt - 2:2 * attempt]
             stream.expect(first)
+            changed.revoked()
             assert stream.mask[0] == original
             retired.revoked()
             if previous:
@@ -869,9 +892,9 @@ def consume():
                     print(preset, flush=True)
                     assert input() == "displayed"
                 paint.write(b"+")
-                replacement = launched(bus, BACKEND)
-                assert replacement != backend
-                backend = replacement
+                successor = launched(bus, BACKEND)
+                assert successor != backend
+                backend = successor
                 previous = stream
                 print("replaced", flush=True)
             else:
@@ -1244,6 +1267,34 @@ def workflow(keyboard, consumer, tiles, layout):
     expect(b"replaced")
     expect(b"disconnected")
 
+    def retune(mode):
+        before, = native()["outputs"]
+        consumer.stdin.write(mode.encode() + b"\n")
+        expect(mode.encode())
+
+        def verified():
+            head, = native()["outputs"]
+            assert head["generation"] == before["generation"]
+            signal = head["signal"]
+            assert signal["requested"] == mode
+            if not signal["settled"]:
+                return False
+            assert head["presented_frame"] > before["presented_frame"]
+            assert signal["presented"] == "sdr" and signal["format"] == "XR24"
+            assert signal["fallback_reason"] == (None if mode == "sdr" else "edid")
+            return True
+
+        wait_for(verified)
+
+    choose_source()
+    first_frame()
+    retune("sdr")
+    expect(b"denied")
+    expect(b"replaced")
+    expect(b"disconnected")
+    retune("hdr")
+    expect(b"replaced")
+    print("cast: live signal reload closed the grant before fresh approval")
     choose_source()
     live(b"reload-rejected", temperature=True)
     chord(keyboard, e.KEY_LEFTSHIFT, e.KEY_S)
