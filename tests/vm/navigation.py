@@ -5,6 +5,7 @@ from evdev import ecodes as e
 from devices import KEYBOARD
 from native import aim, controls, devices, drag, finish_drop, idle, key
 from pad import events, observe, open_pad
+from panel import open_screen, touch_report
 from session import clients, presented, profile, seat, single_head, snapshot, start
 
 
@@ -229,32 +230,38 @@ def transfer(pair, mouse, pad, destination):
     return final, state
 
 
-def jump(keyboard, head, source, target, digit, *arrows):
+def preview(head, after, focus, number, *, held=False):
+    shown, live = receipt(after["presented_frame"], "overview", key_held=held, number=number)
+    assert shown["generation"] == head["generation"]
+    assert shown["workspace"] == dict(head["workspace"], mode="overview", overview_number=number), shown
+    assert live["focus"] == focus, live
+    return shown
+
+
+def open_overview(keyboard, head, source, target, number):
     leaving, current, old_focus = source
-    entering, destination, new_focus = target
+    entering, _, new_focus = target
     assert identity(head["workspace"]) == identity(current)
     assert old_focus != new_focus
     leaving.events.clear()
     entering.events.clear()
-
-    def preview(after, number, *, held=False):
-        shown, live = receipt(after["presented_frame"], "overview", key_held=held, number=number)
-        assert shown["generation"] == head["generation"]
-        assert shown["workspace"] == dict(head["workspace"], mode="overview", overview_number=number), shown
-        assert live["focus"] == old_focus, live
-        return shown
-
     for code in (e.KEY_LEFTMETA, e.KEY_O):
         key(keyboard, code, True)
     for code in (e.KEY_O, e.KEY_LEFTMETA):
         key(keyboard, code, False)
     leaving.wait("key", client="B", key=e.KEY_LEFTMETA, pressed=False)
+    return preview(head, head, old_focus, number)
+
+
+def jump(keyboard, head, source, target, digit, *arrows):
+    leaving, _, old_focus = source
+    entering, destination, new_focus = target
     number = 2 if digit == e.KEY_1 else 1
-    shown = preview(head, number)
+    shown = open_overview(keyboard, head, source, target, number)
     for arrow in arrows:
         key(keyboard, arrow, True)
         number += 1 if arrow == e.KEY_DOWN else -1
-        shown = preview(shown, number, held=True)
+        shown = preview(head, shown, old_focus, number, held=True)
         key(keyboard, arrow, False)
         idle(seat(lambda s: s["keys_down"] == 0))
     leaving.sync()
@@ -285,7 +292,65 @@ def jump(keyboard, head, source, target, digit, *arrows):
     return changed
 
 
-def exercise(keyboard, mouse, pad, baseline):
+def touch_jump(keyboard, mouse, head, target):
+    # The gesture-only probes do not report wl_touch. Map a device probe
+    # on the source workspace and wait for both get_touch requests.
+    entering, destination, new_focus = target
+    with clients(devices=True) as leaving, open_screen(head) as screen:
+        peers = [leaving.wait("touch_capability", present=True)["client"] for _ in range(2)]
+        assert sorted(peers) == ["A", "B"], peers
+        leaving.sync()
+        ready, live = receipt(head["presented_frame"])
+        assert ready["workspace"] == head["workspace"]
+        owner = live["focus"]
+        assert owner is not None
+        source = leaving, ready["workspace"], owner
+        shown = open_overview(keyboard, ready, source, target, 1)
+
+        # Move the centroid one step upward. Both fingers finish inside
+        # the new centered card, so a trailing lift would be a real hit.
+        x, y = head["width"] // 2, head["height"] // 2
+        touch_report(screen, (x - 64, y + 64), (x + 64, y + 64), tracking=1)
+        for dy in (48, 32, 16, 0):
+            touch_report(screen, (x - 64, y + dy), (x + 64, y + dy))
+        shown = preview(ready, shown, owner, 2)
+
+        def still_browsing(after):
+            # Fence silent touch reports with a later seat event. One flip
+            # might already be queued, so require another cursor redraw.
+            motions = seat()["motions"]
+            for dx in (-8, 8):
+                mouse.write(e.EV_REL, e.REL_X, dx)
+                mouse.syn()
+                motions = seat(lambda s: s["motions"] > motions)["motions"]
+                after = preview(ready, after, owner, 2)
+            return after
+
+        touch_report(screen, (x - 64, y), None)
+        touch_report(screen, None)
+        shown = still_browsing(shown)
+        touch_report(screen, (x + 64, y), tracking=3)
+        shown = still_browsing(shown)
+        leaving.sync()
+        entering.sync()
+        assert not leaving.all("keyboard_leave") and not entering.all("keyboard_enter")
+
+        touch_report(screen, None)
+        changed, activated = receipt(shown["presented_frame"])
+        assert changed["generation"] == head["generation"]
+        switches = head["workspace"]["switches"] + 1
+        assert changed["workspace"] == dict(destination, switches=switches), changed
+        assert activated["focus"] == new_focus, activated
+        leaving.sync()
+        entering.sync()
+        leaving.one("keyboard_leave", "B")
+        entering.one("keyboard_enter", "B")
+        assert not any(ev["event"].startswith("touch_") for ev in leaving.events), leaving.events
+        print("navigation: touchscreen browsed to 2 and confirmed on lift", identity(destination))
+        return changed
+
+
+def exercise(keyboard, mouse, pad, baseline, *, touchscreen=False):
     with clients(gestures=True) as original:
         assert {ev["client"] for ev in original.all("frame")} == {"A", "B"}
         pad_id = profile(snapshot())
@@ -312,6 +377,9 @@ def exercise(keyboard, mouse, pad, baseline):
             final = jump(keyboard, back, first, second, e.KEY_KP2, e.KEY_DOWN, e.KEY_UP)
             print("navigation: numbered overview restored both workspaces",
                   identity(back["workspace"]), identity(final["workspace"]))
+            if touchscreen:
+                back = jump(keyboard, final, second, first, e.KEY_1)
+                final = touch_jump(keyboard, mouse, back, second)
             return final
 
 
@@ -321,7 +389,7 @@ def main():
         start(export=False)
         baseline, _ = receipt(None)
         assert baseline["workspace"]["switches"] == 0
-        exercise(keyboard, mouse, pad, baseline)
+        exercise(keyboard, mouse, pad, baseline, touchscreen=True)
 
 
 if __name__ == "__main__":

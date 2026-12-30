@@ -119,12 +119,14 @@ impl State {
     }
 
     pub(in crate::session) fn cancel_touches(&mut self) {
+        self.cancel_overview_touch(None);
         if let Some(touch) = &mut self.touch {
             touch.clear(&mut self.trigger);
         }
     }
 
     pub(in crate::session) fn touch_lost(&mut self, device: u64) {
+        self.cancel_overview_touch(Some(device));
         if let Some(touch) = &mut self.touch {
             touch.device_lost(&mut self.trigger, device);
         }
@@ -164,13 +166,22 @@ impl State {
         if self.touch.as_ref().is_none_or(Contacts::idle) {
             return;
         }
-        if !self.accepts_touch() {
-            self.cancel_touches();
-            return;
-        }
         let mut touch = self.touch.take().unwrap();
-        touch.reconcile(self);
+        if self.accepts_touch() {
+            touch.reconcile(self);
+        } else {
+            touch.interrupt(&mut self.trigger);
+        }
         self.touch = Some(touch);
+    }
+
+    pub(in crate::session) fn panel_point(
+        &self,
+        id: usize,
+        position: (f64, f64),
+    ) -> Option<Position> {
+        let head = self.heads.iter().find(|head| head.id == id)?;
+        point(&head.output, position)
     }
 
     fn touch_head(&self, connector: Option<&str>) -> Option<&Head> {
@@ -264,12 +275,7 @@ impl State {
         let Some(mut touch) = self.touch.take() else {
             return;
         };
-        if self.accepts_touch() {
-            touch.reconcile(self);
-            touch.event(self, device, output, phase);
-        } else {
-            touch.clear(&mut self.trigger);
-        }
+        touch.event(self, device, output, phase);
         self.touch = Some(touch);
     }
 }

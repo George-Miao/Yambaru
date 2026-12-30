@@ -1,16 +1,21 @@
-//! One seat's nonpublishing workspace navigation. The input owner admits only
-//! four-finger swipes and pinches, owns their routing through the final edge,
-//! and cancels on capture, sleep or output geometry changes. The desktop and
-//! scroll anchor stay untouched until the caller applies a returned action.
+//! One seat's workspace navigation. The input owner routes gestures through
+//! the final edge and cancels on capture, sleep or output geometry changes.
+//! Browsing is passive. A drop edits only the displayed card's layout;
+//! switching the active desktop still requires applying a returned action.
 
 pub mod corners;
+mod thumbnail;
+
+pub use thumbnail::Thumbnail;
 
 use crate::{Desktop, OutputId, WorkspaceId};
 
 const LOCK: f64 = 12.;
 const SWITCH: f64 = 96.;
 const PINCH: f64 = 0.8;
-const STEP: f64 = 48.;
+
+/// Logical pixels per overview step for scrolling and two-finger touch.
+pub const STEP: f64 = 48.;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Kind {
@@ -473,17 +478,22 @@ impl Navigation {
         })
     }
 
-    /// Browse as fast as distinct presses arrive, even between flips. Only
-    /// confirmation requires a receipt for the exact selected card.
     pub fn step(&mut self, desktop: &Desktop, shown: Labels, forward: bool) {
+        self.step_by(desktop, shown, if forward { 1 } else { -1 });
+    }
+
+    /// Browse relative to the latest selection, even between flips. Only
+    /// confirmation and drops require the exact selection to be displayed.
+    pub fn step_by(&mut self, desktop: &Desktop, shown: Labels, steps: isize) {
         self.reconcile(desktop);
-        if shown.session == self.serial
+        if steps != 0
+            && shown.session == self.serial
             && let Some(Session {
                 mode: Mode::Overview(overview),
                 ..
             }) = &mut self.session
         {
-            overview.step(if forward { 1 } else { -1 });
+            overview.step(steps);
         }
     }
 
@@ -577,3 +587,6 @@ impl Navigation {
         self.session = None;
     }
 }
+
+#[cfg(test)]
+mod tests;

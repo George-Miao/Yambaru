@@ -6,6 +6,8 @@ use super::{
     settle, unshaded, wait,
 };
 
+mod touch;
+
 async fn pages(session: &mut Session) -> [Tile; 3] {
     session.install_keyboard(Profile::desktop().prepare().unwrap());
     unshaded(session);

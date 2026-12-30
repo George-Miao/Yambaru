@@ -4,7 +4,7 @@ Use the [delivery map](#delivery-map) to find a stage. Each checklist has expand
 
 See [AGENTS.md](../AGENTS.md) for ownership and review, and the README for the [target demo](../README.md#target-demo), [runtime contracts](../README.md#architecture) and [test fixtures](../README.md#test-pipeline).
 
-**Active: touchscreen overview controls (S08.3).** Navigate with two fingers and reorder a tile within a displayed card with one. Keep touch out of applications until the workspace is visible again. Gate B and physical qualification remain open.
+**Active: double-click resize edges (S08.3).** Use the existing compositor resize chord to restore row sizes and toggle full-width columns without taking double-clicks from applications. Check the transposed behavior in vertical strips. Physical qualification and Gate B remain open.
 
 ## Delivery map
 
@@ -505,6 +505,8 @@ The picker waits for its prompt to appear and keeps input away from apps until t
 **S08.3** [Color selection](../README.md#pick-a-color) has its own login permission. In the installed VKMS guest `yam pick-color` matched an independent sRGB PNG of translucent content. The reader announced the two prompts but not the color, and the guest checked cancellation, focus, event isolation and that no image remained. Login checks rejected both opt-ins on reload and tested each permission without the other. The software checks covered half-pixel rounding on a 1.5x rotated display and repaint after preview. Validated Vulkan checked the same private masking on SDR and virtual HDR, a refused preview flip and a late flip after revocation. The private chip and crosshair were inspected on virtual displays.
 
 **S08.3** [Native touchscreen mapping](../README.md#touchscreen-mapping) follows the selected connector's scale and rotation. Real Wayland clients checked independent contacts across windows, layer menus, a modal popup, late and released bindings, rejected flips and cancellation on lock or output loss. In `yambaru-devices-vm`, two simultaneous contacts crossed without pointer events. A missing mapping muted new touches. Disconnect and kernel resets on single-touch and protocol A devices cancelled instead of completing taps. `yambaru-session-vm` checked path, name and hardware assignment precedence from login through reload. These are virtual devices, not a physical panel test.
+
+**S08.3** [Touchscreen overview controls](../README.md#workspace-lab-controls) browse with two fingers, activate a tapped card on lift and reorder tiles within one card. Headless clients checked both directions, cancellation, overlapping panels and isolation from applications. Vulkan checks rejected taps after readback loss and drops through overlapping windows. They covered unmapping both before and after submission, plus inactive splits with unchanged pixels. In `yambaru-navigation-vm`, an emulated two-slot panel browsed to the second workspace and confirmed on a fresh tap. The device and desktop guests passed.
 
 ## S09
 

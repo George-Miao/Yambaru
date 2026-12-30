@@ -1,19 +1,19 @@
-//! Navigation consumes committed pixels, never a presentation plan. These
-//! layers live only until composition; they cannot grant control, callbacks,
-//! output membership or a hit on the underlying client.
+//! Only accepted pixels supply overview targets. Passive layers grant no
+//! client input, callbacks, output membership or control.
 
 use smithay::backend::renderer::Color32F;
 use smithay::utils::{Logical, Point};
 use yambaru_core::control::{Target, View};
 use yambaru_core::geometry::{Point as Origin, Rect, Size};
 use yambaru_core::layout::Mode;
-use yambaru_core::navigation::{Axis, Labels, Preview};
+use yambaru_core::navigation::{Axis, Labels, Preview, Thumbnail};
 use yambaru_core::presented::Fit;
 use yambaru_core::{OutputId, WorkspaceId, drag, scene};
 
 use super::super::State;
 use super::super::projected::Projection;
-use super::super::scene::Layer;
+use super::super::scene::{Layer, mapped_under};
+use super::super::shell::top;
 use super::Workspaces;
 use super::motion::Picture;
 
@@ -53,6 +53,60 @@ impl Pass {
             }
             picture.track(view.target, slot);
         }
+    }
+}
+
+// Only layers accepted by the renderer can supply a thumbnail hit. Keep
+// them separate from both the canonical client seat and live drag targets.
+pub(super) struct Overview {
+    frames: [Option<Rect>; 3],
+    fits: Vec<(WorkspaceId, Fit)>,
+    tiles: Vec<(Target, Thumbnail)>,
+    layers: Vec<Layer>,
+}
+
+impl Overview {
+    pub(super) fn prepare(scene: &scene::Scene, pass: &Pass) -> Self {
+        let tiles = pass
+            .views
+            .iter()
+            .filter_map(|&view| Some((view.target, Thumbnail::new(scene, view)?)))
+            .collect();
+        Self {
+            frames: pass.cards,
+            fits: Vec::new(),
+            layers: Vec::new(),
+            tiles,
+        }
+    }
+
+    pub(super) fn unchanged(&self, next: &Self, pass: &Pass, layers: &[Layer]) -> bool {
+        self.frames == next.frames
+            && self.tiles == next.tiles
+            && self.fits == pass.fits
+            && self
+                .layers
+                .iter()
+                .map(Layer::hit_key)
+                .eq(layers.iter().map(Layer::hit_key))
+    }
+
+    pub(super) fn present(&mut self, pass: &mut Pass, layers: &mut Vec<Layer>) {
+        self.fits = std::mem::take(&mut pass.fits);
+        self.layers = std::mem::take(layers);
+    }
+
+    fn card(&self, global: Point<f64, Logical>) -> Option<(WorkspaceId, Fit)> {
+        let point = Origin {
+            x: global.x.floor() as i32,
+            y: global.y.floor() as i32,
+        };
+        self.frames
+            .iter()
+            .flatten()
+            .zip(&self.fits)
+            .find(|(rect, _)| rect.contains(point))
+            .map(|(_, &fit)| fit)
     }
 }
 
@@ -332,29 +386,44 @@ impl State {
         Some(pass)
     }
 
-    pub(in crate::session) fn card_at(&self, global: Point<f64, Logical>) -> Option<WorkspaceId> {
+    fn overview_cards(&self) -> Option<&Overview> {
         let lab = self.workspaces.as_ref()?;
-        let (
-            Preview::Overview {
-                output,
-                previous,
-                selected,
-                next,
-                ..
-            },
-            _,
-        ) = lab.shown_cards()?
-        else {
+        let (Preview::Overview { output, .. }, _) = lab.shown_cards()? else {
             return None;
         };
-        let (_, spec) = lab.heads.values().find(|(id, _)| *id == output)?;
-        let point = Origin {
-            x: global.x.floor() as i32,
-            y: global.y.floor() as i32,
-        };
-        cards(spec.area, previous, selected, next)?
-            .find(|card| card.frame.contains(point))
-            .map(|card| card.workspace)
+        lab.displayed.get(&output)?.targets.overview.as_deref()
+    }
+
+    pub(in crate::session) fn card_at(&self, global: Point<f64, Logical>) -> Option<WorkspaceId> {
+        self.overview_cards()?.card(global).map(|(id, _)| id)
+    }
+
+    pub(super) fn thumbnail_at(&self, global: Point<f64, Logical>) -> Option<(Thumbnail, Origin)> {
+        let cards = self.overview_cards()?;
+        let (workspace, fit) = cards.card(global)?;
+        if !fit.contains(global.x, global.y) {
+            return None;
+        }
+        let point = Point::from(fit.unmap(global.x, global.y));
+        let layer = cards.layers.iter().find(|layer| {
+            layer
+                .projection
+                .is_some_and(|p| p.target.placement.workspace == workspace)
+                && layer.body(point).is_some()
+        })?;
+        let projection = layer.projection?;
+        if projection.popup
+            || self.modal_for(&layer.window).is_some()
+            || !mapped_under(&layer.surface, top(&layer.window).wl_surface())
+        {
+            return None;
+        }
+        let (_, tile) = cards
+            .tiles
+            .iter()
+            .find(|(target, _)| *target == projection.target)?;
+        let p = point.to_i32_floor();
+        Some((*tile, Origin { x: p.x, y: p.y }))
     }
 }
 

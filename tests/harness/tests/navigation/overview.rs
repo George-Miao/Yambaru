@@ -15,6 +15,7 @@ use super::{
 };
 
 mod jumps;
+mod touch;
 
 const SUPER: u32 = 125;
 const O: u32 = 24;

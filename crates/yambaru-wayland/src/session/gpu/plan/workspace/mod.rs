@@ -270,7 +270,7 @@ impl Head {
         // if it kept the old texture. It still needs a real presentation.
         if rect.is_none()
             && prior.is_some_and(|old| old.scene.image.surfaces == next.scene.image.surfaces)
-            && !plan.needs_receipt(state)
+            && !plan.needs_receipt(state, &queued.layers)
             && !queued.needs_surface_receipt(state, self.id, passive)
         {
             self.queue.failed(target);

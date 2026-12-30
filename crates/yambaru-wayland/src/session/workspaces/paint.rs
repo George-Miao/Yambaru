@@ -31,7 +31,7 @@ use super::dialog::{Kind as DialogKind, Mark};
 use super::indicators::Shelf;
 use super::interaction::Interaction;
 use super::motion::{Invalidation, Picture};
-use super::preview::Pass;
+use super::preview::{Overview, Pass};
 use super::{Displayed, Visual, Workspaces};
 
 #[path = "status.rs"]
@@ -48,6 +48,7 @@ pub(super) struct Targets {
     pub(super) fullscreen: Option<Target>,
     pub(super) picker: Option<crate::session::cast::Mark>,
     pub(super) labels: Option<Labels>,
+    pub(super) overview: Option<Box<Overview>>,
     pub(super) dialog: Option<Mark>,
     pub(super) numbered: bool,
     pub(super) tiles: Vec<(View, Fit, Option<drag::Tile>)>,
@@ -58,6 +59,12 @@ pub(super) struct Targets {
 }
 
 impl Targets {
+    fn invalidate_overview(&mut self) {
+        self.labels = None;
+        self.overview = None;
+        self.numbered = false;
+    }
+
     pub(super) fn is_passive(&self) -> bool {
         self.passive.is_some()
     }
@@ -419,7 +426,7 @@ impl WorkspaceFrame {
     /// The renderer already compared its full draw list against the last
     /// confirmed image. Publish an otherwise identical frame only if input
     /// evidence or the ownership of that image would also change.
-    pub(in crate::session) fn needs_receipt(&self, state: &State) -> bool {
+    pub(in crate::session) fn needs_receipt(&self, state: &State, layers: &[Layer]) -> bool {
         let lab = state.workspaces.as_ref().unwrap();
         let Some(shown) = lab.displayed.get(&self.output) else {
             return true;
@@ -439,6 +446,11 @@ impl WorkspaceFrame {
             || old.dialog != new.dialog
             || old.labels != new.labels
             || old.numbered != new.numbered
+            || match (&old.overview, &new.overview) {
+                (Some(old), Some(new)) => !old.unchanged(new, &self.pass, layers),
+                (None, None) => false,
+                _ => true,
+            }
             || old.tiles != new.tiles
             || old.indicators != new.indicators
             || old.obstructions != new.obstructions
@@ -764,6 +776,7 @@ impl State {
         if let Some(mut pass) = passive {
             if matches!(plan.preview, Some(Preview::Overview { .. })) {
                 plan.targets.labels = lab.navigation.labels();
+                plan.targets.overview = Some(Box::new(Overview::prepare(&lab.scene, &pass)));
             }
             queued.layers = mem::take(&mut pass.layers);
             if let Some(pan) = pass.pan {
@@ -957,8 +970,8 @@ impl State {
             && let Some((output, _)) = lab.heads.get(&id)
             && let Some(shown) = lab.displayed.get_mut(output)
         {
-            shown.targets.labels = None;
-            shown.targets.numbered = false;
+            lab.input.retire_touch(id);
+            shown.targets.invalidate_overview();
             if let Some(mut mark) = rejected.or(shown.targets.dialog) {
                 mark.painted = false;
                 shown.targets.dialog = Some(mark);
@@ -1011,6 +1024,19 @@ impl State {
                     || old.targets.layout != plan.targets.layout
                     || old.targets.is_passive()
             });
+        // Keep these layers in the pending queue through admission. An
+        // unmap before the fence retires must still withdraw the image.
+        if let Some(cards) = &mut plan.targets.overview {
+            if queued.withdrawn {
+                // KMS already accepted the unpruned pixels. A disappearing
+                // overlay must not make the tile behind it interactive.
+                lab.input.retire_touch(id);
+                plan.targets.invalidate_overview();
+                self.dirty = true;
+            } else {
+                cards.present(&mut plan.pass, &mut queued.layers);
+            }
+        }
         lab.resolve(*plan, true);
         // A queued frame can change the visible axis even after policy
         // has returned to the mode under which this swipe started.

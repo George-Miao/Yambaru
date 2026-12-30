@@ -2,17 +2,19 @@
 
 import json
 import os
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack
 from struct import pack
 from subprocess import run
 
-from evdev import AbsInfo, UInput, ecodes as e
+from evdev import ecodes as e
 
-from devices import KEYBOARD, MOUSE, check_udev
+from devices import KEYBOARD, MOUSE
 from native import controls, idle, key
 from navigation import center_y
 from pad import open_pad
-from panel import PROTOCOL_A, SINGLE_TOUCH, contact
+from panel import (
+    COUNTS_PER_PIXEL, PROTOCOL_A, SCREEN, SINGLE_TOUCH, contact, device, open_screen, touch_report,
+)
 from session import (
     RUNTIME, clients, diagnostic, pilot, presented, reload_profile, seat,
     single_head, snapshot, start,
@@ -21,8 +23,6 @@ from session import (
 
 WHEEL = {**MOUSE, e.EV_REL: [*MOUSE[e.EV_REL], e.REL_WHEEL_HI_RES]}
 POINTER = "Yambaru USB Mouse"
-SCREEN = "Yambaru USB Touchscreen"
-COUNTS_PER_PIXEL = 32
 PROVIDER = RUNTIME / "provider.jsonl"
 STANDARD = """
 [touchpad]
@@ -53,16 +53,6 @@ action = "next-layout"
 """
 
 
-@contextmanager
-def device(caps, name, bus, *tags, input_props=()):
-    run(["udevadm", "settle", "--timeout=10"], check=True)
-    with UInput(caps, name=name, bustype=bus, input_props=input_props) as dev:
-        node = dev.device.path
-        run(["udevadm", "wait", "--initialized=yes", "--timeout=10", node], check=True)
-        check_udev(node, *tags)
-        yield dev
-
-
 def internal_keyboard():
     return device(KEYBOARD, "Yambaru Internal Keyboard", e.BUS_I8042,
                   "ID_INPUT_KEYBOARD=1", "ID_INTEGRATION=internal")
@@ -89,40 +79,6 @@ def admission(pair):
     assert {(ev["client"], ev["rate"], ev["delay"]) for ev in pair.all("repeat_info")} == {
         ("A", 25, 400), ("B", 25, 400)}
     provider_sync()
-
-
-def screen_caps(head):
-    x, y = (AbsInfo(0, 0, head[axis] * COUNTS_PER_PIXEL - 1, 0, 0, 128)
-            for axis in ("width", "height"))
-    return {
-        e.EV_KEY: [e.BTN_TOUCH],
-        e.EV_ABS: [
-            (e.ABS_X, x), (e.ABS_Y, y),
-            (e.ABS_MT_SLOT, AbsInfo(0, 0, 1, 0, 0, 0)),
-            (e.ABS_MT_TRACKING_ID, AbsInfo(0, 0, 65535, 0, 0, 0)),
-            (e.ABS_MT_POSITION_X, x), (e.ABS_MT_POSITION_Y, y),
-        ],
-    }
-
-
-def touch_report(screen, *points, tracking=None):
-    # Type B slots. Mirror the first contact on the single-touch axes.
-    write = screen.write
-    write(e.EV_KEY, e.BTN_TOUCH, int(points[0] is not None))
-    for slot, point in enumerate(points):
-        write(e.EV_ABS, e.ABS_MT_SLOT, slot)
-        if point is None:
-            write(e.EV_ABS, e.ABS_MT_TRACKING_ID, -1)
-            continue
-        if tracking is not None:
-            write(e.EV_ABS, e.ABS_MT_TRACKING_ID, tracking + slot)
-        x, y = point
-        write(e.EV_ABS, e.ABS_MT_POSITION_X, x * COUNTS_PER_PIXEL)
-        write(e.EV_ABS, e.ABS_MT_POSITION_Y, y * COUNTS_PER_PIXEL)
-        if slot == 0:
-            write(e.EV_ABS, e.ABS_X, x * COUNTS_PER_PIXEL)
-            write(e.EV_ABS, e.ABS_Y, y * COUNTS_PER_PIXEL)
-    screen.syn()
 
 
 def check_contacts(pair, head, sizes, start, moved):
@@ -164,8 +120,7 @@ def touchscreen(pair, usb):
     pair.mode("observe")
     state = snapshot()
     head, before = single_head(state), state["seat"]
-    with device(screen_caps(head), SCREEN, e.BUS_USB, "ID_INPUT_TOUCHSCREEN=1",
-                input_props=[e.INPUT_PROP_DIRECT]) as screen:
+    with open_screen(head) as screen:
         both("touch_capability", present=True)
         pair.sync()  # Both wl_seat.get_touch requests must reach the compositor.
         start = ((160, 240), (1120, 480))

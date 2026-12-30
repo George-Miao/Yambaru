@@ -19,6 +19,7 @@ use crate::session::shell::top;
 
 mod columns;
 mod desktops;
+mod touch;
 
 const KEY_ESC: u32 = 1;
 const KEY_ENTER: u32 = 28;
@@ -41,6 +42,13 @@ fn digit(code: u32) -> Option<u8> {
 #[derive(Default)]
 pub(super) struct Input {
     gestures: Vec<(u64, Gesture)>,
+    touch: Option<touch::Sequence>,
+}
+
+impl Input {
+    pub(super) fn retire_touch(&mut self, head: usize) {
+        self.touch.take_if(|seq| seq.head == head);
+    }
 }
 
 impl State {
@@ -48,7 +56,9 @@ impl State {
     // modifiers and captures on other heads intact through their releases.
     pub(in crate::session) fn retire_workspace_input(&mut self, head: usize) {
         self.cancel_dialog();
-        let output = self.workspaces.as_ref().expect("workspace output").heads[&head].0;
+        let lab = self.workspaces.as_mut().expect("workspace output");
+        lab.input.retire_touch(head);
+        let output = lab.heads[&head].0;
         self.drag_unplugged(output);
         if self.heads.len() == 1 {
             self.workspaces.as_mut().unwrap().input.gestures.clear();
@@ -194,6 +204,10 @@ impl State {
     }
 
     pub(super) fn navigation_changed(&mut self) {
+        // Escape, keyboard selection and another pointing device invalidate
+        // the pending touch, even if the next card has the same number.
+        self.workspaces.as_mut().unwrap().input.touch = None;
+        self.sync_touches();
         self.suppress_shortcuts();
         self.invalidate_activation();
         self.trigger = None;

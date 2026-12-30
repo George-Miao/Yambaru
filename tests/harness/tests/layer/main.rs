@@ -737,6 +737,8 @@ fn above_layer_click_preserves_overview() {
 }
 
 fn overview(runtime: &Path, server: &Server) {
+    use yambaru_wayland::native::Touch;
+
     const BTN_RIGHT: u32 = 0x111;
     let (mut left, primary) = window(runtime, server, 0, GREEN);
     let mut panel = notice(server, primary);
@@ -773,12 +775,53 @@ fn overview(runtime: &Path, server: &Server) {
         assert_eq!(pixel(s, 1, 390, 360), GREEN);
     };
 
-    // Move the non-reserving action over the first card and wait for it
-    // to be painted. Motion and both button edges must name the same hit.
+    server.call(|s| s.set_touch_capability(true));
+    menu.listen_touch();
+    let touch = |phase| {
+        server.call(move |s| {
+            for report in [phase, Touch::Frame] {
+                s.workspace_touch(7, Some("Yambaru-1"), report);
+            }
+        });
+    };
+    let press = |time| Touch::Down {
+        slot: 0,
+        position: (260. / 640., 80. / 480.),
+        time,
+    };
+    touch(press(6));
+    // Move the non-reserving action over the first card before lift.
+    // Neither the held contact nor a fresh tap can select through it.
     menu.role.set_margin(0, 0, 0, 212);
     menu.show();
     server.call(|s| assert_eq!(pixel(s, 1, 390, 120), RED));
-    server.input(Motion(900., 80., 6));
+    touch(Touch::Up { slot: 0, time: 7 });
+    touch(press(8));
+    touch(Touch::Up { slot: 0, time: 9 });
+    server.refresh(|s| s.input(Motion(900., 80., 6)));
+    server.call(still_open);
+    // Keep the first finger still while its panel moves on top of it.
+    // Motion of the unobscured second finger alone would cross one step.
+    menu.role.set_margin(0, 0, 0, 64);
+    menu.show();
+    touch(press(10));
+    touch(Touch::Down {
+        slot: 1,
+        position: (360. / 640., 320. / 480.),
+        time: 11,
+    });
+    menu.role.set_margin(0, 0, 0, 212);
+    menu.show();
+    touch(Touch::Motion {
+        slot: 1,
+        position: (360. / 640., 200. / 480.),
+        time: 12,
+    });
+    touch(Touch::Up { slot: 1, time: 13 });
+    touch(Touch::Up { slot: 0, time: 14 });
+    server.refresh(|s| s.input(Motion(900., 80., 6)));
+    server.call(still_open);
+    assert!(menu.touches().is_empty());
     menu.sync();
     assert_eq!(menu.pointer(), Some((&menu.surface, 48., 80.)));
     // A button need not damage the scene. Reassert the same pointer

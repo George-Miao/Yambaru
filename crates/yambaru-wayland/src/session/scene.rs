@@ -74,24 +74,38 @@ impl Layer {
             && lab.family(&self.window) == Some(target.placement.window)
     }
 
-    // Passive drag layers have no controller. Apply the same fitted clip
-    // and input region without granting client input or issuing a serial.
-    pub(super) fn contains(&self, point: Point<f64, Logical>) -> bool {
-        let Some(projection) = self.projection else {
-            return false;
-        };
+    pub(super) fn hit_key(&self) -> impl PartialEq + '_ {
+        (
+            &self.surface,
+            self.bounds,
+            self.lifetime,
+            self.projection.map(|p| (p.target, p.fit, p.popup)),
+        )
+    }
+
+    // Overview rearrangement follows the sampled body. A client may choose
+    // a smaller input region, but that cannot expose another window's tile.
+    pub(super) fn body(&self, point: Point<f64, Logical>) -> Option<Point<f64, Logical>> {
+        let projection = self.projection?;
         if !projection.popup && !projection.fit.contains(point.x, point.y) {
-            return false;
+            return None;
         }
         let local = self.local(point);
-        local.x >= 0.
+        (local.x >= 0.
             && local.y >= 0.
             && local.x < f64::from(self.bounds.size.w)
-            && local.y < f64::from(self.bounds.size.h)
-            && self
-                .input
+            && local.y < f64::from(self.bounds.size.h))
+        .then_some(local)
+    }
+
+    // Passive drag layers still honor the input region, without granting
+    // client input or issuing a serial.
+    pub(super) fn contains(&self, point: Point<f64, Logical>) -> bool {
+        self.body(point).is_some_and(|local| {
+            self.input
                 .as_ref()
                 .is_none_or(|region| region.contains(local.to_i32_floor()))
+        })
     }
 
     pub fn local(&self, point: Point<f64, Logical>) -> Point<f64, Logical> {
@@ -142,16 +156,11 @@ impl Queued {
         if passive {
             return false;
         }
-        fn hit(layer: &Layer) -> impl PartialEq + '_ {
-            (
-                &layer.surface,
-                layer.bounds,
-                layer.lifetime,
-                layer.projection.map(|p| (p.target, p.fit, p.popup)),
-            )
-        }
         let shown = state.layers.iter().filter(|layer| layer.output == Some(id));
-        self.layers.iter().map(hit).ne(shown.map(hit))
+        self.layers
+            .iter()
+            .map(Layer::hit_key)
+            .ne(shown.map(Layer::hit_key))
     }
 
     pub fn discard(&mut self) {

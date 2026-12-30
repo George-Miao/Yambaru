@@ -58,6 +58,9 @@ pub(in crate::session) struct Contacts {
     // Focus is chosen once per physical sequence, even if the first app
     // has not requested wl_touch or its last binding disappears.
     held: Vec<(u64, u32)>,
+    // A compositor contact cannot turn into a client down, or vice versa,
+    // until all contacts have lifted. Dismissal drains the old sequence.
+    intercepted: bool,
     streams: Vec<Stream>,
     candidates: Vec<ObjectId>,
 }
@@ -67,6 +70,7 @@ impl Contacts {
         Self {
             handle,
             held: Vec::new(),
+            intercepted: false,
             streams: Vec::new(),
             candidates: Vec::new(),
         }
@@ -78,6 +82,11 @@ impl Contacts {
 
     pub(super) fn clear(&mut self, trigger: &mut Option<Trigger>) {
         self.held.clear();
+        self.interrupt(trigger);
+    }
+
+    pub(super) fn interrupt(&mut self, trigger: &mut Option<Trigger>) {
+        self.intercepted = true;
         self.retire(trigger, |_| true);
     }
 
@@ -200,23 +209,47 @@ impl Contacts {
         output: Option<&str>,
         phase: Touch,
     ) {
+        let clients = state.accepts_touch();
+        if clients {
+            self.reconcile(state);
+        } else {
+            self.interrupt(&mut state.trigger);
+        }
+        if let Touch::Up { slot, .. } = phase {
+            self.held.retain(|&id| id != (device, slot));
+        }
         match phase {
+            Touch::Cancel => {
+                self.device_lost(&mut state.trigger, device);
+                state.cancel_overview_touch(Some(device));
+            }
             Touch::Down {
                 slot,
                 position,
                 time,
             } => {
-                let Some(head) = state.touch_head(output) else {
-                    return;
-                };
-                let Some(location) = point(&head.output, position) else {
-                    return;
-                };
-                let head = head.id;
                 let first = self.held.is_empty();
-                self.held.push((device, slot));
+                if first {
+                    self.intercepted = !clients;
+                }
+                let start = state
+                    .touch_head(output)
+                    .and_then(|head| Some((head.id, point(&head.output, position)?)));
+                // Even an unmapped finger must drain before a dismissed
+                // gesture can admit a new client sequence.
+                if self.intercepted || start.is_some() {
+                    self.held.push((device, slot));
+                }
+                let Some((head, location)) = start else {
+                    state.cancel_overview_touch(None);
+                    return;
+                };
                 state.suppress_shortcuts();
                 state.trigger = None;
+                if self.intercepted {
+                    state.overview_down(device, slot, head, location, first);
+                    return;
+                }
                 let Some(target) = state.touch_target(location, first) else {
                     return;
                 };
@@ -232,6 +265,7 @@ impl Contacts {
                     self.down(state, finger, local, time);
                 }
             }
+            _ if self.intercepted => state.overview_touch(device, phase),
             Touch::Motion {
                 slot,
                 position,
@@ -256,7 +290,6 @@ impl Contacts {
                 }
             }
             Touch::Up { slot, time } => {
-                self.held.retain(|&id| id != (device, slot));
                 let serial = SERIAL_COUNTER.next_serial();
                 for stream in &mut self.streams {
                     let Some(index) = stream.fingers.iter().position(|f| f.matches(device, slot))
@@ -269,7 +302,6 @@ impl Contacts {
                 }
             }
             Touch::Frame => self.frame(device),
-            Touch::Cancel => self.device_lost(&mut state.trigger, device),
         }
     }
 }

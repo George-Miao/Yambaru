@@ -1289,6 +1289,12 @@ attention status. Only the controlling view of a window accepts input.
   the cards are too small to label, use the arrows and **Enter** instead.
   `yam snapshot` reports `workspace.overview_number` only when numbers
   are visible. It identifies the highlighted card on that output.
+- On a [touchscreen](#touchscreen-mapping), tap a card to open it. Slide
+  two fingers up to browse later workspaces or down to go back. Lifting
+  your fingers after browsing does not select a workspace. To rearrange
+  tiles, drag one window onto the edge of another in the same card. The
+  overview stays open. Use **Super + primary drag** on the desktop to move
+  a window to a different workspace.
 - Swipe with four fingers along the strip to pan, or across it to switch
   workspaces. In scrolling columns, swipe up for the next workspace. In a
   vertical strip, swipe left instead. Release to commit the preview.
@@ -1706,7 +1712,7 @@ libinput's output assignment. A missing or ambiguous destination receives
 no new contacts. A mapping change applies to new touches, not a finger
 already down. Coordinates follow the panel's rotation and fractional scale.
 
-The first contact focuses the touched window. Touching a non-controlling
+On the desktop, the first contact focuses the touched window. Touching a non-controlling
 copy gives it control without passing that tap to the app. Each contact
 stays on its original surface, even across a window edge. Removing the
 device or output, losing the target or locking cancels the affected touch

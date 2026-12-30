@@ -19,6 +19,7 @@ pub(super) struct Events {
     pub(super) frame: bool,
     pub(super) locked: bool,
     pub(super) press: Option<u32>,
+    input_bound: bool,
     pub(super) touches: Vec<wl_touch::Event>,
     pub(super) popup_geometry: bool,
     pub(super) popup_configured: bool,
@@ -190,7 +191,7 @@ impl Dispatch<wl_buffer::WlBuffer, ()> for Events {
 
 impl Dispatch<wl_seat::WlSeat, ()> for Events {
     fn event(
-        _: &mut Self,
+        events: &mut Self,
         seat: &wl_seat::WlSeat,
         event: wl_seat::Event,
         _: &(),
@@ -202,8 +203,12 @@ impl Dispatch<wl_seat::WlSeat, ()> for Events {
         } = event
         {
             assert!(caps.contains(wl_seat::Capability::Pointer | wl_seat::Capability::Keyboard));
-            seat.get_pointer(qh, ());
-            seat.get_keyboard(qh, ());
+            // Touch hotplug repeats the full set of capabilities.
+            if !events.input_bound {
+                seat.get_pointer(qh, ());
+                seat.get_keyboard(qh, ());
+                events.input_bound = true;
+            }
         }
     }
 }
