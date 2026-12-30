@@ -1,0 +1,16 @@
+--- a/src/data_device_manager/data_device.rs
++++ b/src/data_device_manager/data_device.rs
+@@ -135,9 +135,10 @@
+                 data.init_undetermined_offer(&id);
+             }
+             Event::Enter { serial, surface, x, y, id } => {
+-                // XXX the spec isn't clear here.
+-                if let Some(offer) = inner.drag_offer.take() {
+-                    offer.destroy();
++                // A new hover must not destroy a previously dropped offer.
++                // Its destination owns it until finish or cancellation.
++                if let Some(offer) = inner.drag_offer.take() {
++                    offer.data::<DataOfferData>().unwrap().leave();
+                 }
+ 
+                 if let Some(offer) = id {

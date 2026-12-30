@@ -4,7 +4,7 @@ Use the [delivery map](#delivery-map) to find a stage. Each checklist has expand
 
 See [AGENTS.md](../AGENTS.md) for ownership and review, and the README for the [target demo](../README.md#target-demo), [runtime contracts](../README.md#architecture) and [test fixtures](../README.md#test-pipeline).
 
-**Active: X11 file drops (S09.1).** Transfer URI lists between native Wayland and X11 applications. Check real copy negotiation, refusal, cancellation and cleanup in a disposable login. Physical qualification and Gate B remain open.
+**Active: X11 to Wayland file drops (S09.1).** Bind a real X11 drag to the press that started it. Check Copy, refusal, cancellation and cleanup against a native application. Physical qualification and Gate B remain open. In parallel, wire the trusted sharing chooser and private Wayland client checks for window grants (S09.2).
 
 ## Delivery map
 
@@ -546,13 +546,15 @@ The picker waits for its prompt to appear and keeps input away from apps until t
 
 </details>
 
-**S09.1** The [optional X11 bridge](../README.md#optional-x11-applications) starts on demand for ordinary desktop applications. `yambaru-x11-vm` exercises native and X11 applications at 150% in a disposable login. Before and after a bridge restart, two differently colored Tk menus changed the VKMS scanout over the same entry. Escape and keyboard selection each restored its original image and typing reached the entry. The guest pasted its selection into native foot, then pasted different text from that terminal back into the same X11 entry. Returning to foot restored its original keyboard focus. A locked login kept input out of a live X11 client. Drag and drop across the two protocols still needs work.
+**S09.1** The [optional X11 bridge](../README.md#optional-x11-applications) starts on demand for ordinary desktop applications. `yambaru-x11-vm` exercises native and X11 applications at 150% in a disposable login. Before and after a bridge restart, two differently colored Tk menus changed the VKMS scanout over the same entry. Escape and keyboard selection each restored its original image and typing reached the entry. The guest pasted its selection into native foot, then pasted different text from that terminal back into the same X11 entry. Returning to foot restored its original keyboard focus. A locked login kept input out of a live X11 client.
 
 **S09.1** The packaged bridge matches a committed Wayland surface and X11 window in either order, including before map. Its 21 in-process protocol checks cover delayed and repeated configuration, first buffers, callbacks, input regions, scale, keyboard leave on remap and teardown. The sync checks use protocol requests and test descriptors, not a physical GPU fence. The installed login passed with this bridge.
 
 **S09.1** `yambaru-x11-mixed-vm` passed on Linux 7.3.9 with two VKMS outputs at 1280x720, 60 Hz, SDR/XR24. The same fullscreen Tk window, workspace and bridge survived unplug at 125%, selection on the 100% display and return to the original connector at 125%. Each step checked new image colors at the edges and inside, actual click coordinates and text entry. This does not give X11 applications independent per-monitor font DPI.
 
 **S09.1** [Capture privacy](../README.md#output-color-and-protected-windows) uses the X11 class when both parts of `WM_CLASS` are present. The installed guest saw the original window with a case-shifted rule. Reloading the exact class masked the window before any new edits and after a local paste. A different class stayed visible after the bridge restarted.
+
+**S09.1** `yambaru-x11-drag-vm` copies a URI list from a real GTK Wayland client into a GTK X11 client. The target checks the Copy action and exact bytes. Rejecting the drop or leaving the window reads no data. While a transfer is paused, a second drag cannot replace it. Closing the X server or hiding the destination cancels the source even if its helper remains alive. A new X server can copy again. Only `text/uri-list` up to 64 KiB is supported, not Move or arbitrary formats. The reverse direction remains open.
 
 **S09.2** [Monitor sharing](../README.md#optional-monitor-sharing) requires approval for each new stream. `cargo xtask cast` checks client isolation and protected content. `yambaru-cast-vm` exercises cancellation, approval, PipeWire video, pause and resume on the same connection, disconnect, manual stop and locking in a disposable login.
 

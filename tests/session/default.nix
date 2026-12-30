@@ -884,6 +884,18 @@ let
       exec ${python}/bin/python "$@"
     '';
 
+  dropClient =
+    pkgs.runCommandCC "yambaru-drop"
+      {
+        nativeBuildInputs = [ pkgs.pkg-config ];
+        buildInputs = [ pkgs.gtk3 ];
+      }
+      ''
+        mkdir -p "$out/bin"
+        $CC -std=c11 -Wall -Wextra -Werror ${./drag.c} \
+          $(pkg-config --cflags --libs gtk+-3.0) -o "$out/bin/yambaru-drop"
+      '';
+
   listener =
     pkgs.runCommandCC "yambaru-listen"
       {
@@ -1937,6 +1949,20 @@ in
         environment.etc."session-test/x11-mixed-guest".source = ./x11_mixed.py;
         environment.etc."session-test/x11-scale.tcl".source = ./x11_scale.tcl;
         environment.systemPackages = [ pkgs.tk ];
+        virtualisation = offline;
+      };
+
+  yambaru-x11-drag-vm =
+    sessionVm
+      {
+        sessionName = "yambaru-x11-drag-vm";
+        sessionTest = ./x11_drag.py;
+        sessionLog = false;
+      }
+      {
+        boot.kernelParams = [ "yambaru.x11-drag-test=1" ];
+        environment.etc."session-test/x11-drag-guest".source = ./x11_drag.py;
+        environment.systemPackages = [ dropClient ];
         virtualisation = offline;
       };
 

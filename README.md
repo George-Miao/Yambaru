@@ -801,6 +801,11 @@ apps can still use a single DPI for text: the bridge advertises the lowest
 detected scale to those apps. On a higher-density monitor their text may
 look smaller than in a native Wayland app.
 
+You can drag a file from a native Wayland app to an X11 drop target that
+accepts Copy. The packaged bridge passes one `text/uri-list` of up to
+64 KiB, not file contents. Releasing outside the target cancels the drag.
+Move, other formats and drops from X11 to Wayland are not supported.
+
 The bridge starts on demand while the desktop is active and unlocked.
 If it exits, new connections can restart it, but existing X11 apps may
 need relaunching. For source builds, set `YAMBARU_XWAYLAND_SATELLITE`
@@ -1199,6 +1204,7 @@ nix build -L .#checks.x86_64-linux.yambaru-shell-vm
 nix build -L .#checks.x86_64-linux.yambaru-accessibility-vm
 nix build -L .#checks.x86_64-linux.yambaru-x11-vm
 nix build -L .#checks.x86_64-linux.yambaru-x11-mixed-vm
+nix build -L .#checks.x86_64-linux.yambaru-x11-drag-vm
 nix build -L .#checks.x86_64-linux.yambaru-cast-vm
 nix build -L .#checks.x86_64-linux.yambaru-navigation-vm
 nix build -L .#checks.x86_64-linux.yambaru-devices-vm
@@ -1225,7 +1231,9 @@ AT-SPI bus without requiring audio or a physical display. Use
 `yambaru-x11-vm` for rootless X11 applications alongside native Wayland
 clients. `yambaru-x11-mixed-vm` follows one X11 window from a 125% display
 to a 100% display and back across unplug and reconnect. It checks output
-pixels, click coordinates and typing. Use `cast` for headless capture
+pixels, click coordinates and typing. `yambaru-x11-drag-vm` uses real GTK
+applications to check file drops, cancellation and X server restart.
+Use `cast` for headless capture
 permissions and `yambaru-cast-vm`
 for portal approval, PipeWire delivery and revocation. VM checks need KVM.
 The navigation guest exercises four-finger switching

@@ -1,0 +1,419 @@
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -212,7 +212,25 @@
+         info!("Connected to Xwayland on {display}");
+         data.xwayland_ready(display, xwl_pid);
+     }
+-    let mut server_state = xstate.server_state_setup(server_state);
++    // Keep the client queue alive until accepted transfers are retired,
++    // including if the X server disconnects in the middle of dispatch.
++    struct Bridge {
++        server_state: RealServerState,
++        xstate: XState,
++    }
++    impl Drop for Bridge {
++        fn drop(&mut self) {
++            self.xstate.abandon_drop(&mut self.server_state);
++        }
++    }
++    let mut bridge = Bridge {
++        server_state: xstate.server_state_setup(server_state),
++        xstate,
++    };
++    let Bridge {
++        server_state,
++        xstate,
++    } = &mut bridge;
+ 
+     #[cfg(feature = "systemd")]
+     {
+@@ -226,9 +244,12 @@
+     info!("Systemd support disabled.");
+ 
+     loop {
+-        xstate.handle_events(&mut server_state);
+-
+-        display.dispatch_clients(&mut *server_state).unwrap();
++        if let Err(error) = xstate.handle_events(server_state) {
++            error!("X11 event dispatch failed: {error}");
++            break;
++        }
++
++        display.dispatch_clients(&mut **server_state).unwrap();
+         server_state.run();
+         display.flush_clients().unwrap();
+ 
+@@ -244,17 +265,33 @@
+             xstate.update_global_scale(scale);
+         }
+ 
+-        match poll(&mut fds, None) {
+-            Ok(_) => {
+-                if !fds[3].revents().is_empty() {
+-                    let status = xwayland_exit_code(&mut quit_rx);
+-                    if status != ExitStatus::default() {
+-                        error!("Xwayland exited early with {status}");
+-                    }
+-                    return None;
++        if server_state.pending_drop() || !xstate.drop_target_live(server_state) {
++            continue;
++        }
++        // The startup pipe is no longer needed. Borrow the drop pipe only
++        // for this poll so the next dispatch can retire it without dup().
++        let (pipe, timeout) = xstate.drop_wait();
++        let wait = |fds: &mut [PollFd<'_>]| {
++            poll(fds, timeout.as_ref()).map(|_| !fds[3].revents().is_empty())
++        };
++        let result = if let Some(fd) = pipe {
++            let mut transfer = fds.clone();
++            transfer[4] = PollFd::from_borrowed_fd(fd, PollFlags::IN);
++            wait(&mut transfer)
++        } else {
++            wait(&mut fds[..4])
++        };
++        match result {
++            Ok(false) => {}
++            Ok(true) => {
++                let status = xwayland_exit_code(&mut quit_rx);
++                if status != ExitStatus::default() {
++                    error!("Xwayland exited early with {status}");
+                 }
++                break;
+             }
+             Err(other) => panic!("Poll failed: {other:?}"),
+         }
+     }
+-}
++    None
++}
+--- a/src/server/clientside.rs
++++ b/src/server/clientside.rs
+@@ -1,4 +1,5 @@
+ use super::decoration::DecorationMarker;
++use crate::xstate::xdnd::Message;
+ 
+ use super::{GlobalName, ObjectEvent};
+ use hecs::{Entity, World};
+@@ -118,6 +119,7 @@
+     pub removed_globals: Vec<GlobalName>,
+     events: Vec<(Entity, ObjectEvent)>,
+     queued_events: Vec<mpsc::Receiver<(Entity, ObjectEvent)>>,
++    pub drops: std::collections::VecDeque<Message>,
+     pub clipboard: SelectionEvents<SelectionOffer>,
+     pub primary: SelectionEvents<PrimarySelectionOffer>,
+     pub pending_activations: Vec<(xcb::x::Window, String)>,
+@@ -132,6 +134,7 @@
+             removed_globals: Vec::new(),
+             events: Vec::new(),
+             queued_events: Vec::new(),
++            drops: Default::default(),
+             clipboard: Default::default(),
+             primary: Default::default(),
+             pending_activations: Vec::new(),
+@@ -452,18 +455,28 @@
+         &mut self,
+         _: &wayland_client::Connection,
+         _: &wayland_client::QueueHandle<Self>,
+-        _: &wayland_client::protocol::wl_data_device::WlDataDevice,
+-    ) {
++        device: &wayland_client::protocol::wl_data_device::WlDataDevice,
++    ) {
++        if let Some(offer) = device.data::<DataDeviceData>().unwrap().drag_offer() {
++            self.drops.push_back(Message::Drop(offer));
++        }
+     }
+ 
+     fn motion(
+         &mut self,
+         _: &wayland_client::Connection,
+         _: &wayland_client::QueueHandle<Self>,
+-        _: &wayland_client::protocol::wl_data_device::WlDataDevice,
++        device: &wayland_client::protocol::wl_data_device::WlDataDevice,
+         _: f64,
+         _: f64,
+     ) {
++        if let Some(offer) = device.data::<DataDeviceData>().unwrap().drag_offer() {
++            if let Some(Message::Motion(last)) = self.drops.back_mut() {
++                *last = offer;
++            } else {
++                self.drops.push_back(Message::Motion(offer));
++            }
++        }
+     }
+ 
+     fn leave(
+@@ -472,17 +485,21 @@
+         _: &wayland_client::QueueHandle<Self>,
+         _: &wayland_client::protocol::wl_data_device::WlDataDevice,
+     ) {
++        self.drops.push_back(Message::Leave);
+     }
+ 
+     fn enter(
+         &mut self,
+         _: &wayland_client::Connection,
+         _: &wayland_client::QueueHandle<Self>,
+-        _: &wayland_client::protocol::wl_data_device::WlDataDevice,
++        device: &wayland_client::protocol::wl_data_device::WlDataDevice,
+         _: f64,
+         _: f64,
+         _: &wayland_client::protocol::wl_surface::WlSurface,
+     ) {
++        if let Some(offer) = device.data::<DataDeviceData>().unwrap().drag_offer() {
++            self.drops.push_back(Message::Enter(offer));
++        }
+     }
+ }
+ 
+--- a/src/xstate/mod.rs
++++ b/src/xstate/mod.rs
+@@ -1,6 +1,7 @@
+ mod settings;
+ use settings::Settings;
+ mod selection;
++pub(crate) mod xdnd;
+ use selection::{Selection, SelectionState};
+ #[cfg(test)]
+ mod tests;
+@@ -109,6 +110,7 @@
+     root: x::Window,
+     wm_window: x::Window,
+     selection_state: SelectionState,
++    incoming: Option<xdnd::Incoming>,
+     settings: Settings,
+     max_req_bytes: usize,
+ }
+@@ -229,6 +231,7 @@
+             atoms,
+             window_atoms,
+             selection_state,
++            incoming: None,
+             settings,
+             max_req_bytes,
+         };
+@@ -334,18 +337,21 @@
+             .unwrap();
+     }
+ 
+-    pub fn handle_events(&mut self, server_state: &mut super::RealServerState) {
++    pub fn handle_events(&mut self, server_state: &mut super::RealServerState) -> xcb::Result<()> {
+         macro_rules! unwrap_or_skip_bad_window_cont {
+             ($err:expr) => {
+                 unwrap_or_skip_bad_window!($err, continue)
+             };
+         }
+ 
++        self.pump_drops(server_state);
+         let mut ignored_windows = Vec::new();
+-        while let Some(event) = self.connection.poll_for_event().unwrap() {
++        while let Some(event) = self.next_event(server_state)? {
+             trace!("x11 event: {event:?}");
+ 
+-            if self.handle_selection_event(&event, server_state) {
++            if self.drop_event(&event, server_state)
++                || self.handle_selection_event(&event, server_state)
++            {
+                 continue;
+             }
+ 
+@@ -431,18 +437,15 @@
+                 xcb::Event::X(x::Event::UnmapNotify(e)) => {
+                     trace!("unmap event: {:?}", e.event());
+                     server_state.unmap_window(e.window());
+-                    let active_win = self
+-                        .connection
+-                        .wait_for_reply(self.get_property_cookie(
+-                            self.root,
+-                            self.atoms.active_win,
+-                            x::ATOM_WINDOW,
+-                            1,
+-                        ))
+-                        .unwrap();
++                    let active_win = self.connection.wait_for_reply(self.get_property_cookie(
++                        self.root,
++                        self.atoms.active_win,
++                        x::ATOM_WINDOW,
++                        1,
++                    ))?;
+ 
+                     let active_win: &[x::Window] = active_win.value();
+-                    if active_win[0] == e.window() {
++                    if active_win.first() == Some(&e.window()) {
+                         let restore_to = server_state.focus_restore_target();
+                         server_state.connection.focus_window(restore_to, None);
+                     }
+@@ -518,6 +521,7 @@
+ 
+             server_state.run();
+         }
++        Ok(())
+     }
+ 
+     fn handle_client_message(
+@@ -923,6 +927,16 @@
+         primary => b"PRIMARY" only_if_exists = false,
+         primary_targets => b"_primary_targets" only_if_exists = false,
+         moveresize => b"_NET_WM_MOVERESIZE" only_if_exists = false,
++        dnd_aware => b"XdndAware" only_if_exists = false,
++        dnd_enter => b"XdndEnter" only_if_exists = false,
++        dnd_position => b"XdndPosition" only_if_exists = false,
++        dnd_leave => b"XdndLeave" only_if_exists = false,
++        dnd_status => b"XdndStatus" only_if_exists = false,
++        dnd_selection => b"XdndSelection" only_if_exists = false,
++        dnd_drop => b"XdndDrop" only_if_exists = false,
++        dnd_finished => b"XdndFinished" only_if_exists = false,
++        dnd_copy => b"XdndActionCopy" only_if_exists = false,
++        dnd_uri => b"text/uri-list" only_if_exists = false,
+     }
+ }
+ 
+--- a/src/server/mod.rs
++++ b/src/server/mod.rs
+@@ -1402,6 +1402,95 @@
+         }
+     }
+ 
++    fn wait_drop(&self, end: std::time::Instant, flags: PollFlags) -> bool {
++        let Some(left) = end.checked_duration_since(std::time::Instant::now()) else {
++            return false;
++        };
++        let timeout = Timespec {
++            tv_sec: 0,
++            tv_nsec: left.subsec_nanos().into(),
++        };
++        let mut fds = [PollFd::new(&self.queue, flags)];
++        matches!(poll(&mut fds, Some(&timeout)), Ok(1)) && fds[0].revents().intersects(flags)
++    }
++
++    pub(crate) fn flush_drop(&self, end: std::time::Instant) -> bool {
++        loop {
++            match self.queue.flush() {
++                Err(wayland_client::backend::WaylandError::Io(err))
++                    if err.kind() == std::io::ErrorKind::WouldBlock =>
++                {
++                    if !self.wait_drop(end, PollFlags::OUT) {
++                        return false;
++                    }
++                }
++                other => return other.is_ok(),
++            }
++        }
++    }
++
++    // A successful flush alone is not a receipt. If the client hangs up
++    // first, the compositor may retire its objects without dispatching
++    // offer.destroy. Only dispatch the sync callback, never more X11 work.
++    pub(crate) fn confirm_drop(&self, end: std::time::Instant) {
++        struct Receipt(bool);
++        type Callback = client::wl_callback::WlCallback;
++        impl wayland_client::Dispatch<Callback, ()> for Receipt {
++            fn event(
++                receipt: &mut Self,
++                _: &Callback,
++                _: client::wl_callback::Event,
++                _: &(),
++                _: &Connection,
++                _: &QueueHandle<Self>,
++            ) {
++                receipt.0 = true;
++            }
++        }
++        let Some(backend) = self.compositor.backend().upgrade() else {
++            return;
++        };
++        let connection = Connection::from_backend(backend);
++        let mut queue = connection.new_event_queue::<Receipt>();
++        connection.display().sync(&queue.handle(), ());
++        if !self.flush_drop(end) {
++            return;
++        }
++        let mut receipt = Receipt(false);
++        while !receipt.0 && std::time::Instant::now() < end {
++            if let Some(read) = queue.prepare_read()
++                && (!self.wait_drop(end, PollFlags::IN) || read.read().is_err())
++            {
++                return;
++            }
++            if queue.dispatch_pending(&mut receipt).is_err() {
++                return;
++            }
++        }
++    }
++
++    pub(crate) fn pending_drop(&self) -> bool {
++        !self.world.drops.is_empty()
++    }
++
++    pub(crate) fn next_drop(&mut self) -> Option<crate::xstate::xdnd::Message> {
++        self.world.drops.pop_front()
++    }
++
++    pub(crate) fn drop_target(
++        &self,
++        surface: &client::wl_surface::WlSurface,
++    ) -> Option<(x::Window, WindowDims, f64)> {
++        let entity = self.world.entity(*surface.data::<Entity>()?).ok()?;
++        if !surface.is_alive() || !entity.has::<SurfaceRole>() {
++            return None;
++        }
++        let window = *entity.get::<&x::Window>()?;
++        let data = entity.get::<&WindowData>()?;
++        let scale = entity.get::<&SurfaceScaleFactor>()?.0;
++        data.mapped.then_some((window, data.attrs.dims, scale))
++    }
++
+     pub fn new_global_scale(&mut self) -> Option<f64> {
+         self.new_scale.take()
+     }
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -32,7 +32,7 @@
+ 
+ [dependencies]
+ bitflags = "2.5.0"
+-rustix = { workspace = true, features = ["event", "time"] }
++rustix = { workspace = true, features = ["event", "fs", "time"] }
+ wayland-client.workspace = true
+ wayland-protocols = { workspace = true, features = ["client", "server", "staging", "unstable"] }
+ wayland-server.workspace = true
+--- a/src/xstate/settings.rs
++++ b/src/xstate/settings.rs
+@@ -5,20 +5,29 @@
+ 
+ impl XState {
+     pub(crate) fn set_xsettings_owner(&self) {
+-        self.connection
++        // A selection-owner death may be the X server itself closing all
++        // connections. Let the event loop see EOF and retire native offers.
++        if let Err(err) = self
++            .connection
+             .send_and_check_request(&x::SetSelectionOwner {
+                 owner: self.settings.window,
+                 selection: self.atoms.xsettings,
+                 time: x::CURRENT_TIME,
+             })
+-            .unwrap();
+-        let reply = self
+-            .connection
+-            .wait_for_reply(self.connection.send_request(&x::GetSelectionOwner {
+-                selection: self.atoms.xsettings,
+-            }))
+-            .unwrap();
+-
++        {
++            warn!("Could not acquire XSETTINGS: {err}");
++            return;
++        }
++        let request = self.connection.send_request(&x::GetSelectionOwner {
++            selection: self.atoms.xsettings,
++        });
++        let reply = match self.connection.wait_for_reply(request) {
++            Ok(reply) => reply,
++            Err(err) => {
++                warn!("Could not verify XSETTINGS ownership: {err}");
++                return;
++            }
++        };
+         if reply.owner() != self.settings.window {
+             warn!(
+                 "Could not get XSETTINGS selection (owned by {:?})",

@@ -10,6 +10,7 @@ let
       ./patches/xwayland-association.patch
       ./patches/xwayland-association-tests.patch
       ./patches/xwayland-association-sync-test.patch
+      ./patches/xwayland-drop.patch
     ];
     # Run the in-process Wayland fixtures only. The upstream integration
     # suite needs a display server; our installed guest supplies its own.
@@ -41,8 +42,22 @@ let
       "server::tests::last_activated_toplevel_is_focused"
       "server::tests::reconfigure_popup_after_map"
       "server::tests::pass_through_globals"
+      "xstate::xdnd::tests::position_scales_before_rounding_and_respects_the_root_offset"
+      "xstate::xdnd::tests::stale_acceptance_cannot_approve_the_last_motion"
+      "xstate::xdnd::body::tests::drains_partial_writes_without_publishing_them"
+      "xstate::xdnd::body::tests::waits_for_eof_at_exact_limit"
+      "xstate::xdnd::body::tests::rejects_empty_body"
+      "xstate::xdnd::body::tests::rejects_excess_before_eof"
+      "xstate::xdnd::body::tests::rejects_late_byte_at_hard_cap"
     ];
     postPatch = old.postPatch + ''
+      cp ${./xwayland/xdnd.rs} src/xstate/xdnd.rs
+      mkdir -p src/xstate/xdnd
+      cp ${./xwayland/xdnd/body.rs} src/xstate/xdnd/body.rs
+      # Only the destination can retire a dropped offer. SCTK 0.20.0
+      # otherwise destroys it on the next wl_data_device.enter.
+      patch -d "$cargoDepsCopy/source-registry-0/smithay-client-toolkit-0.20.0" \
+        -p1 < ${./patches/sctk-dropped-offer.patch}
       substituteInPlace src/main.rs \
         --replace-fail 'init_logger(!arg_data.listenfds.is_empty());' 'init_logger(false);'
     '';
