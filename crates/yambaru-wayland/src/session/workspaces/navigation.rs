@@ -54,7 +54,6 @@ impl State {
     // A hot-unplug is not a seat reset. Keep consumed edges, Smithay
     // modifiers and captures on other heads intact through their releases.
     pub(in crate::session) fn retire_workspace_input(&mut self, head: usize) {
-        self.cancel_dialog();
         let lab = self.workspaces.as_mut().expect("workspace output");
         lab.input.retire_touch(head);
         let output = lab.heads[&head].0;

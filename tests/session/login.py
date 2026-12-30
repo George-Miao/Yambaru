@@ -268,7 +268,8 @@ def rollback(mouse):
     assert scaled_state(31) == active
 
 
-def rule_profile(rate, effect, connector, *, scale=1, refresh=60000, rotation=0, mode="sdr", kelvin=6500):
+def rule_profile(rate, effect, connector, *, scale=1, refresh=60000, rotation=0,
+                 mode="sdr", kelvin=6500, vrr="off"):
     foot = ["foot", "--app-id=placed"]
     return f'''version = 1
 [outputs."{connector}"]
@@ -277,6 +278,7 @@ mode = "{mode}"
 scale = {scale}
 rotation = {rotation}
 temperature_kelvin = {kelvin}
+vrr = "{vrr}"
 [keyboard]
 repeat_rate_hz = {rate}
 {startup(foot)}
@@ -357,8 +359,12 @@ def placement(keyboard):
     # A valid local profile alone grants no IPC reload; HUP still works.
     request_reload("unavailable")
     connector, _ = initial["head"]
-    active = rule_profile(32, 'workspace = "new"', connector)
+    assert single_head(snapshot())["vrr"]["inactive_reason"] == "disabled"
+    active = rule_profile(32, 'workspace = "new"', connector, vrr="always")
     reload_rules(active, "accepted")
+    fixed = single_head(snapshot())["vrr"]
+    assert fixed["requested"] == "always" and fixed["inactive_reason"] == "unsupported"
+    assert not (fixed["capable"] or fixed["active"] or fixed["pending"])
     assert shown(first, 32, after_reload=True) == initial
     chord(keyboard, e.KEY_ENTER)
     second = shown(later, 32, initial)
@@ -374,7 +380,8 @@ def placement(keyboard):
     reload_rules(rule_profile(33, "floating = true", connector, refresh=59940) + protect, reason)
     assert shown(later, 32, after_reload=True) == second
     reload_rules(rejected + protect, reason)
-    assert single_head(snapshot())["temperature_kelvin"] == 6500
+    retained = single_head(snapshot())
+    assert retained["temperature_kelvin"] == 6500 and retained["vrr"] == fixed
     assert shown(later, 32, after_reload=True) == second
     chord(keyboard, e.KEY_ENTER)
     third = shown(later, 32, second)
@@ -422,7 +429,8 @@ def portrait(keyboard, mouse):
     connector = single_head(current)["connector"]
     focus = current["seat"]["focus"]
     active = rule_profile(31, f'output = "{connector}"', connector, scale=1.5, rotation=90)
-    cool = rule_profile(31, f'output = "{connector}"', connector, scale=1.5, rotation=90, kelvin=10000)
+    cool = rule_profile(31, f'output = "{connector}"', connector, scale=1.5, rotation=90,
+                        kelvin=10000, vrr="fullscreen")
     reload_rules(cool, "accepted")
     assert single_head(snapshot())["temperature_kelvin"] == 10000
     other = rule_profile(32, 'workspace = "new"', connector, scale=1.5, rotation=270)
@@ -433,9 +441,12 @@ def portrait(keyboard, mouse):
     desktop(None, focused=True)
     head = single_head(snapshot())
     assert head["temperature_kelvin"] == 10000
+    assert head["vrr"]["requested"] == "fullscreen" and head["vrr"]["inactive_reason"] == "unsupported"
     assert head["generation"] != single_head(current)["generation"]
     reload_rules(active, "accepted")
-    assert single_head(snapshot())["temperature_kelvin"] == 6500
+    restored = single_head(snapshot())
+    assert restored["temperature_kelvin"] == 6500 and restored["vrr"]["inactive_reason"] == "disabled"
+    print("session: unsupported adaptive refresh retained fixed scanout on reload and VT return")
     before = seat()
     assert before["focus"] == focus
     for axis in (e.REL_X, e.REL_Y):

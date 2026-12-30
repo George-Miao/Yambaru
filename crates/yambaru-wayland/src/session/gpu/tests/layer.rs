@@ -353,6 +353,7 @@ fn entirely_clipped_fullscreen_tree_leaves_the_panel_visible_on_pixman() {
     white.write_all(&[255; 16384]).unwrap();
     let _pin = attach(&mut session, &white);
     session.present_workspaces().unwrap();
+    let pinned = session.state.focused_target().unwrap().placement;
     for (i, key) in [125, 20, 20, 125].into_iter().enumerate() {
         session.input(TestInput::Key(key, i < 2, 10 + i as u32));
     }
@@ -373,12 +374,37 @@ fn entirely_clipped_fullscreen_tree_leaves_the_panel_visible_on_pixman() {
     session.present_workspaces().unwrap();
     assert_eq!(session.workspace_pixel(0, 96, 15), Some([173; 3]));
     assert_eq!(session.workspace_pixel(0, 320, 240), Some([255; 3]));
+    assert!(session.state.fullscreen_presented(0));
+    // The small pin leaves the root visible. Filling the output does not,
+    // even though this is still the same fullscreen placement and owner.
+    for (origin, size, visible) in [((0, 0), (640, 480), false), ((288, 208), (64, 64), true)] {
+        session
+            .workspace_float(
+                pinned,
+                Some(Rect {
+                    origin: Point {
+                        x: origin.0,
+                        y: origin.1,
+                    },
+                    size: Size::new(size.0, size.1).unwrap(),
+                }),
+            )
+            .unwrap();
+        session.state.update_workspaces().unwrap();
+        session.present_workspaces().unwrap();
+        assert_eq!(
+            session.workspace_pixel(0, 96, 15),
+            Some(if visible { [173; 3] } else { [255; 3] })
+        );
+        assert_eq!(session.state.fullscreen_presented(0), visible);
+    }
     app.crop_tree(&queue.handle(), &root, &file, 96);
     conn.flush().unwrap();
     session.dispatch().unwrap();
     session.present_workspaces().unwrap();
     assert_eq!(session.workspace_pixel(0, 96, 15), Some([255, 0, 0]));
     assert_eq!(session.workspace_pixel(0, 320, 240), Some([255; 3]));
+    assert!(!session.state.fullscreen_presented(0));
 
     let notice = shell.panel(Layer::Overlay, [640, 480]);
     shell.sync(&mut session);
@@ -386,6 +412,103 @@ fn entirely_clipped_fullscreen_tree_leaves_the_panel_visible_on_pixman() {
     shell.sync(&mut session);
     session.present_workspaces().unwrap();
     assert_eq!(session.workspace_pixel(0, 320, 240), Some([0, 255, 0]));
+}
+
+#[test]
+#[ignore = "requires isolated Lavapipe"]
+fn a_departed_pin_cannot_reveal_fullscreen_before_the_replacement_flips() {
+    workspace::render_desktop(async |session| {
+        session.install_keyboard(Profile::desktop().prepare().unwrap());
+        session.input(TestInput::Motion(580., 410., 1));
+        let mut white = tempfile::tempfile().unwrap();
+        white.write_all(&[255; 16384]).unwrap();
+        let (pin, _, _, surface) = attach(session, &white);
+        workspace::settle(session).await;
+        let placement = session.state.focused_target().unwrap().placement;
+        for (i, key) in [125, 20, 20, 125].into_iter().enumerate() {
+            session.input(TestInput::Key(key, i < 2, 10 + i as u32));
+        }
+        session
+            .workspace_float(
+                placement,
+                Some(Rect {
+                    origin: Point { x: 0, y: 0 },
+                    size: Size::new(640, 480).unwrap(),
+                }),
+            )
+            .unwrap();
+        workspace::settle(session).await;
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(&[173; 16384]).unwrap();
+        let (conn, _, app, _root) = attach(session, &file);
+        workspace::settle(session).await;
+        app.toplevel.as_ref().unwrap().set_fullscreen(None);
+        conn.flush().unwrap();
+        let covered = wait(session, 0).await;
+        assert_primary(pixel(session, 0, 320, 240), [255; 4]);
+        assert!(session.flip(covered, Duration::from_millis(30), 1));
+        assert!(!session.state.fullscreen_presented(0));
+        surface.attach(None, 0, 0);
+        surface.commit();
+        pin.flush().unwrap();
+        session.server.dispatch(&mut session.state).unwrap();
+        assert!(!session.state.fullscreen_presented(0));
+        let revealed = wait(session, 0).await;
+        assert_primary(pixel(session, 0, 320, 240), [173, 173, 173, 255]);
+        assert!(!session.state.fullscreen_presented(0));
+        assert!(session.flip(revealed, Duration::from_millis(50), 2));
+        assert!(session.state.fullscreen_presented(0));
+    });
+}
+
+#[test]
+#[ignore = "requires isolated Lavapipe"]
+fn fullscreen_refresh_rechecks_occlusion_clipping_and_stale_overlays() {
+    workspace::render_desktop(async |session| {
+        session.input(TestInput::Motion(580., 410., 1));
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(&[173; 16384]).unwrap();
+        let (conn, queue, app, root) = attach(session, &file);
+        workspace::settle(session).await;
+        app.toplevel.as_ref().unwrap().set_fullscreen(None);
+        conn.flush().unwrap();
+        let full = wait(session, 0).await;
+        assert!(!session.state.fullscreen_presented(0));
+        assert!(session.flip(full, Duration::from_millis(20), 1));
+        assert!(session.state.fullscreen_presented(0));
+
+        let mut shell = Peer::new(session);
+        let panel = shell.panel(Layer::Overlay, [640, 480]);
+        shell.sync(session);
+        shell.map(&panel, GREEN, 1);
+        shell.conn.flush().unwrap();
+        let covered = wait(session, 0).await;
+        assert_primary(pixel(session, 0, 300, 200), GREEN);
+        assert!(!session.state.fullscreen_presented(0));
+        assert!(session.flip(covered, Duration::from_millis(40), 2));
+        assert!(!session.state.fullscreen_presented(0));
+        shell.map(&panel, BLUE, 2);
+        shell.conn.flush().unwrap();
+        let stale = wait(session, 0).await;
+        panel.role.destroy();
+        panel.surface.destroy();
+        shell.sync(session);
+        assert!(!session.flip(stale, Duration::from_millis(60), 3));
+        session.state.withdraw_scanout(0);
+        assert!(!session.state.fullscreen_presented(0));
+        assert!(session.workspace_status(0).is_none());
+        let clear = wait(session, 0).await;
+        assert!(!session.state.fullscreen_presented(0));
+        assert!(session.flip(clear, Duration::from_millis(80), 4));
+        assert!(session.state.fullscreen_presented(0));
+
+        app.crop_tree(&queue.handle(), &root, &file, 96);
+        conn.flush().unwrap();
+        let clipped = wait(session, 0).await;
+        assert!(!session.state.fullscreen_presented(0));
+        assert!(session.flip(clipped, Duration::from_millis(100), 5));
+        assert!(!session.state.fullscreen_presented(0));
+    });
 }
 
 #[test]

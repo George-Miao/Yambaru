@@ -345,6 +345,35 @@ fn child_drag_ends_when_the_null_buffer_becomes_current() {
 }
 
 #[test]
+fn plain_move_survives_a_peer_failure_but_drains_when_its_origin_is_withdrawn() {
+    fixture(|session, client| {
+        let _window = client.window(session);
+        let right = session.state.virtual_output(1, 800, 1.0, 800, 600).unwrap();
+        session.outputs.push(right);
+        session.input(Motion(10., 12., 1));
+        session.input(Key(125, true, 2));
+        session.input(Button(LEFT, true, 3));
+        assert_eq!(session.state.grab_owner(), Some(GrabOwner::Window));
+        session.state.withdraw_scanout(1);
+        assert_eq!(session.state.grab_owner(), Some(GrabOwner::Window));
+        session.input(Motion(850., 12., 4));
+        let window = session.state.space.elements().next().unwrap().clone();
+        let before = session.state.space.element_location(&window).unwrap();
+        assert!(before.x >= 800);
+        session.state.withdraw_scanout(0);
+        assert_eq!(session.state.grab_owner(), Some(GrabOwner::Draining));
+        session.input(Motion(900., 12., 5));
+        assert_eq!(session.state.space.element_location(&window), Some(before));
+        session.input(Button(LEFT, false, 6));
+        session.input(Key(125, false, 7));
+        client.sync(session);
+        assert!(!session.state.grabbed());
+        assert!(client.events.presses.is_empty());
+        assert_eq!(client.events.releases, 0);
+    });
+}
+
+#[test]
 fn mod_move_ends_on_the_initiating_release_and_drains_the_chord() {
     for release in [Button(LEFT, false, 6), CancelButton(LEFT, 6)] {
         fixture(|session, client| {

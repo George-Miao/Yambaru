@@ -58,6 +58,24 @@ fn loss_of_the_keyboard_keeps_search_private_until_the_dialog_is_replaced() {
 }
 
 #[test]
+fn withheld_help_keeps_search_private_until_a_new_frame_can_return_focus() {
+    let mut f = desktop_at(320, 180);
+    let s = &mut f.session;
+    open(s);
+    assert_eq!(s.workspace_status(HEAD).unwrap().mode, WorkspaceMode::Help);
+    let owner = s.state.keyboard.current_focus().unwrap();
+    s.state.withdraw_scanout(HEAD);
+    assert!(s.workspace_status(HEAD).is_none());
+    assert!(s.state.navigation_blocked());
+    typing(s, false);
+    s.state.update_workspaces().unwrap();
+    s.present_workspaces().unwrap();
+    assert!(!s.state.navigation_blocked());
+    assert_eq!(s.state.keyboard.current_focus(), Some(owner));
+    typing(s, true);
+}
+
+#[test]
 fn an_unreadable_help_panel_cannot_trap_the_keyboard() {
     let mut f = desktop();
     open(&mut f.session);

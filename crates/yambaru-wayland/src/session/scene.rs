@@ -139,7 +139,7 @@ pub(super) struct Queued {
     // Bound at composition, not submission or vblank. Black has a lock
     // receipt too, but never a drawn surface or a frame grant.
     pub lock: Option<lock::Frame>,
-    pub cast: Option<cast::Frame>,
+    pub cast: Option<cast::Indicator>,
 
     pub drawn: Option<WlSurface>,
     pub(super) withdrawn: bool,
@@ -391,6 +391,45 @@ pub(super) fn popup_trees(
 }
 
 impl State {
+    // Use the front-to-back receipt, not keyboard focus, input regions or
+    // speculative geometry. Count a covered area conservatively even when a
+    // foreground window may be translucent. Popups have their own clip.
+    pub(super) fn exposed(&self, layer: &Layer, above: &[Layer]) -> bool {
+        let Some(head) = self.heads.iter().find(|head| Some(head.id) == layer.output) else {
+            return false;
+        };
+        let Some(mode) = super::render::upright_mode(&head.output) else {
+            return false;
+        };
+        let screen = Rectangle::from_size(mode.size);
+        let origin = head.output.current_location().to_f64();
+        let scale = head.output.current_scale().fractional_scale();
+        let grouped = self.scene_profile().is_some();
+        let pixels = |item: &Layer| {
+            let projection = item.projection?;
+            let raster = if grouped {
+                projection.grouped(item.bounds, origin, scale, screen, None)
+            } else {
+                projection.raster(item.bounds, origin, scale, screen, None)
+            };
+            raster.map(|raster| raster.visible)
+        };
+        let Some(area) = pixels(layer) else {
+            return false;
+        };
+        let mut cover = above
+            .iter()
+            .filter(|other| other.output == layer.output)
+            .filter_map(pixels)
+            .filter(|rect| area.overlaps(*rect))
+            .peekable();
+        match cover.peek() {
+            None => true,
+            Some(rect) if rect.contains_rect(area) => false,
+            Some(_) => !area.subtract_rects(cover).is_empty(),
+        }
+    }
+
     pub(super) fn has_callbacks(&self) -> bool {
         let pending = |data: &SurfaceData| {
             !data
@@ -558,7 +597,7 @@ impl State {
         let queued = &self.heads[index].queued;
         if self.workspaces.is_some()
             && (queued.lock != Some(self.lock_frame(id))
-                || queued.cast != self.cast_frame(id)
+                || !self.cast_allows_flip(id, queued.cast)
                 || !queued.shell_current(self))
         {
             self.invalidate_navigation(id);
@@ -580,7 +619,7 @@ impl State {
         if let Some(frame) = frame {
             self.lock_presented(frame, drawn.as_ref());
         }
-        if let Some(frame) = cast {
+        if let Some(cast::Indicator::Active(frame)) = cast {
             self.cast_presented(frame);
         }
         // A local still, unlike a portal stream, has no sharing indicator.

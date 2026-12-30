@@ -224,6 +224,7 @@ impl State {
         {
             return;
         }
+        self.cancel_dialog();
         self.retire_workspace_input(id);
         self.retire_workspace_focus(id);
     }
@@ -331,7 +332,7 @@ impl State {
             self.draw_workspace(id, renderer, output, image, &mut queued)?;
             if let Some(frame) = self.cast_frame(id) {
                 cast::paint::mark(image)?;
-                queued.cast = Some(frame);
+                queued.cast = Some(cast::Indicator::Active(frame));
             }
         } else {
             self.stage(

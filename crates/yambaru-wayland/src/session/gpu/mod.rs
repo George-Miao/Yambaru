@@ -56,6 +56,7 @@ struct Head {
     retry: Option<Instant>,
     cover: Option<lock::Frame>,
     image: Option<plan::Image>,
+    scanout_requested: bool,
     workspace: Option<Box<plan::Workspace>>,
     destination: Destination,
     stopped: bool,
@@ -194,6 +195,7 @@ impl Pipeline {
             retry: None,
             cover: None,
             image: None,
+            scanout_requested: false,
             workspace: None,
             destination: Destination::SDR,
             stopped: false,
@@ -203,6 +205,18 @@ impl Pipeline {
             trace: trace::Trace::default(),
         });
         Ok(())
+    }
+
+    // A CRTC property change must ride a real submission even without
+    // surface damage. Keep pending across dropped frames, not after a flip.
+    pub(super) fn request_scanout(&mut self, state: &mut State, id: usize) {
+        let head = self
+            .heads
+            .iter_mut()
+            .find(|head| head.id == id)
+            .expect("mapped output");
+        head.scanout_requested = true;
+        state.dirty = true;
     }
 
     pub(super) fn set_temperature(&mut self, state: &mut State, id: usize, next: Temperature) {
@@ -381,7 +395,10 @@ impl Pipeline {
             let queued = head.receipt(state);
             if let Some(target) = queued.rendering
                 && (queued.lock != Some(state.lock_frame(head.id))
-                    || queued.cast != state.cast_frame(head.id)
+                    || queued.cast
+                        != state
+                            .cast_frame(head.id)
+                            .map(super::cast::Indicator::Active)
                     || !queued.shell_current(state)
                     || queued.revoked().is_some())
             {
@@ -435,7 +452,7 @@ impl Pipeline {
             let result = head.queue.dispatch(Instant::now(), |frame| {
                 use super::native::Submission;
                 match native.as_deref_mut() {
-                    Some(native) => match native.present(frame)? {
+                    Some(native) => match native.present(state, frame)? {
                         Submission::Accepted => Ok(true),
                         Submission::Busy => Ok(false),
                         Submission::Repaint(next) => {
@@ -461,6 +478,7 @@ impl Pipeline {
             }
             let accepted = result.inspect_err(|_| head.withdraw(state))?;
             if let Some(target) = accepted {
+                head.scanout_requested = false;
                 let queued = &mut state.head(head.id).queued;
                 queued.rendering = None;
                 queued.key = Some((target.generation, target.frame));
@@ -517,7 +535,7 @@ impl Pipeline {
         let current = state.lock_frame(head.id);
         let queued = head.receipt(state);
         if queued.lock != Some(current)
-            || queued.cast != state.cast_frame(head.id)
+            || !state.cast_allows_flip(head.id, queued.cast)
             || !queued.shell_current(state)
         {
             if head.queue.submitted() == Some(target) {

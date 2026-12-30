@@ -12,7 +12,8 @@ use yambaru_ipc::native::{
     Acceleration, Backend, Encoding, Format, Gesture, GestureKind, GestureRoute, GestureState,
     GrabOwner, Keyboard, LayoutMemory, Lock, MAX_MICE, MAX_OUTPUTS, MAX_PADS, Mouse, Output, Pad,
     PlacementEffect, PlacementOutput, PlacementWorkspace, Report, ResolutionSource, Seat, Setting,
-    Signal, SignalFailure, SignalPolicy, Switches, Workspace, WorkspaceMode,
+    Signal, SignalFailure, SignalPolicy, Switches, Vrr, VrrPolicy, VrrReason, Workspace,
+    WorkspaceMode,
 };
 use yambaru_ipc::{Client, Command, Failure, Outcome, Reply, Request, Server};
 
@@ -92,6 +93,7 @@ fn output(generation: u64) -> Output {
         rotation: 0,
         scale: 1.0,
         temperature_kelvin: None,
+        vrr: None,
         signal: SDR,
         presented_frame: None,
         fps: None,
@@ -143,6 +145,7 @@ fn explicit_queries_sample_local_state_without_publishing_motion_revisions() {
                 "drm_primary",
                 "timing_fallback",
                 "temperature_kelvin",
+                "vrr",
                 "fps",
                 "last_frame_us",
                 "backend",
@@ -154,6 +157,7 @@ fn explicit_queries_sample_local_state_without_publishing_motion_revisions() {
             assert_eq!(original.outputs[0].drm_primary, None);
             assert_eq!(original.outputs[0].rotation, 0);
             assert_eq!(original.outputs[0].temperature_kelvin, None);
+            assert_eq!(original.outputs[0].vrr, None);
             assert_eq!(original.outputs[0].signal.settled, None);
             for key in ["initial_placement", "grab_owner", "last_gesture"] {
                 assert!(legacy["seat"].get(key).is_none());
@@ -173,6 +177,13 @@ fn explicit_queries_sample_local_state_without_publishing_motion_revisions() {
                 current.outputs[0].backend = Some(Backend::Pixman);
                 current.outputs[0].rotation = 90;
                 current.outputs[0].temperature_kelvin = Some(3850);
+                current.outputs[0].vrr = Some(Vrr {
+                    requested: VrrPolicy::Fullscreen,
+                    capable: true,
+                    active: false,
+                    pending: false,
+                    inactive_reason: Some(VrrReason::NoFullscreen),
+                });
                 current.outputs[0].signal = PRESENTED_SDR;
                 current.keyboard = Some(Keyboard {
                     group: 1,
@@ -225,6 +236,7 @@ fn explicit_queries_sample_local_state_without_publishing_motion_revisions() {
             assert_eq!(before.result, during.result);
             let legacy = serde_json::to_value(&during.native).unwrap();
             assert_eq!(legacy["outputs"][0]["drm_primary"], serde_json::json!([226, 3]));
+            assert_eq!(legacy["outputs"][0]["vrr"]["inactive_reason"], "no-fullscreen");
             assert_eq!(legacy["seat"]["grab_owner"], "data_device");
             assert_eq!(
                 legacy["seat"]["last_gesture"],

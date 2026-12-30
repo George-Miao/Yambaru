@@ -6,7 +6,7 @@ use drm::control::connector::Interface;
 use rustix::io::Errno;
 
 use super::*;
-use crate::signal;
+use crate::{VrrFailure, signal};
 
 const MODE: u64 = 88;
 const BLOB: u64 = 106;
@@ -55,13 +55,17 @@ fn payload() -> [u8; 32] {
     bytes
 }
 
-fn readback(mode: &Modeset, peak: Option<u16>, expected: &[u64; 21]) -> io::Result<()> {
+fn readback(mode: &Modeset, check: Check, expected: &[u64; 21]) -> Readback {
+    let Check::Signal(peak) = check else {
+        panic!("a signal transition must verify the complete route");
+    };
+    let props = FIELDS.map(|id| from_u32(id).unwrap());
     mode.readback(
         peak,
+        &props[5..11],
+        &expected[5..11],
         |request| {
-            let props = FIELDS.map(|id| from_u32(id).unwrap());
             request.compare(11, &props[..5], &expected[..5])?;
-            request.compare(12, &props[5..11], &expected[5..11])?;
             request.compare(13, &props[11..], &expected[11..])
         },
         |id| {
@@ -69,6 +73,28 @@ fn readback(mode: &Modeset, peak: Option<u16>, expected: &[u64; 21]) -> io::Resu
             Ok(payload().to_vec())
         },
     )
+}
+
+#[test]
+fn initial_black_requires_both_a_valid_route_and_fixed_refresh() {
+    let mode = crate::modeset::tests::panel(false);
+    let mut actual = values(40, false);
+    readback(&mode, Check::Signal(None), &actual)
+        .initial()
+        .unwrap();
+    actual[10] = 1;
+    assert!(
+        readback(&mode, Check::Signal(None), &actual)
+            .initial()
+            .is_err()
+    );
+    actual[10] = 0;
+    actual[5] = 0;
+    assert!(
+        readback(&mode, Check::Signal(None), &actual)
+            .initial()
+            .is_err()
+    );
 }
 
 #[test]
@@ -210,6 +236,7 @@ fn only_failed_sdr_reenable_reacquires_black_and_a_sibling_can_finish_waking() {
         .unwrap();
     assert!(peer.flipped(|| Ok(())));
     peer.suspended();
+    let mut vrr = Vrr::new(false, false);
     let mut queue = Flips {
         id: OutputId::next(),
         crtc: from_u32(17).unwrap(),
@@ -250,6 +277,7 @@ fn only_failed_sdr_reenable_reacquires_black_and_a_sibling_can_finish_waking() {
     assert_eq!(
         queue.verified(
             &mut peer,
+            &mut vrr,
             cookie,
             flip(panel.flips.crtc),
             |_| unreachable!()
@@ -257,10 +285,350 @@ fn only_failed_sdr_reenable_reacquires_black_and_a_sibling_can_finish_waking() {
         None
     );
     assert!(matches!(
-        queue.verified(&mut peer, cookie, flip(queue.crtc), |_| Ok(())),
+        queue.verified(&mut peer, &mut vrr, cookie, flip(queue.crtc), |_| Readback::single(Ok(()))),
         Some(Event::Flipped { id, frame: 3, .. }) if id == queue.id
     ));
     assert!(peer.snapshot().settled);
+}
+
+#[test]
+fn vrr_only_latches_the_submitted_value_after_a_matching_flip_and_readback() {
+    let mut panel = Panel::new(SignalPolicy::Sdr, false);
+    let fixed = VrrState {
+        capable: true,
+        ..VrrState::default()
+    };
+    assert_eq!(panel.vrr.snapshot(), fixed);
+    assert!(panel.refresh(41, None, None).unwrap());
+    assert!(!panel.request(true));
+    assert!(matches!(
+        panel.complete_refresh(None),
+        Event::Flipped { .. }
+    ));
+    assert!(!panel.vrr.snapshot().active);
+    assert!(panel.request(true));
+    assert!(panel.refresh(40, Some(true), None).unwrap());
+    assert_eq!(
+        panel.vrr.snapshot(),
+        VrrState {
+            pending: true,
+            ..fixed
+        }
+    );
+    assert!(!panel.request(false));
+    assert!(matches!(
+        panel.complete_refresh(Some(1)),
+        Event::Flipped { .. }
+    ));
+    assert_eq!(
+        panel.vrr.snapshot(),
+        VrrState {
+            active: true,
+            pending: true,
+            ..fixed
+        }
+    );
+    assert!(panel.request(false));
+    assert!(panel.refresh(41, Some(false), None).unwrap());
+    assert!(panel.vrr.snapshot().active);
+    assert!(matches!(
+        panel.complete_refresh(Some(0)),
+        Event::Flipped { .. }
+    ));
+    assert_eq!(panel.vrr.snapshot(), fixed);
+    assert!(!panel.request(false));
+}
+
+#[test]
+fn vrr_staged_content_can_veto_an_enable_or_require_a_disable_on_its_own_flip() {
+    let mut panel = Panel::new(SignalPolicy::Sdr, false);
+    assert!(panel.request(true));
+    assert!(
+        panel
+            .refresh_frame(41, None, None, FrameRefresh::Fixed)
+            .unwrap()
+    );
+    panel.complete_refresh(None);
+    assert!(!panel.vrr.snapshot().active);
+    assert!(panel.request(true));
+    assert!(panel.refresh(40, Some(true), None).unwrap());
+    panel.complete_refresh(Some(1));
+    assert!(!panel.request(true));
+    assert!(
+        panel
+            .refresh_frame(41, Some(false), None, FrameRefresh::Fixed)
+            .unwrap()
+    );
+    panel.complete_refresh(Some(0));
+    assert!(!panel.vrr.snapshot().active);
+}
+
+#[test]
+fn vrr_waits_for_pq_and_restarts_fixed_across_standby_and_sdr_rollback() {
+    let mut panel = Panel::new(SignalPolicy::Hdr, true);
+    assert!(!panel.request(true));
+    panel.transition(2, Encoding::Pq, 60, None);
+    assert!(!panel.vrr.snapshot().active);
+    assert!(panel.request(true));
+    assert!(panel.refresh(61, Some(true), None).unwrap());
+    panel.complete_refresh(Some(1));
+    assert!(panel.vrr.snapshot().active);
+    assert!(!panel.request(true));
+    assert!(panel.refresh(60, None, None).unwrap());
+    panel.complete_refresh(None);
+    assert!(panel.vrr.snapshot().active);
+    panel.standby();
+    assert!(!panel.vrr.snapshot().active);
+    assert!(!panel.request(true));
+    assert!(panel.vrr.snapshot().pending);
+    panel.transition(5, Encoding::Pq, 61, None);
+    assert!(!panel.vrr.snapshot().active);
+    assert!(panel.vrr.snapshot().pending);
+    assert!(panel.request(true));
+    assert!(panel.refresh(60, Some(true), None).unwrap());
+    panel.complete_refresh(Some(1));
+    panel.signal.reject(SignalFailure::Renderer, None);
+    assert!(!panel.request(true));
+    panel.transition(7, Encoding::Sdr, 40, None);
+    assert!(!panel.vrr.snapshot().active);
+    assert!(panel.request(true));
+}
+
+#[test]
+fn vrr_failed_standby_readback_and_rejected_wake_bound_fixed_recovery() {
+    for failure in [SignalFailure::Test, SignalFailure::Commit] {
+        for actual in [[0, 1], [1, 0], [1, 1]] {
+            let mut panel = Panel::new(SignalPolicy::Sdr, false);
+            assert!(panel.request(true));
+            assert!(panel.refresh(41, Some(true), None).unwrap());
+            panel.complete_refresh(Some(1));
+            assert!(panel.standby_readback(actual).is_err());
+            let unverified = actual[1] != 0;
+            assert_eq!(panel.vrr.snapshot().active, unverified);
+            assert!(Rollback::for_output(&panel.signal, &panel.vrr, None, || false).is_none());
+            panel.transition(3, Encoding::Sdr, 40, Some(failure));
+            let retry = Rollback::for_output(&panel.signal, &panel.vrr, None, || false).unwrap();
+            assert_eq!(retry.inhibit_vrr, unverified);
+            assert!(!retry.exhausted);
+        }
+    }
+}
+
+#[test]
+fn vrr_disagreement_keeps_custom_timing_only_when_the_wake_signal_was_verified() {
+    for signal_failure in [None, Some(SignalFailure::Verification)] {
+        let mut panel = Panel::new(SignalPolicy::Sdr, false);
+        assert!(panel.request(true));
+        assert!(panel.refresh(41, Some(true), None).unwrap());
+        panel.complete_refresh(Some(1));
+        assert!(panel.standby_readback([0, 1]).is_err());
+        panel.transition_with_refresh(3, Encoding::Sdr, 40, signal_failure, false);
+        let retry = Rollback::for_output(&panel.signal, &panel.vrr, None, || true).unwrap();
+        assert!(retry.inhibit_vrr);
+        assert_eq!(retry.default_timing, signal_failure.is_some());
+    }
+}
+
+#[test]
+fn vrr_mismatch_at_wake_keeps_a_verified_pq_signal_and_requires_fixed_recovery() {
+    let mut panel = Panel::new(SignalPolicy::Hdr, true);
+    panel.transition(2, Encoding::Pq, 60, None);
+    let good = panel.signal.snapshot();
+    panel.standby();
+    assert!(!panel.request(true));
+    panel.transition_with_refresh(3, Encoding::Pq, 61, None, false);
+    assert_eq!(panel.signal.snapshot(), good);
+    assert_eq!(panel.vrr.snapshot().failure, Some(VrrFailure::Verification));
+    assert!(panel.refresh(60, Some(false), None).unwrap());
+    assert!(matches!(
+        panel.complete_refresh(Some(0)),
+        Event::Flipped { .. }
+    ));
+    assert_eq!(panel.signal.snapshot(), good);
+    assert!(!panel.request(true));
+}
+
+#[test]
+fn vrr_sdr_fallback_confirms_fixed_without_retrying_a_failed_enable() {
+    let mut panel = Panel::new(SignalPolicy::Auto, true);
+    panel.transition(2, Encoding::Pq, 60, None);
+    assert!(panel.request(true));
+    assert!(panel.refresh(61, Some(true), None).unwrap());
+    assert!(matches!(
+        panel.complete_refresh(Some(0)),
+        Event::Discarded {
+            refresh_only: true,
+            ..
+        }
+    ));
+    panel.signal.reject(SignalFailure::Renderer, None);
+    panel.transition(4, Encoding::Sdr, 41, None);
+    let fixed = panel.vrr.snapshot();
+    assert!(!fixed.active && !fixed.pending);
+    assert_eq!(fixed.failure, Some(VrrFailure::Verification));
+    assert!(!panel.request(true));
+    assert!(!panel.request(false));
+    assert!(panel.request(true));
+}
+
+#[test]
+fn color_readback_failure_does_not_discredit_a_confirmed_fixed_crtc() {
+    let mut panel = Panel::new(SignalPolicy::Hdr, true);
+    panel.transition(2, Encoding::Pq, 60, None);
+    assert!(panel.request(true));
+    assert!(panel.refresh(61, Some(true), None).unwrap());
+    panel.complete_refresh(Some(1));
+    assert!(panel.vrr.snapshot().active);
+    panel.signal.reject(SignalFailure::Renderer, None);
+    panel.transition(4, Encoding::Sdr, 41, Some(SignalFailure::Verification));
+    assert!(!panel.vrr.snapshot().active);
+    assert_eq!(panel.vrr.snapshot().failure, None);
+}
+
+#[test]
+fn vrr_enable_rejection_presents_the_same_pq_frame_at_fixed_refresh_without_retrying() {
+    for failure in [VrrFailure::Test, VrrFailure::Commit] {
+        let mut panel = Panel::new(SignalPolicy::Auto, true);
+        panel.transition(2, Encoding::Pq, 60, None);
+        let signal = panel.signal.snapshot();
+        assert!(panel.request(true));
+        assert!(
+            panel
+                .refresh(61, Some(true), Some((failure, Errno::NOSPC)))
+                .unwrap()
+        );
+        assert!(matches!(
+            panel.complete_refresh(None),
+            Event::Flipped { .. }
+        ));
+        assert_eq!(panel.signal.snapshot(), signal);
+        assert_eq!(
+            panel.vrr.snapshot(),
+            VrrState {
+                capable: true,
+                failure: Some(failure),
+                ..VrrState::default()
+            }
+        );
+        assert!(!panel.request(true));
+        assert!(panel.refresh(60, None, None).unwrap());
+        panel.complete_refresh(None);
+        assert!(!panel.request(false));
+        assert!(panel.request(true));
+    }
+}
+
+#[test]
+fn vrr_mismatch_discards_then_requires_a_verified_fixed_frame_on_that_head_only() {
+    let mut panel = Panel::new(SignalPolicy::Sdr, false);
+    let mut peer = Panel::new(SignalPolicy::Sdr, false);
+    let before = panel.signal.snapshot();
+    assert!(peer.request(true));
+    assert!(peer.refresh(41, Some(true), None).unwrap());
+    assert!(panel.request(true));
+    assert!(panel.refresh(41, Some(true), None).unwrap());
+    assert!(matches!(
+        panel.complete_refresh(Some(0)),
+        Event::Discarded { .. }
+    ));
+    assert_eq!(panel.signal.snapshot(), before);
+    let recovery = VrrState {
+        capable: true,
+        active: false,
+        pending: true,
+        failure: Some(VrrFailure::Verification),
+    };
+    assert_eq!(panel.vrr.snapshot(), recovery);
+    assert!(panel.request(true));
+    assert!(panel.refresh(40, Some(false), None).unwrap());
+    assert_eq!(panel.vrr.snapshot(), recovery);
+    assert!(matches!(
+        peer.complete_refresh(Some(1)),
+        Event::Flipped { .. }
+    ));
+    assert!(peer.vrr.snapshot().active);
+    assert!(matches!(
+        panel.complete_refresh(Some(0)),
+        Event::Flipped { .. }
+    ));
+    assert_eq!(
+        panel.vrr.snapshot(),
+        VrrState {
+            pending: false,
+            ..recovery
+        }
+    );
+    assert!(!panel.request(true));
+    assert!(peer.vrr.snapshot().active);
+}
+
+#[test]
+fn vrr_failed_disable_or_unverified_restore_retires_without_an_enable_loop() {
+    for rejection in [Some(VrrFailure::Test), Some(VrrFailure::Commit), None] {
+        let mut panel = Panel::new(SignalPolicy::Sdr, false);
+        assert!(panel.request(true));
+        assert!(panel.refresh(41, Some(true), None).unwrap());
+        panel.complete_refresh(Some(1));
+        assert!(panel.request(false));
+        if let Some(stage) = rejection {
+            assert!(matches!(
+                panel.refresh(40, Some(false), Some((stage, Errno::NOSPC))),
+                Err(PresentError::Retired)
+            ));
+            assert!(panel.flips.pending.is_none());
+        } else {
+            assert!(panel.refresh(40, Some(false), None).unwrap());
+            assert!(matches!(
+                panel.complete_refresh(Some(1)),
+                Event::Discarded { .. }
+            ));
+            assert!(panel.request(false));
+            assert!(panel.refresh(41, Some(false), None).unwrap());
+            assert!(matches!(
+                panel.complete_refresh(Some(1)),
+                Event::Discarded { .. }
+            ));
+        }
+        assert!(panel.vrr.retiring());
+        assert!(
+            panel.vrr.snapshot().active,
+            "no fixed readback on this generation"
+        );
+        assert_eq!(panel.vrr.snapshot().failure, Some(VrrFailure::Restore));
+        assert!(!panel.request(true));
+        let mut replacement = Vrr::new(true, panel.vrr.retiring());
+        assert!(!replacement.request(false, false));
+        assert!(!replacement.request(true, false));
+        replacement.baseline(true);
+        assert!(!replacement.request(true, true));
+        assert_eq!(
+            replacement.snapshot().failure,
+            Some(VrrFailure::Verification)
+        );
+    }
+}
+
+#[test]
+fn vrr_unsupported_link_and_master_loss_never_trigger_optional_retries() {
+    let mut panel = Panel::with_link(SignalPolicy::Sdr, false, false);
+    assert!(!panel.request(true));
+    assert!(panel.refresh(41, None, None).unwrap());
+    panel.complete_refresh(None);
+    assert_eq!(panel.vrr.snapshot(), VrrState::default());
+    panel.standby();
+
+    for stage in [VrrFailure::Test, VrrFailure::Commit] {
+        let mut panel = Panel::new(SignalPolicy::Sdr, false);
+        assert!(panel.request(true));
+        let before = panel.signal.snapshot();
+        assert!(matches!(
+            panel.refresh(41, Some(true), Some((stage, Errno::ACCESS))),
+            Err(PresentError::Denied)
+        ));
+        assert!(panel.flips.pending.is_none());
+        assert_eq!(panel.signal.snapshot(), before);
+        assert_eq!(panel.vrr.snapshot().failure, None);
+    }
 }
 
 // Drive the production request builder and flip accounting, substituting
@@ -268,6 +636,7 @@ fn only_failed_sdr_reenable_reacquires_black_and_a_sibling_can_finish_waking() {
 struct Panel {
     mode: Modeset,
     signal: Signal,
+    vrr: Vrr,
     flips: Flips,
     buffers: Buffers<(DrmFourcc, u32)>,
     cookie: u64,
@@ -275,7 +644,12 @@ struct Panel {
 
 impl Panel {
     fn new(policy: SignalPolicy, renderer: bool) -> Self {
-        let mode = crate::modeset::tests::panel();
+        Self::with_link(policy, renderer, true)
+    }
+
+    fn with_link(policy: SignalPolicy, renderer: bool, capable: bool) -> Self {
+        let mode = crate::modeset::tests::panel(capable);
+        let mut vrr = Vrr::new(mode.vrr_capable, false);
         let id = OutputId::next();
         let crtc = mode.route.crtc;
         let mut flips = Flips {
@@ -298,14 +672,15 @@ impl Panel {
         };
         assert!(flips.submit(id, 1, |_| Ok(cookie)).unwrap());
         assert!(matches!(
-            flips.verified(&mut signal, cookie, flip, |peak| {
-                readback(&mode, peak, &values(40, false))
+            flips.verified(&mut signal, &mut vrr, cookie, flip, |check| {
+                readback(&mode, check, &values(40, false))
             }),
             Some(Event::Flipped { frame: 1, .. })
         ));
         Self {
             mode,
             signal,
+            vrr,
             flips,
             buffers: Buffers {
                 sdr: [(DrmFourcc::Xrgb8888, 41), (DrmFourcc::Xrgb8888, 40)],
@@ -316,13 +691,17 @@ impl Panel {
     }
 
     fn standby(&mut self) {
+        self.standby_readback([0, 0]).unwrap();
+    }
+
+    fn standby_readback(&mut self, values: [u64; 2]) -> io::Result<()> {
         assert!(self.signal.snapshot().settled);
         let mut sleep = Request::default();
         self.mode.standby(&mut sleep);
         let mut operations = Vec::new();
         sleep
             .commit(None, |request, flags, key| {
-                request.assert_layout(&[12], &[1], &[6], &[0]);
+                request.assert_layout(&[12], &[2], &[6, 11], &[0, 0]);
                 operations.push((flags, key));
                 Ok(())
             })
@@ -335,9 +714,142 @@ impl Panel {
             ]
         );
         self.signal.suspended();
-        sleep.compare(12, &[from_u32(6).unwrap()], &[0]).unwrap();
+        self.vrr.request(false, false);
+        let props = [from_u32(6).unwrap(), from_u32(11).unwrap()];
         assert_eq!(self.signal.snapshot().presented, None);
         assert!(!self.signal.snapshot().settled);
+        standby_result(&mut self.vrr, self.mode.controller(&sleep, &props, &values))
+    }
+
+    fn request(&mut self, enable: bool) -> bool {
+        let ready = self.flips.pending.is_none() && self.signal.snapshot().settled;
+        self.vrr.request(enable, ready)
+    }
+
+    // Drive the same FB-only path for both normal flips and a rejected
+    // enable. A rejected test must never reach the changing commit.
+    fn refresh(
+        &mut self,
+        fb: u32,
+        change: Option<bool>,
+        reject: Option<(VrrFailure, Errno)>,
+    ) -> Result<bool, PresentError> {
+        self.refresh_frame(fb, change, reject, FrameRefresh::Requested)
+    }
+
+    fn refresh_frame(
+        &mut self,
+        fb: u32,
+        change: Option<bool>,
+        reject: Option<(VrrFailure, Errno)>,
+        refresh: FrameRefresh,
+    ) -> Result<bool, PresentError> {
+        let next = self.cookie + 1;
+        let mut tested = false;
+        let mut committed = false;
+        let mut ordinary = false;
+        let result = self.flips.submit(self.flips.id, next, |back| {
+            let buffers = self.buffers.hdr.as_ref().unwrap_or(&self.buffers.sdr);
+            assert_eq!(buffers[back].1, fb);
+            self.vrr.flip(
+                self.signal.snapshot().settled,
+                refresh,
+                |target| {
+                    self.mode
+                        .flip(from_u32(fb).unwrap(), next, target, |arrays, flags, key| {
+                            let event = Flags::PAGE_FLIP_EVENT | Flags::NONBLOCK;
+                            if flags == event {
+                                assert!(!ordinary);
+                                ordinary = true;
+                                arrays.assert_layout(&[13], &[1], &[12], &[fb.into()]);
+                                assert_eq!(key, next);
+                                return Ok(());
+                            }
+                            arrays.assert_layout(
+                                &[12, 13],
+                                &[1, 1],
+                                &[11, 12],
+                                &[change.unwrap().into(), fb.into()],
+                            );
+                            let stage = if !tested {
+                                assert_eq!(
+                                    (flags, key),
+                                    (Flags::TEST_ONLY | Flags::ALLOW_MODESET, 0)
+                                );
+                                tested = true;
+                                VrrFailure::Test
+                            } else {
+                                assert!(!committed);
+                                assert_eq!((flags, key), (event | Flags::ALLOW_MODESET, next));
+                                committed = true;
+                                VrrFailure::Commit
+                            };
+                            if let Some((fail, error)) = reject
+                                && fail == stage
+                            {
+                                return Err(error.into());
+                            }
+                            Ok(())
+                        })
+                },
+                crate::card::gone,
+            )?;
+            Ok(next)
+        });
+        assert_eq!(tested, change.is_some());
+        assert_eq!(
+            committed,
+            tested && !matches!(reject, Some((VrrFailure::Test, _)))
+        );
+        let accepted = submitted(&mut self.signal, result, false, crate::card::gone)?;
+        assert_eq!(ordinary, change.is_none() || reject.is_some());
+        if accepted {
+            self.cookie = next;
+        }
+        Ok(accepted)
+    }
+
+    fn complete_refresh(&mut self, actual: Option<u64>) -> Event {
+        let crtc = self.flips.crtc;
+        let flip = |crtc| PageFlipEvent {
+            crtc,
+            frame: self.cookie as u32,
+            duration: Duration::from_millis(48),
+        };
+        for (cookie, controller) in [
+            (self.cookie - 1, crtc),
+            (self.cookie, from_u32(17).unwrap()),
+        ] {
+            let before = self.vrr.snapshot();
+            let stale = self.flips.verified(
+                &mut self.signal,
+                &mut self.vrr,
+                cookie,
+                flip(controller),
+                |_| unreachable!(),
+            );
+            assert_eq!(stale, None);
+            assert_eq!(self.vrr.snapshot(), before);
+        }
+        self.flips
+            .verified(
+                &mut self.signal,
+                &mut self.vrr,
+                self.cookie,
+                flip(crtc),
+                |check| {
+                    let Check::Vrr(enabled) = check else {
+                        panic!("settled flips never renegotiate color");
+                    };
+                    let props = [from_u32(6).unwrap(), from_u32(11).unwrap()];
+                    Readback::single(self.mode.verify_vrr(
+                        enabled,
+                        &props,
+                        &[1, actual.expect("no readback on steady flips")],
+                    ))
+                },
+            )
+            .unwrap()
     }
 
     fn submit(
@@ -353,6 +865,7 @@ impl Panel {
             flips,
             buffers,
             cookie,
+            ..
         } = self;
         let id = flips.id;
         let hdr = encoding == Encoding::Pq;
@@ -422,6 +935,17 @@ impl Panel {
     }
 
     fn transition(&mut self, frame: u64, encoding: Encoding, fb: u64, fail: Option<SignalFailure>) {
+        self.transition_with_refresh(frame, encoding, fb, fail, true);
+    }
+
+    fn transition_with_refresh(
+        &mut self,
+        frame: u64,
+        encoding: Encoding,
+        fb: u64,
+        fail: Option<SignalFailure>,
+        fixed: bool,
+    ) {
         let before = self.signal.snapshot();
         assert!(!before.settled);
         assert!(self.signal.accepts(encoding) && self.signal.transition());
@@ -447,7 +971,7 @@ impl Panel {
             self.cookie - 1
         };
         assert_eq!(
-            flips.verified(signal, stale, flip(), |_| panic!(
+            flips.verified(signal, &mut self.vrr, stale, flip(), |_| panic!(
                 "unsubmitted or stale flip"
             )),
             None
@@ -455,16 +979,26 @@ impl Panel {
         if rejected {
             assert_eq!(signal.snapshot().errno, Some(Errno::NOSPC.raw_os_error()));
         } else {
-            let event = flips.verified(signal, self.cookie, flip(), |peak| {
+            let event = flips.verified(signal, &mut self.vrr, self.cookie, flip(), |check| {
                 let mut actual = expected;
+                actual[10] = u64::from(!fixed);
                 if fail == Some(SignalFailure::Verification) {
                     actual[if hdr { 2 } else { 11 }] = 0;
                 }
-                readback(&self.mode, peak, &actual)
+                readback(&self.mode, check, &actual)
             });
-            if fail.is_some() {
-                assert_eq!(event, Some(Event::Discarded { id, frame }));
-                assert_eq!(signal.snapshot().presented, None);
+            if fail.is_some() || !fixed {
+                assert_eq!(
+                    event,
+                    Some(Event::Discarded {
+                        id,
+                        frame,
+                        refresh_only: fail.is_none()
+                    })
+                );
+                if fail.is_some() {
+                    assert_eq!(signal.snapshot().presented, None);
+                }
             } else {
                 assert!(matches!(
                     event,

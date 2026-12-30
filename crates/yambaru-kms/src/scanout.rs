@@ -10,12 +10,14 @@ use memmap2::{MmapMut, MmapOptions};
 
 use crate::atomic::Request;
 use crate::card::{Card, Link, Nodes};
-use crate::modeset::{Modeset, Route};
+use crate::modeset::{Check, Modeset, Readback, Route};
 use crate::signal::Signal;
 use crate::stamp::Counter;
 use crate::timing::refresh;
+use crate::vrr::Vrr;
 use crate::{
-    Encoding, Event, Output, OutputId, SignalFailure, SignalPolicy, SignalState, TimingFallback,
+    Encoding, Event, FrameRefresh, Output, OutputId, SignalFailure, SignalPolicy, SignalState,
+    TimingFallback, VrrState,
 };
 
 #[cfg(test)]
@@ -29,6 +31,7 @@ pub(super) enum PresentError {
     Device(io::Error),
     Draw(io::Error),
     Rejected(SignalFailure, io::Error),
+    Retired,
 }
 
 struct Surface {
@@ -86,8 +89,8 @@ impl Surface {
 
     fn draw(
         &mut self,
-        draw: impl FnOnce(&mut [u8], i32, i32, usize) -> io::Result<()>,
-    ) -> Result<(), PresentError> {
+        draw: impl FnOnce(&mut [u8], i32, i32, usize) -> io::Result<FrameRefresh>,
+    ) -> Result<FrameRefresh, PresentError> {
         let width = self.buffer.width as i32;
         let height = self.buffer.height as i32;
         let stride = self.buffer.pitch as usize;
@@ -183,19 +186,39 @@ impl Flips {
     fn verified(
         &mut self,
         signal: &mut Signal,
+        vrr: &mut Vrr,
         cookie: u64,
         flip: PageFlipEvent,
-        readback: impl FnOnce(Option<u16>) -> io::Result<()>,
+        readback: impl FnOnce(Check) -> Readback,
     ) -> Option<Event> {
         let event = self.complete(cookie, flip)?;
-        let peak = signal.peak();
-        if signal.flipped(|| readback(peak)) {
+        let mut refresh = true;
+        let signal_ok = if let Some(enabled) = vrr.submitted() {
+            refresh = readback(Check::Vrr(enabled)).status.is_ok();
+            vrr.flipped(refresh);
+            true
+        } else {
+            let peak = signal.peak();
+            signal.flipped(|| {
+                let result = readback(Check::Signal(peak));
+                if let Some(fixed) = result.fixed {
+                    vrr.baseline(fixed);
+                    refresh = fixed;
+                }
+                result.status
+            })
+        };
+        if signal_ok && refresh {
             return Some(event);
         }
         let Event::Flipped { id, frame, .. } = event else {
             unreachable!()
         };
-        Some(Event::Discarded { id, frame })
+        Some(Event::Discarded {
+            id,
+            frame,
+            refresh_only: signal_ok,
+        })
     }
 
     fn complete(&mut self, cookie: u64, flip: PageFlipEvent) -> Option<Event> {
@@ -219,6 +242,7 @@ pub(super) struct Scanout {
     timing_fallback: Option<TimingFallback>,
     buffers: Buffers<Surface>,
     signal: Signal,
+    vrr: Vrr,
     flips: Flips,
     card: Rc<Card>,
     pub link: Link,
@@ -227,6 +251,47 @@ pub(super) struct Scanout {
 pub(super) struct Rollback {
     signal: Signal,
     timing: Option<TimingFallback>,
+    default_timing: bool,
+    pub inhibit_vrr: bool,
+    pub exhausted: bool,
+}
+
+// Losing ACTIVE does not imply that VRR_ENABLED cleared. Conversely, an
+// ACTIVE mismatch with confirmed fixed rate must not poison VRR policy.
+fn standby_result(vrr: &mut Vrr, readback: Readback) -> io::Result<()> {
+    if let Some(fixed) = readback.fixed {
+        vrr.baseline(fixed);
+    } else if readback.status.is_err() && vrr.snapshot().capable {
+        vrr.baseline(false);
+    }
+    readback.initial()
+}
+
+impl Rollback {
+    fn for_output(
+        signal: &Signal,
+        vrr: &Vrr,
+        timing: Option<TimingFallback>,
+        custom: impl Fn() -> bool,
+    ) -> Option<Self> {
+        // A failed refresh-only restore keeps the selected timing. A wake
+        // that failed before verifying fixed refresh needs the same bounded
+        // recovery, but still honors the signal's timing fallback.
+        let (signal, default_timing) = if let Some(restart) = signal.rollback(&custom) {
+            (restart, true)
+        } else if vrr.retiring() {
+            (signal.restart(), !custom())
+        } else {
+            return None;
+        };
+        Some(Self {
+            signal,
+            timing,
+            default_timing,
+            inhibit_vrr: vrr.unverified() || vrr.inhibited(),
+            exhausted: vrr.unverified() && vrr.inhibited(),
+        })
+    }
 }
 
 impl Scanout {
@@ -236,8 +301,9 @@ impl Scanout {
         routes: &[Route],
         rollback: Option<Rollback>,
     ) -> io::Result<Self> {
-        let ((modeset, front, back), mode, timing_fallback) =
-            link.timings.start(rollback.is_some(), |mode| {
+        let ((modeset, front, back), mode, timing_fallback) = link.timings.start(
+            rollback.as_ref().is_some_and(|r| r.default_timing),
+            |mode| {
                 let (width, height) = mode.size();
                 let size = (u32::from(width), u32::from(height));
                 let mut front = Surface::new(card.clone(), size, DrmFourcc::Xrgb8888)?;
@@ -247,12 +313,13 @@ impl Scanout {
                 for &route in routes {
                     match Modeset::enable(&card, route, &link, mode, front.fb) {
                         Ok(modeset) => return Ok((modeset, front, back)),
-                        Err(e) if card.lost(&e) => return Err(e),
+                        Err(e) if card.lost(&e) || denied(&e) => return Err(e),
                         Err(e) => error = e,
                     }
                 }
                 Err(error)
-            })?;
+            },
+        )?;
         let flips = Flips {
             id: OutputId::next(),
             crtc: modeset.route.crtc,
@@ -262,6 +329,10 @@ impl Scanout {
         };
         Ok(Self {
             lost: false,
+            vrr: Vrr::new(
+                modeset.vrr_capable,
+                rollback.as_ref().is_some_and(|r| r.inhibit_vrr),
+            ),
             modeset,
             mode,
             // A failed wake of an already downgraded mode does not change
@@ -296,15 +367,24 @@ impl Scanout {
 
     pub fn suspended(&mut self) {
         self.signal.suspended();
+        self.vrr.request(false, false);
+    }
+
+    pub fn verify_standby(&mut self, request: &Request) -> io::Result<()> {
+        let actual = self.card.get_properties(self.route().crtc);
+        let readback = match actual {
+            Ok(actual) => {
+                let (properties, values) = actual.as_props_and_values();
+                self.modeset.controller(request, properties, values)
+            }
+            Err(error) => Readback::single(Err(error)),
+        };
+        standby_result(&mut self.vrr, readback)
     }
 
     pub fn rollback(&self) -> Option<Rollback> {
-        let signal = self
-            .signal
-            .rollback(|| self.link.timings.custom(self.mode))?;
-        Some(Rollback {
-            signal,
-            timing: self.timing_fallback,
+        Rollback::for_output(&self.signal, &self.vrr, self.timing_fallback, || {
+            self.link.timings.custom(self.mode)
         })
     }
 
@@ -344,8 +424,17 @@ impl Scanout {
 
     pub fn signal(&self) -> SignalState {
         let mut state = self.signal.snapshot();
-        state.settled &= !self.lost;
+        state.settled &= !self.lost && !self.vrr.retiring();
         state
+    }
+
+    pub fn vrr(&self) -> VrrState {
+        self.vrr.snapshot()
+    }
+
+    pub fn request_vrr(&mut self, enable: bool) -> bool {
+        let ready = self.flips.pending.is_none() && self.signal().settled;
+        self.vrr.request(enable, ready)
     }
 
     pub fn reject_hdr(&mut self) -> io::Result<SignalState> {
@@ -364,9 +453,9 @@ impl Scanout {
         frame: u64,
         encoding: Encoding,
         next_cookie: &mut u64,
-        draw: impl FnOnce(&mut [u8], i32, i32, usize) -> io::Result<()>,
+        draw: impl FnOnce(&mut [u8], i32, i32, usize) -> io::Result<FrameRefresh>,
     ) -> Result<bool, PresentError> {
-        if !self.signal.accepts(encoding) {
+        if self.vrr.retiring() || !self.signal.accepts(encoding) {
             return Ok(false);
         }
         let result = self.flips.submit(id, frame, |back| {
@@ -375,7 +464,7 @@ impl Scanout {
                 Surface::new(self.card.clone(), (width.into(), height.into()), format)
                     .map_err(PresentError::Device)
             })?;
-            surface.draw(draw)?;
+            let refresh = surface.draw(draw)?;
             let cookie = next_cookie
                 .checked_add(1)
                 .expect("DRM flip cookie exhausted");
@@ -384,9 +473,17 @@ impl Scanout {
                     .transition(&self.card, surface.fb, cookie, self.signal.peak())
                     .map_err(|(failure, error)| PresentError::Rejected(failure, error))?;
             } else {
-                self.modeset
-                    .flip(&self.card, surface.fb, cookie)
-                    .map_err(|e| PresentError::Rejected(SignalFailure::Commit, e))?;
+                self.vrr.flip(
+                    self.signal.snapshot().settled,
+                    refresh,
+                    |change| {
+                        self.modeset
+                            .flip(surface.fb, cookie, change, |arrays, flags, key| {
+                                arrays.submit(&self.card, flags, key)
+                            })
+                    },
+                    |error| self.card.lost(error),
+                )?;
             }
             *next_cookie = cookie;
             Ok(cookie)
@@ -398,17 +495,32 @@ impl Scanout {
         })
     }
 
-    pub fn complete(&mut self, cookie: u64, flip: PageFlipEvent) -> Option<Event> {
+    pub fn complete(&mut self, cookie: u64, flip: PageFlipEvent) -> io::Result<Option<Event>> {
+        let mut revoked = None;
         let event = self
             .flips
-            .verified(&mut self.signal, cookie, flip, |peak| {
-                self.modeset.verify(&self.card, peak)
-            })?;
-        if self.signal.snapshot().presented == Some(Encoding::Sdr) {
+            .verified(&mut self.signal, &mut self.vrr, cookie, flip, |check| {
+                let result = self.modeset.verify(&self.card, check);
+                if let Err(error) = &result.status {
+                    self.lost = self.card.lost(error);
+                    if !self.lost && denied(error) {
+                        revoked = Some(rustix::io::Errno::ACCESS);
+                    }
+                }
+                result
+            });
+        if let Some(error) = revoked {
+            return Err(error.into());
+        }
+        if event.is_some() && self.signal.snapshot().presented == Some(Encoding::Sdr) {
             self.buffers.hdr = None;
         }
-        Some(event)
+        Ok(event)
     }
+}
+
+pub(super) fn denied(error: &io::Error) -> bool {
+    error.raw_os_error() == Some(rustix::io::Errno::ACCESS.raw_os_error())
 }
 
 fn submitted(
@@ -427,9 +539,7 @@ fn submitted(
     }
     // Losing DRM master invalidates the entire lease. It says nothing
     // about a trial mode or the connector's ability to display PQ.
-    if matches!(failure, SignalFailure::Test | SignalFailure::Commit)
-        && error.raw_os_error() == Some(rustix::io::Errno::ACCESS.raw_os_error())
-    {
+    if matches!(failure, SignalFailure::Test | SignalFailure::Commit) && denied(&error) {
         return Err(PresentError::Denied);
     }
     if !trial && signal.accepts(Encoding::Sdr) && !signal.transition() {

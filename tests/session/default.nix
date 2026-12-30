@@ -147,6 +147,7 @@ let
         mode = "hdr";
         white_nits = 180;
         temperature_kelvin = 4100;
+        vrr = "fullscreen";
         scale = 121.0 / 120;
         rotation = 270;
       };
@@ -1171,6 +1172,8 @@ in
     assert rejected { outputs.DP-1.mode = "pq"; };
     assert rejected { outputs.DP-1.white_nits = 0; };
     assert rejected { outputs.DP-1.white_nits = 9091; };
+    assert rejected { outputs.DP-1.vrr = true; };
+    assert rejected { outputs.DP-1.vrr = "auto"; };
     assert rejected { outputs.DP-1.temperature_kelvin = 1999; };
     assert rejected { outputs.DP-1.temperature_kelvin = 10001; };
     assert rejected { outputs.DP-1.temperature_kelvin = 4500.5; };
@@ -1837,6 +1840,7 @@ in
       assert profile["outputs"]["DP-2"]["mode"] == "hdr"
       assert profile["outputs"]["DP-2"]["white_nits"] == 180
       assert profile["outputs"]["DP-2"]["temperature_kelvin"] == 4100
+      assert profile["outputs"]["DP-2"]["vrr"] == "fullscreen"
       assert abs(profile["outputs"]["DP-2"]["scale"] - 121 / 120) <= math.ulp(121 / 120)
       assert profile["outputs"]["DP-2"]["rotation"] == 270
       assert profile["keyboard"] == {"repeat_delay_ms": 325}

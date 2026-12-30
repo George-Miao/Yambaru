@@ -5,10 +5,50 @@ use yambaru_ipc::native::{
     Acceleration, Backend, Encoding, Format, Gesture, GestureKind, GestureRoute, GestureState,
     GrabOwner, Keyboard, LayoutMemory, Lock, MAX_MICE, MAX_OUTPUTS, MAX_PADS, Mouse, Output, Pad,
     PlacementEffect, PlacementOutput, PlacementWorkspace, Report, ResolutionSource, Seat, Setting,
-    Signal, SignalFailure, SignalPolicy, Switches, TimingFallback, Workspace, WorkspaceMode,
+    Signal, SignalFailure, SignalPolicy, Switches, TimingFallback, Vrr, VrrPolicy, VrrReason,
+    Workspace, WorkspaceMode,
 };
 use yambaru_kms as kms;
-use yambaru_wayland::{Session, WorkspaceMode as Mode, WorkspaceStatus, keyboard, native};
+use yambaru_wayland::{
+    NativeOutput, Session, VrrMode, WorkspaceMode as Mode, WorkspaceStatus, keyboard, native,
+};
+
+fn vrr(output: &NativeOutput<'_>, locked: bool) -> Vrr {
+    let state = output.vrr;
+    let requested = match output.vrr_mode {
+        VrrMode::Off => VrrPolicy::Off,
+        VrrMode::Always => VrrPolicy::Always,
+        VrrMode::Fullscreen => VrrPolicy::Fullscreen,
+    };
+    let inactive_reason = if let Some(failure) = state.failure {
+        Some(match failure {
+            kms::VrrFailure::Test => VrrReason::Test,
+            kms::VrrFailure::Commit => VrrReason::Commit,
+            kms::VrrFailure::Verification => VrrReason::Verification,
+            kms::VrrFailure::Restore => VrrReason::Restore,
+        })
+    } else if state.active {
+        None
+    } else if state.pending {
+        Some(VrrReason::Pending)
+    } else {
+        Some(match requested {
+            VrrPolicy::Off => VrrReason::Disabled,
+            _ if !state.capable => VrrReason::Unsupported,
+            _ if locked => VrrReason::Locked,
+            _ if !output.signal.settled || output.presented_frame.is_none() => VrrReason::Unsettled,
+            VrrPolicy::Fullscreen if !output.vrr_eligible => VrrReason::NoFullscreen,
+            _ => VrrReason::Pending,
+        })
+    };
+    Vrr {
+        requested,
+        capable: state.capable,
+        active: state.active,
+        pending: state.pending,
+        inactive_reason,
+    }
+}
 
 fn signal(state: kms::SignalState, sdr_white_nits: u16) -> Signal {
     let encoding = |value| match value {
@@ -161,6 +201,7 @@ pub(super) fn sample(session: &Session) -> Report {
                 }),
                 scale: out.scale,
                 temperature_kelvin: Some(out.temperature_kelvin),
+                vrr: Some(vrr(&out, locked)),
                 presented_frame: out.presented_frame,
                 fps: out.fps,
                 last_frame_us: out.last_frame_us,
@@ -266,5 +307,53 @@ fn pad(pad: &native::Pad) -> Pad {
             native::ResolutionSource::Unavailable => ResolutionSource::Unavailable,
         },
         fallback_reason: pad.fallback_reason.map(str::to_owned),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn refresh_reports_waiting_for_content_separately_from_failed_hardware_changes() {
+        let mut output = NativeOutput {
+            driver: "vkms",
+            drm_primary: (226, 0),
+            connector: "Virtual-1",
+            generation: 1,
+            width: 1280,
+            height: 720,
+            rotation: 0,
+            scale: 1.,
+            refresh_mhz: 60_000,
+            timing_fallback: None,
+            signal: kms::SignalState::default(),
+            white_nits: 203,
+            temperature_kelvin: 6500,
+            vrr_mode: VrrMode::Fullscreen,
+            vrr_eligible: false,
+            vrr: kms::VrrState {
+                capable: true,
+                ..Default::default()
+            },
+            presented_frame: None,
+            fps: None,
+            last_frame_us: None,
+            workspace: None,
+        };
+        let reason = |head: &NativeOutput<'_>| vrr(head, false).inactive_reason;
+        output.signal.settled = true;
+        assert_eq!(reason(&output), Some(VrrReason::Unsettled));
+        output.presented_frame = Some(96);
+        assert_eq!(reason(&output), Some(VrrReason::NoFullscreen));
+        assert_eq!(vrr(&output, true).inactive_reason, Some(VrrReason::Locked));
+        output.vrr.pending = true;
+        assert_eq!(reason(&output), Some(VrrReason::Pending));
+        output.vrr.active = true;
+        output.vrr.pending = false;
+        output.vrr.failure = Some(kms::VrrFailure::Restore);
+        let failed = vrr(&output, false);
+        assert!(failed.active);
+        assert_eq!(failed.inactive_reason, Some(VrrReason::Restore));
     }
 }

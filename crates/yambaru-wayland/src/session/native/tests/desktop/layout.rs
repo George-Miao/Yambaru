@@ -7,7 +7,7 @@ use super::Action::{
     CycleHeight, FocusLeft, FocusRight, StackLeft, ToggleGrid, ToggleLayout, ToggleMonocle,
     ToggleSplit, ToggleTabs, ToggleVertical,
 };
-use super::{Action, Fixture, Mode, TestInput, attach, ms, two_tiles};
+use super::{Action, Fixture, HEAD, Mode, TestInput, add_right, attach, desktop, ms, two_tiles};
 
 fn buffer(gray: u8) -> File {
     let mut file = tempfile::tempfile().unwrap();
@@ -36,6 +36,119 @@ fn show(f: &mut Fixture, frame: &mut u32) {
 fn act(f: &mut Fixture, frame: &mut u32, action: Action) {
     f.session.state.shortcut(action, None);
     show(f, frame);
+}
+
+#[test]
+fn fullscreen_requires_a_live_receipt_not_a_simulation_or_submission() {
+    let mut f = desktop();
+    let mut frame = 0;
+    act(&mut f, &mut frame, Action::ToggleSimulatedFullscreen);
+    assert!(!f.session.state.fullscreen_presented(HEAD));
+
+    f.session.state.shortcut(Action::ToggleFullscreen, None);
+    f.session.state.update_workspaces().unwrap();
+    f.submit(1, 2);
+    assert!(!f.session.state.fullscreen_presented(HEAD));
+    assert!(f.session.state.discard_scanout(1, 2));
+    assert!(!f.session.state.fullscreen_presented(HEAD));
+    f.submit(1, 3);
+    assert!(f.session.state.flipped(1, 3, ms(30)));
+    assert!(f.session.state.fullscreen_presented(HEAD));
+
+    // A later flip for the same client cannot resurrect an unmapped role.
+    f.submit(1, 4);
+    assert!(f.session.state.fullscreen_presented(HEAD));
+    f.surface.attach(None, 0, 0);
+    f.surface.commit();
+    f.dispatch();
+    assert!(!f.session.state.fullscreen_presented(HEAD));
+    assert!(f.session.state.flipped(1, 4, ms(40)));
+    assert!(!f.session.state.fullscreen_presented(HEAD));
+}
+
+#[test]
+fn fullscreen_stops_for_a_queued_overview_even_after_cancellation() {
+    let mut f = desktop();
+    let mut frame = 0;
+    act(&mut f, &mut frame, Action::ToggleFullscreen);
+    assert!(f.session.state.fullscreen_presented(HEAD));
+    f.session.state.shortcut(Action::Overview, None);
+    f.submit(1, 2);
+    f.session.state.cancel_navigation();
+    assert!(!f.session.state.fullscreen_presented(HEAD));
+    assert!(f.session.state.discard_scanout(1, 2));
+    // Retiring a queue entry alone is not a physical replacement. When
+    // KMS confirms that it actually latched, withdraw the prior authority.
+    assert!(f.session.state.fullscreen_presented(HEAD));
+    f.session.state.withdraw_scanout(HEAD);
+    assert!(!f.session.state.fullscreen_presented(HEAD));
+    f.submit(1, 3);
+    assert!(!f.session.state.fullscreen_presented(HEAD));
+    assert!(f.session.state.flipped(1, 3, ms(30)));
+    assert!(f.session.state.fullscreen_presented(HEAD));
+    assert!(f.session.state.request_lock());
+    assert!(!f.session.state.fullscreen_presented(HEAD));
+}
+
+#[test]
+fn latched_unverified_replacement_withdraws_only_the_affected_heads_input() {
+    let mut f = desktop();
+    add_right(&mut f.session);
+    f.session.state.shortcut(Action::ToggleFullscreen, None);
+    f.session.state.update_workspaces().unwrap();
+    f.session.present_workspaces().unwrap();
+    let point = (48., 32.).into();
+    f.session.input(TestInput::Motion(48., 32., 1));
+    let selected = f.session.state.focused_target().unwrap();
+    assert_eq!(f.session.state.workspace_target_at(point), Some(selected));
+    assert!(f.session.state.pointer.current_focus().is_some());
+    let before = f.session.workspace_status(HEAD).unwrap();
+    let peer = f.session.workspace_status(1).unwrap();
+    f.submit(1, 2);
+    assert!(f.session.state.discard_scanout(1, 2));
+    f.session.state.withdraw_scanout(HEAD);
+    assert!(f.session.workspace_status(HEAD).is_none());
+    assert_eq!(f.session.workspace_status(1), Some(peer));
+    assert!(f.session.state.workspace_target_at(point).is_none());
+    assert!(f.session.state.window_at(point).is_none());
+    assert!(f.session.state.focused().is_none());
+    f.session.input(TestInput::Motion(48., 32., 12));
+    assert!(f.session.state.pointer.current_focus().is_none());
+    f.submit(1, 3);
+    assert!(f.session.state.workspace_target_at(point).is_none());
+    assert!(f.session.state.flipped(1, 3, ms(30)));
+    assert_eq!(f.session.workspace_status(HEAD), Some(before));
+    assert_eq!(f.session.workspace_status(1), Some(peer));
+    assert_eq!(f.session.state.workspace_target_at(point), Some(selected));
+}
+
+#[test]
+fn fullscreen_follows_only_the_presented_head_and_stops_for_overview() {
+    let mut f = desktop();
+    let s = &mut f.session;
+    add_right(s);
+    s.state.shortcut(Action::ToggleFullscreen, None);
+    s.state.update_workspaces().unwrap();
+    s.present_workspaces().unwrap();
+    s.input(TestInput::Motion(48., 32., 1));
+    assert!(s.state.fullscreen_presented(HEAD));
+    assert!(!s.state.fullscreen_presented(1));
+
+    s.state.shortcut(Action::Overview, None);
+    assert!(!s.state.fullscreen_presented(HEAD));
+    s.present_workspaces().unwrap();
+    assert_eq!(
+        s.workspace_status(HEAD).unwrap().mode,
+        crate::WorkspaceMode::Overview
+    );
+    assert!(!s.state.fullscreen_presented(HEAD));
+    s.state.cancel_navigation();
+    assert!(!s.state.fullscreen_presented(HEAD));
+    s.present_workspaces().unwrap();
+    assert!(s.state.fullscreen_presented(HEAD));
+
+    s.state.shortcut(Action::ToggleFullscreen, None);
+    assert!(!s.state.fullscreen_presented(HEAD));
 }
 
 fn round_trip(f: &mut Fixture, frame: &mut u32, tiles: [(Target, u8); 3]) {

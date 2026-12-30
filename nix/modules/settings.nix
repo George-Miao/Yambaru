@@ -71,6 +71,17 @@ let
           Output signal policy at login. Defaults to sdr. Both auto and hdr request
           HDR with SDR fallback. Changes require a new login.
         '';
+    vrr =
+      optional
+        (enum [
+          "off"
+          "always"
+          "fullscreen"
+        ])
+        ''
+          Adaptive refresh on capable displays. Defaults to off. Fullscreen
+          waits for a presented fullscreen window on this output.
+        '';
     white_nits = optional (between 1 9090) "Reference white in nits.";
     temperature_kelvin = optional (between 2000 10000) ''
       Display temperature in kelvins. Defaults to 6500. Reload to apply;

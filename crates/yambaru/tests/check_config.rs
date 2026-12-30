@@ -227,6 +227,8 @@ fn rejects_bad_files_and_unsafe_desktop_settings_without_dumping_commands() {
         "outputs.Panel.mode='pq'",
         "outputs.Panel.mode='hdr'\noutputs.Panel.white_nits=9091",
         "outputs.Panel.mode='auto'\noutputs.Panel.white_nits=0",
+        "outputs.Panel.vrr='automatic'",
+        "outputs.Panel.vrr=true",
         "outputs.Panel.temperature_kelvin=1999",
         "outputs.Panel.temperature_kelvin=10001",
         "outputs.Panel.temperature_kelvin=3200.5",

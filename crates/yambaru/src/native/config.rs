@@ -10,13 +10,15 @@ use nix::sys::signal::{SIGHUP, SigSet};
 use nix::sys::signalfd::{SfdFlags, SignalFd};
 use serde::Deserialize;
 use yambaru_core::scene::WindowScope;
+use yambaru_ipc::native::VrrPolicy;
 use yambaru_kms::{SignalPolicy, VideoMode};
 use yambaru_render::effects::{Program, WindowProgram};
 use yambaru_wayland::keyboard::{self, Action, Key, Memory, Modifiers, Trigger};
 use yambaru_wayland::native::{Config, MouseProfile, Profile};
 use yambaru_wayland::{
     AppearanceRules, Background, GraphicsConfig, InitialPlacement, OutputConfig, OutputRotation,
-    OverviewCorners, PlacementRules, SceneProfile, Style, Temperature, Timing, WindowConfig,
+    OverviewCorners, PlacementRules, SceneProfile, Style, Temperature, Timing, VrrMode,
+    WindowConfig,
 };
 
 mod include;
@@ -442,6 +444,7 @@ impl Motion {
 struct Output {
     #[serde(default)]
     mode: Mode,
+    vrr: Option<VrrPolicy>,
 
     white_nits: Option<u16>,
     temperature_kelvin: Option<u16>,
@@ -480,6 +483,12 @@ impl Output {
             ),
         };
         let default = OutputConfig::default();
+        let vrr = match self.vrr.unwrap_or(VrrPolicy::Off) {
+            VrrPolicy::Off => VrrMode::Off,
+            VrrPolicy::Always => VrrMode::Always,
+            VrrPolicy::Fullscreen if desktop => VrrMode::Fullscreen,
+            VrrPolicy::Fullscreen => return Err(invalid("fullscreen VRR requires --desktop")),
+        };
         let rotation = match self.rotation {
             None => default.rotation,
             Some(_) if !desktop => return Err(invalid("output rotation requires --desktop")),
@@ -518,6 +527,7 @@ impl Output {
         };
         Ok(OutputConfig {
             mode,
+            vrr,
             timing,
             rotation,
             white_nits,
@@ -1076,7 +1086,7 @@ fn resolve(file: File, policy: Policy, stage: &mut &'static str) -> io::Result<P
         config.touchscreens.insert(name, output);
     }
     config.validate().map_err(invalid)?;
-    *stage = "check output names, mode, scale, white_nits and temperature_kelvin";
+    *stage = "check output names, mode, vrr, scale, white_nits and temperature_kelvin";
     let mut outputs = BTreeMap::new();
     for (connector, output) in file.outputs {
         exact_connector(&connector)?;
@@ -1484,6 +1494,25 @@ mod tests {
             assert!(active.window.is_none());
         });
         mask.thread_set_mask().unwrap();
+    }
+
+    #[test]
+    fn fullscreen_refresh_needs_a_desktop_and_accepts_only_explicit_policies() {
+        let text = br#"
+            version = 1
+            [outputs]
+            DP-1.vrr = "fullscreen"
+            DP-2.vrr = "always"
+            DP-3 = {}
+        "#;
+        assert!(parse(text, Policy::Native).is_err());
+        for policy in [Policy::DesktopLogin, Policy::DesktopReload] {
+            let config = parse(text, policy).unwrap();
+            let heads = config.graphics.outputs;
+            assert_eq!(heads["DP-1"].vrr, VrrMode::Fullscreen);
+            assert_eq!(heads["DP-2"].vrr, VrrMode::Always);
+            assert_eq!(heads["DP-3"].vrr, VrrMode::Off);
+        }
     }
 
     #[test]

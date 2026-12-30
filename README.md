@@ -663,9 +663,9 @@ repeat_rate_hz = 31
 ```
 
 Only `--desktop` accepts `scale`. It defaults to 1 and ranges from 1 to 3
-in steps of 1/120. You can reload [color temperature](#display-temperature).
-Changing any other output setting, including scale, rejects the entire
-update. Restart the session for those changes.
+in steps of 1/120. You can reload [color temperature](#display-temperature)
+and [variable refresh](#variable-refresh). Changing any other output setting,
+including scale, rejects the entire update. Restart the session for those changes.
 
 Each file needs `version = 1`. Include paths are absolute or relative to
 the file that lists them, without shell or wildcard expansion. Tables merge
@@ -697,6 +697,38 @@ The adjustment dims selected color channels. It works on SDR and HDR
 outputs without changing reference white, the monitor mode or colors sent
 to screenshots or screen sharing. A temperature change alone does not
 interrupt a share. It does not calibrate the panel.
+
+### Variable refresh
+
+Adaptive refresh (VRR) is off by default. Set it per monitor and
+[reload the desktop profile](#reload-desktop-settings):
+
+```toml
+[outputs."DP-1"]
+vrr = "fullscreen"
+```
+
+- `"off"` uses fixed refresh.
+- `"always"` requests VRR while the output is ready and the session is unlocked.
+- `"fullscreen"` is desktop-only. It waits for a fullscreen window to
+  reach that monitor, not just a request from the app. Leaving fullscreen,
+  completely covering the app with pinned windows, opening the overview,
+  showing an upper layer-shell surface or locking returns the output to
+  fixed refresh. A small pin can leave the app eligible.
+
+VRR does not select a different [display timing](#display-timing). A monitor
+without driver support continues at fixed refresh. `yam snapshot` reports
+`native.outputs[].vrr` with the requested policy, capability, last verified
+`active` value, `pending` transition and `inactive_reason`. For example,
+`no-fullscreen` means the policy is waiting for content; `unsupported` means
+the display path cannot enable VRR. `active` is not a panel frequency reading.
+
+If an atomic test or commit rejects an enable, Yambaru retries the frame
+at fixed refresh. If a frame reaches the monitor but cannot be verified,
+Yambaru withdraws input and workspace status there until it presents a
+verified replacement. If disabling fails, `restore` can appear
+with `active = true` because the previous enable was the last verified
+state. Reconnect the display if its fixed-refresh restart fails.
 
 ### Display timing
 

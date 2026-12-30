@@ -162,6 +162,7 @@ impl Session {
                 time,
                 sequence,
                 flags: Kind::empty(),
+                variable: false,
             },
         )
     }

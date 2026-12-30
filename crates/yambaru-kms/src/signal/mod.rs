@@ -186,7 +186,11 @@ impl Signal {
         let Phase::Blocked { wake, .. } = self.phase else {
             return None;
         };
-        (wake || custom()).then(|| Self {
+        (wake || custom()).then(|| self.restart())
+    }
+
+    pub fn restart(&self) -> Self {
+        Self {
             state: SignalState {
                 policy: self.state.policy,
                 failure: self.state.failure,
@@ -194,7 +198,7 @@ impl Signal {
                 ..SignalState::default()
             },
             phase: Phase::New,
-        })
+        }
     }
 
     pub fn transition(&self) -> bool {

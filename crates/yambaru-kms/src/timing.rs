@@ -103,7 +103,7 @@ impl Timings {
             Choice::Custom(_) if rollback => Some(TimingFallback::Presentation),
             Choice::Custom(mode) => match enable(mode) {
                 Ok(active) => return Ok((active, mode, None)),
-                Err(e) if card::gone(&e) => return Err(e),
+                Err(e) if card::gone(&e) || crate::scanout::denied(&e) => return Err(e),
                 Err(_) => Some(TimingFallback::Rejected),
             },
         };
@@ -220,12 +220,14 @@ mod tests {
                 .unwrap_err();
             assert_eq!(Errno::from_io_error(&error), Some(Errno::IO));
         }
-        let error = timings
-            .start(false, |mode| {
-                assert_eq!(mode, small);
-                Err::<(), _>(Errno::NODEV.into())
-            })
-            .unwrap_err();
-        assert_eq!(Errno::from_io_error(&error), Some(Errno::NODEV));
+        for loss in [Errno::NODEV, Errno::ACCESS] {
+            let error = timings
+                .start(false, |mode| {
+                    assert_eq!(mode, small);
+                    Err::<(), _>(loss.into())
+                })
+                .unwrap_err();
+            assert_eq!(Errno::from_io_error(&error), Some(loss));
+        }
     }
 }

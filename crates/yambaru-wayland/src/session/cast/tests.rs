@@ -485,6 +485,35 @@ fn a_late_resolve_cannot_complete_a_different_request_on_the_same_stream() {
 }
 
 #[test]
+fn refresh_discard_spares_only_a_confirmed_share_on_another_head() {
+    for (head, refresh_only) in [(0, true), (1, false)] {
+        exercise(|session, mut portal| {
+            session.next_frame = Instant::now();
+            session.dispatch().unwrap();
+            portal.capture(session);
+            let ticket = session.state.next_cast().unwrap();
+            let epoch = session.portal_epoch();
+            session.state.discard_capture(1, true);
+            assert!(session.state.cast_current(&ticket));
+            assert_eq!(session.portal_epoch(), epoch);
+            session.state.discard_capture(head, refresh_only);
+            assert!(!session.state.cast_current(&ticket));
+            assert!(!session.portal_attached());
+            assert_eq!(portal.pixel(127, 95), [0, 0, 0, 255]);
+        });
+    }
+    exercise(|session, mut portal| {
+        portal.capture(session);
+        session.state.discard_capture(1, true);
+        assert!(
+            !session.portal_attached(),
+            "a pending choice can still select the unverified monitor"
+        );
+        assert_eq!(portal.pixel(0, 0), [0, 0, 0, 255]);
+    });
+}
+
+#[test]
 fn switching_stops_an_unfinished_copy_even_if_the_old_indicator_presents_again() {
     exercise(|session, mut portal| {
         session.state.switch_sharing();

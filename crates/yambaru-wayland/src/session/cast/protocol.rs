@@ -153,7 +153,7 @@ enum Attachment {
 
 impl Dispatch<Stream, AtomicBool> for State {
     fn request(
-        _: &mut Self,
+        state: &mut Self,
         _: &Client,
         stream: &Stream,
         request: stream::Request,
@@ -175,6 +175,24 @@ impl Dispatch<Stream, AtomicBool> for State {
                     "destroy the previous frame first",
                 );
             }
+        } else if matches!(request, stream::Request::Destroy)
+            && let Some(grant) = state
+                .cast
+                .grant
+                .as_ref()
+                .filter(|grant| grant.stream == *stream)
+            && let Some(head) = state
+                .heads
+                .iter_mut()
+                .find(|head| head.id == grant.source.frame.head)
+            && head.queued.key.is_some()
+            && head.queued.cast == Some(super::Indicator::Active(grant.source.frame))
+        {
+            // Only the exact accepted submission may retire as an ordinary
+            // receipt. Never redeem a revoked or still-rendering frame.
+            head.queued.cast = Some(super::Indicator::Closed {
+                epoch: state.cast.epoch,
+            });
         }
     }
 

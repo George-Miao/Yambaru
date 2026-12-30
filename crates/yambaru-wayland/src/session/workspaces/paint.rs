@@ -46,6 +46,7 @@ pub(super) struct Targets {
     layout: Option<Mode>,
     has_tabs: bool,
     pub(super) fullscreen: Option<Target>,
+    fullscreen_exposed: bool,
     pub(super) picker: Option<crate::session::cast::Mark>,
     pub(super) labels: Option<Labels>,
     pub(super) overview: Option<Box<Overview>>,
@@ -154,7 +155,90 @@ impl Targets {
     }
 }
 
+impl Workspaces {
+    fn preview_for(&self, output: OutputId) -> Option<Preview> {
+        self.navigation.preview().filter(|preview| {
+            let (Preview::Pan { output: target, .. }
+            | Preview::Switch { output: target, .. }
+            | Preview::Overview { output: target, .. }) = preview;
+            *target == output
+        })
+    }
+}
+
 impl State {
+    // Only a confirmed root can enable adaptive refresh. A pending frame or
+    // policy change can withdraw that evidence, but cannot supply it.
+    pub(in crate::session) fn fullscreen_presented(&self, id: usize) -> bool {
+        let Some(lab) = self.workspaces.as_ref() else {
+            return false;
+        };
+        let Some(&(output, spec)) = lab.heads.get(&id) else {
+            return false;
+        };
+        let Some(target) = lab
+            .displayed
+            .get(&output)
+            .filter(|d| {
+                d.targets.fullscreen_exposed
+                    && d.targets.dialog.is_none()
+                    && !d.targets.is_passive()
+                    && d.preview.is_none()
+            })
+            .and_then(|d| d.targets.fullscreen)
+        else {
+            return false;
+        };
+        if !self.keyboard_active
+            || self.locked()
+            || lab.parked.contains(&output)
+            || lab.preview_for(output).is_some()
+            || lab.displayed_role(target) != Some(Role::Owner)
+            || lab
+                .scene
+                .layout(target.placement.workspace)
+                .and_then(|layout| layout.active_expansion())
+                != Some((target.placement.window, Expansion::Fullscreen))
+        {
+            return false;
+        }
+        let Some(head) = self.heads.iter().find(|head| head.id == id) else {
+            return false;
+        };
+        // Retirement may have removed the root while its pixels remain.
+        self.layers
+            .iter()
+            .any(|layer| self.fullscreen_source(id, target, spec.area, layer))
+            && !head.queued.withdrawn
+            && head.queued.workspace.as_ref().is_none_or(|plan| {
+                plan.targets.fullscreen == Some(target)
+                    && !plan.passive()
+                    && !plan.dialog()
+                    && self.fullscreen_exposed(id, target, &head.queued)
+            })
+    }
+
+    fn fullscreen_source(&self, id: usize, target: Target, area: Rect, layer: &Layer) -> bool {
+        // A popup may outlive its root, and an animating tile may not yet
+        // fill the output. Neither establishes a fullscreen source.
+        layer.output == Some(id)
+            && layer
+                .projection
+                .is_some_and(|p| !p.popup && p.target == target && p.fit.slot() == area)
+            && layer.current(self)
+            && scene::mapped_under(&layer.surface, top(&layer.window).wl_surface())
+    }
+
+    fn fullscreen_exposed(&self, id: usize, target: Target, queued: &Queued) -> bool {
+        let area = self.workspaces.as_ref().unwrap().heads[&id].1.area;
+        !queued.withdrawn
+            && !queued.shell.iter().any(|item| item.band() == Band::Above)
+            && queued.layers.iter().enumerate().any(|(i, layer)| {
+                self.fullscreen_source(id, target, area, layer)
+                    && self.exposed(layer, &queued.layers[..i])
+            })
+    }
+
     pub(super) fn with_drag_sample<R>(
         &mut self,
         at: Duration,
@@ -744,12 +828,7 @@ impl State {
         let lab = self.workspaces.as_ref().expect("workspace session");
         let output = lab.heads[&id].0;
         let workspace = lab.scene.desktop().active(output).expect("connected head");
-        let preview = lab.navigation.preview().filter(|preview| {
-            let (Preview::Pan { output: target, .. }
-            | Preview::Switch { output: target, .. }
-            | Preview::Overview { output: target, .. }) = preview;
-            *target == output
-        });
+        let preview = lab.preview_for(output);
         let mut plan = Box::new(WorkspaceFrame {
             output,
             workspace,
@@ -955,6 +1034,60 @@ impl State {
         self.head(id).queued = queued;
     }
 
+    // KMS reported a physical replacement with no usable scene receipt.
+    // Do not run this on rejection before scanout: the old pixels and
+    // input still agree in that case. Leave unrelated heads live.
+    pub(in crate::session) fn withdraw_scanout(&mut self, id: usize) {
+        self.dirty = true;
+        self.touch_output_lost(id);
+        if !self.locked() {
+            if self.workspaces.is_some() {
+                self.retire_workspace_input(id);
+                self.retire_workspace_focus(id);
+            } else {
+                self.retire_plain_capture(id);
+            }
+        }
+        let head = self.heads.iter_mut().find(|head| head.id == id).unwrap();
+        for panel in head.shell.drain(..) {
+            head.output.leave(&panel.surface);
+        }
+        self.layers.retain(|layer| {
+            if layer.output != Some(id) {
+                return true;
+            }
+            head.output.leave(&layer.surface);
+            false
+        });
+        if let Some(lab) = &mut self.workspaces {
+            let output = lab.heads[&id].0;
+            lab.canvases.remove(&output);
+            lab.methods.retain(|shown| shown.head != id);
+            if let Some(shown) = lab.displayed.remove(&output) {
+                lab.withheld.insert(
+                    output,
+                    super::Withheld {
+                        workspace: shown.workspace,
+                        switches: shown.switches,
+                        dialog: shown.targets.dialog.is_some(),
+                    },
+                );
+            }
+            self.reconcile_dialog();
+        } else if self
+            .focused()
+            .is_some_and(|window| !self.layers.iter().any(|layer| layer.window == *window))
+        {
+            self.focus(None);
+        }
+        if !self.locked() {
+            self.retire_hidden_panels(id);
+            self.sync_layer_input();
+            self.refocus();
+        }
+        self.sync_seat();
+    }
+
     // KMS scanned out an image whose shell or privacy state was withdrawn.
     // The previous selection no longer proves what the user can see. A
     // failed submission, by contrast, leaves the displayed image intact.
@@ -1001,6 +1134,12 @@ impl State {
         let methods = mem::take(&mut plan.methods);
         let publish = !plan.passive();
         let fullscreen = plan.fullscreen();
+        // Removing a pin or an overlay retires its input layer immediately.
+        // It cannot expose the pixels behind it until the reveal flips.
+        plan.targets.fullscreen_exposed = plan
+            .targets
+            .fullscreen
+            .is_some_and(|target| self.fullscreen_exposed(id, target, &queued));
         let output = plan.output;
         let revision = plan.focus_revision;
         let opening_owner = plan.opening_owner;
@@ -1011,10 +1150,11 @@ impl State {
         }
         let refresh = lab.shelf_changed(output, &plan.targets);
         let cleared_dialog = !plan.dialog()
-            && lab
-                .displayed
-                .get(&output)
-                .is_some_and(|old| old.targets.dialog.is_some());
+            && (lab.withheld.get(&output).is_some_and(|lost| lost.dialog)
+                || lab
+                    .displayed
+                    .get(&output)
+                    .is_some_and(|old| old.targets.dialog.is_some()));
         let picker = plan.picker();
         let swiping = lab.navigation.swipe_origin() == Some(plan.workspace);
         let align_insertion = publish
@@ -1135,6 +1275,7 @@ impl Workspaces {
     pub(in crate::session) fn revoke_scene(&mut self) {
         self.canvases.clear();
         self.displayed.clear();
+        self.withheld.clear();
         self.dialog = None;
         self.pages.clear();
         self.ghost = None;
@@ -1158,8 +1299,17 @@ impl Workspaces {
             }
         }
         if presented {
-            let switches = self.displayed.get(&plan.output).map_or(0, |prior| {
-                prior.switches + u64::from(prior.workspace != plan.workspace)
+            let prior = self
+                .withheld
+                .remove(&plan.output)
+                .map(|prior| (prior.workspace, prior.switches))
+                .or_else(|| {
+                    self.displayed
+                        .get(&plan.output)
+                        .map(|prior| (prior.workspace, prior.switches))
+                });
+            let switches = prior.map_or(0, |(workspace, n)| {
+                n + u64::from(workspace != plan.workspace)
             });
             self.displayed.insert(
                 plan.output,

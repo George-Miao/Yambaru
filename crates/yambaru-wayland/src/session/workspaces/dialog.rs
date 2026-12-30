@@ -167,6 +167,7 @@ impl State {
     pub(super) fn dialog_blocks(&self) -> bool {
         self.workspaces.as_ref().is_some_and(|lab| {
             lab.dialog.is_some()
+                || lab.withheld.values().any(|lost| lost.dialog)
                 || lab
                     .displayed
                     .values()

@@ -260,6 +260,7 @@ impl State {
             let retiring = lab.keyboard_output == Some(output);
             lab.parked.insert(output);
             lab.displayed.remove(&output);
+            lab.withheld.remove(&output);
             self.reconcile_dialog();
             if retiring {
                 self.retire_workspace_focus(id);

@@ -29,10 +29,21 @@ impl OutputRotation {
     }
 }
 
-/// Signal and geometry are fixed per connector generation. Temperature is live.
+/// Whether this connector may use adaptive refresh after a verified flip.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum VrrMode {
+    #[default]
+    Off,
+    Always,
+    Fullscreen,
+}
+
+/// Signal and geometry are fixed per connector generation. White point
+/// and adaptive refresh policy may change on reload.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct OutputConfig {
     pub mode: SignalPolicy,
+    pub vrr: VrrMode,
     /// Exact advertised timing to try before the connector's normal mode.
     pub timing: Option<VideoMode>,
     pub rotation: OutputRotation,
@@ -59,6 +70,7 @@ impl Default for OutputConfig {
     fn default() -> Self {
         Self {
             mode: SignalPolicy::Sdr,
+            vrr: VrrMode::Off,
             timing: None,
             rotation: OutputRotation::default(),
             white_nits: Target::SDR.white(),
@@ -76,11 +88,12 @@ pub struct GraphicsConfig {
 }
 
 impl GraphicsConfig {
-    // An entry containing only a temperature may appear or disappear on
-    // reload. Compare the effective fixed policy, including unplugged heads.
+    // An entry containing only live settings may appear or disappear.
+    // Compare the effective fixed policy, including unplugged heads.
     fn fixed_outputs(&self) -> impl Iterator<Item = (&str, OutputConfig)> {
         self.outputs.iter().filter_map(|(name, config)| {
             let fixed = OutputConfig {
+                vrr: VrrMode::Off,
                 temperature: Temperature::NEUTRAL,
                 ..*config
             };
@@ -175,6 +188,12 @@ impl Session {
         }
         for output in config.outputs.values() {
             OutputConfig::scale_120(output.scale.units())?;
+            if !desktop && output.vrr == VrrMode::Fullscreen {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "fullscreen VRR requires the native desktop",
+                ));
+            }
             if !desktop && output.timing.is_some() {
                 return Err(io::Error::new(
                     io::ErrorKind::Unsupported,
@@ -261,7 +280,7 @@ impl Session {
             }
         }
         if let Some(native) = &mut self.native {
-            native.update_temperatures(&mut self.state, self.gpu.as_deref_mut(), &config);
+            native.update_outputs(&mut self.state, self.gpu.as_deref_mut(), &config);
         }
         self.state.graphics = config;
         Ok(())

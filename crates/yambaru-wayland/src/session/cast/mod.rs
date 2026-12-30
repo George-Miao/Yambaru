@@ -68,6 +68,14 @@ pub(super) struct Frame {
     revision: u64,
 }
 
+// Only a client-requested close can retire an already submitted marker
+// as desktop-only. A permission failure leaves its grant unmatched.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Indicator {
+    Active(Frame),
+    Closed { epoch: u64 },
+}
+
 #[derive(Clone)]
 struct Source {
     frame: Frame,
@@ -258,7 +266,7 @@ impl Session {
             && self
                 .native
                 .as_ref()
-                .is_none_or(|native| native.portal_ready())
+                .is_none_or(|native| native.portal_ready(&self.state))
     }
 
     /// A stop can occur while the launcher has not yet handed over the
@@ -318,10 +326,10 @@ impl State {
         self.keyboard_active
             && !self.locked()
             && !self.heads.is_empty()
-            && self
-                .heads
-                .iter()
-                .all(|head| self.workspace_status(head.id).is_some())
+            && self.heads.iter().all(|head| {
+                self.workspace_status(head.id).is_some()
+                    || (self.withheld_scanout(head.id) && self.sharing_elsewhere(head.id))
+            })
     }
 
     fn portal_connected(&self) -> bool {
@@ -433,6 +441,18 @@ impl State {
         }
     }
 
+    // A refresh-only failure can spare exactly one existing grant on
+    // another head. No chooser, switch or outstanding partial admission.
+    pub(super) fn sharing_elsewhere(&self, head: usize) -> bool {
+        self.cast.sharing().is_some_and(|frame| frame.head != head)
+    }
+
+    pub(super) fn discard_capture(&mut self, head: usize, refresh_only: bool) {
+        if !refresh_only || !self.sharing_elsewhere(head) {
+            self.stop_sharing();
+        }
+    }
+
     pub(super) fn sync_cast(&mut self) {
         if self.cast.peer.is_none() {
             return;
@@ -471,6 +491,28 @@ impl State {
             && grant.source.current(self)
             && self.portal_connected())
         .then_some(frame)
+    }
+
+    // A stream can open, close or switch while an ordinary frame is
+    // at KMS. Only Active can confirm an indicator. Neither an unmarked
+    // nor a retiring frame can supply the first shared pixels.
+    pub(super) fn cast_allows_flip(&self, id: usize, submitted: Option<Indicator>) -> bool {
+        let current = self.cast_frame(id);
+        match submitted {
+            Some(Indicator::Active(frame)) => return current == Some(frame),
+            Some(Indicator::Closed { epoch })
+                if epoch != self.cast.epoch || !self.portal_connected() =>
+            {
+                return false;
+            }
+            _ => (),
+        }
+        current.is_none()
+            || self
+                .cast
+                .grant
+                .as_ref()
+                .is_some_and(|grant| grant.phase == Phase::AwaitingIndicator)
     }
 
     pub(super) fn cast_presented(&mut self, frame: Frame) {

@@ -15,9 +15,11 @@ mod seat;
 mod signal;
 mod stamp;
 mod timing;
+mod vrr;
 
 pub use display::{Display, Event, Output, OutputId};
 pub use seat::Devices;
 pub use signal::{Encoding, SignalFailure, SignalPolicy, SignalState};
 pub use stamp::FlipStamp;
 pub use timing::{TimingFallback, VideoMode};
+pub use vrr::{FrameRefresh, VrrFailure, VrrState};

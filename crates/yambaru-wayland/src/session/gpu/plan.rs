@@ -93,7 +93,7 @@ impl Head {
         };
         queued.lock = Some(state.lock_frame(self.id));
         self.members.queued = scene.members.take().unwrap();
-        if self.image.as_ref() == Some(&scene.image) {
+        if !self.scanout_requested && self.image.as_ref() == Some(&scene.image) {
             self.queue.failed(target);
             queued.discard();
             state.head(self.id).queued = queued;

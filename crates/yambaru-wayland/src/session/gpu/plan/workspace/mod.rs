@@ -154,7 +154,8 @@ impl Head {
         let mut queued = std::mem::take(&mut state.head(self.id).queued);
         state.stage_workspace(self.id, &mut queued);
         queued.lock = Some(state.lock_frame(self.id));
-        queued.cast = state.cast_frame(self.id);
+        let grant = state.cast_frame(self.id);
+        queued.cast = grant.map(cast::Indicator::Active);
         let mut scene = self.scene(false);
         let mut shell = self.scene(true);
         let workspace = self.workspace.as_mut().unwrap();
@@ -186,7 +187,7 @@ impl Head {
                 &color.to_le_bytes(),
             )?))
         };
-        let indicator = if let Some(frame) = queued.cast {
+        let indicator = if let Some(frame) = grant {
             let old = previous.and_then(|p| p.indicator.as_ref());
             Some((frame, solid(old.map(|(_, red)| red), 0xffff001f)?))
         } else {
@@ -281,11 +282,12 @@ impl Head {
         // Each indicator epoch needs its own real, full presentation, even
         // when a new grant would paint exactly the same edge as the last.
         let prior = previous
-            .filter(|p| p.current && p.indicator.as_ref().map(|(frame, _)| *frame) == queued.cast);
+            .filter(|p| p.current && p.indicator.as_ref().map(|(frame, _)| *frame) == grant);
         let rect = prior.and_then(|old| next.damage(old, plan.damage(), &shell.image));
         // A new commit may carry callbacks, feedback or input regions even
         // if it kept the old texture. It still needs a real presentation.
         if rect.is_none()
+            && !self.scanout_requested
             // A white point change needs a real resolve, not a redraw of
             // the linear image. Compare the last *presented* temperature.
             && prior.is_some_and(|old| {

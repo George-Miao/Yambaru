@@ -115,10 +115,14 @@ in
         set -- \
           session::gpu::tests::workspace::unanswered_resize_gates_only_the_affected_head \
           session::gpu::tests::workspace::passive_receipts_follow_only_visible_or_authority_changes \
+          session::gpu::tests::workspace::damage::a_refresh_transition_can_flip_without_redrawing_an_idle_workspace \
           session::gpu::tests::workspace::damage::subtexel_source_expands_rounding_error_with_the_viewport \
           session::gpu::tests::workspace::damage::patches_match_a_full_repaint_in_surface_and_buffer_coordinates \
           session::gpu::tests::workspace::damage::rejected_patch_must_be_repaired_even_if_the_next_commit_damages_elsewhere \
           session::gpu::tests::workspace::damage::destroying_a_child_refits_the_root_without_committing_its_app_id_or_configure \
+          session::gpu::tests::layer::fullscreen_refresh_rechecks_occlusion_clipping_and_stale_overlays \
+          session::gpu::tests::layer::a_departed_pin_cannot_reveal_fullscreen_before_the_replacement_flips \
+          session::gpu::tests::cast::a_preapproval_flip_cannot_start_the_stream_or_revoke_the_waiting_grant \
           session::gpu::tests::layer::fullscreen_restores_the_latest_panel_only_on_a_confirmed_flip \
           session::gpu::tests::layer::failed_panel_upload_keeps_its_origin_but_publishes_a_synchronized_grandchild \
           session::gpu::tests::export::export_uses_a_fresh_permitted_scene_and_does_not_publish_a_flip \

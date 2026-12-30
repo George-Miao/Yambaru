@@ -28,6 +28,7 @@ pub(in super::super) struct Stamp {
     pub time: Duration,
     pub sequence: u64,
     pub flags: Kind,
+    pub variable: bool,
 }
 
 /// The current sample remains eligible for later output deadlines even if
@@ -50,14 +51,15 @@ impl Feedback {
     }
 
     pub(super) fn presented(self, head: &Output, stamp: Stamp, refresh: Duration) {
+        // wp_presentation v2 uses the shortest interval when adaptive;
+        // Smithay sends zero to a v1 client for this same observation.
+        let rate = if stamp.variable {
+            Refresh::variable(refresh)
+        } else {
+            Refresh::fixed(refresh)
+        };
         for callback in self.0.take().callbacks.drain(..) {
-            callback.presented(
-                head,
-                stamp.time,
-                Refresh::fixed(refresh),
-                stamp.sequence,
-                stamp.flags,
-            );
+            callback.presented(head, stamp.time, rate, stamp.sequence, stamp.flags);
         }
     }
 }

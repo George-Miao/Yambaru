@@ -22,6 +22,7 @@ pub(super) enum Event {
 #[derive(Default)]
 struct Client {
     compositor: Option<wl_compositor::WlCompositor>,
+    version: u32,
     presentation: Option<wp_presentation::WpPresentation>,
     events: Vec<Event>,
 }
@@ -46,7 +47,9 @@ impl Dispatch<wl_registry::WlRegistry, ()> for Client {
         {
             match interface.as_str() {
                 "wl_compositor" => state.compositor = Some(registry.bind(name, 1, qh, ())),
-                "wp_presentation" => state.presentation = Some(registry.bind(name, 2, qh, ())),
+                "wp_presentation" => {
+                    state.presentation = Some(registry.bind(name, state.version, qh, ()))
+                }
                 _ => (),
             }
         }
@@ -112,6 +115,10 @@ pub(super) struct Peer {
 
 impl Peer {
     pub fn new() -> Self {
+        Self::with_version(2)
+    }
+
+    pub fn with_version(version: u32) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let socket = ListeningSocket::bind_absolute(dir.path().join("test")).unwrap();
         let mut session = Session::new(socket, Target::Headless, || {}).unwrap();
@@ -123,7 +130,10 @@ impl Peer {
             .unwrap();
         let connection = Connection::from_socket(remote).unwrap();
         let mut events = connection.new_event_queue();
-        let mut client = Client::default();
+        let mut client = Client {
+            version,
+            ..Client::default()
+        };
         connection.display().get_registry(&events.handle(), ());
         connection.flush().unwrap();
         session.dispatch().unwrap();

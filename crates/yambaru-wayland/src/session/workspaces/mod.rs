@@ -78,6 +78,14 @@ pub struct WorkspaceStatus {
     pub overview_number: Option<u32>,
 }
 
+// Historical counts and an outstanding typing barrier are the only
+// things an unpublishable replacement inherits from the prior scene.
+struct Withheld {
+    workspace: WorkspaceId,
+    switches: u64,
+    dialog: bool,
+}
+
 struct Displayed {
     picture: motion::Picture,
     focus_revision: u64,
@@ -124,6 +132,7 @@ pub(super) struct Workspaces {
     parked: BTreeSet<OutputId>,
     input: navigation::Input,
     displayed: BTreeMap<OutputId, Displayed>,
+    withheld: BTreeMap<OutputId, Withheld>,
     methods: Vec<paint::ShownMethod>,
     pending_focus: Option<Focus>,
     focus_revision: u64,
@@ -222,6 +231,7 @@ impl Workspaces {
             parked: BTreeSet::new(),
             input: navigation::Input::default(),
             displayed: BTreeMap::new(),
+            withheld: BTreeMap::new(),
             methods: Vec::new(),
             pending_focus: None,
             focus_revision: 0,
@@ -283,6 +293,7 @@ impl Workspaces {
         }
         self.parked.remove(&id);
         self.displayed.remove(&id);
+        self.withheld.remove(&id);
         self.canvases.remove(&id);
         self.methods.retain(|shown| shown.head != head);
         self.pages.remove(&id);
@@ -637,6 +648,14 @@ impl State {
         self.workspaces.as_mut().expect("workspace session").cap = None;
     }
 
+    pub(super) fn withheld_scanout(&self, head: usize) -> bool {
+        self.workspaces.as_ref().is_some_and(|lab| {
+            lab.heads
+                .get(&head)
+                .is_some_and(|(id, _)| lab.withheld.contains_key(id))
+        })
+    }
+
     pub(super) fn workspace_status(&self, head: usize) -> Option<WorkspaceStatus> {
         let lab = self.workspaces.as_ref()?;
         let shown = lab.displayed.get(&lab.heads.get(&head)?.0)?;
@@ -720,17 +739,17 @@ impl State {
         };
         self.picker_blocks()
             || lab.navigation.active()
-            || lab.dialog.is_some()
+            || self.dialog_blocks()
             || lab.displayed.iter().any(|(&output, shown)| {
                 shown.preview.is_some()
-                    || shown.targets.dialog.is_some()
                     || shown.targets.is_passive()
                     || lab.scene.desktop().active(output) != Some(shown.workspace)
             })
             || self.heads.iter().any(|head| {
-                head.queued.workspace.as_ref().is_some_and(|plan| {
-                    !lab.parked.contains(&plan.output) && (plan.passive() || plan.dialog())
-                })
+                head.queued
+                    .workspace
+                    .as_ref()
+                    .is_some_and(|plan| !lab.parked.contains(&plan.output) && plan.passive())
             })
     }
 

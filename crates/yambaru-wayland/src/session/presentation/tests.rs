@@ -43,6 +43,7 @@ fn stamp() -> Stamp {
         time: Duration::new(1 << 33, 123),
         sequence: (1 << 35) + 7,
         flags: Kind::empty(),
+        variable: false,
     }
 }
 
@@ -107,6 +108,31 @@ fn coalescing_preserves_first_deadline_and_rejects_obsolete_ids() {
     queue.disconnect();
     assert!(queue.is_idle());
     assert!(queue.schedule(target(LEFT, 5), now).is_err());
+}
+
+#[test]
+fn adaptive_feedback_uses_the_fastest_interval_only_where_the_protocol_supports_it() {
+    for (version, adaptive) in [(1, 0), (2, 16_000_000)] {
+        let mut peer = Peer::with_version(version);
+        let head = peer.session.outputs[0].head.clone();
+        peer.request(1).presented(
+            &head,
+            Stamp {
+                variable: true,
+                ..stamp()
+            },
+            PERIOD,
+        );
+        assert_eq!(
+            peer.events(),
+            [Event::Presented(1, 1 << 33, 123, adaptive, (1 << 35) + 7)]
+        );
+        peer.request(2).presented(&head, stamp(), PERIOD);
+        assert_eq!(
+            peer.events(),
+            [Event::Presented(2, 1 << 33, 123, 16_000_000, (1 << 35) + 7)]
+        );
+    }
 }
 
 #[test]

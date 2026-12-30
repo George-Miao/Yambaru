@@ -215,11 +215,13 @@ impl Card {
             return Ok(None);
         }
         let mut edid = None;
+        let mut vrr_capable = false;
         for (id, value) in self.get_properties(handle)? {
             if value != 0 {
                 match self.get_property(id)?.name().to_bytes() {
                     b"non-desktop" => return Ok(None),
                     b"EDID" => edid = Some(self.get_property_blob(value)?),
+                    b"vrr_capable" => vrr_capable = value == 1,
                     _ => {}
                 }
             }
@@ -235,6 +237,7 @@ impl Card {
             driver: driver.to_owned(),
             connector,
             edid,
+            vrr_capable,
             timings,
         }))
     }
@@ -321,6 +324,7 @@ pub(super) struct Link {
     pub driver: String,
     pub connector: connector::Info,
     pub edid: Option<Vec<u8>>,
+    pub vrr_capable: bool,
     pub timings: Timings,
 }
 
@@ -332,6 +336,7 @@ impl Link {
             && link.connector.interface() == self.connector.interface()
             && link.connector.interface_id() == self.connector.interface_id()
             && link.edid == self.edid
+            && link.vrr_capable == self.vrr_capable
             && link.timings == self.timings
     }
 }

@@ -8,7 +8,7 @@ pub use cast::{Picked, Screenshot};
 #[cfg(feature = "test-input")]
 pub use gpu::FrameMetrics;
 pub use gpu::{Export, ExportPermit};
-pub use graphics::{GraphicsConfig, OutputConfig, OutputRotation, WindowConfig};
+pub use graphics::{GraphicsConfig, OutputConfig, OutputRotation, VrrMode, WindowConfig};
 use host::Nested;
 pub use native::{NativeOutput, NativeStatus};
 use render::{Head, VirtualOutput};
@@ -401,10 +401,15 @@ impl Session {
         if !self.state.locked() {
             self.dispatch_desktop();
         }
-        if let Some(gpu) = &mut self.gpu {
+        if self.gpu.is_some() {
             for (surface, root) in self.state.buffers.dispatch()? {
                 self.state.published(&surface, root);
             }
+        }
+        if let Some(native) = &mut self.native {
+            native.sync_vrr(&mut self.state, self.gpu.as_deref_mut())?;
+        }
+        if let Some(gpu) = &mut self.gpu {
             gpu.dispatch(&mut self.state, self.native.as_deref_mut())?;
         } else if let Some(native) = &mut self.native {
             native.paint(&mut self.state, &mut self.renderer)?;

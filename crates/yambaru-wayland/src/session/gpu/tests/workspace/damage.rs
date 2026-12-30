@@ -385,3 +385,23 @@ fn subtexel_source_expands_rounding_error_with_the_viewport() {
         );
     });
 }
+
+#[test]
+#[ignore = "requires isolated Lavapipe"]
+fn a_refresh_transition_can_flip_without_redrawing_an_idle_workspace() {
+    render_desktop(async |session| {
+        let canvas = Canvas::new(session).await;
+        let (_, shown) = canvas.show(session).await;
+        for _ in 0..2 {
+            session
+                .gpu
+                .as_mut()
+                .unwrap()
+                .request_scanout(&mut session.state, 0);
+            let target = wait(session, 0).await;
+            assert_eq!(session.gpu_frame(0).unwrap().repaint(), [0; 4]);
+            assert!(session.resolved(0, Kind::Sdr).unwrap().1 == shown);
+            assert!(session.flip(target, session.state.started.elapsed(), target.frame));
+        }
+    });
+}

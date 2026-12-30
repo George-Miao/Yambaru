@@ -42,6 +42,28 @@ pub(super) async fn receive(session: &mut Session, portal: &mut Portal) {
 
 #[test]
 #[ignore = "requires isolated Lavapipe"]
+fn a_preapproval_flip_cannot_start_the_stream_or_revoke_the_waiting_grant() {
+    workspace::render(1, async |session| {
+        workspace::settle(session).await;
+        let mut portal = Portal::new(session);
+        session.input(TestInput::Motion(400., 280., 1));
+        let ordinary = wait(session, 0).await;
+        portal.start(session, 0, true);
+        portal.capture(session);
+        assert!(session.flip(ordinary, Duration::from_secs(18), 2));
+        let indicator = wait(session, 0).await;
+        assert!(session.portal_attached());
+        assert!(!portal.read(session));
+        assert_eq!(portal.pixel(400, 280), [0; 4]);
+        assert!(session.flip(indicator, STAMP, 3));
+        receive(session, &mut portal).await;
+        assert_eq!(portal.presented(), Some(STAMP));
+        assert!(portal.pixel(400, 280)[0] > 235);
+    });
+}
+
+#[test]
+#[ignore = "requires isolated Lavapipe"]
 fn cast_needs_its_own_indicator_flip_and_does_not_consume_the_cli_export() {
     workspace::render(1, async |session| {
         session.input(TestInput::Motion(400., 280., 1));
@@ -56,7 +78,12 @@ fn cast_needs_its_own_indicator_flip_and_does_not_consume_the_cli_export() {
         assert_eq!(portal.pixel(400, 280), BLACK);
         portal.start(session, 0, true);
         portal.capture(session);
-        assert!(!session.flip(stale, Duration::from_secs(18), 2));
+        // The desktop flipped, not the replacement's indicator. Keep the
+        // broker up while refusing to publish either grant's pixels.
+        assert!(session.flip(stale, Duration::from_secs(18), 2));
+        assert!(session.portal_attached());
+        assert!(session.state.next_cast().is_none());
+        assert_eq!(portal.presented(), None);
 
         let fresh = wait(session, 0).await;
         let [blue, green, red, _] = pixel(session, 0, 0, 240);

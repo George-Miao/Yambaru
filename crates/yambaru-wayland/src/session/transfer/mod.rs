@@ -212,6 +212,20 @@ impl State {
         self.dirty = true;
     }
 
+    // A modifier move need not have a focused surface. The initial press
+    // identifies its output even if the user has since crossed a seam.
+    pub(super) fn retire_plain_capture(&mut self, id: usize) {
+        if let Some(start) = self.pointer.grab_start_data()
+            && self.space.output_under(start.location).any(|output| {
+                self.heads
+                    .iter()
+                    .any(|head| head.id == id && head.output == *output)
+            })
+        {
+            self.disarm(self.time());
+        }
+    }
+
     pub(super) fn cancel_transfer(&mut self, time: u32) {
         if self.transfer_active() {
             self.disarm(time);

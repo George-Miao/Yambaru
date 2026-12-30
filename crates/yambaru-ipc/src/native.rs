@@ -117,6 +117,9 @@ pub struct Output {
     /// omit this even on a neutral display.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub temperature_kelvin: Option<u16>,
+    /// Omitted on providers predating adaptive refresh support.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vrr: Option<Vrr>,
     pub signal: Signal,
 
     /// Last completed page flip, not the most recent submission. Cleared on
@@ -139,6 +142,42 @@ pub struct Output {
     /// Present only when the completed frame displayed a workspace.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub workspace: Option<Workspace>,
+}
+
+/// Adaptive refresh on this connector. `active` describes a confirmed
+/// CRTC property, not the physical frequency of the display panel.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct Vrr {
+    pub requested: VrrPolicy,
+    pub capable: bool,
+    pub active: bool,
+    pub pending: bool,
+    /// Failure takes precedence over eligibility. After a rejected disable,
+    /// active remains the last verified value until fixed refresh is proven.
+    pub inactive_reason: Option<VrrReason>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum VrrPolicy {
+    Off,
+    Always,
+    Fullscreen,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum VrrReason {
+    Disabled,
+    Unsupported,
+    Locked,
+    Unsettled,
+    NoFullscreen,
+    Pending,
+    Test,
+    Commit,
+    Verification,
+    Restore,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]

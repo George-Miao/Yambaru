@@ -421,6 +421,118 @@ fn replacing_the_screenshot_output_during_encoding_invalidates_its_receipt() {
 }
 
 #[test]
+fn refresh_recovery_keeps_a_verified_peers_stream_through_stale_shell_replacement() {
+    use super::super::Receipt;
+    let mut f = two_tiles();
+    add_right(&mut f.session);
+    let mut portal = Portal::new(&mut f.session);
+    portal.start(&mut f.session, HEAD, false);
+    portal.capture(&mut f.session);
+    f.submit(1, 1);
+    assert!(f.session.state.flipped(1, 1, ms(10)));
+    f.session.state.paint_cast();
+    let epoch = f.session.portal_epoch();
+    f.session.state.discard_capture(1, true);
+    f.session.state.withdraw_scanout(1);
+    let replacement = Receipt::RecoveringRefresh.rejected(true);
+    f.session.state.withdraw_scanout(1);
+    f.session.state.sync_cast();
+    assert!(replacement.preserves_grant(&f.session.state, 1));
+    assert!(!replacement.preserves_grant(&f.session.state, HEAD));
+    assert!(
+        !replacement
+            .rejected(false)
+            .preserves_grant(&f.session.state, 1)
+    );
+    assert_eq!(f.session.portal_epoch(), epoch);
+    assert!(f.session.workspace_status(1).is_none());
+    f.submit(1, 2);
+    assert!(f.session.state.flipped(1, 2, ms(20)));
+    f.session.state.paint_cast();
+    assert!(portal.read(&mut f.session));
+    assert_eq!(portal.pixel(72, 40), [185, 185, 185, 255]);
+}
+
+#[test]
+fn a_retired_indicator_does_not_disconnect_a_switch_or_an_idle_broker() {
+    for switching in [false, true] {
+        let mut f = two_tiles();
+        let mut portal = Portal::new(&mut f.session);
+        portal.start(&mut f.session, HEAD, false);
+        f.submit(1, 1);
+        assert!(f.session.state.flipped(1, 1, ms(10)));
+        portal.capture(&mut f.session);
+        let epoch = f.session.portal_epoch();
+        f.submit(1, 2);
+        if switching {
+            f.session.state.switch_sharing();
+            assert!(f.session.take_sharing_switch().is_some());
+        }
+        portal.close(&mut f.session);
+        assert!(portal.failed());
+        assert!(f.session.state.flipped(1, 2, ms(20)));
+        f.session.state.sync_cast();
+        assert!(f.session.portal_attached());
+        assert!(f.session.portal_ready());
+        assert_eq!(f.session.portal_epoch(), epoch);
+        assert_eq!(portal.pixel(72, 40), [0, 0, 0, 255]);
+        portal.start(&mut f.session, HEAD, false);
+        portal.capture(&mut f.session);
+        assert!(f.session.state.next_cast().is_none());
+        f.submit(1, 3);
+        assert!(f.session.state.flipped(1, 3, ms(30)));
+        f.session.state.paint_cast();
+        assert!(!portal.read(&mut f.session));
+        f.submit(1, 4);
+        assert!(f.session.state.flipped(1, 4, ms(40)));
+        f.session.state.paint_cast();
+        assert!(portal.read(&mut f.session));
+        assert_eq!(portal.presented(), Some(ms(40)));
+        assert_eq!(portal.pixel(72, 40), [185, 185, 185, 255]);
+    }
+}
+
+#[test]
+fn an_explicit_stop_also_rejects_a_voluntarily_closed_inflight_marker() {
+    let mut f = two_tiles();
+    let mut portal = Portal::new(&mut f.session);
+    portal.start(&mut f.session, HEAD, false);
+    f.submit(1, 1);
+    portal.close(&mut f.session);
+    f.session.state.stop_sharing();
+    assert!(!f.session.state.flipped(1, 1, ms(10)));
+    assert!(!f.session.portal_attached());
+}
+
+#[test]
+fn an_ordinary_flip_after_approval_neither_releases_pixels_nor_revokes_the_choice() {
+    let mut f = two_tiles();
+    let mut portal = Portal::new(&mut f.session);
+    f.submit(1, 1);
+    portal.start(&mut f.session, HEAD, false);
+    portal.capture(&mut f.session);
+    let epoch = f.session.portal_epoch();
+    assert!(f.session.state.flipped(1, 1, ms(10)));
+    f.session.state.sync_cast();
+    f.session.state.paint_cast();
+    assert!(f.session.workspace_status(HEAD).is_some());
+    assert_eq!(f.session.portal_epoch(), epoch);
+    assert!(f.session.portal_attached());
+    assert!(!portal.read(&mut f.session));
+    assert_eq!(portal.pixel(72, 40), [0; 4]);
+    f.submit(1, 2);
+    assert!(f.session.state.flipped(1, 2, ms(20)));
+    f.session.state.paint_cast();
+    assert!(!portal.read(&mut f.session));
+    f.submit(1, 3);
+    assert!(f.session.state.flipped(1, 3, ms(30)));
+    f.session.state.paint_cast();
+    assert!(portal.read(&mut f.session));
+    assert_eq!(portal.presented(), Some(ms(30)));
+    assert_eq!(portal.pixel(72, 40), [185, 185, 185, 255]);
+}
+
+#[test]
 fn local_screenshot_cannot_consume_or_replace_a_portal_grant() {
     let mut f = two_tiles();
     let mut portal = Portal::new(&mut f.session);

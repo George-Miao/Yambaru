@@ -11,7 +11,7 @@ pub use session::{
     Announcement, AppearanceRules, Background, Export, ExportPermit, Feedback, GrabOwner,
     GraphicsConfig, InitialPlacement, NativeOutput, NativeStatus, OutputConfig, OutputRotation,
     OverviewCorners, Picked, PlacementEffect, PlacementOutput, PlacementRules, PlacementWorkspace,
-    SceneProfile, Screenshot, Session, Target, TestInput, WindowConfig, WorkspaceMode,
+    SceneProfile, Screenshot, Session, Target, TestInput, VrrMode, WindowConfig, WorkspaceMode,
     WorkspaceStatus, keyboard,
 };
 pub use trackpad::{Trackpad, TrackpadError};

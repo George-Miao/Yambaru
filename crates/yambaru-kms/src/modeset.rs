@@ -70,6 +70,12 @@ struct Field {
     kind: Kind,
 }
 
+impl Field {
+    fn supports_vrr(&self) -> bool {
+        self.mutable && matches!(self.kind, Kind::Range(0, 1..))
+    }
+}
+
 enum Kind {
     Range(u64, u64),
     Blob,
@@ -85,6 +91,7 @@ impl<H: ResourceHandle> Object<H> for Properties<H> {
     fn lookup(&self, name: &str) -> Option<Field> {
         let (info, value) = self.get(name)?;
         let kind = match info.value_type() {
+            property::ValueType::Boolean => Kind::Range(0, 1),
             property::ValueType::UnsignedRange(min, max) if min <= max => Kind::Range(*min, *max),
             property::ValueType::Blob => Kind::Blob,
             _ if name == "Colorspace" => bt2020(info).map_or(Kind::Other, Kind::Bt2020),
@@ -250,9 +257,41 @@ impl Route {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum Check {
+    Signal(Option<u16>),
+    Vrr(bool),
+}
+
+// A single CRTC query covers both checks. A color or route mismatch need
+// not imply a refresh failure, nor vice versa. No baseline on FB-only flips.
+pub(super) struct Readback {
+    pub status: io::Result<()>,
+    pub fixed: Option<bool>,
+}
+
+impl Readback {
+    pub fn single(status: io::Result<()>) -> Self {
+        Self {
+            status,
+            fixed: None,
+        }
+    }
+
+    pub fn initial(self) -> io::Result<()> {
+        self.status?;
+        if self.fixed == Some(false) {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok(())
+    }
+}
+
 pub(super) struct Modeset {
     pub route: Route,
     active: property::Handle,
+    vrr: Option<property::Handle>,
+    pub vrr_capable: bool,
     fb: property::Handle,
     fb_index: usize,
     connector: connector::Handle,
@@ -277,6 +316,7 @@ impl Modeset {
             route,
             timing.size(),
             initial,
+            link.vrr_capable,
             &connector,
             &controller,
             &plane,
@@ -300,7 +340,7 @@ impl Modeset {
         modeset.on.keep_primary();
         // Reject a mismatched route before publishing its geometry. The first
         // composed frame must still pass independent flip-time verification.
-        if let Err(error) = modeset.verify(card, None) {
+        if let Err(error) = modeset.verify(card, Check::Signal(None)).initial() {
             let _ = modeset.disable(card);
             return Err(error);
         }
@@ -311,6 +351,7 @@ impl Modeset {
         route: Route,
         (width, height): (u16, u16),
         initial: framebuffer::Handle,
+        vrr_capable: bool,
         connector: &impl Object<connector::Handle>,
         controller: &impl Object<crtc::Handle>,
         plane: &impl Object<plane::Handle>,
@@ -330,9 +371,21 @@ impl Modeset {
         connector.optional(&mut on, "link-status", 0);
         on.add(crtc.into(), active, 1);
         let mode_index = on.add(crtc.into(), mode, 0);
-        for name in ["DEGAMMA_LUT", "CTM", "GAMMA_LUT", "VRR_ENABLED"] {
+        for name in ["DEGAMMA_LUT", "CTM", "GAMMA_LUT"] {
             controller.optional(&mut on, name, 0);
         }
+        let field = controller.lookup("VRR_ENABLED");
+        let vrr_capable = vrr_capable && field.as_ref().is_some_and(Field::supports_vrr);
+        // Clear an inherited enable even on a connector that cannot use VRR.
+        let vrr = match field {
+            Some(field) if field.mutable => {
+                on.add(crtc.into(), field.id, 0);
+                off.add_raw_property(crtc.into(), field.id, 0);
+                Some(field.id)
+            }
+            Some(field) if field.value != 0 => return Err(io::ErrorKind::Unsupported.into()),
+            _ => None,
+        };
         let fb_index = on.add(route.plane.into(), fb, u64::from(u32::from(initial)));
         for (name, value) in [
             ("CRTC_ID", id),
@@ -351,6 +404,8 @@ impl Modeset {
             Self {
                 route,
                 active,
+                vrr,
+                vrr_capable,
                 fb,
                 fb_index,
                 connector: connector.handle(),
@@ -412,38 +467,107 @@ impl Modeset {
         result
     }
 
-    pub fn verify(&self, card: &Card, peak: Option<u16>) -> io::Result<()> {
-        self.readback(
-            peak,
-            |on| {
-                on.verify(card, self.connector)?;
-                on.verify(card, self.route.crtc)?;
-                on.verify(card, self.route.plane)
-            },
-            |blob| card.get_property_blob(blob),
-        )
+    pub fn verify(&self, card: &Card, check: Check) -> Readback {
+        let actual = match card.get_properties(self.route.crtc) {
+            Ok(actual) => actual,
+            Err(error) => return Readback::single(Err(error)),
+        };
+        let (properties, values) = actual.as_props_and_values();
+        match check {
+            Check::Signal(peak) => self.readback(
+                peak,
+                properties,
+                values,
+                |on| {
+                    on.verify(card, self.connector)?;
+                    on.verify(card, self.route.plane)
+                },
+                |blob| card.get_property_blob(blob),
+            ),
+            Check::Vrr(enabled) => Readback::single(self.verify_vrr(enabled, properties, values)),
+        }
     }
 
     pub fn readback(
         &self,
         peak: Option<u16>,
-        properties: impl FnOnce(&Request) -> io::Result<()>,
+        controller: &[property::Handle],
+        values: &[u64],
+        route: impl FnOnce(&Request) -> io::Result<()>,
         metadata: impl FnOnce(u64) -> io::Result<Vec<u8>>,
-    ) -> io::Result<()> {
-        properties(&self.on)?;
-        if let Some(peak) = peak {
-            let blob = self
-                .on
-                .value(self.colors.metadata.expect("negotiated HDR metadata"));
-            if metadata(blob)? != signal::metadata(peak) {
-                return Err(io::ErrorKind::InvalidData.into());
+    ) -> Readback {
+        let Readback { status, fixed } = self.controller(&self.on, controller, values);
+        let status = (|| {
+            status?;
+            route(&self.on)?;
+            if let Some(peak) = peak {
+                let blob = self
+                    .on
+                    .value(self.colors.metadata.expect("negotiated HDR metadata"));
+                if metadata(blob)? != signal::metadata(peak) {
+                    return Err(io::ErrorKind::InvalidData.into());
+                }
             }
+            Ok(())
+        })();
+        Readback { status, fixed }
+    }
+
+    pub fn controller(
+        &self,
+        request: &Request,
+        properties: &[property::Handle],
+        values: &[u64],
+    ) -> Readback {
+        Readback {
+            status: request.compare_except(self.route.crtc.into(), properties, values, self.vrr),
+            fixed: self
+                .vrr
+                .map(|_| self.verify_vrr(false, properties, values).is_ok()),
+        }
+    }
+
+    pub fn verify_vrr(
+        &self,
+        enabled: bool,
+        properties: &[property::Handle],
+        values: &[u64],
+    ) -> io::Result<()> {
+        let property = self.vrr.expect("negotiated VRR");
+        if !properties
+            .iter()
+            .zip(values)
+            .any(|(&id, &value)| id == property && value == u64::from(enabled))
+        {
+            return Err(io::ErrorKind::InvalidData.into());
         }
         Ok(())
     }
 
-    pub fn flip(&mut self, card: &Card, fb: framebuffer::Handle, cookie: u64) -> io::Result<()> {
-        atomic::flip(card, self.route.plane.into(), self.fb, fb.into(), cookie)?;
+    pub fn flip(
+        &mut self,
+        fb: framebuffer::Handle,
+        cookie: u64,
+        change: Option<bool>,
+        submit: impl FnMut(&atomic::Arrays<'_>, Flags, u64) -> io::Result<()>,
+    ) -> Result<(), (SignalFailure, io::Error)> {
+        // Leave the complete signal transaction's VRR baseline at zero:
+        // waking or rolling back color must never inherit an enable.
+        let vrr = change.map(|enabled| {
+            (
+                self.route.crtc.into(),
+                self.vrr.expect("negotiated VRR"),
+                enabled,
+            )
+        });
+        atomic::flip(
+            self.route.plane.into(),
+            self.fb,
+            fb.into(),
+            vrr,
+            cookie,
+            submit,
+        )?;
         self.on.set(self.fb_index, u64::from(u32::from(fb)));
         Ok(())
     }
@@ -452,6 +576,9 @@ impl Modeset {
     /// The next full transaction will enable scanout with a fresh framebuffer.
     pub fn standby(&self, request: &mut Request) {
         request.add(self.route.crtc.into(), self.active, 0);
+        if let Some(vrr) = self.vrr {
+            request.add(self.route.crtc.into(), vrr, 0);
+        }
     }
 
     pub fn disable(&mut self, card: &Card) -> io::Result<()> {
@@ -476,6 +603,7 @@ pub(super) mod tests {
             let offset = self.2.iter().position(|&field| field == name)?;
             let kind = match name {
                 "max bpc" => Kind::Range(8, 12),
+                "VRR_ENABLED" => Kind::Range(0, 1),
                 "HDR_OUTPUT_METADATA" => Kind::Blob,
                 "Colorspace" => Kind::Bt2020(9),
                 _ => Kind::Other,
@@ -489,7 +617,7 @@ pub(super) mod tests {
         }
     }
 
-    pub(crate) fn panel() -> Modeset {
+    pub(crate) fn panel(vrr_capable: bool) -> Modeset {
         let route = Route {
             crtc: from_u32(12).unwrap(),
             plane: from_u32(13).unwrap(),
@@ -530,6 +658,7 @@ pub(super) mod tests {
             route,
             (1920, 1080),
             from_u32(40).unwrap(),
+            vrr_capable,
             &connector,
             &controller,
             &plane,
@@ -538,6 +667,30 @@ pub(super) mod tests {
         mode.on.set(slot, 88);
         mode.on.keep_primary();
         mode
+    }
+
+    #[test]
+    fn vrr_requires_a_writable_range_with_both_fixed_and_variable_values() {
+        for (mutable, kind, expected) in [
+            (true, Kind::Range(0, 1), true),
+            (false, Kind::Range(0, 1), false),
+            (true, Kind::Range(1, 1), false),
+            (true, Kind::Range(0, 0), false),
+            (true, Kind::Other, false),
+        ] {
+            let field = Field {
+                id: from_u32(11).unwrap(),
+                mutable,
+                value: 0,
+                kind,
+            };
+            assert_eq!(field.supports_vrr(), expected);
+        }
+        let mode = panel(true);
+        assert!(
+            mode.verify_vrr(true, &[from_u32(6).unwrap()], &[1])
+                .is_err()
+        );
     }
 
     #[test]

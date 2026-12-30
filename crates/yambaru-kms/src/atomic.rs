@@ -44,7 +44,7 @@ impl Arrays<'_> {
             ..Default::default()
         };
         // SAFETY: DRM_IOCTL_MODE_ATOMIC takes drm_mode_atomic by reference.
-        // The two private constructors produce one count per object and one
+        // The private constructors produce one count per object and one
         // property/value pair per count unit. All arrays live through the
         // ioctl; only the integer cookie, not a pointer, survives the copy.
         unsafe { ioctl(card, Updater::<ATOMIC, _>::new(&mut request))? };
@@ -55,19 +55,29 @@ impl Arrays<'_> {
 const FLIP: Flags = Flags::NONBLOCK.union(Flags::PAGE_FLIP_EVENT);
 
 pub(super) fn flip(
-    card: &Card,
     plane: u32,
     fb: property::Handle,
     value: u32,
+    vrr: Option<(u32, property::Handle, bool)>,
     cookie: u64,
-) -> io::Result<()> {
-    Arrays {
+    mut submit: impl FnMut(&Arrays<'_>, Flags, u64) -> io::Result<()>,
+) -> Result<(), (SignalFailure, io::Error)> {
+    if let Some((crtc, property, enabled)) = vrr {
+        let arrays = Arrays {
+            objects: &[crtc, plane],
+            counts: &[1, 1],
+            properties: &[property.into(), fb.into()],
+            values: &[enabled.into(), value.into()],
+        };
+        return checked(Some(cookie), |flags, key| submit(&arrays, flags, key));
+    }
+    let arrays = Arrays {
         objects: &[plane],
         counts: &[1],
         properties: &[fb.into()],
         values: &[value.into()],
-    }
-    .submit(card, FLIP, cookie)
+    };
+    submit(&arrays, FLIP, cookie).map_err(|e| (SignalFailure::Commit, e))
 }
 
 /// One contiguous group per object. The property layout is immutable after
@@ -137,9 +147,22 @@ impl Request {
         properties: &[property::Handle],
         values: &[u64],
     ) -> io::Result<()> {
+        self.compare_except(id, properties, values, None)
+    }
+
+    pub fn compare_except(
+        &self,
+        id: u32,
+        properties: &[property::Handle],
+        values: &[u64],
+        separate: Option<property::Handle>,
+    ) -> io::Result<()> {
         let index = self.objects.iter().position(|&item| item == id).unwrap();
         let start = self.counts[..index].iter().sum::<u32>() as usize;
         for i in start..start + self.counts[index] as usize {
+            if separate.map(u32::from) == Some(self.properties[i]) {
+                continue;
+            }
             if !properties.iter().zip(values).any(|(&prop, &value)| {
                 u32::from(prop) == self.properties[i] && value == self.values[i]
             }) {

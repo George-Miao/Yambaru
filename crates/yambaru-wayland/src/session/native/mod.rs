@@ -17,7 +17,7 @@ use smithay::{
     wayland::pointer_gestures::PointerGesturesState,
 };
 use yambaru_color::{Target as Destination, Temperature};
-use yambaru_kms::{Display, Encoding, Event, OutputId, SignalFailure, SignalState, TimingFallback};
+use yambaru_kms::{Display, Encoding, Event, FrameRefresh, OutputId, SignalFailure, SignalState, TimingFallback, VrrState};
 use yambaru_render::{DrmNode, Frame, Renderer};
 
 #[cfg(all(test, feature = "test-input"))]
@@ -25,7 +25,7 @@ pub(in crate::session) use rate::sample_fps;
 pub(in crate::session) use rate::{fps, reset_fps};
 
 use super::{
-    GrabOwner, GraphicsConfig, OutputConfig, Session, State, WorkspaceStatus, gpu::Pipeline, keyboard,
+    GrabOwner, GraphicsConfig, OutputConfig, Session, State, VrrMode, WorkspaceStatus, gpu::Pipeline, keyboard,
     presentation::Stamp, server,
 };
 use crate::native::{Config, Input, Mouse, Pad, Stats, Switches};
@@ -61,6 +61,10 @@ pub struct NativeOutput<'a> {
     pub white_nits: u16,
     /// Requested display adjustment, not a panel measurement or flip receipt.
     pub temperature_kelvin: u16,
+    pub vrr_mode: VrrMode,
+    /// The current policy permits adaptive scanout on this output.
+    pub vrr_eligible: bool,
+    pub vrr: VrrState,
 
     /// Last confirmed flip in this generation, never a submitted frame.
     pub presented_frame: Option<u64>,
@@ -83,6 +87,7 @@ pub struct NativeStatus<'a> {
     pub vulkan: bool,
 
     screens: &'a [Screen],
+    display: &'a Display,
     state: &'a State,
     pub pointer: [f64; 2],
 
@@ -118,13 +123,19 @@ impl NativeStatus<'_> {
                 timing_fallback: screen.mode.timing_fallback,
                 rotation: screen.head.current_transform().degrees(),
                 scale: screen.head.current_scale().fractional_scale(),
-                presented_frame: screen.presented,
+                presented_frame: screen.receipt.frame(),
                 fps: sample.map(|s| s.fps),
                 last_frame_us: sample.map(|s| s.last_frame_us),
                 workspace: self.state.workspace_status(screen.mode.id.get() as usize),
                 signal: screen.signal,
                 white_nits: screen.white_nits,
                 temperature_kelvin: screen.temperature.kelvin(),
+                vrr_mode: screen.vrr_mode,
+                vrr_eligible: screen.vrr_eligible(self.state),
+                vrr: self
+                    .display
+                    .vrr(screen.mode.id)
+                    .expect("live display generation"),
             }
         })
     }
@@ -187,6 +198,35 @@ enum Activation {
     Ready,
 }
 
+#[derive(Clone, Copy)]
+enum Receipt {
+    Absent,
+    RecoveringRefresh,
+    Presented(u64),
+}
+
+impl Receipt {
+    // A verified CRTC can still have a withdrawn shell frame. It does
+    // not restore this head's authority or revoke a sibling's grant.
+    fn rejected(self, settled: bool) -> Self {
+        match self {
+            Self::RecoveringRefresh if settled => Self::RecoveringRefresh,
+            _ => Self::Absent,
+        }
+    }
+
+    fn preserves_grant(self, state: &State, id: usize) -> bool {
+        matches!(self, Self::RecoveringRefresh) && state.sharing_elsewhere(id)
+    }
+
+    fn frame(self) -> Option<u64> {
+        match self {
+            Self::Presented(frame) => Some(frame),
+            Self::Absent | Self::RecoveringRefresh => None,
+        }
+    }
+}
+
 struct Screen {
     mode: yambaru_kms::Output,
     head: Output,
@@ -194,8 +234,11 @@ struct Screen {
     signal: SignalState,
     white_nits: u16,
     temperature: Temperature,
+    vrr_mode: VrrMode,
+    // None forces reconciliation after a flip even if policy did not change.
+    vrr_request: Option<bool>,
     filter: Option<Box<temperature::Filter>>,
-    presented: Option<u64>,
+    receipt: Receipt,
     // Only a matching, confirmed flip lets the next alternating slot reuse
     // these pixels. The display never lends it before then.
     damage: Option<slot::Damage>,
@@ -333,6 +376,7 @@ impl Session {
             active: native.seat != Activation::Disabled,
             vulkan: self.gpu.is_some(),
             screens: &native.screens,
+            display: &native.display,
             state,
             pointer,
             focus: if locked { None } else { state.focus_id() },
@@ -371,23 +415,63 @@ impl Native {
 
     // A chooser can expose any monitor. A requested policy is not evidence
     // that activation or fallback has reached a verified scanout.
-    pub(super) fn portal_ready(&self) -> bool {
+    pub(super) fn portal_ready(&self, state: &State) -> bool {
         self.seat == Activation::Ready
             && !self.screens.is_empty()
-            && self.screens.iter().all(Screen::ready)
+            && self.screens.iter().all(|screen| {
+                screen.ready()
+                    || (screen.signal.settled
+                        && screen
+                            .receipt
+                            .preserves_grant(state, screen.mode.id.get() as usize))
+            })
     }
 
-    pub(super) fn update_temperatures(
+    pub(super) fn sync_vrr(
+        &mut self,
+        state: &mut State,
+        mut gpu: Option<&mut Pipeline>,
+    ) -> io::Result<()> {
+        if self.seat != Activation::Ready || self.paused() {
+            return Ok(());
+        }
+        for screen in &mut self.screens {
+            // A withheld receipt is not a policy change. Keep any failure
+            // latched until the recovery frame itself has been verified.
+            if !screen.ready() {
+                continue;
+            }
+            let enable = screen.vrr_eligible(state);
+            if screen.vrr_request != Some(enable) {
+                // Only request a new composition for a CRTC change which can
+                // proceed now. A pending flip supplies its own next wake.
+                if self.display.request_vrr(screen.mode.id, enable)? {
+                    if let Some(gpu) = gpu.as_deref_mut() {
+                        gpu.request_scanout(state, screen.mode.id.get() as usize);
+                    } else {
+                        screen.dirty = true;
+                    }
+                }
+                screen.vrr_request = Some(enable);
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn update_outputs(
         &mut self,
         state: &mut State,
         mut gpu: Option<&mut Pipeline>,
         config: &GraphicsConfig,
     ) {
         for screen in &mut self.screens {
-            let next = config
+            let output = config
                 .outputs
                 .get(&screen.mode.connector)
-                .map_or(Temperature::NEUTRAL, |output| output.temperature);
+                .copied()
+                .unwrap_or_default();
+            screen.vrr_mode = output.vrr;
+            let next = output.temperature;
             if screen.temperature == next {
                 continue;
             }
@@ -449,27 +533,46 @@ impl Native {
                     reset_fps(&screen.head);
                     screen.damage = None;
                     screen.signal = self.display.signal(id)?;
-                    screen.presented = None;
+                    screen.receipt = Receipt::Absent;
+                    screen.vrr_request = None;
                     screen.dirty = true;
                     state.invalidate_lock_output(id.get() as usize);
                 }
-                Event::Discarded { id, frame } => {
+                Event::Discarded {
+                    id,
+                    frame,
+                    refresh_only,
+                } => {
                     let Some(screen) = self.screens.iter_mut().find(|s| s.mode.id == id) else {
                         continue;
                     };
-                    // Signal verification failed, even if the scene receipt
-                    // for this generation has already been retired.
+                    // The CRTC latched a buffer, but its contents no longer
+                    // have a publishable receipt. Never reuse the old one.
                     reset_fps(&screen.head);
                     screen.damage = None;
-                    state.stop_sharing();
+                    screen.receipt = if refresh_only {
+                        Receipt::RecoveringRefresh
+                    } else {
+                        Receipt::Absent
+                    };
+                    screen.vrr_request = None;
+                    let head = id.get() as usize;
+                    state.invalidate_lock_output(head);
+                    state.discard_capture(head, refresh_only);
                     screen.signal = self.display.signal(id)?;
                     let discarded = match gpu {
                         Some(pipeline) => pipeline.discarded(state, id.get(), frame),
                         None => state.discard_scanout(id.get(), frame),
                     };
-                    if discarded {
+                    state.withdraw_scanout(head);
+                    if discarded || refresh_only {
                         if let Some(pipeline) = gpu.as_mut() {
-                            pipeline.retarget(state, id.get() as usize, screen.destination()?);
+                            pipeline.retarget(state, head, screen.destination()?);
+                            if refresh_only && screen.signal.settled {
+                                // Recovery needs a real flip even without scene
+                                // damage.
+                                pipeline.request_scanout(state, head);
+                            }
                         } else {
                             screen.retry_software(state);
                         }
@@ -492,24 +595,34 @@ impl Native {
                                 time: stamp.time,
                                 sequence: stamp.sequence,
                                 flags,
+                                variable: self.display.vrr(id)?.active,
                             },
                         ),
                         None => state.flipped(id.get(), frame, stamp.time),
                     };
+                    // Settle a submitted change or revisit a request that
+                    // had to wait for this flip, including after wake.
+                    screen.vrr_request = None;
                     // A revoked desktop receipt can still have completed a
                     // KMS transition. Render the next cover for the actual
                     // signal without granting access on that stale flip.
                     let signal = self.display.signal(id)?;
                     if confirmed {
-                        screen.presented = Some(frame);
+                        screen.receipt = Receipt::Presented(frame);
                         if !state.locked() {
                             rate::record(&screen.head, stamp.time);
                         }
                     } else {
                         reset_fps(&screen.head);
                         screen.damage = None;
-                        if signal != screen.signal {
-                            screen.presented = None;
+                        // A matching KMS event replaced the previous picture
+                        // even if its shell, lock or sharing receipt expired.
+                        screen.receipt = screen.receipt.rejected(signal.settled);
+                        state.withdraw_scanout(id.get() as usize);
+                        if let Some(pipeline) = gpu.as_mut() {
+                            pipeline.request_scanout(state, id.get() as usize);
+                        } else {
+                            screen.dirty = true;
                         }
                     }
                     if signal != screen.signal {
@@ -647,22 +760,25 @@ impl Native {
                 continue;
             }
             let frame = self.next_frame;
-            let result = self.display.present(id, frame, |bytes, w, h, stride| {
-                screen.damage = None;
-                slot::Slot::new(bytes, w, h, stride)?.draw(
-                    state,
-                    renderer,
-                    index,
-                    &screen.head,
-                    &mut screen.canvas,
-                )?;
-                // Pixman's complete display copy, including overlays and
-                // rotation, is independent of the retained canvas and exports.
-                if let Some(filter) = &screen.filter {
-                    filter.apply(&mut bytes[..stride * h as usize], w as usize, stride);
-                }
-                Ok(())
-            });
+            let result = self
+                .display
+                .present(id, frame, Encoding::Sdr, |bytes, w, h, stride| {
+                    screen.damage = None;
+                    slot::Slot::new(bytes, w, h, stride)?.draw(
+                        state,
+                        renderer,
+                        index,
+                        &screen.head,
+                        &mut screen.canvas,
+                    )?;
+                    // Pixman's complete display copy, including overlays and
+                    // rotation, is independent of the retained canvas and
+                    // exports.
+                    if let Some(filter) = &screen.filter {
+                        filter.apply(&mut bytes[..stride * h as usize], w as usize, stride);
+                    }
+                    Ok(screen.frame_refresh(state))
+                });
             if state.submitted(index, id.get(), frame, result)? {
                 screen.dirty = false;
                 self.next_frame += 1;
@@ -687,7 +803,7 @@ impl Native {
         screen.destination()
     }
 
-    pub(super) fn present(&mut self, frame: &Frame) -> io::Result<Submission> {
+    pub(super) fn present(&mut self, state: &State, frame: &Frame) -> io::Result<Submission> {
         let screen = self
             .screens
             .iter_mut()
@@ -696,22 +812,19 @@ impl Native {
         let id = screen.mode.id;
         let encoding = screen.signal.target;
         let mut damage = None;
-        let accepted = self.display.present_encoded(
-            id,
-            frame.target.frame,
-            encoding,
-            |dst, w, h, stride| {
-                // A rejected commit may already have overwritten the back
-                // buffer. Drop its history unless this draw is accepted.
-                damage = slot::Slot::new(dst, w, h, stride)?.resolve(
-                    frame,
-                    encoding,
-                    screen.head.current_transform(),
-                    screen.damage.take(),
-                )?;
-                Ok(())
-            },
-        )?;
+        let accepted =
+            self.display
+                .present(id, frame.target.frame, encoding, |dst, w, h, stride| {
+                    // A rejected commit may already have overwritten the back
+                    // buffer. Drop its history unless this draw is accepted.
+                    damage = slot::Slot::new(dst, w, h, stride)?.resolve(
+                        frame,
+                        encoding,
+                        screen.head.current_transform(),
+                        screen.damage.take(),
+                    )?;
+                    Ok(screen.frame_refresh(state))
+                })?;
         if accepted {
             screen.damage = damage;
             return Ok(Submission::Accepted);
@@ -848,12 +961,14 @@ impl Native {
             signal,
             white_nits: config.white_nits,
             temperature: config.temperature,
+            vrr_mode: config.vrr,
+            vrr_request: Some(false),
             filter: if gpu.is_none() {
                 temperature::Filter::new(config.temperature)
             } else {
                 None
             },
-            presented: None,
+            receipt: Receipt::Absent,
             damage: None,
             dirty: true,
         };
@@ -959,7 +1074,28 @@ impl Screen {
     }
 
     fn ready(&self) -> bool {
-        self.presented.is_some() && self.signal.settled
+        self.receipt.frame().is_some() && self.signal.settled
+    }
+
+    fn vrr_eligible(&self, state: &State) -> bool {
+        self.ready()
+            && !state.locked()
+            && match self.vrr_mode {
+                VrrMode::Off => false,
+                VrrMode::Always => true,
+                VrrMode::Fullscreen => state.fullscreen_presented(self.mode.id.get() as usize),
+            }
+    }
+
+    // A deferred upload, a configure or the composition itself may have
+    // withdrawn the fullscreen tree after the policy pass. Only the real
+    // scene and its still-live owner can let an enable reach this CRTC.
+    fn frame_refresh(&self, state: &State) -> FrameRefresh {
+        if self.vrr_request == Some(true) && self.vrr_eligible(state) {
+            FrameRefresh::Requested
+        } else {
+            FrameRefresh::Fixed
+        }
     }
 
     fn idle(&self, state: &State) -> bool {

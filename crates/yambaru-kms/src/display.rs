@@ -11,10 +11,13 @@ use libseat::SeatEvent;
 use udev::{EventType, MonitorBuilder, MonitorSocket};
 
 use crate::heads::Heads;
-use crate::scanout::{PresentError, Scanout};
+use crate::scanout::{PresentError, Scanout, denied};
 use crate::seat::{Devices, Seat};
 use crate::timing::Preferences;
-use crate::{Encoding, FlipStamp, SignalPolicy, SignalState, TimingFallback, VideoMode, card};
+use crate::{
+    Encoding, FlipStamp, FrameRefresh, SignalPolicy, SignalState, TimingFallback, VideoMode,
+    VrrState, card,
+};
 
 /// One live modeset. Pair the generation with the session epoch outside the
 /// process.
@@ -72,11 +75,14 @@ pub enum Event {
     /// Discard any pending frame. A new mode gets a new generation.
     Removed(OutputId),
 
-    /// A matching flip failed signal verification. Discard this frame's
-    /// feedback and consult `signal` before scheduling the next render.
+    /// A matching flip failed signal or refresh verification. Discard this
+    /// frame's feedback and consult `signal` and `vrr` before rendering.
     Discarded {
         id: OutputId,
         frame: u64,
+        /// The color signal is valid. Only this head needs a fresh receipt
+        /// after restoring fixed refresh.
+        refresh_only: bool,
     },
 
     /// The kernel has latched this frame, not merely accepted its submission.
@@ -110,7 +116,7 @@ impl Change {
 
 // The final link snapshot cannot distinguish an uninterrupted connection from
 // an unplug + replug with the same EDID. Keep evidence from each queued event.
-fn classify<'a>(
+pub(super) fn classify<'a>(
     card: &Path,
     connector: u32,
     name: impl FnOnce() -> String,
@@ -297,7 +303,21 @@ impl Display {
             if path != card && path.parent() != Some(card) {
                 return Change::Unrelated;
             }
-            let mut change = Change::Probe;
+            let mut change = if event.property_value("PROPERTY").is_none() {
+                heads.reconnect(|card, id, name| {
+                    classify(
+                        card,
+                        id,
+                        || name.to_owned(),
+                        path,
+                        event.event_type(),
+                        |key| event.property_value(key),
+                    )
+                })
+            } else {
+                Change::Probe
+            };
+            let card = &heads.card.path;
             for head in &mut heads.active {
                 match classify(
                     card,
@@ -335,9 +355,14 @@ impl Display {
             }
             if let Some(heads) = &mut self.heads {
                 match heads.refresh(change, &timings, &mut events) {
-                    Ok(()) if heads.active.is_empty() => self.heads = None,
+                    Ok(()) if heads.disconnected() => self.heads = None,
                     Ok(()) => {}
                     Err(e) if heads.card.lost(&e) => self.remove(&mut events),
+                    Err(e) if denied(&e) => {
+                        self.seat.revoke();
+                        self.remove(&mut events);
+                        return Ok(events);
+                    }
                     Err(e) => return Err(e),
                 }
             }
@@ -357,6 +382,11 @@ impl Display {
             && let Err(e) = heads.dispatch(&mut events)
         {
             if !heads.card.lost(&e) {
+                if denied(&e) {
+                    self.seat.revoke();
+                    self.remove(&mut events);
+                    return Ok(events);
+                }
                 return Err(e);
             }
             self.remove(&mut events);
@@ -408,7 +438,14 @@ impl Display {
         if !self.seat.active() || self.hotplug.more || heads.sleeping() {
             return Err(io::ErrorKind::WouldBlock.into());
         }
-        heads.standby()
+        let result = heads.standby();
+        if let Err(error) = &result
+            && denied(error)
+            && !heads.card.lost(error)
+        {
+            self.seat.revoke();
+        }
+        result
     }
 
     /// Rendering stays paused until dispatch has reconciled the connector
@@ -464,33 +501,46 @@ impl Display {
             .ok_or(io::ErrorKind::NotFound.into())
     }
 
+    /// Read this generation's cached refresh state without probing DRM.
+    pub fn vrr(&self, id: OutputId) -> io::Result<VrrState> {
+        self.heads
+            .as_ref()
+            .and_then(|heads| heads.active.iter().find(|head| head.id() == id))
+            .map(Scanout::vrr)
+            .ok_or(io::ErrorKind::NotFound.into())
+    }
+
+    /// Set eligibility without changing an in-flight request. Schedule a
+    /// frame if this returns true; reconcile again after each completion.
+    /// Only unknown generations return `NotFound`.
+    pub fn request_vrr(&mut self, id: OutputId, enable: bool) -> io::Result<bool> {
+        let heads = self.heads.as_mut().ok_or(io::ErrorKind::NotFound)?;
+        let awake = self.seat.active() && !heads.sleeping();
+        let head = heads
+            .active
+            .iter_mut()
+            .find(|head| head.id() == id)
+            .ok_or(io::ErrorKind::NotFound)?;
+        let needed = head.request_vrr(enable);
+        Ok(awake && !head.lost && needed)
+    }
+
     /// The renderer rejected its PQ target. No frame may be pending.
     pub fn reject_hdr(&mut self, id: OutputId) -> io::Result<SignalState> {
         self.head_mut(id)?.reject_hdr()
     }
 
-    /// Render a complete frame into the idle buffer (pixels, width, height,
-    /// byte stride). Return `false` if busy or retiring; keep damage until the
-    /// next wake. A stale generation returns `NotFound` without invoking draw.
+    /// Render the idle buffer (pixels, width, height, byte stride) for the
+    /// current encoding. The staged frame may veto an earlier VRR request.
+    /// A busy or retiring output returns false without invoking `draw`.
+    /// Recheck the signal on decline: a rejected transition may now require
+    /// a new SDR image, or a replacement generation after a failed wake.
     pub fn present(
         &mut self,
         id: OutputId,
         frame: u64,
-        draw: impl FnOnce(&mut [u8], i32, i32, usize) -> io::Result<()>,
-    ) -> io::Result<bool> {
-        self.present_encoded(id, frame, Encoding::Sdr, draw)
-    }
-
-    /// Submit only a frame encoded for the current target. A declined
-    /// submission may have changed the target: discard the rejected work
-    /// and render a fresh SDR image, including on wake. `Restore` parks
-    /// this generation. A failed re-enable requires a new black generation.
-    pub fn present_encoded(
-        &mut self,
-        id: OutputId,
-        frame: u64,
         encoding: Encoding,
-        draw: impl FnOnce(&mut [u8], i32, i32, usize) -> io::Result<()>,
+        draw: impl FnOnce(&mut [u8], i32, i32, usize) -> io::Result<FrameRefresh>,
     ) -> io::Result<bool> {
         let heads = self.heads.as_mut().ok_or(io::ErrorKind::NotFound)?;
         if !self.seat.active() || self.hotplug.more {
@@ -498,6 +548,7 @@ impl Display {
         }
         match heads.present(id, frame, encoding, draw) {
             Ok(accepted) => Ok(accepted),
+            Err(PresentError::Retired) => Ok(false),
             Err(PresentError::Denied) => {
                 self.seat.revoke();
                 Ok(false)
