@@ -6,7 +6,7 @@ use std::time::Instant;
 
 use yambaru_render::{Error, Frame, Target, lease};
 
-use super::{Pipeline, Queue, Session, State};
+use super::{ExportPermit, Pipeline, Queue, Session, State};
 
 /// Top-down opaque SDR pixels. The caller owns file encoding and delivery.
 pub struct Export {
@@ -36,8 +36,8 @@ pub(super) fn pixels(frame: &Frame) -> io::Result<&[u8]> {
 
 pub(super) enum Capture {
     Idle,
-    Pending(Box<Job>),
-    Ready(usize, io::Result<Export>),
+    Pending(Box<Job>, ExportPermit),
+    Ready(usize, io::Result<Export>, ExportPermit),
 }
 
 pub(super) struct Job {
@@ -77,41 +77,47 @@ impl Job {
     }
 }
 
+fn revoked() -> io::Error {
+    io::Error::new(io::ErrorKind::Interrupted, "SDR export revoked")
+}
+
 impl Capture {
     pub(super) fn waiting_for_slot(&self) -> bool {
-        matches!(self, Self::Pending(job) if job.retry.is_some())
+        matches!(self, Self::Pending(job, _) if job.retry.is_some())
     }
 
     pub fn queue(&self) -> Option<&Queue> {
         match self {
-            Self::Pending(job) => Some(&job.queue),
+            Self::Pending(job, _) => Some(&job.queue),
             _ => None,
         }
     }
 
     pub fn deadline(&self) -> Option<Instant> {
         match self {
-            Self::Pending(job) => job.deadline(),
+            Self::Pending(job, _) => job.deadline(),
             _ => None,
         }
     }
 
     fn source(&self) -> Option<usize> {
         match self {
-            Self::Pending(job) => Some(job.source),
-            Self::Ready(id, _) => Some(*id),
+            Self::Pending(job, _) => Some(job.source),
+            Self::Ready(id, ..) => Some(*id),
             Self::Idle => None,
         }
     }
 }
 
 impl Pipeline {
-    fn request(&mut self, id: usize) -> io::Result<()> {
+    fn request(&mut self, state: &mut State, id: usize) -> io::Result<ExportPermit> {
         if !matches!(self.capture, Capture::Idle) {
             return Err(io::ErrorKind::WouldBlock.into());
         }
-        self.capture = Capture::Pending(Box::new(self.job(id)?));
-        Ok(())
+        let job = self.job(id)?;
+        let permit = state.export_watch.issue();
+        self.capture = Capture::Pending(Box::new(job), permit.clone());
+        Ok(permit)
     }
 
     pub(super) fn job(&mut self, id: usize) -> io::Result<Job> {
@@ -153,29 +159,31 @@ impl Pipeline {
     }
 
     fn complete(&mut self, id: usize, result: io::Result<Export>) {
-        let old = std::mem::replace(&mut self.capture, Capture::Ready(id, result));
-        if let Capture::Pending(job) = old {
-            self.disconnect(job.queue);
+        let permit = match std::mem::replace(&mut self.capture, Capture::Idle) {
+            Capture::Pending(job, permit) => {
+                self.disconnect(job.queue);
+                permit
+            }
+            Capture::Ready(_, _, permit) => permit,
+            Capture::Idle => unreachable!("completion needs an export"),
+        };
+        if result.is_err() {
+            permit.revoke();
         }
+        self.capture = Capture::Ready(id, result, permit);
     }
 
     pub(in super::super) fn revoke(&mut self, source: Option<usize>) {
         if let Some(id) = self.capture.source()
             && source.is_none_or(|source| source == id)
-            && !matches!(&self.capture, Capture::Ready(_, Err(e)) if e.kind() == io::ErrorKind::Interrupted)
+            && !matches!(&self.capture, Capture::Ready(_, Err(e), _) if e.kind() == io::ErrorKind::Interrupted)
         {
-            self.complete(
-                id,
-                Err(io::Error::new(
-                    io::ErrorKind::Interrupted,
-                    "SDR export revoked",
-                )),
-            );
+            self.complete(id, Err(revoked()));
         }
     }
 
     pub(super) fn capture(&mut self, state: &mut State, clock: Option<f32>) -> io::Result<()> {
-        let Capture::Pending(job) = &mut self.capture else {
+        let Capture::Pending(job, permit) = &mut self.capture else {
             return Ok(());
         };
         let id = job.source;
@@ -189,9 +197,16 @@ impl Pipeline {
         };
         let result = job
             .dispatch(head.refresh, |target, deadline| {
-                head.capture(state, target, deadline, &self.cursor, clock)
+                let (frame, sources) =
+                    head.capture(state, target, deadline, &self.cursor, clock)?;
+                permit.record(sources);
+                Ok(frame)
             })
-            .and_then(|frame| frame.map(Export::read).transpose());
+            .and_then(|frame| match frame {
+                Some(frame) if permit.check(state) => Export::read(frame).map(Some),
+                Some(_) => Err(revoked()),
+                None => Ok(None),
+            });
         match result {
             Ok(None) => return Ok(()),
             Ok(Some(export)) => self.complete(id, Ok(export)),
@@ -237,9 +252,13 @@ impl Session {
     }
 
     /// Admit at most one explicit capture of the named, live generation.
-    pub fn request_export(&mut self, connector: &str) -> io::Result<()> {
+    /// Keep the permit until publication, including while encoding a file.
+    pub fn request_export(&mut self, connector: &str) -> io::Result<ExportPermit> {
         let generation = self.export_generation(connector)?;
-        self.gpu.as_mut().unwrap().request(generation as usize)
+        self.gpu
+            .as_mut()
+            .unwrap()
+            .request(&mut self.state, generation as usize)
     }
 
     /// Consume the one-shot result, including revocation or rendering errors.
@@ -253,16 +272,22 @@ impl Session {
         if !gpu.export_ready() {
             return None;
         }
-        let Capture::Ready(_, result) = std::mem::replace(&mut gpu.capture, Capture::Idle) else {
+        let Capture::Ready(_, result, permit) = std::mem::replace(&mut gpu.capture, Capture::Idle)
+        else {
             unreachable!()
         };
-        Some(result)
+        Some(result.and_then(|image| {
+            permit
+                .check(&self.state)
+                .then_some(image)
+                .ok_or_else(revoked)
+        }))
     }
 }
 
 #[cfg(feature = "test-input")]
 impl Session {
-    pub(in super::super) fn fixture_export(&mut self, id: usize) -> io::Result<()> {
+    pub(in super::super) fn fixture_export(&mut self, id: usize) -> io::Result<ExportPermit> {
         if self.state.locked() {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
@@ -272,6 +297,6 @@ impl Session {
         self.gpu
             .as_mut()
             .ok_or(io::ErrorKind::Unsupported)?
-            .request(id)
+            .request(&mut self.state, id)
     }
 }

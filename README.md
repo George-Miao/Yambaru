@@ -1698,6 +1698,12 @@ failure in the compositor log. Wait for that result before sending another
 signal. IPC cannot save a screenshot or read pixels unattended. Without the option, SIGUSR1 does
 nothing. This signal cannot save an image on Pixman. For interactive use
 on either renderer, see [desktop screenshots](#desktop-screenshots).
+
+If a window whose pixels were included becomes protected or closes before
+the file is saved, the export is cancelled. Changing its ID back cannot
+restore that request. Send a new signal to capture the current, masked view.
+A window already excluded from the image does not cancel the export.
+
 The runtime directory must support unnamed temporary files. Missing
 or replaced heads, write failures and unsupported sizes (over 8192 x 4320
 pixels in total) cannot publish a partial image. Use only non-sensitive test

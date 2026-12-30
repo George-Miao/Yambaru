@@ -98,6 +98,20 @@ impl Window {
         Ok(())
     }
 
+    /// Solid clear for an entire protected group in an export. Direct draws
+    /// instead mask their individual rectangles, and clipped groups draw
+    /// nothing.
+    pub fn redaction_rect(self, size: [u32; 2]) -> Option<[i32; 4]> {
+        if self.direct() {
+            return None;
+        }
+        let frame = vk::Rect2D::default().extent(vk::Extent2D {
+            width: size[0],
+            height: size[1],
+        });
+        self.area(frame, true).map(edges)
+    }
+
     pub(crate) fn area(self, repaint: vk::Rect2D, denied: bool) -> Option<vk::Rect2D> {
         let [x, y, r, b] = self.clip.map(|v| (v - 0.5).ceil() as i32);
         let viewport = intersect(repaint, [x, y, r, b])?;

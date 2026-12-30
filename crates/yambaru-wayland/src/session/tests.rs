@@ -87,17 +87,18 @@ fn binding_consumes_repeat_and_removal_cancels_deadlines() {
 
 #[derive(Default)]
 pub(super) struct Client {
-    compositor: Option<wl_compositor::WlCompositor>,
+    pub(super) compositor: Option<wl_compositor::WlCompositor>,
     shell: Option<xdg_wm_base::XdgWmBase>,
     pub(super) toplevel: Option<xdg_toplevel::XdgToplevel>,
     dialogs: Option<xdg_wm_dialog_v1::XdgWmDialogV1>,
     pub(super) seat: Option<wl_seat::WlSeat>,
+    pub(super) pointer_enter: Option<u32>,
     pub(super) focused: Option<wl_surface::WlSurface>,
     pub(super) focus_edges: usize,
     pub(super) fullscreen: Option<bool>,
     proposed_fullscreen: Option<bool>,
-    xdg: Option<xdg_surface::XdgSurface>,
-    subcompositor: Option<wl_subcompositor::WlSubcompositor>,
+    pub(super) xdg: Option<xdg_surface::XdgSurface>,
+    pub(super) subcompositor: Option<wl_subcompositor::WlSubcompositor>,
     keys: Vec<(u32, wl_keyboard::KeyState)>,
     buttons: Vec<(u32, wl_pointer::ButtonState)>,
     shm: Option<wl_shm::WlShm>,
@@ -234,13 +235,15 @@ impl Dispatch<wl_pointer::WlPointer, ()> for Client {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        if let wl_pointer::Event::Button {
-            button,
-            state: WEnum::Value(state),
-            ..
-        } = event
-        {
-            client.buttons.push((button, state));
+        match event {
+            wl_pointer::Event::Enter { serial, .. } => client.pointer_enter = Some(serial),
+            wl_pointer::Event::Leave { .. } => client.pointer_enter = None,
+            wl_pointer::Event::Button {
+                button,
+                state: WEnum::Value(state),
+                ..
+            } => client.buttons.push((button, state)),
+            _ => {}
         }
     }
 }

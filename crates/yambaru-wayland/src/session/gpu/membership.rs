@@ -3,10 +3,12 @@
 
 use std::collections::HashMap;
 use std::mem;
+use std::ops::Range;
 
 use wayland_server::Resource;
 use wayland_server::protocol::wl_surface::WlSurface;
 
+use super::privacy::Node;
 use super::{Head, color};
 
 // The buffer owner assigns a unique generation per wl_surface in this epoch.
@@ -18,11 +20,44 @@ pub(super) struct Members {
     shown: Surfaces,
     pub queued: Surfaces,
     passive: bool,
+    overlays: Overlays,
+    next: Overlays,
+}
+
+// Passive previews preserve the canonical output membership, not the cursor
+// and drag tree that preceded the preview. Swap these on every accepted flip.
+#[derive(Default)]
+struct Overlays {
+    leaves: Vec<(u64, Range<usize>)>,
+    nodes: Vec<Node>,
 }
 
 impl Members {
     pub fn surface(&self, generation: u64) -> Option<&WlSurface> {
         self.shown.get(&generation)
+    }
+
+    pub fn track(&mut self, generation: u64, surface: &WlSurface) {
+        let first = self.next.nodes.len();
+        self.next.nodes.extend(Node::path(surface));
+        self.next
+            .leaves
+            .push((generation, first..self.next.nodes.len()));
+    }
+
+    pub fn overlay(&self, generation: u64) -> Option<(&[Node], WlSurface)> {
+        let (_, range) = self
+            .overlays
+            .leaves
+            .iter()
+            .find(|(id, _)| *id == generation)?;
+        let path = &self.overlays.nodes[range.clone()];
+        let (leaf, ancestors) = path.split_first()?;
+        let surface = leaf.current()?;
+        ancestors
+            .iter()
+            .all(|node| node.current().is_some())
+            .then_some((path, surface))
     }
 
     pub fn retain_shown(&mut self) {
@@ -31,6 +66,8 @@ impl Members {
 
     pub fn stage(&mut self) -> Surfaces {
         self.passive = false;
+        self.next.leaves.clear();
+        self.next.nodes.clear();
         self.queued.clear();
         mem::take(&mut self.queued)
     }
@@ -53,6 +90,7 @@ fn update(heads: &[Head], id: &u64, surface: &WlSurface) {
 
 pub(super) fn flipped(heads: &mut [Head], index: usize) {
     let head = &mut heads[index];
+    mem::swap(&mut head.members.overlays, &mut head.members.next);
     if mem::take(&mut head.members.passive) {
         publish(head);
         return;

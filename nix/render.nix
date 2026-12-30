@@ -122,12 +122,24 @@ in
           session::gpu::tests::layer::failed_panel_upload_keeps_its_origin_but_publishes_a_synchronized_grandchild \
           session::gpu::tests::export::workspace_export_and_damage_follow_only_the_confirmed_generation \
           session::gpu::tests::export::export_keeps_private_pixels_out_of_panel_blur_until_a_public_root_commit \
+          session::gpu::tests::export::workspace_export_cannot_regain_permission_before_or_after_take \
+          session::gpu::tests::export::raw_export_tracks_the_sampled_root_not_its_masked_replacement \
+          session::gpu::tests::export::coverage::raw_export_excludes_only_provably_covered_windows \
+          session::gpu::tests::export::overlay::destroying_a_cursor_subsurface_role_revokes_a_taken_export \
+          session::gpu::tests::export::overlay::destroying_a_clipped_cursor_root_revokes_a_taken_export \
+          session::gpu::tests::export::overlay::a_transient_private_toplevel_revokes_a_same_client_cursor_export \
+          session::gpu::tests::export::overlay::unmapping_and_reattaching_a_cursor_in_one_turn_cannot_restore_permission \
+          session::gpu::tests::export::overlay::a_solid_cursor_excludes_the_fully_covered_window_from_the_file \
+          session::gpu::tests::export::masked::workspace_export_revokes_only_for_pixels_exposed_beyond_a_private_mask \
+          session::gpu::tests::export::panel::raw_export_tracks_cursor_covered_windows_only_within_panel_taps \
+          session::gpu::tests::export::overlay::preview_drops_the_old_cursor_and_exit_restores_the_remapped_tree \
+          session::gpu::tests::export::masked::full_backdrop_dim_occludes_even_under_a_transparent_client \
           session::gpu::tests::cast::moving_private_root_needs_a_presented_public_commit_to_unmask \
           session::gpu::tests::cast::failed_public_root_upload_keeps_retained_pixels_private \
           session::gpu::tests::cast::desktop_screenshot_masks_private_pixels_and_excludes_the_cursor \
           session::gpu::tests::cast::window_screenshot_redacts_the_backdrop_before_blending \
           session::gpu::tests::cast::screenshot_picker_requires_a_visible_prompt_but_never_copies_it
-        grep -Fq 'test result: ok. 15 passed; 0 failed; 0 ignored;' results
+        grep -Fq 'test result: ok. 27 passed; 0 failed; 0 ignored;' results
         touch "$out"
       '';
   yambaru-export = import ./export.nix {

@@ -202,6 +202,7 @@ impl State {
         self.retire_press(top(window).wl_surface());
         self.clear_resize(window);
         self.space.unmap_elem(window);
+        self.recheck_export();
         let replacement = self.workspaces.as_mut().and_then(|lab| lab.close(window));
         self.retire_window(window);
         buffer::discard_tree(top(window).wl_surface());
@@ -586,6 +587,13 @@ impl XdgShellHandler for State {
             placed: Cell::new(false),
         });
         self.windows.push((window, origin));
+        // A reused xdg_surface may already own protected content. Even a
+        // short-lived role can withdraw permission for this client's cursor.
+        self.recheck_export();
+    }
+
+    fn app_id_changed(&mut self, _: ToplevelSurface) {
+        self.recheck_export();
     }
 
     fn parent_changed(&mut self, surface: ToplevelSurface) {
@@ -594,6 +602,7 @@ impl XdgShellHandler for State {
         if surface.parent().is_some_and(|parent| !mapped(&parent)) {
             edit_parent(surface.wl_surface(), |parent| *parent = None);
         }
+        self.recheck_export();
         if self.workspaces.is_some() {
             self.dirty = true;
         }

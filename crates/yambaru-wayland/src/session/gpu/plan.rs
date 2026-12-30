@@ -18,9 +18,11 @@ use yambaru_render::{
 use super::super::presentation::Feedback;
 use super::super::render::crosshair;
 use super::super::scene::Queued;
-use super::super::{State, buffer, cast, subsurface};
+use super::super::{State, buffer, cast, shell, subsurface};
 use super::Head;
+use super::privacy::{Node, Sources};
 
+mod coverage;
 mod workspace;
 
 pub(super) use workspace::{Evidence, Workspace};
@@ -46,6 +48,12 @@ struct Sample {
     transform: Rotation,
     opaque: Opacity,
     feedback: Option<Feedback>,
+}
+
+#[derive(Default)]
+struct Contributors {
+    windows: Vec<u64>,
+    overlays: Vec<WlSurface>,
 }
 
 enum Opacity {
@@ -80,7 +88,7 @@ impl Head {
         let mut scene = if self.cover.is_some() {
             self.cover_scene(state, &mut queued)
         } else {
-            self.collect(state, &mut queued, false)
+            self.collect(state, &mut queued, None)
         };
         queued.lock = Some(state.lock_frame(self.id));
         self.members.queued = scene.members.take().unwrap();
@@ -116,21 +124,23 @@ impl Head {
         deadline: Instant,
         cursor: &Texture,
         clock: Option<f32>,
-    ) -> Result<Frame, Error> {
+    ) -> Result<(Frame, Sources), Error> {
         let destination =
             Destination::capture(self.destination.white()).expect("validated output white");
         if self.workspace.is_some() {
             return self.capture_workspace(state, destination, target, deadline, cursor);
         }
-        let scene = self.collect(state, &mut Queued::default(), true);
-        scene.render(
+        let mut sources = Contributors::default();
+        let scene = self.collect(state, &mut Queued::default(), Some(&mut sources));
+        let frame = scene.render(
             state.buffers.renderer(),
             destination,
             target,
             deadline,
             cursor,
             clock,
-        )
+        )?;
+        Ok((frame, scene.sources(&sources, clock.is_some())))
     }
 
     fn scene(&mut self, capture: bool) -> Scene {
@@ -154,12 +164,18 @@ impl Head {
         queued.discard();
         let mut scene = self.scene(false);
         if let Some(root) = state.lock_surface(self.id) {
-            scene.overlay(root, Point::default(), queued, false, true);
+            scene.overlay(root, Point::default(), queued, false, true, None);
         }
         scene
     }
 
-    fn collect(&mut self, state: &State, queued: &mut Queued, capture: bool) -> Scene {
+    fn collect(
+        &mut self,
+        state: &State,
+        queued: &mut Queued,
+        mut sources: Option<&mut Contributors>,
+    ) -> Scene {
+        let capture = sources.is_some();
         let bounds = state.space.output_geometry(&self.output).unwrap();
         let mut scene = self.scene(capture);
         state.stage(self.id, bounds, queued);
@@ -171,12 +187,22 @@ impl Head {
                 private = state.private_window(&layer.window);
             }
             let location = (layer.bounds.loc - bounds.loc).to_f64();
-            with_states(&layer.surface, |data| {
+            let sampled = with_states(&layer.surface, |data| {
                 scene.sample(&layer.surface, data, location, private)
             });
+            if sampled && let Some(sources) = &mut sources {
+                sources.windows.push(shell::key(&layer.window));
+            }
         }
         scene.overlays = scene.samples.len();
-        Self::overlays(state, &mut scene, queued, bounds.loc.to_f64(), capture);
+        Self::overlays(
+            state,
+            &mut scene,
+            queued,
+            bounds.loc.to_f64(),
+            capture,
+            sources.map(|s| &mut s.overlays),
+        );
         scene
     }
 
@@ -186,6 +212,7 @@ impl Head {
         queued: &mut Queued,
         origin: Point<f64, Logical>,
         capture: bool,
+        mut sources: Option<&mut Vec<WlSurface>>,
     ) -> usize {
         let pointer = state.pointer.current_location() - origin;
         if let Some(icon) = state.drag_icon() {
@@ -195,6 +222,7 @@ impl Head {
                 queued,
                 capture && state.private_overlay(icon),
                 false,
+                sources.as_deref_mut(),
             );
         }
         let cursor = scene.samples.len();
@@ -212,6 +240,7 @@ impl Head {
                     queued,
                     capture && state.private_overlay(surface),
                     false,
+                    sources,
                 );
             }
             CursorImageStatus::Named(_) => {
@@ -305,6 +334,24 @@ impl Scene {
         }
     }
 
+    fn sources(&self, owners: &Contributors, panel: bool) -> Sources {
+        let mut sources = Sources::default();
+        self.contributors(
+            &[],
+            panel,
+            None,
+            |i| self.samples[i].private,
+            |i| {
+                if i < self.overlays {
+                    sources.window(owners.windows[i]);
+                } else {
+                    sources.overlay(Node::path(&owners.overlays[i - self.overlays]));
+                }
+            },
+        );
+        sources
+    }
+
     // Walk the submitted stack from front to back. Only known opacity
     // occludes. A hidden request stays on its sample for a later reveal;
     // frame callbacks were captured independently when staging the scene.
@@ -381,13 +428,7 @@ impl Scene {
             let sample = &mut self.samples[i];
             let destination = self.image.surfaces[i].1;
             let rect = destination.intersection(self.clip).unwrap();
-            if covered.contains_rectangle(Box32 {
-                x1: rect.loc.x,
-                y1: rect.loc.y,
-                x2: rect.loc.x + rect.size.w,
-                y2: rect.loc.y + rect.size.h,
-            }) == Overlap::In
-            {
+            if occluded(covered, rect) {
                 continue;
             }
             if let Some(ticket) = sample.feedback.take() {
@@ -398,7 +439,8 @@ impl Scene {
                 .rev()
                 .find(|window| (window.first..window.first + window.count).contains(&i));
             if let Some(window) = window {
-                *covered = workspace::occlude(std::mem::take(covered), window, sample, rect);
+                *covered =
+                    workspace::occlude(std::mem::take(covered), window, &sample.opaque, rect);
                 continue;
             }
             match &sample.opaque {
@@ -418,6 +460,7 @@ impl Scene {
         queued: &mut Queued,
         private: bool,
         locker: bool,
+        mut sources: Option<&mut Vec<WlSurface>>,
     ) {
         let first = self.samples.len();
         buffer::with_tree(
@@ -442,9 +485,13 @@ impl Scene {
                 } else if let Some(view) = buffer::view(data)
                     && subsurface::visible(data)
                     && self.sample(surface, data, *origin + view.offset.to_f64(), private)
-                    && self.members.is_some()
                 {
-                    queued.pace(surface, data);
+                    if self.members.is_some() {
+                        queued.pace(surface, data);
+                    }
+                    if let Some(sources) = &mut sources {
+                        sources.push(surface.clone());
+                    }
                 }
             },
             |_, _, _| true,
@@ -452,6 +499,10 @@ impl Scene {
         // Smithay walks front to back; composition runs in the other direction.
         self.samples[first..].reverse();
         self.image.surfaces[first..].reverse();
+        if let Some(sources) = sources {
+            let start = sources.len() - (self.samples.len() - first);
+            sources[start..].reverse();
+        }
     }
 
     fn sample(
@@ -535,6 +586,15 @@ impl Scene {
         self.image.surfaces.push((sample.commit, destination));
         true
     }
+}
+
+fn occluded(covered: &Region32, rect: Pixels) -> bool {
+    covered.contains_rectangle(Box32 {
+        x1: rect.loc.x,
+        y1: rect.loc.y,
+        x2: rect.loc.x + rect.size.w,
+        y2: rect.loc.y + rect.size.h,
+    }) == Overlap::In
 }
 
 fn union_rect(region: &Region32, rect: Pixels) -> Region32 {

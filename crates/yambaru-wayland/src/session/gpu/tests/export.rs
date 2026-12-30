@@ -1,4 +1,4 @@
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Write};
 use std::time::Duration;
 
 use compio::runtime::Runtime;
@@ -8,8 +8,13 @@ use yambaru_color::Target;
 use yambaru_render::Renderer;
 use yambaru_render::effects::Program;
 
-use super::{Session, TestInput, wait};
+use super::{Session, TestInput, attach, pixel, wait, workspace};
 use crate::{Export, GraphicsConfig};
+
+mod coverage;
+mod masked;
+mod overlay;
+mod panel;
 
 pub(super) async fn ready(session: &mut Session) {
     loop {
@@ -113,14 +118,158 @@ fn parking_revokes_pending_and_completed_exports_only_from_the_affected_head() {
     });
 }
 
+fn green_window(session: &mut Session) -> std::fs::File {
+    session
+        .configure_graphics(GraphicsConfig {
+            private_apps: vec!["Vault".into()],
+            ..GraphicsConfig::default()
+        })
+        .unwrap();
+    let mut file = tempfile::tempfile().unwrap();
+    file.write_all(&[0, 255, 0, 255].repeat(64 * 64)).unwrap();
+    file
+}
+
+fn assert_green([b, g, r, a]: [u8; 4]) {
+    assert!(g > 220 && b < 30 && r < 30 && a == 255, "{b} {g} {r} {a}");
+}
+
+#[test]
+#[ignore = "requires isolated Lavapipe"]
+fn workspace_export_cannot_regain_permission_before_or_after_take() {
+    workspace::render_desktop(async |session| {
+        let file = green_window(session);
+        workspace::unshaded(session);
+        let (conn, _queue, client, root) = attach(session, &file);
+        let top = client.toplevel.as_ref().unwrap();
+        top.set_app_id("Public".into());
+        root.commit();
+        conn.flush().unwrap();
+        workspace::settle(session).await;
+
+        // No commit or dispatch separates the two metadata requests. Looking
+        // only at the live ID when consuming the image would miss the denial.
+        let restrict = |session: &mut Session| {
+            top.set_app_id("Vault".into());
+            top.set_app_id("Public".into());
+            conn.flush().unwrap();
+            session.dispatch().unwrap();
+        };
+        let completed = session.fixture_export(0).unwrap();
+        ready(session).await;
+        restrict(session);
+        revoked(session);
+        assert!(!completed.current(session));
+
+        let encoding = session.fixture_export(0).unwrap();
+        ready(session).await;
+        let image = session.take_export().unwrap().unwrap();
+        assert_green(sample(&image, 160, 240));
+
+        // A harmless rename and a newer presentation do not invalidate
+        // pixels already handed to the encoder.
+        top.set_app_id("Reader".into());
+        root.commit();
+        conn.flush().unwrap();
+        session.input(TestInput::Motion(540., 410., 1));
+        workspace::settle(session).await;
+        assert!(encoding.current(session));
+        restrict(session);
+        assert!(!encoding.current(session));
+    });
+}
+
+#[test]
+#[ignore = "requires isolated Lavapipe"]
+fn raw_export_tracks_the_sampled_root_not_its_masked_replacement() {
+    use wayland_client::Proxy;
+
+    use crate::session::tests::configure_window;
+
+    let icd = std::env::var("VK_DRIVER_FILES").unwrap();
+    assert!(icd.contains("lvp_icd") && !icd.contains(':'));
+    Runtime::new().unwrap().block_on(async {
+        timeout(Duration::from_secs(5), async {
+            let dir = tempfile::tempdir().unwrap();
+            let socket = ListeningSocket::bind_absolute(dir.path().join("raw")).unwrap();
+            let mut session = Session::create(socket, "seat0", || {}).unwrap();
+            let renderer = Renderer::new(None).unwrap();
+            assert!(renderer.device_name().contains("llvmpipe"));
+            session.enable_gpu(renderer, None).unwrap();
+            let head = session.state.output(0, (0, 0).into(), 1., (128, 64));
+            session.add_gpu_output(0, head).unwrap();
+            let file = green_window(&mut session);
+            let (conn, mut queue, mut client, root) = attach(&mut session, &file);
+            let first = client.toplevel.take().unwrap();
+            first.set_app_id("Public".into());
+            root.commit();
+            let other = configure_window(&mut session, &conn, &mut queue, &mut client);
+            workspace::settle(&mut session).await;
+
+            // Two identical windows on the same connection. Only the left
+            // one contributes client pixels to this export.
+            let position = |x| TestInput::Position {
+                client: 1,
+                surface: other.id().protocol_id(),
+                x,
+                y: 0,
+            };
+            session.input(position(64));
+            let second = client.toplevel.as_ref().unwrap();
+            second.set_app_id("Vault".into());
+            client.attach_buffer(&queue.handle(), &other, &file);
+            conn.flush().unwrap();
+            let frame = wait(&mut session, 0).await;
+            assert_green(pixel(&session, 0, 16, 32));
+            assert_green(pixel(&session, 0, 96, 32));
+            assert!(session.flip(frame, session.state.started.elapsed(), frame.frame));
+
+            let permit = session.fixture_export(0).unwrap();
+            ready(&mut session).await;
+            second.set_app_id("Public".into());
+            other.commit();
+            conn.flush().unwrap();
+            session.dispatch().unwrap();
+            let image = session.take_export().unwrap().unwrap();
+            assert_green(sample(&image, 16, 32));
+            assert_eq!(sample(&image, 96, 32), [0, 0, 0, 255]);
+
+            // Tightening the other ID must not cancel a capture that
+            // already masked it, even though both roles share a client.
+            second.set_app_id("Vault".into());
+            conn.flush().unwrap();
+            session.dispatch().unwrap();
+            assert!(permit.current(&session));
+            second.set_app_id("Public".into());
+            conn.flush().unwrap();
+            session.input(position(0));
+            workspace::settle(&mut session).await;
+            assert!(permit.current(&session));
+            first.destroy();
+            conn.flush().unwrap();
+            workspace::settle(&mut session).await;
+            assert!(!permit.current(&session));
+
+            let fresh = session.fixture_export(0).unwrap();
+            ready(&mut session).await;
+            let replacement = session.take_export().unwrap().unwrap();
+            assert_green(sample(&replacement, 16, 32));
+            assert!(fresh.current(&session));
+            second.set_app_id("Vault".into());
+            conn.flush().unwrap();
+            session.dispatch().unwrap();
+            assert!(!fresh.current(&session));
+            session.drain().await.unwrap();
+        })
+        .await
+        .unwrap();
+    });
+}
+
 #[test]
 #[ignore = "requires isolated Lavapipe"]
 fn export_keeps_private_pixels_out_of_panel_blur_until_a_public_root_commit() {
-    use std::io::Write;
-
     use yambaru_core::geometry::{Point, Rect, Size};
-
-    use super::{attach, pixel, workspace};
 
     async fn capture(session: &mut Session) -> Export {
         session.fixture_export(0).unwrap();

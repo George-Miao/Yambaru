@@ -5,6 +5,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use smithay::reexports::pixman::Region32;
+use wayland_server::protocol::wl_surface::WlSurface;
 use yambaru_color::Target as Destination;
 use yambaru_render::{
     Damage, Draw, Error, Format, Frame, History, Layout, Plan, Renderer, Target, Texture, Window,
@@ -30,6 +31,7 @@ pub(in crate::session::gpu) struct Workspace {
     tick: Option<Instant>,
     barrier: Option<Instant>,
     waiting: bool,
+    leaves: Vec<WlSurface>,
 }
 
 impl Workspace {
@@ -248,7 +250,20 @@ impl Head {
         if !passive {
             queued.pace_layers(self.id, state.control());
         }
-        next.cursor = Self::overlays(state, &mut next.scene, &mut queued, origin, true);
+        next.cursor = Self::overlays(
+            state,
+            &mut next.scene,
+            &mut queued,
+            origin,
+            true,
+            Some(&mut workspace.leaves),
+        );
+        // Smithay locks the node and its ancestors during traversal. Resolve
+        // the paths only after leaving those callbacks, in submitted order.
+        let overlays = &next.scene.image.surfaces[next.foreground..];
+        for ((commit, _), surface) in overlays.iter().zip(workspace.leaves.drain(..)) {
+            self.members.track(commit.generation, &surface);
+        }
         if next
             .scene
             .samples
@@ -486,7 +501,7 @@ impl Receipt {
 pub(super) fn occlude(
     covered: Region32,
     window: &Window,
-    sample: &Sample,
+    opacity: &Opacity,
     rect: Pixels,
 ) -> Region32 {
     if window.opacity < 1. || window.style.opacity != 255 {
@@ -507,7 +522,7 @@ pub(super) fn occlude(
             interior = interior.union_rect(x, y, right.abs_diff(x), bottom.abs_diff(y));
         }
     }
-    let opaque = match &sample.opaque {
+    let opaque = match opacity {
         Opacity::Full => union_rect(&Region32::default(), rect),
         Opacity::Region(region, size) => opaque_region(region, *size, rect),
         Opacity::Unknown => return covered,

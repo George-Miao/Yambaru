@@ -124,7 +124,7 @@ impl Session {
     }
 
     pub fn capture_display(&mut self, id: usize) -> io::Result<()> {
-        self.fixture_export(id)
+        self.fixture_export(id).map(drop)
     }
 
     pub fn resolved(&self, id: usize, encoding: Encoding) -> Option<(Target, &[u8])> {

@@ -5,6 +5,7 @@
 use std::io;
 use std::time::{Duration, Instant};
 
+use smithay::desktop::Window;
 use smithay::input::pointer::CursorImageStatus;
 use smithay::wayland::compositor::get_parent;
 use wayland_server::Resource;
@@ -14,8 +15,20 @@ use yambaru_core::control::Lifetime;
 use super::{
     Content, Destination, Error, Frame, Head, Pass, Receipt, State, Target, Texture, Workspace,
 };
-use crate::session::cast;
 use crate::session::gpu::membership::Members;
+use crate::session::gpu::privacy::{Node, Sources};
+use crate::session::{cast, shell};
+
+enum Request<'a> {
+    File(&'a mut Sources),
+    Cast(&'a mut Evidence, &'a cast::Ticket),
+}
+
+#[derive(Clone, Copy)]
+enum Source<'a> {
+    Window(&'a Window),
+    Overlay(&'a [Node]),
+}
 
 // Only identities cross the asynchronous readback fence. A subsequent flip
 // may advance an animation, but must not authorize a replacement window.
@@ -48,21 +61,22 @@ fn visible_cursor(state: &State, surface: &WlSurface) -> bool {
 }
 
 impl Owner {
-    fn permitted(
-        state: &State,
-        members: &Members,
+    fn permitted<'a>(
+        state: &'a State,
+        members: &'a Members,
         id: usize,
         generation: u64,
         overlay: bool,
         portal: bool,
-    ) -> Option<Self> {
-        let surface = members.surface(generation).filter(|s| s.is_alive())?;
-        let window = if overlay {
-            if state.private_overlay(surface) || portal && !visible_cursor(state, surface) {
+    ) -> Option<(Self, Source<'a>)> {
+        let (window, source) = if overlay {
+            let (path, surface) = members.overlay(generation)?;
+            if state.private_overlay(&surface) || portal && !visible_cursor(state, &surface) {
                 return None;
             }
-            None
+            (None, Source::Overlay(path))
         } else {
+            let surface = members.surface(generation).filter(|s| s.is_alive())?;
             let layer = state.layers.iter().find(|layer| {
                 layer.output == Some(id) && layer.surface == *surface && layer.current(state)
             })?;
@@ -73,9 +87,9 @@ impl Owner {
             {
                 return None;
             }
-            Some(layer.lifetime?)
+            (Some(layer.lifetime?), Source::Window(&layer.window))
         };
-        Some(Self { generation, window })
+        Some((Self { generation, window }, source))
     }
 }
 
@@ -91,23 +105,22 @@ impl Evidence {
                     owner.window.is_none(),
                     true,
                 )
-                .as_ref()
-                    == Some(owner)
+                .is_some_and(|(current, _)| &current == owner)
             })
     }
 }
 
 impl Receipt {
-    fn mask(
-        &self,
-        state: &State,
-        head: &Head,
-        mut capture: Option<(&mut Evidence, &cast::Ticket)>,
-    ) -> Vec<bool> {
+    fn mask(&self, state: &State, head: &Head, mut request: Request<'_>) -> Vec<bool> {
         let mut denied = Vec::with_capacity(self.scene.samples.len());
+        let mut public = Vec::new();
+        let ticket = match &request {
+            Request::File(_) => None,
+            Request::Cast(_, ticket) => Some(*ticket),
+        };
         for (index, (commit, _)) in self.scene.image.surfaces.iter().enumerate() {
             let sample = &self.scene.samples[index];
-            let omit = capture.as_ref().is_some_and(|(_, ticket)| {
+            let omit = ticket.is_some_and(|ticket| {
                 sample.transient
                     || (index < self.cursor && (self.passive || index >= self.scene.overlays))
                     || (index >= self.cursor && !ticket.cursor())
@@ -121,19 +134,22 @@ impl Receipt {
                     head.id,
                     commit.generation,
                     index >= self.foreground,
-                    capture.is_some(),
+                    ticket.is_some(),
                 )
-                .filter(|owner| {
-                    capture.as_ref().is_none_or(|(_, ticket)| {
+                .filter(|(owner, _)| {
+                    ticket.is_none_or(|ticket| {
                         owner.window.is_none_or(|window| ticket.includes(window))
                     })
                 })
             };
             denied.push(owner.is_none());
-            if let Some((evidence, _)) = &mut capture
-                && let Some(owner) = owner
-            {
-                evidence.owners.push(owner);
+            match &mut request {
+                Request::File(_) => public.push(owner.map(|(_, source)| source)),
+                Request::Cast(evidence, _) => {
+                    if let Some((owner, _)) = owner {
+                        evidence.owners.push(owner);
+                    }
+                }
             }
         }
         for window in &self.windows {
@@ -141,6 +157,18 @@ impl Receipt {
             if group.contains(&true) {
                 group.fill(true);
             }
+        }
+        if let Request::File(sources) = request {
+            self.scene.contributors(
+                &self.windows,
+                self.clock.is_some(),
+                state.window_hook.as_ref(),
+                |i| denied[i],
+                |i| match public[i].expect("permitted sample") {
+                    Source::Window(window) => sources.window(shell::key(window)),
+                    Source::Overlay(nodes) => sources.overlay(nodes.iter().cloned()),
+                },
+            );
         }
         denied
     }
@@ -154,7 +182,7 @@ impl Head {
         target: Target,
         deadline: Instant,
         cursor: &Texture,
-    ) -> Result<Frame, Error> {
+    ) -> Result<(Frame, Sources), Error> {
         let pass = Pass {
             target,
             deadline,
@@ -169,15 +197,17 @@ impl Head {
             .as_ref()
             .filter(|receipt| receipt.current)
             .ok_or_else(|| Error::Io(io::ErrorKind::Interrupted.into()))?;
-        let denied = shown.mask(state, self, None);
+        let mut sources = Sources::default();
+        let denied = shown.mask(state, self, Request::File(&mut sources));
         // Never reuse display history or the display-only HUD. Denied roles
         // bind only an innocuous 1x1 texture, including for backdrop hooks.
-        shown.render(
+        let frame = shown.render(
             state.buffers.renderer(),
             pass,
             None,
             Content::Capture(&denied),
-        )
+        )?;
+        Ok((frame, sources))
     }
 
     fn cast_source(&self, state: &State, ticket: &cast::Ticket) -> Option<(&Workspace, &Receipt)> {
@@ -208,7 +238,7 @@ impl Head {
             presented: workspace.presented,
             owners: Vec::new(),
         };
-        let denied = shown.mask(state, self, Some((&mut evidence, ticket)));
+        let denied = shown.mask(state, self, Request::Cast(&mut evidence, ticket));
         let pass = Pass {
             target,
             deadline,

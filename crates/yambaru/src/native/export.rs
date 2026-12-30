@@ -11,7 +11,7 @@ use futures_lite::future::or;
 use nix::sys::signal::{SIGUSR1, SigSet};
 use nix::sys::signalfd::{SfdFlags, SignalFd};
 use rustix::fs::{AtFlags, CWD, Mode, OFlags, linkat, open, openat};
-use yambaru_wayland::{Export, Screenshot, Session};
+use yambaru_wayland::{Export, ExportPermit, Screenshot, Session};
 
 type Encoder = JoinHandle<io::Result<Image>>;
 
@@ -91,6 +91,7 @@ struct Sink {
     signal: PollFd<SignalFd>,
     connector: String,
     permission: Option<Permission>,
+    permit: Option<ExportPermit>,
     state: State,
 }
 
@@ -123,13 +124,16 @@ impl Lease {
         })
     }
 
-    fn check(self, live: io::Result<Self>) -> io::Result<()> {
+    fn check(self, live: io::Result<Self>, sources: bool) -> io::Result<()> {
         let live = live?;
         if self.permission != live.permission {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
         if self.generation != live.generation {
             return Err(io::Error::other("connector replaced during export"));
+        }
+        if !sources {
+            return Err(io::ErrorKind::Interrupted.into());
         }
         Ok(())
     }
@@ -184,6 +188,7 @@ impl Sink {
             signal: PollFd::new(fd)?,
             connector,
             permission,
+            permit: None,
             state: State::Idle,
         })
     }
@@ -203,12 +208,20 @@ impl Sink {
         event.filter(|event| !matches!(event, Event::Request))
     }
 
+    fn sources_current(&self, session: &Session) -> bool {
+        self.permit
+            .as_ref()
+            .is_some_and(|permit| permit.current(session))
+    }
+
     fn dispatch(&mut self, session: &mut Session, event: Option<Event>) {
         let event = self.ingress(Permission::current(session), event);
         let result = match self.state {
-            State::Encoding { .. } => {
-                self.encoding(Lease::current(session, &self.connector), event)
-            }
+            State::Encoding { .. } => self.encoding(
+                Lease::current(session, &self.connector),
+                self.sources_current(session),
+                event,
+            ),
             State::Idle | State::Rendering(_) => self.advance(session, event),
         };
         if let Err(error) = result {
@@ -222,7 +235,10 @@ impl Sink {
             && let Some(result) = session.take_export()
         {
             let frame = match result.and_then(|frame| {
-                lease.check(Lease::current(session, &self.connector))?;
+                lease.check(
+                    Lease::current(session, &self.connector),
+                    self.sources_current(session),
+                )?;
                 Ok(frame)
             }) {
                 Ok(frame) => frame,
@@ -242,7 +258,7 @@ impl Sink {
             Some(Event::Request) if busy => return Err(io::Error::other("export in progress")),
             Some(Event::Request) => {
                 let lease = Lease::current(session, &self.connector)?;
-                session.request_export(&self.connector)?;
+                self.permit = Some(session.request_export(&self.connector)?);
                 self.state = State::Rendering(lease);
             }
             Some(Event::Encoded(_)) => unreachable!("only an active encoder can finish"),
@@ -250,14 +266,19 @@ impl Sink {
         Ok(())
     }
 
-    fn encoding(&mut self, live: io::Result<Lease>, event: Option<Event>) -> io::Result<()> {
+    fn encoding(
+        &mut self,
+        live: io::Result<Lease>,
+        sources: bool,
+        event: Option<Event>,
+    ) -> io::Result<()> {
         let State::Encoding { lease, revoked, .. } = &mut self.state else {
             unreachable!("no active encoder");
         };
         // Observe every dispatch, not just completion. A head can lose its
         // confirmed signal and recover without changing generation.
         if revoked.is_none() {
-            *revoked = lease.check(live).err();
+            *revoked = lease.check(live, sources).err();
         }
         let result = match event {
             None => return Ok(()),
@@ -276,6 +297,7 @@ impl Sink {
         // An encoder wake can win over a simultaneous signal. USR1 is a
         // standard signal: one nonblocking read drains any coalesced request.
         let pending = self.signal.read_signal();
+        self.permit = None;
         self.state = State::Idle;
         if pending?.is_some() {
             eprintln!("yambaru: SDR export failed: export in progress");
@@ -387,13 +409,31 @@ mod tests {
                 ..unlocked
             };
             let mut sink = Some(Sink::open("Virtual-1".into(), Some(initial)).unwrap());
-            for (revoked, permission, failure) in [
-                (true, initial, Some(io::ErrorKind::NotFound)),
+            enum Loss {
+                Presentation,
+                Sources,
+            }
+            for (loss, permission, sources, failure) in [
+                (
+                    Some(Loss::Presentation),
+                    initial,
+                    true,
+                    Some(io::ErrorKind::NotFound),
+                ),
                 // A lock cycle or privacy A -> B -> A between dispatches
                 // invalidates the completed PNG on the same connector.
-                (false, unlocked, Some(io::ErrorKind::PermissionDenied)),
-                (false, restored, Some(io::ErrorKind::PermissionDenied)),
-                (false, restored, None),
+                (None, unlocked, true, Some(io::ErrorKind::PermissionDenied)),
+                (None, restored, true, Some(io::ErrorKind::PermissionDenied)),
+                // Source loss can precede completion or first be observed
+                // on the dispatch that would link the file.
+                (
+                    Some(Loss::Sources),
+                    restored,
+                    true,
+                    Some(io::ErrorKind::Interrupted),
+                ),
+                (None, restored, false, Some(io::ErrorKind::Interrupted)),
+                (None, restored, true, None),
             ] {
                 let lease = Lease {
                     generation: 7,
@@ -417,11 +457,14 @@ mod tests {
                 };
                 let event = wait(&mut sink).await.unwrap();
                 let sink = sink.as_mut().unwrap();
-                if revoked {
-                    // The PNG is complete but unlinked. A temporary loss of
-                    // presentation must remain fatal even after recovery.
-                    sink.encoding(Err(io::ErrorKind::NotFound.into()), None)
-                        .unwrap();
+                if let Some(loss) = loss {
+                    // The PNG is complete but unlinked. Recovery before
+                    // processing the completion cannot restore permission.
+                    let (live, sources) = match loss {
+                        Loss::Presentation => (Err(io::ErrorKind::NotFound.into()), true),
+                        Loss::Sources => (Ok(lease), false),
+                    };
+                    sink.encoding(live, sources, None).unwrap();
                 }
                 nix::sys::signal::raise(SIGUSR1).unwrap();
                 let event = sink.ingress(Some(permission), Some(event));
@@ -430,6 +473,7 @@ mod tests {
                         permission,
                         ..lease
                     }),
+                    sources,
                     event,
                 );
                 assert!(matches!(sink.state, State::Idle));

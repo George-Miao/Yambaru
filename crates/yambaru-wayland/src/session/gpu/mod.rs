@@ -26,6 +26,8 @@ mod privacy;
 
 use export::Capture;
 pub use export::Export;
+pub use privacy::ExportPermit;
+pub(super) use privacy::ExportWatch;
 #[cfg(all(test, feature = "test-input"))]
 mod tests;
 #[cfg(feature = "test-input")]

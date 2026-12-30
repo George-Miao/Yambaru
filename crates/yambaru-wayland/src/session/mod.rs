@@ -5,9 +5,9 @@ use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 pub use cast::{Picked, Screenshot};
-pub use gpu::Export;
 #[cfg(feature = "test-input")]
 pub use gpu::FrameMetrics;
+pub use gpu::{Export, ExportPermit};
 pub use graphics::{GraphicsConfig, OutputConfig, OutputRotation, WindowConfig};
 use host::Nested;
 pub use native::{NativeOutput, NativeStatus};
@@ -193,6 +193,7 @@ struct State {
     buffers: buffer::Buffers,
     graphics: GraphicsConfig,
     privacy_revision: u64,
+    export_watch: gpu::ExportWatch,
     window_hook: Option<yambaru_render::effects::WindowProgram>,
     #[cfg(feature = "test-input")]
     effect_time: Option<u32>,
@@ -637,6 +638,7 @@ impl State {
             buffers: buffer::Buffers::default(),
             graphics: GraphicsConfig::default(),
             privacy_revision: 0,
+            export_watch: gpu::ExportWatch::default(),
             window_hook: None,
             #[cfg(feature = "test-input")]
             effect_time: None,

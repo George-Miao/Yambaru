@@ -118,6 +118,7 @@ struct Pending {
 struct Slot {
     generation: u64,
     serial: u64,
+    mapped_at: u64,
     attached: bool,
     stack: stack::Stack,
     queued: Option<Update>,
@@ -126,6 +127,13 @@ struct Slot {
 }
 
 type Local = RefCell<Slot>;
+
+// The first applied commit of a mapping. A null commit followed by an
+// immediate reattach must not restore the previous overlay's authority.
+pub(super) fn mapping(data: &SurfaceData) -> Option<u64> {
+    let slot = data.data_map.get::<Local>()?.borrow();
+    slot.current.as_ref().map(|_| slot.mapped_at)
+}
 
 pub(super) fn sample(data: &SurfaceData) -> Option<Sample> {
     data.data_map.get::<Local>()?.borrow().current.clone()
@@ -265,6 +273,11 @@ impl Batch {
                 } else {
                     pending.stack.publish();
                     slot.stack = pending.stack;
+                    if slot.current.is_none()
+                        && let Some(sample) = &pending.sample
+                    {
+                        slot.mapped_at = sample.commit.serial;
+                    }
                     slot.current = pending.sample;
                 }
                 data.cached_state

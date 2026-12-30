@@ -43,6 +43,7 @@ Changes are grouped by [delivery stage](docs/TODO.md) and use the same item IDs 
   In the [overview](README.md#workspace-lab-controls), slide two fingers to browse, tap a workspace to open it or drag one tile onto another in the same card. Releasing a swipe never activates the highlighted workspace.
   Hold **Super** and [double-click the secondary button](README.md#workspace-lab-controls) at a column’s side to fit it to the screen or restore its width. Use the top or bottom edge to reset row heights. Vertical strips swap the two actions.
   [Protected windows](README.md#output-color-and-protected-windows) stay out of captures and their blurred backgrounds during movement or app-ID changes. A public ID must be committed successfully and, on the desktop, displayed before those pixels can be shared.
+  [Signal exports](README.md#one-shot-sdr-export) cancel if a captured window closes or becomes protected before the PNG is saved, even if it changes back immediately. A window that was already masked cannot cancel the file.
 
 ## [S07](docs/TODO.md#s07) - Desktop session
 
