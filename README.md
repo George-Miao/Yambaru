@@ -1277,6 +1277,7 @@ nix build -L .#checks.x86_64-linux.yambaru-x11-to-wayland-vm
 nix build -L .#checks.x86_64-linux.yambaru-cast-vm
 nix build -L .#checks.x86_64-linux.yambaru-window-cast-vm
 nix build -L .#checks.x86_64-linux.yambaru-output-cast-vm
+nix build -L .#checks.x86_64-linux.yambaru-browser-cast-vm
 nix build -L .#checks.x86_64-linux.yambaru-navigation-vm
 nix build -L .#checks.x86_64-linux.yambaru-devices-vm
 nix build -L .#checks.x86_64-linux.yambaru-desktop-vm
@@ -1309,6 +1310,8 @@ Use `cargo xtask cast` for headless capture permissions. The installed
 `yambaru-cast-vm` and `yambaru-window-cast-vm` guests check portal
 approval, PipeWire video, excluded pixels and revocation. The two-head
 `yambaru-output-cast-vm` checks monitor changes on the same stream.
+`yambaru-browser-cast-vm` uses Firefox's normal permission prompt and
+checks the video seen by a local page when you switch windows or stop.
 VM checks need KVM.
 The navigation guest exercises four-finger switching
 and three-finger drag. The devices guest checks held keys across reload and

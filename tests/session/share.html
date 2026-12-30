@@ -1,0 +1,129 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Yambaru share</title>
+<script>
+  // Keep both video and canvas detached. Only the fixed status words below
+  // leave the page, never a preview, pixels, track metadata or error text.
+  const video = document.createElement("video");
+  video.muted = true;
+  const canvas = document.createElement("canvas");
+  canvas.width = canvas.height = 2;
+  const ctx = canvas.getContext("2d", {willReadFrequently: true});
+  let phase = "loading";
+  let track;
+  let freshBlack = false;
+
+  function report(word) {
+    if (phase === "failed" || phase === "denied") return;
+    phase = word;
+    document.title = "Yambaru share " + word;
+  }
+
+  function fail() { report("failed"); }
+  window.addEventListener("error", fail);
+  window.addEventListener("unhandledrejection", fail);
+  video.addEventListener("error", fail);
+
+  // Sample the centers of both halves of the master and each stack tile.
+  // Yambaru masks the other roots with its dark background, not black.
+  // Allow for the browser's RGB -> YUV -> RGB conversion.
+  const mask = [13, 18, 23];
+  const first = [255, 0, 255];
+  const second = [0, 255, 0];
+  const black = [0, 0, 0];
+  function sample() {
+    const {videoWidth: width, videoHeight: height} = video;
+    if (!width || !height) return "invalid";
+    // Crop rather than scaling the whole desktop into four blended pixels.
+    for (let y = 0; y < 2; ++y) {
+      for (let x = 0; x < 2; ++x) {
+        const sx = Math.floor(width * (2 * x + 1) / 4);
+        const sy = Math.floor(height * (2 * y + 1) / 4);
+        ctx.drawImage(video, sx, sy, 1, 1, x, y, 1, 1);
+      }
+    }
+    const data = ctx.getImageData(0, 0, 2, 2).data;
+    function matches(...colors) {
+      return colors.every((color, i) => data[4 * i + 3] === 255 &&
+        color.every((value, c) => Math.abs(data[4 * i + c] - value) <= 8));
+    }
+    if (matches(first, mask, first, mask)) return "first";
+    if (matches(mask, second, mask, mask)) return "second";
+    if (matches(black, black, black, black)) return "black";
+    return "invalid";
+  }
+
+  function revoke() {
+    if (phase === "second") report("revoked");
+    else if (phase !== "revoked" && phase !== "quiet") fail();
+  }
+
+  function frame() {
+    const color = sample();
+    if (color === "invalid") return fail();
+    if (phase === "revoked" || phase === "quiet") {
+      if (color !== "black") return fail();
+      freshBlack = true;
+    } else if (phase === "second" && color === "black") {
+      revoke();
+    } else if (color !== phase) {
+      if ((phase === "request" && color === "first") ||
+          (phase === "first" && color === "black") ||
+          (phase === "black" && color === "second")) {
+        report(color);
+      } else {
+        return fail();
+      }
+    }
+    video.requestVideoFrameCallback(frame);
+  }
+
+  async function share() {
+    report("request");
+    let stream;
+    try {
+      stream = await navigator.mediaDevices.getDisplayMedia({video: {cursor: "never"}, audio: false});
+    } catch {
+      return report("denied");
+    }
+    const tracks = stream.getTracks();
+    [track] = tracks;
+    if (tracks.length !== 1 || track.kind !== "video" || track.readyState !== "live") {
+      return fail();
+    }
+    track.addEventListener("ended", revoke);
+    track.addEventListener("mute", revoke);
+    track.addEventListener("unmute", () => {
+      if (phase === "revoked" || phase === "quiet") fail();
+    });
+    video.srcObject = stream;
+    video.requestVideoFrameCallback(frame);
+    await video.play();
+  }
+
+  // Wait for a presented, active document, not a title set at parse time.
+  function ready() {
+    if (phase !== "loading") return;
+    if (document.hasFocus() && !document.hidden && document.readyState === "complete") report("ready");
+    else requestAnimationFrame(ready);
+  }
+  window.addEventListener("keydown", event => {
+    if (!event.isTrusted || event.repeat || event.ctrlKey || event.altKey || event.metaKey || event.shiftKey) return;
+    if (event.code === "KeyG" && phase === "ready") share();
+    if (event.code === "KeyV" && phase === "revoked") {
+      // Both windows have now changed. A stopped or muted video can retain
+      // the last picture, so check new frame callbacks, not repeated reads
+      // of the video element. Keep checking through a full second of paints.
+      freshBlack = false;
+      const start = performance.now();
+      function observe(now) {
+        if (phase !== "revoked") return;
+        const stopped = track.readyState === "ended" || track.muted || freshBlack;
+        if (now - start >= 1000 && stopped) report("quiet");
+        else requestAnimationFrame(observe);
+      }
+      requestAnimationFrame(observe);
+    }
+  });
+  requestAnimationFrame(() => requestAnimationFrame(ready));
+</script>

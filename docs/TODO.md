@@ -4,7 +4,7 @@ Use the [delivery map](#delivery-map) to find a stage. Each checklist has expand
 
 See [AGENTS.md](../AGENTS.md) for ownership and review, and the README for the [target demo](../README.md#target-demo), [runtime contracts](../README.md#architecture) and [test fixtures](../README.md#test-pipeline).
 
-**Active: browser proof (S09.2).** Record the Firefox workflow for a tagged window and verify revocation after both sources repaint. Remote control and physical qualification remain open.
+**Active: authorized background shortcuts (S09.3).** Keep shortcut grants independent of video and revoke held actions on loss of authority. Virtual devices and the stage exit remain open. Hardware qualification is unchanged.
 
 ## Delivery map
 
@@ -529,7 +529,7 @@ The picker waits for its prompt to appear and keeps input away from apps until t
 **Compatibility and authorized sharing** | Opt-in SDR compatibility preview. Gate B remains open. | Compatibility, Services
 
 - [x] **S09.1** Associate rootless X11 surfaces in either order and preserve menu stacking, focus, selection, drag and privacy policy.
-- [ ] **S09.2** Bind SDR PipeWire streams to grants with bounded buffers, indicators, source switching and immediate revocation.
+- [x] **S09.2** Bind SDR PipeWire streams to grants with bounded buffers, indicators, source switching and immediate revocation.
 - [ ] **S09.3** Authorize virtual devices and shortcuts separately, restrict targets and release held inputs on loss of access.
 - [ ] **Exit** Test XWayland association, mixed scales and restart, then share, switch and revoke a tagged window through OBS or a browser.
 
@@ -562,13 +562,15 @@ The picker waits for its prompt to appear and keeps input away from apps until t
 
 **S09.2** [Monitor sharing](../README.md#optional-screen-sharing) requires approval for each new stream. `cargo xtask cast` checks client isolation and protected content. `yambaru-cast-vm` exercises cancellation, approval, PipeWire video, pause and resume on the same connection, disconnect, manual stop and locking in a disposable login.
 
-Changing which applications are protected cancels both pending prompts and active streams. The installed guest required fresh approval and checked the new mask in PipeWire video. Reordering the IDs kept the same monitor selected without approving it. Repeating an ID preserved the same receiver and it received a new color update. Restoring the original protection ended the stream. The tagged-window demo remains open.
+Changing which applications are protected cancels both pending prompts and active streams. The installed guest required fresh approval and checked the new mask in PipeWire video. Reordering the IDs kept the same monitor selected without approving it. Repeating an ID preserved the same receiver and it received a new color update. Restoring the original protection ended the stream. Window numbers are labels, not authorization to reuse a previous choice.
 
 **S09.2** The private Wayland connection can now bind a stream to one eligible window. The broker sees a window number and a temporary handle, not the title or app ID. The 12 real-client `cargo xtask cast` checks cover the public socket boundary, masking the unselected public neighbor, reusing retired handles or unused image sources and clearing a pending copy on revocation. Lavapipe checked both revocation after readback and a grant that survived cropping to just a child surface, then ended on a fully empty crop. The pinned color check exercised all 39 selected compositor cases with Vulkan validation.
 
 **S09.2** The [installed chooser](../README.md#optional-screen-sharing) offers numbered application windows separately from monitors. The GTK dialog has its own display connection and no capture connection. It stays above a maximized or fullscreen window without replacing the source. `yambaru-window-cast-vm` tested no default choice in Monocle, Escape over both expansion modes, a mixed list, two public terminals with different colors and a new approval for the second terminal. Losing a listed window before approval, before Start or during video cancelled the corresponding request or stream. `yambaru-cast-vm` retained the monitor, pause, reload, lock and stop checks.
 
 **S09.2** [Switch an active share](../README.md#switch-an-active-share) keeps the same receiver but requires fresh approval. In `yambaru-window-cast-vm` an existing receiver saw only black while choosing a second public terminal. A repeated shortcut and an approval with no selection left the prompt open. Approving changed the visible tile. A second switch while paused showed black on resume, and cancelling it closed the link. `yambaru-output-cast-vm` switched between two VKMS monitors with different terminal colors. Stop during a third choice removed the prompt and disconnected the receiver. A late compositor frame, a stalled broker and a prior switch key cannot resume an old grant or affect a new one.
+
+**S09.2** In the offline `yambaru-browser-cast-vm`, Firefox requested display capture from a local page and received the tagged terminal through the normal browser and system permissions. The video contained that terminal but neither its neighbor nor the browser. The page observed black while the next decision was pending, then only the second terminal. After Stop, repainting both terminals sent no new colored frames. The [installed sharing checks](../README.md#optional-screen-sharing) cover video only. Independent shortcut and device grants and release of held input are still open.
 
 ## S10
 

@@ -1886,6 +1886,27 @@ in
         };
       };
 
+  yambaru-browser-cast-vm =
+    sessionVm
+      {
+        sessionName = "yambaru-browser-cast-vm";
+        signalPolicy = "sdr";
+        sessionTest = ./cast_browser.py;
+        sessionLog = false;
+      }
+      {
+        imports = [ castServices ];
+        boot.kernelParams = [ "yambaru.cast-browser=1" ];
+        environment.systemPackages = [ pkgs.firefox ];
+        environment.etc = {
+          "session-test/cast-browser-guest".source = ./cast_browser.py;
+          "session-test/share.html".source = ./share.html;
+        };
+        virtualisation = offline // {
+          memorySize = 3072;
+        };
+      };
+
   yambaru-apps-vm =
     sessionVm
       {
