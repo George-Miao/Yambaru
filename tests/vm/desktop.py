@@ -109,7 +109,7 @@ def chord(keyboard, *codes):
         key(keyboard, code, False)
 
 
-def framed(name):
+def framed(name, *, restored=None):
     path = RUNTIME / f"{name}.trace"
     if not path.exists():
         return False
@@ -122,7 +122,25 @@ def framed(name):
     if not enter:
         return False
     surface = enter[1]
-    for frame in re.finditer(rf"{surface}\.frame\(new id (wl_callback[@#]\d+)\)", trace):
+    start = 0
+    if restored:
+        offset, height = restored
+        # A blinking cursor can complete a frame between the scratchpad key
+        # and the new layout. Require the restored toplevel's own configure
+        # and a root surface callback requested after it was acknowledged.
+        notice = re.compile(rf"xdg_toplevel[@#]\d+\.configure\(\d+, {height},").search(trace, offset)
+        if not notice:
+            return False
+        serial = re.compile(r"(xdg_surface[@#]\d+)\.configure\((\d+)\)").search(trace, notice.end())
+        if not serial:
+            return False
+        ack = f"{serial[1]}.ack_configure({serial[2]})"
+        start = trace.find(ack, serial.end())
+        if start < 0:
+            return False
+        start += len(ack)
+    frames = re.compile(rf"{surface}\.frame\(new id (wl_callback[@#]\d+)\)")
+    for frame in frames.finditer(trace, start):
         if f"{frame[1]}.done(" in trace[frame.end():]:
             return True
     return False
@@ -261,8 +279,11 @@ def scratchpad(keyboard):
     chord(keyboard, e.KEY_LEFTCTRL, e.KEY_MINUS)
     shown = idle_head(hidden["presented_frame"], focused=True)
     check(True, True)
+    # Both states show the same focused terminal. Its pool membership
+    # changes at the key press, before its restored layout reaches scanout.
+    restored = (len((RUNTIME / "startup.trace").read_text()), before["height"])
     chord(keyboard, e.KEY_LEFTSHIFT, e.KEY_MINUS)
-    idle_head(shown["presented_frame"], focused=True)
+    idle_head(shown["presented_frame"], focused=True, ready=lambda: framed("startup", restored=restored))
     check(False, False)
     reload_profile(no_keys)
     reload_profile("")

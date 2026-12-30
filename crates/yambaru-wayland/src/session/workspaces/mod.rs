@@ -142,7 +142,9 @@ pub(super) struct Workspaces {
 }
 
 enum Focus {
-    Workspace(OutputId, WorkspaceId),
+    // A scratchpad dismissal can be reversed only until this fallback
+    // receives a matching presentation. Ordinary moves carry no pad.
+    Workspace(OutputId, WorkspaceId, Option<WindowId>),
     // Only automatic close recovery follows a second prune before receipt.
     Replacement(OutputId, WorkspaceId),
     Window(Window),
@@ -174,6 +176,22 @@ fn rect(bounds: Rectangle<i32, Logical>) -> Rect {
 }
 
 impl Workspaces {
+    fn pending_pad(&self) -> Option<Target> {
+        let desktop = self.scene.desktop();
+        let target = match self.pending_focus {
+            Some(Focus::Workspace(output, workspace, Some(window))) => {
+                return desktop.is_scratchpad(window).then_some(Target {
+                    output,
+                    placement: Placement { workspace, window },
+                });
+            }
+            Some(Focus::Target(from)) => from.target(),
+            None => self.follow?,
+            _ => return None,
+        };
+        (Some(target.placement) == desktop.summoned()).then_some(target)
+    }
+
     fn new(display: &DisplayHandle, policy: Policy) -> io::Result<Self> {
         Ok(Self {
             policy,
@@ -271,7 +289,7 @@ impl Workspaces {
         if self.keyboard_output == Some(id) {
             self.keyboard_output = None;
         }
-        if matches!(self.pending_focus, Some(Focus::Workspace(output, _) | Focus::Replacement(output, _)) if output == id)
+        if matches!(self.pending_focus, Some(Focus::Workspace(output, _, _) | Focus::Replacement(output, _)) if output == id)
         {
             self.pending_focus = None;
         }
@@ -488,7 +506,7 @@ impl Session {
         desktop
             .activate(output, workspace)
             .map_err(io::Error::other)?;
-        self.state.schedule_workspace_focus(workspace);
+        self.state.schedule_workspace_focus(workspace, None);
         Ok(())
     }
 
@@ -789,7 +807,7 @@ impl State {
         self.focus(None);
         self.workspaces.as_mut().unwrap().pending_focus = match pending {
             None => Some(Focus::Survivor(family)),
-            Some(Focus::Workspace(id, _)) if id == output => Some(Focus::Survivor(family)),
+            Some(Focus::Workspace(id, ..)) if id == output => Some(Focus::Survivor(family)),
             Some(Focus::Target(lifetime)) if lifetime.target().output == output => {
                 Some(Focus::Survivor(family))
             }
@@ -797,7 +815,11 @@ impl State {
         };
     }
 
-    pub(super) fn schedule_workspace_focus(&mut self, workspace: WorkspaceId) {
+    pub(super) fn schedule_workspace_focus(
+        &mut self,
+        workspace: WorkspaceId,
+        dismissed: Option<WindowId>,
+    ) {
         let lab = self.workspaces.as_mut().expect("workspace session");
         lab.focus_revision += 1;
         lab.reveal = None;
@@ -806,7 +828,7 @@ impl State {
             .scene
             .desktop()
             .output(workspace)
-            .map(|output| Focus::Workspace(output, workspace));
+            .map(|output| Focus::Workspace(output, workspace, dismissed));
     }
 
     fn restore_workspace_focus(&mut self, output: Option<OutputId>) {
@@ -851,6 +873,18 @@ impl State {
         }
         let lab = self.workspaces.as_ref().unwrap();
         if lab.focus_revision != revision {
+            // A superseded dismissal can still reach scanout. Withdraw
+            // the missing pad's keyboard and selection, without granting
+            // its old fallback or cancelling the newer recall.
+            if let Some(pad) = lab.pending_pad()
+                && pad.output == output
+                && self.focused().is_some_and(|window| {
+                    lab.family(window) == Some(pad.placement.window)
+                        && self.visible_owner(window).is_none()
+                })
+            {
+                self.withdraw_window_focus();
+            }
             return;
         }
         match &lab.pending_focus {
@@ -882,7 +916,7 @@ impl State {
                     self.focus_target(target, requested);
                 }
             }
-            Some(Focus::Workspace(id, workspace) | Focus::Replacement(id, workspace)) => {
+            Some(Focus::Workspace(id, workspace, _) | Focus::Replacement(id, workspace)) => {
                 if *id == output && lab.scene.desktop().active(output) == Some(*workspace) {
                     self.workspaces.as_mut().unwrap().pending_focus = None;
                     self.restore_workspace_focus(Some(output));

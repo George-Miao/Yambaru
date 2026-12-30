@@ -540,6 +540,36 @@ fn named_scratchpad_starts_hidden_and_releases_to_its_home_after_rapid_toggles()
 }
 
 #[test]
+fn reversing_a_hide_recalls_the_original_pad_even_if_the_pool_changed() {
+    let mut scene = Scene::new(1);
+    let (output, workspace) = connect(&mut scene, "panel");
+    let original = named_pad(&mut scene, output, "notes").placement;
+    assert_eq!(
+        scene.toggle_scratchpad(workspace, false),
+        Some(ScratchChange::Shown(original))
+    );
+    assert_eq!(
+        scene.toggle_scratchpad(workspace, false),
+        Some(ScratchChange::Hidden)
+    );
+    let late = named_pad(&mut scene, output, "terminal").placement;
+    assert!(scene.recall_scratchpad(original));
+    assert!(!scene.recall_scratchpad(late));
+    assert_eq!(scene.desktop().summoned(), Some(original));
+    assert_eq!(
+        scene.toggle_scratchpad(workspace, false),
+        Some(ScratchChange::Hidden)
+    );
+    scene.desktop_mut().close(original.window).unwrap();
+    assert!(!scene.recall_scratchpad(original));
+    assert_eq!(scene.desktop().summoned(), None);
+    assert_eq!(
+        scene.toggle_scratchpad(workspace, false),
+        Some(ScratchChange::Shown(late))
+    );
+}
+
+#[test]
 fn late_named_scratchpads_leave_the_shown_pad_and_its_grab_alone() {
     let mut scene = Scene::new(1);
     let (output, workspace) = connect(&mut scene, "panel");

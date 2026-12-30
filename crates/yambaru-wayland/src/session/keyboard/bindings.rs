@@ -24,6 +24,7 @@ pub(in crate::session) enum Scope {
 pub(in crate::session) enum Gate {
     Block,
     BlockedDesktop,
+    Scratchpad,
     Locker,
     Inhibited,
     InhibitedDesktop,
@@ -136,6 +137,7 @@ impl Gate {
             Self::Open(Scope::Desktop)
                 | Self::Guarded(Scope::Desktop)
                 | Self::BlockedDesktop
+                | Self::Scratchpad
                 | Self::InhibitedDesktop
         )
     }
@@ -151,9 +153,28 @@ pub(in crate::session) enum Route<I> {
     Ime(I),
     Consume,
     Fire(Action),
+    Pad(PadPress),
     Release(Release),
     Callback,
     Escape,
+}
+
+/// A blocked press can reverse only the dismissal being presented. Resolve
+/// the live name before touching the command's shared cooldown.
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
+pub(in crate::session) struct PadPress(Rc<Command>);
+
+impl PadPress {
+    pub(in crate::session) fn commit(
+        self,
+        now: Instant,
+        accepts: impl FnOnce(&Action) -> bool,
+    ) -> Option<Action> {
+        if !accepts(&self.0.binding.action) {
+            return None;
+        }
+        self.0.fire(now)
+    }
 }
 
 /// A paired up, not permission to run a shortcut. The caller can drop this
@@ -606,7 +627,7 @@ enum End<I> {
     Forward,
     Ime(I),
     Consume,
-    BlockedModifier(ModifiersState),
+    BlockedModifier(ModifiersState, Gate),
     Release(Rc<Command>),
     Repeat { command: Rc<Command>, due: Instant },
 }
@@ -647,7 +668,7 @@ impl<I> Policy<I> {
             || self
                 .held
                 .values()
-                .any(|held| matches!(&held.end, End::BlockedModifier(m) if m.alt))
+                .any(|held| matches!(&held.end, End::BlockedModifier(m, _) if m.alt))
     }
 
     pub(in crate::session) fn modal_modifiers(&self, mods: &ModifiersState) -> Option<Modifiers> {
@@ -656,22 +677,32 @@ impl<I> Policy<I> {
 
     fn with_blocked(&self, mut modifiers: Modifiers) -> Option<Modifiers> {
         for held in self.held.values() {
-            if let End::BlockedModifier(mods) = &held.end {
+            if let End::BlockedModifier(mods, _) = &held.end {
                 modifiers = modifiers.with(mods)?;
             }
         }
         Some(modifiers)
     }
 
-    fn protective_chord(&self, (code, modifiers, group): Chord) -> Option<Action> {
-        let modifiers = self.with_blocked(modifiers)?;
-        let action = &self
-            .bindings
-            .commands
-            .get(&(code, modifiers, group))?
-            .binding
-            .action;
-        action.protective().then(|| action.clone())
+    fn guarded_chord(&self, gate: Gate, (code, modifiers, group): Chord) -> Option<Route<I>> {
+        let physical = self.with_blocked(modifiers)?;
+        let command = self.bindings.commands.get(&(code, physical, group))?;
+        let action = &command.binding.action;
+        if action.protective() {
+            return Some(Route::Fire(action.clone()));
+        }
+        // Super pressed during a dismissal never reached the client or XKB.
+        // Keep recognizing its toggle until the real up, not an unmodified
+        // Minus key. Never turn a modifier swallowed by a different modal
+        // into permission to run an application shortcut.
+        let retained = gate == Gate::Open(Scope::Desktop) && physical != modifiers
+            && self.held.values().all(|held| !matches!(held.end, End::BlockedModifier(_, origin) if origin != Gate::Scratchpad));
+        if (gate == Gate::Scratchpad || retained)
+            && matches!(action, Action::ToggleScratchpad | Action::Scratchpad { .. })
+        {
+            return Some(Route::Pad(PadPress(command.clone())));
+        }
+        None
     }
 
     pub(in crate::session) fn press(
@@ -698,16 +729,16 @@ impl<I> Policy<I> {
             (Route::Forward, End::Forward)
         } else if gate.allows_protection()
             && exact
-            && let Some(action) = self.protective_chord(chord)
+            && let Some(route) = self.guarded_chord(gate, chord)
         {
-            (Route::Fire(action), End::Consume)
-        } else if matches!(gate, Gate::Block | Gate::BlockedDesktop) {
+            (route, End::Consume)
+        } else if matches!(gate, Gate::Block | Gate::BlockedDesktop | Gate::Scratchpad) {
             let end = self
                 .bindings
                 .blocked
                 .get(&(code, mods.serialized.layout_effective))
                 .copied()
-                .map_or(End::Consume, End::BlockedModifier);
+                .map_or(End::Consume, |mods| End::BlockedModifier(mods, gate));
             (Route::Consume, end)
         } else if matches!(gate, Gate::Inhibited | Gate::InhibitedDesktop)
             && code == ESC

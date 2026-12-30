@@ -77,14 +77,24 @@ impl State {
         {
             return;
         }
-        let window = window.filter(|_| self.keyboard_active);
-        if let Some(window) = window {
+        if let Some(window) = window.filter(|_| self.keyboard_active) {
             self.space.raise_element(window, true);
+            self.apply_window_focus(Some(window));
         } else {
-            for window in self.space.elements() {
-                window.set_activated(false);
-            }
+            self.withdraw_window_focus();
         }
+    }
+
+    // A presentation may retire the prior owner before its replacement is
+    // ready. Leave the seat without changing the pending focus request.
+    pub(super) fn withdraw_window_focus(&mut self) {
+        for window in self.space.elements() {
+            window.set_activated(false);
+        }
+        self.apply_window_focus(None);
+    }
+
+    fn apply_window_focus(&mut self, window: Option<&Window>) {
         let surface = window
             .and_then(Window::toplevel)
             .map(|top| top.wl_surface().clone());

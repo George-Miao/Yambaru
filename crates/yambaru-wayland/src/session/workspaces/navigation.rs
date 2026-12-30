@@ -230,7 +230,7 @@ impl State {
                     .desktop_mut()
                     .activate(output, workspace)
                     .expect("reconciled workspace");
-                self.schedule_workspace_focus(workspace);
+                self.schedule_workspace_focus(workspace, None);
             }
             None => {}
         }
@@ -408,7 +408,13 @@ impl State {
                 Gate::Inhibited
             };
         }
-        if self.drag_active()
+        let dragging = self.drag_active();
+        let pad = self
+            .workspaces
+            .as_ref()
+            .is_some_and(|lab| lab.pending_pad().is_some());
+        if dragging
+            || pad
             || self
                 .workspaces
                 .as_ref()
@@ -416,7 +422,10 @@ impl State {
             || self.navigation_blocked()
             || self.workspace_keyboard_blocked()
         {
-            if self.desktop() {
+            // Never reopen ordinary input just to recognize a second press.
+            if pad && !inhibited && !dragging && self.desktop() && self.shell_ready() {
+                Gate::Scratchpad
+            } else if self.desktop() {
                 Gate::BlockedDesktop
             } else {
                 Gate::Block
@@ -586,7 +595,7 @@ impl State {
         if can_restore && lab.scene.minimize(from) {
             // Preserve the confirmed keyboard head even if this was its
             // last window. Never redirect input before the replacement flip.
-            self.schedule_workspace_focus(from.target().placement.workspace);
+            self.schedule_workspace_focus(from.target().placement.workspace, None);
             self.navigation_changed();
         }
     }
@@ -608,6 +617,26 @@ impl State {
         }
     }
 
+    pub(in crate::session) fn accepts_pad(&self, action: &Shortcut) -> bool {
+        let Some(lab) = &self.workspaces else {
+            return false;
+        };
+        let Some(pad) = lab.pending_pad() else {
+            // A blocked modifier may outlive presentation of the recall.
+            return true;
+        };
+        let target = pad.placement;
+        self.shortcut_output() == Some(pad.output)
+            && lab.displayed[&pad.output].workspace == target.workspace
+            && match action {
+                Shortcut::ToggleScratchpad => true,
+                Shortcut::Scratchpad { name, .. } => {
+                    lab.scene.desktop().named_scratchpad(name) == Some(target.window)
+                }
+                _ => false,
+            }
+    }
+
     fn toggle_scratchpad(&mut self, action: Shortcut) {
         let Some(output) = self.shortcut_output() else {
             return;
@@ -615,6 +644,21 @@ impl State {
         let lab = self.workspaces.as_mut().unwrap();
         let workspace = lab.displayed[&output].workspace;
         let shown = lab.scene.desktop().summoned();
+        if let Some(super::Focus::Workspace(_, _, Some(window))) = lab.pending_focus {
+            let pad = Placement { workspace, window };
+            if lab.follow.is_none() && lab.reveal.is_none() && lab.scene.recall_scratchpad(pad) {
+                // A queued hide may still present, but its fallback cannot
+                // supersede the newer request.
+                lab.focus_revision += 1;
+                lab.pending_focus = None;
+                lab.follow = Some(Target {
+                    output,
+                    placement: pad,
+                });
+                self.navigation_changed();
+            }
+            return;
+        }
         // A second press can cancel a proposed summon, but cannot
         // supersede a pending switch or another window's focus request.
         if lab.reveal.is_some()
@@ -639,7 +683,9 @@ impl State {
             _ => unreachable!("scratchpad action"),
         };
         match change {
-            Some(ScratchChange::Hidden) => self.schedule_workspace_focus(workspace),
+            Some(ScratchChange::Hidden) => {
+                self.schedule_workspace_focus(workspace, shown.map(|p| p.window))
+            }
             Some(ScratchChange::Shown(placement)) => {
                 lab.follow = Some(Target { output, placement });
             }
@@ -732,7 +778,7 @@ impl State {
         let size = lab.clients[&lab.members[&window]].committed_size();
         if shortcut == Shortcut::Stash {
             if self.keys.can_recover_scratchpad() && lab.scene.stash(from, head.area, size) {
-                self.schedule_workspace_focus(workspace);
+                self.schedule_workspace_focus(workspace, None);
                 self.navigation_changed();
             }
             return;
@@ -753,7 +799,7 @@ impl State {
             {
                 // Removing the sticky reason or unpinning over fullscreen
                 // can leave the old keyboard resource without a visible slot.
-                self.schedule_workspace_focus(workspace);
+                self.schedule_workspace_focus(workspace, None);
             }
             self.navigation_changed();
         }

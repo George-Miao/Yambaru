@@ -240,16 +240,21 @@ fn scratchpad_needs_a_confirmed_summon_over_fullscreen_and_stays_below_lock() {
         assert!(session.flip(full, session.state.started.elapsed(), full.frame));
         workspace::settle(session).await;
 
-        for (i, code) in [125, 12, 12, 125].into_iter().enumerate() {
-            session.input(TestInput::Key(code, i < 2, 20 + i as u32));
-        }
-        let mut pending = |s: &mut Session| {
+        let toggle = |s: &mut Session, time: u32| {
+            for (i, code) in [125, 12, 12, 125].into_iter().enumerate() {
+                s.input(TestInput::Key(code, i < 2, time + i as u32));
+            }
+        };
+        let shown = |s: &Session| {
             // The retained 64x64 pad covers only the center of fullscreen.
             for (x, expected) in [(287, 173), (288, 255), (320, 255), (351, 255), (352, 173)] {
                 let [b, g, r, a] = pixel(s, 0, x, 240);
                 assert_eq!([g, r, a], [b, b, 255]);
                 assert!(b.abs_diff(expected) <= 1, "x={x}: {b} vs {expected}");
             }
+        };
+        let mut pending = |s: &mut Session| {
+            shown(s);
             conn.display().sync(&queue.handle(), ());
             conn.flush().unwrap();
             s.dispatch().unwrap();
@@ -258,6 +263,7 @@ fn scratchpad_needs_a_confirmed_summon_over_fullscreen_and_stays_below_lock() {
             assert_eq!(s.displayed_role(pad), None);
             assert_ne!(s.workspace_keyboard(), Some((head, Some(pad))));
         };
+        toggle(session, 20);
         let rejected = wait(session, 0).await;
         pending(session);
         assert!(session.fail(rejected));
@@ -266,11 +272,34 @@ fn scratchpad_needs_a_confirmed_summon_over_fullscreen_and_stays_below_lock() {
         let retry = wait(session, 0).await;
         pending(session);
         assert!(session.flip(retry, session.state.started.elapsed(), retry.frame));
-        assert_eq!(session.displayed_role(pad), Some(Role::Owner));
-        assert_eq!(session.workspace_keyboard(), Some((head, Some(pad))));
-        workspace::settle(session).await;
-        receive(&mut queue, &mut app);
-        assert_eq!(app.focused.as_ref(), Some(&root));
+        let mut confirmed = async |s: &mut Session| {
+            assert_eq!(s.displayed_role(pad), Some(Role::Owner));
+            assert_eq!(s.workspace_keyboard(), Some((head, Some(pad))));
+            conn.display().sync(&queue.handle(), ());
+            conn.flush().unwrap();
+            workspace::settle(s).await;
+            receive(&mut queue, &mut app);
+            assert_eq!(app.focused.as_ref(), Some(&root));
+            app.focus_edges
+        };
+        let edges = confirmed(session).await;
+
+        // Reverse the dismissal while the fullscreen-only frame awaits its
+        // flip. Rejecting it must not lose the recall or cause a keyboard
+        // leave/enter.
+        toggle(session, 30);
+        let hide = wait(session, 0).await;
+        assert!(pixel(session, 0, 320, 240)[0].abs_diff(173) <= 1);
+        toggle(session, 40);
+        assert!(session.fail(hide));
+        let replacement = wait(session, 0).await;
+        shown(session);
+        assert!(session.flip(
+            replacement,
+            session.state.started.elapsed(),
+            replacement.frame
+        ));
+        assert_eq!(confirmed(session).await, edges);
 
         assert!(session.request_lock());
         let cover = wait(session, 0).await;

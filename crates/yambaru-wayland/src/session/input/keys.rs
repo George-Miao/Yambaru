@@ -144,7 +144,7 @@ impl State {
         }
         if self.keys.releases.is_empty()
             && self.keys.policy.pending()
-            && !matches!(gate, Gate::Block | Gate::BlockedDesktop)
+            && !matches!(gate, Gate::Block | Gate::BlockedDesktop | Gate::Scratchpad)
         {
             // A one-shot modifier or group can outlive every physical key.
             let masks = self.keyboard.clone().with_xkb_state(self, Masks::read);
@@ -279,6 +279,11 @@ impl State {
             // Held modifiers can keep the old keymap live across a reload.
             Route::Fire(Action::TogglePresentation) if self.keys.policy.pending() => {}
             Route::Fire(action) => self.shortcut(action, Some(code)),
+            Route::Pad(command) => {
+                if let Some(action) = command.commit(now, |action| self.accepts_pad(action)) {
+                    self.shortcut(action, Some(code));
+                }
+            }
             Route::Release(command) => {
                 if let Some(source) = terminal {
                     self.queue_release(command, source, now);

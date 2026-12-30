@@ -266,7 +266,7 @@ impl State {
         let request = match lab.pending_focus {
             Some(Focus::Workspace(..)) => Some(
                 self.resident(output, next)
-                    .map_or(Focus::Workspace(output, next), Focus::Target),
+                    .map_or(Focus::Workspace(output, next, None), Focus::Target),
             ),
             Some(Focus::Replacement(..)) => {
                 (lab.keyboard_output.is_none() && lab.reveal.is_none() && lab.follow.is_none())
@@ -337,7 +337,7 @@ impl State {
         // even on the same head: a named output prefers its displayed page.
         let desktop = lab.scene.desktop();
         let pending = match lab.pending_focus {
-            Some(Focus::Workspace(output, source) | Focus::Replacement(output, source))
+            Some(Focus::Workspace(output, source, _) | Focus::Replacement(output, source))
                 if desktop.active(output) == Some(source) && desktop.home(id) == Some(source) =>
             {
                 Some((output, source))

@@ -124,9 +124,11 @@ exact command and tty, then `kill -TERM PID` with its numeric process ID.
 - **Super + Shift + Minus** (`stash`) hides the focused window on all
   workspaces. **Super + Minus** (`toggle-scratchpad`) shows it on the
   keyboard workspace above pins and fullscreen windows. Press again to
-  hide it, or use **Super + Ctrl + Minus** (`cycle-scratchpad`) to switch
-  between stashed windows. Only one is shown at a time. You can move or
-  resize it independently. Switching workspaces or minimizing hides it.
+  hide it. Pressing the shortcut twice quickly brings back the same window,
+  even if its dismissal is still pending. Use **Super + Ctrl + Minus**
+  (`cycle-scratchpad`) to switch between stashed windows. Only one is
+  shown at a time. You can move or resize it independently. Switching
+  workspaces or minimizing hides it.
   Press **Super + Shift + Minus** on the shown window to return it to its
   original layout and shared workspaces.
 - **Super + Shift + M** (`toggle-monocle`) shows one tiled window at a

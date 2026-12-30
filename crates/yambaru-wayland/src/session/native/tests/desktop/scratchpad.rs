@@ -1,30 +1,34 @@
 use std::os::unix::net::UnixStream;
 
+use wayland_client::protocol::wl_keyboard::KeyState::{Pressed, Released};
 use wayland_client::protocol::wl_surface::WlSurface;
 use wayland_client::{Connection, EventQueue};
 use yambaru_core::control::Role;
 
 use super::{
-    Action, Binding, Fixture, HEAD, Key, Profile, Request, Session, Trigger, desktop, press,
+    Action, Binding, Fixture, HEAD, Key, Profile, Request, Session, Trigger, desktop, ms, press,
 };
 use crate::session::tests::{Client, configure_window, receive};
 
 const NOTES: u32 = 49;
+const OTHER: u32 = 24;
 
 fn setup() -> Fixture {
     let mut f = desktop();
     let mut profile = Profile::desktop();
-    profile.bindings.as_mut().unwrap().push(Binding {
-        key: Key::Code(NOTES),
-        action: Action::Scratchpad {
-            name: "notes".into(),
-            command: ["foot".to_owned()].into(),
-        },
-        modifiers: Default::default(),
-        trigger: Trigger::Press,
-        cooldown_ms: 0,
-        label: None,
-    });
+    for (code, name) in [(NOTES, "notes"), (OTHER, "other")] {
+        profile.bindings.as_mut().unwrap().push(Binding {
+            key: Key::Code(code),
+            action: Action::Scratchpad {
+                name: name.into(),
+                command: ["foot".to_owned()].into(),
+            },
+            modifiers: Default::default(),
+            trigger: Trigger::Press,
+            cooldown_ms: if code == OTHER { 60_000 } else { 0 },
+            label: None,
+        });
+    }
     f.session.install_keyboard(profile.prepare().unwrap());
     f
 }
@@ -159,6 +163,134 @@ fn named_scratchpad_requires_its_own_connection_and_a_confirmed_first_frame() {
     assert!(!s.has_scratchpads());
     assert_eq!(s.state.focused_target(), Some(original));
     request(s);
+}
+
+#[test]
+fn recalling_a_named_pad_supersedes_a_submitted_hide_even_if_the_recall_flip_fails() {
+    const A: u32 = 30;
+    let mut f = setup();
+    f.client
+        .seat
+        .as_ref()
+        .unwrap()
+        .get_keyboard(&f.queue.handle(), ());
+    f.dispatch();
+    let mut pad = Pad::configure(&mut f.session);
+    let mut keys = pad.conn.new_event_queue();
+    let mut input = super::Client::default();
+    pad.client
+        .seat
+        .as_ref()
+        .unwrap()
+        .get_keyboard(&keys.handle(), ());
+    pad.map(&mut f.session);
+    f.submit(1, 1);
+    assert!(f.session.state.flipped(1, 1, ms(10)));
+    assert!(pad.focused(&mut f.session));
+    let target = f.session.state.focused_target().unwrap();
+    assert_eq!(f.done(), []);
+    f.queue.dispatch_pending(&mut f.client).unwrap();
+    assert!(f.client.focused.is_none());
+    let edges = f.client.focus_edges;
+
+    press(&mut f.session, NOTES);
+    f.session.state.update_workspaces().unwrap();
+    f.submit(1, 2);
+    press(&mut f.session, OTHER);
+    press(&mut f.session, A);
+    press(&mut f.session, NOTES);
+    press(&mut f.session, OTHER);
+    assert_eq!(f.session.take_desktop_request(), None);
+
+    // The old frame can reach the display, but its fallback must never
+    // receive even a transient keyboard enter.
+    assert!(f.session.state.flipped(1, 2, ms(20)));
+    assert_eq!(f.session.displayed_role(target), None);
+    assert!(!pad.focused(&mut f.session));
+    press(&mut f.session, A);
+    press(&mut f.session, OTHER);
+    assert_eq!(f.session.take_desktop_request(), None);
+    f.session.state.update_workspaces().unwrap();
+    f.submit(1, 3);
+    assert!(f.session.state.discard_scanout(1, 3));
+    assert!(!pad.focused(&mut f.session));
+    press(&mut f.session, OTHER);
+    assert_eq!(f.session.take_desktop_request(), None);
+    f.session.state.update_workspaces().unwrap();
+    f.submit(1, 4);
+    assert!(!pad.focused(&mut f.session));
+    assert!(f.session.state.flipped(1, 4, ms(40)));
+    assert!(pad.focused(&mut f.session));
+    assert_eq!(f.session.displayed_role(target), Some(Role::Owner));
+    assert_eq!(f.done(), []);
+    f.queue.dispatch_pending(&mut f.client).unwrap();
+    assert_eq!(f.client.focus_edges, edges);
+    keys.dispatch_pending(&mut input).unwrap();
+    assert!(input.keys.is_empty());
+
+    press(&mut f.session, A);
+    assert!(pad.focused(&mut f.session));
+    keys.dispatch_pending(&mut input).unwrap();
+    assert_eq!(input.keys, [(A, Pressed), (A, Released)]);
+    press(&mut f.session, NOTES);
+    f.session.state.update_workspaces().unwrap();
+    f.submit(1, 5);
+    assert!(f.session.state.flipped(1, 5, ms(50)));
+    assert!(!pad.focused(&mut f.session));
+    assert_eq!(f.session.displayed_role(target), None);
+    assert_eq!(f.done(), []);
+    f.queue.dispatch_pending(&mut f.client).unwrap();
+    assert_eq!(f.client.focused.as_ref(), Some(&f.surface));
+    assert_eq!(f.session.take_desktop_request(), None);
+    // The denied attempts did not spend the second binding's cooldown.
+    press(&mut f.session, OTHER);
+    assert!(
+        matches!(f.session.take_desktop_request(), Some(Request::Scratchpad {name,..}) if &*name == "other")
+    );
+}
+
+#[test]
+fn super_pressed_during_a_hide_survives_the_recall_without_typing_minus() {
+    let mut f = setup();
+    let mut pad = Pad::configure(&mut f.session);
+    let mut keys = pad.conn.new_event_queue();
+    let mut input = super::Client::default();
+    pad.client
+        .seat
+        .as_ref()
+        .unwrap()
+        .get_keyboard(&keys.handle(), ());
+    let s = &mut f.session;
+    pad.map(s);
+    present(s);
+    assert!(pad.focused(s));
+    press(s, NOTES);
+    let logo = |s: &mut Session, down| {
+        s.state.native_event(super::Event::Key {
+            device: 1,
+            code: 125,
+            down,
+            time: 3,
+            cancelled: false,
+        })
+    };
+    logo(s, true);
+    press(s, 12);
+    present(s);
+    assert!(pad.focused(s));
+    press(s, 12);
+    logo(s, false);
+    present(s);
+    assert!(!pad.focused(s));
+    keys.dispatch_pending(&mut input).unwrap();
+    assert!(input.keys.is_empty());
+    press(s, NOTES);
+    present(s);
+    assert!(pad.focused(s));
+    press(s, 12);
+    assert!(pad.focused(s));
+    keys.dispatch_pending(&mut input).unwrap();
+    assert_eq!(input.keys, [(12, Pressed), (12, Released)]);
 }
 
 #[test]

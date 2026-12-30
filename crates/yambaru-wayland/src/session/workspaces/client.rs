@@ -260,9 +260,9 @@ impl Workspaces {
                 let output = lifetime.target().output;
                 self.pending_focus = desktop
                     .active(output)
-                    .map(|next| Focus::Workspace(output, next));
+                    .map(|next| Focus::Workspace(output, next, None));
             }
-            Some(Focus::Workspace(output, workspace))
+            Some(Focus::Workspace(output, workspace, _))
                 if desktop.output(workspace) != Some(output) =>
             {
                 self.pending_focus = None;

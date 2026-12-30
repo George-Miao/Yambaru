@@ -153,6 +153,14 @@ impl Scene {
         self.change_scratchpad(workspace, cycle, None)
     }
 
+    /// Reverse a dismissal without substituting a later addition to the
+    /// pool or displacing another scratchpad that has since been shown.
+    pub fn recall_scratchpad(&mut self, pad: Placement) -> bool {
+        self.desktop.summoned().is_none()
+            && self.change_scratchpad(pad.workspace, false, Some(pad.window))
+                == Some(ScratchChange::Shown(pad))
+    }
+
     fn change_scratchpad(
         &mut self,
         workspace: WorkspaceId,
