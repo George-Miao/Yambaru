@@ -23,6 +23,7 @@ Changes are grouped by [delivery stage](docs/TODO.md) and use the same item IDs 
   Drag files from a Wayland app to a compatible X11 app with Copy. The bridge passes a URI list of up to 64 KiB only after a drop. Another drag cannot replace an accepted transfer. Hiding the target or losing the X server cancels a pending transfer.
   Use the exact, case-sensitive X11 window class in `scene.private_apps` to exclude matching windows from captures. A privacy reload leaves local input working.
 - **S09.2** [Share one monitor](README.md#optional-monitor-sharing) over PipeWire at up to 15 fps in SDR. A red border marks the monitor before video starts. Newly opened windows can appear in the stream. A paused stream can resume. To end sharing or cancel a prompt, press Super+Shift+S by default. Locking, leaving the seat or changing displays also cancels sharing.
+  A window grant now excludes other public windows and the pointer. Hiding or protecting the selected window ends that grant. Reopening a window under the same number does not restore access.
   Changing which applications are protected cancels the prompt or stream. A new share requires fresh approval. This cannot recall frames already delivered. Reordering or repeating the same app IDs leaves the chooser or stream open without granting new access.
 
 ## [S08](docs/TODO.md#s08) - Layouts and window workflows

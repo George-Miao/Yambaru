@@ -270,14 +270,15 @@ impl Client {
         (surface, hint)
     }
 
-    // Both 64px buffers lie outside the declared window, but the whole
-    // geometry lies inside the bounding box of the synchronized tree.
+    // The synchronized child is 192px to the right. A 64px geometry can
+    // expose it alone or just the empty gap between the two buffers.
     #[cfg(feature = "test-input")]
-    pub(super) fn crop_to_gap(
+    pub(super) fn crop_tree(
         &self,
         qh: &QueueHandle<Self>,
         root: &wl_surface::WlSurface,
         file: &File,
+        x: i32,
     ) {
         let child = self.compositor.as_ref().unwrap().create_surface(qh, ());
         let sub = self
@@ -287,10 +288,7 @@ impl Client {
             .get_subsurface(&child, root, qh, ());
         sub.set_position(192, 0);
         self.attach_buffer(qh, &child, file);
-        self.xdg
-            .as_ref()
-            .unwrap()
-            .set_window_geometry(96, 0, 64, 64);
+        self.xdg.as_ref().unwrap().set_window_geometry(x, 0, 64, 64);
         root.commit();
     }
 

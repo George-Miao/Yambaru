@@ -4,7 +4,7 @@ Use the [delivery map](#delivery-map) to find a stage. Each checklist has expand
 
 See [AGENTS.md](../AGENTS.md) for ownership and review, and the README for the [target demo](../README.md#target-demo), [runtime contracts](../README.md#architecture) and [test fixtures](../README.md#test-pipeline).
 
-**Active: X11 to Wayland file drops (S09.1).** Bind a real X11 drag to the press that started it. Check Copy, refusal, cancellation and cleanup against a native application. Physical qualification and Gate B remain open. In parallel, wire the trusted sharing chooser and private Wayland client checks for window grants (S09.2).
+**Active: X11 file drops (S09.1) and window sharing (S09.2).** Exercise delayed X11 replies across cancelled drags. Bind sharing to one visible window, check the installed chooser and receiver, then require fresh approval to switch sources. Gate B and physical qualification remain open.
 
 ## Delivery map
 
@@ -558,7 +558,9 @@ The picker waits for its prompt to appear and keeps input away from apps until t
 
 **S09.2** [Monitor sharing](../README.md#optional-monitor-sharing) requires approval for each new stream. `cargo xtask cast` checks client isolation and protected content. `yambaru-cast-vm` exercises cancellation, approval, PipeWire video, pause and resume on the same connection, disconnect, manual stop and locking in a disposable login.
 
-Changing which applications are protected cancels both pending prompts and active streams. The installed guest required fresh approval and checked the new mask in PipeWire video. Reordering the IDs kept the same monitor selected without approving it. Repeating an ID preserved the same receiver and it received a new color update. Restoring the original protection ended the stream. Window selection, switching sources within a stream and the tagged-window demo remain open.
+Changing which applications are protected cancels both pending prompts and active streams. The installed guest required fresh approval and checked the new mask in PipeWire video. Reordering the IDs kept the same monitor selected without approving it. Repeating an ID preserved the same receiver and it received a new color update. Restoring the original protection ended the stream. The installed window chooser, switching sources within a stream and the tagged-window demo remain open.
+
+**S09.2** The private Wayland connection can now bind a stream to one eligible window. The broker sees a window number and a temporary handle, not the title or app ID. The 12 real-client `cargo xtask cast` checks cover the public socket boundary, masking the unselected public neighbor, reusing retired handles or unused image sources and clearing a pending copy on revocation. Lavapipe checked both revocation after readback and a grant that survived cropping to just a child surface, then ended on a fully empty crop. The pinned color check exercised all 39 selected compositor cases with Vulkan validation.
 
 ## S10
 

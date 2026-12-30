@@ -111,7 +111,8 @@ in
         grep -Fq 'mixed color: tagged, captured and restored' results
         validated ${tests}/wire --ignored --exact workspace_scene
         grep -Fq 'workspace scene: displayed motion and input verified' results
-        validated ${tests}/yambaru_wayland --ignored --exact \
+        # Keep --exact from silently skipping a renamed or mistyped case.
+        set -- \
           session::gpu::tests::workspace::unanswered_resize_gates_only_the_affected_head \
           session::gpu::tests::workspace::passive_receipts_follow_only_visible_or_authority_changes \
           session::gpu::tests::workspace::damage::subtexel_source_expands_rounding_error_with_the_viewport \
@@ -136,6 +137,8 @@ in
           session::gpu::tests::export::masked::full_backdrop_dim_occludes_even_under_a_transparent_client \
           session::gpu::tests::cast::moving_private_root_needs_a_presented_public_commit_to_unmask \
           session::gpu::tests::cast::failed_public_root_upload_keeps_retained_pixels_private \
+          session::gpu::tests::cast::permission::a_window_stream_survives_when_only_its_subsurface_is_visible \
+          session::gpu::tests::cast::permission::a_window_stream_masks_the_public_tile_and_follows_only_its_own_permission \
           session::gpu::tests::cast::permission::a_briefly_private_app_id_revokes_a_resolved_monitor_frame \
           session::gpu::tests::cast::permission::a_brief_parent_assignment_revokes_a_resolved_monitor_frame \
           session::gpu::tests::cast::permission::a_private_sibling_revokes_only_monitor_frames_with_the_client_cursor \
@@ -149,7 +152,8 @@ in
           session::gpu::tests::cast::sample::color_pick_needs_fresh_consent_after_a_rejected_preview \
           session::gpu::tests::cast::sample::color_pick_revokes_a_shown_sample_when_the_underlay_briefly_becomes_private \
           session::gpu::tests::cast::sample::color_pick_revokes_a_stale_preview_and_matches_masked_srgb_on_hdr
-        grep -Fq 'test result: ok. 37 passed; 0 failed; 0 ignored;' results
+        validated ${tests}/yambaru_wayland --ignored --exact "$@"
+        grep -Fq "test result: ok. $# passed; 0 failed; 0 ignored;" results
         touch "$out"
       '';
   yambaru-export = import ./export.nix {

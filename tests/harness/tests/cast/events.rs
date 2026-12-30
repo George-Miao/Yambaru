@@ -2,7 +2,12 @@ use wayland_client::globals::GlobalListContents;
 use wayland_client::protocol::{
     wl_buffer, wl_callback, wl_compositor, wl_output, wl_registry, wl_shm, wl_shm_pool, wl_surface,
 };
-use wayland_client::{Connection, Dispatch, Proxy, QueueHandle, WEnum, delegate_noop};
+use wayland_client::{
+    Connection, Dispatch, Proxy, QueueHandle, WEnum, delegate_noop, event_created_child,
+};
+use wayland_protocols::ext::foreign_toplevel_list::v1::client::{
+    ext_foreign_toplevel_handle_v1 as handle, ext_foreign_toplevel_list_v1 as list,
+};
 use wayland_protocols::ext::image_copy_capture::v1::client::ext_image_copy_capture_frame_v1::{
     Event as FrameEvent, FailureReason,
 };
@@ -14,11 +19,23 @@ use wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_surface_v1::{
     self, ZwlrLayerSurfaceV1,
 };
 
-use super::client::{Capture, Frame, Layers, LockManager, Manager, Source, Sources};
+use super::client::{
+    Capture, Frame, Handle, Layers, List, LockManager, Manager, Source, Sources, WindowSources,
+};
+
+#[derive(Clone)]
+pub(super) struct Window {
+    pub(super) handle: Handle,
+    pub(super) identifier: String,
+    pub(super) title: String,
+    app_id: bool,
+    pub(super) done: bool,
+}
 
 #[derive(Default)]
 pub(super) struct Events {
     pub(super) outputs: Vec<(String, wl_output::WlOutput)>,
+    pub(super) windows: Vec<Window>,
     pub(super) offer: Option<[u32; 2]>,
     xrgb: bool,
     pub(super) done: Option<Capture>,
@@ -38,6 +55,7 @@ pub(super) struct Receipt {
 }
 
 delegate_noop!(Events: Sources);
+delegate_noop!(Events: WindowSources);
 delegate_noop!(Events: Source);
 delegate_noop!(Events: Manager);
 delegate_noop!(Events: LockManager);
@@ -79,6 +97,83 @@ impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for Events {
         if let wl_registry::Event::Global { interface, .. } = event {
             assert_ne!(interface, Manager::interface().name);
             assert_ne!(interface, Sources::interface().name);
+            assert_ne!(interface, List::interface().name);
+            assert_ne!(interface, WindowSources::interface().name);
+        }
+    }
+}
+
+impl Dispatch<List, ()> for Events {
+    event_created_child!(Events, List, [list::EVT_TOPLEVEL_OPCODE => (Handle, ())]);
+
+    fn event(
+        state: &mut Self,
+        _: &List,
+        event: list::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        let list::Event::Toplevel { toplevel } = event else {
+            panic!("unexpected end of window list");
+        };
+        state.windows.push(Window {
+            handle: toplevel,
+            identifier: String::new(),
+            title: String::new(),
+            app_id: false,
+            done: false,
+        });
+    }
+}
+
+impl Dispatch<Handle, ()> for Events {
+    fn event(
+        state: &mut Self,
+        handle: &Handle,
+        event: handle::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        let index = state
+            .windows
+            .iter()
+            .position(|w| w.handle == *handle)
+            .unwrap();
+        let window = &mut state.windows[index];
+        if matches!(event, handle::Event::Closed) {
+            assert!(window.done);
+            state.windows.remove(index);
+            return;
+        }
+        assert!(!window.done, "metadata changed on a live handle");
+        match event {
+            handle::Event::Identifier { identifier } => {
+                let digits = identifier.strip_prefix('w').unwrap();
+                assert!(
+                    (1..=20).contains(&digits.len()) && digits.bytes().all(|b| b.is_ascii_digit())
+                );
+                assert!(window.identifier.is_empty());
+                window.identifier = identifier;
+            }
+            handle::Event::Title { title } => {
+                let digits = title.strip_prefix("Window ").unwrap();
+                assert!(
+                    digits.bytes().all(|b| b.is_ascii_digit()) && digits.parse::<u64>().is_ok()
+                );
+                assert!(window.title.is_empty());
+                window.title = title;
+            }
+            handle::Event::AppId { app_id } => {
+                assert!(app_id.is_empty() && !window.app_id);
+                window.app_id = true;
+            }
+            handle::Event::Done => {
+                assert!(!window.identifier.is_empty() && !window.title.is_empty() && window.app_id);
+                window.done = true;
+            }
+            _ => panic!("unexpected window metadata: {event:?}"),
         }
     }
 }

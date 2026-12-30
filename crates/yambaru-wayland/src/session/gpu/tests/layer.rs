@@ -373,7 +373,7 @@ fn entirely_clipped_fullscreen_tree_leaves_the_panel_visible_on_pixman() {
     session.present_workspaces().unwrap();
     assert_eq!(session.workspace_pixel(0, 96, 15), Some([173; 3]));
     assert_eq!(session.workspace_pixel(0, 320, 240), Some([255; 3]));
-    app.crop_to_gap(&queue.handle(), &root, &file);
+    app.crop_tree(&queue.handle(), &root, &file, 96);
     conn.flush().unwrap();
     session.dispatch().unwrap();
     session.present_workspaces().unwrap();
@@ -472,7 +472,7 @@ fn fullscreen_restores_the_latest_panel_only_on_a_confirmed_flip() {
         assert_primary(pixel(session, 0, 96, 15), [173, 173, 173, 255]);
         assert!(session.flip(full, Duration::from_millis(260), 5));
 
-        app.crop_to_gap(&queue.handle(), &root, &file);
+        app.crop_tree(&queue.handle(), &root, &file, 96);
         conn.flush().unwrap();
         let clipped = wait(session, 0).await;
         assert_primary(pixel(session, 0, 96, 15), BLUE);

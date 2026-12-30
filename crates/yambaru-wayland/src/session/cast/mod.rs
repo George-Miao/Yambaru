@@ -1,4 +1,4 @@
-//! One filtered monitor render at a time. A portal grant can write only to
+//! One filtered display render at a time. A portal grant can write only to
 //! its own buffer. Local stills go to the encoder or the private picker.
 
 mod display;
@@ -8,6 +8,7 @@ mod picker;
 mod protocol;
 mod shm;
 mod shot;
+mod window;
 
 #[cfg(test)]
 pub(super) mod tests;
@@ -47,6 +48,7 @@ const TIMEOUT: Duration = Duration::from_secs(5);
 #[derive(Default)]
 pub(super) struct Cast {
     peer: Option<display::Peer>,
+    windows: window::Catalog,
     epoch: u64,
     revision: u64,
     grant: Option<Grant>,
@@ -68,6 +70,7 @@ pub(super) struct Frame {
 #[derive(Clone)]
 struct Source {
     frame: Frame,
+    window: Option<window::Selection>,
     output: Output,
     mode: Mode,
     transform: Transform,
@@ -84,6 +87,7 @@ impl Source {
                 head: head.id,
                 revision: state.cast.revision + 1,
             },
+            window: None,
             output: head.output.clone(),
             mode,
             transform: head.output.current_transform(),
@@ -101,6 +105,7 @@ impl Source {
             && upright_mode(&self.output) == Some(self.mode)
             && self.output.current_scale().fractional_scale() == self.scale
             && state.workspace_status(self.frame.head).is_some()
+            && self.window.is_none_or(|choice| choice.current(state))
     }
 }
 
@@ -147,7 +152,10 @@ struct Pending {
 
 #[derive(Debug)]
 enum Recipient {
-    Portal(ObjectId),
+    Portal {
+        request: ObjectId,
+        window: Option<Lifetime>,
+    },
     Local {
         window: Option<Lifetime>,
         area: Rectangle<i32, Physical>,
@@ -202,11 +210,12 @@ impl Ticket {
 
     pub(super) fn includes(&self, window: Lifetime) -> bool {
         match self.recipient {
-            Recipient::Local {
-                window: Some(selected),
-                ..
-            } => selected == window,
-            _ => true,
+            Recipient::Portal {
+                window: selection, ..
+            }
+            | Recipient::Local {
+                window: selection, ..
+            } => selection.is_none_or(|selected| selected == window),
         }
     }
 }
@@ -280,18 +289,20 @@ impl State {
             .is_some_and(display::Peer::connected)
     }
 
-    fn cast_source(&self, client: &Client, output: &wl_output::WlOutput) -> Option<Source> {
-        if !self
-            .cast
+    fn may_choose(&self, client: &Client) -> bool {
+        self.cast
             .peer
             .as_ref()
             .is_some_and(|peer| peer.owns(client))
-            || self.cast.grant.is_some()
-            || self.cast.shot.is_some()
-            || self.picking()
-            || !self.keyboard_active
-            || self.locked()
-        {
+            && self.cast.grant.is_none()
+            && self.cast.shot.is_none()
+            && !self.picking()
+            && self.keyboard_active
+            && !self.locked()
+    }
+
+    fn cast_source(&self, client: &Client, output: &wl_output::WlOutput) -> Option<Source> {
+        if !self.may_choose(client) {
             return None;
         }
         let live = display::monitor(output)?;
@@ -307,15 +318,8 @@ impl State {
         cursor: bool,
     ) {
         let Some(source) = source.filter(|source| {
-            self.cast
-                .peer
-                .as_ref()
-                .is_some_and(|peer| peer.owns(client))
-                && self.cast.grant.is_none()
-                && self.cast.shot.is_none()
-                && !self.picking()
-                && self.keyboard_active
-                && !self.locked()
+            self.may_choose(client)
+                && (!cursor || source.window.is_none())
                 && source.frame.revision == self.cast.revision + 1
                 && source.current(self)
         }) else {
@@ -367,6 +371,7 @@ impl State {
         self.cancel_picker();
         self.cancel_screenshot();
         self.end_cast();
+        self.cast.windows.clear();
         if let Some(peer) = self.cast.peer.take() {
             peer.disconnect();
         }
@@ -380,6 +385,7 @@ impl State {
             self.stop_sharing();
             return;
         }
+        self.sync_windows();
         let Some(grant) = &self.cast.grant else {
             return;
         };
@@ -453,7 +459,10 @@ impl State {
         self.cast.next = Some(Instant::now() + PERIOD);
         Some(Ticket {
             frame: grant.source.frame,
-            recipient: Recipient::Portal(pending.resource.id()),
+            recipient: Recipient::Portal {
+                request: pending.resource.id(),
+                window: grant.source.window.map(|choice| choice.lifetime),
+            },
             size: grant.source.size,
             cursor: grant.cursor,
         })
@@ -479,6 +488,7 @@ impl State {
     // A later commit or a restored app ID cannot redeem a revoked copy.
     pub(super) fn recheck_captures(&mut self) {
         self.recheck_export();
+        self.sync_windows();
         // Scene equality is a delivery check. Only a loss of permission
         // for pixels we actually copied must latch between dispatches.
         if self.cast.shot.is_some() {
@@ -498,7 +508,7 @@ impl State {
     }
 
     pub(super) fn cast_current(&self, ticket: &Ticket) -> bool {
-        let Recipient::Portal(request) = &ticket.recipient else {
+        let Recipient::Portal { request, .. } = &ticket.recipient else {
             return self
                 .cast
                 .shot

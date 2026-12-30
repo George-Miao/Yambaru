@@ -45,6 +45,10 @@ async fn public_float(session: &mut Session) -> (Connection, EventQueue<Client>,
 async fn resolved(session: &mut Session, cursor: bool) -> (Portal, [u8; 4]) {
     let mut portal = Portal::new(session);
     portal.start(session, 0, cursor);
+    resolve(session, portal).await
+}
+
+async fn resolve(session: &mut Session, mut portal: Portal) -> (Portal, [u8; 4]) {
     portal.capture(session);
     let indicator = wait(session, 0).await;
     assert!(session.flip(indicator, STAMP, indicator.frame));
@@ -114,6 +118,80 @@ fn restrict_float(change: impl FnOnce(&XdgToplevel, &XdgToplevel)) {
         change(&float, client.toplevel.as_ref().unwrap());
         rejected(session, &mut portal, &conn);
     });
+}
+
+fn only_window(session: &Session) -> yambaru_core::WindowId {
+    let head = session.workspace_output(0).unwrap();
+    session
+        .workspace_scene()
+        .unwrap()
+        .views(head)
+        .next()
+        .unwrap()
+        .target
+        .placement
+        .window
+}
+
+#[test]
+#[ignore = "requires isolated Lavapipe"]
+fn a_window_stream_survives_when_only_its_subsurface_is_visible() {
+    workspace::render_desktop(async |session| {
+        workspace::unshaded(session);
+        let (conn, queue, app, root) = attach(session, &solid(173));
+        position(session).await;
+        let id = only_window(session);
+        let mut portal = Portal::new(session);
+        portal.start_window(session, id);
+
+        // The same mapped root now presents only its synchronized child.
+        app.crop_tree(&queue.handle(), &root, &solid(211), 192);
+        conn.flush().unwrap();
+        session.dispatch().unwrap();
+        workspace::settle(session).await;
+        portal.capture(session);
+        super::receive(session, &mut portal).await;
+        let sample = portal.pixel(48, 48);
+        assert!(sample[..3].iter().all(|v| (198..=206).contains(v)));
+
+        // A gap between the two buffers does not count as visible content.
+        app.xdg.as_ref().unwrap().set_window_geometry(96, 0, 64, 64);
+        root.commit();
+        conn.flush().unwrap();
+        session.dispatch().unwrap();
+        workspace::settle(session).await;
+        portal.capture(session);
+        assert!(portal.failed());
+        assert_eq!(portal.presented(), None);
+    });
+}
+
+#[test]
+#[ignore = "requires isolated Lavapipe"]
+fn a_window_stream_masks_the_public_tile_and_follows_only_its_own_permission() {
+    for revoke_selected in [false, true] {
+        workspace::render_desktop(async |session| {
+            let (conn, _queue, float) = public_float(session).await;
+            let id = only_window(session);
+            let (other, _queue2, tile, _root) = attach(session, &solid(211));
+            workspace::settle(session).await;
+            let mut portal = Portal::new(session);
+            portal.start_window(session, id);
+            let (mut portal, sample) = resolve(session, portal).await;
+            assert!(sample[..3].iter().all(|v| (165..=166).contains(v)));
+            let client = if revoke_selected { &float } else { &tile };
+            let role = client.toplevel.as_ref().unwrap();
+            role.set_app_id("Vault".into());
+            role.set_app_id("Public".into());
+            if revoke_selected {
+                rejected(session, &mut portal, &conn);
+            } else {
+                assert!(deliver(session, &mut portal, &other));
+                assert_eq!(portal.pixel(48, 48), sample);
+                assert_eq!(portal.pixel(175, 246), super::BLACK);
+            }
+        });
+    }
 }
 
 #[test]

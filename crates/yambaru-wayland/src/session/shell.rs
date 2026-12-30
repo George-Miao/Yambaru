@@ -37,6 +37,7 @@ use super::{State, app, buffer, configure, server, subsurface};
 struct Identity {
     id: u64,
     placed: Cell<bool>,
+    listable: Cell<bool>,
 }
 
 fn identity(window: &Window) -> &Identity {
@@ -45,6 +46,10 @@ fn identity(window: &Window) -> &Identity {
 
 pub(super) fn key(window: &Window) -> u64 {
     identity(window).id
+}
+
+pub(super) fn listable(window: &Window) -> bool {
+    identity(window).listable.get()
 }
 
 pub(super) fn top(window: &Window) -> &ToplevelSurface {
@@ -270,6 +275,7 @@ impl State {
         let visible = self.space.element_location(window).is_some();
         if mapped(top.wl_surface()) {
             let app_changed = app::apply(window);
+            identity(window).listable.set(true);
             if let Some(lab) = &mut self.workspaces {
                 lab.commit(window, app_changed);
             }
@@ -585,6 +591,7 @@ impl XdgShellHandler for State {
         window.user_data().insert_if_missing(|| Identity {
             id: self.transfer.next_id,
             placed: Cell::new(false),
+            listable: Cell::new(false),
         });
         self.windows.push((window, origin));
         // A reused xdg_surface may already own protected content. Even a
@@ -592,7 +599,15 @@ impl XdgShellHandler for State {
         self.recheck_captures();
     }
 
-    fn app_id_changed(&mut self, _: ToplevelSurface) {
+    fn app_id_changed(&mut self, surface: ToplevelSurface) {
+        // A protected rename retires a listed window immediately. Returning
+        // to a public name must not relist it before a fresh root commit.
+        if !self.graphics.private_apps.is_empty()
+            && let Some((window, _)) = self.windows.iter().find(|(w, _)| top(w) == &surface)
+            && self.private_window(window)
+        {
+            identity(window).listable.set(false);
+        }
         self.recheck_captures();
     }
 

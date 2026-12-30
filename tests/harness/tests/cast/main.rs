@@ -146,6 +146,74 @@ fn private() -> GraphicsConfig {
 
 #[test]
 #[ignore = "requires the opt-in headless workspace session"]
+fn a_window_grant_masks_its_neighbor_and_ends_with_its_root() {
+    run(
+        "a_window_grant_masks_its_neighbor_and_ends_with_its_root",
+        |runtime, server| {
+            server.call(|s| s.configure_graphics(private()).unwrap());
+            let (_hidden, _) = window(runtime, server, 0, "Private", CYAN);
+            let (mut editor, _) = window(runtime, server, 1, "Personal notes", BLUE);
+            let mut portal = Portal::new(server);
+            portal.watch_windows();
+            let selected = portal.only_window().handle.clone();
+
+            // A newly focused public root must be a separate choice, not
+            // part of the selected image or a fallback for that choice.
+            let (mut neighbor, _) = window(runtime, server, 1, "Other", GREEN);
+            let [first, second] = portal.windows() else {
+                panic!("expected both public roots");
+            };
+            assert_eq!(first.handle, selected);
+            assert_ne!(first.identifier, second.identifier);
+            assert_ne!(first.title, second.title);
+            let other = second.handle.clone();
+            server.refresh(|s| s.input(Motion(800., 240., 1)));
+
+            let source = portal.window_source(&selected);
+            portal.denied_with(&source, Options::PaintCursors);
+            let competing = portal.window_source(&other);
+            let monitor = portal.source(RIGHT_NAME);
+            let grant = portal.grant(&source, RIGHT, Options::empty());
+            portal.denied(&competing);
+            let image = portal.copy(&grant, RIGHT);
+            server.call(|s| {
+                indicated(s, Some(1));
+                assert_eq!(pixel(s, 1, 240, 360), [255; 3]);
+                assert_eq!(pixel(s, 1, 720, 360), GREEN);
+            });
+            assert_eq!(image.pixel(240, 360), BLUE);
+            assert_eq!(image.pixel(720, 360), MASK);
+            attach(&mut neighbor, 320, CYAN);
+            image.same_as(&portal.copy(&grant, RIGHT));
+
+            // The grant consumed the whole selection revision, including
+            // competing image sources created before the grant.
+            grant.destroy();
+            portal.denied(&source);
+            portal.denied(&competing);
+            portal.denied(&monitor);
+            let fresh = portal.window_source(&selected);
+            let grant = portal.grant(&fresh, RIGHT, Options::empty());
+            fresh.destroy();
+            attach(&mut editor, 320, YELLOW);
+            let updated = portal.copy(&grant, RIGHT);
+            assert_eq!(updated.pixel(240, 360), YELLOW);
+            assert_eq!(updated.pixel(720, 360), MASK);
+
+            editor.client.set_app_id("Private");
+            editor.sync();
+            attach(&mut neighbor, 320, GREEN);
+            portal.retired(server, &grant, RIGHT);
+            server.call(|s| {
+                indicated(s, None);
+                assert_eq!(pixel(s, 1, 720, 360), GREEN);
+            });
+        },
+    );
+}
+
+#[test]
+#[ignore = "requires the opt-in headless workspace session"]
 fn only_permitted_pixels_reach_the_scaled_stream() {
     run(
         "only_permitted_pixels_reach_the_scaled_stream",
@@ -661,46 +729,117 @@ fn desktop_privacy_requires_a_public_commit_to_unmask_a_window() {
 
 #[test]
 #[ignore = "requires the opt-in headless desktop session"]
+fn a_retired_handle_and_its_unspent_source_cannot_capture_a_relisted_window() {
+    desktop(
+        "a_retired_handle_and_its_unspent_source_cannot_capture_a_relisted_window",
+        |runtime, server| {
+            server.call(|s| s.configure_graphics(private()).unwrap());
+            let mut hidden = mapped(runtime, "Private", GREEN);
+            let mut portal = Portal::new(server);
+            portal.watch_windows();
+            assert!(portal.windows().is_empty());
+            let mut app = mapped(runtime, "Public", BLUE);
+            let before = portal.only_window().clone();
+            let unspent = portal.window_source(&before.handle);
+            portal.wire.sync();
+
+            app.client.set_app_id("Private");
+            app.sync();
+            attach(&mut hidden, 320, CYAN);
+            assert!(portal.windows().is_empty());
+            app.client.set_app_id("Public");
+            app.sync();
+            attach(&mut hidden, 320, GREEN);
+            assert!(portal.windows().is_empty());
+
+            attach(&mut app, 320, YELLOW);
+            let after = portal.only_window();
+            assert_eq!(before.title, after.title);
+            assert_ne!(before.identifier, after.identifier);
+            assert_ne!(before.handle, after.handle);
+            let handle = after.handle.clone();
+            portal.denied(&unspent);
+            let stale = portal.window_source(&before.handle);
+            portal.denied(&stale);
+            let fresh = portal.window_source(&handle);
+            let grant = portal.grant(&fresh, LEFT, Options::empty());
+            let image = portal.copy(&grant, LEFT);
+            assert_eq!(image.pixel(100, 220), MASK);
+            assert_eq!(image.pixel(450, 220), YELLOW);
+        },
+    );
+}
+
+fn revoke_pending(
+    server: &Server,
+    app: &mut Client,
+    mut portal: Portal,
+    source: client::Source,
+) -> buffer::Buffer {
+    let mut buffer = portal.buffer(LEFT, 12, Xrgb8888);
+    portal.wire.sync();
+    let grant = portal.request(&source, Options::empty());
+    let frame = portal.frame(&grant, LEFT);
+    frame.attach_buffer(&buffer.proxy);
+    frame.damage_buffer(0, 0, 640, 480);
+    frame.capture();
+    let connection = portal.wire.connection.clone();
+    let buffer = server.at_deadline(
+        move |s| {
+            // Hold the first indicator behind a real unanswered
+            // configure while dispatching the frame request.
+            s.workspace_layout(head(s, 0).1, Mode::Master).unwrap();
+            connection.flush().unwrap();
+        },
+        move |s| {
+            indicated(s, None);
+            reject(s, private());
+            buffer.unchanged();
+            s.configure_graphics(private()).unwrap();
+            assert!(!s.portal_attached());
+            buffer.inspect().black();
+            buffer
+        },
+    );
+    portal.disconnected();
+    app.configure(640, 480);
+    assert!(app.client.ack_configure());
+    attach(app, 640, YELLOW);
+    server.call(|s| {
+        indicated(s, None);
+        assert_eq!(pixel(s, 0, 140, 240), YELLOW);
+    });
+    buffer
+}
+
+#[test]
+#[ignore = "requires the opt-in headless desktop session"]
+fn protecting_a_selected_window_wipes_its_unconfirmed_frame() {
+    desktop(
+        "protecting_a_selected_window_wipes_its_unconfirmed_frame",
+        |runtime, server| {
+            let mut app = mapped(runtime, "Private", BLUE);
+            let mut portal = Portal::new(server);
+            portal.watch_windows();
+            let selected = portal.only_window().handle.clone();
+            let source = portal.window_source(&selected);
+            revoke_pending(server, &mut app, portal, source)
+                .read()
+                .black();
+        },
+    );
+}
+
+#[test]
+#[ignore = "requires the opt-in headless desktop session"]
 fn desktop_privacy_revokes_an_unconfirmed_frame_and_idle_peer() {
     desktop(
         "desktop_privacy_revokes_an_unconfirmed_frame_and_idle_peer",
         |runtime, server| {
             let mut app = mapped(runtime, "Private", BLUE);
-            let mut portal = Portal::new(server);
+            let portal = Portal::new(server);
             let source = portal.source(LEFT_NAME);
-            let mut buffer = portal.buffer(LEFT, 12, Xrgb8888);
-            portal.wire.sync();
-            let grant = portal.request(&source, Options::empty());
-            let frame = portal.frame(&grant, LEFT);
-            frame.attach_buffer(&buffer.proxy);
-            frame.damage_buffer(0, 0, 640, 480);
-            frame.capture();
-            let connection = portal.wire.connection.clone();
-            let buffer = server.at_deadline(
-                move |s| {
-                    // Hold the first indicator behind a real unanswered
-                    // configure while dispatching the frame request.
-                    s.workspace_layout(head(s, 0).1, Mode::Master).unwrap();
-                    connection.flush().unwrap();
-                },
-                move |s| {
-                    indicated(s, None);
-                    reject(s, private());
-                    buffer.unchanged();
-                    s.configure_graphics(private()).unwrap();
-                    assert!(!s.portal_attached());
-                    buffer.inspect().black();
-                    buffer
-                },
-            );
-            portal.disconnected();
-            app.configure(640, 480);
-            assert!(app.client.ack_configure());
-            attach(&mut app, 640, YELLOW);
-            server.call(|s| {
-                indicated(s, None);
-                assert_eq!(pixel(s, 0, 140, 240), YELLOW);
-            });
+            let buffer = revoke_pending(server, &mut app, portal, source);
 
             // Even without a stream, an unanswered chooser cannot survive
             // a temporary policy change that is reversed before dispatch.

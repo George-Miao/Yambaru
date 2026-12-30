@@ -26,8 +26,8 @@ pub(in crate::session) struct Portal {
 // The policy must be able to revoke the peer synchronously, including from
 // inside a desktop callback. Never resolve private IDs on the desktop handle.
 pub(super) struct Peer {
-    client: Client,
-    display: DisplayHandle,
+    pub(super) client: Client,
+    pub(super) display: DisplayHandle,
 }
 
 impl Peer {
@@ -58,6 +58,7 @@ impl Portal {
         handle.create_global::<State, WlShm, _>(1, ());
         handle.create_global::<State, Outputs, _>(1, ());
         handle.create_global::<State, Manager, _>(1, ());
+        super::window::advertise(&handle);
         for head in &state.heads {
             // Output::create_global sets its backend handle. Register a
             // snapshot instead, so desktop surface enter/leave stays on the

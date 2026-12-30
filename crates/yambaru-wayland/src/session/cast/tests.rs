@@ -9,7 +9,10 @@ use std::time::{Duration, Instant};
 
 use smithay::wayland::shm::BufferData;
 use wayland_client::protocol::{wl_buffer, wl_callback, wl_output, wl_registry, wl_shm, wl_shm_pool};
-use wayland_client::{Connection, Dispatch, EventQueue, QueueHandle, delegate_noop};
+use wayland_client::{Connection, Dispatch, EventQueue, QueueHandle, delegate_noop, event_created_child};
+use wayland_protocols::ext::foreign_toplevel_list::v1::client::ext_foreign_toplevel_handle_v1::{self as handle, ExtForeignToplevelHandleV1 as Handle};
+use wayland_protocols::ext::foreign_toplevel_list::v1::client::ext_foreign_toplevel_list_v1::{self as list, ExtForeignToplevelListV1 as List};
+use wayland_protocols::ext::image_capture_source::v1::client::ext_foreign_toplevel_image_capture_source_manager_v1::ExtForeignToplevelImageCaptureSourceManagerV1 as Windows;
 use wayland_protocols::ext::image_capture_source::v1::client::ext_image_capture_source_v1::ExtImageCaptureSourceV1 as Image;
 use wayland_protocols::ext::image_capture_source::v1::client::ext_output_image_capture_source_manager_v1::ExtOutputImageCaptureSourceManagerV1 as Outputs;
 use wayland_protocols::ext::image_copy_capture::v1::client::ext_image_copy_capture_frame_v1::{self as frame, ExtImageCopyCaptureFrameV1 as Capture};
@@ -25,6 +28,8 @@ struct Client {
     shm: Option<wl_shm::WlShm>,
     outputs: Vec<(String, wl_output::WlOutput)>,
     sources: Option<Outputs>,
+    windows: Option<Windows>,
+    entries: Vec<(Handle, String)>,
     manager: Option<Manager>,
     size: Option<(u32, u32)>,
     ready: bool,
@@ -53,6 +58,12 @@ impl Dispatch<wl_registry::WlRegistry, ()> for Client {
                 "ext_output_image_capture_source_manager_v1" => {
                     client.sources = Some(registry.bind(name, 1, qh, ()))
                 }
+                "ext_foreign_toplevel_list_v1" => {
+                    registry.bind::<List, _, _>(name, 1, qh, ());
+                }
+                "ext_foreign_toplevel_image_capture_source_manager_v1" => {
+                    client.windows = Some(registry.bind(name, 1, qh, ()));
+                }
                 "ext_image_copy_capture_manager_v1" => {
                     client.manager = Some(registry.bind(name, 1, qh, ()))
                 }
@@ -61,6 +72,42 @@ impl Dispatch<wl_registry::WlRegistry, ()> for Client {
         }
     }
 }
+
+impl Dispatch<List, ()> for Client {
+    event_created_child!(Client, List, [list::EVT_TOPLEVEL_OPCODE => (Handle, ())]);
+
+    fn event(
+        _: &mut Self,
+        _: &List,
+        _: list::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<Handle, ()> for Client {
+    fn event(
+        client: &mut Self,
+        handle: &Handle,
+        event: handle::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            handle::Event::Title { title } => client.entries.push((handle.clone(), title)),
+            handle::Event::Closed => {
+                client.entries.retain(|(entry, _)| entry != handle);
+                handle.destroy();
+            }
+            _ => {}
+        }
+    }
+}
+
+delegate_noop!(Client: ignore Windows);
 
 impl Dispatch<wl_output::WlOutput, ()> for Client {
     fn event(
@@ -180,6 +227,32 @@ impl Portal {
             .as_ref()
             .unwrap()
             .create_source(output, &qh, ());
+        self.open(session, source, cursor);
+    }
+
+    pub(in crate::session) fn start_window(
+        &mut self,
+        session: &mut Session,
+        window: yambaru_core::WindowId,
+    ) {
+        let name = format!("Window {}", u64::from(window.slot()) + 1);
+        let (handle, _) = self
+            .client
+            .entries
+            .iter()
+            .find(|(_, title)| *title == name)
+            .unwrap();
+        let source =
+            self.client
+                .windows
+                .as_ref()
+                .unwrap()
+                .create_source(handle, &self.queue.handle(), ());
+        self.open(session, source, false);
+    }
+
+    fn open(&mut self, session: &mut Session, source: Image, cursor: bool) {
+        let qh = self.queue.handle();
         self.client.size = None;
         let options = if cursor {
             Options::PaintCursors

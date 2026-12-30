@@ -9,7 +9,10 @@ use wayland_client::globals::{GlobalList, registry_queue_init};
 use wayland_client::protocol::wl_compositor::WlCompositor;
 use wayland_client::protocol::wl_output::WlOutput;
 use wayland_client::protocol::wl_shm::{Format, WlShm};
-use wayland_client::{Connection, EventQueue, Proxy};
+use wayland_client::{Connection, Dispatch, EventQueue, Proxy};
+pub(super) use wayland_protocols::ext::foreign_toplevel_list::v1::client::ext_foreign_toplevel_handle_v1::ExtForeignToplevelHandleV1 as Handle;
+pub(super) use wayland_protocols::ext::foreign_toplevel_list::v1::client::ext_foreign_toplevel_list_v1::ExtForeignToplevelListV1 as List;
+pub(super) use wayland_protocols::ext::image_capture_source::v1::client::ext_foreign_toplevel_image_capture_source_manager_v1::ExtForeignToplevelImageCaptureSourceManagerV1 as WindowSources;
 pub(super) use wayland_protocols::ext::image_capture_source::v1::client::ext_image_capture_source_v1::ExtImageCaptureSourceV1 as Source;
 pub(super) use wayland_protocols::ext::image_capture_source::v1::client::ext_output_image_capture_source_manager_v1::ExtOutputImageCaptureSourceManagerV1 as Sources;
 pub(super) use wayland_protocols::ext::image_copy_capture::v1::client::ext_image_copy_capture_frame_v1::{ExtImageCopyCaptureFrameV1 as Frame, FailureReason};
@@ -24,7 +27,7 @@ use yambaru_wayland::Session;
 use super::Server;
 use super::buffer::{Buffer, Image};
 use super::common::{DISPLAY, TIMEOUT};
-use super::events::Events;
+use super::events::{Events, Window};
 
 pub(super) struct Wire {
     pub(super) connection: Connection,
@@ -55,13 +58,14 @@ impl Wire {
             for global in list {
                 match global.interface.as_str() {
                     "ext_output_image_capture_source_manager_v1"
+                    | "ext_foreign_toplevel_list_v1"
+                    | "ext_foreign_toplevel_image_capture_source_manager_v1"
                     | "ext_image_copy_capture_manager_v1" => {
                         assert!(portal, "unexpected {}", global.interface);
                         assert_eq!(global.version, 1);
                     }
                     "zwlr_layer_shell_v1" | "ext_session_lock_manager_v1" => assert!(!portal),
-                    "ext_foreign_toplevel_image_capture_source_manager_v1"
-                    | "zwlr_screencopy_manager_v1"
+                    "zwlr_screencopy_manager_v1"
                     | "zwlr_export_dmabuf_manager_v1"
                     | "zwp_input_method_manager_v2"
                     | "ext_data_control_manager_v1"
@@ -220,6 +224,7 @@ impl Wire {
 pub(super) struct Portal {
     pub(super) wire: Wire,
     sources: Sources,
+    window_sources: WindowSources,
     manager: Manager,
     shm: WlShm,
 }
@@ -230,11 +235,13 @@ impl Portal {
         wire.discover_outputs();
         let qh = wire.queue.handle();
         let sources = wire.globals.bind(&qh, 1..=1, ()).unwrap();
+        let window_sources = wire.globals.bind(&qh, 1..=1, ()).unwrap();
         let manager = wire.globals.bind(&qh, 1..=1, ()).unwrap();
         let shm = wire.globals.bind(&qh, 1..=1, ()).unwrap();
         Self {
             wire,
             sources,
+            window_sources,
             manager,
             shm,
         }
@@ -249,8 +256,7 @@ impl Portal {
         ] {
             ordinary.global(interface);
         }
-        // Both heads need names. Apart from them, only the three singleton
-        // globals bound in Portal::new belong on the broker's connection.
+        // The broker must not acquire desktop or input authority.
         self.wire.globals.contents().with_list(|list| {
             let mut outputs = 0;
             for global in list {
@@ -261,6 +267,8 @@ impl Portal {
                     }
                     "wl_shm" => assert!(global.version >= 1),
                     "ext_output_image_capture_source_manager_v1"
+                    | "ext_foreign_toplevel_list_v1"
+                    | "ext_foreign_toplevel_image_capture_source_manager_v1"
                     | "ext_image_copy_capture_manager_v1" => {
                         assert_eq!(global.version, 1);
                     }
@@ -268,39 +276,43 @@ impl Portal {
                 }
             }
             assert_eq!(outputs, 2);
-            assert_eq!(list.len(), outputs + 3);
         });
     }
 
-    // A private registry name is not a capability. Try both binds on fresh
-    // connections, since the first protocol error must kill only its sender.
+    // A private registry name is not a capability. Each protocol error
+    // must kill only its sender, so attempt each bind on a fresh connection.
     pub(super) fn check_denied(&self, runtime: &Path, server: &Server) {
-        for shell in [false, true] {
-            for copy in [false, true] {
-                let denied = if shell {
-                    let wire = Wire::private(server, Session::admit_shell, false);
-                    wire.global(Layers::interface().name);
-                    wire
-                } else {
-                    let stream = UnixStream::connect(runtime.join(DISPLAY)).unwrap();
-                    Wire::observer(Connection::from_socket(stream).unwrap())
-                };
-                let registry = denied.globals.registry();
-                let qh = denied.queue.handle();
-                if copy {
-                    let name = self.wire.global(Manager::interface().name);
-                    registry.bind::<Manager, _, _>(name, 1, &qh, ());
-                } else {
-                    let name = self.wire.global(Sources::interface().name);
-                    registry.bind::<Sources, _, _>(name, 1, &qh, ());
-                }
-                let (interface, _) = denied.rejected();
-                assert!(
-                    matches!(interface.as_str(), "wl_display" | "wl_registry"),
-                    "{interface}"
-                );
-            }
+        let ordinary = || {
+            let stream = UnixStream::connect(runtime.join(DISPLAY)).unwrap();
+            Wire::observer(Connection::from_socket(stream).unwrap())
+        };
+        let shell = || {
+            let wire = Wire::private(server, Session::admit_shell, false);
+            wire.global(Layers::interface().name);
+            wire
+        };
+        for connect in [&ordinary as &dyn Fn() -> Wire, &shell] {
+            self.reject_bind::<Manager>(connect());
+            self.reject_bind::<Sources>(connect());
+            self.reject_bind::<List>(connect());
+            self.reject_bind::<WindowSources>(connect());
         }
+    }
+
+    fn reject_bind<T: Proxy + 'static>(&self, denied: Wire)
+    where
+        Events: Dispatch<T, ()>,
+    {
+        let name = self.wire.global(T::interface().name);
+        denied
+            .globals
+            .registry()
+            .bind::<T, _, _>(name, 1, &denied.queue.handle(), ());
+        let (interface, _) = denied.rejected();
+        assert!(
+            matches!(interface.as_str(), "wl_display" | "wl_registry"),
+            "{interface}"
+        );
     }
 
     pub(super) fn disconnected(self) {
@@ -317,6 +329,49 @@ impl Portal {
     pub(super) fn source(&self, name: &str) -> Source {
         self.sources
             .create_source(self.wire.output(name), &self.wire.queue.handle(), ())
+    }
+
+    pub(super) fn watch_windows(&self) {
+        let _: List = self
+            .wire
+            .globals
+            .bind(&self.wire.queue.handle(), 1..=1, ())
+            .unwrap();
+    }
+
+    pub(super) fn windows(&mut self) -> &[Window] {
+        self.wire.sync();
+        let windows = &self.wire.events.windows;
+        assert!(windows.iter().all(|window| window.done));
+        windows
+    }
+
+    pub(super) fn only_window(&mut self) -> &Window {
+        let [window] = self.windows() else {
+            panic!("expected one eligible window");
+        };
+        window
+    }
+
+    pub(super) fn window_source(&self, handle: &Handle) -> Source {
+        self.window_sources
+            .create_source(handle, &self.wire.queue.handle(), ())
+    }
+
+    pub(super) fn retired(mut self, server: &Server, session: &Capture, size: [i32; 2]) {
+        if !server.call(|s| s.portal_attached()) {
+            self.disconnected();
+            return;
+        }
+        self.wire.sync();
+        assert_eq!(self.wire.events.stopped.as_ref(), Some(session));
+        let mut buffer = self.buffer(size, 12, Format::Xrgb8888);
+        let frame = self.frame(session, size);
+        frame.attach_buffer(&buffer.proxy);
+        frame.damage_buffer(0, 0, size[0], size[1]);
+        frame.capture();
+        self.finish(frame, Err(FailureReason::Stopped));
+        buffer.unchanged();
     }
 
     pub(super) fn request(&self, source: &Source, options: Options) -> Capture {
@@ -340,7 +395,11 @@ impl Portal {
     }
 
     pub(super) fn denied(&mut self, source: &Source) {
-        let session = self.request(source, Options::empty());
+        self.denied_with(source, Options::empty());
+    }
+
+    pub(super) fn denied_with(&mut self, source: &Source, options: Options) {
+        let session = self.request(source, options);
         self.wire.sync();
         let events = &mut self.wire.events;
         assert_eq!(events.stopped.take(), Some(session.clone()));
