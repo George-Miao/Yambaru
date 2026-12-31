@@ -293,7 +293,7 @@ impl State {
     }
 
     fn revoke_press_if(&mut self, revoked: impl Fn(&WlSurface) -> bool) {
-        self.revoke_touches(&revoked);
+        self.revoke_absolute(&revoked);
         if self.transfer.presses.is_empty() {
             return;
         }

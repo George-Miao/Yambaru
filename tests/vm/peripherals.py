@@ -5,6 +5,7 @@ import os
 from contextlib import ExitStack
 from struct import pack
 from subprocess import run
+from time import monotonic
 
 from evdev import ecodes as e
 
@@ -13,7 +14,8 @@ from native import controls, idle, key
 from navigation import center_y
 from pad import open_pad
 from panel import (
-    COUNTS_PER_PIXEL, PROTOCOL_A, SCREEN, SINGLE_TOUCH, contact, device, open_screen, touch_report,
+    COUNTS_PER_PIXEL, PROTOCOL_A, SCREEN, SINGLE_TOUCH, TABLET, contact, device, open_screen,
+    open_tablet, pen_report, touch_report,
 )
 from session import (
     RUNTIME, clients, diagnostic, pilot, presented, reload_profile, seat,
@@ -194,6 +196,132 @@ def touch_reset(pair, both, *, protocol_a):
     print(f"devices: {name} reset cancelled; subsequent tap completed")
 
 
+def drawing_tablet(pair, usb, mouse, pen, tablet):
+    state = snapshot()
+    head, before = single_head(state), state["seat"]
+    assert before["focus"] is not None
+    profile = f'\n[tablets."{TABLET}"]\n'
+    pair.mode("observe")
+
+    def report(client, x, event, *, pressure=0, button=False, past_x=None):
+        pen_report(pen, x, pressure=pressure, button=button)
+        # One SYN_REPORT can produce several tool frames. Match the actual
+        # change and read its axes, not the next frame or a previous sample.
+        deadline = monotonic() + 8
+        frame = {}
+        while monotonic() < deadline:
+            ev = pair.read(deadline)
+            if ev["client"] != client or not ev["event"].startswith("tablet_"):
+                continue
+            name = ev["event"].removeprefix("tablet_")
+            if name != "frame":
+                frame[name] = ev
+                continue
+            sample = frame.get(event)
+            if (sample is not None and (past_x is None or sample["x"] > past_x)
+                    and (event != "button" or sample["down"] == button)):
+                pair.sync()
+                return frame
+            frame.clear()
+        raise TimeoutError((client, event))
+
+    # With no explicit mapping the sole head admits the left column.
+    first = report("A", 8192, "in")
+    assert pair.one("tablet_in", "A")["toplevel"]
+    hover = first["motion"]
+    assert hover["client"] == "A" and hover["x"] > 0 and hover["y"] > 0
+    assert first["pressure"]["value"] == 0
+    report("A", 12288, "motion", past_x=hover["x"])
+    tip = report("A", 12288, "down", pressure=2048)
+    # libinput subtracts the tip threshold before scaling pressure.
+    assert 26000 < tip["pressure"]["value"] < 36000
+    barrel = report("A", 12288, "button", pressure=4095, button=True)
+    assert barrel["pressure"]["value"] >= 65000
+    report("A", 12288, "button", pressure=4095)
+    report("A", 12288, "up")
+    report("A", None, "out")
+
+    reload_profile(profile + 'output = "Virtual-999"\n')
+    offset = len(pair.events)
+    pen_report(pen, 8192)
+    pen_report(pen, 8192, pressure=2048)
+    pen_report(pen)
+    edges(pair, usb, e.KEY_G)
+    pair.sync()
+    assert not any(ev["event"].startswith("tablet_") for ev in pair.events[offset:])
+
+    reload_profile(profile + f'output = "{head["connector"]}"\n')
+    report("B", 24576, "in")
+    edges(pair, usb, e.KEY_G)
+    pair.sync()
+    assert not pair.all("keyboard_leave") and not pair.all("keyboard_enter")
+    assert seat()["focus"] == before["focus"]
+
+    # Only tip-down transfers the keyboard. The mouse still points at A.
+    report("B", 24576, "down", pressure=2048)
+    focus = seat()["focus"]
+    assert focus is not None and focus != before["focus"]
+    edges(pair, usb, e.KEY_G, client="B")
+    report("B", 24576, "button", pressure=2048, button=True)
+    # No explicit lift or button release before unplug.
+    unplug = len(pair.events)
+    tablet.close()
+    for _ in range(2):
+        pair.wait("tablet_removed")
+    edges(pair, usb, e.KEY_G, client="B")
+    pair.sync()
+    pair.one("keyboard_leave", "A")
+    pair.one("keyboard_enter", "B")
+    assert keys(pair) == [(client, e.KEY_G, down) for client in "AABB" for down in (True, False)]
+    assert [ev["client"] for ev in pair.events[unplug:] if ev["event"] == "tablet_up"] == ["B"]
+    assert [(ev["client"], ev["down"]) for ev in pair.events[unplug:]
+            if ev["event"] == "tablet_button"] == [("B", False)]
+    for name in ("tablet_added", "tablet_device_ready", "tablet_tool_added", "tablet_ready",
+                 "tablet_tool_removed", "tablet_removed"):
+        assert sorted(ev["client"] for ev in pair.all(name)) == ["A", "B"]
+    for client in "AB":
+        events = [ev for ev in pair.events if ev["client"] == client
+                  and ev["event"].startswith("tablet_")]
+        names = [ev["event"] for ev in events]
+        enter, leave = names.index("tablet_in"), names.index("tablet_out")
+        assert names.index("tablet_added") < names.index("tablet_device_ready") < enter
+        tool, ready = names.index("tablet_tool_added"), names.index("tablet_ready")
+        assert tool < ready < enter
+        description = events[tool + 1:ready]
+        assert any(ev["event"] == "tablet_type" and ev["kind"] == e.BTN_TOOL_PEN
+                   for ev in description)
+        assert any(ev["event"] == "tablet_capability" and ev["capability"] == 2
+                   for ev in description)  # zwp_tablet_tool_v2.capability.pressure
+        assert [name for name in names if name in (
+            "tablet_in", "tablet_down", "tablet_up", "tablet_out"
+        )] == ["tablet_in", "tablet_down", "tablet_up", "tablet_out"]
+        assert [(ev["code"], ev["down"]) for ev in events if ev["event"] == "tablet_button"] == [
+            (e.BTN_STYLUS, True), (e.BTN_STYLUS, False)]
+        assert events[enter]["toplevel"]
+        assert all(enter < i < leave for i, name in enumerate(names)
+                   if name in ("tablet_motion", "tablet_pressure", "tablet_button"))
+        assert names[leave:] == ["tablet_out", "tablet_frame", "tablet_tool_removed", "tablet_removed"]
+    assert not any(ev["event"].startswith(("touch_", "pointer_", "axis"))
+                   or ev["event"] in ("motion", "relative", "button")
+                   for ev in pair.events)
+    after = seat()
+    idle(after)
+    assert after["focus"] == focus
+    for field in ("pointer", "motions", "presses", "releases"):
+        assert after[field] == before[field], field
+
+    # Restore A with an ordinary click only after checking for emulation.
+    pair.mode("observe")
+    click(pair, mouse, e.BTN_LEFT)
+    pair.sync()
+    pair.one("keyboard_leave", "B")
+    pair.one("keyboard_enter", "A")
+    restored = seat()
+    idle(restored)
+    assert restored["focus"] == before["focus"] and restored["pointer"] == before["pointer"]
+    print("devices: pen hover, tip focus, pressure, barrel, strict remap and balanced unplug")
+
+
 def preferences(state, reverse, dwt, *, pending=False):
     pad, = state["pads"]
     mouse, = [m for m in state["mice"] if m["name"] == POINTER]
@@ -337,10 +465,10 @@ def stroke(pair, pad, mouse, *, suppressed):
     assert single_head(after)["workspace"] == single_head(before)["workspace"]
 
 
-def edges(pair, keyboard, code):
+def edges(pair, keyboard, code, *, client="A"):
     for down in (True, False):
         key(keyboard, code, down)
-        pair.wait("key", client="A", key=code, pressed=down)
+        pair.wait("key", client=client, key=code, pressed=down)
 
 
 def keys(pair):
@@ -621,7 +749,10 @@ def main():
         # Both keyboards exist before the initial udev enumeration. Keep the
         # clients and replacement pad alive across removal of the origin.
         with internal_keyboard() as internal:
-            with open_pad() as pad:
+            # Enumerate the pen at startup: its first proximity, not hotplug,
+            # is the first client-visible tool event.
+            with open_pad() as pad, ExitStack() as tablet:
+                pen = tablet.enter_context(open_tablet())
                 frame = start(export=False)
                 pair = session.enter_context(clients(devices=True))
                 admission(pair)
@@ -629,6 +760,7 @@ def main():
                 center_y(mouse)
                 controls(pair, mouse)
                 touchscreen(pair, usb)
+                drawing_tablet(pair, usb, mouse, pen, tablet)
                 identity = hold_across_reload(pair, mouse, pad)
             snapshot(lambda n: not n["pads"])
             pad = session.enter_context(open_pad())

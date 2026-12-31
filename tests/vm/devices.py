@@ -45,8 +45,7 @@ def check_udev(node, *expected):
     )
     missing = set(expected).difference(info.splitlines())
     if missing:
-        raise AssertionError(f"{node} missing {missing}:\n{info}")
-    print(node, *expected)
+        raise AssertionError(f"missing guest input properties: {missing}")
 
 
 def check_libinput(listing, expected):

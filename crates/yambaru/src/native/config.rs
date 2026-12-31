@@ -14,7 +14,7 @@ use yambaru_ipc::native::VrrPolicy;
 use yambaru_kms::{SignalPolicy, VideoMode};
 use yambaru_render::effects::{Program, WindowProgram};
 use yambaru_wayland::keyboard::{self, Action, Key, Memory, Modifiers, Trigger};
-use yambaru_wayland::native::{Config, MouseProfile, Profile};
+use yambaru_wayland::native::{Config, MouseProfile, Profile, TabletTarget};
 use yambaru_wayland::{
     AppearanceRules, Background, GraphicsConfig, InitialPlacement, OutputConfig, OutputRotation,
     OverviewCorners, PlacementRules, SceneProfile, Style, Temperature, Timing, VrrMode,
@@ -160,6 +160,9 @@ struct File {
     // Require a table, not a positional array of struct fields.
     #[serde(default)]
     touchscreens: BTreeMap<String, BTreeMap<String, String>>,
+
+    #[serde(default)]
+    tablets: BTreeMap<String, BTreeMap<String, String>>,
 
     #[serde(default)]
     keyboard: Keyboard,
@@ -1145,6 +1148,29 @@ fn resolve(file: File, policy: Policy, stage: &mut &'static str) -> io::Result<P
         exact_connector(&output)?;
         config.touchscreens.insert(name, output);
     }
+    *stage = "check drawing tablet mappings";
+    for (name, mut mapping) in file.tablets {
+        if name.trim().is_empty() {
+            return Err(invalid("empty tablet identifier"));
+        }
+        let Some((key, value)) = mapping.pop_first().filter(|_| mapping.is_empty()) else {
+            return Err(invalid("expected exactly one tablet output or target"));
+        };
+        let target = match key.as_str() {
+            "output" => {
+                exact_connector(&value)?;
+                TabletTarget::Output(value)
+            }
+            "target" => match value.as_str() {
+                "active-output" => TabletTarget::ActiveOutput,
+                "focused-window" => TabletTarget::FocusedWindow,
+                _ => return Err(invalid("unknown tablet target")),
+            },
+            _ => return Err(invalid("unknown tablet setting")),
+        };
+        config.tablets.insert(name, target);
+    }
+    *stage = "check input settings";
     config.validate().map_err(invalid)?;
     *stage =
         "check output names, mode, vrr, direct_scanout, scale, white_nits and temperature_kelvin";
@@ -1256,6 +1282,7 @@ mod tests {
     mod profile;
     mod screen_reader;
     mod shell;
+    mod tablets;
     mod terminal;
     mod touchscreens;
     mod workspace_groups;

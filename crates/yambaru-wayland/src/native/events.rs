@@ -16,7 +16,7 @@ use smithay::input::pointer::AxisFrame;
 
 use super::devices::Nodes;
 use super::seat::{Control, Motion as Source, Seat};
-use super::{Connection, Event, Gesture, Phase, Pointer, Touch};
+use super::{Connection, Event, Gesture, Phase, Pointer, Tablet, Touch};
 
 type IsReset = unsafe extern "C" fn(*mut ffi::libinput_event_keyboard) -> libc::c_int;
 
@@ -106,6 +106,7 @@ impl Connection {
                 }),
             )),
             InputEvent::Touch(e) => self.binding.touch(&nodes.borrow(), Touch::decode(e)?),
+            InputEvent::Tablet(e) => self.binding.tablet(&nodes.borrow(), Tablet::decode(e)?),
             InputEvent::Gesture(e) => {
                 let time = e.time();
                 let fingers = e.finger_count() as u32;

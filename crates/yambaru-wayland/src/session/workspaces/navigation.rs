@@ -207,7 +207,7 @@ impl State {
         // Escape, keyboard selection and another pointing device invalidate
         // the pending touch, even if the next card has the same number.
         self.workspaces.as_mut().unwrap().input.touch = None;
-        self.sync_touches();
+        self.sync_absolute();
         self.suppress_shortcuts();
         self.invalidate_activation();
         self.trigger = None;

@@ -9,6 +9,19 @@ use super::{Session, Workspaces, top};
 use crate::PlacementEffect;
 
 impl Workspaces {
+    pub(in crate::session) fn keyboard_display(&self) -> Option<usize> {
+        let output = self.keyboard_output?;
+        let (workspace, _, false) = self.view(output)? else {
+            return None;
+        };
+        if self.scene.desktop().active(output) != Some(workspace) || self.parked.contains(&output) {
+            return None;
+        }
+        self.heads
+            .iter()
+            .find_map(|(&head, (id, _))| (*id == output).then_some(head))
+    }
+
     fn keyboard_head(&self) -> Option<OutputId> {
         // An overview can take navigation on a different head without
         // transferring the client's keyboard resource. Wait for its receipt.

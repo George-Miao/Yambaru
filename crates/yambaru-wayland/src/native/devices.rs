@@ -9,8 +9,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use input::LibinputInterface;
 use rustix::ioctl::{Getter, Opcode, ioctl, opcode};
 
-use super::Touch;
 use super::seat::{Control, Event, Seat};
+use super::{Tablet, TabletInfo, Tip, Touch};
 
 pub(super) type Resolution = Result<u32, &'static str>;
 
@@ -87,32 +87,53 @@ pub struct Release {
     origin: u64,
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum Source<'a> {
+    Other,
+    Release(Release),
+    Touch(Option<&'a str>),
+    Tablet(TabletInfo<'a>),
+}
+
 /// Borrowed for one callback. Only an uncancelled logical up carries a
 /// release; a later down can validate earlier releases before its own action.
 #[derive(Clone, Copy)]
 pub struct Sources<'a> {
     nodes: &'a Nodes,
-    release: Option<Release>,
-    pub(super) touch_output: Option<&'a str>,
+    pub(super) source: Source<'a>,
 }
 
 impl<'a> Sources<'a> {
     pub(super) fn new(nodes: &'a Nodes) -> Self {
         Self {
             nodes,
-            release: None,
-            touch_output: None,
+            source: Source::Other,
         }
     }
 
     /// Exact connector for this touch source. Only an unassigned device may
     /// use the sole available output; a missing named connector stays missing.
     pub fn touch_output(self) -> Option<&'a str> {
-        self.touch_output
+        match self.source {
+            Source::Touch(output) => output,
+            _ => None,
+        }
+    }
+
+    /// Only tablet events carry this mapping. Resolve it at proximity-in;
+    /// changes to the applied profile must not retarget an active tool.
+    pub fn tablet(self) -> Option<TabletInfo<'a>> {
+        match self.source {
+            Source::Tablet(info) => Some(info),
+            _ => None,
+        }
     }
 
     pub fn release(self) -> Option<Release> {
-        self.release
+        match self.source {
+            Source::Release(release) => Some(release),
+            _ => None,
+        }
     }
 
     pub fn live(self, release: Release) -> bool {
@@ -124,6 +145,9 @@ impl<'a> Sources<'a> {
 pub(super) struct Binding {
     pub id: u64,
     generation: Option<u64>,
+
+    // One bit per admitted tool kind on this restricted open, not a serial.
+    proximity: u8,
 }
 
 impl Binding {
@@ -161,7 +185,7 @@ impl Binding {
                 };
                 origin.generation
             };
-            sources.release = Some(Release { terminal, origin });
+            sources.source = Source::Release(Release { terminal, origin });
         }
         sources
     }
@@ -189,6 +213,30 @@ impl Binding {
         Some(Event::Touch {
             device: self.id,
             phase,
+        })
+    }
+
+    pub fn tablet(&mut self, nodes: &Nodes, mut sample: Tablet) -> Option<Event> {
+        let bit = 1 << sample.tool as u8;
+        let near = self.proximity & bit != 0;
+        if !near && sample.phase != Tip::In {
+            return None;
+        }
+        // Even a hover can enter another client. Do not use queued axes or
+        // synthetic lifts after unplug, including before close_restricted.
+        let node = self.node(nodes)?;
+        if !node.live() || node.connection != Some(self.id) || (near && sample.phase == Tip::In) {
+            sample = sample.cancel();
+        }
+        match sample.phase {
+            Tip::In => self.proximity |= bit,
+            Tip::Out | Tip::Cancel if !near => return None,
+            Tip::Out | Tip::Cancel => self.proximity &= !bit,
+            _ => {}
+        }
+        Some(Event::Tablet {
+            device: self.id,
+            sample,
         })
     }
 
@@ -250,6 +298,7 @@ impl Binding {
             return None;
         }
         self.generation = generation;
+        self.proximity = 0;
         Some(match node {
             Some(node) => {
                 node.connection = Some(self.id);
@@ -299,6 +348,7 @@ impl Nodes {
             Binding {
                 id: self.next,
                 generation: Some(node.generation),
+                proximity: 0,
             },
             node.resolution,
         ))
@@ -385,6 +435,7 @@ mod tests {
     use std::os::unix::net::UnixStream;
 
     use super::*;
+    use crate::native::Tool;
 
     const LEFT: Control = Control::Button(0x110);
     const RIGHT: Control = Control::Button(0x111);
@@ -445,6 +496,104 @@ mod tests {
             Some(Change::Suspended)
         );
         assert!(screen.touch(&nodes, up).is_none());
+    }
+
+    fn report(tool: Tool, phase: Tip) -> Tablet {
+        Tablet {
+            tool,
+            phase,
+            position: (0.25, 0.5),
+            time: 12,
+            pressure: Some(0.75),
+            distance: None,
+            tilt: None,
+            rotation: None,
+            slider: None,
+            wheel: None,
+        }
+    }
+
+    #[test]
+    fn tablet_unplug_cancels_before_close_and_drops_queued_lifts() {
+        let (reader, writer) = UnixStream::pair().unwrap();
+        let mut nodes = Nodes::default();
+        nodes.opened("tablet".into(), reader.as_raw_fd(), Ok(10));
+        let (mut binding, _) = nodes.bind("tablet").unwrap();
+        for phase in [
+            Tip::In,
+            Tip::Down,
+            Tip::Button {
+                code: 0x14b,
+                down: true,
+            },
+        ] {
+            let edge = report(Tool::Pen, phase);
+            assert!(matches!(
+                binding.tablet(&nodes, edge),
+                Some(Event::Tablet { device, sample }) if device == binding.id && sample == edge
+            ));
+        }
+        drop(writer);
+        assert!(matches!(
+            binding.tablet(&nodes, report(Tool::Pen, Tip::Motion)),
+            Some(Event::Tablet { sample, .. })
+                if sample.phase == Tip::Cancel && sample.pressure.is_none()
+        ));
+        for phase in [Tip::Up, Tip::Out, Tip::In] {
+            assert!(binding.tablet(&nodes, report(Tool::Pen, phase)).is_none());
+        }
+    }
+
+    #[test]
+    fn tablet_collision_is_local_to_the_tool_and_reopen_needs_fresh_proximity() {
+        let (reader, _writer) = UnixStream::pair().unwrap();
+        let fd = reader.as_raw_fd();
+        let mut nodes = Nodes::default();
+        nodes.opened("tablet".into(), fd, Ok(10));
+        let (mut binding, _) = nodes.bind("tablet").unwrap();
+        let pen = report(Tool::Pen, Tip::In);
+        let eraser = report(Tool::Eraser, Tip::In);
+        binding.tablet(&nodes, pen).unwrap();
+        binding.tablet(&nodes, eraser).unwrap();
+        assert!(matches!(
+            binding.tablet(&nodes, pen),
+            Some(Event::Tablet { sample, .. })
+                if sample.tool == Tool::Pen && sample.phase == Tip::Cancel
+        ));
+        assert!(
+            binding
+                .tablet(&nodes, report(Tool::Pen, Tip::Down))
+                .is_none()
+        );
+        let edge = report(Tool::Eraser, Tip::Down);
+        assert!(matches!(
+            binding.tablet(&nodes, edge),
+            Some(Event::Tablet { sample, .. }) if sample == edge
+        ));
+
+        // A restricted reopen can reuse both the device and fd without an
+        // intervening proximity-out. DeviceLost retires that old sequence.
+        nodes.closed(fd);
+        nodes.opened("tablet".into(), fd, Ok(10));
+        assert_eq!(
+            binding.reconcile(&mut nodes, "tablet"),
+            Some(Change::Resumed(Ok(10)))
+        );
+        nodes.finish();
+        assert!(
+            binding
+                .tablet(&nodes, report(Tool::Eraser, Tip::Motion))
+                .is_none()
+        );
+        binding.tablet(&nodes, eraser).unwrap();
+        binding
+            .tablet(&nodes, report(Tool::Eraser, Tip::Out))
+            .unwrap();
+        assert!(binding.tablet(&nodes, edge).is_none());
+        assert!(matches!(
+            binding.tablet(&nodes, eraser),
+            Some(Event::Tablet { sample, .. }) if sample == eraser
+        ));
     }
 
     #[test]

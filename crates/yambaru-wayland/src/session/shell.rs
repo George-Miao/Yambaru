@@ -460,6 +460,7 @@ impl CompositorHandler for State {
         // SHM leases only once the new state becomes current.
         subsurface::apply_offsets(surface);
         self.commit_icon(surface);
+        self.tablets.commit_cursor(surface);
         self.committed = true;
         if self.workspaces.is_some() && !buffer::prepare_projection(surface) {
             return;
@@ -475,6 +476,7 @@ impl CompositorHandler for State {
         self.lock_destroyed(surface);
         self.layer_destroyed(surface);
         self.retire_tree(surface);
+        self.tablets.drop_cursor(surface);
         if matches!(&self.cursor, CursorImageStatus::Surface(cursor) if surface == cursor) {
             self.cursor = CursorImageStatus::default_named();
         }
@@ -700,7 +702,7 @@ impl XdgShellHandler for State {
         };
         // A final wl_touch.release and xdg_popup.grab can share a dispatch.
         // Revoke orphaned serials before either kind of popup can use them.
-        self.sync_touches();
+        self.sync_absolute();
         let blocked = self.locked()
             || Seat::<Self>::from_resource(&seat).as_ref() != Some(&self.seat)
             || self.transfer_active();

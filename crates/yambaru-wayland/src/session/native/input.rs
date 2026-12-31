@@ -9,7 +9,7 @@ use smithay::input::pointer::{
 use smithay::utils::SERIAL_COUNTER;
 
 use super::{Activation, Native, State};
-use crate::native::{Event, Gesture, Owner, Phase, Sources, Touch};
+use crate::native::{Event, Gesture, Owner, Phase, Sources, TabletInfo, Tip, Touch};
 
 #[cfg(test)]
 mod tests;
@@ -21,7 +21,7 @@ impl Native {
             // old generation's terminal edges and unread kernel/libinput
             // batches; timestamps cannot distinguish a queued old press.
             let input = self.input.as_mut().expect("enabled seat");
-            input.cancel(drop);
+            input.cancel(|event| state.retire_device(&event));
             input.measure(!state.locked());
             state.scroll = Default::default();
         }
@@ -33,6 +33,7 @@ pub(super) fn activity(event: &Event) -> bool {
         Event::Key { cancelled, .. } | Event::Button { cancelled, .. } => !cancelled,
         Event::DeviceLost { .. } | Event::KeyRevoked { .. } | Event::ButtonShared { .. } => false,
         Event::Touch { phase, .. } => !matches!(phase, Touch::Frame | Touch::Cancel),
+        Event::Tablet { sample, .. } => !matches!(sample.phase, Tip::Out | Tip::Cancel),
         Event::Motion { delta, raw, .. } => *delta != (0., 0.) || *raw != (0., 0.),
         Event::Axis { frame, .. } => {
             frame.axis != (0., 0.) || frame.v120.is_some_and(|v| v != (0, 0))
@@ -59,20 +60,64 @@ impl crate::session::Session {
     pub fn workspace_touch(&mut self, device: u64, output: Option<&str>, phase: Touch) {
         assert!(self.native.is_none() && self.state.workspaces.is_some());
         self.state
-            .route_event(Event::Touch { device, phase }, None, output);
+            .route_event(Event::Touch { device, phase }, None, output, None);
+    }
+
+    /// Dispatch one hardware report on an isolated workspace seat.
+    pub fn workspace_tablet(
+        &mut self,
+        device: u64,
+        info: TabletInfo<'_>,
+        sample: crate::native::Tablet,
+    ) {
+        assert!(self.native.is_none() && self.state.workspaces.is_some());
+        self.state
+            .route_event(Event::Tablet { device, sample }, None, None, Some(info));
+    }
+
+    /// Invert a virtual panel without changing its dimensions.
+    pub fn workspace_rotate_180(&mut self, head: usize) {
+        assert!(self.native.is_none() && self.state.workspaces.is_some());
+        let output = &self
+            .outputs
+            .iter()
+            .find(|o| o.id == head)
+            .expect("virtual head")
+            .head;
+        self.state.absolute_output_lost(head);
+        output.change_current_state(None, Some(smithay::utils::Transform::_180), None, None);
+        self.state.dirty = true;
     }
 }
 
 impl State {
+    pub(super) fn retire_device(&mut self, event: &Event) {
+        if let Event::DeviceLost { device } = event {
+            self.dirty |= self.tablets.remove(*device, &mut self.trigger);
+        }
+    }
+
     pub(super) fn native_event(&mut self, event: Event) {
         self.source_event(event, None);
     }
 
     pub(super) fn source_event(&mut self, event: Event, sources: Option<Sources<'_>>) {
-        self.route_event(event, sources, sources.and_then(Sources::touch_output));
+        self.route_event(
+            event,
+            sources,
+            sources.and_then(Sources::touch_output),
+            sources.and_then(Sources::tablet),
+        );
     }
 
-    fn route_event(&mut self, event: Event, sources: Option<Sources<'_>>, output: Option<&str>) {
+    fn route_event(
+        &mut self,
+        event: Event,
+        sources: Option<Sources<'_>>,
+        output: Option<&str>,
+        tablet: Option<TabletInfo<'_>>,
+    ) {
+        self.retire_device(&event);
         if !self.keyboard_active || (sources.is_some() && self.lock_reset_pending()) {
             return;
         }
@@ -97,6 +142,7 @@ impl State {
             event,
             Event::Axis { .. }
                 | Event::Touch { .. }
+                | Event::Tablet { .. }
                 | Event::Gesture { .. }
                 | Event::DeviceLost { .. }
                 | Event::KeyRevoked { .. }
@@ -149,6 +195,7 @@ impl State {
                 self.retire_navigation_device(device);
             }
             Event::Touch { device, phase } => self.touch_input(device, output, phase),
+            Event::Tablet { device, sample } => self.tablet_input(device, tablet, sample),
             Event::Axis { device, frame } => {
                 if self.navigation_axis(device, &frame) {
                     return;

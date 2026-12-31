@@ -235,7 +235,7 @@ impl State {
         };
         self.stop_sharing();
         self.cancel_corner();
-        self.touch_output_lost(id);
+        self.absolute_output_lost(id);
         self.retire_workspace_targets(id);
         let head = self.heads.remove(index);
         for item in head.shell {
@@ -397,7 +397,7 @@ impl State {
 
     pub(super) fn cursor_marker(&self, output: &Output) -> Option<Point<i32, Physical>> {
         matches!(self.visible_cursor(), CursorImageStatus::Named(_)).then(|| {
-            let position = self.pointer.current_location() - output.current_location().to_f64();
+            let position = self.cursor_position() - output.current_location().to_f64();
             position
                 .to_physical(output.current_scale().fractional_scale())
                 .to_i32_round()
@@ -416,14 +416,14 @@ impl State {
         let size = (image.width() as i32, image.height() as i32).into();
         let damage = [Rectangle::from_size(size)];
         let scale = output.current_scale().fractional_scale();
-        let position = self.pointer.current_location() - output.current_location().to_f64();
+        let origin = output.current_location().to_f64();
         let icon_elements: Vec<WaylandSurfaceRenderElement<PixmanRenderer>> = self
             .drag_icon()
             .map(|surface| {
                 render_elements_from_surface_tree(
                     renderer,
                     surface,
-                    (position + self.drag_icon_offset().to_f64())
+                    (self.pointer.current_location() - origin + self.drag_icon_offset().to_f64())
                         .to_physical(scale)
                         .to_i32_round(),
                     scale,
@@ -445,7 +445,7 @@ impl State {
                 render_elements_from_surface_tree(
                     renderer,
                     surface,
-                    (position - hotspot.to_f64())
+                    (self.cursor_position() - origin - hotspot.to_f64())
                         .to_physical(scale)
                         .to_i32_round(),
                     scale,
@@ -506,17 +506,21 @@ impl State {
         for window in self.space.elements_for_output(output) {
             window.send_frame(output, time, None, |_, _| Some(output.clone()));
         }
-        if self
-            .space
-            .output_under(self.pointer.current_location())
-            .any(|o| o == output)
+        if let CursorImageStatus::Surface(surface) = self.visible_cursor()
+            && self
+                .space
+                .output_under(self.cursor_position())
+                .any(|o| o == output)
         {
-            if let CursorImageStatus::Surface(surface) = self.visible_cursor() {
-                send_frames_surface_tree(surface, output, time, None, |_, _| Some(output.clone()));
-            }
-            if let Some(icon) = self.drag_icon() {
-                send_frames_surface_tree(icon, output, time, None, |_, _| Some(output.clone()));
-            }
+            send_frames_surface_tree(surface, output, time, None, |_, _| Some(output.clone()));
+        }
+        if let Some(icon) = self.drag_icon()
+            && self
+                .space
+                .output_under(self.pointer.current_location())
+                .any(|o| o == output)
+        {
+            send_frames_surface_tree(icon, output, time, None, |_, _| Some(output.clone()));
         }
     }
 }

@@ -209,7 +209,7 @@ impl Contacts {
         output: Option<&str>,
         phase: Touch,
     ) {
-        let clients = state.accepts_touch();
+        let clients = state.accepts_absolute();
         if clients {
             self.reconcile(state);
         } else {
@@ -233,7 +233,7 @@ impl Contacts {
                     self.intercepted = !clients;
                 }
                 let start = state
-                    .touch_head(output)
+                    .absolute_head(output)
                     .and_then(|head| Some((head.id, point(&head.output, position)?)));
                 // Even an unmapped finger must drain before a dismissed
                 // gesture can admit a new client sequence.
@@ -250,7 +250,7 @@ impl Contacts {
                     state.overview_down(device, slot, head, location, first);
                     return;
                 }
-                let Some(target) = state.touch_target(location, first) else {
+                let Some(target) = state.absolute_target(location, first) else {
                     return;
                 };
                 let finger = Finger {

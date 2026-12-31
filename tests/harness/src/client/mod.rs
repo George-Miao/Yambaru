@@ -26,6 +26,9 @@ mod decoration;
 mod dialog;
 pub mod ime;
 mod seat;
+mod tablet;
+
+pub use tablet::TabletEvent;
 
 const SYNC_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -60,6 +63,7 @@ struct Window {
     shm: Option<wl_shm::WlShm>,
     scale: Option<wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1>,
     seat: seat::Seat,
+    tablet: tablet::State,
     children: children::Children,
     activation: Option<XdgActivationV1>,
     decoration: decoration::Decoration,
@@ -130,6 +134,7 @@ pub enum ClientEvent {
     },
     ShortcutsInhibited(bool),
     KeyboardFocus(bool),
+    Tablet(TabletEvent),
     TouchCapability(bool),
     TouchDown {
         serial: u32,
@@ -266,7 +271,7 @@ impl XdgClient {
         let xdg = wm.get_xdg_surface(&surface, &qh, ());
         let toplevel = xdg.get_toplevel(&qh, ());
         toplevel.set_title(title.to_owned());
-        Ok(Self {
+        let mut client = Self {
             connection,
             queue,
             window,
@@ -277,7 +282,9 @@ impl XdgClient {
             xdg,
             toplevel,
             buffer_id: 0,
-        })
+        };
+        client.window.tablet.initial_seat = client.bind_tablet_seat();
+        Ok(client)
     }
 
     pub fn outputs(&self) -> &BTreeMap<u32, OutputInfo> {
@@ -626,6 +633,9 @@ impl Dispatch<wl_registry::WlRegistry, ()> for Window {
                 }
                 "zwp_keyboard_shortcuts_inhibit_manager_v1" => {
                     window.seat.shortcuts = Some(registry.bind(name, 1, qh, ()));
+                }
+                "zwp_tablet_manager_v2" if !window.ime.private => {
+                    window.tablet.manager = Some(registry.bind(name, 1, qh, ()));
                 }
                 "zwp_relative_pointer_manager_v1" => {
                     window.seat.relative = Some(registry.bind(name, 1, qh, ()));

@@ -18,8 +18,11 @@ let
       type = nullOr type;
       default = null;
     };
-  nonBlank = s: lib.trim s != "";
-  exact = s: s != "" && lib.trim s == s;
+  # Rust str::trim uses Unicode White_Space. Match whole multibyte
+  # sequences even when Nix evaluates the expression in a byte locale.
+  space = builtins.fromJSON ''"([[:space:]]|\u0085|\u00a0|\u1680|\u2000|\u2001|\u2002|\u2003|\u2004|\u2005|\u2006|\u2007|\u2008|\u2009|\u200a|\u2028|\u2029|\u202f|\u205f|\u3000)"'';
+  nonBlank = s: builtins.match "${space}*" s == null;
+  exact = s: s != "" && builtins.match "${space}.*|.*${space}" s == null;
   # Submodule substitution rebuilds attrsOf and can discard an addCheck on
   # the outer type. Check selector names on the merged option instead.
   named =
@@ -54,6 +57,14 @@ let
       type = addCheck types.str exact;
       description = "Exact connector name. Ignore touches while this output is unavailable.";
     };
+  };
+
+  tablet = table {
+    output = optional (addCheck types.str exact) "Map to this exact connector while it is available.";
+    target = optional (enum [
+      "active-output"
+      "focused-window"
+    ]) "Map to the active display or focused window when the tool enters proximity.";
   };
 
   scale = addCheck types.number (
@@ -128,7 +139,6 @@ let
       c1 = lib.concatMapStringsSep "|" (n: builtins.fromJSON ''"\u00${lib.toHexString n}"'') (
         lib.range 128 159
       );
-      space = builtins.fromJSON ''"( |\u00a0|\u1680|\u2000|\u2001|\u2002|\u2003|\u2004|\u2005|\u2006|\u2007|\u2008|\u2009|\u200a|\u2028|\u2029|\u202f|\u205f|\u3000)"'';
       # substring can split a scalar. Match whole UTF-8 sequences, excluding
       # overlong encodings, surrogates and values above U+10FFFF. Build the
       # byte ranges from escapes so this source is itself valid UTF-8.
@@ -640,6 +650,9 @@ let
       appearance = settings.scene.window.rules or [ ];
     in
     # Validate the combined settings, not individual module contributions.
+    assert lib.assertMsg (lib.all (mapping: (mapping ? output) != (mapping ? target)) (
+      builtins.attrValues (settings.tablets or { })
+    )) "Each Yambaru tablet requires exactly one output or target.";
     assert lib.assertMsg (
       builtins.length (builtins.attrNames groups) <= 64
     ) "Yambaru supports workspace groups on up to 64 connectors.";
@@ -736,6 +749,9 @@ mkOption {
     mice = named nonBlank (table mouse) "Mouse overrides by device path or name.";
     touchscreens = named nonBlank touchscreen ''
       Touchscreen mappings by ID_PATH or device name. ID_PATH takes precedence.
+    '';
+    tablets = named nonBlank tablet ''
+      Drawing tablet mappings by exact ID_PATH or device name. ID_PATH takes precedence.
     '';
     outputs = named exact output "Output settings by exact connector name.";
     keyboard = optional keyboard "Keyboard and shortcut settings.";

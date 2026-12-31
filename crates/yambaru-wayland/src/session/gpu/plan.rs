@@ -216,11 +216,10 @@ impl Head {
         capture: bool,
         mut sources: Option<&mut Vec<WlSurface>>,
     ) -> usize {
-        let pointer = state.pointer.current_location() - origin;
         if let Some(icon) = state.drag_icon() {
             scene.overlay(
                 icon,
-                pointer + state.drag_icon_offset().to_f64(),
+                state.pointer.current_location() - origin + state.drag_icon_offset().to_f64(),
                 queued,
                 capture && state.private_overlay(icon),
                 false,
@@ -228,6 +227,7 @@ impl Head {
             );
         }
         let cursor = scene.samples.len();
+        let pointer = state.cursor_position() - origin;
         match state.visible_cursor() {
             CursorImageStatus::Surface(surface) => {
                 let hotspot = with_states(surface, |data| {

@@ -728,6 +728,9 @@ impl Native {
                     return true;
                 };
                 if sleeping {
+                    // Unplug still retires the advertised objects. It must
+                    // not wake the display or deliver any queued input.
+                    state.retire_device(&event);
                     // Consume the wake edge and stop this batch. The new
                     // cover must take keyboard ownership from scratch.
                     if input::activity(&event) {

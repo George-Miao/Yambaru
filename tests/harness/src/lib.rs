@@ -7,7 +7,7 @@ mod display;
 #[cfg(feature = "replay")]
 mod replay;
 
-pub use client::{ClientEvent, OutputInfo, Surface, XdgClient, ime};
+pub use client::{ClientEvent, OutputInfo, Surface, TabletEvent, XdgClient, ime};
 pub use clock::Clock;
 pub use display::{Completion, FakeDisplay, Frame, Output};
 #[cfg(feature = "replay")]

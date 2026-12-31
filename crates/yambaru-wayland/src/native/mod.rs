@@ -6,6 +6,7 @@ mod pad;
 mod pointer;
 mod seat;
 mod switches;
+mod tablet;
 #[cfg(test)]
 mod tests;
 mod touch;
@@ -20,7 +21,7 @@ use std::task::{Context, Poll};
 use compio::runtime::fd::PollFd;
 #[cfg(test)]
 pub(crate) use devices::with_release;
-use devices::{Binding, Change, Nodes, Restricted};
+use devices::{Binding, Change, Nodes, Restricted, Source};
 pub use devices::{Release, Sources};
 pub use events::keyboard_resets_supported;
 use input::event::{DeviceEvent, EventTrait};
@@ -33,6 +34,8 @@ pub(crate) use seat::FingerScroll;
 use seat::Seat;
 pub use seat::{Event, Gesture, GestureInfo, GestureState, Owner, Phase, Stats};
 pub use switches::Switches;
+use tablet::Digitizer;
+pub use tablet::{Tablet, TabletInfo, TabletTarget, Tip, Tool};
 pub use touch::Touch;
 use touch::Touchscreen;
 
@@ -65,6 +68,7 @@ struct Connection {
     pointer: Pointer,
     switches: Switches,
     touchscreen: Option<Touchscreen>,
+    tablet: Option<Digitizer>,
 }
 
 fn retire_source(
@@ -234,6 +238,7 @@ impl Input {
                     pointer: Pointer::add(&mut device, binding.id, hardware, &self.seat),
                     switches: Switches::probe(&device),
                     touchscreen: Touchscreen::probe(&device),
+                    tablet: Digitizer::probe(&device),
                     binding,
                     device,
                 });
@@ -253,10 +258,18 @@ impl Input {
             let nodes = self.nodes.borrow();
             let connection = &self.devices[index];
             let mut sources = connection.binding.sources(&nodes, &event);
-            if let Event::Touch { .. } = event
-                && let Some(screen) = &connection.touchscreen
-            {
-                sources.touch_output = screen.output(&self.seat.applied);
+            match event {
+                Event::Touch { .. } => {
+                    if let Some(screen) = &connection.touchscreen {
+                        sources.source = Source::Touch(screen.output(&self.seat.applied));
+                    }
+                }
+                Event::Tablet { .. } => {
+                    if let Some(tablet) = &connection.tablet {
+                        sources.source = Source::Tablet(tablet.info(&self.seat.applied));
+                    }
+                }
+                _ => {}
             }
             emit(event, sources);
         }

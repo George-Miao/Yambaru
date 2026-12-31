@@ -9,6 +9,7 @@ from devices import check_udev
 
 
 SCREEN = "Yambaru USB Touchscreen"
+TABLET = "Yambaru Drawing Tablet"
 COUNTS_PER_PIXEL = 32
 
 
@@ -39,6 +40,30 @@ def device(caps, name, bus, *tags, input_props=()):
         run(["udevadm", "wait", "--initialized=yes", "--timeout=10", node], check=True)
         check_udev(node, *tags)
         yield dev
+
+
+def open_tablet():
+    # 256 x 144 mm indirect tablet, 128 counts/mm and 12-bit pressure.
+    caps = {
+        e.EV_KEY: [e.BTN_TOOL_PEN, e.BTN_TOUCH, e.BTN_STYLUS],
+        e.EV_ABS: [
+            *SINGLE_TOUCH[e.EV_ABS],
+            (e.ABS_PRESSURE, AbsInfo(0, 0, 4095, 0, 0, 0)),
+        ],
+    }
+    return device(caps, TABLET, e.BUS_USB, "ID_INPUT_TABLET=1",
+                  input_props=[e.INPUT_PROP_POINTER])
+
+
+def pen_report(pen, x=None, *, pressure=0, button=False):
+    pen.write(e.EV_KEY, e.BTN_TOUCH, int(pressure > 0))
+    pen.write(e.EV_KEY, e.BTN_TOOL_PEN, int(x is not None))
+    pen.write(e.EV_KEY, e.BTN_STYLUS, int(button))
+    pen.write(e.EV_ABS, e.ABS_PRESSURE, pressure)
+    if x is not None:
+        pen.write(e.EV_ABS, e.ABS_X, x)
+        pen.write(e.EV_ABS, e.ABS_Y, 9216)
+    pen.syn()
 
 
 def open_screen(head):

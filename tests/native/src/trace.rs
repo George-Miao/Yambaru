@@ -97,6 +97,55 @@ pub enum Event<'a> {
     },
     TouchFrame,
     TouchCancel,
+    TabletAdded,
+    TabletDeviceReady,
+    TabletRemoved,
+    TabletToolAdded,
+    TabletToolRemoved,
+    TabletCapability {
+        capability: u32,
+    },
+    TabletType {
+        kind: u32,
+    },
+    TabletReady,
+    TabletIn {
+        toplevel: bool,
+    },
+    TabletOut,
+    TabletDown,
+    TabletUp,
+    TabletMotion {
+        x: f64,
+        y: f64,
+    },
+    TabletPressure {
+        value: u32,
+    },
+    TabletDistance {
+        value: u32,
+    },
+    TabletTilt {
+        x: f64,
+        y: f64,
+    },
+    TabletRotation {
+        degrees: f64,
+    },
+    TabletSlider {
+        value: i32,
+    },
+    TabletWheel {
+        degrees: f64,
+        clicks: i32,
+    },
+    TabletButton {
+        code: u32,
+        down: bool,
+    },
+    TabletFrame {
+        time: u32,
+    },
     KeyboardEnter,
     KeyboardLeave,
     Key {

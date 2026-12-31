@@ -2,7 +2,7 @@ use std::io;
 
 use serde::Serialize;
 use wayland_client::protocol::wl_pointer::{Axis, AxisRelativeDirection, AxisSource};
-use yambaru_harness::{ClientEvent, Surface};
+use yambaru_harness::{ClientEvent, Surface, TabletEvent};
 
 use crate::trace::{Client, Event, Trace};
 
@@ -273,6 +273,31 @@ fn device(event: ClientEvent) -> Option<Event<'static>> {
         ClientEvent::TouchUp { serial, time, id } => Event::TouchUp { serial, time, id },
         ClientEvent::TouchFrame => Event::TouchFrame,
         ClientEvent::TouchCancel => Event::TouchCancel,
+        ClientEvent::Tablet(sample) => match sample {
+            TabletEvent::TabletAdded => Event::TabletAdded,
+            TabletEvent::TabletReady => Event::TabletDeviceReady,
+            TabletEvent::TabletRemoved => Event::TabletRemoved,
+            TabletEvent::ToolAdded => Event::TabletToolAdded,
+            TabletEvent::ToolRemoved => Event::TabletToolRemoved,
+            TabletEvent::Capability(capability) => Event::TabletCapability { capability },
+            TabletEvent::Type(kind) => Event::TabletType { kind },
+            TabletEvent::Ready => Event::TabletReady,
+            TabletEvent::In { surface, .. } => Event::TabletIn {
+                toplevel: surface == Surface::Toplevel,
+            },
+            TabletEvent::Out => Event::TabletOut,
+            TabletEvent::Down(_) => Event::TabletDown,
+            TabletEvent::Up => Event::TabletUp,
+            TabletEvent::Motion { x, y } => Event::TabletMotion { x, y },
+            TabletEvent::Pressure(value) => Event::TabletPressure { value },
+            TabletEvent::Distance(value) => Event::TabletDistance { value },
+            TabletEvent::Tilt { x, y } => Event::TabletTilt { x, y },
+            TabletEvent::Rotation(degrees) => Event::TabletRotation { degrees },
+            TabletEvent::Slider(value) => Event::TabletSlider { value },
+            TabletEvent::Wheel { degrees, clicks } => Event::TabletWheel { degrees, clicks },
+            TabletEvent::Button { code, down, .. } => Event::TabletButton { code, down },
+            TabletEvent::Frame(time) => Event::TabletFrame { time },
+        },
         _ => return None,
     })
 }

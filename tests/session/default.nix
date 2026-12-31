@@ -331,6 +331,9 @@ let
   touchProfile = file {
     touchscreens."USB Touch Panel".output = "Virtual-1";
     touchscreens."pci-0000:00:14.0-usb-0:2:1.0".output = "DP-2";
+    tablets."USB Pen 1.0".output = "Virtual-1";
+    tablets."pci-0000:00:14.0-usb-0:2:1.0".target = "active-output";
+    tablets.Stylus.target = "focused-window";
   };
   x11Profile = file { desktop.xwayland = true; };
   readerProfile = file {
@@ -1281,6 +1284,21 @@ in
         rotation = 90;
       };
     };
+    assert rejected { tablets." ".target = "active-output"; };
+    assert rejected { tablets.${builtins.fromJSON ''"\u00a0"''}.target = "active-output"; };
+    assert rejected { tablets.Pen.output = builtins.fromJSON ''"DP-1\u00a0"''; };
+    assert rejected { tablets.Pen = { }; };
+    assert rejected { tablets.Pen.output = ""; };
+    assert rejected { tablets.Pen.output = "DP-1 "; };
+    assert rejected { tablets.Pen.output = 1; };
+    assert rejected { tablets.Pen.target = "DP-1"; };
+    assert rejected { tablets.Pen.connector = "DP-1"; };
+    assert rejected {
+      tablets.Pen = lib.mkMerge [
+        { output = "DP-1"; }
+        { target = "focused-window"; }
+      ];
+    };
     assert rejected { outputs.DP-1.mode = "pq"; };
     assert rejected { outputs.DP-1.white_nits = 0; };
     assert rejected { outputs.DP-1.white_nits = 9091; };
@@ -2058,6 +2076,11 @@ in
       assert tomllib.loads(Path("${touchProfile}").read_text())["touchscreens"] == {
           "USB Touch Panel": {"output": "Virtual-1"},
           "pci-0000:00:14.0-usb-0:2:1.0": {"output": "DP-2"},
+      }
+      assert tomllib.loads(Path("${touchProfile}").read_text())["tablets"] == {
+          "USB Pen 1.0": {"output": "Virtual-1"},
+          "pci-0000:00:14.0-usb-0:2:1.0": {"target": "active-output"},
+          "Stylus": {"target": "focused-window"},
       }
       run([*check, "${touchProfile}"], env={}, timeout=10, check=True)
       run([*check, "${x11Profile}"], env={}, timeout=10, check=True)

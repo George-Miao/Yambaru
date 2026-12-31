@@ -1657,7 +1657,8 @@ checks independent service recovery and logout with both features enabled.
 VM checks need KVM.
 The navigation guest exercises four-finger switching
 and three-finger drag. The devices guest checks held keys across reload and
-unplug, pointer settings, typing suppression, and lid and tablet switches.
+unplug, pointer settings, typing suppression, lid and tablet switches,
+and [drawing tablet](#drawing-tablets) strokes and unplug.
 The desktop guest runs the normal package with `--native --desktop`.
 All use VKMS and virtual input devices, not the host seat. Only the private
 lab socket gives the test input method access to the focused editor.
@@ -2202,6 +2203,42 @@ device or output, losing the target or locking cancels the affected touch
 sequence. The packaged libinput treats a kernel button reset as a cancellation,
 not a tap, including on single-touch and slotless multi-touch panels. Touch
 does not move the mouse pointer or synthesize clicks.
+
+### Drawing tablets
+
+Yambaru sends pen, eraser and other tool input to apps that bind
+`zwp_tablet_manager_v2`. Pen motion does not move the mouse, produce a
+click or start a touchscreen contact. Pressure, distance, tilt, rotation,
+slider and wheel data depend on the tool. Tablet pad buttons and rings are
+not mapped.
+
+Use one entry per device in the version 1 profile. Each entry takes either
+an `output` connector from `yam snapshot` or a `target`, never both:
+
+```toml
+[tablets."Drawing Tablet"]
+output = "DP-1"
+
+[tablets."Travel Pen"]
+target = "active-output"
+
+[tablets."Desk Stylus"]
+target = "focused-window"
+```
+
+An exact udev `ID_PATH` wins over an exact device name. With neither, Yambaru
+uses libinput's output assignment or a single connected display. A missing
+or ambiguous destination gets no input. `active-output` uses the display
+with keyboard focus, not the mouse location. `focused-window` fits the pen
+area to the visible content of that window, excluding slot padding.
+
+Bring the pen into range to select the destination. A profile reload or an
+additional display does not redirect a stroke. On a display, hovering can
+cross between apps without moving keyboard focus. Pressing the tip on a
+window can focus it. A held tip or side button keeps the original surface
+until release. A mouse click pauses hover but interrupts a stroke, as does
+moving outside the sensor. If a stroke is interrupted, its target disappears
+or the session locks, lift the pen out of range and bring it back to resume.
 
 ### Touchpad settings
 

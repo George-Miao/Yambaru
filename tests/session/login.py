@@ -19,7 +19,7 @@ from devices import check_udev
 from native import devices, key
 from navigation import identity
 from pad import open_pad
-from panel import SINGLE_TOUCH, contact
+from panel import SINGLE_TOUCH, TABLET, contact, open_tablet, pen_report
 from session import (
     INSTALLED_PID, LOG, RUNTIME, check_signal, clients, diagnostic, lifecycle, pilot, presented, seat,
     scanout, single_head, snapshot, start,
@@ -584,6 +584,13 @@ def panel_profile(connector):
             f'[touchscreens."{PANEL}"]\noutput = "DP-1"\n')
 
 
+def panel_key(pair, keyboard):
+    # Fence muted input on the same seat and check the actual keyboard owner.
+    for down in (True, False):
+        key(keyboard, e.KEY_G, down)
+        pair.wait("key", client="A", key=e.KEY_G, pressed=down)
+
+
 def panel_tap(pair, screen, keyboard, *, delivered):
     pair.events.clear()
     contact(screen, True)
@@ -593,10 +600,7 @@ def panel_tap(pair, screen, keyboard, *, delivered):
     if delivered:
         pair.wait("touch_frame", client="A")
     else:
-        # Fence a muted stroke with subsequent input on the same seat.
-        for down in (True, False):
-            key(keyboard, e.KEY_G, down)
-            pair.wait("key", client="A", key=e.KEY_G, pressed=down)
+        panel_key(pair, keyboard)
     pair.sync()
     events = [ev for ev in pair.events if ev["event"].startswith("touch_")]
     if not delivered:
@@ -609,10 +613,72 @@ def panel_tap(pair, screen, keyboard, *, delivered):
     assert down["toplevel"] and down["id"] == up["id"], events
 
 
+def panel_stroke(pair, pen, keyboard, connector):
+    profile = panel_profile(connector) + f'[tablets."{TABLET}"]\n'
+    reload_rules(profile + 'output = "DP-1"\n', "accepted")
+    before = seat()
+    pair.events.clear()
+
+    # The first proximity must discover the tool on both connections even
+    # though the absent connector admits no input on the sole live head.
+    pen_report(pen, 24576)
+    for _ in range(2):
+        pair.wait("tablet_ready")
+    pen_report(pen, 24576, pressure=2048)
+    pen_report(pen, 24576)
+    pen_report(pen)
+    panel_key(pair, keyboard)
+    pair.sync()
+    for name in ("tablet_device_ready", "tablet_ready"):
+        assert sorted(ev["client"] for ev in pair.all(name)) == ["A", "B"]
+    descriptions = {"tablet_added", "tablet_device_ready", "tablet_tool_added",
+                    "tablet_type", "tablet_capability", "tablet_ready"}
+    assert all(ev["event"] in descriptions for ev in pair.events if ev["event"].startswith("tablet_"))
+
+    # These positions would hit B on an output map. A fresh proximity must
+    # instead draw inside A, focused by the previous touchscreen tap.
+    offset = len(pair.events)
+    reload_rules(profile + 'target = "focused-window"\n', "accepted")
+
+    def report(x, pressure=0):
+        pen_report(pen, x, pressure=pressure)
+        pair.wait("tablet_frame", client="A")
+
+    report(24576)
+    report(24576, 2048)
+    report(20480, 2048)
+    report(20480)
+    report(None)
+    panel_key(pair, keyboard)
+    pair.sync()
+    stroke = [ev for ev in pair.events[offset:] if ev["event"].startswith("tablet_")]
+    assert all(ev["client"] == "A" for ev in stroke)
+    assert [ev["event"] for ev in stroke] == [
+        "tablet_in", "tablet_motion", "tablet_pressure", "tablet_frame",
+        "tablet_motion", "tablet_pressure", "tablet_down", "tablet_frame",
+        "tablet_motion", "tablet_pressure", "tablet_frame",
+        "tablet_motion", "tablet_pressure", "tablet_up", "tablet_frame",
+        "tablet_out", "tablet_frame",
+    ]
+    assert pair.one("tablet_in", "A")["toplevel"]
+    hover, _, moved, _ = pair.all("tablet_motion")
+    assert hover["x"] > moved["x"] > 0 and hover["y"] > 0
+    initial, down, drag, up = [ev["value"] for ev in pair.all("tablet_pressure")]
+    assert initial == up == 0 and 26000 < down < 36000 and 26000 < drag < 36000
+    assert [(ev["client"], ev["key"], ev["pressed"]) for ev in pair.all("key")] == [
+        ("A", e.KEY_G, True), ("A", e.KEY_G, False),
+    ] * 2
+    assert not any(ev["event"].startswith(("touch_", "pointer_", "axis", "keyboard_"))
+                   or ev["event"] in ("motion", "relative", "button") for ev in pair.events)
+    after = seat()
+    for field in ("pointer", "motions", "presses", "releases", "focus"):
+        assert after[field] == before[field], field
+
+
 def panel_mapping(keyboard):
     # Enumerate before releasing the installed Exec, not as a hotplug.
     with UInput(SINGLE_TOUCH, name=PANEL, bustype=e.BUS_USB,
-                input_props=[e.INPUT_PROP_DIRECT]) as screen:
+                input_props=[e.INPUT_PROP_DIRECT]) as screen, open_tablet() as pen:
         node = screen.device.path
         run(["udevadm", "wait", "--initialized=yes", "--timeout=10", node], check=True)
         check_udev(node, "ID_INPUT_TOUCHSCREEN=1", f"ID_PATH={PANEL_PATH}", "WL_OUTPUT=DP-2")
@@ -639,9 +705,11 @@ def panel_mapping(keyboard):
             panel_tap(pair, screen, keyboard, delivered=False)
             reload_rules(panel_profile(connector), "accepted")
             panel_tap(pair, screen, keyboard, delivered=True)
+            panel_stroke(pair, pen, keyboard, connector)
             head = idle_head(None, focused=True)
         empty_tail(head)
         print("session: single-touch path, name and hardware precedence on", connector)
+        print("session: missing tablet output stayed silent; focused-window reload delivered pen pressure to A")
         offset = LOG.stat().st_size
         chord(keyboard, e.KEY_LEFTSHIFT, e.KEY_Q)
         print(diagnostic(offset, "desktop: clean exit"))

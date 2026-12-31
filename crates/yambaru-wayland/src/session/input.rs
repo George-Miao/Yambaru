@@ -22,6 +22,7 @@ use super::State;
 use super::layer::{Band, Surface};
 use crate::native::{FingerScroll, Owner};
 
+mod absolute;
 mod assist;
 mod confine;
 mod constraints;
@@ -30,8 +31,10 @@ mod keys;
 mod plane;
 mod release;
 mod shortcuts;
+mod tablet;
 mod touch;
 
+pub(super) use tablet::Tablets;
 pub(super) use touch::Contacts;
 
 type Position = Point<f64, Logical>;
@@ -125,6 +128,7 @@ impl State {
     pub(super) fn cancel_input(&mut self) {
         self.revoke_assistance();
         self.cancel_touches();
+        self.dirty |= self.tablets.interrupt(&mut self.trigger, |_| true);
         if self.locked() {
             self.detach_keyboard();
             // Ending a grab would otherwise apply its deferred transfer.
@@ -178,6 +182,18 @@ impl State {
         if down && self.locked() {
             return;
         }
+        if down {
+            self.dirty |= self.tablets.mouse();
+        }
+        self.route_button(device, code, down, time);
+        if down {
+            // Reconcile both client and compositor grabs before the next
+            // edge. A whole pan or click can fit in one native batch.
+            self.sync_tablets();
+        }
+    }
+
+    fn route_button(&mut self, device: u64, code: u32, down: bool, time: u32) {
         let held = self
             .transfer
             .presses
@@ -466,6 +482,7 @@ impl State {
         if self.locked() {
             return;
         }
+        self.dirty |= self.tablets.mouse();
         self.pointer_inside = true;
         let Some((location, hit)) = self.motion_target(location) else {
             return;
@@ -503,7 +520,16 @@ impl State {
         self.motion(start + delta, (utime / 1000) as u32);
     }
 
+    pub(super) fn cursor_position(&self) -> Position {
+        self.tablets
+            .cursor()
+            .map_or_else(|| self.pointer.current_location(), |(_, location)| location)
+    }
+
     pub(super) fn visible_cursor(&self) -> &CursorImageStatus {
+        if let Some((image, _)) = self.tablets.cursor() {
+            return image;
+        }
         let locked = self
             .pointer
             .current_focus()
@@ -526,6 +552,9 @@ impl SeatHandler for State {
     }
 
     fn focus_changed(&mut self, seat: &Seat<Self>, focused: Option<&WlSurface>) {
+        // Returning to the same window in this dispatch cannot revive a
+        // focused-window pen grab that belonged to the previous focus.
+        self.dirty |= self.tablets.focus_changed(&mut self.trigger, focused);
         self.keys.releases.clear();
         self.keys.inhibition = inhibit::Inhibition::None;
         self.invalidate_activation();

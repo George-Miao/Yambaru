@@ -3,6 +3,7 @@ use std::num::NonZeroU32;
 
 use input::{AsRaw, Device, ThreeFingerDragState, ffi};
 
+use super::TabletTarget;
 use super::devices::Resolution;
 use super::pointer::{MouseProfile, Setting};
 use super::seat::Seat;
@@ -47,6 +48,9 @@ pub struct Config {
 
     /// Exact output connector by udev ID_PATH or device name, in that order.
     pub touchscreens: BTreeMap<String, String>,
+
+    /// Drawing tool target by exact udev ID_PATH, then device name.
+    pub tablets: BTreeMap<String, TabletTarget>,
 }
 
 impl Config {

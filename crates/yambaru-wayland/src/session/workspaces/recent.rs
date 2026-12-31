@@ -254,6 +254,7 @@ impl State {
     }
 
     pub(in crate::session) fn park_workspace(&mut self, id: usize) {
+        self.absolute_output_lost(id);
         if let Some(lab) = &mut self.workspaces
             && let Some(&(output, _)) = lab.heads.get(&id)
         {

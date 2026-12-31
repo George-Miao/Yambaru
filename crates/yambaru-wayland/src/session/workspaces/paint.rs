@@ -1183,7 +1183,7 @@ impl State {
     // input still agree in that case. Leave unrelated heads live.
     pub(in crate::session) fn withdraw_scanout(&mut self, id: usize) {
         self.dirty = true;
-        self.touch_output_lost(id);
+        self.absolute_output_lost(id);
         if !self.locked() {
             if self.workspaces.is_some() {
                 self.retire_workspace_input(id);

@@ -27,6 +27,7 @@ mod overview;
 mod scene;
 #[path = "../support/server.rs"]
 mod server;
+mod tablet;
 mod touch;
 mod vertical;
 

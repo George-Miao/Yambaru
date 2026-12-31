@@ -67,13 +67,17 @@ impl Projection {
         Location::from(root) - bounds.loc.to_f64()
     }
 
+    pub(super) fn visible_bounds(self, bounds: Bounds) -> (Location, Location) {
+        self.visible(self.edges(bounds), self.fit.clip())
+    }
+
     // The caller already selected the output. A popup can extend beyond its
     // parent but must not become a transfer target after ownership changes.
     pub fn hit(self, bounds: Bounds, location: Location, control: &Control) -> Option<Hit> {
         if !self.popup && !self.fit.contains(location.x, location.y) {
             return None;
         }
-        let (a, b) = self.visible(self.edges(bounds), self.fit.clip());
+        let (a, b) = self.visible_bounds(bounds);
         if !(a.x <= location.x && location.x < b.x && a.y <= location.y && location.y < b.y) {
             return None;
         }

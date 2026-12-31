@@ -168,6 +168,7 @@ struct State {
     ime: Option<ime::Ime>,
     pointer: PointerHandle<Self>,
     touch: Option<input::Contacts>,
+    tablets: input::Tablets,
     scroll: input::Scroll,
     pointer_origin: Option<Point<f64, Logical>>,
     pointer_inside: bool,
@@ -532,7 +533,7 @@ impl Session {
             self.state.pace_background();
         }
         self.state.sync_data_control();
-        self.state.sync_touches();
+        self.state.sync_absolute();
         if self.state.assistance.armed() {
             let drained = self
                 .native
@@ -616,6 +617,7 @@ impl State {
         pointer.set_location((32.0, 32.0).into());
         RelativePointerManagerState::new::<Self>(&display);
         let constraints = input::Constraints::new(&display);
+        let tablets = input::Tablets::new(&display);
         FractionalScaleManagerState::new::<Self>(&display);
         ViewporterState::new::<Self>(&display);
         OutputManagerState::new_with_xdg_output::<Self>(&display);
@@ -641,6 +643,7 @@ impl State {
             ime: None,
             pointer,
             touch: None,
+            tablets,
             scroll: input::Scroll::default(),
             pointer_origin: None,
             pointer_inside: true,
