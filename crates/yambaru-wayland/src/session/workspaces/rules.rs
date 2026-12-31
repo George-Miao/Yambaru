@@ -10,7 +10,6 @@ use smithay::reexports::wayland_server::Resource;
 use yambaru_color::style::Style;
 use yambaru_core::control::Lifetime;
 use yambaru_core::geometry::{Point, Rect, Size};
-use yambaru_core::navigation::Action;
 use yambaru_core::{OutputId, WindowId, WorkspaceId};
 
 use super::super::shell::{key, top};
@@ -383,7 +382,7 @@ impl State {
             return registered.is_none() || registered == origin;
         }
         if selection == PlacementWorkspace::New && registered == origin {
-            self.settle(Some(Action::Activate { output, workspace }));
+            self.activate_workspace(output, workspace);
         }
         false
     }

@@ -557,12 +557,11 @@ impl Navigation {
         if !cards.contains(workspace) {
             return None;
         }
-        let action = (workspace != session.origin.center).then_some(Action::Activate {
-            output: session.output,
-            workspace,
-        });
+        // Explicitly picking the current card can resynchronize another
+        // display. A cancellation or a stale card must never do that.
+        let output = session.output;
         self.cancel();
-        action
+        Some(Action::Activate { output, workspace })
     }
 
     pub fn remove_device(&mut self, device: u64) {

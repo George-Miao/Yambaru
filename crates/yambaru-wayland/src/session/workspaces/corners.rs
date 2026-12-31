@@ -107,6 +107,7 @@ impl State {
         !self.idle.presenting
             && !self.layer_focused()
             && self.corner_keys_ready()
+            && !lab.followers.contains(&hit.output)
             && !lab.game_on(hit.output)
             && self
                 .focused_target()

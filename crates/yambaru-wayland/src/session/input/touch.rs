@@ -194,7 +194,9 @@ impl State {
             .iter()
             .filter(|head| connector.is_none_or(|name| head.output.name() == name));
         let head = matches.next()?;
-        matches.next().is_none().then_some(head)
+        // Filter only after resolving the physical device. A delayed head
+        // does not make an otherwise ambiguous touchscreen single-output.
+        (matches.next().is_none() && !self.awaiting_group_frame(head.id)).then_some(head)
     }
 
     fn touch_target(&mut self, location: Position, first: bool) -> Option<Target> {

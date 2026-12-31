@@ -55,11 +55,25 @@ impl State {
             Shortcut::MoveColumnToNextWorkspace => self.adjacent_workspace(output, 1),
             _ => unreachable!("workspace action"),
         };
-        let Some(workspace) = workspace.filter(|&id| id != active) else {
+        let Some(workspace) = workspace else {
             return;
         };
         if matches!(action, Shortcut::FocusWorkspace(_)) {
-            self.settle(Some(Action::Activate { output, workspace }));
+            if workspace != active {
+                self.settle(Some(Action::Activate { output, workspace }));
+            } else if self
+                .workspaces
+                .as_mut()
+                .unwrap()
+                .activate_peers(output, workspace)
+            {
+                // A local move or reload can leave a peer out of step. Do
+                // not reset the initiating head's keyboard to resync it.
+                self.navigation_changed();
+            }
+            return;
+        }
+        if workspace == active {
             return;
         }
         let Some(from) = self.window_source() else {

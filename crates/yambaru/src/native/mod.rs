@@ -253,6 +253,7 @@ pub(super) async fn run(
     let clipboard_manager = config.clipboard_manager.take();
     let rules = std::mem::take(&mut config.rules);
     let overview_corners = std::mem::take(&mut config.overview_corners);
+    let workspace_groups = std::mem::take(&mut config.workspace_groups);
     let server = Server::bind()?;
     let handle = server.handle();
     let fixed_apps = (!desktop && source.is_some()).then(|| config.graphics.private_apps.clone());
@@ -261,6 +262,7 @@ pub(super) async fn run(
     if desktop {
         session.install_placement_rules(rules);
         session.install_overview_corners(overview_corners);
+        session.install_workspace_groups(workspace_groups);
     }
     let launcher = desktop.then(|| launch::Launcher::new(socket, bridge.as_ref()));
     let mut locker = desktop.then(launch::Locker::default);
@@ -384,6 +386,7 @@ pub(super) async fn run(
                         session.cancel_pick();
                         session.install_placement_rules(config.rules);
                         session.install_overview_corners(config.overview_corners);
+                        session.install_workspace_groups(config.workspace_groups);
                         session.set_show_fps(config.show_fps);
                     }
                     redispatch.set(true);

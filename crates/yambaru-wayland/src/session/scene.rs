@@ -647,6 +647,9 @@ impl State {
         }
         let output = self.space.output_under(location).next()?;
         let head = self.heads.iter().find(|head| head.output == *output)?;
+        if self.awaiting_group_frame(head.id) {
+            return None;
+        }
         self.layers.iter().find_map(|layer| {
             if layer.output.is_some_and(|id| id != head.id) || !layer.surface.is_alive() {
                 return None;

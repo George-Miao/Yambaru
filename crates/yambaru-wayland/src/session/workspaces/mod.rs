@@ -22,6 +22,7 @@ pub use self::background::Background;
 use self::client::Client;
 pub use self::corners::OverviewCorners;
 pub use self::feedback::{Announcement, Feedback};
+pub use self::groups::WorkspaceGroups;
 pub(super) use self::hud::Hud;
 pub(super) use self::interaction::ButtonPress;
 pub use self::motion::SceneProfile;
@@ -44,6 +45,7 @@ mod corners;
 mod dialog;
 mod feedback;
 mod focus;
+mod groups;
 mod hud;
 mod indicators;
 mod interaction;
@@ -115,6 +117,10 @@ pub(super) struct Workspaces {
     background: background::Budget,
     rules: PlacementRules,
     corners: corners::Trigger,
+    groups: WorkspaceGroups,
+    // Group followers publish independently. Until their next matching
+    // frame they block input locally, never the initiating keyboard.
+    followers: BTreeSet<OutputId>,
     launches: scratchpad::Launches,
     canvases: BTreeMap<OutputId, super::projected::Canvas>,
     #[cfg(feature = "test-input")]
@@ -214,6 +220,8 @@ impl Workspaces {
             background: background::Budget::default(),
             rules: PlacementRules::default(),
             corners: corners::Trigger::default(),
+            groups: WorkspaceGroups::default(),
+            followers: BTreeSet::new(),
             launches: scratchpad::Launches::default(),
             canvases: BTreeMap::new(),
             #[cfg(feature = "test-input")]
@@ -303,6 +311,7 @@ impl Workspaces {
             fps.remove(&head);
         }
         self.parked.remove(&id);
+        self.followers.remove(&id);
         self.displayed.remove(&id);
         self.withheld.remove(&id);
         self.canvases.remove(&id);
@@ -754,7 +763,8 @@ impl State {
             || lab.displayed.iter().any(|(&output, shown)| {
                 shown.preview.is_some()
                     || shown.targets.is_passive()
-                    || lab.scene.desktop().active(output) != Some(shown.workspace)
+                    || (!lab.followers.contains(&output)
+                        && lab.scene.desktop().active(output) != Some(shown.workspace))
             })
             || self.heads.iter().any(|head| {
                 head.queued

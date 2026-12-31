@@ -186,3 +186,48 @@ fn parking_an_accepted_destination_restores_typing_without_its_flip() {
     assert_ne!(session.workspace_pixel(HEAD, 90, 265), Some(ACCENT));
     assert_typing(&mut f, keys);
 }
+
+#[test]
+fn parked_peers_keep_their_workspace_while_the_live_group_switches() {
+    use crate::WorkspaceGroups;
+    use crate::keyboard::Action;
+
+    let (mut f, _right, ..) = two_heads();
+    let session = &mut f.session;
+    let left = session.workspace_output(HEAD).unwrap();
+    let right = session.workspace_output(1).unwrap();
+    let desktop = session.workspace_scene().unwrap().desktop();
+    let original = desktop.active(right).unwrap();
+    let other = desktop.list(right).unwrap()[1];
+    // A persistent destination distinguishes an unwanted activation from
+    // a disposable empty tail, which would vanish on unplug anyway.
+    session
+        .workspace_subscribe(other, "other", yambaru_core::Subscription::Saved)
+        .unwrap();
+    let mut groups = WorkspaceGroups::default();
+    for name in ["Virtual-1", "Virtual-2"] {
+        groups.try_insert(name.into(), "desk".into()).unwrap();
+    }
+    session.install_workspace_groups(groups);
+    session.state.park_workspace(1);
+    session.state.shortcut(Action::NextWorkspace, None);
+    present_left(session);
+    let desktop = session.workspace_scene().unwrap().desktop();
+    assert_eq!(desktop.active(left), Some(desktop.list(left).unwrap()[1]));
+    assert_eq!(desktop.active(right), Some(original));
+    assert_ne!(desktop.previous(right), Some(other));
+    session.state.remove_output(1);
+    session.outputs.pop().unwrap();
+    let reconnected = session.state.virtual_output(1, 640, 1.5, 960, 720).unwrap();
+    session
+        .state
+        .connect_workspace(1, &reconnected.head, "Virtual-2")
+        .unwrap();
+    session.outputs.push(reconnected);
+    let fresh = session.workspace_output(1).unwrap();
+    assert_ne!(fresh, right);
+    assert_eq!(
+        session.workspace_scene().unwrap().desktop().active(fresh),
+        Some(original)
+    );
+}

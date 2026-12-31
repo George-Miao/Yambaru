@@ -129,9 +129,30 @@ let
         lib.range 128 159
       );
       space = builtins.fromJSON ''"( |\u00a0|\u1680|\u2000|\u2001|\u2002|\u2003|\u2004|\u2005|\u2006|\u2007|\u2008|\u2009|\u200a|\u2028|\u2029|\u202f|\u205f|\u3000)"'';
+      # substring can split a scalar. Match whole UTF-8 sequences, excluding
+      # overlong encodings, surrogates and values above U+10FFFF. Build the
+      # byte ranges from escapes so this source is itself valid UTF-8.
+      octet = i: u: builtins.substring i 1 (builtins.fromJSON ''"\u${u}"'');
+      lead = octet 0;
+      tail = hex: octet 1 "00${hex}";
+      cont = "[${tail "80"}-${tail "bf"}]";
+      utf8 = builtins.match (
+        "("
+        + lib.concatStringsSep "|" [
+          "[ -~]"
+          "[${lead "0080"}-${lead "07ff"}]${cont}"
+          "${lead "0800"}[${tail "a0"}-${tail "bf"}]${cont}"
+          "[${lead "1000"}-${lead "cfff"}${lead "e000"}-${lead "ffff"}]${cont}${cont}"
+          "${lead "d000"}[${tail "80"}-${tail "9f"}]${cont}"
+          "${lead "d800\\udc00"}[${tail "90"}-${tail "bf"}]${cont}${cont}"
+          "[${lead "d8c0\\udc00"}-${lead "dac0\\udc00"}]${cont}${cont}${cont}"
+          "${lead "dbc0\\udc00"}[${tail "80"}-${tail "8f"}]${cont}${cont}"
+        ]
+        + ")+"
+      );
       invalid = builtins.match ".*([[:cntrl:]]|${c1}).*|${space}.*|.*${space}";
     in
-    limit: s: s != "" && builtins.stringLength s <= limit && invalid s == null;
+    limit: s: s != "" && builtins.stringLength s <= limit && utf8 s != null && invalid s == null;
   ruleSelector = addCheck types.str (validText 255);
   appId = mkOption {
     type = ruleSelector;
@@ -158,6 +179,12 @@ let
       Open the overview after dwelling for 300 ms in a configured corner.
       Set one to four distinct corners per exact connector name, up to 64
       connectors. Disabled by default. Included tables merge by connector.
+    '';
+    workspace_groups = named ruleSelector.check ruleSelector ''
+      Switch workspaces together on connected outputs with the same exact group
+      label. Set up to 64 connectors, merged by name. Connector names and labels
+      must be 1 to 255 UTF-8 bytes without controls or surrounding whitespace.
+      Outputs with no group or no connected peers switch independently.
     '';
     rules = optional (listOf rule) ''
       Initial placement for newly mapped independent windows, keyed by exact app ID.
@@ -602,10 +629,14 @@ let
       variants = keys.variants or [ ];
       inheritedLayouts = settings ? include && !(keys ? layouts);
       corners = settings.desktop.overview_corners or { };
+      groups = settings.desktop.workspace_groups or { };
       rules = settings.desktop.rules or [ ];
       appearance = settings.scene.window.rules or [ ];
     in
-    # Validate the combined lists, not individual module contributions.
+    # Validate the combined settings, not individual module contributions.
+    assert lib.assertMsg (
+      builtins.length (builtins.attrNames groups) <= 64
+    ) "Yambaru supports workspace groups on up to 64 connectors.";
     assert lib.assertMsg (
       builtins.length (builtins.attrNames corners) <= 64
     ) "Yambaru supports overview corners on up to 64 connectors.";
@@ -702,7 +733,7 @@ mkOption {
     '';
     outputs = named exact output "Output settings by exact connector name.";
     keyboard = optional keyboard "Keyboard and shortcut settings.";
-    desktop = optional desktop "Desktop startup, idle lock, overview and initial window placement settings.";
+    desktop = optional desktop "Desktop startup, idle lock, overview, workspace groups and initial window placement settings.";
     scene = optional scene "Desktop scene settings.";
   });
 }

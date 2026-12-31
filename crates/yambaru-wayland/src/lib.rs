@@ -12,7 +12,7 @@ pub use session::{
     GrabOwner, GraphicsConfig, InitialPlacement, NativeOutput, NativeStatus, OutputConfig,
     OutputRotation, OverviewCorners, Picked, PlacementEffect, PlacementOutput, PlacementRules,
     PlacementWorkspace, SceneProfile, Screenshot, Session, Target, TestInput, VrrMode,
-    WindowConfig, WorkspaceMode, WorkspaceStatus, keyboard,
+    WindowConfig, WorkspaceGroups, WorkspaceMode, WorkspaceStatus, keyboard,
 };
 pub use trackpad::{Trackpad, TrackpadError};
 pub use yambaru_color::Temperature;

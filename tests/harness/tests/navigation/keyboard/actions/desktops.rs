@@ -10,6 +10,8 @@ use super::{
     install, keys, pair, pixel, reset, resize, resize_pair, tap, window,
 };
 
+mod groups;
+
 const ONE: u32 = 2;
 const TWO: u32 = 3;
 const NINE: u32 = 10;

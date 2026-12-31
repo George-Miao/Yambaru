@@ -542,7 +542,7 @@ impl WorkspaceFrame {
         !self.damage().is_empty()
             || shown.workspace != self.workspace
             || shown.focus_revision != self.focus_revision
-            || (!self.passive() && lab.pending_focus.is_some())
+            || (!self.passive() && (lab.pending_focus.is_some() || lab.followers.contains(&self.output)))
             || shown.preview != self.preview
             || old.is_passive() != new.is_passive()
             || old.head != new.head
@@ -1308,6 +1308,13 @@ impl Workspaces {
     }
 
     fn resolve(&mut self, plan: WorkspaceFrame, presented: bool) {
+        if presented
+            && self.followers.contains(&plan.output)
+            && !plan.passive()
+            && self.scene.desktop().active(plan.output) == Some(plan.workspace)
+        {
+            self.followers.remove(&plan.output);
+        }
         for (window, work) in plan.work {
             let Some(member) = self.members.get(&window) else {
                 // Unmap or reparent retired this entire submission history.

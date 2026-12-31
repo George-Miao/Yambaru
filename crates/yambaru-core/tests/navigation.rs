@@ -388,7 +388,13 @@ fn numbered_cards_keep_their_ordinal_when_browsed_and_retire_with_the_session() 
     nav.step(&d, shown, true);
     assert_eq!(nav.labels(), Some(current));
     assert_eq!(nav.jump(&d, current, 22, 2), Some(origin));
-    assert_eq!(nav.confirm(&d, Some(origin)), None);
+    assert_eq!(
+        nav.confirm(&d, Some(origin)),
+        Some(Action::Activate {
+            output,
+            workspace: origin
+        })
+    );
     assert!(!nav.active());
     assert!(nav.overview(&d, output, true));
     assert_eq!(nav.jump(&d, current, 22, 3), None);

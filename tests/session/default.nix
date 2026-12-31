@@ -91,6 +91,7 @@ let
     enable = true;
     package = null;
     settings.desktop.overview_corners = corners;
+    settings.desktop.workspace_groups = groups;
   };
   configured =
     settings:
@@ -235,6 +236,20 @@ let
       "top-left"
     ]);
   };
+  groups = {
+    outPath = "Desk A";
+    "DP-\"test" = "desk\\left";
+    eDP-1 = "Desk A";
+    "Virtual.2" = "Desk A";
+    DP-1 = "desk A";
+  };
+  groupMap = count: {
+    desktop.workspace_groups = lib.mkMerge [
+      (lib.genAttrs (lib.genList (i: "DP-${toString i}") count) (_: "Desk"))
+      { eDP-1 = "Desk"; }
+    ];
+  };
+  longestSelector = (lib.concatStrings (lib.replicate 127 "é")) + "x";
   placementList = count: {
     desktop.rules = lib.genList (index: {
       app_id = "org.example.App${toString index}";
@@ -249,6 +264,7 @@ let
   };
   placement = file {
     desktop.overview_corners = corners;
+    desktop.workspace_groups = groups;
     desktop.rules = [
       {
         app_id = "org.example.Terminal";
@@ -286,6 +302,7 @@ let
   clearPlacement = file {
     include = [ "placement.toml" ];
     desktop.overview_corners = { };
+    desktop.workspace_groups = { };
     desktop.rules = [ ];
     scene.window.rules = [ ];
   };
@@ -1261,6 +1278,31 @@ in
     assert rejected { desktop.overview_corners.DP-1 = [ ]; };
     assert rejected { desktop.overview_corners.DP-1 = [ "left" ]; };
     assert rejected { desktop.overview_corners.DP-1 = lib.replicate 2 "top-right"; };
+    assert !(rejected (groupMap 63));
+    assert rejected (groupMap 64);
+    assert !(rejected { desktop.workspace_groups.${longestSelector} = longestSelector; });
+    assert !(rejected { desktop.workspace_groups."部屋-1" = builtins.fromJSON ''"\ud800\udc00"''; });
+    assert rejected { desktop.workspace_groups = [ "Desk" ]; };
+    assert rejected { desktop.workspace_groups.DP-1 = [ "Desk" ]; };
+    assert rejected { desktop.workspace_groups.DP-1 = 1; };
+    assert lib.all
+      (
+        text:
+        rejected { desktop.workspace_groups.${text} = "Desk"; }
+        && rejected { desktop.workspace_groups.DP-1 = text; }
+      )
+      [
+        ""
+        " leading"
+        "foo\nbar"
+        (builtins.fromJSON ''"control\u0081inside"'')
+        (builtins.fromJSON ''"trailing\u00a0"'')
+        (builtins.substring 0 1 "é")
+        (builtins.substring 1 1 "é")
+        (builtins.substring 0 2 "部")
+        (builtins.substring 0 3 (builtins.fromJSON ''"\ud800\udc00"''))
+        (longestSelector + "x")
+      ];
     assert !(rejected (placementList 64));
     assert rejected (placementList 65);
     assert rejected {
@@ -1862,6 +1904,7 @@ in
       assert "rules" not in profile["desktop"]
       placement = tomllib.loads(Path("${placement}").read_text())
       assert "overview_corners" not in profile["desktop"]
+      assert "workspace_groups" not in profile["desktop"]
       corners = {
           "eDP-1": ["top-left", "bottom-right"],
           "Virtual.2": ["top-left", "top-right", "bottom-left", "bottom-right"],
@@ -1871,6 +1914,10 @@ in
       }").read_text())
       assert system_profile["desktop"]["overview_corners"] == corners
       assert placement["desktop"]["overview_corners"] == corners
+      groups = {"eDP-1": "Desk A", "Virtual.2": "Desk A", "DP-1": "desk A",
+                "outPath": "Desk A", 'DP-"test': "desk\\left"}
+      assert system_profile["desktop"]["workspace_groups"] == groups
+      assert placement["desktop"]["workspace_groups"] == groups
       assert placement["desktop"]["rules"] == [
           {"app_id": "org.example.Terminal", "output": "DP-1", "workspace": "new", "floating": True},
           {"app_id": "org.example.terminal", "floating": True},
@@ -1883,6 +1930,7 @@ in
       cleared = tomllib.loads(Path("${clearPlacement}").read_text())
       assert cleared["include"] == ["placement.toml"] and cleared["desktop"]["rules"] == []
       assert cleared["desktop"]["overview_corners"] == {}
+      assert cleared["desktop"]["workspace_groups"] == {}
       assert cleared["scene"]["window"] == {"rules": []}
       sharing = tomllib.loads(Path("${castProfile}").read_text())
       assert sharing["desktop"]["screencast"] is True

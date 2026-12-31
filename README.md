@@ -537,6 +537,31 @@ extra_bindings = [
 
 Use a press, not release or repeat, for movement, grouping and sizing.
 
+### Grouped workspace switching
+
+Displays switch independently by default. Give connectors the same name
+in `[desktop.workspace_groups]` to switch them together:
+
+```toml
+[desktop.workspace_groups]
+eDP-1 = "desk"
+DP-1 = "desk"
+```
+
+On a grouped display, select a numbered workspace, step to a neighbor,
+confirm a workspace in overview or complete a workspace swipe. The
+other display goes to the same position in its own list. If its list is
+shorter it stops at its empty last workspace. No windows move between
+displays. Keyboard focus follows the display where you made the switch.
+Select the same number or confirm the current overview card to bring a
+peer back in sync. You can keep typing on the initiating display while a
+peer is waiting to show its new workspace.
+
+Use exact connector and group names (1 to 255 UTF-8 bytes, no control
+characters or surrounding whitespace, up to 64 connectors). Reloading the
+profile or plugging in a display never forces a group switch. Moving a
+window or opening it on a new workspace does not switch the other displays.
+
 ### Window tags
 
 A tag lets a window appear on more than one workspace without moving its

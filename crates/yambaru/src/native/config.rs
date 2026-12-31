@@ -18,7 +18,7 @@ use yambaru_wayland::native::{Config, MouseProfile, Profile};
 use yambaru_wayland::{
     AppearanceRules, Background, GraphicsConfig, InitialPlacement, OutputConfig, OutputRotation,
     OverviewCorners, PlacementRules, SceneProfile, Style, Temperature, Timing, VrrMode,
-    WindowConfig,
+    WindowConfig, WorkspaceGroups,
 };
 
 mod include;
@@ -32,6 +32,7 @@ pub(super) struct ProfileSet {
     pub window: Option<WindowConfig>,
     pub rules: PlacementRules,
     pub overview_corners: OverviewCorners,
+    pub workspace_groups: WorkspaceGroups,
     pub idle_lock: Option<Duration>,
     pub lock_display_off: Option<Duration>,
     pub xwayland: bool,
@@ -184,6 +185,9 @@ struct Desktop {
 
     #[serde(default)]
     overview_corners: BTreeMap<String, Vec<String>>,
+
+    #[serde(default)]
+    workspace_groups: BTreeMap<String, String>,
 
     idle_lock_seconds: Option<u64>,
     lock_display_off_seconds: Option<u64>,
@@ -1078,6 +1082,13 @@ fn resolve(file: File, policy: Policy, stage: &mut &'static str) -> io::Result<P
             .try_insert(connector, &corners)
             .map_err(|error| invalid(format_args!("desktop.overview_corners: {error}")))?;
     }
+    *stage = "check desktop workspace groups";
+    let mut workspace_groups = WorkspaceGroups::default();
+    for (connector, group) in settings.workspace_groups {
+        workspace_groups
+            .try_insert(connector, group)
+            .map_err(|error| invalid(format_args!("desktop.workspace_groups: {error}")))?;
+    }
     *stage = "check touchpad, mouse and touchscreen settings";
     let default = file.touchpad.resolve(Profile::default());
     let mouse = file.mouse.resolve(MouseProfile::default());
@@ -1180,6 +1191,7 @@ fn resolve(file: File, policy: Policy, stage: &mut &'static str) -> io::Result<P
         window,
         rules,
         overview_corners,
+        workspace_groups,
         idle_lock,
         lock_display_off,
         xwayland: settings.xwayland,
@@ -1222,6 +1234,7 @@ mod tests {
     mod screen_reader;
     mod shell;
     mod touchscreens;
+    mod workspace_groups;
     mod xwayland;
 
     use compio::runtime::fd::PollFd;

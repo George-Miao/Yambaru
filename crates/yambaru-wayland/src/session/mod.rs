@@ -34,7 +34,7 @@ pub use transfer::GrabOwner;
 pub use workspaces::{
     Announcement, AppearanceRules, Background, Feedback, InitialPlacement, OverviewCorners,
     PlacementEffect, PlacementOutput, PlacementRules, PlacementWorkspace, SceneProfile,
-    WorkspaceMode, WorkspaceStatus,
+    WorkspaceGroups, WorkspaceMode, WorkspaceStatus,
 };
 
 use crate::Trackpad;

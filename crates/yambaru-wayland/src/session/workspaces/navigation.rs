@@ -118,8 +118,10 @@ impl State {
         if !self.shell_ready() {
             return None;
         }
+        let lab = self.workspaces.as_ref()?;
         self.pointer_output()
             .or_else(|| Some(self.focused_target()?.output))
+            .filter(|output| !lab.followers.contains(output))
     }
 
     pub(super) fn pointed_head(&self) -> Option<(OutputId, &smithay::output::Output)> {
@@ -213,6 +215,16 @@ impl State {
         self.refocus();
     }
 
+    pub(super) fn activate_workspace(&mut self, output: OutputId, workspace: WorkspaceId) {
+        let lab = self.workspaces.as_mut().expect("workspace navigation");
+        lab.scene
+            .desktop_mut()
+            .activate(output, workspace)
+            .expect("reconciled workspace");
+        self.schedule_workspace_focus(workspace, None);
+        self.navigation_changed();
+    }
+
     pub(super) fn settle(&mut self, action: Option<Action>) {
         let lab = self.workspaces.as_mut().expect("workspace navigation");
         match action {
@@ -224,11 +236,20 @@ impl State {
                 }
             }
             Some(Action::Activate { output, workspace }) => {
-                lab.scene
-                    .desktop_mut()
-                    .activate(output, workspace)
-                    .expect("reconciled workspace");
-                self.schedule_workspace_focus(workspace, None);
+                let changed = lab.activate_peers(output, workspace);
+                if lab.scene.desktop().active(output) != Some(workspace) {
+                    return self.activate_workspace(output, workspace);
+                }
+                // A pinch can confirm the current card while another
+                // display has the keyboard. If that page is leaving, only
+                // the overview owner's closing frame can replace its focus.
+                if changed
+                    && lab
+                        .keyboard_output
+                        .is_some_and(|id| lab.followers.contains(&id))
+                {
+                    self.schedule_workspace_focus(workspace, None);
+                }
             }
             None => {}
         }
@@ -522,6 +543,7 @@ impl State {
             .or_else(|| self.pointer_output())
             .filter(|id| lab.displayed.contains_key(id))
             .or_else(|| lab.displayed.keys().next().copied())
+            .filter(|id| !lab.followers.contains(id))
     }
 
     fn adjacent_workspace(&self, output: OutputId, step: isize) -> Option<WorkspaceId> {
@@ -1089,6 +1111,10 @@ impl State {
             || self.grabbed()
             || self.keyboard.is_grabbed()
             || (!lab.displayed.is_empty()
+                && (lab.followers.is_empty()
+                    || !self
+                        .pointer_output()
+                        .is_some_and(|output| lab.followers.contains(&output)))
                 && (!self.navigation_blocked() || self.layer_over_navigation()))
         {
             return false;

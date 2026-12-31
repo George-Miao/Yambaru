@@ -4,7 +4,7 @@ Use the [delivery map](#delivery-map) to find a stage. Each checklist has expand
 
 See [AGENTS.md](../AGENTS.md) for ownership and review, and the README for the [target demo](../README.md#target-demo), [runtime contracts](../README.md#architecture) and [test fixtures](../README.md#test-pipeline).
 
-**Active: synchronized output groups (S11.1).** Offer explicit per-connector groups for workspace switches. Keep ungrouped outputs independent, preserve each workspace’s contents through unplug and replug, and grant input only after the initiating head presents. This work runs ahead of gate C. Gate A still needs Framework pad and physical HDR evidence, B needs the native demo and C needs the deferred performance work.
+**Active: tiled scratch workspace (S11.1).** Add an opt-in temporary tiled workspace with its own layout and focus. Restore the previous workspace and keyboard owner on return without switching a grouped display. This work runs ahead of gate C. Gate A still needs Framework pad and physical HDR evidence, B needs the native demo and C needs the deferred performance work.
 
 ## Delivery map
 
@@ -714,7 +714,9 @@ Keep rendering on the session thread. The misses include software rendering and 
 
 **S11.1** [Deck](../README.md#deck-layout) is opt-in. The headless desktop checked wrapped navigation and withheld frames behind the selected tab. The chosen tab kept the keyboard when another app arrived late, opened behind fullscreen or needed a resize before it could paint. Reconnecting an output restored keyboard delivery unless a client on the other display took over. The CPU fixture rejected a proposed switch before granting pointer or keyboard input. Under Vulkan, returning from master-stack waited for a successful flip, including after rejection or an unplug during the pending flip. A closing tab preserved the recovered keyboard owner. The installed Waybar guest changed the layout label and confirmed the corresponding panel reservation and terminal resize in both directions.
 
-**S11.1** [Master controls](../README.md#master-count-and-width) also work in Deck. Promoting or demoting a selected tab kept its keyboard focus, even after a click on a retired tab or shared preview during a rejected flip. Hidden tabs received their frames only when visible. The installed guest alternated Deck and master-stack and recovered each divider independently. Grouped outputs, tiled scratch space and terminal replacement remain open.
+**S11.1** [Master controls](../README.md#master-count-and-width) also work in Deck. Promoting or demoting a selected tab kept its keyboard focus, even after a click on a retired tab or shared preview during a rejected flip. Hidden tabs received their frames only when visible. The installed guest alternated Deck and master-stack and recovered each divider independently.
+
+**S11.1** [Grouped workspace switching](../README.md#grouped-workspace-switching) follows explicit keyboard, overview and swipe selections. Two headless clients switched in both directions across unequal lists. Cancelling a preview, applying a window rule and moving a window left the peer alone. Replacing the group map waited for the next selection. Confirming the current overview card resynchronized a populated peer without handing it the keyboard. A parked display kept its page across replug. Vulkan presented the outputs in opposite orders and rejected one flip in each direction. The initiating display could keep typing while the peer rejected clicks, shortcuts and hot corners until its frame arrived. The installed profile preserved literal connector names. Tiled scratch space and terminal replacement remain open.
 
 ## Deferred scope
 

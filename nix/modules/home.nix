@@ -7,6 +7,37 @@
 }:
 let
   cfg = config.wayland.windowManager.yambaru;
+  # The structured JSON used by the TOML generator coerces an attribute
+  # set with an outPath into a single string. Write connector keys as
+  # individual quoted TOML strings instead. JSON and TOML use the same
+  # escapes for these control-free names.
+  settingsFile =
+    let
+      groups = cfg.settings.desktop.workspace_groups or null;
+      base = (pkgs.formats.toml { }).generate "yambaru-config.toml" (
+        if groups == null then
+          cfg.settings
+        else
+          cfg.settings
+          // {
+            desktop = removeAttrs cfg.settings.desktop [ "workspace_groups" ];
+          }
+      );
+      names = lib.mapAttrsToList (
+        name: group: "${builtins.toJSON name} = ${builtins.toJSON group}"
+      ) groups;
+    in
+    if groups == null then
+      base
+    else
+      pkgs.concatText "yambaru-config.toml" [
+        base
+        (pkgs.writeText "workspace-groups.toml" ''
+
+          [desktop.workspace_groups]
+          ${lib.concatStringsSep "\n" names}
+        '')
+      ];
 in
 {
   options.wayland.windowManager.yambaru = {
@@ -36,9 +67,7 @@ in
         ];
       })
       (lib.mkIf (cfg.settings != null) {
-        xdg.configFile."yambaru/config.toml".source =
-          (pkgs.formats.toml { }).generate "yambaru-config.toml"
-            cfg.settings;
+        xdg.configFile."yambaru/config.toml".source = settingsFile;
       })
     ]
   );
