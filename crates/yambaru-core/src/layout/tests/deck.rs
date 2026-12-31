@@ -173,6 +173,69 @@ fn master_resize_does_not_change_an_untouched_deck() {
 }
 
 #[test]
+fn restoring_master_geometry_does_not_reauthorize_an_old_grip() {
+    let mut state = layout(&[A, B, C]);
+    let output = rect(0, 0, 800, 400);
+    state.set_mode(Mode::Deck);
+    state.focus(C);
+    let plan = state.solve(output).unwrap();
+    let press = Point { x: 400, y: 50 };
+    let moved = Point { x: 500, ..press };
+    let grip = state.begin_resize(output, slot(&plan, C), press).unwrap();
+    assert!(!state.edit_master(C, MasterEdit::DecreaseCount, output, |_| true));
+    assert_eq!(
+        state.preview_resize(grip, moved).unwrap().rect.origin.x,
+        500
+    );
+    assert!(state.edit_master(C, MasterEdit::IncreaseCount, output, |_| true));
+    assert!(state.edit_master(C, MasterEdit::DecreaseCount, output, |_| true));
+    assert_eq!(state.solve(output).unwrap(), plan);
+    assert_eq!(state.preview_resize(grip, moved), None);
+    assert!(!state.resize(grip, moved));
+}
+
+#[test]
+fn master_edits_share_the_dragged_divider_but_not_another_layouts_presets() {
+    let mut state = layout(&[A, B, C, D]);
+    state.masters = NonZeroUsize::new(2).unwrap();
+    state.ratio = Ratio::new(3, 5).unwrap();
+    let output = rect(0, 0, 900, 600);
+    state.focus(B);
+    state.pan(50);
+    let strip = state.solve(output).unwrap();
+
+    state.set_mode(Mode::Master);
+    state.swap_groups(C, D);
+    assert!(state.edit_master(B, MasterEdit::DecreaseCount, output, |_| true));
+    assert!(state.edit_master(B, MasterEdit::CycleWidth, output, |_| true));
+    let left = slot(&state.solve(output).unwrap(), A);
+    assert_eq!(left.rect, rect(0, 0, 450, 600));
+    let press = Point { x: 449, y: 20 };
+    let grip = state.begin_resize(output, left, press).unwrap();
+    assert!(state.resize(grip, Point { x: 599, ..press }));
+    // A drag to 600/900 must advance from two thirds to one third.
+    assert!(state.edit_master(A, MasterEdit::CycleWidth, output, |_| true));
+    let master = state.solve(output).unwrap();
+    assert_eq!(slot(&master, A).rect, rect(0, 0, 300, 600));
+    assert_eq!(order(&master), [A, B, D, C]);
+
+    state.toggle_mode(Mode::Deck);
+    let initial = state.solve(output).unwrap();
+    assert_eq!(slot(&initial, B).rect, rect(0, 300, 540, 300));
+    assert!(state.edit_master(A, MasterEdit::IncreaseCount, output, |_| true));
+    assert!(state.edit_master(A, MasterEdit::CycleWidth, output, |_| true));
+    let deck = state.solve(output).unwrap();
+    assert_eq!(slot(&deck, C).rect, rect(0, 400, 450, 200));
+    assert_eq!(slot(&deck, D).clip, Some(rect(450, 0, 450, 600)));
+    state.toggle_mode(Mode::Deck);
+    assert_eq!(state.solve(output).unwrap(), master);
+    state.toggle_mode(Mode::Deck);
+    assert_eq!(state.solve(output).unwrap(), deck);
+    state.set_mode(Mode::Scroll);
+    assert_eq!(state.solve(output).unwrap(), strip);
+}
+
+#[test]
 fn a_temporary_master_recovers_its_tab_unless_another_was_selected() {
     let mut state = layout(&[A, B, C, D]);
     let output = rect(0, 0, 800, 400);

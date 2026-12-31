@@ -4,6 +4,7 @@
 
 mod axis;
 mod column;
+mod master;
 mod plan;
 mod resize;
 mod solve;
@@ -13,6 +14,7 @@ use std::collections::BTreeMap;
 use std::num::{NonZeroU32, NonZeroUsize};
 
 pub use column::ColumnEdit;
+pub use master::MasterEdit;
 pub use plan::{Direction, Layer, Plan, Slot, Tab, Target};
 pub use resize::Resize;
 pub(crate) use resize::ResizePress;
@@ -467,8 +469,16 @@ impl Order {
 }
 
 #[derive(Debug, Default)]
+struct MasterSplit {
+    count: Option<NonZeroUsize>,
+    ratio: Option<Ratio>,
+    revision: u64,
+}
+
+#[derive(Debug, Default)]
 struct Deck {
     order: Order,
+    split: MasterSplit,
     // A master can own the keyboard without changing the displayed tab.
     selected: Option<WindowId>,
     // The selected tab may temporarily serve as a master. Its substitute
@@ -477,7 +487,6 @@ struct Deck {
     // A first map may replace the incumbent only if its next projection
     // contains pixels. Do not turn a failed proposal into saved focus.
     opening: Option<WindowId>,
-    ratio: Option<Ratio>,
 }
 
 #[derive(Debug)]
@@ -487,16 +496,20 @@ pub struct Layout {
     pub gaps: Gaps,
     pub center: Center,
     pub center_lone: bool,
+
+    /// Starting count for both master layouts until independently edited.
     pub masters: NonZeroUsize,
+
     /// Starting ratio for both master layouts until independently resized.
     pub ratio: Ratio,
+
     tiles: BTreeMap<WindowId, Tile>,
     // `strip` is vertical only in Vertical mode. Switching swaps the two
     // orders and their anchors without touching individual placements.
     strip: Strip,
     other_strip: Strip,
     master: Order,
-    master_ratio: Option<Ratio>,
+    master_split: MasterSplit,
     deck: Deck,
     grid: Order,
     split: split::Tree,
@@ -525,7 +538,7 @@ impl Default for Layout {
             strip: Strip::default(),
             other_strip: Strip::default(),
             master: Order::default(),
-            master_ratio: None,
+            master_split: MasterSplit::default(),
             deck: Deck::default(),
             grid: Order::default(),
             split: split::Tree::default(),
@@ -542,6 +555,15 @@ impl Default for Layout {
 impl Layout {
     pub fn mode(&self) -> Mode {
         self.mode
+    }
+
+    pub(crate) fn partition_revision(&self) -> u64 {
+        match self.mode {
+            Mode::Split => self.split.revision,
+            Mode::Master => self.master_split.revision,
+            Mode::Deck => self.deck.split.revision,
+            _ => 0,
+        }
     }
 
     /// Remembered keyboard target, independently of the deck's selected tab.
@@ -711,7 +733,7 @@ impl Layout {
             .iter()
             .copied()
             .filter(|&id| self.tiled(id))
-            .take(self.masters.get())
+            .take(self.deck.split.count.unwrap_or(self.masters).get())
             .any(|id| id == window)
     }
 

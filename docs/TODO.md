@@ -4,7 +4,7 @@ Use the [delivery map](#delivery-map) to find a stage. Each checklist has expand
 
 See [AGENTS.md](../AGENTS.md) for ownership and review, and the README for the [target demo](../README.md#target-demo), [runtime contracts](../README.md#architecture) and [test fixtures](../README.md#test-pipeline).
 
-**Active: master controls for master-stack and deck (S05.3 and S11.1).** Expose adjustable master count and split width on the current workspace. These software extensions run ahead of gate C. The Framework pad and physical HDR checks, the native demo and deferred performance work remain open.
+**Active: synchronized output groups (S11.1).** Offer explicit per-connector groups for workspace switches. Keep ungrouped outputs independent, preserve each workspace’s contents through unplug and replug, and grant input only after the initiating head presents. This work runs ahead of gate C. Gate A still needs Framework pad and physical HDR evidence, B needs the native demo and C needs the deferred performance work.
 
 ## Delivery map
 
@@ -263,6 +263,8 @@ The complete atomic request passed simulated TEST_ONLY and commit checks. Inject
 **S05.1** [Window tags](../README.md#window-tags) and saved subscriptions can now be toggled from desktop shortcuts. The real-client navigation check used two case-sensitive names on one window, removed one match and retained the same visible controller. Removing the last match stopped input to the borrowed placement. Clearing the last saved subscription retired the empty workspace and restored the original home.
 
 **S05.4** The headless checks compare displayed pixels and pointer coordinates after panning, cropping, changing scale or rotating a retained buffer. They also check popup visibility, floating and fullscreen restoration, and that a resize on one output cannot postpone another output's expired frame. In the virtual desktop, the cursor now stays on the visible tile while a new window waits for its first frame. The client receives focus only after its tile is presented.
+
+**S05.3** [Master controls](../README.md#master-count-and-width) adjust the number of master tiles and the divider from a focused tile. Headless clients confirmed both sides of the boundary, including the odd pixel, and restored the prior scroll position. A clipped buffer could not become a blank master or leave an empty stack. Rejected Vulkan flips could not authorize navigation or a second resize. A moving divider blocked resizing a stationary tile, not a floating window. The installed desktop cycled the two client widths while both homes and the keyboard owner stayed fixed.
 
 **S05.3** Super+M maximizes the focused window in the work area. Super+F toggles fullscreen on its controlling display. Leaving fullscreen restores the previous state, including maximized. Windows that open behind it cannot take focus or block the restore shortcut. The private desktop checks match XDG state to its configure serial and check displayed pixels, not just requested sizes.
 
@@ -710,7 +712,9 @@ Keep rendering on the session thread. The misses include software rendering and 
 
 </details>
 
-**S11.1** [Deck](../README.md#deck-layout) is opt-in. The headless desktop checked wrapped navigation and withheld frames behind the selected tab. The chosen tab kept the keyboard when another app arrived late, opened behind fullscreen or needed a resize before it could paint. Reconnecting an output restored keyboard delivery unless a client on the other display took over. The CPU fixture rejected a proposed switch before granting pointer or keyboard input. Under Vulkan, returning from master-stack waited for a successful flip, including after rejection or an unplug during the pending flip. A closing tab preserved the recovered keyboard owner. The installed Waybar guest changed the layout label and confirmed the corresponding panel reservation and terminal resize in both directions. Grouped outputs, tiled scratch space and terminal replacement remain open.
+**S11.1** [Deck](../README.md#deck-layout) is opt-in. The headless desktop checked wrapped navigation and withheld frames behind the selected tab. The chosen tab kept the keyboard when another app arrived late, opened behind fullscreen or needed a resize before it could paint. Reconnecting an output restored keyboard delivery unless a client on the other display took over. The CPU fixture rejected a proposed switch before granting pointer or keyboard input. Under Vulkan, returning from master-stack waited for a successful flip, including after rejection or an unplug during the pending flip. A closing tab preserved the recovered keyboard owner. The installed Waybar guest changed the layout label and confirmed the corresponding panel reservation and terminal resize in both directions.
+
+**S11.1** [Master controls](../README.md#master-count-and-width) also work in Deck. Promoting or demoting a selected tab kept its keyboard focus, even after a click on a retired tab or shared preview during a rejected flip. Hidden tabs received their frames only when visible. The installed guest alternated Deck and master-stack and recovered each divider independently. Grouped outputs, tiled scratch space and terminal replacement remain open.
 
 ## Deferred scope
 

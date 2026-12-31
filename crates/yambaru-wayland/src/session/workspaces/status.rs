@@ -1,7 +1,7 @@
 //! Read-only presentation evidence alongside `Session::workspace_scene` policy.
 
-use yambaru_core::control::{Role, Target};
-use yambaru_core::layout::Mode;
+use yambaru_core::control::{Lifetime, Role, Target};
+use yambaru_core::layout::{Layer, Mode};
 use yambaru_core::navigation::Preview;
 use yambaru_core::{OutputId, WorkspaceId};
 
@@ -45,17 +45,24 @@ impl Workspaces {
     /// Axis-sensitive input must agree with both policy and the last flip.
     pub(in crate::session::workspaces) fn current_mode(&self, output: OutputId) -> Option<Mode> {
         let (workspace, mode, _) = self.view(output)?;
-        if mode == Mode::Split && !self.current_head(output) {
-            return None;
-        }
-        (self.scene.layout(workspace)?.mode() == mode).then_some(mode)
+        let layout = self.scene.layout(workspace)?;
+        let current = match mode {
+            Mode::Split => self.current_head(output),
+            Mode::Master | Mode::Deck => self.displayed[&output]
+                .targets
+                .head
+                .as_ref()?
+                .same_partition(layout),
+            _ => layout.mode() == mode,
+        };
+        current.then_some(mode)
     }
 
-    /// A split revision can arrive on the first animation frame, before
+    /// A divider change can arrive on the first animation frame, before
     /// the tiles reach their final positions. Do not navigate that solve.
     pub(in crate::session::workspaces) fn navigation_mode(&self, output: OutputId) -> Option<Mode> {
         let mode = self.current_mode(output)?;
-        if mode == Mode::Split
+        if matches!(mode, Mode::Split | Mode::Master | Mode::Deck)
             && self.displayed[&output]
                 .targets
                 .tiles
@@ -72,6 +79,15 @@ impl Workspaces {
             return None;
         }
         Some(mode)
+    }
+
+    pub(in crate::session::workspaces) fn presented_tile(
+        &self,
+        target: Target,
+    ) -> Option<(Lifetime, Role, Layer)> {
+        let tiles = &self.displayed.get(&target.output)?.targets.tiles;
+        let (_, _, tile) = tiles.iter().find(|(view, ..)| view.target == target)?;
+        tile.as_ref()?.presented()
     }
 
     pub(in crate::session::workspaces) fn displayed_tab(

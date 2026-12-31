@@ -541,6 +541,19 @@ let
     ];
     action = "cycle-split";
   };
+  increaseMasterCount = {
+    code = 60;
+    action = "increase-master-count";
+    cooldown_ms = 150;
+  };
+  decreaseMasterCount = {
+    code = 61;
+    action = "decrease-master-count";
+  };
+  cycleMasterWidth = {
+    code = 62;
+    action = "cycle-master-width";
+  };
   bCode = extraKey toggleSplit.action { code = 48; };
   bSymbol = extraKey rotateSplit.action { symbol = "b"; };
   windowSwitches = [
@@ -842,6 +855,9 @@ let
     toggleSplit
     rotateSplit
     cycleSplit
+    increaseMasterCount
+    decreaseMasterCount
+    cycleMasterWidth
     stackLeft
     unstack
     toggleTabs
@@ -1624,6 +1640,9 @@ in
                 toggleSplit
                 rotateSplit
                 cycleSplit
+                increaseMasterCount
+                decreaseMasterCount
+                cycleMasterWidth
                 stackLeft
                 unstack
                 toggleTabs
@@ -1786,6 +1805,9 @@ in
           {"code": 48, "modifiers": ["alt"], "action": "toggle-split", "cooldown_ms": 150},
           {"symbol": "b", "modifiers": ["alt", "shift"], "action": "rotate-split"},
           {"code": 48, "modifiers": ["alt", "ctrl"], "action": "cycle-split"},
+          {"code": 60, "action": "increase-master-count", "cooldown_ms": 150},
+          {"code": 61, "action": "decrease-master-count"},
+          {"code": 62, "action": "cycle-master-width"},
           {"code": 26, "modifiers": ["super", "ctrl"], "action": "stack-left", "cooldown_ms": 150},
           {"symbol": "bracketright", "modifiers": ["super", "ctrl"], "action": "unstack", "trigger": "press"},
           {"symbol": "Tab", "modifiers": ["super", "ctrl"], "action": "toggle-tabs", "cooldown_ms": 150},
@@ -1982,6 +2004,25 @@ in
             ]
           }"),
           ("${remapped}", "${file { keyboard.extra_bindings = pressActions; }}"),
+          ("${
+            file {
+              keyboard.extra_bindings = [
+                increaseMasterCount
+                decreaseMasterCount
+                cycleMasterWidth
+              ];
+            }
+          }", "${
+            file {
+              keyboard.bindings = [ increaseMasterCount ];
+              keyboard.extra_bindings = [
+                {
+                  symbol = "F2";
+                  action = "cycle-master-width";
+                }
+              ];
+            }
+          }"),
           ("${file { keyboard.bindings = superG; }}", "${file { keyboard.extra_bindings = superG; }}"),
           ("${file { keyboard.extra_bindings = [ simulated ]; }}", "${
             file { keyboard.extra_bindings = [ shiftedF ]; }

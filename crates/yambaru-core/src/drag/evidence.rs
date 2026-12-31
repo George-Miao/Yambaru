@@ -4,7 +4,7 @@ use std::time::Duration;
 use super::Pan;
 use crate::control::{Content, Lifetime, Role, Target, View};
 use crate::geometry::{Point, Rect};
-use crate::layout::{Mode, Slot, Tab};
+use crate::layout::{Layer, Layout, Mode, Slot, Tab};
 use crate::presented::{Fit, Frame};
 use crate::scene::{Output, Scene};
 use crate::{Desktop, OutputId, WorkspaceId};
@@ -27,7 +27,7 @@ fn tag(desktop: &Desktop, workspace: WorkspaceId, indicated: Option<&str>) -> Op
 pub(super) struct Space {
     pub id: WorkspaceId,
     pub mode: Mode,
-    split_revision: u64,
+    partition_revision: u64,
     pub empty: bool,
     joined: u64,
 }
@@ -42,7 +42,7 @@ impl Space {
         Some(Self {
             id,
             mode: layout.mode(),
-            split_revision: layout.split_revision(),
+            partition_revision: layout.partition_revision(),
             empty: desktop.members(id).next().is_none(),
             joined: desktop.last_join(id),
         })
@@ -77,7 +77,14 @@ impl Head {
         })
     }
 
-    /// A live workspace may have a different recursive split even though
+    /// A provisional client can join without changing a single visible
+    /// cell. Navigation needs the same divider, not an identical member list.
+    pub fn same_partition(&self, layout: &Layout) -> bool {
+        self.active.mode == layout.mode()
+            && self.active.partition_revision == layout.partition_revision()
+    }
+
+    /// A live workspace may have a different partition even though
     /// its workspace ID, membership, output and layout name still match.
     pub fn current(&self, scene: &Scene) -> bool {
         self.active.current(scene, self.output)
@@ -201,6 +208,15 @@ impl Tile {
             source,
         };
         (view.content == Content::Mapped && tile.current(scene)).then_some(tile)
+    }
+
+    /// Evidence about the source as painted. A historical role cannot
+    /// authorize a new client input event or substitute for a live grab.
+    pub fn presented(&self) -> Option<(Lifetime, Role, Layer)> {
+        match self.source {
+            Source::Presented(owner, role) => Some((owner, role, self.slot.layer)),
+            Source::Passive(..) => None,
+        }
     }
 
     pub(super) fn owner(self) -> bool {

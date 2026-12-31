@@ -6,7 +6,7 @@ Changes are grouped by [delivery stage](docs/TODO.md) and use the same item IDs 
 
 ### Unreleased
 
-- **S11.1** Bind [`toggle-deck`](README.md#deck-layout) to keep a master visible while you cycle the right stack with Super+Up and Super+Down. Return with the same binding or Super+Space. The existing desktop stream and Waybar label follow the displayed layout.
+- **S11.1** Bind [`toggle-deck`](README.md#deck-layout) to keep a master visible while you cycle the right stack with Super+Up and Super+Down. Return with the same binding or Super+Space. [Master controls](README.md#master-count-and-width) keep the focused app selected as it moves between columns. Deck remembers its count and width separately from master-stack. The existing desktop stream and Waybar label follow the displayed layout.
 
 ## [S10](docs/TODO.md#s10) - Performance and gaming
 
@@ -127,7 +127,7 @@ Changes are grouped by [delivery stage](docs/TODO.md) and use the same item IDs 
   Super+Page Up and Super+Page Down switch workspaces. If closing the focused window removes its workspace, the next eligible window gets keyboard focus only after it appears on screen. Matching tags share a window across workspaces without duplicating it or moving its home. `cargo xtask workspaces` exercises the same policy without taking a native seat.
   Applications can finish processing a recent display announcement after unplug, even while the session is locked. Reconnecting the display creates a new output.
 - **S05.2** Only one placement controls client size and scale. Click a preview to take control without sending the click to the application. Transfers wait for an active grab to finish.
-- **S05.3** Super+Space switches between scrolling columns and master-stack. Each layout remembers its own ordering and sizes. Floating, maximizing and fullscreen preserve the layout to restore on return.
+- **S05.3** Super+Space switches between scrolling columns and master-stack. Bind [`increase-master-count`, `decrease-master-count` and `cycle-master-width`](README.md#master-count-and-width) to move the divider or change how many tiles sit on the left. Each layout remembers its own ordering and sizes. Floating, maximizing and fullscreen preserve the layout to restore on return.
   Press Super+M to maximize or restore and Super+F for fullscreen. Leaving fullscreen restores a previously maximized window. New windows opening behind it cannot block these shortcuts or claim focus on restore.
   Super+Shift+Space floats a window and returns it to its tile. Floating it again restores its last position and size on that workspace.
 - **S05.4** The last committed image stays fitted while the client resizes. Pointer coordinates follow the displayed image, including after a scale or rotation change without a new buffer. Popups stay with the controlling placement. On a virtual desktop, a pending window no longer shifts pointer input away from the visible tiles before the layout is displayed.

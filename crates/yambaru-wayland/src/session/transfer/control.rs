@@ -71,7 +71,7 @@ impl State {
             }
             control.consume(code);
             self.trigger = None;
-            if self.pointer_inside {
+            if self.pointer_inside && !self.withdrawn_tile_hit() {
                 self.focus(None);
             }
             return true;

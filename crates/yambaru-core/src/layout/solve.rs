@@ -6,8 +6,8 @@ use std::ops::Range;
 use super::resize::{Divider, Edit};
 use super::split::Cut;
 use super::{
-    Center, Expansion, Insets, Layer, Layout, Limits, Mapping, Mode, Order, Plan, Preset, Ratio,
-    Slot, Tab, Width,
+    Center, Expansion, Insets, Layer, Layout, Limits, Mapping, MasterSplit, Mode, Order, Plan,
+    Preset, Ratio, Slot, Tab, Width,
 };
 use crate::WindowId;
 use crate::geometry::{Point, Rect, Size};
@@ -203,6 +203,7 @@ impl Grid {
         &mut self,
         layout: &Layout,
         order: &Order,
+        settings: &MasterSplit,
         width: u32,
         tiled: impl Fn(WindowId) -> Option<Limits>,
         edit: Edit,
@@ -211,7 +212,10 @@ impl Grid {
         if rows.is_empty() {
             return None;
         }
-        let split = layout.masters.get();
+        let split = match edit {
+            Edit::Masters { count, .. } => count,
+            _ => settings.count.unwrap_or(layout.masters).get(),
+        };
         if split >= rows.end {
             self.bands.push(Band {
                 rows,
@@ -224,9 +228,8 @@ impl Grid {
         let (left, right) = self.rows.split_at(split);
         let deck = layout.mode == Mode::Deck;
         let ratio = match edit {
-            Edit::Split(ratio) => ratio,
-            _ if deck => layout.deck.ratio.unwrap_or(layout.ratio),
-            _ => layout.master_ratio.unwrap_or(layout.ratio),
+            Edit::Split(ratio) | Edit::Masters { ratio, .. } => ratio,
+            _ => settings.ratio.unwrap_or(layout.ratio),
         };
         let Partition {
             before: a,
@@ -263,7 +266,11 @@ impl Grid {
                     .unwrap_or(right[0].id)
             }),
         });
-        (space >= 2).then_some(Divider { left: a, space })
+        (space >= 2).then_some(Divider {
+            left: a,
+            space,
+            revision: settings.revision,
+        })
     }
 
     fn balanced(
@@ -592,13 +599,12 @@ impl Layout {
                 self.strip.focus
             }
             Mode::Master | Mode::Deck => {
-                let order = if self.mode == Mode::Deck {
-                    &self.deck.order
-                } else {
-                    &self.master
-                };
-                projection.divider = grid.master(self, order, width, tiled, edit);
-                order.focus
+                let (order, settings) = self.master_layout();
+                projection.divider = grid.master(self, order, settings, width, tiled, edit);
+                match edit {
+                    Edit::Masters { window, .. } => Some(window),
+                    _ => order.focus,
+                }
             }
             Mode::Grid => {
                 grid.balanced(self, view, tiled);
@@ -638,14 +644,13 @@ impl Layout {
                     size: Size::new(band.width, view.size.height()).unwrap(),
                 };
                 let members = rows.iter().map(|r| (r.id, r.limits));
-                let active = plan.stack(
-                    members,
-                    Some(selected),
-                    self.deck.opening,
-                    column,
-                    view,
-                    &mut mapping,
-                );
+                // A demoted keyboard owner becomes the selected tab.
+                let request = match edit {
+                    Edit::Masters { window, .. } => Some(window),
+                    _ => self.deck.opening,
+                };
+                let active =
+                    plan.stack(members, Some(selected), request, column, view, &mut mapping);
                 if self.mode == Mode::Deck {
                     projection.deck = active;
                 }

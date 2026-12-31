@@ -9,6 +9,7 @@ use crate::geometry::{Point, Rect, Size};
 pub(super) struct Divider {
     pub left: u32,
     pub space: u32,
+    pub revision: u64,
 }
 
 /// An overlay on one solver input, never a copy of the workspace.
@@ -21,6 +22,11 @@ pub(super) enum Edit {
         x: i64,
     },
     Split(Ratio),
+    Masters {
+        window: WindowId,
+        count: usize,
+        ratio: Ratio,
+    },
     Grip {
         window: WindowId,
         press: Point,
@@ -351,7 +357,9 @@ impl Layout {
     }
 
     fn resized(&self, drag: Resize, point: Point) -> Option<(Slot, Edit)> {
-        if self.mode != drag.mode {
+        if self.mode != drag.mode
+            || matches!(drag.grip, Grip::Master(d) if d.revision != self.partition_revision())
+        {
             return None;
         }
         let mut edit = drag.edit(point)?;
@@ -409,15 +417,14 @@ impl Layout {
                 self.strip.pan = Some(0);
                 self.strip.pinned = true;
             }
-            Edit::Split(ratio) if self.mode == Mode::Deck => self.deck.ratio = Some(ratio),
-            Edit::Split(ratio) => self.master_ratio = Some(ratio),
+            Edit::Split(ratio) => self.change_master_split().ratio = Some(ratio),
             Edit::Float { window, offset } if self.summoned(window) => {
                 self.scratchpad = Some((window, offset));
             }
             Edit::Float { window, offset } => {
                 self.placement_mut(window).unwrap().floating = Some(offset)
             }
-            Edit::Current | Edit::Grip { .. } => return false,
+            Edit::Current | Edit::Grip { .. } | Edit::Masters { .. } => return false,
         }
         true
     }

@@ -5,7 +5,7 @@ use smithay::backend::input::AxisSource;
 use smithay::input::pointer::AxisFrame;
 use yambaru_core::control::{Lifetime, Role, Target};
 use yambaru_core::drag::Kind as Drag;
-use yambaru_core::layout::{ColumnEdit, Direction, Expansion, Mode, SplitEdit};
+use yambaru_core::layout::{ColumnEdit, Direction, Expansion, Layer, MasterEdit, Mode, SplitEdit};
 use yambaru_core::navigation::{Action, Axis, Kind, Preview};
 use yambaru_core::scene::ScratchChange;
 use yambaru_core::{OutputId, Placement, WorkspaceId};
@@ -721,6 +721,31 @@ impl State {
         }
     }
 
+    fn edit_master(&mut self, edit: MasterEdit) {
+        let Some(from) = self.shortcut_source() else {
+            return;
+        };
+        let lab = self.workspaces.as_deref_mut().unwrap();
+        let output = from.target().output;
+        if !matches!(lab.navigation_mode(output), Some(Mode::Master | Mode::Deck))
+            || lab.presented_tile(from.target()) != Some((from, Role::Owner, Layer::Tile))
+        {
+            return;
+        }
+        let (_, head) = lab
+            .heads
+            .values()
+            .find(|(id, _)| *id == output)
+            .expect("presented head");
+        // A covered Deck tab is still a live member of the stack. Its
+        // absence from the painted tile list must not alter the count.
+        if lab.scene.edit_master(from, edit, head.area, |id| {
+            lab.clients[&lab.members[&id]].mapped_root()
+        }) {
+            self.navigation_changed();
+        }
+    }
+
     fn edit_split(&mut self, edit: SplitEdit) {
         let Some(from) = self.shortcut_source() else {
             return;
@@ -1037,6 +1062,9 @@ impl State {
             Shortcut::ToggleFit => self.edit_column(ColumnEdit::ToggleFit),
             Shortcut::CycleHeight => self.edit_column(ColumnEdit::CycleHeight),
             Shortcut::ResetHeight => self.edit_column(ColumnEdit::ResetHeight),
+            Shortcut::IncreaseMasterCount => self.edit_master(MasterEdit::IncreaseCount),
+            Shortcut::DecreaseMasterCount => self.edit_master(MasterEdit::DecreaseCount),
+            Shortcut::CycleMasterWidth => self.edit_master(MasterEdit::CycleWidth),
             Shortcut::RotateSplit => self.edit_split(SplitEdit::Rotate),
             Shortcut::CycleSplit => self.edit_split(SplitEdit::CycleRatio),
             Shortcut::ToggleMaximized => self.toggle_expansion(Expansion::Maximized),

@@ -4,8 +4,9 @@
 use std::time::Instant;
 
 use yambaru_core::OutputId;
-use yambaru_core::control::{Grab, GrabId};
+use yambaru_core::control::{Grab, GrabId, Role};
 use yambaru_core::drag::{Action, Drag, Kind, Preview, ResizeEdge, Sample};
+use yambaru_core::layout::Layer;
 use yambaru_core::scene::Scene;
 
 use super::State;
@@ -179,6 +180,30 @@ impl State {
         self.with_drag_sample(at, location.x, location.y, f)?
     }
 
+    // A withdrawn tile can still be visible during a failed or pending
+    // flip. Match the old hit without ever restoring its input authority.
+    pub(in crate::session) fn withdrawn_tile_hit(&self) -> bool {
+        let Some(output) = self.pointer_output() else {
+            return false;
+        };
+        let lab = self.workspaces.as_ref().unwrap();
+        let point = self.pointer.current_location();
+        self.layers.iter().any(|layer| {
+            let Some(p) = layer.projection else {
+                return false;
+            };
+            if p.target.output != output || layer.current(self) {
+                return false;
+            }
+            // A preview is a compositor hit, independent of the owner's
+            // input region. Popup overhangs belong only to the owner.
+            match lab.presented_tile(p.target) {
+                Some((_, Role::Preview, _)) => !p.popup && layer.body(point).is_some(),
+                _ => layer.contains(point),
+            }
+        })
+    }
+
     // Do not consult current modifiers for the matching release. All other
     // presses during the transaction drain independently through Control.
     pub(in crate::session) fn drag_press(&mut self, press: &ButtonPress) -> bool {
@@ -209,7 +234,19 @@ impl State {
                 && let Some(output) = self.pointer_output()
             {
                 let target = self.workspace_target_at(location);
+                // A capped tile can be stationary while its divider is
+                // still moving. A float's grip is independent of it.
+                let lab = self.workspaces.as_ref().unwrap();
+                let moving_divider = kind == Kind::Resize
+                    && matches!(
+                        target.and_then(|t| lab.presented_tile(t)),
+                        Some((.., Layer::Tile))
+                    )
+                    && lab.navigation_mode(output).is_none();
                 let started = self.sample_drag(Instant::now(), |scene, interaction, sample| {
+                    if moving_divider {
+                        return None;
+                    }
                     let id = if kind == Kind::Pan {
                         scene.begin_pan(output)?
                     } else {

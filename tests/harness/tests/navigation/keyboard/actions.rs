@@ -20,6 +20,7 @@ mod expansion;
 mod floating;
 mod grid;
 mod grouping;
+mod master;
 mod minimize;
 mod monocle;
 mod pin;

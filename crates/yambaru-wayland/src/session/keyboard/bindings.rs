@@ -61,6 +61,9 @@ impl Action {
                 | Self::MoveWorkspaceDown
                 | Self::RotateSplit
                 | Self::CycleSplit
+                | Self::IncreaseMasterCount
+                | Self::DecreaseMasterCount
+                | Self::CycleMasterWidth
                 | Self::StackLeft
                 | Self::Unstack
                 | Self::ToggleTabs

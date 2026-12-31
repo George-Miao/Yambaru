@@ -195,6 +195,19 @@ fn extra_bindings_extend_only_the_selected_desktop_shortcuts() {
         action = "cycle-split"
 
         [[keyboard.extra_bindings]]
+        code = 60
+        action = "increase-master-count"
+        cooldown_ms = 150
+
+        [[keyboard.extra_bindings]]
+        code = 61
+        action = "decrease-master-count"
+
+        [[keyboard.extra_bindings]]
+        code = 62
+        action = "cycle-master-width"
+
+        [[keyboard.extra_bindings]]
         code = 26
         modifiers = ["super", "ctrl"]
         action = "stack-left"
@@ -298,6 +311,9 @@ fn extra_bindings_extend_only_the_selected_desktop_shortcuts() {
             Action::CycleSplit,
             0,
         ),
+        press(Key::Code(60), plain, Action::IncreaseMasterCount, 150),
+        press(Key::Code(61), plain, Action::DecreaseMasterCount, 0),
+        press(Key::Code(62), plain, Action::CycleMasterWidth, 0),
         press(Key::Code(26), ctrl, Action::StackLeft, 150),
         press(Key::Code(27), ctrl, Action::Unstack, 0),
         press(symbol("Tab"), ctrl, Action::ToggleTabs, 125),
@@ -667,6 +683,9 @@ fn native_rejects_desktop_commands_but_keeps_layout_switching() {
         "'toggle-split'",
         "'rotate-split'",
         "'cycle-split'",
+        "'increase-master-count'",
+        "'decrease-master-count'",
+        "'cycle-master-width'",
         "'stack-left'",
         "'unstack'",
         "'toggle-tabs'",
@@ -773,6 +792,9 @@ fn desktop_press_actions_reject_release_and_repeat() {
         "toggle-split",
         "rotate-split",
         "cycle-split",
+        "increase-master-count",
+        "decrease-master-count",
+        "cycle-master-width",
         "stack-left",
         "unstack",
         "toggle-tabs",

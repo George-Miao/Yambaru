@@ -54,6 +54,7 @@ exact command and tty, then `kill -TERM PID` with its numeric process ID.
 - **Alt + Tab** [switches recent windows](#switch-recent-windows). Add
   **Shift** to reverse direction or press **Escape** to stay put.
 - **Super + Space** switches between scrolling columns and master-stack.
+  You can bind [master count and width](#master-count-and-width) controls.
   **Super + arrow** focuses a neighbor. **Super + O** opens the overview.
   Press a card's number to jump to that workspace, or use **Up / Down**
   and **Enter**. See [workspace controls](#workspace-lab-controls) for
@@ -184,6 +185,40 @@ to return to your previous layout.
 at least two mapped members reports its active position in the existing
 `tab` field. Hidden tabs receive neither input nor frame callbacks on
 that workspace. No new indicator is drawn.
+
+### Master count and width
+
+Focus a tiled window in master-stack or [Deck](#deck-layout). Each layout
+remembers its own settings on each workspace. These actions have no
+default keys. Bind them under `keyboard.extra_bindings`, for example:
+
+```toml
+[[keyboard.extra_bindings]]
+code = 13
+modifiers = ["super", "alt"]
+action = "increase-master-count"
+
+[[keyboard.extra_bindings]]
+code = 12
+modifiers = ["super", "alt"]
+action = "decrease-master-count"
+
+[[keyboard.extra_bindings]]
+code = 21
+modifiers = ["super"]
+action = "cycle-master-width"
+```
+
+In this example, **Super + Alt + =** moves the first stack tile into
+the master column. **Super + Alt + -** moves the last master back.
+The focused app keeps the keyboard. The controls leave at least one
+master and will not promote the last stack tile. They ignore a change
+that would hide the focused app or leave either side blank.
+
+**Super + Y** cycles the master column through two thirds, one third
+and half the available width, subject to app size limits. After a custom
+divider drag, the next preset is half unless the drag landed on a preset.
+Returning to scrolling columns restores the prior widths and position.
 
 ### Shortcut help
 
@@ -372,7 +407,8 @@ With [Home Manager](#optional-wayland-login), set
 of the same entries. Only the desktop accepts `extra_bindings`, even an
 empty list. The move actions, `stack-left`, `unstack`, `toggle-tabs`, `cycle-width`,
 `toggle-fit`, `cycle-height`, `reset-height`, `toggle-vertical`, `toggle-grid`,
-`toggle-deck`, `toggle-split`, `rotate-split`, `cycle-split`, `toggle-monocle`,
+`toggle-deck`, `increase-master-count`, `decrease-master-count`, `cycle-master-width`,
+`toggle-split`, `rotate-split`, `cycle-split`, `toggle-monocle`,
 `toggle-floating`, `toggle-always-on-top`, `toggle-sticky`, `toggle-maximized`, `toggle-fullscreen`,
 `toggle-simulated-fullscreen`, `minimize`, `restore-minimized`, `stash`,
 `toggle-scratchpad` and `cycle-scratchpad` are also desktop-only.

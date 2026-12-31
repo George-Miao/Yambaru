@@ -12,6 +12,8 @@ use yambaru_core::{OutputId, Placement, SavedOutput, Subscription, WindowId, Wor
 mod columns;
 #[path = "focus/deck.rs"]
 mod deck;
+#[path = "focus/master.rs"]
+mod master;
 #[path = "focus/recent.rs"]
 mod recent;
 #[path = "focus/split.rs"]

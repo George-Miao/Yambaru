@@ -49,7 +49,7 @@ pub(super) struct Tree {
     nodes: Vec<Node>,
     pub(super) focus: Option<WindowId>,
     // A divider grab belongs to a particular fork, not just its coordinates.
-    revision: u64,
+    pub(super) revision: u64,
 }
 
 impl Tree {
@@ -196,14 +196,6 @@ impl Tree {
 }
 
 impl Layout {
-    pub(crate) fn split_revision(&self) -> u64 {
-        if self.mode == Mode::Split {
-            self.split.revision
-        } else {
-            0
-        }
-    }
-
     pub(crate) fn edit_split(
         &mut self,
         window: WindowId,

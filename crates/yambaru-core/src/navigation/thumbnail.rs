@@ -13,7 +13,7 @@ pub struct Thumbnail {
     joined: u64,
     last_join: u64,
     mode: layout::Mode,
-    split_revision: u64,
+    partition_revision: u64,
 }
 
 impl Thumbnail {
@@ -46,7 +46,7 @@ impl Thumbnail {
             joined: desktop.joined(placement)?,
             last_join: desktop.last_join(placement.workspace),
             mode: layout.mode(),
-            split_revision: layout.split_revision(),
+            partition_revision: layout.partition_revision(),
         })
     }
 
@@ -105,7 +105,7 @@ impl Navigation {
         }
         // The active workspace has control views. Inactive cards have no
         // equivalent: losing a third tile can change both survivors' slots
-        // without changing their join IDs, mode or split revision.
+        // without changing their join IDs, mode or partition revision.
         if scene.desktop().active(*output) != Some(source.workspace) {
             let Ok(Some(views)) = scene.preview(*output, source.workspace, head, None, client)
             else {

@@ -683,6 +683,34 @@ def column_roundtrip(pair, keyboard, mouse, head, epoch, owner):
     step((e.KEY_V,), wide, height - tall, tall)
     print("desktop: vertical bands changed focus, grouped and resized, then restored the horizontal split and homes")
 
+    # Start from an asymmetric stack so entering master-stack resizes both
+    # clients. Every following command must deliver both physical widths.
+    reload_profile(f'''
+[[keyboard.extra_bindings]]
+code = {e.KEY_Y}
+modifiers = ["super"]
+action = "cycle-master-width"
+
+[[keyboard.extra_bindings]]
+code = {e.KEY_D}
+modifiers = ["super"]
+action = "toggle-deck"
+''')
+    for code, layout, share in (
+        (e.KEY_SPACE, "master-stack", half),
+        (e.KEY_Y, "master-stack", wide),
+        (e.KEY_D, "deck", half),
+        (e.KEY_Y, "deck", wide),
+        (e.KEY_Y, "deck", width // 3),
+        (e.KEY_D, "master-stack", wide),
+        (e.KEY_Y, "master-stack", width // 3),
+        (e.KEY_Y, "master-stack", half),
+    ):
+        step((code,), share, height, height, width_b=width - share, layout=layout)
+    step((e.KEY_SPACE,), wide, height - tall, tall)
+    reload_profile("")
+    print(f"desktop: master-stack and deck kept independent widths {half}/{wide}/{width // 3}")
+
     # A hidden row has no frame. Restore the asymmetric height request.
     step((e.KEY_TAB,), wide, None, height)
     step((e.KEY_UP,), wide, height, None, focused="A")

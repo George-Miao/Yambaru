@@ -792,6 +792,281 @@ fn rejected_split_toggles_keep_the_presented_layout_and_selected_tab() {
 
 #[test]
 #[ignore = "requires isolated Lavapipe"]
+fn master_width_ignores_a_float_until_retiling_presents() {
+    use crate::keyboard::Action;
+
+    render_desktop(async |session| {
+        let [first, _middle] = columns(session).await;
+        let mut last = Tile::map(session, 220).await;
+        plain_tiles(session);
+        layout_shortcut(session, 57, 10);
+        settle(session).await;
+        session.state.shortcut(Action::ToggleFloating, None);
+        settle(session).await;
+        last.focus(session, true);
+        session.state.shortcut(Action::ToggleFloating, None);
+        session.state.shortcut(Action::CycleMasterWidth, None);
+        settle(session).await;
+        let boundary = |s: &Session, x| s.state.workspace_target_at((x, 240.).into());
+        assert_ne!(boundary(session, 380.), Some(first.owner));
+        session.state.shortcut(Action::CycleMasterWidth, None);
+        settle(session).await;
+        assert_eq!(boundary(session, 380.), Some(first.owner));
+        last.focus(session, true);
+    });
+}
+
+#[test]
+#[ignore = "requires isolated Lavapipe"]
+fn rejected_master_demotion_does_not_turn_the_old_tab_into_a_background_click() {
+    use wayland_client::protocol::wl_keyboard::KeyState::{Pressed, Released};
+    use yambaru_core::control::Transfer;
+
+    use crate::keyboard::Action;
+
+    for preview in [false, true] {
+        run(
+            if preview { 2 } else { 1 },
+            State::enable_desktop,
+            async |session| {
+                let [_first, mut owner] = columns(session).await;
+                session.state.shortcut(Action::ToggleDeck, None);
+                settle(session).await;
+                let mut last = Tile::map(session, 220).await;
+                layout_shortcut(session, 108, 10);
+                settle(session).await;
+                session.state.shortcut(Action::IncreaseMasterCount, None);
+                settle(session).await;
+                if preview {
+                    // A preview still takes compositor clicks over a hole in
+                    // the app's input region. Its owner is on a different
+                    // output.
+                    let mut client = Client::default();
+                    let mut queue = last.conn.new_event_queue();
+                    let qh = queue.handle();
+                    last.conn.display().get_registry(&qh, ());
+                    sync(session, &last.conn, &mut queue, &mut client);
+                    let empty = client.compositor.as_ref().unwrap().create_region(&qh, ());
+                    last.root.set_input_region(Some(&empty));
+                    last.root.commit();
+                    sync(session, &last.conn, &mut queue, &mut client);
+                    let output = session.workspace_output(1).unwrap();
+                    let workspace = session
+                        .workspace_scene()
+                        .unwrap()
+                        .desktop()
+                        .active(output)
+                        .unwrap();
+                    let window = last.owner.placement.window;
+                    session
+                        .workspace_subscribe(workspace, "shared", Subscription::Saved)
+                        .unwrap();
+                    session.workspace_share(window, "shared").unwrap();
+                    settle(session).await;
+                    let other = Owner {
+                        output,
+                        placement: yambaru_core::Placement { window, workspace },
+                    };
+                    assert_eq!(session.workspace_focus(other).unwrap(), Transfer::Applied);
+                    settle(session).await;
+                    assert_eq!(
+                        session.workspace_focus(owner.owner).unwrap(),
+                        Transfer::Applied
+                    );
+                    settle(session).await;
+                    assert_eq!(session.displayed_role(last.owner), Some(Role::Preview));
+                }
+                owner.focus(session, true);
+                let edges = owner.app.focus_edges;
+                let mut pointer = last.pointer();
+                session.input(TestInput::Motion(480., 240., 20));
+                settle(session).await;
+                let at = (480., 240.).into();
+                assert_eq!(session.state.workspace_target_at(at), Some(last.owner));
+                session.state.shortcut(Action::DecreaseMasterCount, None);
+                let rejected = wait(session, 0).await;
+                assert!(session.fail(rejected));
+                let retry = wait(session, 0).await;
+                owner.app.keys.clear();
+                session.input(TestInput::Button(0x110, true, 21));
+                session.input(TestInput::Button(0x110, false, 22));
+                session.input(TestInput::Key(30, true, 23));
+                session.input(TestInput::Key(30, false, 24));
+                owner.focus(session, true);
+                last.focus(session, false);
+                assert_eq!(owner.app.keys, [(30, Pressed), (30, Released)]);
+                let mut buttons = Buttons::default();
+                pointer.dispatch_pending(&mut buttons).unwrap();
+                assert!(buttons.0.is_empty());
+                assert!(session.flip(retry, session.state.started.elapsed(), retry.frame));
+                settle(session).await;
+                assert_eq!(session.state.workspace_target_at(at), Some(owner.owner));
+                owner.focus(session, true);
+                assert_eq!(owner.app.focus_edges, edges);
+            },
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires isolated Lavapipe"]
+fn split_rotation_does_not_block_an_independent_floating_resize() {
+    use yambaru_core::geometry::{Point, Rect, Size};
+
+    use crate::keyboard::Action;
+
+    render_desktop(async |session| {
+        let [_first, second] = columns(session).await;
+        layout_shortcut(session, 48, 10);
+        settle(session).await;
+        let float = Tile::map(session, 220).await;
+        session
+            .workspace_float(
+                float.owner.placement,
+                Some(Rect {
+                    origin: Point { x: 240, y: 160 },
+                    size: Size::new(160, 160).unwrap(),
+                }),
+            )
+            .unwrap();
+        settle(session).await;
+        session.workspace_focus(second.owner).unwrap();
+        settle(session).await;
+        session
+            .set_workspace_scene(SceneProfile {
+                timing: Timing::new(0, 200, 200, 0, 0).unwrap(),
+                style: Style::default(),
+            })
+            .unwrap();
+        session.input(TestInput::Motion(391., 240., 20));
+        settle(session).await;
+        session.state.shortcut(Action::RotateSplit, None);
+        let moving = wait(session, 0).await;
+        assert!(session.flip(moving, session.state.started.elapsed(), moving.frame));
+        assert_eq!(session.workspace_scene_active(0), Some(true));
+        assert_eq!(
+            session.state.workspace_target_at((391., 240.).into()),
+            Some(float.owner)
+        );
+        session.input(TestInput::Key(125, true, 21));
+        session.input(TestInput::Button(0x111, true, 22));
+        assert!(session.state.drag_active());
+        session.input(TestInput::Motion(430., 240., 23));
+        session.input(TestInput::Button(0x111, false, 24));
+        session.input(TestInput::Key(125, false, 25));
+        settle(session).await;
+        session.workspace_time(Duration::from_millis(220)).unwrap();
+        settle(session).await;
+        assert_eq!(
+            session.state.workspace_target_at((410., 240.).into()),
+            Some(float.owner)
+        );
+    });
+}
+
+#[test]
+#[ignore = "requires isolated Lavapipe"]
+fn master_resize_waits_for_the_divider_even_if_the_clicked_tile_never_moves() {
+    use crate::keyboard::Action;
+
+    render_desktop(async |session| {
+        let [first, _middle] = columns(session).await;
+        let _last = Tile::map(session, 220).await;
+        first.app.toplevel.as_ref().unwrap().set_max_size(300, 100);
+        first.root.commit();
+        first.conn.flush().unwrap();
+        layout_shortcut(session, 57, 10);
+        settle(session).await;
+        session
+            .set_workspace_scene(SceneProfile {
+                timing: Timing::new(0, 200, 200, 0, 0).unwrap(),
+                style: Style {
+                    inactive_dim: 0,
+                    ..Style::default()
+                },
+            })
+            .unwrap();
+        session.input(TestInput::Motion(150., 50., 20));
+        settle(session).await;
+        session.state.shortcut(Action::IncreaseMasterCount, None);
+        let moving = wait(session, 0).await;
+        assert!(session.flip(moving, session.state.started.elapsed(), moving.frame));
+        assert_eq!(session.workspace_scene_active(0), Some(true));
+        let resize = |s: &mut Session, time, allowed| {
+            assert_eq!(
+                s.state.workspace_target_at((150., 50.).into()),
+                Some(first.owner)
+            );
+            s.input(TestInput::Key(125, true, time));
+            s.input(TestInput::Button(0x111, true, time + 1));
+            assert_eq!(s.state.drag_active(), allowed);
+            s.input(TestInput::Button(0x111, false, time + 2));
+            s.input(TestInput::Key(125, false, time + 3));
+        };
+        resize(session, 30, false);
+        settle(session).await;
+        session.workspace_time(Duration::from_millis(200)).unwrap();
+        settle(session).await;
+        resize(session, 40, true);
+        settle(session).await;
+    });
+}
+
+#[test]
+#[ignore = "requires isolated Lavapipe"]
+fn rejected_master_edits_cannot_navigate_or_resize_the_unseen_partition() {
+    use crate::keyboard::Action;
+
+    render_desktop(async |session| {
+        let [mut first, mut second] = columns(session).await;
+        let mut last = Tile::map(session, 220).await;
+        plain_tiles(session);
+        layout_shortcut(session, 57, 10);
+        settle(session).await;
+        let owner = last.owner;
+        let hits = |s: &Session| {
+            [(160., 360.), (480., 120.)].map(|at| s.state.workspace_target_at(at.into()))
+        };
+        let before = [Some(first.owner), Some(second.owner)];
+        assert_eq!(hits(session), before);
+        last.focus(session, true);
+        let edges = last.app.focus_edges;
+
+        session.state.shortcut(Action::IncreaseMasterCount, None);
+        // Even commands from one input batch cannot edit the proposed
+        // divider again before a successful replacement.
+        session.state.shortcut(Action::CycleMasterWidth, None);
+        let proposed = |s: &Session| {
+            gray(s, 160, 360, 185);
+            gray(s, 321, 240, 220);
+            assert_eq!(hits(s), before);
+            assert_eq!(s.workspace_keyboard(), Some((owner.output, Some(owner))));
+        };
+        let rejected = wait(session, 0).await;
+        proposed(session);
+        layout_shortcut(session, 105, 20);
+        assert!(session.fail(rejected));
+        last.focus(session, true);
+        session.state.shortcut(Action::DecreaseMasterCount, None);
+        let retry = wait(session, 0).await;
+        proposed(session);
+        assert!(session.flip(retry, session.state.started.elapsed(), retry.frame));
+        settle(session).await;
+        assert_eq!(hits(session), [Some(second.owner), Some(owner)]);
+        last.focus(session, true);
+        assert_eq!(last.app.focus_edges, edges);
+        session.input(TestInput::Motion(160., 360., 30));
+        session.input(TestInput::Button(0x110, true, 31));
+        session.input(TestInput::Button(0x110, false, 32));
+        settle(session).await;
+        last.focus(session, false);
+        first.focus(session, false);
+        second.focus(session, true);
+    });
+}
+
+#[test]
+#[ignore = "requires isolated Lavapipe"]
 fn rejected_split_edits_keep_arrows_and_clicks_on_the_presented_fork() {
     use wl_pointer::ButtonState::{Pressed, Released};
 

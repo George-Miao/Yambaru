@@ -5,7 +5,7 @@ use super::{Client, Output, Scene};
 use crate::control::{Control, Lifetime, Role, Target};
 use crate::geometry::{Point, Rect, Size};
 use crate::layout::{
-    ColumnEdit, CoordinateOverflow, Direction, Layer, Layout, Mapping, Mode, SplitEdit,
+    ColumnEdit, CoordinateOverflow, Direction, Layer, Layout, Mapping, MasterEdit, Mode, SplitEdit,
     Target as Edge,
 };
 use crate::{Placement, WindowId, WorkspaceId};
@@ -261,6 +261,20 @@ impl Scene {
         mapped: impl FnMut(WindowId) -> bool,
     ) -> bool {
         self.edit_tile(from, |layout, _, id| layout.edit_column(id, edit, mapped))
+    }
+
+    /// Adjust the controlling workspace's master column. Covered deck tabs
+    /// count as mapped members even though they have no current view.
+    pub fn edit_master(
+        &mut self,
+        from: Lifetime,
+        edit: MasterEdit,
+        output: Rect,
+        mapped: impl FnMut(WindowId) -> bool,
+    ) -> bool {
+        self.edit_tile(from, |layout, _, id| {
+            layout.edit_master(id, edit, output, mapped)
+        })
     }
 
     /// Rotate or resize the nearest split with a sibling in the accepted
