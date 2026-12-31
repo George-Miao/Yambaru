@@ -361,3 +361,173 @@ fn detached_groups_restore_in_order_except_explicit_moves() -> Result<(), Error>
     assert!(d.visible().any(|p| p.window == terminal));
     Ok(())
 }
+
+#[test]
+fn scratch_workspace_returns_to_live_history_with_independent_order_and_focus() -> Result<(), Error>
+{
+    let mut d = Desktop::new(6);
+    let output = connect(&mut d, "panel")?;
+    let home = tail(&d, output);
+    let editor = d.open(home)?;
+    let browser = d.open(home)?;
+    d.focus(Placement {
+        workspace: home,
+        window: browser,
+    })?;
+    let transient = tail(&d, output);
+    let last = d.open(transient)?;
+    d.activate(output, transient)?;
+    let end = tail(&d, output);
+    let scratch = d.toggle_scratch_workspace(output)?;
+    assert_eq!(d.list(output).unwrap(), [home, transient, scratch, end]);
+    assert_eq!(d.active(output), Some(scratch));
+    assert_eq!(d.previous(output), Some(transient));
+    assert_eq!(d.name(scratch), None);
+    assert!(d.subscriptions(scratch).next().is_none());
+    assert!(d.members(scratch).next().is_none());
+
+    let notes = d.open(scratch)?;
+    let shell = d.open(scratch)?;
+    d.focus(Placement {
+        workspace: scratch,
+        window: shell,
+    })?;
+    d.close(last)?;
+    assert_eq!(d.toggle_scratch_workspace(output)?, home);
+    assert!(d.members(home).eq([editor, browser]));
+    assert_eq!(d.focused(home), Some(browser));
+    d.move_before(scratch, home)?;
+    d.activate(output, end)?;
+    d.activate(output, scratch)?;
+    assert_eq!(d.toggle_scratch_workspace(output)?, end);
+    assert_eq!(d.toggle_scratch_workspace(output)?, scratch);
+    assert_eq!(d.list(output).unwrap(), [scratch, home, end]);
+    assert!(d.members(scratch).eq([notes, shell]));
+    assert_eq!(d.focused(scratch), Some(shell));
+    d.close(shell)?;
+    d.move_home(notes, home)?;
+    assert_eq!(d.list(output).unwrap(), [home, end]);
+    assert_eq!(d.active(output), Some(end));
+    assert_eq!(d.previous(output), Some(home));
+    assert_eq!(d.activate(output, scratch), Err(Error::Workspace(scratch)));
+    Ok(())
+}
+
+#[test]
+fn scratch_workspace_never_consumes_or_pins_the_real_tail() -> Result<(), Error> {
+    let mut d = Desktop::new(7);
+    let output = connect(&mut d, "panel")?;
+    let end = tail(&d, output);
+    let unused = d.toggle_scratch_workspace(output)?;
+    assert_ne!(unused, end);
+    assert_eq!(d.list(output).unwrap(), [unused, end]);
+    d.rename(unused, None)?;
+    d.subscribe(unused, "docs", Subscription::Temporary)?;
+    d.unsubscribe(unused, "docs")?;
+    assert_eq!(d.toggle_scratch_workspace(output)?, end);
+    assert_eq!(d.previous(output), None);
+    assert_eq!(d.list(output).unwrap(), [end]);
+
+    let scratch = d.toggle_scratch_workspace(output)?;
+    assert_eq!(scratch.slot(), unused.slot());
+    assert_ne!(scratch, unused);
+    let window = d.open(scratch)?;
+    assert_eq!(d.list(output).unwrap(), [scratch, end]);
+    d.rename(scratch, Some("notes"))?;
+    d.close(window)?;
+    assert_eq!(d.toggle_scratch_workspace(output)?, end);
+    d.subscribe(scratch, "docs", Subscription::Saved)?;
+    d.rename(scratch, None)?;
+    assert_eq!(d.toggle_scratch_workspace(output)?, scratch);
+    d.subscribe(scratch, "docs", Subscription::Temporary)?;
+    assert_eq!(d.list(output).unwrap(), [end]);
+    assert_eq!(d.active(output), Some(end));
+
+    let home = d.open(end)?;
+    let fallback = tail(&d, output);
+    let scratch = d.toggle_scratch_workspace(output)?;
+    d.close(home)?;
+    assert_eq!(d.previous(output), None);
+    assert_eq!(d.toggle_scratch_workspace(output)?, fallback);
+    assert_eq!(d.open(scratch), Err(Error::Workspace(scratch)));
+    assert_eq!(d.list(output).unwrap(), [fallback]);
+    Ok(())
+}
+
+#[test]
+fn scratch_workspace_follows_saved_affinity_until_explicitly_moved() -> Result<(), Error> {
+    let mut d = Desktop::new(8);
+    let left = connect(&mut d, "left")?;
+    let right = connect(&mut d, "right")?;
+    let a = tail(&d, left);
+    let b = tail(&d, right);
+    d.open(a)?;
+    d.open(b)?;
+    let local = d.toggle_scratch_workspace(left)?;
+    d.open(local)?;
+    let guest = d.toggle_scratch_workspace(right)?;
+    let window = d.open(guest)?;
+    let end = tail(&d, left);
+    d.disconnect(right)?;
+    assert_eq!(d.active(left), Some(local));
+    assert_eq!(d.output(guest), Some(left));
+    let loan = connect(&mut d, "loan")?;
+    assert_eq!(loan.slot(), right.slot());
+    assert_eq!(d.toggle_scratch_workspace(right), Err(Error::Output(right)));
+    let empty = d.toggle_scratch_workspace(loan)?;
+    assert_ne!(empty, guest);
+    d.disconnect(loan)?;
+    assert_eq!(d.list(left).unwrap(), [a, local, b, guest, end]);
+
+    d.activate(left, guest)?;
+    assert_eq!(d.toggle_scratch_workspace(left)?, local);
+    let right = connect(&mut d, "right")?;
+    assert_eq!(d.active(left), Some(local));
+    assert_eq!(d.active(right), Some(guest));
+    assert_eq!(d.toggle_scratch_workspace(right)?, b);
+    assert_eq!(d.toggle_scratch_workspace(right)?, guest);
+    d.move_workspace(guest, left, 0)?;
+    assert_eq!(d.active(right), Some(b));
+    assert_eq!(d.affinity(guest), d.saved(left));
+    assert_eq!(d.home(window), Some(guest));
+    assert_eq!(d.toggle_scratch_workspace(left)?, a);
+    assert_eq!(d.toggle_scratch_workspace(left)?, local);
+    let replacement = d.toggle_scratch_workspace(right)?;
+    assert_eq!(d.output(replacement), Some(right));
+    d.move_workspace(replacement, left, 0)?;
+    assert_eq!(d.active(right), Some(b));
+    assert_eq!(d.list(left).unwrap(), [guest, a, local, end]);
+    Ok(())
+}
+
+#[test]
+fn scratch_workspace_final_detach_keeps_only_persistent_destinations() -> Result<(), Error> {
+    let mut d = Desktop::new(9);
+    let output = connect(&mut d, "panel")?;
+    let home = tail(&d, output);
+    d.open(home)?;
+    let end = tail(&d, output);
+    let unused = d.toggle_scratch_workspace(output)?;
+    d.disconnect(output)?;
+    assert_eq!(d.open(unused), Err(Error::Workspace(unused)));
+    let output = connect(&mut d, "panel")?;
+    assert_eq!(d.list(output).unwrap(), [home, end]);
+    assert_eq!(d.active(output), Some(home));
+
+    let scratch = d.toggle_scratch_workspace(output)?;
+    let resident = d.open(scratch)?;
+    d.disconnect(output)?;
+    let loan = connect(&mut d, "loan")?;
+    let other = d.toggle_scratch_workspace(loan)?;
+    assert_ne!(other, scratch);
+    d.open(other)?;
+    let returned = connect(&mut d, "panel")?;
+    assert_eq!(d.active(loan), Some(other));
+    assert_eq!(d.active(returned), Some(scratch));
+    assert_eq!(d.focused(scratch), Some(resident));
+    assert_eq!(d.toggle_scratch_workspace(returned)?, home);
+    d.close(resident)?;
+    assert_eq!(d.previous(returned), None);
+    assert_eq!(d.list(returned).unwrap(), [home, tail(&d, returned)]);
+    Ok(())
+}

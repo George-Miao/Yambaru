@@ -61,6 +61,7 @@ fn reachable_cycles_and_nested_actions_follow_the_effective_layout() {
                 label: Some("Crop display".into()),
                 ..press(34, Action::Screenshot)
             },
+            press(31, Action::ToggleScratchWorkspace),
         ],
     );
     let keys = keys(config);
@@ -92,6 +93,11 @@ fn reachable_cycles_and_nested_actions_follow_the_effective_layout() {
             assert_eq!(more.action(y, plain), Some(enter("Arrange")));
             assert_eq!(more.action(34, plain), Some(Action::Screenshot));
             assert_eq!(more.guide().row(1).unwrap().title, "Crop display");
+            assert_eq!(more.action(31, plain), Some(Action::ToggleScratchWorkspace));
+            assert_eq!(
+                more.guide().row(2).unwrap().title,
+                "Toggle scratch workspace"
+            );
             search(&mut help, "more crop");
             assert_eq!(help.len(), 1);
             assert_eq!(help.row(0).unwrap().keys, "G");

@@ -524,6 +524,7 @@ impl Action {
             Self::ToggleScratchpad => "Toggle scratchpad",
             Self::CycleScratchpad => "Cycle scratchpads",
             Self::Scratchpad { .. } => "Toggle named scratchpad",
+            Self::ToggleScratchWorkspace => "Toggle scratch workspace",
             Self::PreviousWorkspace => "Previous workspace",
             Self::NextWorkspace => "Next workspace",
             Self::MoveToPreviousWorkspace => "Move window to previous workspace",

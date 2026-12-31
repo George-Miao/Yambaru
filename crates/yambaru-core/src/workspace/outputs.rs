@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
-use super::{Desktop, Error, Head, Subscription, Workspace, label, remember};
+use super::{Desktop, Error, Head, Kind, Subscription, Workspace, label, remember};
 use crate::{OutputId, WorkspaceId};
 
 /// Persistent, resolved display identity. For indistinguishable hardware the
@@ -30,10 +30,11 @@ impl SavedOutput {
 }
 
 impl Workspace {
-    fn tail(affinity: SavedOutput) -> Self {
+    fn empty(affinity: SavedOutput, kind: Kind) -> Self {
         Self {
             output: None,
             affinity,
+            kind,
             name: None,
             subscriptions: BTreeMap::new(),
             homes: 0,
@@ -122,9 +123,35 @@ impl Desktop {
         let previous = head.history.last().copied();
         remember(&mut head.history, workspace);
         if let Some(previous) = previous.filter(|&id| id != workspace) {
-            self.dismiss_on(previous);
+            self.leave(previous);
         }
         Ok(())
+    }
+
+    /// Visit this display's scratch workspace or return to the last other
+    /// live workspace. If all previous destinations retired, use the tail.
+    pub fn toggle_scratch_workspace(&mut self, output: OutputId) -> Result<WorkspaceId, Error> {
+        let head = self.outputs.get(&output).ok_or(Error::Output(output))?;
+        let scratch = head.list.iter().copied().find(|id| {
+            let space = &self.spaces[id];
+            space.kind == Kind::Scratch && space.affinity == head.saved
+        });
+        let target = match scratch {
+            Some(id) if self.active(output) == Some(id) => {
+                self.previous(output).unwrap_or_else(|| head.tail())
+            }
+            Some(id) => id,
+            None => self.insert_empty(Some(output), Kind::Scratch)?,
+        };
+        self.activate(output, target)?;
+        Ok(target)
+    }
+
+    fn leave(&mut self, workspace: WorkspaceId) {
+        self.dismiss_on(workspace);
+        if self.spaces[&workspace].kind == Kind::Scratch {
+            self.prune(workspace);
+        }
     }
 
     pub(crate) fn sleeping(&self) -> bool {
@@ -176,7 +203,7 @@ impl Desktop {
             }
             let tail = self.space_ids.issue();
             self.spaces
-                .insert(tail, Workspace::tail(head.saved.clone()));
+                .insert(tail, Workspace::empty(head.saved.clone(), Kind::Ordinary));
             head.list.push(tail);
             head.recover_focus();
             head
@@ -202,10 +229,9 @@ impl Desktop {
     /// Fold the departing group before the first survivor's tail without
     /// stealing focus. The final head instead stays intact without a target.
     pub fn disconnect(&mut self, output: OutputId) -> Result<(), Error> {
-        let mut lost = self.outputs.remove(&output).ok_or(Error::Output(output))?;
-        if let Some(&workspace) = lost.history.last() {
-            self.dismiss_on(workspace);
-        }
+        let active = self.active(output).ok_or(Error::Output(output))?;
+        self.leave(active);
+        let mut lost = self.outputs.remove(&output).expect("live output");
         self.output_ids.release(output);
         let old = self.sticky.get(&lost.saved);
         let Some((&survivor, host)) = self.outputs.first_key_value() else {
@@ -252,16 +278,22 @@ impl Desktop {
             return Err(Error::Index(index));
         }
         if source != output {
-            self.dismiss_on(id);
+            self.leave(id);
         }
         let target = &self.outputs[&output];
-        let space = self.spaces.get_mut(&id).expect("validated workspace");
+        let Some(space) = self.spaces.get_mut(&id) else {
+            // Leaving an unused scratch workspace retired it.
+            return Ok(());
+        };
         if source != output {
             let old = self.sticky.get(&self.outputs[&source].saved);
             let new = self.sticky.get(&target.saved);
             space.rehost(Some(output), old, new);
         }
-        space.affinity = target.saved.clone();
+        if space.affinity != target.saved {
+            space.kind = Kind::Ordinary;
+            space.affinity = target.saved.clone();
+        }
         let from = self.outputs.get_mut(&source).expect("live source");
         if source == output {
             from.list.retain(|&old| old != id);
@@ -296,7 +328,11 @@ impl Desktop {
             label(text)?;
             self.consume_tail(workspace)?;
         }
-        self.space(workspace)?.name = name.map(Box::from);
+        let space = self.space(workspace)?;
+        if name.is_none() && space.name.is_none() {
+            return Ok(());
+        }
+        space.name = name.map(Box::from);
         self.prune(workspace);
         Ok(())
     }
@@ -308,22 +344,28 @@ impl Desktop {
         }
     }
 
-    // Only call before adding a permanent reason. Check the ID pool before
-    // changing the destination, including when opening a window while detached.
-    pub(super) fn consume_tail(&mut self, id: WorkspaceId) -> Result<(), Error> {
-        let space = self.space(id)?;
-        if space.persistent() {
-            return Ok(());
-        }
-        let output = space.output;
-        let affinity = space.affinity.clone();
+    fn insert_empty(&mut self, output: Option<OutputId>, kind: Kind) -> Result<WorkspaceId, Error> {
         self.space_ids.check()?;
-        let tail = self.space_ids.issue();
-        let mut space = Workspace::tail(affinity);
-        let sticky = output.and_then(|host| self.sticky.get(&self.outputs[&host].saved));
+        let id = self.space_ids.issue();
+        let head = self.host(output);
+        let mut space = Workspace::empty(head.saved.clone(), kind);
+        match kind {
+            Kind::Ordinary => head.list.push(id),
+            Kind::Scratch => head.list.insert(head.list.len() - 1, id),
+        }
+        let sticky = output.and_then(|_| self.sticky.get(&space.affinity));
         space.rehost(output, None, sticky);
-        self.spaces.insert(tail, space);
-        self.host(output).list.push(tail);
+        self.spaces.insert(id, space);
+        Ok(id)
+    }
+
+    // Only the actual tail needs a successor. A newly opened scratch
+    // workspace also lacks permanent reasons, but already precedes a tail.
+    pub(super) fn consume_tail(&mut self, id: WorkspaceId) -> Result<(), Error> {
+        let output = self.space(id)?.output;
+        if self.host(output).tail() == id {
+            self.insert_empty(output, Kind::Ordinary)?;
+        }
         Ok(())
     }
 

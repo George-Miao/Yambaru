@@ -23,6 +23,16 @@ impl State {
         {
             return;
         }
+        if action == Shortcut::ToggleScratchWorkspace {
+            // Unlike a step, a temporary workspace is local to the keyboard
+            // display even when other heads follow its ordinary switches.
+            let desktop = self.workspaces.as_mut().unwrap().scene.desktop_mut();
+            if let Ok(next) = desktop.toggle_scratch_workspace(output) {
+                self.schedule_workspace_focus(next, None);
+                self.navigation_changed();
+            }
+            return;
+        }
         if let Shortcut::ToggleWorkspaceSubscription(name) = action {
             self.toggle_subscription(output, active, &name);
             return;

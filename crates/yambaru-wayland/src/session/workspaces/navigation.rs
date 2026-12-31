@@ -988,6 +988,7 @@ impl State {
             | Shortcut::ConsumeOrExpelRight) => self.arrange_column(action),
             Shortcut::ToggleWindowTag(name) => self.toggle_window_tag(&name),
             action @ (Shortcut::FocusWorkspace(_)
+            | Shortcut::ToggleScratchWorkspace
             | Shortcut::ToggleWorkspaceSubscription(_)
             | Shortcut::MoveToWorkspace(_)
             | Shortcut::MoveColumnToWorkspace(_)

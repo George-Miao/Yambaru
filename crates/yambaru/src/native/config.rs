@@ -808,6 +808,7 @@ enum Command {
     Scratchpad,
     ToggleScratchpad,
     CycleScratchpad,
+    ToggleScratchWorkspace,
     PreviousWorkspace,
     NextWorkspace,
     MoveToPreviousWorkspace,
@@ -979,6 +980,7 @@ impl Command {
             }
             Self::ToggleScratchpad => Action::ToggleScratchpad,
             Self::CycleScratchpad => Action::CycleScratchpad,
+            Self::ToggleScratchWorkspace => Action::ToggleScratchWorkspace,
             Self::PreviousWorkspace => Action::PreviousWorkspace,
             Self::NextWorkspace => Action::NextWorkspace,
             Self::MoveToPreviousWorkspace => Action::MoveToPreviousWorkspace,

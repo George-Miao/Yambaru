@@ -411,10 +411,11 @@ empty list. The move actions, `stack-left`, `unstack`, `toggle-tabs`, `cycle-wid
 `toggle-split`, `rotate-split`, `cycle-split`, `toggle-monocle`,
 `toggle-floating`, `toggle-always-on-top`, `toggle-sticky`, `toggle-maximized`, `toggle-fullscreen`,
 `toggle-simulated-fullscreen`, `minimize`, `restore-minimized`, `stash`,
-`toggle-scratchpad` and `cycle-scratchpad` are also desktop-only.
+`toggle-scratchpad`, `cycle-scratchpad` and `toggle-scratch-workspace` are
+also desktop-only.
 They run on press, not on release or repeat.
 
-If you bind any scratchpad action, keep both `stash` and `toggle-scratchpad`
+If you bind a floating scratchpad action, keep both `stash` and `toggle-scratchpad`
 reachable in every keyboard layout. Return all stashed windows to their
 original layouts before removing those shortcuts.
 
@@ -561,6 +562,28 @@ Use exact connector and group names (1 to 255 UTF-8 bytes, no control
 characters or surrounding whitespace, up to 64 connectors). Reloading the
 profile or plugging in a display never forces a group switch. Moving a
 window or opening it on a new workspace does not switch the other displays.
+
+### Tiled scratch workspace
+
+Bind a key to switch to a temporary workspace on the keyboard's display.
+For example, use **Super + Y**:
+
+```toml
+[[keyboard.extra_bindings]]
+code = 21
+modifiers = ["super"]
+action = "toggle-scratch-workspace"
+```
+
+Press it again to go back. The temporary workspace has its own tiles,
+layout and keyboard focus. It appears just before the empty last workspace.
+An unused scratch workspace disappears when you leave. If you have opened
+windows there, you can still reach them with ordinary workspace shortcuts
+even after removing the binding. Closing the last window normally removes
+that workspace, just like any other unnamed workspace.
+
+The toggle never switches [grouped displays](#grouped-workspace-switching).
+It does not stash windows or require the floating scratchpad shortcuts.
 
 ### Window tags
 

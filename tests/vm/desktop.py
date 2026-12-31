@@ -50,9 +50,10 @@ def startup(command):
     return "\n[desktop]\nautostart = " + json.dumps([command]) + "\n"
 
 
-def binding(code, command):
+def binding(code, command, *, extra=False):
+    table = "extra_bindings" if extra else "bindings"
     return f'''
-[[keyboard.bindings]]
+[[keyboard.{table}]]
 code = {code}
 modifiers = ["super"]
 action = "spawn"
@@ -96,7 +97,7 @@ def login(command):
     assert status == 0, status
     released()
     launches = LAUNCHES.read_text().splitlines()
-    assert [line.split()[0] for line in launches] == ["startup", "bound"], launches
+    assert [line.split()[0] for line in launches] == ["startup", "scratch-tile", "bound"], launches
     assert len((RUNTIME / "manager.starts").read_text().splitlines()) == 1
     print("desktop: clean exit", launches)
 
@@ -406,8 +407,7 @@ command = {json.dumps(command)}
     print("desktop: named scratchpad retried, launched once and recovered via the pool")
 
 
-def close_terminal(keyboard, name, after=None):
-    head = idle_head(after, focused=True, ready=lambda: framed(name))
+def request_close(keyboard, name, head):
     line, = [row for row in LAUNCHES.read_text().splitlines() if row.startswith(name + " ")]
     process = Path("/proc") / line.split()[1]
     assert process.stat().st_uid == 1000
@@ -416,6 +416,12 @@ def close_terminal(keyboard, name, after=None):
     closed = diagnostic(0, ".close()", RUNTIME / f"{name}.trace")
     assert "xdg_toplevel" in closed, closed
     print(closed)
+    return process
+
+
+def close_terminal(keyboard, name, after=None):
+    head = idle_head(after, focused=True, ready=lambda: framed(name))
+    process = request_close(keyboard, name, head)
     return empty_tail(head, ready=lambda: not process.exists())
 
 
@@ -434,6 +440,60 @@ def inventory(head, *, at_home=True, layout=None):
     assert any(space["key"] == output["displayed"]["workspace"] and owner in space["placements"]
                for space in spaces)
     return record["epoch"], record["revision"], spaces, owner["window"]
+
+
+def scratch_workspace(pair, keyboard, head):
+    epoch, _, spaces, owner = inventory(head)
+    home, tail = spaces
+    toggle_binding = f'''
+[[keyboard.extra_bindings]]
+code = {e.KEY_Y}
+modifiers = ["super"]
+action = "toggle-scratch-workspace"
+'''
+    launch = binding(e.KEY_D, terminal("scratch-tile"), extra=True)
+    reload_profile(toggle_binding + launch)
+
+    def toggle(focused):
+        nonlocal head
+        chord(keyboard, e.KEY_Y)
+        head = idle_head(head["presented_frame"], focused=focused,
+                         retired={identity(head["workspace"])})
+
+    def restored():
+        current, _, pages, active = inventory(head)
+        assert current == epoch and active == owner
+        assert identity(head["workspace"]) == identity(home["key"])
+        assert pages[0]["key"] == home["key"] and pages[-1]["key"] == tail["key"]
+        assert [p["window"] for p in pages[0]["placements"]] == [p["window"] for p in home["placements"]]
+        for down in (True, False):
+            key(keyboard, e.KEY_A, down)
+            pair.wait("key", client="B", key=e.KEY_A, pressed=down)
+        return pages
+
+    toggle(False)
+    unused = identity(head["workspace"])
+    assert unused not in {identity(page["key"]) for page in spaces}
+    toggle(True)
+    assert len(restored()) == 2
+    toggle(False)
+    scratch = identity(head["workspace"])
+    assert scratch != unused
+    chord(keyboard, e.KEY_D)
+    head = idle_head(head["presented_frame"], focused=True, ready=lambda: framed("scratch-tile"))
+    _, _, pages, tile = inventory(head, layout="scroll")
+    assert len(pages) == 3 and identity(pages[1]["key"]) == scratch and tile != owner
+    toggle(True)
+    assert len(restored()) == 3
+    toggle(True)
+    assert identity(head["workspace"]) == scratch and inventory(head)[3] == tile
+    process = request_close(keyboard, "scratch-tile", head)
+    head = idle_head(head["presented_frame"], focused=True, retired={scratch},
+                     ready=lambda: not process.exists())
+    assert len(restored()) == 2
+    reload_profile("")
+    print("desktop: tiled scratch workspace preserved home, tail and both keyboard owners")
+    return head
 
 
 def workspace_moves(pair, keyboard, head):
@@ -1376,6 +1436,7 @@ def shortcuts(keyboard, mouse, frame):
         for down in (True, False):
             key(keyboard, e.KEY_F12, down)
             pair.wait("key", client="B", key=e.KEY_F12, pressed=down)
+        head = scratch_workspace(pair, keyboard, head)
         epoch, owner = workspace_moves(pair, keyboard, head)
         head = window_states(pair, keyboard, mouse, epoch, owner)
         head = sticky_roundtrip(pair, keyboard, head, epoch, owner)

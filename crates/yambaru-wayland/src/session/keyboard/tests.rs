@@ -844,6 +844,7 @@ fn desktop_actions_only_fire_on_a_fresh_press_after_cooldown() {
         Action::Screenshot,
         Action::ScreenshotOutput,
         Action::ScreenshotWindow,
+        Action::ToggleScratchWorkspace,
         Action::MoveToPreviousWorkspace,
         Action::MoveToNextWorkspace,
         Action::StackLeft,

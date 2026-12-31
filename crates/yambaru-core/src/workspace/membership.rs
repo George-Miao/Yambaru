@@ -393,8 +393,11 @@ impl Desktop {
             self.consume_tail(workspace)?;
         }
         if let Some(old) = self.space(workspace)?.subscriptions.get_mut(name) {
+            let demoted = *old == Subscription::Saved && mode == Subscription::Temporary;
             *old = mode;
-            self.prune(workspace);
+            if demoted {
+                self.prune(workspace);
+            }
             return Ok(());
         }
         let key = self.tag(name);
@@ -414,9 +417,9 @@ impl Desktop {
     pub fn unsubscribe(&mut self, workspace: WorkspaceId, name: &str) -> Result<(), Error> {
         label(name)?;
         let space = self.space(workspace)?;
-        if space.subscriptions.remove(name).is_none() {
+        let Some(mode) = space.subscriptions.remove(name) else {
             return Ok(());
-        }
+        };
         let space = self
             .spaces
             .get_mut(&workspace)
@@ -431,7 +434,9 @@ impl Desktop {
             space.retain_members();
         }
         self.prune_tag(name);
-        self.prune(workspace);
+        if mode == Subscription::Saved {
+            self.prune(workspace);
+        }
         Ok(())
     }
 

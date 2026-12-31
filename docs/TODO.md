@@ -4,7 +4,7 @@ Use the [delivery map](#delivery-map) to find a stage. Each checklist has expand
 
 See [AGENTS.md](../AGENTS.md) for ownership and review, and the README for the [target demo](../README.md#target-demo), [runtime contracts](../README.md#architecture) and [test fixtures](../README.md#test-pipeline).
 
-**Active: tiled scratch workspace (S11.1).** Add an opt-in temporary tiled workspace with its own layout and focus. Restore the previous workspace and keyboard owner on return without switching a grouped display. This work runs ahead of gate C. Gate A still needs Framework pad and physical HDR evidence, B needs the native demo and C needs the deferred performance work.
+**Active: explicit terminal replacement (S11.1).** Let a chosen program take the focused terminal’s place only after it opens a window. Restore the terminal’s slot and keyboard on child exit, keep it usable through launch failure and verify the pair across hotplug. This work runs ahead of gate C. Gate A still needs Framework pad and physical HDR evidence, B needs the native demo and C needs the deferred performance work.
 
 ## Delivery map
 
@@ -716,7 +716,9 @@ Keep rendering on the session thread. The misses include software rendering and 
 
 **S11.1** [Master controls](../README.md#master-count-and-width) also work in Deck. Promoting or demoting a selected tab kept its keyboard focus, even after a click on a retired tab or shared preview during a rejected flip. Hidden tabs received their frames only when visible. The installed guest alternated Deck and master-stack and recovered each divider independently.
 
-**S11.1** [Grouped workspace switching](../README.md#grouped-workspace-switching) follows explicit keyboard, overview and swipe selections. Two headless clients switched in both directions across unequal lists. Cancelling a preview, applying a window rule and moving a window left the peer alone. Replacing the group map waited for the next selection. Confirming the current overview card resynchronized a populated peer without handing it the keyboard. A parked display kept its page across replug. Vulkan presented the outputs in opposite orders and rejected one flip in each direction. The initiating display could keep typing while the peer rejected clicks, shortcuts and hot corners until its frame arrived. The installed profile preserved literal connector names. Tiled scratch space and terminal replacement remain open.
+**S11.1** [Grouped workspace switching](../README.md#grouped-workspace-switching) follows explicit keyboard, overview and swipe selections. Two headless clients switched in both directions across unequal lists. Cancelling a preview, applying a window rule and moving a window left the peer alone. Replacing the group map waited for the next selection. Confirming the current overview card resynchronized a populated peer without handing it the keyboard. A parked display kept its page across replug. Vulkan presented the outputs in opposite orders and rejected one flip in each direction. The initiating display could keep typing while the peer rejected clicks, shortcuts and hot corners until its frame arrived. The installed profile preserved literal connector names. Terminal replacement remains open.
+
+**S11.1** A [tiled scratch workspace](../README.md#tiled-scratch-workspace) kept its own layout and focused window without switching a grouped peer. The headless clients restored the home keyboard even after a sticky window took focus on scratch. The Vulkan fixture rejected flips in both directions and held the return frame while the outgoing client unmapped its root. In the installed desktop guest, an unused page disappeared on return. A populated page kept the same terminal, restored its original keyboard owner and returned home after the terminal exited. Affinity and pruning checks covered unplug, reclaim and deliberate workspace moves.
 
 ## Deferred scope
 

@@ -191,6 +191,10 @@ impl State {
         // keyboard owner. In a deck this leaves the displayed tab alone.
         let owner = lab.scene.control().owner(id).unwrap();
         let workspace = owner.placement.workspace;
+        lab.scene
+            .desktop_mut()
+            .focus(owner.placement)
+            .expect("visible keyboard owner");
         if lab
             .scene
             .layout(workspace)
@@ -295,6 +299,19 @@ impl State {
             lab.pending_focus = Some(Focus::Target(lifetime));
         }
         self.dirty = true;
+    }
+
+    // The session stack is shared. A sticky window raised on another
+    // workspace must not outrank the destination's own keyboard history.
+    pub(super) fn remembered_window(&self, output: OutputId) -> Option<Window> {
+        let lab = self.workspaces.as_ref()?;
+        let desktop = lab.scene.desktop();
+        let workspace = desktop.active(output)?;
+        let target = lab.scene.control().owner(desktop.focused(workspace)?)?;
+        if target.output != output || target.placement.workspace != workspace {
+            return None;
+        }
+        self.presented_window(target, None)
     }
 
     pub(super) fn returning_window(&self, output: OutputId) -> Option<Window> {

@@ -117,10 +117,19 @@ struct Membership {
     joined: u64,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Kind {
+    Ordinary,
+
+    // Belongs to the saved display even while another head hosts it.
+    Scratch,
+}
+
 #[derive(Debug)]
 struct Workspace {
     output: Option<OutputId>,
     affinity: SavedOutput,
+    kind: Kind,
     name: Option<Box<str>>,
     subscriptions: BTreeMap<Rc<str>, Subscription>,
     homes: usize,

@@ -194,6 +194,11 @@ fn rect(bounds: Rectangle<i32, Logical>) -> Rect {
 }
 
 impl Workspaces {
+    pub(super) fn switching_workspace(&self) -> bool {
+        matches!(self.pending_focus, Some(Focus::Workspace(output, workspace, _))
+            if self.scene.desktop().active(output) == Some(workspace))
+    }
+
     fn pending_pad(&self) -> Option<Target> {
         let desktop = self.scene.desktop();
         let target = match self.pending_focus {
@@ -873,17 +878,20 @@ impl State {
     }
 
     fn restore_workspace_focus(&mut self, output: Option<OutputId>) {
-        let next = self
-            .space
-            .elements()
-            .rev()
-            .find(|window| {
-                self.modal_allows(window)
-                    && self
-                        .visible_owner(window)
-                        .is_some_and(|id| output.is_none_or(|output| id == output))
-            })
-            .cloned();
+        let next = output
+            .and_then(|output| self.remembered_window(output))
+            .or_else(|| {
+                self.space
+                    .elements()
+                    .rev()
+                    .find(|window| {
+                        self.modal_allows(window)
+                            && self
+                                .visible_owner(window)
+                                .is_some_and(|id| output.is_none_or(|output| id == output))
+                    })
+                    .cloned()
+            });
         if next.as_ref() != self.focused() {
             self.focus(next.as_ref());
         }

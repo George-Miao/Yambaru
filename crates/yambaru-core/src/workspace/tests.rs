@@ -234,6 +234,47 @@ fn sticky_membership_does_not_consume_the_tail_or_overwrite_other_reasons() {
 }
 
 #[test]
+fn scratch_workspace_uses_host_stickies_without_retaining_temporary_copies_or_pads() {
+    let mut d = Desktop::new(31);
+    let (left, a) = panel(&mut d, "left");
+    let (right, b) = panel(&mut d, "right");
+    let first = d.open(a).unwrap();
+    let second = d.open(b).unwrap();
+    let pad = d.open(b).unwrap();
+    d.set_sticky(at(first, a), Some(request(5))).unwrap();
+    d.set_sticky(at(second, b), Some(request(40))).unwrap();
+    d.stash(pad, request(20));
+    let end = tail(&d, right);
+    let unused = d.toggle_scratch_workspace(right).unwrap();
+    assert_eq!(d.sticky_seed(at(second, unused)), Some(request(40)));
+    assert_eq!(d.summon(unused, false, None), Some(at(pad, unused)));
+    d.subscribe(unused, "shared", Subscription::Temporary)
+        .unwrap();
+    d.share(first, "shared").unwrap();
+    d.activate(right, b).unwrap();
+    assert_eq!(d.summoned(), None);
+    assert!(d.is_scratchpad(pad));
+    assert_eq!(d.list(right).unwrap(), [b, end]);
+    d.unshare(first, "shared").unwrap();
+
+    let scratch = d.toggle_scratch_workspace(right).unwrap();
+    let resident = d.open(scratch).unwrap();
+    d.focus(at(resident, scratch)).unwrap();
+    assert_eq!(d.list(right).unwrap(), [b, scratch, end]);
+    d.disconnect(right).unwrap();
+    assert_eq!(d.active(left), Some(a));
+    assert!(d.members(scratch).eq([resident, first]));
+    let (right, active) = panel(&mut d, "right");
+    assert_eq!(active, scratch);
+    assert!(d.members(scratch).eq([resident, second]));
+    assert_eq!(d.focused(scratch), Some(resident));
+    d.close(resident).unwrap();
+    assert_eq!(d.active(right), Some(b));
+    assert!(!d.is_member(at(second, scratch)));
+    assert!(d.members(tail(&d, right)).eq([second]));
+}
+
+#[test]
 fn sticky_copies_follow_the_current_host_and_resume_only_on_the_matching_display() {
     let mut d = Desktop::new(30);
     let (left, a) = panel(&mut d, "left");

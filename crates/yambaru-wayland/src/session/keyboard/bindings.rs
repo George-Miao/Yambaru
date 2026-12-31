@@ -98,6 +98,7 @@ impl Action {
                 Self::ShortcutHelp
                     | Self::EnterMode(_)
                     | Self::SwitchWindow(_)
+                    | Self::ToggleScratchWorkspace
                     | Self::ToggleVertical
                     | Self::ToggleGrid
                     | Self::ToggleMonocle

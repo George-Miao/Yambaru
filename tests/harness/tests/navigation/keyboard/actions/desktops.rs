@@ -11,6 +11,7 @@ use super::{
 };
 
 mod groups;
+mod scratch;
 
 const ONE: u32 = 2;
 const TWO: u32 = 3;

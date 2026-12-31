@@ -11,7 +11,7 @@ use super::{
 };
 use crate::{Phase, delta, end, frame, status, swipe};
 
-fn group(server: &Server, peer: Option<&str>) {
+pub(super) fn group(server: &Server, peer: Option<&str>) {
     let mut groups = WorkspaceGroups::default();
     if let Some(peer) = peer {
         groups
@@ -22,7 +22,7 @@ fn group(server: &Server, peer: Option<&str>) {
     server.call(move |s| s.install_workspace_groups(groups));
 }
 
-fn applications(runtime: &Path, server: &Server) -> [Client; 2] {
+pub(super) fn applications(runtime: &Path, server: &Server) -> [Client; 2] {
     bindings(server);
     server.input(Motion(160., 240., 1));
     let mut rules = PlacementRules::default();

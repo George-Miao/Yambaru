@@ -224,7 +224,17 @@ impl State {
             self.refocus();
         }
         if focused {
-            if let Some(workspace) = replacement {
+            if self
+                .workspaces
+                .as_ref()
+                .is_some_and(|lab| lab.switching_workspace())
+            {
+                // The outgoing client can unmap after the destination was
+                // submitted. Send leave without cancelling its focus receipt.
+                if live {
+                    self.withdraw_window_focus();
+                }
+            } else if let Some(workspace) = replacement {
                 self.focus_after_replacement(workspace, live);
             } else if !live {
                 self.keyboard_disconnected();

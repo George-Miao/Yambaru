@@ -207,6 +207,7 @@ pub enum Action {
         name: Arc<str>,
         command: Arc<[String]>,
     },
+    ToggleScratchWorkspace,
     PreviousWorkspace,
     NextWorkspace,
     MoveToPreviousWorkspace,

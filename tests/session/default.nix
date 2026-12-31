@@ -702,6 +702,11 @@ let
     trigger = "press";
     cooldown_ms = 200;
   };
+  scratchWorkspace = {
+    symbol = "s";
+    action = "toggle-scratch-workspace";
+    label = "Temporary workspace";
+  };
   stash = {
     code = 13;
     modifiers = superShift;
@@ -781,6 +786,7 @@ let
         symbol = "d";
         action = "toggle-deck";
       }
+      scratchWorkspace
       {
         symbol = "m";
         action = "enter-mode";
@@ -1600,6 +1606,12 @@ in
         keyboard.extra_bindings = [ binding ];
       }
     ) scratchpadBindings;
+    assert lib.all (args: rejected { keyboard.bindings = [ (scratchWorkspace // args) ]; }) [
+      { name = "notes"; }
+      { command = [ "foot" ]; }
+      { app_id = "notes"; }
+      { workspace = 2; }
+    ];
     assert lib.all
       (binding: rejected { keyboard.bindings = [ (builtins.removeAttrs binding [ "name" ]) ]; })
       [
@@ -1679,6 +1691,7 @@ in
                 grid
                 monocle
                 deck
+                scratchWorkspace
                 toggleSplit
                 rotateSplit
                 cycleSplit
@@ -1816,6 +1829,7 @@ in
               "Arrange": [
                   {"code": 34, "action": "toggle-grid", "label": "Grid layout"},
                   {"symbol": "d", "action": "toggle-deck"},
+                  {"symbol": "s", "action": "toggle-scratch-workspace", "label": "Temporary workspace"},
                   {"symbol": "m", "action": "enter-mode", "name": "More"},
               ],
               "More": [{"symbol": "f", "action": "toggle-floating"}],
@@ -2013,6 +2027,9 @@ in
       run([*check, notes_path], env={}, timeout=10, check=True)
       run([*check, "${sizing}"], env={}, timeout=10, check=True)
       run([*check, "${labeled}"], env={}, timeout=10, check=True)
+      run([*check, "${
+        file { keyboard.bindings = [ scratchWorkspace ]; }
+      }"], env={}, timeout=10, check=True)
       alias_path = config.with_name("alias.toml")
       alias_path.symlink_to("${inheritedNotes alias}")
       conflict_path = config.with_name("conflict.toml")
