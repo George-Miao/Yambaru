@@ -1771,13 +1771,19 @@ evidence of support or failure. Run the probe in the target session for native
 results. The shell makes Mesa Lavapipe available alongside native Vulkan drivers;
 set `VK_DRIVER_FILES` to select a specific ICD.
 
-To test the native smoke runner without switching the host VT, run:
+To test either native operator without switching the host VT, run the
+corresponding guest:
 
 ```sh
+nix build -L .#checks.x86_64-linux.yambaru-native-trial
 nix build -L .#checks.x86_64-linux.yambaru-native-smoke
 ```
 
-The guest exercises [ordinary, desktop and cadence trials](#optional-native-smoke-test-linux)
+The [manual trial](#manual-desktop-trial-linux) guest checks that waiting
+and cancellation leave the original login untouched. It selects the spare
+VT in the guest, checks the wallpaper and bar on VKMS, then exercises
+keyboard exit, switching away and unplugging the only display.
+The smoke guest exercises [ordinary, desktop and cadence trials](#optional-native-smoke-test-linux)
 with VKMS. A virtual touchpad covers input checks. It checks that `verify` returns to the
 same Wayland login after each trial. This does not qualify a physical
 display or touchpad.
@@ -2329,6 +2335,85 @@ rejection, then use another snapshot to check effective settings.
 If a device disconnects before the compositor receives the release, the drag
 is canceled without dropping. This includes releases queued with a disconnect.
 A drop already received while the device was connected stays committed.
+
+### Manual desktop trial (Linux)
+
+Use `yambaru-native-trial` for an interactive desktop on **one spare VT**.
+It never switches you **into** the trial. Starting it from your desktop
+creates a waiting login, not a second foreground compositor. Your display
+stays put until you select that VT. This is separate from the
+[automatic smoke runner](#optional-native-smoke-test-linux) and does not
+send commands to it.
+
+The trial uses a **temporary home and runtime**. It does not inherit the
+original session bus. Do not keep files or long-running processes in it.
+It runs as your user, not in a security sandbox. It starts wpaperd and
+Waybar with `yam waybar --output` pinned to the display, without opening
+any application windows or changing your normal desktop. The trial has
+no PAM locker. Do not leave it unattended.
+
+Use one unlocked Wayland or X11 desktop for your user on `seat0`, one
+connected physical display and a spare, **unused** VT. You need systemd-logind,
+a private `XDG_RUNTIME_DIR` and Linux 5.11 or later with `CONFIG_PROC_CHILDREN`
+(readable `/proc/thread-self/children`). Start with no background jobs in
+that console. Note the original VT for recovery. On x86_64 Linux, build
+the checkout as your regular user:
+
+```sh
+out=$(nix build --no-link --print-out-paths .#native-trial)
+```
+
+**To stay on your current desktop**, choose a free console in place of
+`tty10` below. Do not reuse a getty, another login or an armed smoke VT.
+Only the system service launch needs authorization. The login and all its
+programs run as your user. If a smoke socket already exists, the launcher
+requires a dedicated systemd session scope on cgroup v2.
+
+```sh
+if [ -x /usr/bin/systemd-run ]; then
+  launcher=/usr/bin/systemd-run
+else
+  launcher=/run/current-system/sw/bin/systemd-run
+fi
+[ -x "$launcher" ] && [ -n "$out" ] && uid=$(id -u) && [ "$uid" -ne 0 ] &&
+  sudo -- "$launcher" --unit=yambaru-native-trial --collect \
+    --service-type=exec --uid="$uid" -p PAMName=login \
+    --setenv=XDG_SESSION_TYPE=tty -p NoNewPrivileges=yes \
+    -p TTYPath=/dev/tty10 -p TTYReset=yes -p StandardInput=tty \
+    -p StandardOutput=journal -p StandardError=journal -p TimeoutStartSec=10s \
+    "$out/bin/yambaru-native-trial" --scale 1.7
+```
+
+Check which login is waiting. The timeout bounds service startup only.
+There is no idle timeout. No compositor starts while the original VT is
+active. To cancel, confirm the UID, tty and command below and send this
+specific process `SIGTERM` as your user.
+
+```sh
+pid=$(systemctl show yambaru-native-trial.service -p MainPID --value)
+ps -p "$pid" -o uid,tty,args
+journalctl -b --no-pager -o cat "_PID=$pid"
+```
+
+After `Waiting on tty10`, press **Ctrl+Alt+F10** when you want to enter.
+**To leave, press Super+Shift+Q first**, then select your original VT,
+for example **Ctrl+Alt+F1** for tty1. Console shortcuts may be unavailable
+while the compositor controls input. The launcher never requests a VT
+switch. Switching away or disconnecting the display ends the trial.
+To try again, start another login.
+
+**Without sudo**, log in on a spare console yourself as the same user.
+Build there, then `exec "$out/bin/yambaru-native-trial" --scale 1.7`.
+From a checkout, `exec python3 -I -B tests/host/trial.py --scale 1.7`
+also works with Python 3.11+, `loginctl`, `yambaru`,
+`yam`, `wpaperd`, `waybar` and `foot` on a trusted `PATH`.
+
+- **Super+Return** opens foot. **Super+Q** closes the focused window.
+- **Super+Space** toggles the layout. **Super+Shift+Space** toggles floating.
+  **Super+F** toggles fullscreen. **Super+Left/Right** focuses a neighbor.
+  **Super+Page Up/Page Down** changes workspaces.
+- `--scale` defaults to 1 and accepts steps of 1/120 up to 3. Add
+  `--show-fps` for the counter. `--vkms` is for the disposable guest only.
 
 ### Optional native smoke test (Linux)
 

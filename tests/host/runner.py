@@ -1,5 +1,6 @@
 """Opt-in local console operator for one fixed, unprivileged native trial at a time."""
 
+import fcntl
 import math
 import os
 from pathlib import Path
@@ -18,6 +19,7 @@ from dataclasses import dataclass
 
 
 SMOKE = Path(__file__).resolve().with_name("smoke.py")
+CONTROL = "yambaru-native-smoke.sock"
 LIMIT = 45
 GRACE = 4
 REAP = 1
@@ -83,7 +85,7 @@ class Seat:
 
     @classmethod
     def discover(cls):
-        require(os.isatty(0), "arm requires a spare console login")
+        require(os.isatty(0), "requires a spare console login")
         test = Login.read(session("self"), console=True)
         require(os.ttyname(0) == "/dev/tty" + test.vt, "stdin is not the login VT")
         sessions = login("show-seat", "seat0", "-p", "Sessions", "--value").split()
@@ -97,6 +99,20 @@ class Seat:
         desktop = Login.read(desktops[0])
         require(desktop.vt != test.vt and desktop.id != test.id, "use a separate VT")
         return cls(test, desktop)
+
+    @contextmanager
+    def claim(self):
+        # One operator per PAM login. Independent opens of the same leader
+        # directory conflict even if both commands inherited the same tty fd.
+        fd = os.open(f"/proc/{self.test.leader}", os.O_DIRECTORY | os.O_RDONLY)
+        try:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as error:
+                raise RuntimeError("a native trial already owns this login") from error
+            yield
+        finally:
+            os.close(fd)
 
     def active(self, deadline=None, *, returning=False):
         return self.validate(session("self", deadline), session(self.desktop.id, deadline), returning)
@@ -156,9 +172,24 @@ def smoke(peer, stopping, deadline, seat, flags):
     return monitor(child, peer, stopping, deadline, seat)
 
 
+def retire_group(child, exited, deadline=math.inf):
+    # Keep the zombie and its PGID reserved until the last group signal.
+    try:
+        if exited is not None and not select.select([exited], [], [], 0)[0]:
+            with suppress(ProcessLookupError):
+                os.killpg(child.pid, signal.SIGTERM)
+            grace = min(GRACE, max(0, deadline - REAP - time.monotonic()))
+            select.select([exited], [], [], grace)
+    finally:
+        if exited is not None:
+            os.close(exited)
+        with suppress(ProcessLookupError):
+            os.killpg(child.pid, signal.SIGKILL)
+        status = child.wait(timeout=min(REAP, max(0, deadline - time.monotonic())))
+    return status
+
+
 def monitor(child, peer, stopping, deadline, seat):
-    # Wait for exit without reaping. The zombie reserves the PGID until the
-    # final signal has removed any descendants left by the smoke.
     cutoff = deadline - GRACE - REAP
     output = bytearray()
     exited = None
@@ -184,18 +215,7 @@ def monitor(child, peer, stopping, deadline, seat):
                 break
     finally:
         child.stdout.close()
-        try:
-            if exited is not None and not select.select([exited], [], [], 0)[0]:
-                with suppress(ProcessLookupError):
-                    os.killpg(child.pid, signal.SIGTERM)
-                grace = min(GRACE, max(0, deadline - REAP - time.monotonic()))
-                select.select([exited], [], [], grace)
-        finally:
-            if exited is not None:
-                os.close(exited)
-            with suppress(ProcessLookupError):
-                os.killpg(child.pid, signal.SIGKILL)
-            status = child.wait(timeout=min(REAP, max(0, deadline - time.monotonic())))
+        status = retire_group(child, exited, deadline)
     require(status == 0, f"trial exited {status}: {output.decode(errors='replace')}")
     return bytes(output)
 
@@ -345,6 +365,15 @@ def serve(server, seat, stopping, flags):
             reply(stop, b"ok\nstopped")
 
 
+def scale_units(scale):
+    require(1 <= scale <= 3, "scale must be in 1..=3")
+    units = round(scale * 120)
+    exact = units / 120
+    require(math.nextafter(exact, 0) <= scale <= math.nextafter(exact, math.inf),
+            "scale must be in steps of 1/120")
+    return units
+
+
 def parse(args):
     # Only the console operator selects trial options. The socket accepts no flags.
     cadence = "arm --cadence [--scale SCALE] [--vkms | --dmabuf /dev/dri/renderD<N>]"
@@ -362,11 +391,7 @@ def parse(args):
                 (len(options) == 2 and options[0] == "--dmabuf"
                  and re.fullmatch(r"/dev/dri/renderD[0-9]+", options[1])),
                 f"usage: yambaru-native-smoke {cadence}")
-        require(1 <= scale <= 3, "scale must be in 1..=3")
-        units = round(scale * 120)
-        exact = units / 120
-        require(math.nextafter(exact, 0) <= scale <= math.nextafter(exact, math.inf),
-                "scale must be in steps of 1/120")
+        units = scale_units(scale)
         return "arm", ("--cadence", str(units), *options)
     flags = tuple(flag for flag in ("--desktop", "--require-pad", "--vkms") if flag in args[1:])
     require(args in (["run"], ["verify"], ["desktop-verify"], ["cadence"], ["stop"]) or
@@ -411,22 +436,26 @@ def request(peer, action):
             "PASS two trials; desktop restored after each.")
 
 
-def main(args):
-    action, flags = parse(args)
+def private_runtime():
     require(0 not in os.getresuid() and len(set(os.getresuid())) == 1, "ordinary user required")
     runtime = Path(os.environ.get("XDG_RUNTIME_DIR", ""))
     require(runtime.is_absolute(), "missing XDG_RUNTIME_DIR")
     info = runtime.lstat()
     require(stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid() and
             stat.S_IMODE(info.st_mode) == 0o700, "private runtime directory required")
-    path = runtime / "yambaru-native-smoke.sock"
+    return runtime
+
+
+def main(args):
+    action, flags = parse(args)
+    path = private_runtime() / CONTROL
     if action == "arm":
         os.umask(0o077)
         stopping = threading.Event()
         for sig in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
             signal.signal(sig, lambda *_: stopping.set())
         seat = Seat.discover()
-        with endpoint(path, lambda: seat.restore(time.monotonic() + RETURN)) as server:
+        with seat.claim(), endpoint(path, lambda: seat.restore(time.monotonic() + RETURN)) as server:
             print("Native smoke runner armed", flush=True)
             serve(server, seat, stopping, flags)
         return 0

@@ -4,7 +4,7 @@ Use the [delivery map](#delivery-map) to find a stage. Each checklist has expand
 
 See [AGENTS.md](../AGENTS.md) for ownership and review, and the README for the [target demo](../README.md#target-demo), [runtime contracts](../README.md#architecture) and [test fixtures](../README.md#test-pipeline).
 
-**Active: manual desktop trial (S02.1, S07.2).** Prepare an isolated login on a spare VT without switching the current desktop. Start the external wallpaper and Waybar only on manual entry. Verify exit and cancellation in a guest. Physical Framework entry still needs authorization. Gate A needs physical pad and HDR evidence, B needs the native demo and C needs the deferred performance work.
+**Active: Framework desktop trial (S02.1, S07.2).** The spare login still needs authorization. Leave the current desktop active until the operator selects the spare VT. Do not count guest results as physical evidence. Gate A needs physical pad and HDR evidence, B needs the native demo and C needs the deferred performance work.
 
 ## Delivery map
 
@@ -131,6 +131,8 @@ The [optional native smoke test](../README.md#optional-native-smoke-test-linux) 
 For basic scanout, use `arm --require-pad`. In either mode, `run` requests one trial and `verify` requests two without requiring desktop mode. Trials run without sudo after arming. Each has a 45-second limit. A successful pair returns to the original desktop twice and leaves the same runner armed. There is no idle timeout.
 
 The guest checks that a basic runner refuses `desktop-verify` without leaving the original login. In desktop mode it checks two trials with a focused `foot` window on a confirmed workspace across reloads. Require one `PASS desktop:` line in each report.
+
+**S02.1** The [manual desktop trial](../README.md#manual-desktop-trial-linux) waits on a spare login without requesting a VT switch. The `yambaru-native-trial` guest observed no early display opens, trial runtime or foreground change, including cancellation beside a separate smoke socket. Manually leaving, quitting by keyboard with two stopped clients, and unplugging the only VKMS display each released the card and removed the trial login. The original Wayland login and socket survived. The automatic smoke guest still passed. This did not switch or qualify a physical VT.
 
 **Interactive Framework trial.** The production build at `8e1779ff` ran unprivileged on a spare VT on the Framework Laptop 13 Pro (Linux 7.3.9, Intel `xe`). The internal `eDP-1` panel presented at 2880x1920 and 120 Hz. A temporary profile requested scale 1.5 and SDR. The displayed workspace reported the terminal as focused. Tap and native drag were enabled at 24 counts/mm. The compositor exited with status 0, the test login closed and the original niri login was active again. This did not measure link depth or establish how physical gestures felt.
 
@@ -381,6 +383,8 @@ A desktop started with a profile can opt in to [`yam reload`](../README.md#reloa
 `cargo xtask navigation` checked the window and preview at 100% and 150% without new client buffers. `yambaru-session-vm` checked a stationary pointer on a terminal corner: changing the generated appearance let the pointer enter, conflicting rules were rejected, and restoring the include made it leave without changing keyboard focus. `yambaru-color` checked opacity and corner pixels on SDR and PQ, including recovery from a rejected frame. These are software checks, not Gate A or B hardware results.
 
 The desktop can reload [protected application IDs](../README.md#output-color-and-protected-windows) for windows that are already open. A rejected update keeps the old protection. The session guest checks that `yam snapshot` omits the focused window's initial placement while it is protected and shows it again after `private_apps = []`.
+
+**S07.2** The [manual trial](../README.md#manual-desktop-trial-linux) starts wpaperd and Waybar without a startup window. In the guest at 150%, removing each client independently changed VKMS scanout. Switching layout on the empty workspace updated the connector-specific `yam waybar` label and the displayed pixels, then **Super+Return** opened and focused `foot`.
 
 **S07.2** `nix build -L .#checks.x86_64-linux.yambaru-desktop-vm` exercises the normal package on VKMS as a regular user. It checks that a startup terminal opens once across VT changes and hotplug, a rejected reload keeps the working shortcut, and a failed launch doesn't prevent the next one. It also exercises navigation, three-finger drag and clean exit with a live terminal.
 

@@ -27,6 +27,20 @@ class SeatTests(unittest.TestCase):
                          State="online", Active="no")
         self.seat = runner.Seat.pair(runner.Login.read(self.test, console=True), [self.desktop])
 
+    def test_only_one_operator_owns_a_login_until_release(self):
+        def claim():
+            test = runner.Login.read({**self.test, "Leader": str(os.getpid())}, console=True)
+            return runner.Seat.pair(test, [self.desktop]).claim()
+
+        with claim():
+            with self.assertRaisesRegex(RuntimeError, "already owns"):
+                with claim():
+                    self.fail("second operator admitted")
+        with claim():
+            with self.assertRaises(RuntimeError):
+                with claim():
+                    self.fail("new owner not protected")
+
     def test_busy_ends_with_trial_not_with_thread_exit(self):
         self.exercise_worker(())
         self.exercise_worker(("--desktop",))

@@ -1,0 +1,220 @@
+"""Run one private desktop on a spare console, never activate that console."""
+
+import argparse
+from contextlib import contextmanager, suppress
+import ctypes
+import os
+from pathlib import Path
+import select
+import signal
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+from time import monotonic
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from runner import (CONTROL, ERRORS, REAP, RETURN, Seat, login, private_runtime, require, retire_group,
+                    scale_units, session)
+from smoke import ACTIVE, discover, discover_vkms
+from trial_profile import configure
+
+
+@contextmanager
+def cancellation():
+    # Interrupt even an indefinite poll without raising during child startup.
+    reader, writer = os.pipe2(os.O_CLOEXEC | os.O_NONBLOCK)
+
+    def wake(*_):
+        with suppress(BlockingIOError):
+            os.write(writer, b"x")
+
+    handlers = {sig: signal.signal(sig, wake)
+                for sig in (signal.SIGHUP, signal.SIGTERM, signal.SIGINT)}
+    try:
+        yield reader
+    finally:
+        for sig, handler in handlers.items():
+            signal.signal(sig, handler)
+        os.close(writer)
+        os.close(reader)
+
+
+def foreground(console):
+    # Reading also acknowledges the sysfs change notification on this fd.
+    return os.pread(console.fileno(), 32, 0).decode("ascii").strip()
+
+
+def enter(seat, console, stop):
+    spare, original = "tty" + seat.test.vt, "tty" + seat.desktop.vt
+    watch = select.poll()
+    watch.register(console, select.POLLPRI)
+    watch.register(stop, select.POLLIN)
+    if foreground(console) == original:
+        test = session("self")
+        home = session(seat.desktop.id)
+        if foreground(console) == original:
+            require(seat.validate(test, home) == seat.desktop, "original desktop is not in front")
+            print(f"Waiting on {spare}; {original} stays active.", flush=True)
+            if any(fd == stop for fd, _ in watch.poll()):
+                return False
+    # Linux notifies tty0/active before logind finishes transferring the seat.
+    # Wait only for this switch. Never request it, or follow another login.
+    deadline = monotonic() + RETURN
+    while True:
+        require(foreground(console) == spare, "another VT took the foreground")
+        active = login("show-seat", "seat0", "-p", "ActiveSession", "--value",
+                       deadline=deadline).strip()
+        if active == seat.test.id:
+            require(seat.active(deadline) == seat.test, "spare login is no longer active")
+            return not select.select([stop], [], [], 0)[0]
+        require(active in ("", seat.desktop.id), "another login took the foreground")
+        require(monotonic() < deadline, "logind did not activate this console")
+        if any(fd == stop for fd, _ in watch.poll(50)):
+            return False
+
+
+def children():
+    # CONFIG_PROC_CHILDREN is optional. Refuse before reporting readiness if
+    # this kernel cannot enumerate the children a subreaper must clean up.
+    return set(map(int, Path("/proc/thread-self/children").read_bytes().split()))
+
+
+def dedicated_login(runtime):
+    # systemd-run with PAMName=login leaves its PAM session helper as our
+    # child across exec. It owns logout and must outlive the trial clients.
+    inherited = children()
+    require(all(Path(f"/proc/{pid}/comm").read_text().strip() == "(sd-pam)" for pid in inherited),
+            "start the trial without background jobs")
+    # An older smoke operator has no login lock. Never contact its socket.
+    # In its presence require an otherwise empty, dedicated PAM scope.
+    try:
+        (runtime / CONTROL).lstat()
+    except FileNotFoundError:
+        return
+    scope = login("show-session", "self", "-p", "Scope", "--value").strip()
+    _, unified, path = Path("/proc/self/cgroup").read_text().strip().partition("0::/")
+    group = Path("/sys/fs/cgroup") / path
+    require(unified and scope and group.name == scope
+            and set(map(int, (group / "cgroup.procs").read_text().split())) == inherited | {os.getpid()}
+            and "nr_descendants 0" in (group / "cgroup.stat").read_text().splitlines(),
+            "another operator may own this login; use a dedicated spare VT")
+
+
+def retire_clients(inherited):
+    # Clients detach with setsid(). The subreaper adopts their trees after
+    # compositor exit. Signal the whole cohort before waiting on any one PID.
+    graceful = monotonic() + 1
+    for sig, deadline in ((signal.SIGTERM, graceful), (signal.SIGKILL, graceful + REAP)):
+        while pids := children() - inherited:
+            # Unreaped direct children retain their PIDs through this pass.
+            for pid in pids:
+                with suppress(ProcessLookupError):
+                    os.kill(pid, sig)
+            reaped = False
+            for pid in pids:
+                fd = os.pidfd_open(pid)
+                try:
+                    if select.select([fd], [], [], max(0, deadline - monotonic()))[0]:
+                        os.waitpid(pid, 0)
+                        reaped = True
+                finally:
+                    os.close(fd)
+            if not reaped:
+                break
+        else:
+            return
+    raise RuntimeError("trial clients did not exit")
+
+
+def connected(port):
+    try:
+        return port.read_text().strip() == "connected"
+    except FileNotFoundError:
+        return False
+
+
+def run_desktop(command, root, env, console, stop, spare, port):
+    watch = select.poll()
+    watch.register(stop, select.POLLIN)
+    watch.register(console, select.POLLPRI)
+    # PR_SET_CHILD_SUBREAPER covers detached grandchildren, without giving
+    # this unprivileged process control of the surrounding login scope.
+    require(ctypes.CDLL(None).prctl(36, 1, 0, 0, 0) == 0, "cannot supervise trial clients")
+    inherited = children()
+    child = subprocess.Popen(command, cwd=root, env=env, process_group=0)
+    exited = None
+    try:
+        exited = os.pidfd_open(child.pid)
+        watch.register(exited, select.POLLIN)
+        # Leaving the VT ends this trial. Do not issue an activation request
+        # on exit: logind cannot condition it on still owning the foreground.
+        while True:
+            # Without a display, native input is intentionally suspended.
+            # End this one-monitor trial rather than strand its operator in
+            # graphics mode. Connector status has no pollable change event.
+            ready = dict(watch.poll(1000))
+            if stop in ready or exited in ready or foreground(console) != spare:
+                break
+            if not connected(port):
+                print("Trial display disconnected.", flush=True)
+                break
+    finally:
+        try:
+            status = retire_group(child, exited)
+        finally:
+            retire_clients(inherited)
+    if exited in ready and stop not in ready and foreground(console) == spare:
+        require(status == 0, f"trial desktop exited {status}")
+        print("Trial desktop exited normally.", flush=True)
+
+
+def desktop(seat, console, stop, root, args):
+    if args.vkms:
+        connector = discover_vkms(Path("/sys/bus/faux/devices/vkms/drm"))
+    else:
+        connector, _ = discover(Path("/sys/class/drm"))
+    ports = [port for port in Path("/sys/class/drm").glob(f"card*-{connector}/status")
+             if connected(port)]
+    require(len(ports) == 1, "trial monitor changed during discovery")
+    profile = configure(root, connector, args.scale, args.show_fps)
+    env = dict(PATH=os.environ["PATH"], HOME=str(root), XDG_RUNTIME_DIR=str(root),
+               LANG="C.UTF-8", SHELL="/bin/sh", LIBSEAT_BACKEND="logind",
+               GTK_USE_PORTAL="0", GDK_BACKEND="wayland", NO_AT_BRIDGE="1")
+    for key in ("USER", "LOGNAME", "XDG_DATA_DIRS", "XKB_CONFIG_ROOT", "FONTCONFIG_FILE"):
+        if key in os.environ:
+            env[key] = os.environ[key]
+    command = ["yambaru", "--native", "--desktop",
+               "--socket", "yambaru-0", "--config", profile]
+    if args.vkms:
+        command.extend(("--drm-driver", "vkms"))
+    spare = "tty" + seat.test.vt
+    require(seat.active() == seat.test and foreground(console) == spare,
+            "spare console lost before startup")
+    if not select.select([stop], [], [], 0)[0]:
+        run_desktop(command, root, env, console, stop, spare, ports[0])
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--scale", type=float, default=1.0, help="1 to 3, in steps of 1/120")
+    parser.add_argument("--show-fps", action="store_true")
+    parser.add_argument("--vkms", action="store_true", help="disposable test guest only")
+    args = parser.parse_args()
+    args.scale = scale_units(args.scale) / 120
+    os.umask(0o077)
+    runtime = private_runtime()
+    with cancellation() as stop, ACTIVE.open("rb", buffering=0) as console:
+        seat = Seat.discover()
+        with seat.claim():
+            dedicated_login(runtime)
+            if not enter(seat, console, stop):
+                return
+            with TemporaryDirectory(prefix="yambaru-trial-", dir=runtime) as directory:
+                desktop(seat, console, stop, Path(directory), args)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except ERRORS as error:
+        sys.exit(f"yambaru-native-trial: {error}")
