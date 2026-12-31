@@ -37,10 +37,10 @@ fn connect(session: &mut Session, id: usize, name: &str, size: (i32, i32)) -> Ou
         .graphics
         .outputs
         .get(name)
-        .copied()
+        .cloned()
         .unwrap_or_default();
     let head = state
-        .map_scanout(id, "software", name, mode, config)
+        .map_scanout(id, "software", name, mode, &config)
         .unwrap();
     let pixels = crate::session::render::upright_mode(&head).unwrap().size;
     let image = Image::new(

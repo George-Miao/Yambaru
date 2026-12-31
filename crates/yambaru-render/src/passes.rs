@@ -7,7 +7,7 @@ use yambaru_core::geometry::Magnification;
 use crate::effects::{self, Panel};
 use crate::scene::{Destination, clip};
 use crate::window::{edges, intersect};
-use crate::{Damage, Draw, Error, Plan, Window, WindowScene};
+use crate::{Damage, DisplayCalibration, Draw, Error, Plan, Window, WindowScene};
 
 /// Privacy is resolved once, before inspecting, retaining or recording any
 /// source. A redacted placement has geometry but no texture or metadata.
@@ -38,6 +38,7 @@ pub(crate) struct Scene<'a> {
     pub damage: Option<Damage<'a>>,
     pub repaint: vk::Rect2D,
     pub magnification: Magnification,
+    pub calibration: Option<&'a DisplayCalibration>,
     denied: Vec<bool>,
 }
 
@@ -63,8 +64,11 @@ impl<'a> Scene<'a> {
             windows,
             damage,
             magnification,
+            calibration,
         } = scene;
-        let target = dest.color().unwrap_or(Target::SDR);
+        let target = dest.color();
+        let calibration = calibration.filter(|_| target.is_some_and(|t| t.kind() == Kind::Sdr));
+        let target = target.unwrap_or(Target::SDR);
         let capture = target.kind() == Kind::Capture;
         if !magnification.fits(plan.size) || (capture && magnification != Magnification::default())
         {
@@ -137,6 +141,7 @@ impl<'a> Scene<'a> {
             windows,
             damage,
             magnification,
+            calibration,
             repaint: vk::Rect2D::default().extent(vk::Extent2D {
                 width: plan.size[0],
                 height: plan.size[1],

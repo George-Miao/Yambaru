@@ -6,6 +6,7 @@ use std::rc::Rc;
 
 use ash::vk;
 pub use upload::Upload;
+use yambaru_color::Calibration;
 
 use crate::device::{Gpu, Mapped};
 use crate::dmabuf::Allocation;
@@ -177,6 +178,20 @@ impl Drop for Image {
             Some(Memory::Upload(map)) => self.gpu.recycle(map),
             None => {}
         }
+    }
+}
+
+/// An SDR display transform prepared for one renderer. Clones share the
+/// immutable profile and its device-code thresholds.
+#[derive(Clone, Debug)]
+pub struct DisplayCalibration {
+    profile: Calibration,
+    pub(crate) table: Texture,
+}
+
+impl DisplayCalibration {
+    pub fn profile(&self) -> &Calibration {
+        &self.profile
     }
 }
 

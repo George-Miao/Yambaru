@@ -38,7 +38,7 @@ def output(role, frame):
                   sdr_white_nits=203, peak_nits=2000 if is_hdr else None)
     return dict(driver="amdgpu", drm_primary=[226, 1], backend="vulkan", generation=8 if is_hdr else 3,
                 connector="DP-1" if is_hdr else "HDMI-A-1", width=1920, height=1080, refresh_mhz=60000,
-                scale=1.0, rotation=0, temperature_kelvin=6500, presented_frame=frame,
+                scale=1.0, rotation=0, temperature_kelvin=6500, icc_configured=False, presented_frame=frame,
                 vrr=dict(active=False, pending=False), direct_scanout=dict(active=False), signal=signal)
 
 
@@ -112,6 +112,7 @@ class Readings(unittest.TestCase):
             ("head", "generation", 9, "route"), ("head", "drm_primary", [226, 2], "route"),
             ("head", "presented_frame", 21, "frame"), ("head", "presented_frame", None, "flip"),
             ("head", "rotation", 90, "unrotated"), ("head", "temperature_kelvin", 3000, "neutral"),
+            ("head", "icc_configured", True, "neutral"),
             ("signal", "presented", "sdr", "settled"), ("signal", "format", "XR24", "settled"),
             ("signal", "settled", False, "settled"), ("signal", "fallback_reason", "test", "settled"),
             ("signal", "sdr_white_nits", 400, "settled"), ("signal", "link_bpc", 8, "link"),

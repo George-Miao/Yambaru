@@ -5,6 +5,14 @@ use tempfile::tempdir;
 
 use super::*;
 
+fn load<T>(path: &Path, prepare: impl FnOnce(Table) -> io::Result<T>) -> io::Result<T> {
+    let (result, inputs) = super::load(path, prepare)?;
+    for check in [Input::verify_bytes, Input::verify_path] {
+        inputs.iter().try_for_each(check)?;
+    }
+    Ok(result)
+}
+
 #[test]
 fn declaring_directory_and_order_determine_every_layer() {
     let dir = tempdir().unwrap();
@@ -166,6 +174,26 @@ fn individual_and_aggregate_byte_limits_are_independent() {
     );
     fs::write(&extra, padded("version=1", limit - source.len() + 1)).unwrap();
     assert!(load(&root, Ok).is_err());
+}
+
+#[test]
+fn admission_pins_the_link_target_before_reading() {
+    let dir = tempdir().unwrap();
+    let link = dir.path().join("current");
+    fs::write(dir.path().join("first"), b"first").unwrap();
+    fs::write(dir.path().join("other"), b"other").unwrap();
+    symlink("first", &link).unwrap();
+    let input = Input::read(link.clone(), |before| {
+        assert!(before.is_file());
+        fs::remove_file(&link)?;
+        symlink("other", &link)
+    })
+    .unwrap();
+    assert_eq!(input.bytes, b"first");
+    assert_eq!(
+        input.verify_path().unwrap_err().kind(),
+        io::ErrorKind::InvalidData
+    );
 }
 
 #[test]

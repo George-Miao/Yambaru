@@ -27,3 +27,4 @@ yambaru-render.workspace = true
 tempfile.workspace = true
 wayland-protocols-misc.workspace = true
 wayland-protocols-wlr.workspace = true
+yambaru-color-tests.workspace = true

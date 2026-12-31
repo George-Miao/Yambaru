@@ -6,3 +6,4 @@ publish = false
 
 [dev-dependencies]
 naga.workspace = true
+yambaru-color-tests.workspace = true

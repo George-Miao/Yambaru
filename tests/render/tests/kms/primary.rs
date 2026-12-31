@@ -105,6 +105,78 @@ fn expect_black(host: &Host, output: &Output) {
     );
 }
 
+fn pending_flip(client: &mut Client) {
+    client.drain_available();
+    assert!(
+        client
+            .events()
+            .iter()
+            .all(|e| matches!(e, Event::Window(_)))
+    );
+}
+
+fn calibration(client: &mut Client, host: &Host, first: &Output, global: u32, size: [u32; 2]) {
+    let gray = [128, 128, 128, 255];
+    let reference = client.shm_plane(28, size, gray);
+    client.commit(&reference, 28);
+    let neutral = presented(client, host, first, global, 28, false)
+        .sent
+        .unwrap();
+    assert!(neutral[..3].iter().all(|v| v.abs_diff(128) <= 1));
+    checkpoint("gray-composed");
+
+    let plane = client.plane(29, size, gray);
+    plane.commit(client, 29);
+    presented(client, host, first, global, 29, true);
+    checkpoint("gray-primary");
+
+    // No new attach or export. Pause after each replacement submission,
+    // before dispatching its flip, to check ownership of the old plane.
+    let calibrated = host.calibrate(first, true, || pending_flip(client));
+    assert_eq!(calibrated.reason, Some(DirectReason::Color));
+    let [b, g, r, a] = calibrated.sent.unwrap();
+    // Linear device curves expose sRGB code 128 as 0.216 of SDR white.
+    assert!([b, g, r].into_iter().all(|v| v.abs_diff(55) <= 1));
+    assert_eq!(a, 255);
+    client.expect(Event::Release(29));
+    checkpoint("gray-calibrated");
+
+    let restored = host.calibrate(first, false, || pending_flip(client));
+    assert_ne!(restored.reason, Some(DirectReason::Color));
+    assert_eq!(restored.sent, Some(neutral));
+    checkpoint("gray-restored");
+
+    // Reattach the same released buffer without touching its contents.
+    plane.commit(client, 30);
+    presented(client, host, first, global, 30, true);
+    assert!(!client.events().contains(&Event::Release(29)));
+    checkpoint("gray-eligible");
+
+    // A simultaneous still forces a handoff of the confirmed plane. Inspect
+    // that first real flip, not a later repaint from the deferred workspace.
+    let (replacement, pixels) = host.calibrate_and_capture(first, || pending_flip(client));
+    assert_eq!(replacement.reason, Some(DirectReason::Capture));
+    assert_eq!(replacement.sent, calibrated.sent);
+    client.expect(Event::Release(29));
+    // Capture reserves 10% headroom: encode 0.216 / 1.1 as sRGB, without ICC.
+    let [b, g, r, a] = pixels.as_chunks::<4>().0[first.width as usize * 100 + 88];
+    assert!([b, g, r].into_iter().all(|v| (122..=123).contains(&v)));
+    assert_eq!(a, 255);
+    checkpoint("gray-handoff");
+
+    let restored = host.calibrate(first, false, || pending_flip(client));
+    assert_eq!(restored.sent, Some(neutral));
+    plane.commit(client, 31);
+    presented(client, host, first, global, 31, true);
+
+    let frame = client.plane(13, size, WHITE);
+    frame.commit(client, 13);
+    presented(client, host, first, global, 13, true);
+    client.expect(Event::Release(29));
+    host.point(96.);
+    client.expect(Event::Release(13));
+}
+
 pub(super) fn exercise(socket: &Path, host: &Host) {
     let (mut client, first, global, size) = fullscreen(socket, host);
     let away = f64::from(first.width) + 96.;
@@ -132,15 +204,7 @@ pub(super) fn exercise(socket: &Path, host: &Host) {
     let black = client.plane(12, size, BLACK);
     host.hold_primary(&first);
     black.commit(&mut client, 12);
-    let pending = host.observe_primary(&first, || {
-        client.drain_available();
-        assert!(
-            client
-                .events()
-                .iter()
-                .all(|e| matches!(e, Event::Window(_)))
-        );
-    });
+    let pending = host.observe_primary(&first, || pending_flip(&mut client));
     assert_eq!(
         presented(&mut client, host, &first, global, 12, true).target,
         pending
@@ -175,12 +239,8 @@ pub(super) fn exercise(socket: &Path, host: &Host) {
         Some(DirectReason::Layout)
     );
     checkpoint("offset-composed");
+    calibration(&mut client, host, &first, global, size);
 
-    let frame = client.plane(13, size, WHITE);
-    frame.commit(&mut client, 13);
-    presented(&mut client, host, &first, global, 13, true);
-    host.point(96.);
-    client.expect(Event::Release(13));
     let fallback = |client: &mut Client, id, dimensions, reason| {
         let frame = client.plane(id, dimensions, WHITE);
         frame.commit(client, id);

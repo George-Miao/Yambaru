@@ -4,7 +4,7 @@ Use the [delivery map](#delivery-map) to find a stage. Each checklist has expand
 
 See [AGENTS.md](../AGENTS.md) for ownership and review, and the README for the [target demo](../README.md#target-demo), [runtime contracts](../README.md#architecture) and [test fixtures](../README.md#test-pipeline).
 
-**Active: per-display ICC calibration (S11.3).** Validate monitor profiles before applying them. Compare color patches on independently calibrated displays and keep screenshots and shared video in their own color space. This work runs ahead of gate C. Gate A still needs Framework pad and physical HDR evidence, B needs the native demo and C needs the deferred performance work.
+**Active: manual desktop trial (S02.1, S07.2).** Prepare an isolated login on a spare VT without switching the current desktop. Start the external wallpaper and Waybar only on manual entry. Verify exit and cancellation in a guest. Physical Framework entry still needs authorization. Gate A needs physical pad and HDR evidence, B needs the native demo and C needs the deferred performance work.
 
 ## Delivery map
 
@@ -725,6 +725,8 @@ Keep rendering on the session thread. The misses include software rendering and 
 **S11.2** [Drawing tablets](../README.md#drawing-tablets) can target a connector, the display with keyboard focus or the visible content of the focused window. Headless tablet-v2 clients checked independent tool lifetimes, pressure and tilt, cursor hotspots, popup changes under a stationary pen and hover on a rotated 150% display. A mouse click or strip pan cancelled a held stroke even when both button edges arrived together. Focus loss, lock and unplug also ended delivery. The device guest checked tip focus, barrel clicks, reload and balanced removal with a virtual USB pen. In the installed session, a missing connector stayed silent, then a reload delivered pressure to the focused app. Physical tablet behavior remains unverified.
 
 **S11.2** [Desktop magnification](../README.md#desktop-magnification) follows the pointer or, on a keyboard-only seat, the display with keyboard focus. A held pen stayed on its first client while the magnified picture crossed the tile boundary. Tests checked its first displayed cursor, pressure, a rotated 150% display and unplug. With two Vulkan outputs, a failed flip left the previous touch map active. The new display waited for the old zoom to retire, including when an on-demand panel handed back the keyboard without closing. The lock and sharing indicator remained visible at 1x. Screenshots and monitor video kept the full scene. In the installed guest, touchscreen input followed 2x, 4x, 2x and reset to 1x. These are software and virtual-device results.
+
+**S11.3** [Display ICC profiles](../README.md#display-icc-profiles) are opt-in for each SDR monitor. The CPU and Vulkan fixtures covered mixed primaries, dark steps, flat channel responses and calibrated SDR recovery after HDR. The optical reference adapts the source primaries to the ICC white independently. Hotplug restored the profile by connector. A rejected flip or reload kept the last displayed transform. Enabling and removing a profile left the screenshot and stream transforms alone. The VKMS guest compared scanout on both heads, including the first composed frame when an export displaced a direct primary. The installed session checked literal paths and rollback after a bad replacement. These results use synthetic profiles, not a measured Framework panel. Independent mirrors and private virtual displays remain open.
 
 ## Deferred scope
 

@@ -64,6 +64,8 @@ pub struct NativeOutput<'a> {
     pub white_nits: u16,
     /// Requested display adjustment, not a panel measurement or flip receipt.
     pub temperature_kelvin: u16,
+    /// Configuration only. A PQ signal bypasses even a configured profile.
+    pub icc_configured: bool,
     pub vrr_mode: VrrMode,
     /// The current policy permits adaptive scanout on this output.
     pub vrr_eligible: bool,
@@ -137,6 +139,12 @@ impl NativeStatus<'_> {
                 signal: screen.reported_signal(),
                 white_nits: screen.requested_white(),
                 temperature_kelvin: screen.temperature.kelvin(),
+                icc_configured: self
+                    .state
+                    .graphics
+                    .outputs
+                    .get(&screen.mode.connector)
+                    .is_some_and(|o| o.calibration.is_some()),
                 direct_scanout: screen.direct_scanout,
                 // Policy gates new submissions, not the last confirmed plane.
                 direct_active: measure
@@ -256,7 +264,7 @@ struct Screen {
     direct_reason: Option<DirectReason>,
     // None forces reconciliation after a flip even if policy did not change.
     vrr_request: Option<bool>,
-    filter: Option<Box<temperature::Filter>>,
+    filter: Option<temperature::Filter>,
     receipt: Receipt,
     // Only a matching, confirmed flip lets the next alternating slot reuse
     // these pixels. The display never lends it before then.
@@ -500,12 +508,12 @@ impl Native {
         config: &GraphicsConfig,
     ) {
         let mut switching = false;
+        let fallback = OutputConfig::default();
         for screen in &mut self.screens {
             let output = config
                 .outputs
                 .get(&screen.mode.connector)
-                .copied()
-                .unwrap_or_default();
+                .unwrap_or(&fallback);
             if screen.stage_signal(output) {
                 switching = true;
                 if let Some(gpu) = gpu.as_deref_mut() {
@@ -522,17 +530,25 @@ impl Native {
                     gpu.request_scanout(state, screen.mode.id.get() as usize);
                 }
             }
-            let next = output.temperature;
-            if screen.temperature == next {
+            let tint_changed = screen.temperature != output.temperature;
+            let previous = state
+                .graphics
+                .outputs
+                .get(&screen.mode.connector)
+                .and_then(|o| o.calibration.as_ref());
+            if !tint_changed && previous == output.calibration.as_ref() {
                 continue;
             }
-            screen.temperature = next;
+            screen.temperature = output.temperature;
+            screen.damage = None;
             if let Some(gpu) = gpu.as_deref_mut() {
-                screen.damage = None;
-                gpu.set_temperature(state, screen.mode.id.get() as usize, next);
+                if tint_changed {
+                    gpu.set_temperature(state, screen.mode.id.get() as usize, output.temperature);
+                }
             } else {
-                screen.filter = temperature::Filter::new(next);
-                state.dirty = true;
+                screen.filter =
+                    temperature::Filter::new(output.temperature, output.calibration.as_ref());
+                screen.dirty = true;
             }
         }
         if switching {
@@ -1020,7 +1036,7 @@ impl Native {
             .graphics
             .outputs
             .get(&mode.connector)
-            .copied()
+            .cloned()
             .unwrap_or_default();
         let renderer_pq = gpu.is_some() && state.buffers.renderer().supports_hdr();
         let signal =
@@ -1031,7 +1047,7 @@ impl Native {
             refresh: i32::try_from(mode.refresh_mhz).map_err(io::Error::other)?,
         };
         let id = mode.id.get() as usize;
-        let head = state.map_scanout(id, &mode.driver, &mode.connector, timing, config)?;
+        let head = state.map_scanout(id, &mode.driver, &mode.connector, timing, &config)?;
         let mut screen = Screen {
             mode,
             head,
@@ -1045,7 +1061,7 @@ impl Native {
             direct_reason: Some(DirectReason::NoBuffer),
             vrr_request: Some(false),
             filter: if gpu.is_none() {
-                temperature::Filter::new(config.temperature)
+                temperature::Filter::new(config.temperature, config.calibration.as_ref())
             } else {
                 None
             },
@@ -1098,7 +1114,7 @@ impl State {
         driver: &str,
         connector: &str,
         timing: Mode,
-        config: OutputConfig,
+        config: &OutputConfig,
     ) -> io::Result<Output> {
         let output = Output::new(
             connector.to_owned(),

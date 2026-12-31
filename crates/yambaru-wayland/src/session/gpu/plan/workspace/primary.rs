@@ -4,25 +4,25 @@
 use std::time::{Duration, Instant};
 
 use wayland_server::Resource;
-use yambaru_color::{Color as SourceColor, Target as Destination};
+use yambaru_color::Color as SourceColor;
 use yambaru_render::lease::Commit;
-use yambaru_render::{Error, Format, Target, Transform};
+use yambaru_render::{Draw, Error, Format, Plan, Target, Transform, WindowScene};
 
-use super::{Head, Receipt, State, Workspace};
+use super::{Head, Receipt, Resolve, State, Workspace};
 use crate::DirectReason;
 use crate::session::scene::Queued;
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Default)]
 pub(super) enum Handoff {
     #[default]
     Idle,
     Requested,
-    Submitted,
+    Submitted(Resolve),
 }
 
 impl Workspace {
     pub(in crate::session::gpu) fn request_copy(&mut self, still: bool) {
-        if self.handoff != Handoff::Submitted {
+        if !self.copy_submitted() {
             self.handoff = if still
                 && self.pending.is_none()
                 && self.shown.as_ref().is_some_and(|s| s.current && s.direct)
@@ -35,15 +35,20 @@ impl Workspace {
     }
 
     pub(in crate::session::gpu) fn copy_requested(&self) -> bool {
-        self.handoff == Handoff::Requested
+        matches!(self.handoff, Handoff::Requested)
+    }
+
+    fn copy_submitted(&self) -> bool {
+        matches!(self.handoff, Handoff::Submitted(_))
     }
 
     pub(in crate::session::gpu) fn confirm_copy(&mut self, at: Duration) -> bool {
-        if self.handoff != Handoff::Submitted {
+        let Handoff::Submitted(resolve) = std::mem::take(&mut self.handoff) else {
             return false;
-        }
-        self.handoff = Handoff::Idle;
-        self.shown.as_mut().unwrap().direct = false;
+        };
+        let shown = self.shown.as_mut().unwrap();
+        shown.direct = false;
+        shown.resolve = resolve;
         self.presented = at;
         true
     }
@@ -51,7 +56,7 @@ impl Workspace {
     // A queued composition already supplies the required replacement, but
     // a read must wait for it to be shown before trusting its receipt.
     pub(in crate::session::gpu) fn needs_composition(&self) -> bool {
-        self.handoff != Handoff::Submitted
+        !self.copy_submitted()
             && self
                 .pending
                 .as_ref()
@@ -97,7 +102,7 @@ impl Head {
     pub(in crate::session::gpu) fn stale_copy(&self, state: &State) -> bool {
         self.workspace
             .as_ref()
-            .is_some_and(|scene| scene.handoff == Handoff::Submitted)
+            .is_some_and(|scene| scene.copy_submitted())
             && !self.source_mapped(state)
     }
 
@@ -112,18 +117,34 @@ impl Head {
         let workspace = self.workspace.as_mut().unwrap();
         let shown = workspace.shown.as_ref().unwrap();
         let start = Instant::now();
-        let frame = state.buffers.renderer().copy_xrgb(
-            target,
-            deadline,
-            &shown.scene.samples[0].texture,
-            // A confirmed direct flip always showed the identity view.
-            Default::default(),
-        )?;
+        // The primary proved a single native-size sRGB image at the identity
+        // view. Freeze that image, but resolve it for the current SDR display.
+        let texture = &shown.scene.samples[0].texture;
+        let calibration = self.calibration.as_ref();
+        let resolve = Resolve::new(self.destination, calibration);
+        let renderer = state.buffers.renderer();
+        let frame = if resolve.unadjusted() {
+            renderer.copy_xrgb(target, deadline, texture, Default::default())?
+        } else {
+            let plan = Plan {
+                target,
+                deadline,
+                size: texture.size(),
+                draws: &[Draw::new(texture, [0; 2])],
+                cursor: None,
+                readback: false,
+            };
+            let scene = WindowScene {
+                calibration,
+                ..Default::default()
+            };
+            renderer.windows(plan, self.destination, 0, scene)?
+        };
         #[cfg(feature = "test-input")]
         self.trace.started(start);
         self.queue.submit(frame, Vec::new())?;
         self.next = start + self.refresh;
-        workspace.handoff = Handoff::Submitted;
+        workspace.handoff = Handoff::Submitted(resolve);
         let lock = state.lock_frame(self.id);
         let queued = &mut state.head(self.id).queued;
         queued.lock = Some(lock);
@@ -133,11 +154,7 @@ impl Head {
 }
 
 impl Receipt {
-    pub(super) fn xrgb_source(
-        &self,
-        queued: &Queued,
-        destination: Destination,
-    ) -> Result<Commit, DirectReason> {
+    pub(super) fn xrgb_source(&self, queued: &Queued) -> Result<Commit, DirectReason> {
         use DirectReason::*;
         let plan = queued.workspace.as_ref().unwrap();
         if self.passive || !plan.fullscreen() || queued.withdrawn {
@@ -163,7 +180,7 @@ impl Receipt {
         if sample.transient {
             return Err(Layers);
         }
-        if destination != Destination::SDR || sample.color != SourceColor::SRGB {
+        if !self.resolve.unadjusted() || sample.color != SourceColor::SRGB {
             return Err(Color);
         }
         if sample.format != Format::Xrgb8888 {

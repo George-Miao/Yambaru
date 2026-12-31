@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::io;
 
 use smithay::utils::Transform;
-use yambaru_color::{Target, Temperature};
+use yambaru_color::{Calibration, Target, Temperature};
 use yambaru_core::geometry::Scale;
 use yambaru_kms::{SignalPolicy, VideoMode};
 use yambaru_render::effects::{Program, WindowProgram};
@@ -40,7 +40,7 @@ pub enum VrrMode {
 
 /// Geometry is fixed per connector generation. Signal and presentation
 /// policy can be reloaded without changing the display layout.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct OutputConfig {
     pub mode: SignalPolicy,
     pub vrr: VrrMode,
@@ -52,6 +52,8 @@ pub struct OutputConfig {
     pub white_nits: u16,
     /// Post-composition display white point, separate from signal policy.
     pub temperature: Temperature,
+    /// Validated RGB monitor profile. Applied only to SDR display pixels.
+    pub calibration: Option<Calibration>,
     /// Physical pixels per logical pixel. Only the desktop permits a value
     /// other than 1×.
     pub scale: Scale,
@@ -78,6 +80,7 @@ impl Default for OutputConfig {
             rotation: OutputRotation::default(),
             white_nits: Target::SDR.white(),
             temperature: Temperature::NEUTRAL,
+            calibration: None,
             scale: Scale::new(120).unwrap(),
         }
     }
@@ -192,6 +195,12 @@ impl Session {
         }
         for output in config.outputs.values() {
             OutputConfig::scale_120(output.scale.units())?;
+            if !desktop && output.calibration.is_some() {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "display calibration requires the native desktop",
+                ));
+            }
             if !desktop && output.direct_scanout {
                 return Err(io::Error::new(
                     io::ErrorKind::Unsupported,
@@ -241,6 +250,9 @@ impl Session {
             config.effect != self.state.graphics.effect || hook != self.state.window_hook.as_ref();
         if desktop {
             config.normalize_desktop_privacy()?;
+            if let Some(gpu) = &mut self.gpu {
+                gpu.calibrate(&mut self.state, &config)?;
+            }
         } else if effects_changed && self.gpu.is_some() {
             self.state
                 .buffers

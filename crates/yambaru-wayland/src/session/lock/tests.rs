@@ -93,6 +93,7 @@ fn parked_or_unverified_scanout_cannot_reuse_a_previous_flip() {
         },
         white_nits: 203,
         temperature_kelvin: 6500,
+        icc_configured: false,
         direct_scanout: false,
         direct_active: false,
         direct_reason: Some(crate::DirectReason::Disabled),

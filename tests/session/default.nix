@@ -1124,6 +1124,10 @@ let
         virtualisation = offline;
       };
 
+  monitor = pkgs.runCommand "linear-display.icc" { } ''
+    ${pkgs.python3}/bin/python ${./monitor.py} > "$out"
+  '';
+
   castVm =
     sessionName: params:
     sessionVm
@@ -1139,6 +1143,7 @@ let
         environment.etc = {
           "session-test/cast-guest".source = ./cast.py;
           "session-test/cast-python".source = castPython;
+          "session-test/linear-display.icc".source = monitor;
         };
         virtualisation = offline;
       };
@@ -1341,6 +1346,14 @@ in
     assert rejected { outputs.DP-1.temperature_kelvin = 1999; };
     assert rejected { outputs.DP-1.temperature_kelvin = 10001; };
     assert rejected { outputs.DP-1.temperature_kelvin = 4500.5; };
+    assert rejected { outputs.DP-1.icc_profile = true; };
+    assert rejected { outputs.DP-1.icc_profile = ""; };
+    assert rejected { outputs.DP-1.icc_profile = "display.icc"; };
+    assert rejected { outputs.DP-1.icc_profile = "~/display.icc"; };
+    assert rejected { outputs.DP-1.icc_profile = "/" + builtins.substring 0 1 "é"; };
+    assert rejected { outputs.DP-1.icc_profile = "/" + lib.concatStrings (lib.replicate 2048 "é"); };
+    assert
+      !(rejected { outputs.DP-1.icc_profile = "/x" + lib.concatStrings (lib.replicate 2047 "é"); });
     assert rejected { outputs.DP-1.scale = 1.001; };
     assert rejected { outputs.DP-1.rotation = 45; };
     assert rejected { outputs.DP-1.rotation = 90.0; };
@@ -2119,6 +2132,11 @@ in
       assert profile["outputs"]["Virtual-1"]["scale"] == 1.5
       assert profile["outputs"]["Virtual-1"]["timing"] == {"width": 1280, "height": 720, "refresh_mhz": 60001}
       assert profile["outputs"]["DP-1"] == {"mode": "auto"}
+      calibrated = tomllib.loads(Path("${
+        file { outputs.DP-1.icc_profile = "/opt/Écran/$HOME/../display profile.icc "; }
+      }").read_text())
+      assert calibrated["outputs"]["DP-1"] == {"icc_profile": "/opt/Écran/$HOME/../display profile.icc "}
+      print("session: ICC paths preserved literally")
       assert profile["outputs"]["DP-2"]["mode"] == "hdr"
       assert profile["outputs"]["DP-2"]["white_nits"] == 180
       assert profile["outputs"]["DP-2"]["temperature_kelvin"] == 4100

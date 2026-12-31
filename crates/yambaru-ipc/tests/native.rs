@@ -93,6 +93,7 @@ fn output(generation: u64) -> Output {
         rotation: 0,
         scale: 1.0,
         temperature_kelvin: None,
+        icc_configured: None,
         vrr: None,
         direct_scanout: None,
         signal: SDR,
@@ -146,6 +147,7 @@ fn explicit_queries_sample_local_state_without_publishing_motion_revisions() {
                 "drm_primary",
                 "timing_fallback",
                 "temperature_kelvin",
+                "icc_configured",
                 "vrr",
                 "direct_scanout",
                 "fps",
@@ -159,6 +161,7 @@ fn explicit_queries_sample_local_state_without_publishing_motion_revisions() {
             assert_eq!(original.outputs[0].drm_primary, None);
             assert_eq!(original.outputs[0].rotation, 0);
             assert_eq!(original.outputs[0].temperature_kelvin, None);
+            assert_eq!(original.outputs[0].icc_configured,None);
             assert_eq!(original.outputs[0].vrr, None);
             assert_eq!(original.outputs[0].direct_scanout, None);
             assert_eq!(original.outputs[0].signal.settled, None);
@@ -180,6 +183,7 @@ fn explicit_queries_sample_local_state_without_publishing_motion_revisions() {
                 current.outputs[0].backend = Some(Backend::Pixman);
                 current.outputs[0].rotation = 90;
                 current.outputs[0].temperature_kelvin = Some(3850);
+                current.outputs[0].icc_configured=Some(true);
                 current.outputs[0].vrr = Some(Vrr {
                     requested: VrrPolicy::Fullscreen,
                     capable: true,
@@ -544,6 +548,7 @@ fn full_native_report_with_direct_scanout_and_escaped_names_fits_one_frame() {
                     rotation: 270,
                     scale: 3.0,
                     temperature_kelvin: Some(10_000),
+                    icc_configured: Some(false),
                     vrr: Some(Vrr {
                         requested: VrrPolicy::Fullscreen,
                         capable: true,

@@ -840,7 +840,8 @@ repeat_rate_hz = 31
 
 Only `--desktop` accepts `scale`. It defaults to 1 and ranges from 1 to 3
 in steps of 1/120. You can reload [signal mode and reference white](#output-color-and-protected-windows),
-[color temperature](#display-temperature), [variable refresh](#variable-refresh)
+[color temperature](#display-temperature), [ICC profiles](#display-icc-profiles),
+[variable refresh](#variable-refresh)
 and [direct scanout](#direct-scanout). Changing scale, rotation or timing
 rejects the entire update. Restart the session for those changes.
 
@@ -874,6 +875,37 @@ The adjustment dims selected color channels. It works on SDR and HDR
 outputs without changing reference white, the monitor mode or colors sent
 to screenshots or screen sharing. A temperature change alone does not
 interrupt a share. It does not calibrate the panel.
+
+### Display ICC profiles
+
+Use a profile measured for the named monitor. Only the desktop accepts it.
+
+```toml
+[outputs."eDP-1"]
+icc_profile = "/etc/color/Framework.icc"
+```
+
+Use an absolute path, not `~` or a shell variable. [Check the settings](#check-desktop-settings)
+with the file in place, then [reload](#reload-desktop-settings). Reload also
+rereads a replaced file at the same path. A missing, unreadable or unsupported
+profile rejects the entire update, including for disconnected outputs. Remove
+`icc_profile` and reload to restore the normal display transfer.
+
+Use an ICC v2 or v4 RGB monitor profile with D50 XYZ colorants and monotonic
+channel curves. LUT profiles and separate video-card gamma tables are not
+supported. Use sampled curves with up to 65,536 entries or parametric
+curves with exponents from 1/8 to 8. Curves must span at least half the
+linear range. A regular file can contain up to 1,024 tags in 4 MiB. Up to
+16 connectors may specify profiles, counting at most 16 MiB in total,
+including repeated paths.
+
+The compositor applies [temperature](#display-temperature) first, then the
+monitor's matrix and inverse curves. This requires composition on that
+monitor. PQ output bypasses the profile. If an HDR request falls back to
+SDR, the profile applies. Screenshots and shares keep their own colors;
+reloading only the profile does not interrupt a share. `yam snapshot`
+reports `native.outputs[].icc_configured`, not the file path or a panel
+measurement. Check the presented signal separately.
 
 ### Variable refresh
 
@@ -919,8 +951,8 @@ direct_scanout = true
 ```
 
 This requires a Vulkan desktop, an unrotated SDR output at scale 1,
-`white_nits = 203`, `temperature_kelvin = 6500` and a single unobscured
-fullscreen surface. The surface must use an opaque, linear XRGB8888
+`white_nits = 203`, `temperature_kelvin = 6500`, no ICC profile and a single
+unobscured fullscreen surface. The surface must use an opaque, linear XRGB8888
 DMA-BUF in sRGB, starting at offset zero, with exactly the output's pixel
 dimensions. A fullscreen request alone is not enough. The pointer must be
 off the output or hidden. Overlays, protected content, captures, effects,
@@ -2754,8 +2786,8 @@ python3 -I -B tests/host/hdr.py "$run"
 A passing file check cannot rule out an intervening mode change. Inspect
 the full trace as well. Each pair must identify the same confirmed frame. Each phase must advance
 on every output. Retry the measurement if the frame changes inside a pair.
-Use unrotated scale-1 displays, neutral temperature, fixed refresh, Vulkan
-composition and 203-nit white. The checker compares the RGB levels with
+Use unrotated scale-1 displays, neutral temperature, no ICC profiles, fixed
+refresh, Vulkan composition and 203-nit white. The checker compares the RGB levels with
 the expected transforms, including the HDR shoulder. It needs two distinct
 highlight patches above reference white and below the reported peak. A
 6-bit SDR peer must use full-range RGB. HDR still requires at least 10 bits.

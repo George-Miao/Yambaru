@@ -20,6 +20,7 @@ pub(crate) struct Pipeline {
     pub layout: vk::PipelineLayout,
     pub compose: vk::Pipeline,
     pub sdr: vk::Pipeline,
+    pub calibrated: vk::Pipeline,
     pub copy: vk::Pipeline,
     pub hdr: vk::Pipeline,
     pub reduce: vk::Pipeline,
@@ -73,6 +74,7 @@ impl Pipeline {
         }
         self.compose = self.create(device, self.shader, WORKING, c"fragment")?;
         self.sdr = self.create(device, self.shader, RGB, c"resolve")?;
+        self.calibrated = self.create(device, self.shader, RGB, c"calibrated")?;
         if output.bytes.is_some() {
             self.copy = self.create(device, self.shader, BYTES, c"copy_xrgb")?;
         }
@@ -175,6 +177,7 @@ impl Pipeline {
         unsafe {
             device.destroy_pipeline(self.compose, None);
             device.destroy_pipeline(self.sdr, None);
+            device.destroy_pipeline(self.calibrated, None);
             device.destroy_pipeline(self.copy, None);
             device.destroy_pipeline(self.hdr, None);
             device.destroy_pipeline(self.reduce, None);

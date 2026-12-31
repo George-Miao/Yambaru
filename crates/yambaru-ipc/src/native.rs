@@ -122,6 +122,10 @@ pub struct Output {
     /// omit this even on a neutral display.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub temperature_kelvin: Option<u16>,
+    /// Monitor profile requested for SDR, not proof of a calibrated flip.
+    /// Neither the file name nor its contents are public.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icc_configured: Option<bool>,
     /// Omitted on providers predating adaptive refresh support.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vrr: Option<Vrr>,

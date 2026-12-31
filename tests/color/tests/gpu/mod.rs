@@ -6,6 +6,7 @@ use yambaru_render::{Draw, Format, Frame, Layout, Plan, Renderer, Texture};
 
 use crate::oracle::{Alpha, Destination, Light, Source, WHITE, pq_code, pq_nits};
 
+mod calibration;
 mod privacy;
 mod scene;
 

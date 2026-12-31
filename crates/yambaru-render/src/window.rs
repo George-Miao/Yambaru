@@ -3,7 +3,7 @@ use yambaru_color::style::{Role, Style};
 use yambaru_core::geometry::Magnification;
 
 use crate::effects::{Animation, Event, Panel};
-use crate::{Error, History};
+use crate::{DisplayCalibration, Error, History};
 
 /// Rectangles are half-open head-local physical pixels before magnification,
 /// left/top/right/bottom. The caller unions old and new footprints (including
@@ -26,6 +26,10 @@ pub struct WindowScene<'a> {
     /// Applied only at display resolve, after the cursor. Captures require
     /// the identity view. Linear readback and history always remain unscaled.
     pub magnification: Magnification,
+
+    /// Replaces the final sRGB encoding only on an SDR display. HDR and
+    /// capture ignore this profile, including its renderer ownership.
+    pub calibration: Option<&'a DisplayCalibration>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]

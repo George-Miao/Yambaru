@@ -14,7 +14,7 @@ pub(super) struct Request {
 }
 
 impl Screen {
-    pub(super) fn stage_signal(&mut self, output: OutputConfig) -> bool {
+    pub(super) fn stage_signal(&mut self, output: &OutputConfig) -> bool {
         let applied = Request {
             mode: self.signal.policy,
             white: self.white_nits,

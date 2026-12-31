@@ -110,26 +110,36 @@ fn color_map(rgb: vec3f, kind: u32, peak: f32) -> vec3f {
 
 // 4x4 Bayer threshold centered in each bin. Use one offset for all channels
 // to keep neutrals neutral. Only the last rounding step sees this threshold.
-fn color_threshold(pixel: vec2u, seed: u32) -> f32 {
+fn color_rank(pixel: vec2u, seed: u32) -> u32 {
     let y = pixel.y + (seed >> 2u);
     let x = (pixel.x + seed) ^ y;
-    let rank = ((x & 1u) << 3u) | ((y & 1u) << 2u) | (x & 2u) | ((y & 2u) >> 1u);
-    return (f32(rank) + 0.5) / 16.0;
+    return ((x & 1u) << 3u) | ((y & 1u) << 2u) | (x & 2u) | ((y & 2u) >> 1u);
 }
 
-fn color_resolve(rgb: vec3f, kind: u32, peak: f32, pixel: vec2u, seed: u32, gains: vec3f) -> vec4f {
+fn color_threshold(pixel: vec2u, seed: u32) -> f32 {
+    return (f32(color_rank(pixel, seed)) + 0.5) / 16.0;
+}
+
+// Destination light is absolute for PQ and relative to peak for SDR.
+fn color_light(rgb: vec3f, kind: u32, peak: f32, gains: vec3f) -> vec3f {
     let limit = peak * 0.01;
     // Attenuate destination light, never the scene or the encoded signal.
     let mapped = color_map(rgb, kind, limit) * gains;
-    var encoded: vec3f;
-    var codes: f32;
     if kind == 1u {
-        encoded = color_pq(mapped);
-        codes = 1023.0;
-    } else {
-        encoded = color_srgb(mapped / limit);
-        codes = 255.0;
+        return mapped;
     }
+    return mapped / limit;
+}
+
+fn color_dither(encoded: vec3f, codes: f32, pixel: vec2u, seed: u32) -> vec4f {
     let quantized = floor(encoded * codes + color_threshold(pixel, seed));
     return vec4f(quantized / codes, 1.0);
+}
+
+fn color_resolve(rgb: vec3f, kind: u32, peak: f32, pixel: vec2u, seed: u32, gains: vec3f) -> vec4f {
+    let light = color_light(rgb, kind, peak, gains);
+    if kind == 1u {
+        return color_dither(color_pq(light), 1023.0, pixel, seed);
+    }
+    return color_dither(color_srgb(light), 255.0, pixel, seed);
 }

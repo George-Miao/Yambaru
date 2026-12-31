@@ -4,7 +4,8 @@ use std::time::Duration;
 use compio::time::timeout_at;
 use wayland_client::Connection;
 use wayland_protocols::xdg::shell::client::xdg_toplevel::XdgToplevel;
-use yambaru_color::{Kind, Temperature};
+use yambaru_color::{Calibration, Kind, Temperature};
+use yambaru_core::Subscription;
 use yambaru_core::control::Target;
 use yambaru_core::geometry::{Point, Rect, Size};
 use yambaru_kms::SignalPolicy;
@@ -168,6 +169,132 @@ fn a_late_neutral_flip_cannot_reuse_old_display_pixels_or_retint_a_stream() {
 
 #[test]
 #[ignore = "requires isolated Lavapipe"]
+fn a_late_flip_and_a_rejected_calibration_keep_the_share_and_resolve_again() {
+    workspace::render_desktop(async |session| {
+        session.input(TestInput::Motion(540., 410., 1));
+        workspace::settle(session).await;
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(&[173; 16384]).unwrap();
+        let _client = attach(session, &file);
+        position(session).await;
+        let mut portal = Portal::new(session);
+        portal.start(session, 0, true);
+        let original = wait(session, 0).await;
+        let neutral = pixel(session, 0, 48, 48);
+        assert_eq!(neutral, [173, 173, 173, 255]);
+        let revision = session.privacy_revision();
+        let profile = Calibration::from_icc(&yambaru_color_tests::monitor([1.; 3])).unwrap();
+        let config = GraphicsConfig {
+            outputs: [(
+                "Yambaru-0".into(),
+                OutputConfig {
+                    calibration: Some(profile),
+                    ..Default::default()
+                },
+            )]
+            .into(),
+            ..Default::default()
+        };
+        // This first indicator still belongs to the old display policy. A
+        // profile-only change neither revokes that grant nor waits for damage.
+        session.configure_graphics(config).unwrap();
+        assert!(session.flip(original, STAMP, original.frame));
+        let rejected = wait(session, 0).await;
+        let calibrated = pixel(session, 0, 48, 48);
+        assert!(calibrated[..3].iter().all(|c| c.abs_diff(107) <= 1));
+        assert!(session.fail(rejected));
+        let displayed = wait(session, 0).await;
+        assert_eq!(pixel(session, 0, 48, 48), calibrated);
+        assert!(session.flip(displayed, STAMP, displayed.frame));
+        assert_eq!(session.workspace_gpu_damage(0), Some([0, 0, 640, 480]));
+        portal.capture(session);
+        receive(session, &mut portal).await;
+        let shared = portal.pixel(48, 48);
+        assert!(shared[..3].iter().all(|v| (165..=166).contains(v)));
+        let shot = capture(session).await;
+        assert_eq!(shot.as_chunks::<4>().0[48 * 640 + 48], shared);
+        session
+            .configure_graphics(GraphicsConfig::default())
+            .unwrap();
+        let restored = wait(session, 0).await;
+        assert_eq!(pixel(session, 0, 48, 48), neutral);
+        assert!(session.flip(restored, STAMP, restored.frame));
+        assert_eq!(session.workspace_gpu_damage(0), Some([0, 0, 640, 480]));
+        assert_eq!(session.privacy_revision(), revision);
+        assert!(session.portal_attached());
+        assert!(capture(session).await == shot);
+    });
+}
+
+fn monitor() -> Calibration {
+    Calibration::from_icc(&yambaru_color_tests::monitor([1., 2., 4.])).unwrap()
+}
+
+fn assert_calibrated(pixel: [u8; 4]) {
+    // sRGB 173 decodes to 0.4179. The monitor's inverse powers give
+    // 205.02, 164.84 and 106.56 in BGR order before display dithering.
+    let [b, g, r, a] = pixel;
+    assert!(
+        b.abs_diff(205) <= 1 && g.abs_diff(165) <= 1 && r.abs_diff(107) <= 1 && a == 255,
+        "calibrated gray: {pixel:?}"
+    );
+}
+
+#[test]
+#[ignore = "requires isolated Lavapipe"]
+fn a_profile_configured_before_hotplug_stays_on_its_connector_after_replug() {
+    async fn present_pair(session: &mut Session, x: f64, time: u32) {
+        // Move the cursor on the unprofiled head so it too has a new flip.
+        session.input(TestInput::Motion(x, 410., time));
+        let right = wait(session, 1).await;
+        assert_calibrated(pixel(session, 1, 240, 360));
+        assert!(session.flip(right, STAMP, right.frame));
+        let left = wait(session, 0).await;
+        let [b, g, r, a] = pixel(session, 0, 160, 240);
+        assert_eq!([g, r, a], [b, b, 255]);
+        assert!(b.abs_diff(173) <= 1);
+        assert!(session.flip(left, STAMP, left.frame));
+        workspace::settle(session).await;
+    }
+
+    workspace::render_desktop(async |session| {
+        workspace::unshaded(session);
+        session
+            .configure_graphics(GraphicsConfig {
+                outputs: [(
+                    "Yambaru-1".into(),
+                    OutputConfig {
+                        calibration: Some(monitor()),
+                        ..Default::default()
+                    },
+                )]
+                .into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let _client = attach(session, &permission::solid(173));
+        workspace::settle(session).await;
+
+        let first = session.workspace_replug(1).unwrap();
+        let desktop = session.workspace_scene().unwrap().desktop();
+        let window = desktop.windows().next().unwrap();
+        let other = desktop.active(first).unwrap();
+        session
+            .workspace_subscribe(other, "patch", Subscription::Saved)
+            .unwrap();
+        session.workspace_share(window, "patch").unwrap();
+        present_pair(session, 540., 1).await;
+
+        // The saved preview returns without a new client commit or reload.
+        session.input(TestInput::RemoveOutput(1));
+        workspace::settle(session).await;
+        assert_ne!(session.workspace_replug(1).unwrap(), first);
+        present_pair(session, 510., 2).await;
+    });
+}
+
+#[test]
+#[ignore = "requires isolated Lavapipe"]
 fn rotated_output_preserves_portrait_cursor_and_capture_but_scans_out_landscape() {
     workspace::render_desktop(async |session| {
         session.input(TestInput::RemoveOutput(0));
@@ -181,7 +308,7 @@ fn rotated_output_preserves_portrait_cursor_and_capture_but_scans_out_landscape(
         };
         let head = session
             .state
-            .map_scanout(0, "software", "Portrait", mode, config)
+            .map_scanout(0, "software", "Portrait", mode, &config)
             .unwrap();
         session.add_gpu_output(0, head.clone()).unwrap();
         session.input(TestInput::Motion(400., 580., 1));
@@ -227,11 +354,14 @@ fn rotated_output_preserves_portrait_cursor_and_capture_but_scans_out_landscape(
 #[ignore = "requires isolated Lavapipe"]
 fn hdr_desktop_rerenders_sdr_stills_and_streams_and_revokes_on_fallback() {
     workspace::render_desktop(async |session| {
+        workspace::unshaded(session);
+        let profile = monitor();
         let policy = |private| GraphicsConfig {
             outputs: [(
-                "Panel".to_owned(),
+                "Yambaru-0".into(),
                 OutputConfig {
                     mode: SignalPolicy::Hdr,
+                    calibration: Some(profile.clone()),
                     ..Default::default()
                 },
             )]
@@ -246,27 +376,47 @@ fn hdr_desktop_rerenders_sdr_stills_and_streams_and_revokes_on_fallback() {
         session.configure_graphics(policy(false)).unwrap();
         session.install_keyboard(crate::keyboard::Profile::desktop().prepare().unwrap());
         session.input(TestInput::Motion(540., 410., 1));
-        let mut file = tempfile::tempfile().unwrap();
-        file.write_all(&[255; 16384]).unwrap();
-        let (conn, _queue, client, surface) = attach(session, &file);
+        let (conn, queue, client, surface) = attach(session, &permission::solid(255));
         client.toplevel.as_ref().unwrap().set_app_id("Vault".into());
         surface.commit();
         conn.flush().unwrap();
         position(session).await;
+        let _public = attach(session, &permission::solid(173));
+        workspace::settle(session).await;
+        // Leave the indicator edge unobscured and both patches at 1:1.
+        let public = session.state.focused_target().unwrap();
+        session
+            .workspace_float(
+                public.placement,
+                Some(Rect {
+                    origin: Point { x: 128, y: 208 },
+                    size: Size::new(64, 64).unwrap(),
+                }),
+            )
+            .unwrap();
+        workspace::settle(session).await;
         let (receipt, reference) = screenshot(session, 42).await;
         assert!(session.finish_screenshot(receipt));
         workspace::settle(session).await;
         let index = 48 * 640 + 48;
         let white = reference.bgra.as_chunks::<4>().0[index];
         assert!(white[..3].iter().all(|v| v.abs_diff(245) <= 1));
+        let sample = 240 * 640 + 160;
+        let neutral = reference.bgra.as_chunks::<4>().0[sample];
+        assert!(neutral[..3].iter().all(|v| (165..=166).contains(v)));
 
         let pq = yambaru_color::Target::hdr10(203, 1000).unwrap();
         session.fixture_target(0, pq).unwrap();
         let shown = wait(session, 0).await;
-        let (_, frame) = session.resolved(0, Kind::Hdr10).unwrap();
+        let (target, frame) = session.resolved(0, Kind::Hdr10).unwrap();
+        assert_eq!(target, shown);
         let code = u32::from_le_bytes(frame.as_chunks::<4>().0[index]);
+        let gray = u32::from_le_bytes(frame.as_chunks::<4>().0[sample]);
         for shift in [0, 10, 20] {
             assert!((593..=595).contains(&((code >> shift) & 1023)));
+            // Unlike white, 84.83-nit gray distinguishes PQ from a
+            // resolve that incorrectly applies the channel curves first.
+            assert!((502..=504).contains(&((gray >> shift) & 1023)));
         }
         assert!(session.flip(shown, STAMP, shown.frame));
         let (receipt, hdr) = screenshot(session, 42).await;
@@ -277,6 +427,7 @@ fn hdr_desktop_rerenders_sdr_stills_and_streams_and_revokes_on_fallback() {
         workspace::settle(session).await;
         let (receipt, masked) = screenshot(session, 42).await;
         assert_eq!(masked.bgra.as_chunks::<4>().0[index], BLACK);
+        assert_eq!(masked.bgra.as_chunks::<4>().0[sample], neutral);
         assert!(session.finish_screenshot(receipt));
         let mut portal = Portal::new(session);
         portal.start(session, 0, true);
@@ -285,9 +436,11 @@ fn hdr_desktop_rerenders_sdr_stills_and_streams_and_revokes_on_fallback() {
         assert!(!portal.read(session));
         let (_, frame) = session.resolved(0, Kind::Hdr10).unwrap();
         assert_eq!(u32::from_le_bytes(frame.as_chunks::<4>().0[index]), code);
+        assert_eq!(u32::from_le_bytes(frame.as_chunks::<4>().0[sample]), gray);
         assert!(session.flip(indicator, STAMP, indicator.frame));
         receive(session, &mut portal).await;
         assert_eq!(portal.pixel(48, 48), BLACK);
+        assert_eq!(portal.pixel(160, 240), neutral);
         assert!(
             portal.pixel(540, 410)[..3]
                 .iter()
@@ -295,20 +448,50 @@ fn hdr_desktop_rerenders_sdr_stills_and_streams_and_revokes_on_fallback() {
         );
         assert_eq!(portal.pixel(0, 240), BLACK);
 
-        // A queued request on the old signal must be wiped, not resumed
-        // against the newly rendered fallback with a stale indicator.
+        // Change only the private float's top quarter. Reusing the last
+        // successful SDR image would leave it white after the rejection.
+        let mut update = tempfile::tempfile().unwrap();
+        update.write_all(&[173; 4096]).unwrap();
+        update.write_all(&[255; 12288]).unwrap();
+        client.attach_buffer(&queue.handle(), &surface, &update);
+        conn.flush().unwrap();
         session.input(TestInput::Motion(510., 410., 20));
         let rejected = wait(session, 0).await;
+        let (_, frame) = session.resolved(0, Kind::Hdr10).unwrap();
+        assert_eq!(
+            u32::from_le_bytes(frame.as_chunks::<4>().0[24 * 640 + 48]),
+            gray
+        );
+
+        // A queued request on the old signal must be wiped, not resumed
+        // against the newly rendered fallback with a stale indicator.
         portal.capture(session);
         session.fallback(rejected).unwrap();
         assert!(!session.portal_attached());
         assert_eq!(portal.pixel(540, 410), BLACK);
+        assert_eq!(portal.pixel(160, 240), BLACK);
         let restored = wait(session, 0).await;
         assert!(pixel(session, 0, 48, 48)[0] >= 254);
+        assert_calibrated(pixel(session, 0, 48, 24));
+        assert_calibrated(pixel(session, 0, 160, 240));
         assert!(session.flip(restored, STAMP, restored.frame));
         let (receipt, fallback) = screenshot(session, 42).await;
         assert!(session.finish_screenshot(receipt));
         assert!(fallback.bgra == masked.bgra);
+        assert_eq!(fallback.bgra.as_chunks::<4>().0[24 * 640 + 48], BLACK);
+
+        workspace::settle(session).await;
+        let mut fresh = Portal::new(session);
+        fresh.start(session, 0, true);
+        fresh.capture(session);
+        let indicator = wait(session, 0).await;
+        assert!(!fresh.read(session));
+        assert!(session.flip(indicator, STAMP, indicator.frame));
+        receive(session, &mut fresh).await;
+        assert_eq!(fresh.pixel(48, 48), BLACK);
+        assert_eq!(fresh.pixel(48, 24), BLACK);
+        assert_eq!(fresh.pixel(160, 240), neutral);
+        assert_eq!(portal.pixel(160, 240), BLACK);
     });
 }
 

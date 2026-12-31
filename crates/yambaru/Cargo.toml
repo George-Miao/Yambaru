@@ -33,3 +33,4 @@ yambaru-wayland.workspace = true
 [dev-dependencies]
 async-channel.workspace = true
 tempfile.workspace = true
+yambaru-color-tests.workspace = true

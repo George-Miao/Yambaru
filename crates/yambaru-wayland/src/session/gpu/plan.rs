@@ -12,7 +12,8 @@ use yambaru_color::{Color, Target as Destination};
 use yambaru_render::effects::{Panel, Privacy};
 use yambaru_render::lease::Commit;
 use yambaru_render::{
-    Draw, Error, Format, Frame, Plan, Renderer, Target, Texture, Transform as Rotation,
+    DisplayCalibration, Draw, Error, Format, Frame, Plan, Renderer, Target, Texture,
+    Transform as Rotation, WindowScene,
 };
 
 use super::super::presentation::Feedback;
@@ -72,6 +73,14 @@ struct Scene {
     overlays: usize,
 }
 
+struct Pass<'a> {
+    target: Target,
+    deadline: Instant,
+    destination: Destination,
+    cursor: &'a Texture,
+    calibration: Option<&'a DisplayCalibration>,
+}
+
 impl Head {
     pub(super) fn compose(
         &mut self,
@@ -103,10 +112,13 @@ impl Head {
         let feedback = scene.visible_feedback(&[], None, [], false);
         let frame = scene.render(
             state.buffers.renderer(),
-            self.destination,
-            target,
-            deadline,
-            cursor,
+            Pass {
+                destination: self.destination,
+                target,
+                deadline,
+                cursor,
+                calibration: self.calibration.as_ref(),
+            },
             clock,
         )?;
         #[cfg(feature = "test-input")]
@@ -136,10 +148,13 @@ impl Head {
         let scene = self.collect(state, &mut Queued::default(), Some(&mut sources));
         let frame = scene.render(
             state.buffers.renderer(),
-            destination,
-            target,
-            deadline,
-            cursor,
+            Pass {
+                destination,
+                target,
+                deadline,
+                cursor,
+                calibration: None,
+            },
             clock,
         )?;
         Ok((frame, scene.sources(&sources, clock.is_some())))
@@ -257,12 +272,16 @@ impl Scene {
     fn render(
         &self,
         renderer: &mut Renderer,
-        destination: Destination,
-        target: Target,
-        deadline: Instant,
-        cursor: &Texture,
+        pass: Pass<'_>,
         clock: Option<f32>,
     ) -> Result<Frame, Error> {
+        let Pass {
+            destination,
+            target,
+            deadline,
+            cursor,
+            calibration,
+        } = pass;
         let mut draws = Vec::with_capacity(self.samples.len() + 2);
         for index in 0..self.samples.len() {
             draws.push(self.draw(index, cursor, self.samples[index].private));
@@ -277,11 +296,12 @@ impl Scene {
             cursor: None,
             readback: false,
         };
-        if let Some(seconds) = clock {
-            renderer.panel(plan, destination, 0, panel(size, seconds))
-        } else {
-            renderer.resolve(plan, destination, 0)
-        }
+        let scene = WindowScene {
+            panel: clock.map(|seconds| panel(size, seconds)),
+            calibration,
+            ..Default::default()
+        };
+        renderer.windows(plan, destination, 0, scene)
     }
 }
 

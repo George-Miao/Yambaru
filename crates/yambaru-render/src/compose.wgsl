@@ -1,4 +1,5 @@
 @group(0) @binding(0) var source: texture_2d<f32>;
+@group(1) @binding(0) var display_curves: texture_2d<f32>;
 struct Draw {
     destination: vec4<f32>,
     crop: vec4<f32>,
@@ -12,6 +13,11 @@ struct Draw {
     seed: u32,
     pan: vec2u,
     shift: u32,
+    // Keep the nine row-major scalars contiguous after shift. Immediate
+    // storage disallows arrays, and a mat3x3f would pad each column.
+    rr: f32, rg: f32, rb: f32,
+    gr: f32, gg: f32, gb: f32,
+    br: f32, bg: f32, bb: f32,
 }
 var<immediate> draw: Draw;
 
@@ -68,4 +74,41 @@ fn resolve(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
     let pixel = vec2<u32>(position.xy);
     let rgb = textureLoad(source, display_texel(pixel), 0).rgb;
     return color_resolve(rgb, draw.kind, draw.peak, pixel, draw.seed, draw.gains);
+}
+
+// The table is the forward response at each code boundary, including the
+// Bayer offset. Eight decisions find the final 8-bit code even for curves
+// with flat regions. Interpolating an inverse LUT would smear their jumps.
+fn device_code(light: f32, row: u32) -> f32 {
+    // Nonnegative IEEE floats sort by unsigned bits. Ignore the sign of
+    // zero. Never let the device flush a positive subnormal cutoff to zero.
+    let level = bitcast<u32>(light) & 0x7fffffffu;
+    var code = 0u;
+    for (var bit = 128u; bit != 0u; bit = bit >> 1u) {
+        let next = code | bit;
+        let texel = textureLoad(display_curves, vec2u(next - 1u, row), 0);
+        let cutoff = pack4x8unorm(texel.bgra);
+        code = select(code, next, level >= cutoff);
+    }
+    return f32(code) / 255.0;
+}
+
+@fragment
+fn calibrated(@builtin(position) position: vec4f) -> @location(0) vec4f {
+    let pixel = vec2u(position.xy);
+    let rgb = textureLoad(source, display_texel(pixel), 0).rgb;
+    let light = color_light(rgb, 0u, draw.peak, draw.gains);
+    let linear = vec3f(
+        dot(vec3f(draw.rr, draw.rg, draw.rb), light),
+        dot(vec3f(draw.gr, draw.gg, draw.gb), light),
+        dot(vec3f(draw.br, draw.bg, draw.bb), light),
+    );
+    let rgb_light = clamp(linear, vec3f(0.0), vec3f(1.0));
+    let rank = color_rank(pixel, draw.seed);
+    return vec4f(
+        device_code(rgb_light.r, rank),
+        device_code(rgb_light.g, rank + 16u),
+        device_code(rgb_light.b, rank + 32u),
+        1.0,
+    );
 }

@@ -103,6 +103,10 @@ let
       Display temperature in kelvins. Defaults to 6500. Reload to apply;
       screenshots and shared video keep their original colors.
     '';
+    icc_profile = optional (addCheck types.str (s: lib.hasPrefix "/" s && validUtf8 4096 s)) ''
+      Literal absolute path to an SDR display ICC profile, up to 4096 UTF-8 bytes.
+      Reload to apply. HDR, screenshots and shared video are not calibrated.
+    '';
     scale = optional scale "Logical scale from 1 to 3 in steps of 1/120.";
     rotation =
       optional
@@ -132,13 +136,8 @@ let
     }) "Try this advertised timing at login and on reconnection. Otherwise use the default.";
   };
 
-  # Nix matches bytes. Spell out multibyte controls and boundary whitespace
-  # as whole UTF-8 sequences to match Rust's char::is_control and str::trim.
-  validText =
+  validUtf8 =
     let
-      c1 = lib.concatMapStringsSep "|" (n: builtins.fromJSON ''"\u00${lib.toHexString n}"'') (
-        lib.range 128 159
-      );
       # substring can split a scalar. Match whole UTF-8 sequences, excluding
       # overlong encodings, surrogates and values above U+10FFFF. Build the
       # byte ranges from escapes so this source is itself valid UTF-8.
@@ -149,7 +148,7 @@ let
       utf8 = builtins.match (
         "("
         + lib.concatStringsSep "|" [
-          "[ -~]"
+          (builtins.fromJSON ''"[\u0001-\u007f]"'')
           "[${lead "0080"}-${lead "07ff"}]${cont}"
           "${lead "0800"}[${tail "a0"}-${tail "bf"}]${cont}"
           "[${lead "1000"}-${lead "cfff"}${lead "e000"}-${lead "ffff"}]${cont}${cont}"
@@ -160,9 +159,18 @@ let
         ]
         + ")+"
       );
+    in
+    limit: s: s != "" && builtins.stringLength s <= limit && utf8 s != null;
+  # Nix matches bytes. Spell out multibyte controls and boundary whitespace
+  # as whole UTF-8 sequences to match Rust's char::is_control and str::trim.
+  validText =
+    let
+      c1 = lib.concatMapStringsSep "|" (n: builtins.fromJSON ''"\u00${lib.toHexString n}"'') (
+        lib.range 128 159
+      );
       invalid = builtins.match ".*([[:cntrl:]]|${c1}).*|${space}.*|.*${space}";
     in
-    limit: s: s != "" && builtins.stringLength s <= limit && utf8 s != null && invalid s == null;
+    limit: s: validUtf8 limit s && invalid s == null;
   ruleSelector = addCheck types.str (validText 255);
   appId = mkOption {
     type = ruleSelector;

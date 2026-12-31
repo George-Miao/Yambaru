@@ -12,12 +12,13 @@ use std::time::{Duration, Instant};
 use compio::time::timeout_at;
 use smithay::output::Output;
 use yambaru_color::{Target as Destination, Temperature};
-use yambaru_render::{Error, Format, Layout, Renderer, Target, Texture, lease};
+use yambaru_render::{DisplayCalibration, Error, Format, Layout, Renderer, Target, Texture, lease};
 
 use super::native::Native;
 use super::presentation::{self, Queue, Stamp};
 use super::{Session, State, buffer, color, lock};
 
+mod calibration;
 mod export;
 mod feed;
 mod membership;
@@ -42,6 +43,7 @@ pub(super) struct Pipeline {
     revision: u64,
     cursor: Texture,
     heads: Vec<Head>,
+    profiles: calibration::Profiles,
     planes: Vec<buffer::Plane>,
     retiring: Vec<Queue>,
     capture: Capture,
@@ -62,6 +64,7 @@ struct Head {
     offer: Option<primary::Offer>,
     workspace: Option<Box<plan::Workspace>>,
     destination: Destination,
+    calibration: Option<DisplayCalibration>,
     stopped: bool,
     presented: Option<Destination>,
     members: membership::Members,
@@ -164,6 +167,7 @@ impl Pipeline {
                 &[255; 4],
             )
             .map_err(io::Error::other)?;
+        let profiles = calibration::Profiles::default().prepare(&renderer, &state.graphics)?;
         presentation::install(&state.display);
         state.shm.update_formats(buffer::shm_formats(&renderer));
         state.buffers = buffer::Buffers::new(&state.display, epoch, renderer, device);
@@ -173,6 +177,7 @@ impl Pipeline {
             revision: 0,
             cursor,
             heads: Vec::new(),
+            profiles,
             planes: Vec::new(),
             retiring: Vec::new(),
             capture: Capture::Idle,
@@ -194,6 +199,7 @@ impl Pipeline {
         };
         self.heads.push(Head {
             id,
+            calibration: self.profiles.get(&output).cloned(),
             output,
             generation: key.generation,
             queue: Queue::new(key, refresh),

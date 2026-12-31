@@ -21,6 +21,7 @@ use yambaru_wayland::{
     WindowConfig, WorkspaceGroups,
 };
 
+mod icc;
 mod include;
 pub(super) mod watch;
 
@@ -123,18 +124,59 @@ pub(super) fn check(path: &Path) -> io::Result<ProfileSet> {
     })
 }
 
-fn compile(path: &Path, policy: Policy) -> Result<ProfileSet, (&'static str, io::Error)> {
-    let mut stage = "check version 1 TOML and included files";
-    include::load(path, |table| {
-        stage = "unknown field, missing field or invalid value type";
-        let file: File = toml::Value::Table(table)
-            .try_into()
-            .map_err(|error| invalid(error.message()))?;
-        let profile = resolve(file, policy, &mut stage)?;
-        stage = "could not verify unchanged configuration files";
-        Ok(profile)
-    })
-    .map_err(|error| (stage, error))
+type CompileError = (&'static str, io::Error);
+
+fn compile(path: &Path, policy: Policy) -> Result<ProfileSet, CompileError> {
+    Candidate::load(path, policy)?.verify()
+}
+
+struct Candidate {
+    profile: ProfileSet,
+    layers: Vec<include::Input>,
+    icc: icc::Profiles,
+}
+
+impl Candidate {
+    fn load(path: &Path, policy: Policy) -> Result<Self, CompileError> {
+        let mut stage = "check version 1 TOML and included files";
+        let mut icc = icc::Profiles::default();
+        let (profile, layers) = include::load(path, |table| {
+            stage = "unknown field, missing field or invalid value type";
+            // Serde also accepts positional arrays for structs. Output settings
+            // must be named, especially those that authorize reading files.
+            if let Some(outputs) = table.get("outputs").and_then(toml::Value::as_table)
+                && !outputs.values().all(toml::Value::is_table)
+            {
+                return Err(invalid("expected an output settings table per connector"));
+            }
+            let file: File = toml::Value::Table(table)
+                .try_into()
+                .map_err(|error| invalid(error.message()))?;
+            resolve(file, policy, &mut icc, &mut stage)
+        })
+        .map_err(|error| (stage, error))?;
+        Ok(Self {
+            profile,
+            layers,
+            icc,
+        })
+    }
+
+    // Check every path after all bulk rereads. A large monitor file must
+    // not leave a window for replacing a previously checked TOML layer.
+    fn verify(self) -> Result<ProfileSet, CompileError> {
+        for check in [include::Input::verify_bytes, include::Input::verify_path] {
+            let stage = "could not verify unchanged output icc_profile files";
+            self.icc
+                .verify(check)
+                .map_err(|error| (stage, io::Error::new(error.kind(), stage)))?;
+            self.layers
+                .iter()
+                .try_for_each(check)
+                .map_err(|error| ("could not verify unchanged configuration files", error))?;
+        }
+        Ok(self.profile)
+    }
 }
 
 #[derive(Deserialize)]
@@ -458,6 +500,7 @@ struct Output {
 
     white_nits: Option<u16>,
     temperature_kelvin: Option<u16>,
+    icc_profile: Option<String>,
     scale: Option<f64>,
     rotation: Option<u16>,
     timing: Option<OutputTiming>,
@@ -482,7 +525,12 @@ enum Mode {
 }
 
 impl Output {
-    fn resolve(self, desktop: bool) -> io::Result<OutputConfig> {
+    fn resolve(
+        self,
+        desktop: bool,
+        profiles: &mut icc::Profiles,
+        stage: &mut &'static str,
+    ) -> io::Result<OutputConfig> {
         let timing = match self.timing {
             None => None,
             Some(_) if !desktop => return Err(invalid("output timing requires --desktop")),
@@ -538,6 +586,11 @@ impl Output {
             Mode::Auto => SignalPolicy::Auto,
             Mode::Hdr => SignalPolicy::Hdr,
         };
+        let calibration = match self.icc_profile {
+            None => None,
+            Some(_) if !desktop => return Err(invalid("icc_profile requires --desktop")),
+            Some(path) => Some(profiles.load(path, stage)?),
+        };
         Ok(OutputConfig {
             mode,
             vrr,
@@ -546,6 +599,7 @@ impl Output {
             rotation,
             white_nits,
             temperature,
+            calibration,
             scale,
         })
     }
@@ -1078,7 +1132,12 @@ fn exact_connector(name: &str) -> io::Result<()> {
     Ok(())
 }
 
-fn resolve(file: File, policy: Policy, stage: &mut &'static str) -> io::Result<ProfileSet> {
+fn resolve(
+    file: File,
+    policy: Policy,
+    profiles: &mut icc::Profiles,
+    stage: &mut &'static str,
+) -> io::Result<ProfileSet> {
     *stage = "check desktop idle lock, autostart and shell commands";
     let desktop = policy != Policy::Native;
     if !desktop && file.desktop.is_some() {
@@ -1178,13 +1237,6 @@ fn resolve(file: File, policy: Policy, stage: &mut &'static str) -> io::Result<P
     }
     *stage = "check input settings";
     config.validate().map_err(invalid)?;
-    *stage =
-        "check output names, mode, vrr, direct_scanout, scale, white_nits and temperature_kelvin";
-    let mut outputs = BTreeMap::new();
-    for (connector, output) in file.outputs {
-        exact_connector(&connector)?;
-        outputs.insert(connector, output.resolve(desktop)?);
-    }
     *stage = "check private app IDs and remove unsupported desktop shader hooks";
     let Scene {
         effect,
@@ -1192,7 +1244,7 @@ fn resolve(file: File, policy: Policy, stage: &mut &'static str) -> io::Result<P
         window,
     } = file.scene;
     let mut graphics = GraphicsConfig {
-        outputs,
+        outputs: BTreeMap::new(),
         private_apps,
         effect: None,
     };
@@ -1213,6 +1265,13 @@ fn resolve(file: File, policy: Policy, stage: &mut &'static str) -> io::Result<P
     }
     if desktop && window.as_ref().is_some_and(|window| window.hook.is_some()) {
         return Err(invalid("scene.window.hook is not supported with --desktop"));
+    }
+    for (connector, output) in file.outputs {
+        *stage = "check output names, mode, vrr, direct_scanout, scale, white_nits and \
+                  temperature_kelvin";
+        exact_connector(&connector)?;
+        let settings = output.resolve(desktop, profiles, stage)?;
+        graphics.outputs.insert(connector, settings);
     }
     // Omitting [keyboard] restores defaults; omitting [scene.window]
     // clears the window profile.
@@ -1279,6 +1338,7 @@ mod tests {
     mod corners;
     mod desktop;
     mod global_shortcuts;
+    mod icc;
     mod ipc_pick;
     mod ipc_reload;
     mod lock;

@@ -1,10 +1,11 @@
 use ash::vk::{self, AccessFlags as Access, ImageLayout as Layout, PipelineStageFlags as Stage};
+use yambaru_color::{Kind, Target};
 
 use crate::frame::Slot;
 use crate::image::{Backing, Image, Source};
 use crate::passes::{Layer, Scene};
 use crate::scene::Destination;
-use crate::{Error, Format, Texture, Window};
+use crate::{Error, Texture, Window};
 
 impl Source {
     fn acquire(&self, cmd: vk::CommandBuffer) {
@@ -112,30 +113,7 @@ impl Slot {
         }
         if let Some(packed) = &self.packed {
             if let Destination::Resolve { target, seed } = scene.dest {
-                self.sample(&self.target);
-                let pipeline = if packed.format == Format::Xrgb2101010 {
-                    pipeline.hdr
-                } else {
-                    pipeline.sdr
-                };
-                let [r, g, b] = target.gains().map(f32::to_bits);
-                let [x, y] = scene.magnification.pan();
-                self.pack(
-                    &self.target,
-                    self.resolve.as_ref().expect("resolve attachment"),
-                    pipeline,
-                    [
-                        r,
-                        g,
-                        b,
-                        target.kind() as u32,
-                        target.peak().to_bits(),
-                        seed,
-                        x,
-                        y,
-                        scene.magnification.shift(),
-                    ],
-                );
+                self.pack(scene, target, seed);
             }
             let image = self.resolve.as_ref().unwrap_or(&self.target);
             packed.readback.record(cmd, image, false);
@@ -153,13 +131,41 @@ impl Slot {
         Ok(())
     }
 
-    fn pack(&self, src: &Image, dst: &Image, pipeline: vk::Pipeline, constants: [u32; 9]) {
+    fn pack(&self, scene: &Scene<'_>, target: Target, seed: u32) {
+        self.sample(&self.target);
+        let dst = self.resolve.as_ref().expect("resolve attachment");
         let rect = self.begin(dst, vk::AttachmentLoadOp::DONT_CARE);
-        self.bind(pipeline);
+        let pipeline = &self.target.gpu.pipeline;
+        if let Some(calibration) = scene.calibration {
+            self.bind(pipeline.calibrated);
+            self.bind_image(1, &calibration.table.0.image);
+            // Nine row-major scalars immediately follow shift at byte 84.
+            let m = calibration.profile().matrix();
+            self.push::<9>(84, std::array::from_fn(|i| m[i / 3][i % 3].to_bits()));
+        } else if target.kind() == Kind::Hdr10 {
+            self.bind(pipeline.hdr);
+        } else {
+            self.bind(pipeline.sdr);
+        }
         // Draw.gains starts at byte 48, kind fills its fourth word, and the
         // vec2u pan follows peak and seed at byte 72.
-        self.push(48, constants);
-        self.draw(src, rect);
+        let [r, g, b] = target.gains().map(f32::to_bits);
+        let [x, y] = scene.magnification.pan();
+        self.push(
+            48,
+            [
+                r,
+                g,
+                b,
+                target.kind() as u32,
+                target.peak().to_bits(),
+                seed,
+                x,
+                y,
+                scene.magnification.shift(),
+            ],
+        );
+        self.draw(&self.target, rect);
         self.end();
     }
 
@@ -262,19 +268,7 @@ impl Slot {
         let _ = self.begin(&self.target, vk::AttachmentLoadOp::LOAD);
         self.bind(hook);
         self.push(0, w.constants(rect.offset, white, backdrop));
-        let gpu = &self.target.gpu;
-        // SAFETY: Both sampled images are in the fragment-read layout and
-        // owned by this slot. Set zero is bound by draw below.
-        unsafe {
-            gpu.raw.cmd_bind_descriptor_sets(
-                self.cmd,
-                vk::PipelineBindPoint::GRAPHICS,
-                gpu.pipeline.layout,
-                1,
-                &[behind.descriptor],
-                &[],
-            );
-        }
+        self.bind_image(1, behind);
         self.draw(scratch, rect);
     }
 
@@ -395,20 +389,28 @@ impl Slot {
         }
     }
 
-    fn draw(&self, image: &Image, rect: vk::Rect2D) {
+    fn bind_image(&self, set: u32, image: &Image) {
         let gpu = &self.target.gpu;
-        // SAFETY: The descriptor is sampled-only and distinct from the
-        // active attachment. The clipped triangle needs no vertex buffers.
+        // SAFETY: Both sets accept a sampled image in fragment-read layout.
+        // The slot or flight pins it, distinct from the active attachment.
         unsafe {
-            gpu.raw.cmd_set_scissor(self.cmd, 0, &[rect]);
             gpu.raw.cmd_bind_descriptor_sets(
                 self.cmd,
                 vk::PipelineBindPoint::GRAPHICS,
                 gpu.pipeline.layout,
-                0,
+                set,
                 &[image.descriptor],
                 &[],
             );
+        }
+    }
+
+    fn draw(&self, image: &Image, rect: vk::Rect2D) {
+        self.bind_image(0, image);
+        let gpu = &self.target.gpu;
+        // SAFETY: The clipped triangle needs no vertex buffers.
+        unsafe {
+            gpu.raw.cmd_set_scissor(self.cmd, 0, &[rect]);
             gpu.raw.cmd_draw(self.cmd, 3, 1, 0, 0);
         }
     }

@@ -6,14 +6,16 @@ use std::time::{Duration, Instant};
 
 use smithay::reexports::pixman::Region32;
 use wayland_server::protocol::wl_surface::WlSurface;
-use yambaru_color::{Target as Destination, Temperature};
+use yambaru_color::{Calibration, Kind, Target as Destination};
 use yambaru_core::geometry::Magnification;
 use yambaru_render::{
-    Damage, Draw, Error, Format, Frame, History, Layout, Plan, Renderer, Target, Texture, Window,
-    WindowScene,
+    Damage, DisplayCalibration, Draw, Error, Format, Frame, History, Layout, Plan, Renderer,
+    Target, Texture, Window, WindowScene,
 };
 
-use super::{Head, Image, Opacity, Pixels, Sample, Scene, State, opaque_region, panel, union_rect};
+use super::{
+    Head, Image, Opacity, Pass, Pixels, Sample, Scene, State, opaque_region, panel, union_rect,
+};
 use crate::session::cast;
 use crate::session::workspaces::Hud;
 
@@ -108,6 +110,26 @@ impl Upload {
     }
 }
 
+// Record the submitted display transform, not the configuration at flip time.
+#[derive(PartialEq)]
+struct Resolve {
+    destination: Destination,
+    calibration: Option<Calibration>,
+}
+
+impl Resolve {
+    fn new(destination: Destination, calibration: Option<&DisplayCalibration>) -> Self {
+        Self {
+            destination,
+            calibration: calibration.map(|prepared| prepared.profile().clone()),
+        }
+    }
+
+    fn unadjusted(&self) -> bool {
+        self.destination == Destination::SDR && self.calibration.is_none()
+    }
+}
+
 struct Receipt {
     scene: Scene,
     // Shell textures live only through the display submission. Keep only
@@ -127,7 +149,7 @@ struct Receipt {
     clock: Option<f32>,
     history: Option<History>,
     direct: bool,
-    temperature: Temperature,
+    resolve: Resolve,
     current: bool,
     #[cfg(feature = "test-input")]
     repaint: [i32; 4],
@@ -137,13 +159,6 @@ enum Content<'a> {
     Display(&'a Scene, Magnification),
     Capture(&'a [bool]),
     Cast(&'a [bool], bool),
-}
-
-struct Pass<'a> {
-    target: Target,
-    deadline: Instant,
-    destination: Destination,
-    cursor: &'a Texture,
 }
 
 impl Head {
@@ -165,6 +180,10 @@ impl Head {
         queued.cast = grant.map(cast::Indicator::Active);
         let mut scene = self.scene(false);
         let mut shell = self.scene(true);
+        let calibration = self
+            .calibration
+            .as_ref()
+            .filter(|_| self.destination.kind() == Kind::Sdr);
         let workspace = self.workspace.as_mut().unwrap();
         let previous = workspace.shown.as_ref();
         let origin = state
@@ -223,7 +242,7 @@ impl Head {
             clock,
             history: None,
             direct: false,
-            temperature: self.destination.temperature(),
+            resolve: Resolve::new(self.destination, calibration),
             current: true,
             #[cfg(feature = "test-input")]
             repaint: [0; 4],
@@ -296,10 +315,10 @@ impl Head {
         // if it kept the old texture. It still needs a real presentation.
         if rect.is_none()
             && !self.scanout_requested
-            // A white point change needs a real resolve, not a redraw of
-            // the linear image. Compare the last *presented* temperature.
+            // Display-only transforms need a resolve, not a redraw of the
+            // linear image. Compare the last *presented* transforms.
             && prior.is_some_and(|old| {
-                old.temperature == next.temperature
+                old.resolve == next.resolve
                     && old.scene.image.surfaces == next.scene.image.surfaces
             })
             && !plan.needs_receipt(state, &queued.layers)
@@ -334,15 +353,14 @@ impl Head {
         let source = if state.desktop()
             && self.output.current_transform() == smithay::utils::Transform::Normal
         {
-            next.xrgb_source(&queued, self.destination)
-                .and_then(|commit| {
-                    let texture = &next.scene.samples[0].texture;
-                    if state.buffers.renderer().supports_xrgb_copy(texture.size()) {
-                        Ok((commit, texture))
-                    } else {
-                        Err(crate::DirectReason::Layout)
-                    }
-                })
+            next.xrgb_source(&queued).and_then(|commit| {
+                let texture = &next.scene.samples[0].texture;
+                if state.buffers.renderer().supports_xrgb_copy(texture.size()) {
+                    Ok((commit, texture))
+                } else {
+                    Err(crate::DirectReason::Layout)
+                }
+            })
         } else {
             Err(crate::DirectReason::Geometry)
         };
@@ -389,6 +407,7 @@ impl Head {
                 deadline,
                 destination: self.destination,
                 cursor,
+                calibration,
             };
             let renderer = state.buffers.renderer();
             let frame = if let Ok((_, texture)) = source {
@@ -570,6 +589,7 @@ impl Receipt {
             };
         let scene = WindowScene {
             magnification,
+            calibration: pass.calibration,
             panel: self
                 .clock
                 .filter(|_| cast.is_none())

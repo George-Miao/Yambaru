@@ -39,6 +39,8 @@ CAST = "org.freedesktop.portal.ScreenCast"
 PRIVATE = (255, 0, 255)
 REVEALED = (255, 0, 128)
 PUBLIC = ((255, 255, 255), (255, 128, 0), (0, 255, 0), (0, 0, 255), (0, 255, 255), (255, 255, 0))
+# Alternate a midtone with green so stale samples cannot satisfy a reload.
+ICC_STEPS = ("icc-on", "icc-broken", "icc-off")
 BACKGROUND = (13, 18, 23)
 GST_EOS = 42
 PUBLIC_MISMATCH = 43
@@ -123,14 +125,31 @@ autostart = {json.dumps(clients)}
     if OUTPUTS:
         settings += cast_outputs.rules()
     profile.write_text(settings)
+
     # The installed portal-enabled package must accept this exact profile offline.
-    run(["/run/current-system/sw/bin/yambaru", "--check-config", profile], env={},
-        stdin=DEVNULL, stdout=DEVNULL, stderr=DEVNULL, timeout=10, check=True)
+    def check_config(path, expected):
+        result = run(["/run/current-system/sw/bin/yambaru", "--check-config", path], env={},
+                     stdin=DEVNULL, stdout=DEVNULL, stderr=PIPE, timeout=10)
+        assert result.returncode == expected
+        if expected:
+            assert b"icc_profile" in result.stderr
+
+    check_config(profile, 0)
     profile.with_suffix(".original").write_text(settings)
     if not (WINDOWS or OUTPUTS):
         assert 'mode = "hdr"' in settings
         profile.with_suffix(".sdr").write_text(settings.replace('mode = "hdr"', 'mode = "sdr"'))
         profile.with_suffix(".hdr").write_text(settings)
+        broken = ROOT / "broken.icc"
+        broken.write_bytes(b"not a monitor profile")
+        for suffix, path, expected in ((".icc-on", INSTALLED / "linear-display.icc", 0),
+                                       (".icc-broken", broken, 1),
+                                       (".icc-missing", ROOT / "missing.icc", 1)):
+            candidate = profile.with_suffix(suffix)
+            candidate.write_text(settings.replace("white_nits = 203",
+                                                   f"white_nits = 203\nicc_profile = {json.dumps(str(path))}"))
+            check_config(candidate, expected)
+        profile.with_suffix(".icc-off").write_text(settings)
         for suffix in ("", "-shot"):
             profile.with_suffix(".warm" + suffix).write_text(settings.replace(
                 "white_nits = 203", "white_nits = 203\ntemperature_kelvin = 3000"))
@@ -176,6 +195,8 @@ def tile(name):
             # The window workflow keeps this terminal open after the
             # receiver exits. Only monitor sharing drives the lock cycle.
             colors = PUBLIC[1:2] if WINDOWS else PUBLIC[1:]
+            if not (WINDOWS or OUTPUTS):
+                colors = PUBLIC[1:3] * (2 + len(ICC_STEPS)) + PUBLIC[3:]
             for color in colors:
                 assert updates.read(1) == b"+"
                 fill(color)
@@ -215,15 +236,18 @@ def launched(bus, name):
     return unique
 
 
-def reload_profile(suffix, *, reject=False):
+def reload_profile(suffix, *, rejection=None):
     daemon = os.pidfd_open(int(PID.read_text()))
     try:
         offset = LOG.stat().st_size
         profile = ROOT / CONFIG
         profile.with_suffix(suffix).replace(profile)
         signal.pidfd_send_signal(daemon, signal.SIGHUP)
-        diagnostic(offset, "changing desktop.screencast requires restart" if reject
-                   else "yambaru: config reload accepted")
+        line = diagnostic(offset, "yambaru: config reload ")
+        if rejection is None:
+            assert "yambaru: config reload accepted" in line
+        else:
+            assert "yambaru: config reload rejected:" in line and rejection in line
     finally:
         os.close(daemon)
 
@@ -660,7 +684,7 @@ def privacy(resources, bus, backend, frontend, original):
     # The next color is drawn after both reloads, never a pre-reload sample.
     reload_profile(".repeated")
     print("repeated", flush=True)
-    reload_profile(".mixed", reject=True)
+    reload_profile(".mixed", rejection="changing desktop.screencast requires restart")
     print("reload-rejected", flush=True)
     with RECOLOR.open("wb", buffering=0) as paint:
         paint.write(b"+")
@@ -794,6 +818,24 @@ def output_requests(bus, backend, frontend):
         denied(bus, session)
 
 
+def calibrated_stream(stream, paint):
+    def patch(color, previous):
+        assert input() == "paint"
+        paint.write(b"+")
+        stream.expect(color, previous=previous)
+
+    orange, green = PUBLIC[1:3]
+    patch(orange, green)
+    for preset in ICC_STEPS:
+        assert input() == preset
+        reload_profile("." + preset, rejection="icc_profile" if preset == "icc-broken" else None)
+        print(preset, flush=True)
+        # Require both patches again from this very node after each decision.
+        patch(green, orange)
+        patch(orange, green)
+    patch(green, orange)
+
+
 def consume():
     assert os.getuid() == os.geteuid() == 1000 and os.environ["DBUS_SESSION_BUS_ADDRESS"] == BUS
     signal.alarm(70)
@@ -852,8 +894,9 @@ def consume():
                 previous.revoked()
                 print("retired", flush=True)
             else:
-                reload_profile(".off", reject=True)
+                reload_profile(".off", rejection="changing desktop.screencast requires restart")
                 print("reload-rejected", flush=True)
+                calibrated_stream(stream, paint)
                 assert input() == "warm"
                 reload_profile(".warm")
                 print("warm", flush=True)
@@ -1028,6 +1071,57 @@ def workflow(keyboard, consumer, tiles, layout):
         else:
             frame_received()
 
+    def calibration():
+        original, = native()["outputs"]
+        signal = original["signal"]
+        assert signal["settled"] and signal["presented"] == "sdr" and signal["format"] == "XR24"
+        assert signal["requested"] == "hdr" and signal["fallback_reason"] == "edid"
+        assert original["icc_configured"] is False
+
+        def head():
+            current, = native()["outputs"]
+            assert current["generation"] == original["generation"] and current["signal"] == signal
+            assert current["temperature_kelvin"] == original["temperature_kelvin"]
+            return current
+
+        def changed(frame, before, configured):
+            def presented():
+                current = head()
+                assert current["icc_configured"] is configured
+                if current["presented_frame"] > frame:
+                    crc = scanout()
+                    if crc != before:
+                        return crc
+
+            return wait_for(presented)
+
+        def paint(before, configured):
+            frame = head()["presented_frame"]
+            consumer.stdin.write(b"paint\n")
+            frame_received()
+            return changed(frame, before, configured)
+
+        baseline = paint(scanout(), False)
+        active = None
+        for preset in ICC_STEPS:
+            frame = head()["presented_frame"]
+            consumer.stdin.write(preset.encode() + b"\n")
+            expect(preset.encode())
+            configured = preset != "icc-off"
+            # No client damage until the stationary patch has really flipped.
+            if preset == "icc-on":
+                active = changed(frame, baseline, True)
+            elif preset == "icc-off":
+                assert changed(frame, active, False) == baseline
+            else:
+                assert head()["icc_configured"] is True and scanout() == active
+            # A rejected update need not schedule a flip. Repaint to prove
+            # the next frame still uses the old transform, not just old pixels.
+            expected = active if configured else baseline
+            green = paint(expected, configured)
+            assert paint(green, configured) == expected
+        paint(baseline, False)
+
     def retint(command, kelvin):
         head, = native()["outputs"]
         before = scanout()
@@ -1047,6 +1141,7 @@ def workflow(keyboard, consumer, tiles, layout):
         first_frame()
         expect(checkpoint)
         if temperature:
+            calibration()
             retint(b"warm", 3000)
         expect(b"updated")
         frame_received()
@@ -1389,6 +1484,7 @@ if __name__ == "__main__":
         elif WINDOWS:
             print("cast: Monocle, maximized, fullscreen; same receiver blanked, switched then cancelled; three withdrawals")
         else:
+            print("cast: ICC valid/broken/missing checked; calibrated SDR flips, rollback and removal kept monitor video unchanged")
             print("cast: equivalent reloads preserved consent and video; policy changes, stop and lock revoked access")
     else:
         raise SystemExit("invalid cast guest invocation")

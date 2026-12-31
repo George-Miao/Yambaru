@@ -7,6 +7,8 @@ use std::time::Duration;
 use std::{env, fs, io, thread};
 
 use yambaru::{Driver, next};
+use yambaru_color::Calibration;
+use yambaru_color_tests::monitor;
 use yambaru_render::{Renderer, Target};
 use yambaru_wayland::keyboard::{Action, Binding, Key, Modifiers, Profile, Trigger};
 use yambaru_wayland::native::Config;
@@ -86,6 +88,11 @@ enum Request {
     PauseAfterSubmit(usize),
     Resume,
     Retune,
+    Calibrate {
+        connector: String,
+        enabled: bool,
+        export: bool,
+    },
     Profile {
         enabled: bool,
         private: bool,
@@ -101,7 +108,7 @@ enum Reply {
     PrimaryDisplayed(Duration, u64),
     Outputs(Vec<Output>),
     Presented(Option<Presented>),
-    Export(Vec<u8>),
+    Export(Vec<u8>, Option<Presented>),
 }
 
 pub(super) struct Host {
@@ -130,6 +137,41 @@ impl Host {
             })
             .unwrap();
         assert!(matches!(self.reply(), Reply::Ready));
+    }
+
+    pub fn calibrate(&self, output: &Output, enabled: bool, inspect: impl FnOnce()) -> Presented {
+        self.requests
+            .try_send(Request::Calibrate {
+                connector: output.connector.clone(),
+                enabled,
+                export: false,
+            })
+            .unwrap();
+        let pending = self.observe_primary(output, inspect);
+        let Reply::Presented(Some(flip)) = self.reply() else {
+            unreachable!()
+        };
+        assert_eq!(flip.target, pending);
+        flip
+    }
+
+    pub fn calibrate_and_capture(
+        &self,
+        output: &Output,
+        inspect: impl FnOnce(),
+    ) -> (Presented, Vec<u8>) {
+        self.requests
+            .try_send(Request::Calibrate {
+                connector: output.connector.clone(),
+                enabled: true,
+                export: true,
+            })
+            .unwrap();
+        let pending = self.observe_primary(output, inspect);
+        let (pixels, replacement) = self.exported(output);
+        let flip = replacement.unwrap();
+        assert_eq!(flip.target, pending);
+        (flip, pixels)
     }
 
     pub fn zoom(&self, enabled: bool) {
@@ -182,14 +224,20 @@ impl Host {
         self.requests
             .try_send(Request::Capture(output.connector.clone()))
             .unwrap();
-        let Reply::Export(pixels) = self.reply() else {
+        let (pixels, replacement) = self.exported(output);
+        assert!(replacement.is_none());
+        pixels
+    }
+
+    fn exported(&self, output: &Output) -> (Vec<u8>, Option<Presented>) {
+        let Reply::Export(pixels, replacement) = self.reply() else {
             unreachable!()
         };
         assert_eq!(
             pixels.len(),
             output.width as usize * output.height as usize * 4
         );
-        pixels
+        (pixels, replacement)
     }
 
     pub fn outputs(&self) -> Vec<Output> {
@@ -460,6 +508,7 @@ async fn serve(
     let mut capture = None;
     let mut covering = false;
     let mut hold = None;
+    let mut resolving = None;
     while session.dispatch()? {
         let active = observations.observe(session);
         // The driver has accepted a real atomic update. Pause only the
@@ -512,6 +561,58 @@ async fn serve(
                 session.configure_graphics(config)?;
                 Some(Reply::Ready)
             }
+            Some(Request::Calibrate {
+                connector,
+                enabled,
+                export,
+            }) => {
+                let status = session.native_status().unwrap();
+                let head = status
+                    .outputs()
+                    .find(|out| out.connector == connector)
+                    .unwrap();
+                assert_eq!(head.direct_active, enabled);
+                let id = head.generation;
+                let previous = head.presented_frame.unwrap();
+                assert!(!observations.pending.contains_key(&id));
+                let mut config = display_config(true)?;
+                config.outputs.get_mut(&connector).unwrap().calibration =
+                    enabled.then(|| Calibration::from_icc(&monitor([1.0; 3])).unwrap());
+                session.configure_graphics(config)?;
+                if export {
+                    // Both requests must precede the next desktop dispatch.
+                    let permit = session.request_export(&connector)?;
+                    capture = Some((connector, permit, None));
+                }
+                resolving = Some((id, previous, false));
+                continue;
+            }
+            None if resolving.is_some() => {
+                let (id, previous, paused) = resolving.unwrap();
+                if !paused && let Some(&(target, _)) = observations.pending.get(&id) {
+                    assert!(target.frame > previous);
+                    resolving = Some((id, previous, true));
+                    if replies.try_send(Reply::Submitted(target)).is_err() {
+                        break;
+                    }
+                    assert!(matches!(commands.recv().await, Ok(Request::Resume)));
+                    continue;
+                }
+                observations
+                    .flips
+                    .iter()
+                    .find(|(_, _, flip)| flip.target.output == id && flip.target.frame > previous)
+                    .and_then(|&(_, _, flip)| {
+                        assert!(paused && flip.sent.is_some());
+                        resolving = None;
+                        if let Some((_, _, replacement)) = &mut capture {
+                            *replacement = Some(flip);
+                            None
+                        } else {
+                            Some(Reply::Presented(Some(flip)))
+                        }
+                    })
+            }
             Some(Request::Zoom(enabled)) => {
                 let code = if enabled { 63 } else { 64 };
                 session.input(TestInput::Key(code, true, 2));
@@ -548,11 +649,12 @@ async fn serve(
                 Some(Reply::Ready)
             }
             Some(Request::Capture(connector)) => {
-                capture = Some((connector.clone(), session.request_export(&connector)?));
+                let permit = session.request_export(&connector)?;
+                capture = Some((connector, permit, None));
                 continue;
             }
             None if capture.is_some() => session.take_export().map(|result| {
-                let (connector, _permit) = capture.take().unwrap();
+                let (connector, _permit, replacement) = capture.take().unwrap();
                 let status = session.native_status().unwrap();
                 let output = status
                     .outputs()
@@ -562,7 +664,7 @@ async fn serve(
                     !output.direct_active,
                     "export beat the composited replacement"
                 );
-                Reply::Export(result.unwrap().bgra)
+                Reply::Export(result.unwrap().bgra, replacement)
             }),
             None if active && !ready => {
                 ready = true;

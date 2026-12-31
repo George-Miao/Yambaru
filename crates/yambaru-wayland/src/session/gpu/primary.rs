@@ -5,6 +5,7 @@
 use std::io;
 use std::time::Instant;
 
+use yambaru_color::Kind;
 use yambaru_render::lease::Commit;
 
 use super::{Head, Native, Pipeline, State, buffer};
@@ -83,7 +84,7 @@ impl Head {
             return;
         };
         scene.request_copy(
-            self.destination == yambaru_color::Target::SDR
+            self.destination.kind() == Kind::Sdr
                 && !state.locked()
                 && state.cast_frame(self.id).is_none()
                 && still,

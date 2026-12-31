@@ -334,7 +334,7 @@ fn a_clipped_key_mode_cannot_publish_or_dispatch_a_command() {
         };
         let head = session
             .state
-            .map_scanout(0, "software", "Small", mode, Default::default())
+            .map_scanout(0, "software", "Small", mode, &Default::default())
             .unwrap();
         session.add_gpu_output(0, head).unwrap();
         session.install_keyboard(modes().prepare().unwrap());

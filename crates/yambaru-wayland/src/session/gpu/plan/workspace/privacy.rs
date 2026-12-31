@@ -192,6 +192,7 @@ impl Head {
             deadline,
             cursor,
             destination,
+            calibration: None,
         };
         let shown = workspace
             .shown
@@ -247,6 +248,7 @@ impl Head {
             target,
             deadline,
             cursor,
+            calibration: None,
             destination: Destination::capture(self.destination.white())
                 .expect("validated output white"),
         };

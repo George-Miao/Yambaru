@@ -2139,6 +2139,7 @@ dependencies = [
  "toml",
  "udev",
  "wayland-client",
+ "yambaru-color-tests",
  "yambaru-core",
  "yambaru-ipc",
  "yambaru-kms",
@@ -2151,6 +2152,7 @@ name = "yambaru-color"
 version = "0.1.0"
 dependencies = [
  "naga",
+ "yambaru-color-tests",
 ]
 
 [[package]]
@@ -2237,6 +2239,7 @@ dependencies = [
  "naga",
  "rustix",
  "yambaru-color",
+ "yambaru-color-tests",
  "yambaru-core",
 ]
 
@@ -2253,6 +2256,7 @@ dependencies = [
  "wayland-protocols",
  "yambaru",
  "yambaru-color",
+ "yambaru-color-tests",
  "yambaru-core",
  "yambaru-harness",
  "yambaru-ipc",
@@ -2278,6 +2282,7 @@ dependencies = [
  "wayland-protocols-wlr",
  "wayland-server",
  "yambaru-color",
+ "yambaru-color-tests",
  "yambaru-core",
  "yambaru-kms",
  "yambaru-render",

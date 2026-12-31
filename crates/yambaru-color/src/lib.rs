@@ -2,11 +2,13 @@
 //! cd/m²). Surface descriptions and destination policy are independent: only
 //! sRGB inputs scale with the destination's diffuse white.
 
+mod calibration;
 mod source;
 pub mod style;
 mod target;
 mod temperature;
 
+pub use calibration::{Calibration, InvalidProfile};
 pub use source::{Alpha, Color, Encoding, Intent};
 pub use target::{InvalidTarget, Kind, Target};
 pub use temperature::Temperature;

@@ -310,6 +310,7 @@ fn snapshot_exposes_the_current_native_sample_at_the_top_level() {
             timing_fallback: Some(TimingFallback::Presentation),
             rotation: 270,
             temperature_kelvin: Some(3200),
+            icc_configured: Some(true),
             vrr: Some(Vrr {
                 requested: VrrPolicy::Always,
                 capable: true,
@@ -435,6 +436,7 @@ fn snapshot_exposes_the_current_native_sample_at_the_top_level() {
     assert_eq!(outputs[0]["timing_fallback"], "presentation");
     assert_eq!(outputs[0]["rotation"], 270);
     assert_eq!(outputs[0]["temperature_kelvin"], 3200);
+    assert_eq!(outputs[0]["icc_configured"], true);
     assert_eq!(outputs[0]["vrr"]["requested"], "always");
     assert_eq!(outputs[0]["vrr"]["inactive_reason"], "verification");
     assert_eq!(

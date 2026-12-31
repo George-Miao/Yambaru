@@ -1,3 +1,4 @@
+mod calibration;
 mod magnification;
 
 use std::fs::{self, File};

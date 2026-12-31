@@ -1,8 +1,9 @@
 use std::cell::Cell;
 
 use ash::vk;
+use yambaru_color::Calibration;
 
-use super::{Backing, Image, Memory, Texture, image_info};
+use super::{Backing, DisplayCalibration, Image, Memory, Texture, image_info};
 use crate::{Error, Format, Layout, Renderer};
 
 /// A single write to a private linear image. Only the copy runs inside the
@@ -74,6 +75,24 @@ impl Renderer {
     /// Linear sampled-image support, independent of DRM import and output.
     pub fn supports_shm(&self, format: Format) -> bool {
         self.gpu.upload.get(format).is_some()
+    }
+
+    /// Prepare the monitor's quantization thresholds. Each ARGB texel carries
+    /// the four bytes of one f32. Preserve all four, including the alpha byte.
+    pub fn prepare_calibration(&self, profile: &Calibration) -> Result<DisplayCalibration, Error> {
+        let rows = profile.bayer_thresholds();
+        let width = rows[0].len() as u32;
+        let layout = Layout {
+            size: [width, rows.len() as u32],
+            format: Format::Argb8888,
+            offset: 0,
+            stride: width * 4,
+        };
+        let table = self.upload(layout, rows.as_flattened().as_flattened())?;
+        Ok(DisplayCalibration {
+            profile: profile.clone(),
+            table,
+        })
     }
 
     /// Copy visible SHM bytes while the producer's read lease is held. `bytes`
@@ -152,10 +171,14 @@ impl Renderer {
 
 #[cfg(test)]
 mod tests {
+    use std::rc::Rc;
     use std::time::{Duration, Instant};
 
+    use yambaru_color::Target as Output;
+    use yambaru_color_tests::monitor;
+
     use super::*;
-    use crate::{Draw, Frame, Plan, Target};
+    use crate::{Draw, Frame, Plan, Target, WindowScene};
 
     const LAYOUT: Layout = Layout {
         size: [2, 2],
@@ -191,23 +214,67 @@ mod tests {
         assert_eq!(&dst[24..], &[0xff; 8]);
     }
 
+    fn renderer() -> Renderer {
+        let driver = std::env::var("VK_DRIVER_FILES").expect("pin the Lavapipe ICD");
+        assert!(driver.contains("lvp_icd") && !driver.contains(':'));
+        let renderer = Renderer::new(None).unwrap();
+        assert!(renderer.device_name().contains("llvmpipe"));
+        renderer
+    }
+
+    fn plan<'a>(draws: &'a [Draw<'a>]) -> Plan<'a> {
+        Plan {
+            target: Target {
+                epoch: 1,
+                output: 1,
+                generation: 1,
+                frame: 1,
+                revision: 1,
+            },
+            size: LAYOUT.size,
+            deadline: Instant::now(),
+            draws,
+            cursor: None,
+            readback: true,
+        }
+    }
+
     fn submit(renderer: &mut Renderer, texture: &Texture) -> Frame {
         renderer
-            .submit(Plan {
-                target: Target {
-                    epoch: 1,
-                    output: 1,
-                    generation: 1,
-                    frame: 1,
-                    revision: 1,
-                },
-                size: LAYOUT.size,
-                deadline: Instant::now(),
-                draws: &[Draw::new(texture, [0; 2])],
-                cursor: None,
-                readback: true,
-            })
+            .submit(plan(&[Draw::new(texture, [0; 2])]))
             .unwrap()
+    }
+
+    fn retire(renderer: &mut Renderer) {
+        let timeout = Instant::now() + Duration::from_secs(3);
+        while renderer.retire().unwrap() == 0 {
+            assert!(Instant::now() < timeout, "GPU timeout");
+            std::thread::yield_now();
+        }
+    }
+
+    #[test]
+    #[ignore = "requires isolated Lavapipe"]
+    fn discarded_frame_pins_calibration_only_until_retirement() {
+        let mut renderer = renderer();
+        let profile = Calibration::from_icc(&monitor([1.; 3])).unwrap();
+        let calibration = renderer.prepare_calibration(&profile).unwrap();
+        let source = Rc::downgrade(&calibration.table.0);
+        let frame = renderer
+            .windows(
+                plan(&[]),
+                Output::SDR,
+                0,
+                WindowScene {
+                    calibration: Some(&calibration),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        drop((frame, calibration));
+        assert!(source.upgrade().is_some());
+        retire(&mut renderer);
+        assert!(source.upgrade().is_none());
     }
 
     fn allocation(texture: &Texture) -> vk::DeviceMemory {
@@ -220,10 +287,7 @@ mod tests {
     #[test]
     #[ignore = "requires isolated Lavapipe"]
     fn only_retired_uploads_are_rebound_and_fully_rewritten() {
-        let driver = std::env::var("VK_DRIVER_FILES").expect("pin the Lavapipe ICD");
-        assert!(driver.contains("lvp_icd") && !driver.contains(':'));
-        let mut renderer = Renderer::new(None).unwrap();
-        assert!(renderer.device_name().contains("llvmpipe"));
+        let mut renderer = renderer();
         let empty = Layout {
             size: [0, 2],
             ..LAYOUT
@@ -238,11 +302,7 @@ mod tests {
         drop(white);
         let live = renderer.upload(LAYOUT, &[0; 23]).unwrap();
         assert_ne!(allocation(&live), old);
-        let timeout = Instant::now() + Duration::from_secs(3);
-        while renderer.retire().unwrap() == 0 {
-            assert!(Instant::now() < timeout, "GPU timeout");
-            std::thread::yield_now();
-        }
+        retire(&mut renderer);
         let faulted = renderer
             .upload_with(LAYOUT, |upload| {
                 let pool = [0x55; 23];

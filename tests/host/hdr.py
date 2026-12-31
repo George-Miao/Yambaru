@@ -133,6 +133,7 @@ def output(epoch, head, role, link):
             f"{role}: measured and active timing must match without fallback")
     require(type(head["scale"]) in (int, float) and head["scale"] == 1 and head["rotation"] == 0
             and integer(head["rotation"]) and head["temperature_kelvin"] == 6500
+            and head["icc_configured"] is False
             and head["direct_scanout"]["active"] is False
             and head["vrr"]["active"] is False and head["vrr"]["pending"] is False,
             f"{role}: need an unrotated, neutral, scale-1, fixed-refresh composition")

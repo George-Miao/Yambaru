@@ -230,6 +230,7 @@ pub(super) fn sample(session: &Session) -> Report {
                 }),
                 scale: out.scale,
                 temperature_kelvin: Some(out.temperature_kelvin),
+                icc_configured: Some(out.icc_configured),
                 vrr: Some(vrr(&out, locked)),
                 direct_scanout: Some(direct_scanout(&out)),
                 presented_frame: out.presented_frame,
@@ -359,6 +360,7 @@ mod tests {
             signal: kms::SignalState::default(),
             white_nits: 203,
             temperature_kelvin: 6500,
+            icc_configured: false,
             vrr_mode: VrrMode::Fullscreen,
             vrr_eligible: false,
             vrr: kms::VrrState {

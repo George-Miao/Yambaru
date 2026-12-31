@@ -70,7 +70,7 @@ fn desktop_rotations_are_exact_quarter_turns_and_combine_with_scaling() {
             "{error}"
         );
         let profile = parse(text.as_bytes(), Policy::DesktopLogin).unwrap();
-        let panel = profile.graphics.outputs["Panel"];
+        let panel = &profile.graphics.outputs["Panel"];
         assert_eq!(panel.rotation.degrees(), angle);
         assert_eq!(panel.scale.units(), 180);
     }
@@ -132,7 +132,7 @@ fn layered_hangup_validates_the_merged_profile_before_replacing_live_settings() 
     let source = Source::new(path.clone(), true).unwrap();
     Driver::Polling.runtime().unwrap().block_on(async {
         let mut active = source.load().await.unwrap();
-        let head = active.graphics.outputs["DP-1"];
+        let head = active.graphics.outputs["DP-1"].clone();
         assert_eq!(head.mode, SignalPolicy::Hdr);
         assert_eq!(head.scale.units(), 180);
         assert_eq!(head.white_nits, 180);

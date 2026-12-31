@@ -180,6 +180,28 @@ fn xwayland_requires_a_packaged_satellite_unless_overridden() {
 }
 
 #[test]
+fn profile_check_rereads_the_display_file_without_printing_its_path_or_contents() {
+    let tmp = scratch();
+    let dir = tmp.path();
+    let profile = dir.join("private-argument.icc");
+    fs::write(
+        dir.join("desktop.toml"),
+        format!(
+            "version=1\noutputs.Panel.icc_profile='{}'\n",
+            profile.display()
+        ),
+    )
+    .unwrap();
+    let args = ["--check-config", "desktop.toml"];
+    fs::write(&profile, yambaru_color_tests::monitor([2.; 3])).unwrap();
+    check(dir, &args, 0);
+    fs::write(&profile, b"private-argument: this is not a profile").unwrap();
+    assert!(check(dir, &args, 1).contains("icc_profile"));
+    fs::remove_file(&profile).unwrap();
+    assert!(check(dir, &args, 1).contains("icc_profile"));
+}
+
+#[test]
 fn startup_checks_the_merged_desktop_without_launching_clients() {
     let tmp = scratch();
     let dir = tmp.path();

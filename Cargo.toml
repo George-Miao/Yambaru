@@ -41,6 +41,7 @@ wayland-protocols-misc = { version = "0.3.12", features = ["client"] }
 wayland-protocols-wlr = { version = "0.3.12", features = ["client"] }
 yambaru = { path = "crates/yambaru" }
 yambaru-color = { path = "crates/yambaru-color" }
+yambaru-color-tests = { path = "tests/color" }
 yambaru-core = { path = "crates/yambaru-core" }
 yambaru-harness = { path = "tests/harness", default-features = false }
 yambaru-ipc = { path = "crates/yambaru-ipc" }

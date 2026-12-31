@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 
 use ash::vk;
 use half::f16;
+use yambaru_color::{Calibration, Temperature};
 use yambaru_core::geometry::Magnification;
 
 use crate::device::{BYTES, Gpu, SYNC, WORKING};
@@ -58,13 +59,22 @@ pub struct History {
     pub(crate) slot: Rc<Slot>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(PartialEq, Eq)]
 struct Identity {
+    linear: Linear,
+    temperature: Temperature,
+    magnification: Magnification,
+
+    // History compares profile values, never a recyclable GPU handle.
+    calibration: Option<Calibration>,
+}
+
+#[derive(PartialEq, Eq)]
+struct Linear {
     epoch: u64,
     output: u64,
     generation: u64,
     color: yambaru_color::Target,
-    magnification: Magnification,
     revision: u64,
 }
 
@@ -298,6 +308,11 @@ impl Renderer {
         let start = Instant::now();
         let plan = scene.plan;
         self.gpu.check_size(plan.size)?;
+        if let Some(calibration) = scene.calibration
+            && !Rc::ptr_eq(&self.gpu, &calibration.table.0.image.gpu)
+        {
+            return Err(Error::ForeignTexture);
+        }
         let format = scene.dest.format();
         if let Some(format) = format
             && matches!(scene.dest, Destination::Resolve { .. })
@@ -307,29 +322,30 @@ impl Renderer {
         self.retire()?;
         let color = scene.dest.color();
         let identity = color.filter(|_| !scene.capture()).map(|color| Identity {
-            epoch: plan.target.epoch,
-            output: plan.target.output,
-            generation: plan.target.generation,
-            color,
+            linear: Linear {
+                epoch: plan.target.epoch,
+                output: plan.target.output,
+                generation: plan.target.generation,
+                color: color.with_temperature(Temperature::NEUTRAL),
+                revision: self.revision,
+            },
+            temperature: color.temperature(),
             magnification: scene.magnification,
-            revision: self.revision,
+            calibration: scene.calibration.map(|c| c.profile().clone()),
         });
         let full = scene.repaint;
         let compatible = scene.damage.is_some_and(|damage| {
             let slot = &damage.previous.slot;
-            slot.identity.zip(identity).is_some_and(|(old, next)| {
-                let color = old.color.with_temperature(next.color.temperature());
-                Identity {
-                    color,
-                    magnification: next.magnification,
-                    ..old
-                } == next
-            }) && slot.target.size == plan.size
+            slot.identity
+                .as_ref()
+                .zip(identity.as_ref())
+                .is_some_and(|(old, next)| old.linear == next.linear)
+                && slot.target.size == plan.size
                 && Rc::ptr_eq(&slot.target.gpu, &self.gpu)
         });
         scene.retain(compatible);
-        // White point and view changes invalidate the entire packed image,
-        // not the linear pixels retained above.
+        // White point, view and profile changes invalidate the entire
+        // packed image, not the linear pixels retained above.
         let repaint = if scene
             .damage
             .is_some_and(|d| d.previous.slot.identity == identity)
@@ -446,6 +462,11 @@ impl Flight {
                     self.sources.push(texture.clone());
                 }
             }
+        }
+        if let Some(calibration) = scene.calibration {
+            // The private table cannot be a client draw. Track it like any
+            // immutable upload, including its first barrier and fence.
+            self.sources.push(calibration.table.clone());
         }
         let recording = Instant::now();
         let panel = self
@@ -758,8 +779,9 @@ impl Frame {
         Ok(Some(unsafe { readback.pixels() }))
     }
 
-    /// Tightly packed, top-to-bottom full-range sRGB (B, G, R, 255). Returns
-    /// `None` before completion or for frames submitted without an SDR target.
+    /// Tightly packed, top-to-bottom SDR (B, G, R, 255), in sRGB or the
+    /// display profile's codes. Returns `None` before completion or for
+    /// frames submitted without an SDR target.
     pub fn xrgb8888(&self) -> Result<Option<&[u8]>, Error> {
         self.bytes(Format::Xrgb8888)
     }

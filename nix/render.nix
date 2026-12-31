@@ -18,7 +18,7 @@ let
         export CARGO_NET_OFFLINE=true CARGO_BUILD_JOBS="$NIX_BUILD_CORES"
         cargo build --release --locked -p xtask
         cargo test --release --locked -p yambaru-render -p yambaru-wayland \
-          -p yambaru-render-tests -p yambaru-color-tests \
+          -p yambaru-render-tests -p yambaru-color -p yambaru-color-tests \
           --tests --no-run --message-format=json-render-diagnostics > suites.json
         # Use exactly the operator's client, without the test server's features.
         cargo build --release --locked -p yambaru-render-tests --bin yambaru-patches
@@ -106,10 +106,18 @@ in
       ''
         ${validation}
         export XDG_RUNTIME_DIR=$(mktemp -d)
+        ${tests}/calibration
         validated ${tests}/optical --include-ignored
         for probe in rounded_window_in_linear_light window_hook_and_replacement \
           permitted_backdrop history_matches_full_redraw; do
           grep -Fq "test gpu::scene::$probe ... " results
+        done
+        for probe in a_constant_toe_preserves_black_at_every_bayer_rank \
+          plateau_in_the_monitor_response_keeps_its_code_jump \
+          two_monitors_encode_mapped_and_tinted_light_once \
+          capture_and_hdr_ignore_the_sdr_profile_byte_for_byte \
+          replacing_and_removing_profiles_preserves_undamaged_history; do
+          grep -Fq "test gpu::calibration::$probe ... " results
         done
         validated ${tests}/wire --ignored --exact mixed_color
         grep -Fq 'mixed color: tagged, captured and restored' results
@@ -133,6 +141,9 @@ in
           session::gpu::tests::layer::failed_panel_upload_keeps_its_origin_but_publishes_a_synchronized_grandchild \
           session::gpu::tests::export::export_uses_a_fresh_permitted_scene_and_does_not_publish_a_flip \
           session::gpu::tests::cast::a_late_neutral_flip_cannot_reuse_old_display_pixels_or_retint_a_stream \
+          session::gpu::tests::cast::a_late_flip_and_a_rejected_calibration_keep_the_share_and_resolve_again \
+          session::gpu::tests::cast::a_profile_configured_before_hotplug_stays_on_its_connector_after_replug \
+          session::gpu::tests::cast::hdr_desktop_rerenders_sdr_stills_and_streams_and_revokes_on_fallback \
           session::gpu::tests::export::workspace_export_and_damage_follow_only_the_confirmed_generation \
           session::gpu::tests::export::export_keeps_private_pixels_out_of_panel_blur_until_a_public_root_commit \
           session::gpu::tests::export::workspace_export_cannot_regain_permission_before_or_after_take \

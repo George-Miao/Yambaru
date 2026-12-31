@@ -110,9 +110,20 @@ pkgs.testers.runNixOSTest {
         assert checksums("white-primary") == white
         black = checksums("black-primary")
         assert checksums("black-composed") == black
-        assert sum(a != b for a, b in zip(white, black)) == 1
+        changed, = (i for i, (a, b) in enumerate(zip(white, black)) if a != b)
         assert checksums("white-captured") == white
         assert checksums("offset-composed") == white
+        gray = checksums("gray-composed")
+        direct = checksums("gray-primary")
+        calibrated = checksums("gray-calibrated")
+        for sample in (gray, direct, calibrated):
+            assert sample[1 - changed] == white[1 - changed]
+            assert sample[changed] not in (white[changed], black[changed])
+        assert calibrated[changed] not in (gray[changed], direct[changed])
+        assert checksums("gray-restored") == gray
+        assert checksums("gray-eligible") == direct
+        assert checksums("gray-handoff") == calibrated
+        print("VKMS primary: ICC changed only the primary midtones; neutral scanout restored")
         assert checksums("neutral-primary") == white
         assert checksums("private-composed") == white
         assert checksums("renamed-composed") == white
@@ -120,7 +131,6 @@ pkgs.testers.runNixOSTest {
         assert checksums("signal-composed") == white
         print("VKMS primary: composed and direct CRCs match; peer unchanged")
         covered = checksums("primary-covered")
-        changed, = (i for i, (a, b) in enumerate(zip(white, black)) if a != b)
         assert covered == [black[changed], black[changed]]
         wait_for("primary-unplug")
         machine.succeed("echo 2 > /sys/kernel/config/vkms/dual/connectors/v1/status; udevadm settle")

@@ -15,7 +15,7 @@ pub use session::{
     WindowConfig, WorkspaceGroups, WorkspaceMode, WorkspaceStatus, keyboard,
 };
 pub use trackpad::{Trackpad, TrackpadError};
-pub use yambaru_color::Temperature;
 pub use yambaru_color::style::Style;
+pub use yambaru_color::{Calibration, Temperature};
 pub use yambaru_core::motion::Timing;
 pub use yambaru_kms::{Encoding, SignalFailure, SignalPolicy, SignalState};

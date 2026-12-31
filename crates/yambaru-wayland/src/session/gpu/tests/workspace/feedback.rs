@@ -237,7 +237,7 @@ fn a_clipped_help_flip_never_announces_the_dialog() {
         };
         let head = session
             .state
-            .map_scanout(0, "software", "Small", mode, Default::default())
+            .map_scanout(0, "software", "Small", mode, &Default::default())
             .unwrap();
         session.add_gpu_output(0, head).unwrap();
         session.install_keyboard(Profile::desktop().prepare().unwrap());
