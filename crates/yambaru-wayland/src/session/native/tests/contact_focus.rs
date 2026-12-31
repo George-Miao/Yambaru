@@ -1,8 +1,9 @@
 use wayland_client::protocol::{wl_compositor, wl_registry, wl_seat, wl_surface, wl_touch};
 use wayland_client::{Connection, Dispatch, Proxy, QueueHandle, delegate_noop};
 use wayland_protocols::xdg::shell::client::{xdg_popup, xdg_positioner, xdg_wm_base};
+use yambaru_core::layout::Mode;
 
-use super::{Event, Fixture, TestInput, ms};
+use super::{Event, Fixture, HEAD, TestInput, density, ms};
 use crate::native::Touch;
 use crate::session::tests::attach_window;
 
@@ -72,6 +73,51 @@ fn first_contact_keeps_keyboard_focus_without_a_touch_binding() {
 
     send(&mut f, down(0, 0.25, 5));
     assert_eq!(f.client.focused.as_ref(), Some(&left));
+}
+
+#[test]
+fn a_contact_before_scanout_recovers_still_starts_the_keyboard_sequence() {
+    let mut f = density::panel(0);
+    f.session.present_workspaces().unwrap();
+    f.session.state.enter_scanout();
+    f.session.state.touch_capability(true);
+    f.client
+        .seat
+        .as_ref()
+        .unwrap()
+        .get_keyboard(&f.queue.handle(), ());
+    let workspace = f
+        .session
+        .state
+        .focused_target()
+        .unwrap()
+        .placement
+        .workspace;
+    f.session.workspace_layout(workspace, Mode::Master).unwrap();
+    let file = tempfile::tempfile().unwrap();
+    file.set_len(16384).unwrap();
+    let right = attach_window(&mut f.session, &file, &f.conn, &mut f.queue, &mut f.client);
+    f.session.state.update_workspaces().unwrap();
+    f.session.present_workspaces().unwrap();
+    sync(&mut f);
+    assert_eq!(f.client.focused.as_ref(), Some(&right));
+
+    f.session.state.withdraw_scanout(HEAD);
+    send(&mut f, down(0, 0.25, 1));
+    assert!(f.client.focused.is_none());
+    f.session.present_workspaces().unwrap();
+    sync(&mut f);
+    assert_eq!(f.client.focused.as_ref(), Some(&right));
+
+    // The second finger can hit the left window, but only the first
+    // contact of a new sequence can transfer the keyboard there.
+    let edges = f.client.focus_edges;
+    send(&mut f, down(1, 0.25, 2));
+    send(&mut f, Touch::Up { slot: 0, time: 3 });
+    send(&mut f, Touch::Up { slot: 1, time: 4 });
+    assert_eq!(f.client.focus_edges, edges);
+    send(&mut f, down(0, 0.25, 5));
+    assert_eq!(f.client.focused.as_ref(), Some(&f.surface));
 }
 
 #[derive(Default)]

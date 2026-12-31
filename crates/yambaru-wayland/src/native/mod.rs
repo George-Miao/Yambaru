@@ -304,6 +304,15 @@ impl Input {
         )
     }
 
+    pub(crate) fn has_pointer(&self) -> bool {
+        let nodes = self.nodes.borrow();
+        self.devices.iter().any(|device| {
+            device.binding.active()
+                && !device.binding.closing(&nodes)
+                && device.device.has_capability(DeviceCapability::Pointer)
+        })
+    }
+
     pub fn has_touchscreen(&self) -> bool {
         let nodes = self.nodes.borrow();
         self.devices.iter().any(|device| {

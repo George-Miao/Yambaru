@@ -177,6 +177,11 @@ impl State {
                 self.sync_layout();
                 self.refresh_ime_keyboard();
             }
+            // Binding-only replacements do not emit an XKB update. Never
+            // strand a user at 8x after their last way out disappears.
+            if !self.keys.policy.pending() && !self.keys.policy.can_unzoom() {
+                self.adjust_zoom(|_| Default::default());
+            }
         }
         gate
     }

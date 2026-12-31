@@ -1,8 +1,9 @@
-use super::super::columns;
+use super::super::{State, columns, run};
 use super::{
     Session, TestInput, Tile, WorkspaceMode, gray, layout_shortcut, render_desktop, settle, tap,
     wait,
 };
+use crate::keyboard::Action;
 use crate::native::Touch;
 
 async fn split(session: &mut Session) -> [Tile; 2] {
@@ -105,6 +106,72 @@ fn overview_touch_cannot_use_a_pending_or_rejected_first_card() {
         up(session, 52);
         settle(session).await;
         confirm(session, 73, 185).await;
+    });
+}
+
+#[test]
+#[ignore = "requires isolated Lavapipe"]
+fn a_presented_pan_retires_an_overview_tap_or_drop_even_after_panning_back() {
+    render_desktop(async |session| {
+        let _tiles = split(session).await;
+        session.input(TestInput::Motion(320., 240., 14));
+        session.state.shortcut(Action::ZoomIn, None);
+        layout_shortcut(session, 24, 20);
+        let opening = wait(session, 0).await;
+        // At 2x these are the same source and destination as in reorder().
+        gray(session, 416, 240, 185);
+        gray(session, 176, 240, 73);
+        assert!(session.flip(opening, session.state.started.elapsed(), opening.frame));
+        settle(session).await;
+
+        down(session, 416, 240, 30);
+        session.input(TestInput::Motion(560., 240., 31));
+        let panned = wait(session, 0).await;
+        // The right tile moved to the old drop point, leaving the
+        // stationary fingertip outside the card.
+        gray(session, 176, 240, 185);
+        assert!(session.flip(panned, session.state.started.elapsed(), panned.frame));
+        up(session, 32);
+        settle(session).await;
+        assert_eq!(
+            session.workspace_status(0).unwrap().mode,
+            WorkspaceMode::Overview
+        );
+
+        session.input(TestInput::Motion(320., 240., 33));
+        settle(session).await;
+        down(session, 416, 240, 34);
+        motion(session, 176, 240, 35);
+        session.input(TestInput::Motion(560., 240., 36));
+        settle(session).await;
+        session.input(TestInput::Motion(320., 240., 37));
+        settle(session).await;
+        up(session, 38);
+        session.state.shortcut(Action::ResetZoom, None);
+        settle(session).await;
+        confirm(session, 73, 185).await;
+    });
+}
+
+#[test]
+#[ignore = "requires isolated Lavapipe"]
+fn a_rejected_zoom_and_a_peers_zoom_preserve_the_held_overview_drop() {
+    run(2, State::enable_desktop, async |session| {
+        let _tiles = split(session).await;
+        layout_shortcut(session, 24, 20);
+        settle(session).await;
+        down(session, 368, 240, 30);
+        motion(session, 248, 240, 31);
+        session.state.shortcut(Action::ZoomIn, None);
+        let rejected = wait(session, 0).await;
+        assert!(session.fail(rejected));
+        session.input(TestInput::Motion(800., 240., 32));
+        settle(session).await;
+
+        up(session, 33);
+        let changed = wait(session, 0).await;
+        card(session, 185, 73);
+        assert!(session.flip(changed, session.state.started.elapsed(), changed.frame));
     });
 }
 

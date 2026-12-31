@@ -2237,6 +2237,7 @@ dependencies = [
  "naga",
  "rustix",
  "yambaru-color",
+ "yambaru-core",
 ]
 
 [[package]]

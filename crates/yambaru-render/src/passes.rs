@@ -2,6 +2,7 @@ use std::ops::Range;
 
 use ash::vk;
 use yambaru_color::{Kind, Target};
+use yambaru_core::geometry::Magnification;
 
 use crate::effects::{self, Panel};
 use crate::scene::{Destination, clip};
@@ -36,6 +37,7 @@ pub(crate) struct Scene<'a> {
     pub windows: &'a [Window],
     pub damage: Option<Damage<'a>>,
     pub repaint: vk::Rect2D,
+    pub magnification: Magnification,
     denied: Vec<bool>,
 }
 
@@ -60,9 +62,14 @@ impl<'a> Scene<'a> {
             panel,
             windows,
             damage,
+            magnification,
         } = scene;
         let target = dest.color().unwrap_or(Target::SDR);
         let capture = target.kind() == Kind::Capture;
+        if !magnification.fits(plan.size) || (capture && magnification != Magnification::default())
+        {
+            return Err(Error::InvalidLayout);
+        }
         let mut end = 0;
         let mut force = Vec::new();
         for &w in windows {
@@ -129,6 +136,7 @@ impl<'a> Scene<'a> {
             glass,
             windows,
             damage,
+            magnification,
             repaint: vk::Rect2D::default().extent(vk::Extent2D {
                 width: plan.size[0],
                 height: plan.size[1],
@@ -168,6 +176,22 @@ impl<'a> Scene<'a> {
             self.damage = Some(damage);
             self.repaint = area;
         }
+    }
+
+    /// For an unchanged view, project the final linear damage, including
+    /// glass expansion. Each half-open edge maps exactly to k * edge - pan.
+    pub fn packed_repaint(&self) -> [i32; 4] {
+        let rect = edges(self.repaint);
+        if self.magnification == Magnification::default() {
+            return rect;
+        }
+        let pan = self.magnification.pan();
+        let [l, t, r, b] = std::array::from_fn(|i| {
+            let axis = i % 2;
+            let scaled = i64::from(rect[i]) << self.magnification.shift();
+            (scaled - i64::from(pan[axis])).clamp(0, i64::from(self.plan.size[axis])) as i32
+        });
+        if l < r && t < b { [l, t, r, b] } else { [0; 4] }
     }
 
     pub fn blocked(&self, w: Window) -> bool {

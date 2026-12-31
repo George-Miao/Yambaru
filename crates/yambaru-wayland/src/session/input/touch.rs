@@ -2,7 +2,7 @@
 
 use wayland_server::protocol::wl_surface::WlSurface;
 
-use super::absolute::{Target, View, point};
+use super::absolute::{Target, View};
 use super::{Position, State, Trigger};
 use crate::native::Touch;
 use crate::session::Head;

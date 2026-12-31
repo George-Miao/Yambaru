@@ -339,6 +339,73 @@ fn labels_are_private_and_commands_are_validated_but_never_listed() {
 }
 
 #[test]
+fn zoom_shortcuts_leave_no_bindings_or_unpaired_releases_after_reload() {
+    let shortcuts = [
+        (60, Action::ZoomIn, "Zoom in"),
+        (61, Action::ZoomOut, "Zoom out"),
+        (62, Action::ResetZoom, "Reset zoom"),
+    ];
+    let mut config = arrange(
+        shortcuts
+            .iter()
+            .map(|(code, action, _)| press(*code, action.clone()))
+            .collect(),
+    );
+    reject(config.clone()); // A mode alone cannot guarantee recovery.
+    config.bindings.as_mut().unwrap().extend(
+        shortcuts
+            .iter()
+            .map(|(code, action, _)| logo(*code, action.clone())),
+    );
+    let defaults = Profile {
+        layouts: config.layouts.clone(),
+        ..Profile::desktop()
+    };
+    let mut keys = keys(config);
+    let mut help = keys.guide(0);
+    search(&mut help, "zoom");
+    let mode = keys.mode(0, "Arrange").unwrap();
+    let now = Instant::now();
+    let mods = ModifiersState {
+        logo: true,
+        ..Default::default()
+    };
+    for (index, (code, action, title)) in shortcuts.into_iter().enumerate() {
+        assert_eq!(help.row(index).unwrap().title, title);
+        assert_eq!(mode.guide().row(index).unwrap().title, title);
+        assert_eq!(
+            mode.action(code, Modifiers::default()),
+            Some(action.clone())
+        );
+        for gate in [OPEN, Gate::InhibitedDesktop] {
+            assert_eq!(keys.press(1, code, gate, mods, None, now), Route::Forward);
+            assert_eq!(keys.release(1, code, false, DESKTOP, now), Route::Forward);
+        }
+        assert_eq!(
+            keys.press(1, code, DESKTOP, mods, None, now),
+            Route::Fire(action)
+        );
+    }
+    keys.install(defaults.prepare().unwrap());
+    keys.apply(true, Masks::default());
+    let mut help = keys.guide(0);
+    search(&mut help, "zoom");
+    assert_eq!(help.len(), 0);
+    assert!(keys.mode(0, "Arrange").is_none());
+    for code in [60, 61, 62] {
+        assert_eq!(
+            keys.release(1, code, false, Gate::InhibitedDesktop, now),
+            Route::Consume
+        );
+        assert_eq!(
+            keys.press(1, code, DESKTOP, mods, None, now),
+            Route::Forward
+        );
+        assert_eq!(keys.release(1, code, false, DESKTOP, now), Route::Forward);
+    }
+}
+
+#[test]
 fn desktop_prefix_pairs_and_base_cooldowns_survive_table_replacement() {
     let config = |action| {
         let mut config = arrange(vec![press(34, action)]);

@@ -752,6 +752,13 @@ impl Native {
                 state.interrupt_assistance();
             }
             state.touch_capability(input.has_touchscreen());
+            if state.desktop() {
+                let pointer = input.has_pointer();
+                // The isolated KMS renderer has a separate virtual pointer.
+                #[cfg(feature = "test-input")]
+                let pointer = pointer || self.vkms_fixture;
+                state.pointer_device(pointer);
+            }
         }
         self.apply_config(state)
     }
@@ -954,6 +961,7 @@ impl Native {
             input.suspend(|event| state.native_event(event));
         }
         state.touch_capability(false);
+        state.pointer_device(false);
         self.seat = Activation::Disabled;
         while let Some(screen) = self.screens.last() {
             self.remove(state, gpu.as_deref_mut(), screen.mode.id);

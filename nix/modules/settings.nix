@@ -348,6 +348,9 @@ let
           "cycle-height"
           "reset-height"
           "toggle-presentation"
+          "zoom-in"
+          "zoom-out"
+          "reset-zoom"
           "toggle-floating"
           "toggle-always-on-top"
           "toggle-sticky"
@@ -568,6 +571,9 @@ let
         "cycle-height"
         "reset-height"
         "toggle-presentation"
+        "zoom-in"
+        "zoom-out"
+        "reset-zoom"
         "toggle-floating"
         "toggle-always-on-top"
         "toggle-sticky"
@@ -635,6 +641,7 @@ let
       grants = lib.filter (b: b.action == "global-shortcut") shortcuts;
       stopGlobal = hasAction "stop-global-shortcuts";
       inheritsBindings = settings ? include && (!(keys ? bindings) || !(keys ? extra_bindings));
+      zoomIn = b: b.action == "zoom-in";
       stash = hasAction "stash";
       scratchpads = lib.groupBy (b: b.name) (lib.filter (b: b.action == "scratchpad") shortcuts);
       toggleScratchpad = hasAction "toggle-scratchpad";
@@ -699,6 +706,16 @@ let
       rows: builtins.length rows <= 64
     ) modes) "Yambaru supports up to 64 bindings per keyboard mode.";
     assert lib.all (lib.all (checkBinding true)) modes;
+    # No default shortcut exits zoom. An include can supply one in either
+    # base list; the compositor checks reachability in each merged layout.
+    assert lib.assertMsg
+      (
+        inheritsBindings
+        || !(lib.any zoomIn shortcuts || lib.any (lib.any zoomIn) modes)
+        || hasAction "zoom-out"
+        || hasAction "reset-zoom"
+      )
+      "Yambaru zoom-in requires zoom-out or reset-zoom in keyboard.bindings or keyboard.extra_bindings.";
     assert lib.assertMsg (lib.all
       (aliases: lib.all (b: b.command == (builtins.head aliases).command) aliases)
       (builtins.attrValues scratchpads)

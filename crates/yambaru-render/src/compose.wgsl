@@ -10,6 +10,8 @@ struct Draw {
     kind: u32,
     peak: f32,
     seed: u32,
+    pan: vec2u,
+    shift: u32,
 }
 var<immediate> draw: Draw;
 
@@ -47,11 +49,15 @@ fn retain(@builtin(position) position: vec4f) -> @location(0) vec4f {
     return textureLoad(source, vec2i(position.xy + draw.destination.xy), 0);
 }
 
+fn display_texel(pixel: vec2u) -> vec2u {
+    return (pixel + draw.pan) >> vec2u(draw.shift);
+}
+
 // A UNORM attachment can round a code to its neighbor. Recover the
 // integer once and store B, G, R, X in the byte order of the scanout.
 @fragment
 fn copy_xrgb(@builtin(position) position: vec4f) -> @location(0) vec4u {
-    let pixel = textureLoad(source, vec2i(position.xy), 0);
+    let pixel = textureLoad(source, display_texel(vec2u(position.xy)), 0);
     return vec4u(vec3u(round(pixel.bgr * 255.0)), 255u);
 }
 
@@ -60,6 +66,6 @@ fn copy_xrgb(@builtin(position) position: vec4f) -> @location(0) vec4u {
 @fragment
 fn resolve(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
     let pixel = vec2<u32>(position.xy);
-    let rgb = textureLoad(source, pixel, 0).rgb;
+    let rgb = textureLoad(source, display_texel(pixel), 0).rgb;
     return color_resolve(rgb, draw.kind, draw.peak, pixel, draw.seed, draw.gains);
 }

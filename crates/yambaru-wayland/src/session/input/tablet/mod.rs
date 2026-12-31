@@ -7,6 +7,7 @@ use smithay::utils::{SERIAL_COUNTER, Serial};
 use smithay::wayland::compositor::CompositorHandler;
 use wayland_server::Resource;
 use wayland_server::protocol::wl_surface::WlSurface;
+use yambaru_core::geometry::Magnification;
 
 use self::cursor::Cursor;
 use self::mapping::Mapping;
@@ -110,6 +111,30 @@ impl State {
                 tablets.focus_changed(&mut self.trigger, self.keyboard.current_focus().as_ref());
         }
         self.tablets = tablets;
+    }
+
+    // Draw the current raw sample through the camera being submitted.
+    // Only a successful flip may update the grab, enter or client motion.
+    pub(in crate::session) fn cursor_for_frame(
+        &self,
+        origin: Position,
+        view: Magnification,
+    ) -> Option<Position> {
+        let Some(tool) = self
+            .tablets
+            .selected()
+            .filter(|tool| tool.position.is_some())
+        else {
+            return Some(self.pointer.current_location());
+        };
+        if self.presented_magnification(tool.head())? == view {
+            return tool.position;
+        }
+        let area = tool.mapping.area(self)?;
+        if area.head.output.current_location().to_f64() != origin {
+            return tool.position;
+        }
+        area.project(view, tool.last.position)
     }
 
     pub(super) fn sync_tablets(&mut self) {
@@ -256,7 +281,7 @@ impl Tablets {
         self.selected.take().is_some()
     }
 
-    pub(super) fn cursor(&self) -> Option<(&CursorImageStatus, Position)> {
+    fn selected(&self) -> Option<&Proximity> {
         let (device, kind) = self.selected?;
         let pen = self
             .devices
@@ -265,7 +290,11 @@ impl Tablets {
             .pens
             .iter()
             .find(|p| p.kind == kind)?;
-        let proximity = pen.proximity.as_ref()?;
+        pen.proximity.as_ref()
+    }
+
+    pub(super) fn cursor(&self) -> Option<(&CursorImageStatus, Position)> {
+        let proximity = self.selected()?;
         Some((&proximity.cursor.image, proximity.position?))
     }
 }
@@ -278,7 +307,7 @@ impl Pen {
     }
 
     // None reprojects the last physical sample without replaying a
-    // transition or wheel delta. A held tool is pinned until release.
+    // transition or wheel delta. A grab pins the surface, not the point.
     fn report(&mut self, state: &mut State, input: Option<Tablet>) -> bool {
         let Some(tool) = self.proximity.as_mut() else {
             return false;
@@ -322,9 +351,6 @@ impl Pen {
             }
             tool.leave(&mut self.streams, &mut state.trigger);
             tool.position = None;
-            return true;
-        }
-        if input.is_none() && tool.held.active() {
             return true;
         }
         let Some(position) = area.position(sample.position) else {

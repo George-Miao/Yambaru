@@ -8,6 +8,7 @@ use std::{env, fs, io, thread};
 
 use yambaru::{Driver, next};
 use yambaru_render::{Renderer, Target};
+use yambaru_wayland::keyboard::{Action, Binding, Key, Modifiers, Profile, Trigger};
 use yambaru_wayland::native::Config;
 use yambaru_wayland::{
     DirectReason, Encoding, GraphicsConfig, OutputConfig, Session, SignalFailure, SignalPolicy,
@@ -80,6 +81,7 @@ enum Request {
     Outputs,
     Presented(u64, Duration, u64),
     Motion(f64),
+    Zoom(bool),
     Counter(bool),
     PauseAfterSubmit(usize),
     Resume,
@@ -127,6 +129,11 @@ impl Host {
                 temperature,
             })
             .unwrap();
+        assert!(matches!(self.reply(), Reply::Ready));
+    }
+
+    pub fn zoom(&self, enabled: bool) {
+        self.requests.try_send(Request::Zoom(enabled)).unwrap();
         assert!(matches!(self.reply(), Reply::Ready));
     }
 
@@ -226,6 +233,25 @@ pub(super) fn run(desktop: bool, test: impl FnOnce(&Path, &Host)) {
                     Session::bind_vkms(SOCKET, Config::default(), renderer, || {})
                 }
                 .unwrap();
+                if desktop {
+                    let profile = Profile {
+                        bindings: Some(
+                            [(63, Action::ZoomIn), (64, Action::ResetZoom)]
+                                .into_iter()
+                                .map(|(code, action)| Binding {
+                                    key: Key::Code(code),
+                                    modifiers: Modifiers::default(),
+                                    action,
+                                    trigger: Trigger::Press,
+                                    cooldown_ms: 0,
+                                    label: None,
+                                })
+                                .collect(),
+                        ),
+                        ..Profile::default()
+                    };
+                    session.install_keyboard(profile.prepare().unwrap());
+                }
                 session
                     .configure_graphics(display_config(desktop).unwrap())
                     .unwrap();
@@ -484,6 +510,12 @@ async fn serve(
                     config.private_apps.push("plane-test".into());
                 }
                 session.configure_graphics(config)?;
+                Some(Reply::Ready)
+            }
+            Some(Request::Zoom(enabled)) => {
+                let code = if enabled { 63 } else { 64 };
+                session.input(TestInput::Key(code, true, 2));
+                session.input(TestInput::Key(code, false, 3));
                 Some(Reply::Ready)
             }
             Some(Request::Counter(show)) => {

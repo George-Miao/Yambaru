@@ -3,11 +3,11 @@
 
 use std::rc::Rc;
 
-use smithay::output::Output;
-use smithay::utils::Point;
+use smithay::utils::{Physical, Point, Size, Transform};
 use wayland_server::Resource;
 use wayland_server::protocol::wl_surface::WlSurface;
 use yambaru_core::control::{Lifetime, Role, Transfer};
+use yambaru_core::geometry::Magnification;
 
 use super::{Band, Position, State, Surface};
 use crate::session::Head;
@@ -76,28 +76,44 @@ impl Target {
     }
 }
 
-// Transform in panel pixels, before fractional scaling. The logical desktop
-// rounds widths up to leave space for the last partial pixel. Multiplying by
-// that rounded width would stretch every contact, not just the far edge.
-pub(super) fn point(output: &Output, (x, y): (f64, f64)) -> Option<Position> {
-    if !(0.0..=1.).contains(&x) || !(0.0..=1.).contains(&y) {
-        return None;
+// Map from raw panel pixels to the upright display, then through the
+// camera of the last flip. Do not stretch the input over the rounded-up
+// logical size of a fractional-scale output.
+pub(super) struct Panel {
+    size: Size<f64, Physical>,
+    pub transform: Transform,
+    scale: f64,
+    origin: Position,
+    pub(super) view: Magnification,
+}
+
+impl Panel {
+    fn logical(&self, pixel: [f64; 2]) -> Position {
+        let [x, y] = self.view.unproject(pixel);
+        self.origin + Position::from((x / self.scale, y / self.scale))
     }
-    let size = output.current_mode()?.size.to_f64();
-    let transform = output.current_transform();
-    let raw = Point::from((x * size.w, y * size.h));
-    let scale = output.current_scale().fractional_scale();
-    let extent = transform.transform_size(size).to_logical(scale);
-    let local = transform.transform_point_in(raw, &size).to_logical(scale);
-    let start = output.current_location().to_f64();
-    let end = start + extent.to_point();
-    Some(
-        (
-            (start.x + local.x).clamp(start.x, end.x.next_down()),
-            (start.y + local.y).clamp(start.y, end.y.next_down()),
+
+    pub(super) fn bounds(&self) -> (Position, Position) {
+        let size = self.transform.transform_size(self.size);
+        (self.logical([0., 0.]), self.logical([size.w, size.h]))
+    }
+
+    pub(super) fn point(&self, (x, y): (f64, f64)) -> Option<Position> {
+        if !(0.0..=1.).contains(&x) || !(0.0..=1.).contains(&y) {
+            return None;
+        }
+        let raw = Point::from((x * self.size.w, y * self.size.h));
+        let pixel = self.transform.transform_point_in(raw, &self.size);
+        let point = self.logical([pixel.x, pixel.y]);
+        let (start, end) = self.bounds();
+        Some(
+            (
+                point.x.clamp(start.x, end.x.next_down()),
+                point.y.clamp(start.y, end.y.next_down()),
+            )
+                .into(),
         )
-            .into(),
-    )
+    }
 }
 
 impl State {
@@ -140,13 +156,24 @@ impl State {
             && (self.popup_grab.is_some() || !self.keyboard.is_grabbed())
     }
 
+    pub(super) fn mapped_panel(&self, head: &Head) -> Option<Panel> {
+        let output = &head.output;
+        Some(Panel {
+            size: output.current_mode()?.size.to_f64(),
+            transform: output.current_transform(),
+            scale: output.current_scale().fractional_scale(),
+            origin: output.current_location().to_f64(),
+            view: self.presented_magnification(head.id)?,
+        })
+    }
+
     pub(in crate::session) fn panel_point(
         &self,
         id: usize,
         position: (f64, f64),
     ) -> Option<Position> {
         let head = self.heads.iter().find(|head| head.id == id)?;
-        point(&head.output, position)
+        self.mapped_panel(head)?.point(position)
     }
 
     pub(super) fn absolute_head(&self, connector: Option<&str>) -> Option<&Head> {
@@ -155,9 +182,9 @@ impl State {
             .iter()
             .filter(|head| connector.is_none_or(|name| head.output.name() == name));
         let head = matches.next()?;
-        // Filter only after resolving the physical device. A delayed head
-        // does not make an otherwise ambiguous device single-output.
-        (matches.next().is_none() && !self.awaiting_group_frame(head.id)).then_some(head)
+        // Resolve the physical device independently of presentation.
+        // A delayed head still counts for ambiguity and held contacts.
+        matches.next().is_none().then_some(head)
     }
 
     pub(super) fn absolute_target(&mut self, location: Position, first: bool) -> Option<Target> {

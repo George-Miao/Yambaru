@@ -2,8 +2,9 @@
 //! that same confirmed placement as its content moves or changes size.
 
 use wayland_server::protocol::wl_surface::WlSurface;
+use yambaru_core::geometry::Magnification;
 
-use super::super::absolute::{Target, View, point};
+use super::super::absolute::{Panel, Target, View};
 use super::{Position, State};
 use crate::native::TabletTarget;
 use crate::session::Head;
@@ -21,6 +22,7 @@ enum Destination {
 
 pub(super) struct Area<'a> {
     pub head: &'a Head,
+    panel: Panel,
     window: Option<&'a Layer>,
 }
 
@@ -73,7 +75,11 @@ impl Mapping {
                 Some(layer)
             }
         };
-        Some(Area { head, window })
+        Some(Area {
+            head,
+            panel: state.mapped_panel(head)?,
+            window,
+        })
     }
 
     pub(super) fn permits(&self, state: &State, target: &Target) -> bool {
@@ -116,9 +122,18 @@ impl State {
 }
 
 impl Area<'_> {
+    pub(super) fn project(
+        mut self,
+        view: Magnification,
+        coordinates: (f64, f64),
+    ) -> Option<Position> {
+        self.panel.view = view;
+        self.position(coordinates)
+    }
+
     pub(super) fn position(&self, coordinates: (f64, f64)) -> Option<Position> {
         let Some(layer) = self.window else {
-            return point(&self.head.output, coordinates);
+            return self.panel.point(coordinates);
         };
         let (x, y) = coordinates;
         let (a, b) = match layer.projection {
@@ -128,23 +143,18 @@ impl Area<'_> {
                 layer.bounds.to_f64().loc + layer.bounds.size.to_f64().to_point(),
             ),
         };
-        let output = &self.head.output;
-        // Rotate in unit coordinates before fitting the resulting axes
-        // into the visible content, not in destination window pixels.
-        let rotated = output
-            .current_transform()
+        // Fit the rotated unit coordinates to the visible part only,
+        // not to window padding or pixels beyond the displayed crop.
+        let rotated = self
+            .panel
+            .transform
             .transform_point_in(Position::from((x, y)), &(1., 1.).into());
-        let start = output.current_location().to_f64();
-        let extent = output
-            .current_transform()
-            .transform_size(output.current_mode()?.size)
-            .to_f64()
-            .to_logical(output.current_scale().fractional_scale());
+        let (start, end) = self.panel.bounds();
         let axis = |t: f64, a: f64, b: f64| (a < b).then(|| (a + t * (b - a)).min(b.next_down()));
         Some(
             (
-                axis(rotated.x, a.x.max(start.x), b.x.min(start.x + extent.w))?,
-                axis(rotated.y, a.y.max(start.y), b.y.min(start.y + extent.h))?,
+                axis(rotated.x, a.x.max(start.x), b.x.min(end.x))?,
+                axis(rotated.y, a.y.max(start.y), b.y.min(end.y))?,
             )
                 .into(),
         )

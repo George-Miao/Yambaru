@@ -1,3 +1,5 @@
+mod magnification;
+
 use std::fs::{self, File};
 use std::io::Write;
 use std::time::Instant;
@@ -201,6 +203,7 @@ fn windows_pin_history_and_repaint_glass_footprint_only_on_matching_target() {
             previous: &history,
             rect: [8, 8, 11, 11],
         }),
+        ..Default::default()
     };
     let plan = plan(size, &draws);
     let update = r.windows(plan, Output::SDR, 7, scene).unwrap();
@@ -279,12 +282,12 @@ fn windows_motion_outlives_slot_pool_without_history_chains() {
         };
         frame_plan.target.frame = tick;
         let scene = WindowScene {
-            panel: None,
             windows: &[w],
             damage: history.as_ref().map(|previous| Damage {
                 previous,
                 rect: [1, 1, 76, 57],
             }),
+            ..Default::default()
         };
         let start = Instant::now();
         let frame = r.windows(frame_plan, Output::SDR, 0, scene).unwrap();
@@ -551,7 +554,7 @@ fn windows_reject_bad_partitions_and_mismatched_motion_before_submission() {
         let scene = WindowScene {
             windows,
             panel: Some(panel),
-            damage: None,
+            ..Default::default()
         };
         assert!(matches!(
             r.windows(plan, Output::SDR, 0, scene),
@@ -566,7 +569,7 @@ fn windows_reject_bad_partitions_and_mismatched_motion_before_submission() {
             WindowScene {
                 windows: &[w],
                 panel: Some(panel),
-                damage: None,
+                ..Default::default()
             },
         )
         .unwrap();

@@ -5,6 +5,7 @@ use smithay::backend::input::AxisSource;
 use smithay::input::pointer::AxisFrame;
 use yambaru_core::control::{Lifetime, Role, Target};
 use yambaru_core::drag::Kind as Drag;
+use yambaru_core::geometry::Zoom;
 use yambaru_core::layout::{ColumnEdit, Direction, Expansion, Layer, MasterEdit, Mode, SplitEdit};
 use yambaru_core::navigation::{Action, Axis, Kind, Preview};
 use yambaru_core::scene::ScratchChange;
@@ -942,6 +943,9 @@ impl State {
             self.trigger = None;
         }
         match action {
+            Shortcut::ZoomIn => self.adjust_zoom(Zoom::increased),
+            Shortcut::ZoomOut => self.adjust_zoom(Zoom::decreased),
+            Shortcut::ResetZoom => self.adjust_zoom(|_| Zoom::default()),
             Shortcut::ShortcutHelp => self.open_help(),
             Shortcut::EnterMode(name) => self.open_mode(&name),
             Shortcut::SwitchWindow(scope) => {

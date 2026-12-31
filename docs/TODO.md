@@ -4,7 +4,7 @@ Use the [delivery map](#delivery-map) to find a stage. Each checklist has expand
 
 See [AGENTS.md](../AGENTS.md) for ownership and review, and the README for the [target demo](../README.md#target-demo), [runtime contracts](../README.md#architecture) and [test fixtures](../README.md#test-pipeline).
 
-**Active: desktop magnification (S11.2).** Follow the pointer on a magnified display and keep input aligned with the last presented view. Check tablet, touch and pointer positions across rejected frames, scaling, rotation and output removal. This work runs ahead of gate C. Gate A still needs Framework pad and physical HDR evidence, B needs the native demo and C needs the deferred performance work.
+**Active: per-display ICC calibration (S11.3).** Validate monitor profiles before applying them. Compare color patches on independently calibrated displays and keep screenshots and shared video in their own color space. This work runs ahead of gate C. Gate A still needs Framework pad and physical HDR evidence, B needs the native demo and C needs the deferred performance work.
 
 ## Delivery map
 
@@ -691,7 +691,7 @@ Keep rendering on the session thread. The misses include software rendering and 
 **Gate D: specialist features** | Needs gate C | Qualify each item independently
 
 - [x] **S11.1** Policy: restore focus, slots and layouts across deck mode, grouped outputs, tiled scratch space and terminal replacement.
-- [ ] **S11.2** Session: verify magnification and tablet mappings across zoom, rotation, scaling and output removal.
+- [x] **S11.2** Session: verify magnification and tablet mappings across zoom, rotation, scaling and output removal.
 - [ ] **S11.3** Graphics: validate ICC transforms, independent mirrors and private virtual displays per target.
 - [ ] **S11.4** Display: exercise multi-GPU import or copy, asynchronous flips, DRM leases, revocation and session recovery.
 - [ ] **Exit** Enable only tested device combinations, each with a verified fallback.
@@ -722,7 +722,9 @@ Keep rendering on the session thread. The misses include software rendering and 
 
 **S11.1** [Terminal replacement](../README.md#terminal-replacement) uses a direct Wayland connection per command. Wire clients exercised reversed first maps, immediate retry, timeout, cancellation and process exit while a helper retained the socket. A cancelled sibling kept its own placement rule without taking focus. A rejected return kept old tiles and dialog edges inert. Automatic promotion on another display waited for its own confirmed frame, including after a previous transfer back. After both displays reconnected, the secondary display waited for the home frame unless rollback parked the home or it disconnected again. Either app could exit before the first flip or while unplugged without overriding a later keyboard choice. Layout checks covered manual pan, overlapping floats, stacked rows, maximize history and a rejected Deck viewer. Vulkan checked both flip directions and the adjacent tile. Two Foot clients in the desktop guest checked widths of 853 and 427 pixels and pointer hits across launch failure, hotplug, VT return and viewer exit. The installed login launched a viewer from generated settings and returned typing to the original terminal.
 
-**S11.2** [Drawing tablets](../README.md#drawing-tablets) can target a connector, the display with keyboard focus or the visible content of the focused window. Headless tablet-v2 clients checked independent tool lifetimes, pressure and tilt, cursor hotspots, popup changes under a stationary pen and hover on a rotated 150% display. A mouse click or strip pan cancelled a held stroke even when both button edges arrived together. Focus loss, lock and unplug also ended delivery. The device guest checked tip focus, barrel clicks, reload and balanced removal with a virtual USB pen. In the installed session, a missing connector stayed silent, then a reload delivered pressure to the focused app. Physical tablet behavior and magnified coordinates are not verified here.
+**S11.2** [Drawing tablets](../README.md#drawing-tablets) can target a connector, the display with keyboard focus or the visible content of the focused window. Headless tablet-v2 clients checked independent tool lifetimes, pressure and tilt, cursor hotspots, popup changes under a stationary pen and hover on a rotated 150% display. A mouse click or strip pan cancelled a held stroke even when both button edges arrived together. Focus loss, lock and unplug also ended delivery. The device guest checked tip focus, barrel clicks, reload and balanced removal with a virtual USB pen. In the installed session, a missing connector stayed silent, then a reload delivered pressure to the focused app. Physical tablet behavior remains unverified.
+
+**S11.2** [Desktop magnification](../README.md#desktop-magnification) follows the pointer or, on a keyboard-only seat, the display with keyboard focus. A held pen stayed on its first client while the magnified picture crossed the tile boundary. Tests checked its first displayed cursor, pressure, a rotated 150% display and unplug. With two Vulkan outputs, a failed flip left the previous touch map active. The new display waited for the old zoom to retire, including when an on-demand panel handed back the keyboard without closing. The lock and sharing indicator remained visible at 1x. Screenshots and monitor video kept the full scene. In the installed guest, touchscreen input followed 2x, 4x, 2x and reset to 1x. These are software and virtual-device results.
 
 ## Deferred scope
 

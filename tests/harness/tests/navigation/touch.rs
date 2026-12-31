@@ -2,7 +2,9 @@ use yambaru::TestInput;
 use yambaru_harness::{ClientEvent as Event, Surface};
 use yambaru_wayland::native::{Event as Input, Touch};
 
-use super::{Client, GREEN, RED, Server, attach, reset, run, send, window};
+use super::keyboard::actions::desktop;
+use super::keyboard::{magnify, secondary_pair};
+use super::{Client, GREEN, RED, Server, attach, pixel, reset, run, send, window};
 
 const DEVICE: u64 = 7;
 const PRIMARY: Option<&str> = Some("Yambaru-0");
@@ -177,6 +179,67 @@ fn crossing_contacts_keep_their_clients() {
             // event.
             server.input(TestInput::Relative(2., -1., 8_000));
             right.expect(Event::Motion { x: 122., y: 199. });
+        },
+    );
+}
+
+#[test]
+#[ignore = "requires the opt-in headless desktop session"]
+fn zoom_moves_to_the_rotated_panel_only_on_presentation() {
+    desktop(
+        "touch::zoom_moves_to_the_rotated_panel_only_on_presentation",
+        |runtime, server| {
+            let _primary = window(runtime, server, 0, "Primary", RED);
+            let [mut left, mut right] = secondary_pair(runtime, server, [RED, GREEN]);
+            capability(server, true, &mut [&mut left, &mut right]);
+            server.call(|s| {
+                s.workspace_rotate_180(1);
+                s.input(TestInput::Motion(240., 120., 1));
+            });
+            magnify(server, 2);
+            server.call(|s| {
+                assert_eq!(pixel(s, 0, 399, 300), RED);
+                assert_ne!(pixel(s, 0, 400, 300), RED);
+                assert_eq!(pixel(s, 1, 479, 450), RED);
+                assert_eq!(pixel(s, 1, 480, 450), GREEN);
+            });
+
+            // Raw (416.25, 270) rotates to (543.75, 450). The cursor has
+            // crossed displays, but this down still sees the unmagnified pair.
+            let position = (111. / 256., 0.375);
+            server.refresh(move |s| {
+                s.input(TestInput::Motion(880., 120., 4));
+                s.workspace_touch(DEVICE, SCALED, press(0, 5, position));
+                s.workspace_touch(DEVICE, SCALED, Touch::Frame);
+            });
+            let id = down(&mut right, 5, Surface::Toplevel, (42.5, 300.));
+            server.call(|s| {
+                assert_eq!(pixel(s, 0, 319, 300), RED);
+                assert_ne!(pixel(s, 0, 320, 300), RED);
+                assert_eq!(pixel(s, 1, 599, 450), RED);
+                assert_eq!(pixel(s, 1, 600, 450), GREEN);
+            });
+
+            // Pan (360, 180) at 2x now puts that sample at (301.25, 210)
+            // logically. Motion stays with the first client; a new down
+            // at the same sensor position must hit the other side.
+            frame(
+                server,
+                SCALED,
+                [Touch::Motion {
+                    slot: 0,
+                    time: 6,
+                    position,
+                }],
+            );
+            motion(&mut right, 6, id, (-18.75, 210.));
+            frame(server, SCALED, [Touch::Up { slot: 0, time: 7 }]);
+            up(&mut right, 7, id);
+            frame(server, SCALED, [press(0, 8, position)]);
+            let next = down(&mut left, 8, Surface::Toplevel, (301.25, 210.));
+            frame(server, SCALED, [Touch::Up { slot: 0, time: 9 }]);
+            up(&mut left, 9, next);
+            assert_eq!(touches(&mut right).next(), None);
         },
     );
 }

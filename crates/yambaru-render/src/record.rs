@@ -100,6 +100,8 @@ impl Slot {
             // The sole admitted texture is already in output code space.
             let rect = self.begin(&self.target, vk::AttachmentLoadOp::DONT_CARE);
             self.bind(pipeline.copy);
+            let [x, y] = scene.magnification.pan();
+            self.push(72, [x, y, scene.magnification.shift()]);
             self.draw(&sources[0].0.image, rect);
             self.end();
         } else {
@@ -117,11 +119,22 @@ impl Slot {
                     pipeline.sdr
                 };
                 let [r, g, b] = target.gains().map(f32::to_bits);
+                let [x, y] = scene.magnification.pan();
                 self.pack(
                     &self.target,
                     self.resolve.as_ref().expect("resolve attachment"),
                     pipeline,
-                    [r, g, b, target.kind() as u32, target.peak().to_bits(), seed],
+                    [
+                        r,
+                        g,
+                        b,
+                        target.kind() as u32,
+                        target.peak().to_bits(),
+                        seed,
+                        x,
+                        y,
+                        scene.magnification.shift(),
+                    ],
                 );
             }
             let image = self.resolve.as_ref().unwrap_or(&self.target);
@@ -140,10 +153,11 @@ impl Slot {
         Ok(())
     }
 
-    fn pack(&self, src: &Image, dst: &Image, pipeline: vk::Pipeline, constants: [u32; 6]) {
+    fn pack(&self, src: &Image, dst: &Image, pipeline: vk::Pipeline, constants: [u32; 9]) {
         let rect = self.begin(dst, vk::AttachmentLoadOp::DONT_CARE);
         self.bind(pipeline);
-        // Draw.gains starts on a 16-byte boundary; kind fills its fourth word.
+        // Draw.gains starts at byte 48, kind fills its fourth word, and the
+        // vec2u pan follows peak and seed at byte 72.
         self.push(48, constants);
         self.draw(src, rect);
         self.end();

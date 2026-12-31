@@ -220,6 +220,40 @@ and half the available width, subject to app size limits. After a custom
 divider drag, the next preset is half unless the drag landed on a preset.
 Returning to scrolling columns restores the prior widths and position.
 
+### Desktop magnification
+
+To magnify the display under the mouse, add these shortcuts to your
+[desktop profile](#desktop-shortcuts). None are bound by default.
+
+```toml
+[[keyboard.extra_bindings]]
+symbol = "F2"
+modifiers = ["super"]
+action = "zoom-in"
+
+[[keyboard.extra_bindings]]
+symbol = "F3"
+modifiers = ["super"]
+action = "zoom-out"
+
+[[keyboard.extra_bindings]]
+symbol = "F4"
+modifiers = ["super"]
+action = "reset-zoom"
+```
+
+Press **Super+F2** to step through 2x, 4x and 8x, **Super+F3** to step
+back or **Super+F4** for 1x. Keep `zoom-out` or `reset-zoom` reachable
+in the base bindings of every keyboard layout if you use `zoom-in`.
+Removing both ways out on reload restores 1x.
+
+The magnified area follows the pointer across displays. Without a pointer
+it starts at the center of the keyboard's display. The cursor grows with
+the desktop. A touchscreen or pen follows the image on the panel, not a
+pending frame. Magnification does not change app scale or crop screenshots
+and shared video. The lock screen, source picker and displays with a live
+sharing indicator stay at 1x.
+
 ### Shortcut help
 
 Press **Super + F1** (`shortcut-help`) to see the shortcuts for the
@@ -411,8 +445,8 @@ empty list. The move actions, `stack-left`, `unstack`, `toggle-tabs`, `cycle-wid
 `toggle-split`, `rotate-split`, `cycle-split`, `toggle-monocle`,
 `toggle-floating`, `toggle-always-on-top`, `toggle-sticky`, `toggle-maximized`, `toggle-fullscreen`,
 `toggle-simulated-fullscreen`, `minimize`, `restore-minimized`, `stash`,
-`toggle-scratchpad`, `cycle-scratchpad` and `toggle-scratch-workspace` are
-also desktop-only.
+`toggle-scratchpad`, `cycle-scratchpad`, `toggle-scratch-workspace`,
+`zoom-in`, `zoom-out` and `reset-zoom` are also desktop-only.
 They run on press, not on release or repeat.
 
 If you bind a floating scratchpad action, keep both `stash` and `toggle-scratchpad`
@@ -890,7 +924,8 @@ fullscreen surface. The surface must use an opaque, linear XRGB8888
 DMA-BUF in sRGB, starting at offset zero, with exactly the output's pixel
 dimensions. A fullscreen request alone is not enough. The pointer must be
 off the output or hidden. Overlays, protected content, captures, effects,
-HDR and other color adjustments require composition.
+[desktop magnification](#desktop-magnification), HDR and other color
+adjustments require composition.
 
 `yam snapshot` reports `native.outputs[].direct_scanout` per monitor:
 `requested` is the setting, `active` describes the last confirmed flip,

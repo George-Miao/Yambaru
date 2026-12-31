@@ -1,7 +1,7 @@
 use std::rc::Rc;
 use std::time::Instant;
 
-use smithay::input::pointer::{CursorImageStatus, CursorImageSurfaceData};
+use smithay::input::pointer::CursorImageStatus;
 use smithay::reexports::pixman::Region32;
 use smithay::utils::{Buffer, Logical, Physical, Point, Rectangle, Size, Transform};
 use smithay::wayland::compositor::{
@@ -227,31 +227,27 @@ impl Head {
             );
         }
         let cursor = scene.samples.len();
-        let pointer = state.cursor_position() - origin;
-        match state.visible_cursor() {
-            CursorImageStatus::Surface(surface) => {
-                let hotspot = with_states(surface, |data| {
-                    data.data_map
-                        .get::<CursorImageSurfaceData>()
-                        .map(|attrs| attrs.lock().unwrap().hotspot)
-                        .unwrap_or_default()
-                });
-                scene.overlay(
-                    surface,
-                    pointer - hotspot.to_f64(),
-                    queued,
-                    capture && state.private_overlay(surface),
-                    false,
-                    sources,
-                );
-            }
-            CursorImageStatus::Named(_) => {
-                let hot = pointer.to_physical(scene.scale).to_i32_round();
-                if crosshair(hot).iter().any(|rect| rect.overlaps(scene.clip)) {
-                    scene.image.cross = Some(hot);
-                }
-            }
-            CursorImageStatus::Hidden => (),
+        let view = queued
+            .workspace
+            .as_ref()
+            .map(|plan| plan.magnification)
+            .unwrap_or_default();
+        let placement = state.place_cursor(origin, scene.scale, view);
+        if let Some(location) = placement.surface
+            && let CursorImageStatus::Surface(surface) = state.visible_cursor()
+        {
+            scene.overlay(
+                surface,
+                location,
+                queued,
+                capture && state.private_overlay(surface),
+                false,
+                sources,
+            );
+        } else if let Some(hot) = placement.marker
+            && crosshair(hot).iter().any(|rect| rect.overlaps(scene.clip))
+        {
+            scene.image.cross = Some(hot);
         }
         cursor
     }

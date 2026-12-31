@@ -18,6 +18,7 @@ use smithay::reexports::wayland_server::backend::GlobalId;
 use smithay::utils::{Logical, Physical, Point, Rectangle, Transform};
 use smithay::wayland::compositor::{send_surface_state, with_states};
 use smithay::wayland::fractional_scale::with_fractional_scale;
+use yambaru_core::geometry::Magnification;
 
 use super::scene::Layer;
 use super::{State, cast, layer};
@@ -32,6 +33,12 @@ pub(super) fn upright_mode(output: &Output) -> Option<Mode> {
         size: output.current_transform().transform_size(mode.size),
         ..mode
     })
+}
+
+#[derive(Default)]
+pub(super) struct CursorPlacement {
+    pub marker: Option<Point<i32, Physical>>,
+    pub surface: Option<Point<f64, Logical>>,
 }
 
 pub(super) struct DrawnOverlays {
@@ -391,17 +398,62 @@ impl State {
             output,
             image,
             Some(&elements),
-            self.cursor_marker(output),
+            self.output_cursor(output, Magnification::default()),
         )
     }
 
-    pub(super) fn cursor_marker(&self, output: &Output) -> Option<Point<i32, Physical>> {
-        matches!(self.visible_cursor(), CursorImageStatus::Named(_)).then(|| {
-            let position = self.cursor_position() - output.current_location().to_f64();
-            position
-                .to_physical(output.current_scale().fractional_scale())
-                .to_i32_round()
-        })
+    pub(super) fn output_cursor(&self, output: &Output, view: Magnification) -> CursorPlacement {
+        self.place_cursor(
+            output.current_location().to_f64(),
+            output.current_scale().fractional_scale(),
+            view,
+        )
+    }
+
+    pub(super) fn place_cursor(
+        &self,
+        origin: Point<f64, Logical>,
+        scale: f64,
+        view: Magnification,
+    ) -> CursorPlacement {
+        let Some(location) = self.cursor_for_frame(origin, view) else {
+            return CursorPlacement::default();
+        };
+        let zoomed = view.shift() != 0;
+        let pointer = location - origin;
+        let physical = pointer.to_physical(scale);
+        // Rounding a hit just inside a tile to its neighbor can put the
+        // hotspot a whole magnified texel across the boundary. Keep regular
+        // 1x rasterization and never change the coordinates sent to clients.
+        let hot = if zoomed {
+            physical.to_i32_floor()
+        } else {
+            physical.to_i32_round()
+        };
+        let cursor = self.visible_cursor();
+        let surface = if let CursorImageStatus::Surface(surface) = cursor {
+            let hotspot = with_states(surface, |states| {
+                states
+                    .data_map
+                    .get::<CursorImageSurfaceData>()
+                    .map(|attrs| attrs.lock().unwrap().hotspot)
+                    .unwrap_or_default()
+            })
+            .to_f64();
+            Some(if zoomed {
+                (hot - hotspot.to_physical(scale).to_i32_round())
+                    .to_f64()
+                    .to_logical(scale)
+            } else {
+                pointer - hotspot
+            })
+        } else {
+            None
+        };
+        CursorPlacement {
+            marker: matches!(cursor, CursorImageStatus::Named(_)).then_some(hot),
+            surface,
+        }
     }
 
     // None preserves an already rendered projected scene under the overlays.
@@ -411,8 +463,9 @@ impl State {
         output: &Output,
         image: &mut Image<'static, 'static>,
         elements: Option<&[WaylandSurfaceRenderElement<PixmanRenderer>]>,
-        marker: Option<Point<i32, Physical>>,
+        placement: CursorPlacement,
     ) -> io::Result<DrawnOverlays> {
+        let marker = placement.marker;
         let size = (image.width() as i32, image.height() as i32).into();
         let damage = [Rectangle::from_size(size)];
         let scale = output.current_scale().fractional_scale();
@@ -433,28 +486,20 @@ impl State {
             })
             .unwrap_or_default();
         let cursor = self.visible_cursor();
-        let mut cursor_elements: Vec<WaylandSurfaceRenderElement<PixmanRenderer>> = match cursor {
-            CursorImageStatus::Surface(surface) => {
-                let hotspot = with_states(surface, |states| {
-                    states
-                        .data_map
-                        .get::<CursorImageSurfaceData>()
-                        .map(|attrs| attrs.lock().unwrap().hotspot)
-                        .unwrap_or_default()
-                });
-                render_elements_from_surface_tree(
-                    renderer,
-                    surface,
-                    (self.cursor_position() - origin - hotspot.to_f64())
-                        .to_physical(scale)
-                        .to_i32_round(),
-                    scale,
-                    1.0,
-                    Kind::Cursor,
-                )
-            }
-            _ => Vec::new(),
-        };
+        let mut cursor_elements: Vec<WaylandSurfaceRenderElement<PixmanRenderer>> =
+            match (cursor, placement.surface) {
+                (CursorImageStatus::Surface(surface), Some(location)) => {
+                    render_elements_from_surface_tree(
+                        renderer,
+                        surface,
+                        location.to_physical(scale).to_i32_round(),
+                        scale,
+                        1.0,
+                        Kind::Cursor,
+                    )
+                }
+                _ => Vec::new(),
+            };
         let mut target = renderer.bind(image).map_err(io::Error::other)?;
         let mut frame = renderer
             .render(&mut target, size, Transform::Normal)

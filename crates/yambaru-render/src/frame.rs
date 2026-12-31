@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 
 use ash::vk;
 use half::f16;
+use yambaru_core::geometry::Magnification;
 
 use crate::device::{BYTES, Gpu, SYNC, WORKING};
 use crate::effects::{Panel, Program, WindowProgram};
@@ -63,6 +64,7 @@ struct Identity {
     output: u64,
     generation: u64,
     color: yambaru_color::Target,
+    magnification: Magnification,
     revision: u64,
 }
 
@@ -174,8 +176,8 @@ impl Renderer {
             && self.gpu.check_size(size).is_ok()
     }
 
-    /// Copy an opaque XRGB8888 texture at native size, preserving every RGB
-    /// code and setting X to 255. The caller must have qualified the single
+    /// Sample an opaque XRGB8888 texture through the display view, preserving
+    /// each RGB code and setting X to 255. The caller must qualify the single
     /// surface for an unadjusted SDR output, including privacy and effects.
     /// The frame has packed readback but no working image or history.
     pub fn copy_xrgb(
@@ -183,6 +185,7 @@ impl Renderer {
         target: Target,
         deadline: Instant,
         texture: &Texture,
+        magnification: Magnification,
     ) -> Result<Frame, Error> {
         if texture.0.format != Format::Xrgb8888 || !self.supports_xrgb_copy(texture.size()) {
             return Err(Error::UnsupportedFormat);
@@ -195,7 +198,14 @@ impl Renderer {
             cursor: None,
             readback: false,
         };
-        self.submit_inner(Scene::new(plan, Destination::CopyXrgb, None)?)
+        self.submit_inner(Scene::windows(
+            plan,
+            Destination::CopyXrgb,
+            WindowScene {
+                magnification,
+                ..Default::default()
+            },
+        )?)
     }
 
     /// Whether a 10-bit HDR10 resolve is available on this Vulkan device.
@@ -301,6 +311,7 @@ impl Renderer {
             output: plan.target.output,
             generation: plan.target.generation,
             color,
+            magnification: scene.magnification,
             revision: self.revision,
         });
         let full = scene.repaint;
@@ -308,20 +319,24 @@ impl Renderer {
             let slot = &damage.previous.slot;
             slot.identity.zip(identity).is_some_and(|(old, next)| {
                 let color = old.color.with_temperature(next.color.temperature());
-                Identity { color, ..old } == next
+                Identity {
+                    color,
+                    magnification: next.magnification,
+                    ..old
+                } == next
             }) && slot.target.size == plan.size
                 && Rc::ptr_eq(&slot.target.gpu, &self.gpu)
         });
         scene.retain(compatible);
-        // A white point change affects every packed pixel but no linear
-        // pixels. Do not sample undamaged layers or reapply overlays.
+        // White point and view changes invalidate the entire packed image,
+        // not the linear pixels retained above.
         let repaint = if scene
             .damage
-            .is_some_and(|d| d.previous.slot.identity != identity)
+            .is_some_and(|d| d.previous.slot.identity == identity)
         {
-            full
+            scene.packed_repaint()
         } else {
-            scene.repaint
+            crate::window::edges(full)
         };
         // Prefer a compatible slot when outputs use different sizes or paths.
         let matches = |f: &Flight| {
@@ -394,7 +409,7 @@ impl Flight {
         scene: Scene<'_>,
         start: Instant,
         identity: Option<Identity>,
-        repaint: vk::Rect2D,
+        repaint: [i32; 4],
     ) -> Result<Frame, Error> {
         let plan = scene.plan;
         let slot = Rc::get_mut(&mut self.slot).expect("admission selected an idle, unpinned slot");
@@ -521,7 +536,7 @@ impl Flight {
             },
             slot: Rc::clone(&self.slot),
             sync_file,
-            repaint: crate::window::edges(repaint),
+            repaint,
         })
     }
 }

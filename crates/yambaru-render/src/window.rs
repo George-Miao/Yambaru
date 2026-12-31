@@ -1,13 +1,14 @@
 use ash::vk;
 use yambaru_color::style::{Role, Style};
+use yambaru_core::geometry::Magnification;
 
 use crate::effects::{Animation, Event, Panel};
 use crate::{Error, History};
 
-/// All rectangles are head-local physical pixels, left/top/right/bottom,
-/// half-open. The caller unions old and new footprints (including shadows,
-/// removed layers, the cursor and changed effects) against the last presented
-/// image. Omit damage on an unknown footprint or a permission change.
+/// Rectangles are half-open head-local physical pixels before magnification,
+/// left/top/right/bottom. The caller unions old and new footprints (including
+/// shadows, removed layers, the cursor and changed effects) against the last
+/// presented image. Omit damage on an unknown footprint or a permission change.
 #[derive(Clone, Copy)]
 pub struct Damage<'a> {
     pub previous: &'a History,
@@ -21,6 +22,10 @@ pub struct WindowScene<'a> {
     pub panel: Option<Panel>,
     pub windows: &'a [Window],
     pub damage: Option<Damage<'a>>,
+
+    /// Applied only at display resolve, after the cursor. Captures require
+    /// the identity view. Linear readback and history always remain unscaled.
+    pub magnification: Magnification,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]

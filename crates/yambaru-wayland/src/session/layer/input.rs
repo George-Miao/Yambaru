@@ -466,6 +466,9 @@ impl State {
                 let saved = self.take_layer_focus();
                 self.resume_workspace_focus(saved);
                 self.sync_seat();
+                // Losing layer demand need not deliver keyboard.enter to
+                // another client or change the mapped panel's content.
+                self.zoom_focus_changed();
             }
             return;
         };

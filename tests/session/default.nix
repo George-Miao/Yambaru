@@ -819,8 +819,31 @@ let
     action = "toggle-grid";
     label = "Grid layout";
   };
+  zoomIn = {
+    symbol = "F2";
+    modifiers = [ "super" ];
+    action = "zoom-in";
+  };
+  zoomOut = {
+    code = 61;
+    modifiers = [ "super" ];
+    action = "zoom-out";
+  };
+  resetZoom = {
+    code = 62;
+    modifiers = [ "super" ];
+    action = "reset-zoom";
+  };
+  zoomBindings = [
+    zoomIn
+    zoomOut
+    resetZoom
+  ];
   modeKeys = {
-    extra_bindings = [ enterMode ];
+    extra_bindings = [
+      enterMode
+      resetZoom
+    ];
     modes.Arrange = [
       modeGrid
       {
@@ -839,9 +862,18 @@ let
         symbol = "f";
         action = "toggle-floating";
       }
-    ];
+    ]
+    ++ zoomBindings;
   };
   modeProfile = file { keyboard = modeKeys; };
+  modeOnlyZoom = {
+    keyboard = modeKeys // {
+      extra_bindings = [ enterMode ];
+    };
+  };
+  inheritedZoom = modeOnlyZoom // {
+    include = [ "zoom-out.toml" ];
+  };
   modeWith =
     rows:
     file {
@@ -939,6 +971,7 @@ let
     screenshot
     screenshotWindow
   ]
+  ++ zoomBindings
   ++ windowSwitches;
   remapped = file { keyboard.bindings = pressActions; };
   spaceKey =
@@ -1532,6 +1565,34 @@ in
     assert !(rejected { desktop.show_fps = true; });
     assert rejected { desktop.xwayland = "true"; };
     assert rejected { desktop.screen_reader = "true"; };
+    assert rejected { keyboard.bindings = [ zoomIn ]; };
+    assert rejected { keyboard.extra_bindings = [ zoomIn ]; };
+    assert rejected modeOnlyZoom;
+    assert rejected (lib.recursiveUpdate inheritedZoom { keyboard.bindings = [ ]; });
+    assert
+      !(rejected {
+        keyboard.bindings = [ zoomIn ];
+        keyboard.extra_bindings = [ zoomOut ];
+      });
+    assert lib.all (
+      binding:
+      lib.all
+        (
+          fields:
+          let
+            invalid = [ (binding // fields) ] ++ lib.optional (binding == zoomIn) resetZoom;
+          in
+          rejected { keyboard.bindings = invalid; } && rejected { keyboard.extra_bindings = invalid; }
+        )
+        [
+          { name = "Display"; }
+          { app_id = "notes"; }
+          { command = [ "foot" ]; }
+          { workspace = 1; }
+          { trigger = "release"; }
+          { trigger = "repeat"; }
+        ]
+    ) zoomBindings;
     assert rejected { keyboard.modes.Arrange = [ (replaceTerminal // { cooldown_ms = 1; }) ]; };
     assert lib.all
       (
@@ -1898,9 +1959,18 @@ in
       assert explicit["keyboard"] == {"bindings": []}
       empty_modes = tomllib.loads(Path("${file { keyboard.modes = { }; }}").read_text())
       assert empty_modes["keyboard"] == {"modes": {}}
+      reset_zoom = {"code": 62, "modifiers": ["super"], "action": "reset-zoom"}
+      zoom = [
+          {"symbol": "F2", "modifiers": ["super"], "action": "zoom-in"},
+          {"code": 61, "modifiers": ["super"], "action": "zoom-out"},
+          reset_zoom,
+      ]
       modes = tomllib.loads(Path("${modeProfile}").read_text())
       assert modes["keyboard"] == {
-          "extra_bindings": [{"code": 32, "modifiers": ["super"], "action": "enter-mode", "name": "Arrange"}],
+          "extra_bindings": [
+              {"code": 32, "modifiers": ["super"], "action": "enter-mode", "name": "Arrange"},
+              reset_zoom,
+          ],
           "modes": {
               "Arrange": [
                   {"code": 34, "action": "toggle-grid", "label": "Grid layout"},
@@ -1908,7 +1978,7 @@ in
                   {"symbol": "s", "action": "toggle-scratch-workspace", "label": "Temporary workspace"},
                   {"symbol": "m", "action": "enter-mode", "name": "More"},
               ],
-              "More": [{"symbol": "f", "action": "toggle-floating"}],
+              "More": [{"symbol": "f", "action": "toggle-floating"}, *zoom],
           },
       }
       moves = tomllib.loads(Path("${moveProfile}").read_text())
@@ -1956,6 +2026,7 @@ in
           {"code": 99, "modifiers": ["shift"], "action": "screenshot"},
           {"code": 99, "action": "screenshot-output"},
           {"code": 99, "modifiers": ["ctrl"], "action": "screenshot-window"},
+          *zoom,
           {"code": 36, "modifiers": ["alt"], "action": "switch-window"},
           {"code": 36, "modifiers": ["alt", "ctrl"], "action": "switch-window-workspace"},
           {"code": 36, "modifiers": ["alt", "super"], "action": "switch-window-output"},
@@ -2115,9 +2186,16 @@ in
       alias_path.symlink_to("${inheritedNotes alias}")
       conflict_path = config.with_name("conflict.toml")
       conflict_path.symlink_to("${inheritedNotes conflict}")
+      # Only the included base table can supply an exit after leaving More.
+      config.with_name("zoom-out.toml").symlink_to("${file { keyboard.bindings = [ zoomOut ]; }}")
+      inherited_zoom = config.with_name("inherited-zoom.toml")
+      inherited_zoom.symlink_to("${file inheritedZoom}")
+      mode_only = config.with_name("mode-only.toml")
+      mode_only.symlink_to("${file (modeOnlyZoom // { include = [ "base.toml" ]; })}")
       # The offline checker deliberately reports the stage, not user input.
       for good, *conflicts in (
           (alias_path, conflict_path),
+          (inherited_zoom, mode_only),
           ("${modeProfile}",
            "${
              modeWith [

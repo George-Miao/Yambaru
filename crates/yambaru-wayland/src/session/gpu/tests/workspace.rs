@@ -28,6 +28,7 @@ mod fps;
 mod groups;
 mod help;
 mod jumps;
+mod magnification;
 mod recent;
 mod scratch;
 mod terminal;
@@ -122,11 +123,19 @@ fn alternating_scanout_slots_match_the_full_resolve_across_cursor_moves() {
         let _clients = columns(session).await;
         let mut pair = [vec![0xaa; 640 * 480 * 4], vec![0x55; 640 * 480 * 4]];
         let mut damage = None;
-        for (index, x) in [59., 63., 65., 72., 88., 120., 510.]
+        for (index, x) in [59., 63., 65., 72., 72., 120., 510., 510.]
             .into_iter()
             .enumerate()
         {
-            session.input(TestInput::Motion(x, 202., 2 + index as u32));
+            match index {
+                4 => session
+                    .state
+                    .shortcut(crate::keyboard::Action::ZoomIn, None),
+                7 => session
+                    .state
+                    .shortcut(crate::keyboard::Action::ResetZoom, None),
+                _ => session.input(TestInput::Motion(x, 202., 2 + index as u32)),
+            }
             let target = wait(session, 0).await;
             let frame = session.gpu_frame(0).unwrap();
             let pixels = &mut pair[index % 2];

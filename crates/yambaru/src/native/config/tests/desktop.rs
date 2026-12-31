@@ -338,6 +338,38 @@ fn extra_bindings_extend_only_the_selected_desktop_shortcuts() {
 }
 
 #[test]
+fn zoom_actions_resolve_in_desktop_and_mode_bindings_on_reload() {
+    let text = r#"
+        version = 1
+        [keyboard]
+        layouts = ["us"]
+        extra_bindings = [
+            {symbol="F2", modifiers=["super"], action="zoom-in"},
+            {code=61, modifiers=["super"], action="zoom-out"},
+            {code=62, modifiers=["super"], action="reset-zoom"},
+            {code=32, modifiers=["super"], action="enter-mode", name="Display"},
+        ]
+        modes.Display = [
+            {symbol="equal", action="zoom-in"},
+            {symbol="minus", action="zoom-out"},
+            {code=11, action="reset-zoom"},
+        ]
+    "#;
+    let file: File = toml::from_str(text).unwrap();
+    let profile = file.keyboard.resolve(true).unwrap();
+    let desktop = profile.bindings.unwrap();
+    let extras = &desktop[keyboard::Profile::desktop().bindings.unwrap().len()..];
+    for (index, action) in [Action::ZoomIn, Action::ZoomOut, Action::ResetZoom]
+        .into_iter()
+        .enumerate()
+    {
+        assert_eq!(extras[index].action, action);
+        assert_eq!(profile.modes["Display"][index].action, action);
+    }
+    parse(text.as_bytes(), Policy::DesktopReload).unwrap();
+}
+
+#[test]
 fn window_switches_require_desktop_and_an_alt_press() {
     for (name, scope) in [
         ("switch-window", WindowScope::Global),
@@ -694,6 +726,9 @@ fn native_rejects_desktop_commands_but_keeps_layout_switching() {
         "'cycle-height'",
         "'reset-height'",
         "'toggle-presentation'",
+        "'zoom-in'",
+        "'zoom-out'",
+        "'reset-zoom'",
         "'toggle-floating'",
         "'toggle-always-on-top'",
         "'toggle-sticky'",
@@ -712,7 +747,11 @@ fn native_rejects_desktop_commands_but_keeps_layout_switching() {
         "'move-to-previous-workspace'",
         "'move-to-next-workspace'",
     ] {
-        let text = format!("version=1\n[[keyboard.bindings]]\ncode=33\naction={action}");
+        let mut text = format!("version=1\n[[keyboard.bindings]]\ncode=33\naction={action}");
+        if action == "'zoom-in'" {
+            assert!(parse(text.as_bytes(), Policy::DesktopLogin).is_err());
+            text.push_str("\n[[keyboard.bindings]]\ncode=34\naction='zoom-out'");
+        }
         let error = parse(text.as_bytes(), Policy::Native).err().unwrap();
         assert!(error.to_string().contains("requires --desktop"), "{error}");
         parse(text.as_bytes(), Policy::DesktopLogin).unwrap();
@@ -805,6 +844,9 @@ fn desktop_press_actions_reject_release_and_repeat() {
         "cycle-height",
         "reset-height",
         "toggle-presentation",
+        "zoom-in",
+        "zoom-out",
+        "reset-zoom",
         "toggle-floating",
         "toggle-always-on-top",
         "toggle-sticky",
@@ -822,6 +864,12 @@ fn desktop_press_actions_reject_release_and_repeat() {
     ] {
         for list in ["bindings", "extra_bindings"] {
             let extra = match (list, action) {
+                ("bindings", "zoom-in") => {
+                    "keyboard.extra_bindings=[{code=50, action='reset-zoom'}]"
+                }
+                ("extra_bindings", "zoom-in") => {
+                    "keyboard.bindings=[{code=50, action='reset-zoom'}]"
+                }
                 ("bindings", "minimize") => {
                     "keyboard.extra_bindings=[{code=50, action='restore-minimized'}]"
                 }
@@ -853,6 +901,11 @@ fn invalid_commands_reject_the_whole_profile() {
         "'toggle-scratch-workspace'\napp_id='notes'",
         "'toggle-scratch-workspace'\ncommand=['foot']",
         "'toggle-scratch-workspace'\nworkspace=2",
+        "'zoom-in'\nname='display'",
+        "'zoom-out'\napp_id='notes'",
+        "'reset-zoom'\ncommand=['foot']",
+        "'zoom-in'\nworkspace=2",
+        "'zoom-out'\nscale=2",
         "'spawn'",
         "'spawn'\ncommand='foot -e tool'",
         "'spawn'\ncommand=[]",
@@ -918,6 +971,7 @@ fn only_login_publishes_autostart_and_invalid_reloads_preserve_live_state() {
             r#"[desktop]
 autostart=[["foot", "\u0000"]]"#,
             "[[keyboard.bindings]]\ncode=33\naction='spawn'\ncommand=[]",
+            "[[keyboard.bindings]]\ncode=33\naction='zoom-in'\ncommand=['foot']",
         ] {
             std::fs::write(
                 &path,

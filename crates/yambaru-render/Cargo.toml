@@ -13,6 +13,7 @@ memmap2.workspace = true
 naga.workspace = true
 rustix = { workspace = true, features = ["event", "fs", "net", "process"] }
 yambaru-color.workspace = true
+yambaru-core.workspace = true
 
 [build-dependencies]
 naga.workspace = true

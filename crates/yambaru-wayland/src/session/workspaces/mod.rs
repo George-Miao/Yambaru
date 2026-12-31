@@ -11,7 +11,7 @@ use smithay::reexports::wayland_server::DisplayHandle;
 use smithay::utils::{Logical, Rectangle};
 use smithay::wayland::shell::xdg::dialog::XdgDialogState;
 use yambaru_core::control::{Change, ColorKey, Control, GrabId, Lifetime, Target, Transfer};
-use yambaru_core::geometry::{Point, Rect, Scale, Size};
+use yambaru_core::geometry::{Magnification, Point, Rect, Scale, Size, Zoom};
 use yambaru_core::layout::Mode;
 use yambaru_core::navigation::{Navigation, Preview};
 use yambaru_core::presented::Surface;
@@ -51,6 +51,7 @@ mod indicators;
 mod interaction;
 mod labels;
 mod launch;
+mod magnification;
 mod motion;
 mod navigation;
 mod paint;
@@ -90,6 +91,7 @@ struct Withheld {
 }
 
 struct Displayed {
+    magnification: Magnification,
     picture: motion::Picture,
     focus_revision: u64,
     targets: Targets,
@@ -108,6 +110,8 @@ enum Policy {
 
 pub(super) struct Workspaces {
     policy: Policy,
+    zoom: Zoom,
+    pointer_device: bool,
     pub(super) scene: Scene,
     _dialogs: XdgDialogState,
     activation: activation::Activation,
@@ -239,6 +243,8 @@ impl Workspaces {
     fn new(display: &DisplayHandle, policy: Policy) -> io::Result<Self> {
         Ok(Self {
             policy,
+            zoom: Zoom::default(),
+            pointer_device: true,
             labels: labels::Labels::new()?,
             fps: None,
             profile: None,

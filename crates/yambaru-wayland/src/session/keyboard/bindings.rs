@@ -109,6 +109,9 @@ impl Action {
                     | Self::AssistWindow { .. }
                     | Self::GlobalShortcut { .. }
                     | Self::TogglePresentation
+                    | Self::ZoomIn
+                    | Self::ZoomOut
+                    | Self::ResetZoom
                     | Self::Screenshot
                     | Self::ScreenshotOutput
                     | Self::ScreenshotWindow
@@ -224,6 +227,7 @@ pub(super) struct Plan {
     pub(super) can_stop_global_shortcuts: bool,
     pub(super) has_global_shortcuts: bool,
     pub(super) can_restore_minimized: bool,
+    pub(super) can_unzoom: bool,
     pub(super) can_recover_scratchpad: bool,
     commands: Vec<Resolved>,
     catalog: Catalog,
@@ -315,6 +319,7 @@ impl Plan {
             can_stop_global_shortcuts: false,
             has_global_shortcuts: false,
             can_restore_minimized: false,
+            can_unzoom: false,
             can_recover_scratchpad: false,
             catalog: Catalog::default(),
             commands: workspace_bindings()
@@ -357,6 +362,7 @@ impl Plan {
         validate_scratchpads(all())?;
         let scratchpad = all().any(|binding| binding.action.scratchpad());
         let minimize = all().any(|binding| binding.action == Action::Minimize);
+        let zoom = all().any(|binding| binding.action == Action::ZoomIn);
 
         let blocked = blocked_modifiers(map);
         let resolved = Table::Base { default_switches }.resolve(map, &blocked, commands)?;
@@ -376,24 +382,30 @@ impl Plan {
 
         // A private command may hide a window, but only a base shortcut
         // guarantees that it can be recovered after leaving the mode.
-        let in_every_layout = |action| {
+        let in_every_layout = |actions: &[Action]| {
             (0..map.num_layouts()).all(|group| {
                 resolved.iter().any(|(binding, chords)| {
-                    binding.action == action
+                    actions.contains(&binding.action)
                         && chords
                             .iter()
                             .any(|&chord| chord.2 == group && reachable(map, &blocked, chord))
                 })
             })
         };
-        let can_restore_minimized = in_every_layout(Action::RestoreMinimized);
+        let can_restore_minimized = in_every_layout(&[Action::RestoreMinimized]);
         if !can_restore_minimized && minimize {
             return Err(invalid(
                 "minimize requires a reachable restore-minimized shortcut in every layout",
             ));
         }
+        let can_unzoom = in_every_layout(&[Action::ZoomOut, Action::ResetZoom]);
+        if zoom && !can_unzoom {
+            return Err(invalid(
+                "zoom-in requires a reachable zoom-out or reset-zoom shortcut in every layout",
+            ));
+        }
         if scratchpad
-            && !(in_every_layout(Action::Stash) && in_every_layout(Action::ToggleScratchpad))
+            && !(in_every_layout(&[Action::Stash]) && in_every_layout(&[Action::ToggleScratchpad]))
         {
             return Err(invalid(
                 "scratchpads require reachable stash and toggle-scratchpad shortcuts in every \
@@ -401,11 +413,12 @@ impl Plan {
             ));
         }
         Ok(Self {
-            can_stop_sharing: in_every_layout(Action::StopSharing),
+            can_stop_sharing: in_every_layout(&[Action::StopSharing]),
             can_stop_global_shortcuts: has_global_shortcuts
-                && in_every_layout(Action::StopGlobalShortcuts),
+                && in_every_layout(&[Action::StopGlobalShortcuts]),
             has_global_shortcuts,
             can_restore_minimized,
+            can_unzoom,
             can_recover_scratchpad: scratchpad,
             catalog: Catalog::compile(map, &blocked, &resolved, &tables)?,
             commands: resolved,
@@ -659,6 +672,7 @@ fn resolve(map: &xkb::Keymap, key: &Key) -> io::Result<Vec<(u32, u32)>> {
 #[derive(Default)]
 pub(super) struct Bindings {
     pub(super) can_restore_minimized: bool,
+    pub(super) can_unzoom: bool,
     pub(super) can_recover_scratchpad: bool,
     pub(super) catalog: Catalog,
     commands: BTreeMap<Chord, Rc<Command>>,
@@ -688,6 +702,7 @@ impl Bindings {
             }
         }
         self.can_restore_minimized = plan.can_restore_minimized;
+        self.can_unzoom = plan.can_unzoom;
         self.can_recover_scratchpad = plan.can_recover_scratchpad;
         self.commands = resolved;
         self.catalog = plan.catalog;

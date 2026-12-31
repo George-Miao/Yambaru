@@ -12,7 +12,7 @@ from time import monotonic, sleep
 from evdev import UInput, ecodes as e
 
 from desktop import (
-    FORBIDDEN, KEYS, PID, binding, capture, chord, desktop, empty_tail, framed, idle_head,
+    FORBIDDEN, KEYS, PID, aim_pointer, binding, capture, chord, desktop, empty_tail, framed, idle_head,
     inventory, keyboard_enter, quit_with_terminal, released, startup,
 )
 from devices import check_udev
@@ -611,6 +611,44 @@ def panel_tap(pair, screen, keyboard, *, delivered):
     ], events
     down, _, up, _ = events
     assert down["toplevel"] and down["id"] == up["id"], events
+    return down["x"], down["y"]
+
+
+def panel_zoom(pair, screen, keyboard, mouse, profile):
+    bindings = "".join(f'''
+[[keyboard.bindings]]
+code = {code}
+modifiers = ["super"]
+action = "{action}"
+''' for code, action in ((e.KEY_PAGEUP, "zoom-in"), (e.KEY_PAGEDOWN, "zoom-out"),
+                         (e.KEY_F4, "reset-zoom")))
+    reload_rules(profile + bindings, "accepted")
+    head = idle_head(None, focused=True)
+    width, height = head["width"], head["height"]
+    aim_pointer(mouse, (3 * width // 8, 3 * height // 8))
+    anchor = seat()["pointer"]
+
+    # The contact is centered in A's column, hence also in its fitted
+    # buffer. Recover the fit from that unzoomed client-space midpoint.
+    center = panel_tap(pair, screen, keyboard, delivered=True)
+    destination = width / 4, height / 2
+    fit = min(d / c for d, c in zip(destination, center))
+    for code, zoom in ((e.KEY_PAGEUP, 2), (e.KEY_PAGEUP, 4),
+                       (e.KEY_PAGEDOWN, 2), (e.KEY_F4, 1)):
+        chord(keyboard, code)
+        # Fence the chord on A, then request a fresh frame so an older
+        # outstanding flip cannot satisfy the presentation barrier.
+        panel_key(pair, keyboard)
+        pair.send("frame")
+        pair.wait("frame", client="A", id=0)
+        actual = panel_tap(pair, screen, keyboard, delivered=True)
+        for value, origin, pixel, pointer in zip(actual, center, destination, anchor):
+            # The positive pan rounds half pixels up, not to nearest even.
+            source = (pixel + int(pointer * (zoom - 1) + 0.5)) / zoom
+            expected = origin + (source - pixel) / fit
+            assert abs(value - expected) < 1, (zoom, actual, expected, anchor)
+    reload_rules(profile, "accepted")
+    print("session: touchscreen followed pointer-anchored 2x, 4x, 2x and reset to 1x")
 
 
 def panel_stroke(pair, pen, keyboard, connector):
@@ -675,7 +713,7 @@ def panel_stroke(pair, pen, keyboard, connector):
         assert after[field] == before[field], field
 
 
-def panel_mapping(keyboard):
+def panel_mapping(keyboard, mouse):
     # Enumerate before releasing the installed Exec, not as a hotplug.
     with UInput(SINGLE_TOUCH, name=PANEL, bustype=e.BUS_USB,
                 input_props=[e.INPUT_PROP_DIRECT]) as screen, open_tablet() as pen:
@@ -703,8 +741,10 @@ def panel_mapping(keyboard):
             # preempt automatic single-head selection. Restore as a control.
             reload_rules("version = 1\n", "accepted")
             panel_tap(pair, screen, keyboard, delivered=False)
-            reload_rules(panel_profile(connector), "accepted")
+            profile = panel_profile(connector)
+            reload_rules(profile, "accepted")
             panel_tap(pair, screen, keyboard, delivered=True)
+            panel_zoom(pair, screen, keyboard, mouse, profile)
             panel_stroke(pair, pen, keyboard, connector)
             head = idle_head(None, focused=True)
         empty_tail(head)
@@ -739,7 +779,7 @@ def main():
         print(diagnostic(offset, "desktop: clean exit"))
         placement(keyboard)
         portrait(keyboard, mouse)
-        panel_mapping(keyboard)
+        panel_mapping(keyboard, mouse)
 
 
 if __name__ == "__main__":

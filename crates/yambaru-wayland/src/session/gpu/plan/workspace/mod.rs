@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use smithay::reexports::pixman::Region32;
 use wayland_server::protocol::wl_surface::WlSurface;
 use yambaru_color::{Target as Destination, Temperature};
+use yambaru_core::geometry::Magnification;
 use yambaru_render::{
     Damage, Draw, Error, Format, Frame, History, Layout, Plan, Renderer, Target, Texture, Window,
     WindowScene,
@@ -133,7 +134,7 @@ struct Receipt {
 }
 
 enum Content<'a> {
-    Display(&'a Scene),
+    Display(&'a Scene, Magnification),
     Capture(&'a [bool]),
     Cast(&'a [bool], bool),
 }
@@ -349,6 +350,10 @@ impl Head {
             self.queue.try_direct(target, deadline, &mut feedback, || {
                 primary.controller.try_primary(target, || {
                     let (source, _) = source?;
+                    // Only the rendered copy can apply the display view.
+                    if plan.magnification.shift() != 0 {
+                        return Err(crate::DirectReason::Geometry);
+                    }
                     // Privacy changes the capture and plane permissions, not
                     // the source codes visible on the user's own monitor.
                     if next.scene.samples[0].private {
@@ -387,9 +392,14 @@ impl Head {
             };
             let renderer = state.buffers.renderer();
             let frame = if let Ok((_, texture)) = source {
-                renderer.copy_xrgb(target, deadline, texture)?
+                renderer.copy_xrgb(target, deadline, texture, plan.magnification)?
             } else {
-                next.render(renderer, pass, damage, Content::Display(&shell))?
+                next.render(
+                    renderer,
+                    pass,
+                    damage,
+                    Content::Display(&shell, plan.magnification),
+                )?
             };
             next.history = frame.history();
             #[cfg(feature = "test-input")]
@@ -434,10 +444,12 @@ impl Receipt {
         content: Content<'_>,
     ) -> Result<Frame, Error> {
         let scene = &self.scene;
-        let (shell, denied, cast) = match content {
-            Content::Display(shell) => (Some(shell), None, None),
-            Content::Capture(mask) => (None, Some(mask), None),
-            Content::Cast(mask, cursor) => (None, Some(mask), Some(cursor)),
+        let (shell, denied, cast, magnification) = match content {
+            Content::Display(shell, view) => (Some(shell), None, None, view),
+            Content::Capture(mask) => (None, Some(mask), None, Magnification::default()),
+            Content::Cast(mask, cursor) => {
+                (None, Some(mask), Some(cursor), Magnification::default())
+            }
         };
         let count = shell.map_or(0, |s| s.samples.len());
         let mut draws = Vec::with_capacity(scene.samples.len() + self.fills.len() + count + 3);
@@ -557,6 +569,7 @@ impl Receipt {
                 windows
             };
         let scene = WindowScene {
+            magnification,
             panel: self
                 .clock
                 .filter(|_| cast.is_none())

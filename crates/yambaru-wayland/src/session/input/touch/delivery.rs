@@ -9,7 +9,7 @@ use wayland_server::Resource;
 use wayland_server::backend::ObjectId;
 use wayland_server::protocol::wl_touch::WlTouch;
 
-use super::{Head, Position, State, Target, Touch, Trigger, View, point};
+use super::{Head, Position, State, Target, Touch, Trigger, View};
 
 #[derive(Clone)]
 pub(super) struct Finger {
@@ -232,14 +232,16 @@ impl Contacts {
                 if first {
                     self.intercepted = !clients;
                 }
-                let start = state
-                    .absolute_head(output)
-                    .and_then(|head| Some((head.id, point(&head.output, position)?)));
-                // Even an unmapped finger must drain before a dismissed
-                // gesture can admit a new client sequence.
-                if self.intercepted || start.is_some() {
+                let head = state.absolute_head(output);
+                // A mapped finger occupies the first-contact slot even
+                // before a flip authorizes a hit. Intercepted sequences
+                // also drain fingers from unmapped devices.
+                if self.intercepted || head.is_some() {
                     self.held.push((device, slot));
                 }
+                let start = head
+                    .filter(|head| !state.awaiting_group_frame(head.id))
+                    .and_then(|head| Some((head.id, state.mapped_panel(head)?.point(position)?)));
                 let Some((head, location)) = start else {
                     state.cancel_overview_touch(None);
                     return;
@@ -277,7 +279,8 @@ impl Contacts {
                         continue;
                     };
                     if let Some((head, view)) = finger.view(state)
-                        && let Some(global) = point(&head.output, position)
+                        && let Some(panel) = state.mapped_panel(head)
+                        && let Some(global) = panel.point(position)
                         && let Some(client) = stream.resource.client()
                     {
                         let scale = state.client_compositor_state(&client).client_scale();

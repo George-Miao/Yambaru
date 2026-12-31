@@ -4,6 +4,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use yambaru_color::{Alpha, Color, Target as Output};
+use yambaru_core::geometry::Zoom;
 use yambaru_render::effects::{Panel, Privacy, Program};
 use yambaru_render::{
     Draw, DrmNode, Error, Format, Frame, Layout, Plan, Renderer, Target, Texture, Transform,
@@ -276,7 +277,12 @@ fn copy_xrgb_preserves_every_channel_code_and_ignores_x() {
     let texture = renderer.upload(layout, &pool).unwrap();
     let request = plan(layout.size, &[]);
     let frame = renderer
-        .copy_xrgb(request.target, request.deadline, &texture)
+        .copy_xrgb(
+            request.target,
+            request.deadline,
+            &texture,
+            Default::default(),
+        )
         .unwrap();
     drop(texture);
     assert_eq!(frame.target, request.target);
@@ -305,6 +311,47 @@ fn copy_xrgb_preserves_every_channel_code_and_ignores_x() {
 
 #[test]
 #[ignore = "requires isolated Lavapipe"]
+fn copy_xrgb_magnifies_exact_codes_through_the_last_texel() {
+    let mut renderer = renderer();
+    let layout = Layout {
+        size: [31, 33],
+        offset: 0,
+        stride: 31 * 4,
+        format: Format::Xrgb8888,
+    };
+    // At 2× with both pans odd, the first visible row and column appear
+    // only once. The visible 16×17 texels include every code and white.
+    let mut pixels = [[0; 4]; 31 * 33];
+    for code in 0..=u8::MAX {
+        let i = usize::from(code);
+        pixels[(16 + i / 16) * 31 + 15 + i % 16] = [code, !code, code.rotate_left(3), 0];
+    }
+    pixels[32 * 31 + 30] = [255, 255, 255, 0];
+    let texture = renderer.upload(layout, pixels.as_flattened()).unwrap();
+    let request = plan(layout.size, &[]);
+    let double = Zoom::default().increased();
+    let outside = double.view([32, 33], [32., 33.]).unwrap();
+    assert!(matches!(
+        renderer.copy_xrgb(request.target, request.deadline, &texture, outside),
+        Err(Error::InvalidLayout)
+    ));
+    let view = double.view(layout.size, [31., 33.]).unwrap();
+    let frame = renderer
+        .copy_xrgb(request.target, request.deadline, &texture, view)
+        .unwrap();
+    wait(&frame);
+    let packed = frame.xrgb8888().unwrap().unwrap();
+    assert_eq!(packed.len(), pixels.len() * 4);
+    for (i, pixel) in packed.as_chunks::<4>().0.iter().enumerate() {
+        let x = (i % 31 + 31) / 2;
+        let y = (i / 31 + 33) / 2;
+        let [b, g, r, _] = pixels[y * 31 + x];
+        assert_eq!(*pixel, [b, g, r, 255], "pixel {i} from ({x}, {y})");
+    }
+}
+
+#[test]
+#[ignore = "requires isolated Lavapipe"]
 fn copy_xrgb_does_not_publish_stale_linear_history_between_sdr_frames() {
     let mut renderer = renderer();
     let mut request = plan([1, 1], &[]);
@@ -327,7 +374,12 @@ fn copy_xrgb_does_not_publish_stale_linear_history_between_sdr_frames() {
         .unwrap();
     request.target.frame += 1;
     let copy = renderer
-        .copy_xrgb(request.target, request.deadline, &texture)
+        .copy_xrgb(
+            request.target,
+            request.deadline,
+            &texture,
+            Default::default(),
+        )
         .unwrap();
     wait(&copy);
     assert!(copy.history().is_none());
@@ -357,7 +409,12 @@ fn copy_xrgb_never_recycles_a_pinned_packed_image() {
         let texture = renderer.upload(layout, &[code, 8, 5, 0]).unwrap();
         let mut request = plan(layout.size, &[]);
         request.target.frame = u64::from(code);
-        renderer.copy_xrgb(request.target, request.deadline, &texture)
+        renderer.copy_xrgb(
+            request.target,
+            request.deadline,
+            &texture,
+            Default::default(),
+        )
     };
     let mut frames = (1..=32)
         .map(|code| submit(&mut renderer, code).unwrap())
@@ -387,7 +444,12 @@ fn copy_xrgb_rejects_foreign_alpha_and_ten_bit_textures() {
     let request = plan(layout.size, &[]);
     let foreign = other.upload(layout, &[255; 4]).unwrap();
     assert!(matches!(
-        first.copy_xrgb(request.target, request.deadline, &foreign),
+        first.copy_xrgb(
+            request.target,
+            request.deadline,
+            &foreign,
+            Default::default()
+        ),
         Err(Error::ForeignTexture)
     ));
     for format in [Format::Argb8888, Format::Argb2101010, Format::Xrgb2101010] {
@@ -395,7 +457,12 @@ fn copy_xrgb_rejects_foreign_alpha_and_ten_bit_textures() {
             .upload(Layout { format, ..layout }, &[255; 4])
             .unwrap();
         assert!(matches!(
-            first.copy_xrgb(request.target, request.deadline, &texture),
+            first.copy_xrgb(
+                request.target,
+                request.deadline,
+                &texture,
+                Default::default()
+            ),
             Err(Error::UnsupportedFormat)
         ));
     }

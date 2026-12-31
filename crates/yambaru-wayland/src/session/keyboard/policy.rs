@@ -122,6 +122,10 @@ impl<I> Policy<I> {
         self.pending.is_some()
     }
 
+    pub(in crate::session) fn can_unzoom(&self) -> bool {
+        self.bindings.can_unzoom
+    }
+
     // A deferred keymap can take effect as soon as the minimize chord is up.
     pub(in crate::session) fn can_restore_minimized(&self) -> bool {
         self.bindings.can_restore_minimized

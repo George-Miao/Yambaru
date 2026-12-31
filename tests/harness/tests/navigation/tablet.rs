@@ -7,6 +7,8 @@ use yambaru_wayland::native::{Event as Input, Tablet, TabletInfo, TabletTarget, 
 
 use super::{BTN_LEFT, Client, GREEN, RED, Server, head, pixel, reset, run, send, window};
 
+mod zoom;
+
 const BARREL: u32 = 0x14b;
 const LEFT: (f64, f64) = (0.125, 0.375);
 const RIGHT: (f64, f64) = (0.875, 0.25);

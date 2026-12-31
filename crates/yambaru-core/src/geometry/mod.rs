@@ -3,6 +3,10 @@
 
 use std::num::NonZeroU32;
 
+mod zoom;
+
+pub use zoom::{Magnification, Zoom};
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Point {
     pub x: i32,

@@ -12,8 +12,7 @@ use super::*;
 fn submit(gpu: &mut Renderer, plan: Plan<'_>, dest: Destination, windows: &[Window]) -> Frame {
     let scene = WindowScene {
         windows,
-        panel: None,
-        damage: None,
+        ..Default::default()
     };
     gpu.windows(plan, target(dest), SEED, scene).unwrap()
 }
@@ -344,7 +343,7 @@ fn history_matches_full_redraw() {
     let scene = WindowScene {
         windows: &[window(9.0)],
         panel: Some(panel),
-        damage: None,
+        ..Default::default()
     };
     let dest = Destination::Hdr;
     let mut plan_old = plan(size, &old);
@@ -403,11 +402,7 @@ fn temperature_resolves_the_complete_retained_image_without_repainting_layers() 
     let size = [8, 6];
     let white = upload(&gpu, Format::Xrgb8888, [1, 1], &[[255; 4]]);
     let draws = [patch(&white, [0, 0], size, 1.0)];
-    let scene = WindowScene {
-        windows: &[],
-        panel: None,
-        damage: None,
-    };
+    let scene = WindowScene::default();
     for dest in [Destination::Display, Destination::Hdr] {
         let neutral = target(dest);
         let warm = neutral.with_temperature(Temperature::new(2800).unwrap());

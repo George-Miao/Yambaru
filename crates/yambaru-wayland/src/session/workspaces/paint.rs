@@ -13,7 +13,7 @@ use smithay::wayland::compositor::{send_surface_state, with_states};
 use smithay::wayland::fractional_scale::with_fractional_scale;
 use yambaru_color::style::Role as Accent;
 use yambaru_core::control::{Role, Target, View};
-use yambaru_core::geometry::{PixelRect, Point as Position, Rect, Size};
+use yambaru_core::geometry::{Magnification, PixelRect, Point as Position, Rect, Size};
 use yambaru_core::layout::{Expansion, Mode};
 use yambaru_core::motion::Timing;
 use yambaru_core::navigation::{Labels, Preview};
@@ -32,7 +32,7 @@ use super::indicators::Shelf;
 use super::interaction::Interaction;
 use super::motion::{Invalidation, Picture};
 use super::preview::{Overview, Pass};
-use super::{Displayed, Visual, Workspaces};
+use super::{Displayed, Visual, Workspaces, magnification};
 
 #[path = "status.rs"]
 mod status;
@@ -444,6 +444,7 @@ impl State {
 // submitted frames or culls and adds exclusions for vanished placements.
 // The output queue owns those exact tickets until flip, discard or unplug.
 pub(in crate::session) struct WorkspaceFrame {
+    pub(in crate::session) magnification: Magnification,
     pub(super) output: OutputId,
     workspace: WorkspaceId,
     pub(super) preview: Option<Preview>,
@@ -661,6 +662,7 @@ impl WorkspaceFrame {
         let old = &shown.targets;
         let new = &self.targets;
         !self.damage().is_empty()
+            || shown.magnification != self.magnification
             || shown.workspace != self.workspace
             || shown.focus_revision != self.focus_revision
             || (!self.passive() && (lab.pending_focus.is_some() || lab.followers.contains(&self.output)))
@@ -974,6 +976,7 @@ impl State {
         let workspace = lab.scene.desktop().active(output).expect("connected head");
         let preview = lab.preview_for(output);
         let mut plan = Box::new(WorkspaceFrame {
+            magnification: self.frame_magnification(id, output),
             output,
             workspace,
             preview,
@@ -1025,8 +1028,8 @@ impl State {
         queued: &mut Queued,
     ) -> io::Result<()> {
         let mut plan = self.prepare_workspace(id, queued);
-        let marker = self.cursor_marker(head);
-        let mut cast = self.begin_cast(id, &queued.layers, plan.passive(), marker);
+        let cursor = self.output_cursor(head, plan.magnification);
+        let mut cast = self.begin_cast(id, &queued.layers, plan.passive(), cursor.marker);
         let mut below = queued.sample_panels(
             self.layer_surfaces(id, Band::Below, false),
             head,
@@ -1124,7 +1127,7 @@ impl State {
         if let Some(mark) = plan.picker() {
             self.draw_picker(mark, head, image)?;
         }
-        let overlays = self.finish_layers(renderer, head, image, None, marker)?;
+        let overlays = self.finish_layers(renderer, head, image, None, cursor)?;
         if !plan.passive() {
             queued.overlays(self, &overlays);
             queued.pace_layers(id, self.control());
@@ -1136,6 +1139,8 @@ impl State {
         if plan.dialog() {
             self.draw_dialog(id, head, image, &mut plan)?;
         }
+        // The retained desktop and any capture draft stay at native resolution.
+        magnification::apply(image, plan.magnification);
         queued.workspace = Some(plan);
         Ok(())
     }
@@ -1268,6 +1273,8 @@ impl State {
             .expect("submitted frame");
         let lab = self.workspaces.as_mut().unwrap();
         lab.canvases.remove(&plan.output);
+        // Discarding a pending first zoom can unblock a different head.
+        self.dirty |= plan.magnification.shift() != 0;
         lab.resolve(*plan, false);
     }
 
@@ -1293,6 +1300,14 @@ impl State {
             lab.callback_clock = super::background::VirtualClock::accepted(vblank, lab.manual);
         }
         let refresh = lab.shelf_changed(output, &plan.targets);
+        if let Some(old) = lab.displayed.get(&output)
+            && old.magnification != plan.magnification
+        {
+            lab.input.retire_touch(id);
+            // A sibling may have already drawn its unzoomed view while
+            // waiting for this head to release the camera.
+            self.dirty |= plan.magnification.shift() == 0 && lab.zoom != Default::default();
+        }
         let cleared_dialog = !plan.dialog()
             && (lab.withheld.get(&output).is_some_and(|lost| lost.dialog)
                 || lab
@@ -1465,6 +1480,7 @@ impl Workspaces {
             self.displayed.insert(
                 plan.output,
                 Displayed {
+                    magnification: plan.magnification,
                     picture: plan.picture,
                     focus_revision: plan.focus_revision,
                     targets: plan.targets,

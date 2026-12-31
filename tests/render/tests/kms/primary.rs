@@ -5,6 +5,7 @@ use std::env;
 use std::fs::{self, File};
 use std::path::Path;
 
+use wayland_protocols::wp::pointer_constraints::zv1::client::zwp_pointer_constraints_v1::Lifetime;
 use wayland_protocols::wp::presentation_time::client::wp_presentation_feedback::Kind;
 use yambaru_wayland::DirectReason;
 
@@ -180,21 +181,46 @@ pub(super) fn exercise(socket: &Path, host: &Host) {
     presented(&mut client, host, &first, global, 13, true);
     host.point(96.);
     client.expect(Event::Release(13));
-    let mut fallback = |id, dimensions, reason| {
+    let fallback = |client: &mut Client, id, dimensions, reason| {
         let frame = client.plane(id, dimensions, WHITE);
-        frame.commit(&mut client, id);
-        let receipt = presented(&mut client, host, &first, global, id, false);
+        frame.commit(client, id);
+        let receipt = presented(client, host, &first, global, id, false);
         assert_eq!(receipt.reason, Some(reason));
         receipt.sent.unwrap()
     };
-    fallback(14, size, DirectReason::Cursor);
+    fallback(&mut client, 14, size, DirectReason::Cursor);
+    host.zoom(true);
+    // A locked pointer hides the cursor. Even without that compositing
+    // requirement the fullscreen image still needs the display transform.
+    let lock = client
+        .window
+        .lock_pointer_with(Lifetime::Oneshot, None)
+        .unwrap();
+    client.sync();
+    client.expect(Event::Window(Window::Locked(true)));
+    // At 2× around (96, 96), the scanout sample at (88, 100) must
+    // read (92, 98). An unzoomed copy sees black; SDR resolve dims white.
+    let zoomed = client.plane(27, size, BLACK);
+    zoomed.image.mark([92, 98], WHITE);
+    zoomed.commit(&mut client, 27);
+    let receipt = presented(&mut client, host, &first, global, 27, false);
+    assert_eq!(receipt.reason, Some(DirectReason::Geometry));
+    assert_eq!(receipt.sent, Some(WHITE));
+    lock.destroy();
+    client.sync();
+    host.zoom(false);
     host.point(away);
     host.counter(true);
-    fallback(22, size, DirectReason::Layers);
+    fallback(&mut client, 22, size, DirectReason::Layers);
     host.counter(false);
-    fallback(19, [size[0] - 16, size[1]], DirectReason::Geometry);
+    fallback(
+        &mut client,
+        19,
+        [size[0] - 16, size[1]],
+        DirectReason::Geometry,
+    );
     host.configure(true, false, 3000);
-    let [b, g, r, a] = fallback(15, size, DirectReason::Color);
+    let [b, g, r, a] = fallback(&mut client, 15, size, DirectReason::Color);
     assert!(b < g && g < r && a == 255);
     host.configure(true, false, 6500);
     let private = client.plane(16, size, WHITE);

@@ -116,6 +116,8 @@ impl Head {
             target,
             deadline,
             &shown.scene.samples[0].texture,
+            // A confirmed direct flip always showed the identity view.
+            Default::default(),
         )?;
         #[cfg(feature = "test-input")]
         self.trace.started(start);

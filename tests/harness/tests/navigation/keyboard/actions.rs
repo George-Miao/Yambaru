@@ -32,6 +32,7 @@ mod sticky;
 mod tabs;
 mod tags;
 mod vertical;
+mod zoom;
 
 const Q: u32 = 16;
 const ENTER: u32 = 28;
@@ -41,7 +42,7 @@ const PAGE_DOWN: u32 = 109;
 
 // Wait for a real frame when no client configure or focus event can serve
 // as a presentation barrier. Do not use for no-op boundary keys.
-fn change(server: &Server, key: u32, time: u32) {
+pub(super) fn change(server: &Server, key: u32, time: u32) {
     server.refresh(move |s| s.input(Key(key, true, time)));
     server.input(Key(key, false, time + 1));
 }
@@ -176,7 +177,7 @@ fn empty_tail_can_launch_and_return_on_the_keyboard_output() {
     );
 }
 
-fn desktop(name: &str, test: fn(&Path, &Server)) {
+pub(crate) fn desktop(name: &str, test: fn(&Path, &Server)) {
     isolated(
         name,
         |_, exe| Command::new(exe),

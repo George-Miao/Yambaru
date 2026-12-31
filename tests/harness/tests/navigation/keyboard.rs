@@ -8,10 +8,11 @@ use yambaru_wayland::keyboard::{
     Action, Binding, Key as Match, Memory, Modifiers, Profile, Trigger,
 };
 use yambaru_wayland::native::Event as Input;
+use yambaru_wayland::{InitialPlacement, PlacementRules};
 
 use super::{BTN_LEFT, Client, GREEN, RED, Server, head, map, pixel, run, send, window};
 
-mod actions;
+pub(super) mod actions;
 mod inhibitor;
 mod reload;
 
@@ -21,6 +22,9 @@ const Z: u32 = 44;
 const CAPS: u32 = 58;
 const SHIFT: u32 = 42;
 const SUPER: u32 = 125;
+pub(super) const ZOOM_IN: u32 = 63;
+const ZOOM_OUT: u32 = 64;
+const RESET_ZOOM: u32 = 65;
 
 fn next_layout(key: Match, trigger: Trigger) -> Binding {
     Binding {
@@ -44,6 +48,57 @@ fn profile(bindings: Vec<Binding>) -> Profile {
 fn install(server: &Server, profile: Profile) {
     let compiled = profile.prepare().unwrap();
     server.call(move |s| s.install_keyboard(compiled));
+}
+
+// The desktop chooses a new app's display by keyboard focus, not the
+// workspace lab's open-on hint. Place both clients through a desktop rule.
+pub(super) fn secondary_pair(runtime: &Path, server: &Server, colors: [[u8; 3]; 2]) -> [Client; 2] {
+    let mut rules = PlacementRules::default();
+    rules
+        .try_insert(
+            "test.zoom".into(),
+            InitialPlacement {
+                output: Some("Yambaru-1".into()),
+                new_workspace: false,
+                floating: false,
+            },
+        )
+        .unwrap();
+    server.call(move |s| s.install_placement_rules(rules));
+    let pair = [0, 1].map(|index| {
+        let name = ["Left", "Right"][index];
+        let app = Client::configured(runtime, name, 320, 480);
+        app.client.set_app_id("test.zoom");
+        map(app, 1, colors[index])
+    });
+    // A placement rule on another monitor does not steal the keyboard.
+    click(server, 1120., 0);
+    pair
+}
+
+pub(super) fn zoom_bindings(server: &Server) {
+    let mut profile = Profile::desktop();
+    let bindings = profile.bindings.as_mut().unwrap();
+    for (code, action) in [
+        (ZOOM_IN, Action::ZoomIn),
+        (ZOOM_OUT, Action::ZoomOut),
+        (RESET_ZOOM, Action::ResetZoom),
+    ] {
+        bindings.push(Binding {
+            key: Match::Code(code),
+            modifiers: Modifiers::default(),
+            action,
+            trigger: Trigger::Press,
+            cooldown_ms: 0,
+            label: None,
+        });
+    }
+    install(server, profile);
+}
+
+pub(super) fn magnify(server: &Server, time: u32) {
+    zoom_bindings(server);
+    actions::change(server, ZOOM_IN, time);
 }
 
 fn tap(server: &Server, code: u32, time: u32) {

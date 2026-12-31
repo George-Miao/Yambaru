@@ -842,6 +842,9 @@ fn desktop_actions_only_fire_on_a_fresh_press_after_cooldown() {
         Action::CycleMasterWidth,
         Action::SwitchSharing,
         Action::TogglePresentation,
+        Action::ZoomIn,
+        Action::ZoomOut,
+        Action::ResetZoom,
         Action::Screenshot,
         Action::ScreenshotOutput,
         Action::ScreenshotWindow,
@@ -876,6 +879,9 @@ fn desktop_actions_only_fire_on_a_fresh_press_after_cooldown() {
                 cooldown_ms: 100,
                 ..shortcut(Key::Code(30), trigger)
             }];
+            if action == Action::ZoomIn {
+                bindings.push(super::shifted(35, Action::ResetZoom));
+            }
             if action == Action::Minimize {
                 bindings.push(super::shifted(35, Action::RestoreMinimized));
             }
@@ -1045,6 +1051,23 @@ fn protective_chord_is_immediate_and_uses_the_configured_modifiers() {
         assert_eq!(keys.release(7, modifier, true, gate, now), Route::Consume);
         assert_eq!(keys.press(7, 45, DESKTOP, plain, None, now), Route::Forward);
         assert_eq!(keys.release(7, 45, false, DESKTOP, now), Route::Forward);
+    }
+}
+
+#[test]
+fn zoom_must_have_a_way_back_in_every_layout() {
+    let mut bindings = vec![super::shortcut(35, Action::ZoomIn)];
+    assert!(profile(bindings.clone()).prepare().is_err());
+    for (symbol, action, valid) in [
+        ("udiaeresis", Action::ZoomOut, false),
+        ("semicolon", Action::ResetZoom, true),
+    ] {
+        bindings.push(Binding {
+            action,
+            modifiers: SUPER,
+            ..shortcut(Key::Symbol(symbol.into()), Trigger::Press)
+        });
+        assert_eq!(profile(bindings.clone()).prepare().is_ok(), valid);
     }
 }
 

@@ -118,20 +118,22 @@ impl Buffer {
         self.repeat(&[bgra; 1024]);
     }
 
+    pub fn mark(&self, [x, y]: [i32; 2], bgra: [u8; 4]) {
+        assert!((0..self.layout.width).contains(&x) && (0..self.layout.height).contains(&y));
+        let offset = (y * self.layout.stride + x * 4) as u64;
+        self.file
+            .write_all_at(&bgra, u64::from(self.layout.offset) + offset)
+            .unwrap();
+    }
+
     /// Make the origin, row pitch and channel order visible to a display CRC.
     pub fn mark_corners(&self) {
-        let bytes = self.layout.bytes as u64;
-        let stride = self.layout.stride as u64;
-        for (offset, pixel) in [
-            (0, [31, 127, 251, 255]),
-            (stride - 4, [240, 16, 96, 255]),
-            (bytes - stride, [127, 255, 19, 255]),
-            (bytes - 4, [32, 173, 66, 255]),
-        ] {
-            self.file
-                .write_all_at(&pixel, u64::from(self.layout.offset) + offset)
-                .unwrap();
-        }
+        let right = self.layout.width - 1;
+        let bottom = self.layout.height - 1;
+        self.mark([0, 0], [31, 127, 251, 255]);
+        self.mark([right, 0], [240, 16, 96, 255]);
+        self.mark([0, bottom], [127, 255, 19, 255]);
+        self.mark([right, bottom], [32, 173, 66, 255]);
     }
 
     fn rows(&self, row: [[u8; 4]; SIDE as usize]) {
