@@ -2,6 +2,12 @@
 
 Changes are grouped by [delivery stage](docs/TODO.md) and use the same item IDs as the checklist. Open items and pending exit checks stay in the checklist.
 
+## [S11](docs/TODO.md#s11) - Specialist features
+
+### Unreleased
+
+- **S11.1** Bind [`toggle-deck`](README.md#deck-layout) to keep a master visible while you cycle the right stack with Super+Up and Super+Down. Return with the same binding or Super+Space. The existing desktop stream and Waybar label follow the displayed layout.
+
 ## [S10](docs/TODO.md#s10) - Performance and gaming
 
 ### Unreleased

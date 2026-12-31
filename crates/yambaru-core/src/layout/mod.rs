@@ -28,6 +28,7 @@ pub enum Mode {
     Scroll,
     Vertical,
     Master,
+    Deck,
     Grid,
     Split,
     Monocle,
@@ -160,11 +161,35 @@ enum UnderPin {
     Float,
 }
 
+// A standalone layout fills its assigned slots. Surface-backed layouts
+// also have to fit the actual buffer, which can lag behind a configure.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Mapping {
+    Direct,
+    Surface(Option<Rect>),
+}
+
+impl Mapping {
+    fn live(self) -> bool {
+        !matches!(self, Self::Surface(None))
+    }
+
+    pub(crate) fn fits(self, rect: Rect, clip: Rect) -> bool {
+        match self {
+            Self::Direct => true,
+            Self::Surface(None) => false,
+            Self::Surface(Some(geometry)) => {
+                rect == clip || crate::presented::Fit::new(geometry, rect, clip).is_some()
+            }
+        }
+    }
+}
+
 #[derive(Debug)]
 struct Tile {
     placement: Placement,
     // Replay the same client snapshot when validating and previewing grips.
-    mapped: bool,
+    mapping: Mapping,
     // Work-relative request while tiled. Removing the placement retires it.
     last_float: Option<Rect>,
     // Restored on expulsion, independently of the enclosing group's size.
@@ -389,8 +414,8 @@ impl Strip {
     }
 }
 
-/// Master, grid and monocle group their flat order at solve time. Each
-/// insertion point survives independently of the visible grouping.
+/// Flat layouts group their order at solve time. Each insertion point
+/// survives independently of the visible grouping.
 #[derive(Debug, Default)]
 struct Order {
     windows: Vec<WindowId>,
@@ -441,6 +466,20 @@ impl Order {
     }
 }
 
+#[derive(Debug, Default)]
+struct Deck {
+    order: Order,
+    // A master can own the keyboard without changing the displayed tab.
+    selected: Option<WindowId>,
+    // The selected tab may temporarily serve as a master. Its substitute
+    // must also survive a late first buffer until the tab can return.
+    substitute: Option<WindowId>,
+    // A first map may replace the incumbent only if its next projection
+    // contains pixels. Do not turn a failed proposal into saved focus.
+    opening: Option<WindowId>,
+    ratio: Option<Ratio>,
+}
+
 #[derive(Debug)]
 pub struct Layout {
     mode: Mode,
@@ -449,6 +488,7 @@ pub struct Layout {
     pub center: Center,
     pub center_lone: bool,
     pub masters: NonZeroUsize,
+    /// Starting ratio for both master layouts until independently resized.
     pub ratio: Ratio,
     tiles: BTreeMap<WindowId, Tile>,
     // `strip` is vertical only in Vertical mode. Switching swaps the two
@@ -456,6 +496,8 @@ pub struct Layout {
     strip: Strip,
     other_strip: Strip,
     master: Order,
+    master_ratio: Option<Ratio>,
+    deck: Deck,
     grid: Order,
     split: split::Tree,
     monocle: Order,
@@ -483,6 +525,8 @@ impl Default for Layout {
             strip: Strip::default(),
             other_strip: Strip::default(),
             master: Order::default(),
+            master_ratio: None,
+            deck: Deck::default(),
             grid: Order::default(),
             split: split::Tree::default(),
             monocle: Order::default(),
@@ -500,6 +544,16 @@ impl Layout {
         self.mode
     }
 
+    /// Remembered keyboard target, independently of the deck's selected tab.
+    /// A caller transferring input must still check its presented owner.
+    pub fn deck_focus(&self) -> Option<WindowId> {
+        if self.mode == Mode::Deck {
+            self.deck.order.focus
+        } else {
+            None
+        }
+    }
+
     /// Revisiting a layout unwinds nested toggles instead of creating a
     /// cycle. The history contains each prior mode at most once.
     pub fn set_mode(&mut self, mode: Mode) {
@@ -513,16 +567,24 @@ impl Layout {
         } else {
             self.history.push(self.mode);
         }
-        if mode == Mode::Monocle {
+        self.deck.opening = None;
+        let first_deck =
+            mode == Mode::Deck && self.deck.order.focus.is_none() && self.deck.selected.is_none();
+        if mode == Mode::Monocle || first_deck {
             let active = match self.mode {
                 Mode::Scroll | Mode::Vertical => self.strip.focus,
                 Mode::Master => self.master.focus,
+                Mode::Deck => self.deck.order.focus,
                 Mode::Grid => self.grid.focus,
                 Mode::Split => self.split.focus,
-                Mode::Monocle => unreachable!(),
+                Mode::Monocle => self.monocle.focus,
             };
             if let Some(id) = active.filter(|&id| self.tiled(id)) {
-                self.monocle.focus = Some(id);
+                if mode == Mode::Deck {
+                    self.deck.order.focus = Some(id);
+                } else {
+                    self.monocle.focus = Some(id);
+                }
             }
         }
         if (mode == Mode::Vertical) != (self.mode == Mode::Vertical) {
@@ -540,7 +602,7 @@ impl Layout {
             match mode {
                 Mode::Scroll => Mode::Master,
                 Mode::Master => Mode::Scroll,
-                Mode::Grid | Mode::Monocle | Mode::Split | Mode::Vertical => *self
+                Mode::Deck | Mode::Grid | Mode::Monocle | Mode::Split | Mode::Vertical => *self
                     .history
                     .last()
                     .expect("secondary layout has a predecessor"),
@@ -555,7 +617,7 @@ impl Layout {
         };
         let preset = Preset::default();
         entry.insert(Tile {
-            mapped: true,
+            mapping: Mapping::Direct,
             placement: Placement {
                 limits,
                 visible: true,
@@ -569,6 +631,7 @@ impl Layout {
         self.strip.insert(id, preset);
         self.other_strip.insert(id, preset);
         self.master.insert(id);
+        self.deck.order.insert(id);
         self.grid.insert(id);
         self.split.insert(id);
         self.monocle.insert(id);
@@ -609,6 +672,15 @@ impl Layout {
             self.raised = None;
         }
         self.master.remove(id);
+        self.deck.order.remove(id);
+        if self.deck.opening == Some(id) {
+            self.deck.opening = None;
+        }
+        if self.deck.selected == Some(id) {
+            self.deck.selected = self.deck.substitute.take();
+        } else if self.deck.substitute == Some(id) {
+            self.deck.substitute = None;
+        }
         self.grid.remove(id);
         self.split.remove(id);
         self.monocle.remove(id);
@@ -618,14 +690,38 @@ impl Layout {
         true
     }
 
-    pub(crate) fn set_client(&mut self, id: WindowId, limits: Limits, mapped: bool) {
+    pub(crate) fn set_client(&mut self, id: WindowId, limits: Limits, geometry: Option<Rect>) {
         let tile = self.tiles.get_mut(&id).expect("member has a slot");
         tile.placement.limits = limits;
-        tile.mapped = mapped;
+        tile.mapping = Mapping::Surface(geometry);
+    }
+
+    pub(crate) fn mapping(&self, id: WindowId) -> Mapping {
+        self.tiles[&id].mapping
     }
 
     pub fn placement_mut(&mut self, id: WindowId) -> Option<&mut Placement> {
         Some(&mut self.tiles.get_mut(&id)?.placement)
+    }
+
+    fn deck_master(&self, window: WindowId) -> bool {
+        self.deck
+            .order
+            .windows
+            .iter()
+            .copied()
+            .filter(|&id| self.tiled(id))
+            .take(self.masters.get())
+            .any(|id| id == window)
+    }
+
+    fn select_deck(&mut self, window: WindowId) {
+        self.deck.opening = None;
+        self.deck.order.focus = Some(window);
+        if !self.deck_master(window) {
+            self.deck.selected = Some(window);
+            self.deck.substitute = None;
+        }
     }
 
     /// Focus a tile in the active layout, ending manual panning. Raising a
@@ -657,6 +753,7 @@ impl Layout {
                 self.strip.reveal = None;
             }
             Mode::Master => self.master.focus = Some(id),
+            Mode::Deck => self.select_deck(id),
             Mode::Grid => self.grid.focus = Some(id),
             Mode::Split => self.split.focus = Some(id),
             Mode::Monocle => self.monocle.focus = Some(id),
@@ -823,8 +920,8 @@ impl Layout {
         }
     }
 
-    /// Follow the keyboard owner for insertion without changing a strip's
-    /// saved tab, centering target or scroll anchor.
+    /// Follow the keyboard owner for insertion without changing a saved tab,
+    /// centering target or scroll anchor.
     pub fn resume(&mut self, owner: WindowId) {
         if !self.tiles.contains_key(&owner) || !self.tiled(owner) {
             return;
@@ -834,9 +931,33 @@ impl Layout {
                 self.strip.focus.get_or_insert(owner);
                 self.strip.insert_after = Some(owner);
             }
+            Mode::Deck => {
+                if self
+                    .deck
+                    .substitute
+                    .or(self.deck.selected)
+                    .is_none_or(|id| id == owner)
+                    || self.deck_master(owner)
+                {
+                    self.deck.order.focus = Some(owner);
+                }
+            }
             Mode::Split => self.split.focus = Some(owner),
             Mode::Monocle => self.monocle.focus = Some(owner),
             Mode::Master | Mode::Grid => {}
+        }
+    }
+
+    /// Offer an authorized first buffer the covered tile on the next
+    /// solve. An unusable buffer must not displace the existing selection.
+    pub fn reveal_on_map(&mut self, window: WindowId) {
+        if !self.tiles.contains_key(&window) || !self.tiled(window) {
+            return;
+        }
+        match self.mode {
+            Mode::Deck => self.deck.opening = Some(window),
+            Mode::Monocle => self.monocle.focus = Some(window),
+            _ => {}
         }
     }
 
@@ -851,6 +972,7 @@ impl Layout {
                 self.strip.select(window);
                 self.strip.expose(window, None, delta);
             }
+            Mode::Deck => self.select_deck(window),
             Mode::Split => self.split.focus = Some(window),
             Mode::Monocle => self.monocle.focus = Some(window),
             Mode::Master | Mode::Grid => {}
@@ -969,6 +1091,7 @@ impl Layout {
                 );
             }
             Mode::Master => self.master.place(id, target.window, after),
+            Mode::Deck => self.deck.order.place(id, target.window, after),
             Mode::Grid => self.grid.place(id, target.window, after),
             Mode::Split => self.split.place(id, target),
             Mode::Monocle => self.monocle.place(id, target.window, after),
@@ -987,6 +1110,7 @@ impl Layout {
                 true
             }
             Mode::Master => self.master.swap(a, b),
+            Mode::Deck => self.deck.order.swap(a, b),
             Mode::Grid => self.grid.swap(a, b),
             Mode::Split => self.split.swap(a, b),
             Mode::Monocle => self.monocle.swap(a, b),

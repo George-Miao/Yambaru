@@ -568,6 +568,159 @@ fn rejected_monocle_frames_cannot_publish_layout_or_focus() {
     });
 }
 
+async fn before_deck_return(session: &mut Session) -> [Tile; 3] {
+    use crate::keyboard::Action;
+    let [mut master, mut saved] = columns(session).await;
+    layout_shortcut(session, 57, 10);
+    settle(session).await;
+    session.state.shortcut(Action::ToggleDeck, None);
+    settle(session).await;
+    let mut last = Tile::map(session, 220).await;
+    last.focus(session, true);
+    assert_eq!(session.displayed_tab(last.owner), Some((2, 2)));
+    layout_shortcut(session, 108, 20);
+    settle(session).await;
+    saved.focus(session, true);
+    assert_eq!(session.displayed_tab(saved.owner), Some((1, 2)));
+
+    // In master-stack visit the master and then the lower stack tile.
+    // On return the latter will be hidden. Neither survivor gets input
+    // just because the renderer has already drawn the new scene.
+    layout_shortcut(session, 57, 24);
+    settle(session).await;
+    layout_shortcut(session, 105, 28);
+    settle(session).await;
+    master.focus(session, true);
+    session.input(TestInput::Motion(480., 360., 32));
+    session.input(TestInput::Button(0x110, true, 33));
+    session.input(TestInput::Button(0x110, false, 34));
+    settle(session).await;
+    last.focus(session, true);
+    master.focus(session, false);
+    saved.focus(session, false);
+    [master, saved, last]
+}
+
+#[test]
+#[ignore = "requires isolated Lavapipe"]
+fn deck_return_unplugged_during_a_flip_restores_input_on_the_new_receipt() {
+    use wayland_client::protocol::wl_keyboard::KeyState::{Pressed, Released};
+
+    use crate::keyboard::Action;
+
+    run(2, State::enable_desktop, async |session| {
+        let [mut master, mut saved, mut last] = before_deck_return(session).await;
+        let home = saved.owner.placement.workspace;
+        session.state.shortcut(Action::ToggleDeck, None);
+        let _held = wait(session, 0).await;
+        assert_eq!(
+            session.displayed_workspace(saved.owner.output),
+            Some((home, Mode::Master, false))
+        );
+        session.input(TestInput::RemoveOutput(0));
+        settle(session).await;
+        last.focus(session, false);
+        saved.focus(session, false);
+        let fresh = session.workspace_replug(0).unwrap();
+        assert_ne!(fresh, saved.owner.output);
+        let accepted = wait(session, 0).await;
+        saved.focus(session, false);
+        assert!(session.flip(accepted, session.state.started.elapsed(), accepted.frame));
+        settle(session).await;
+        assert_eq!(
+            session.displayed_workspace(fresh),
+            Some((home, Mode::Deck, false))
+        );
+        saved.focus(session, true);
+        saved.app.keys.clear();
+        session.input(TestInput::Key(30, true, 40));
+        session.input(TestInput::Key(30, false, 41));
+        saved.focus(session, true);
+        assert_eq!(saved.app.keys, [(30, Pressed), (30, Released)]);
+        master.focus(session, false);
+        last.focus(session, false);
+    });
+}
+
+#[test]
+#[ignore = "requires isolated Lavapipe"]
+fn returning_to_deck_waits_for_the_saved_tab_instead_of_the_last_raised_master() {
+    use crate::keyboard::Action;
+
+    render_desktop(async |session| {
+        let [mut master, mut saved, mut last] = before_deck_return(session).await;
+        let edges = master.app.focus_edges;
+        session.state.shortcut(Action::ToggleDeck, None);
+        let rejected = wait(session, 0).await;
+        gray(session, 160, 240, 73);
+        gray(session, 480, 240, 185);
+        assert!(session.fail(rejected));
+        let retry = wait(session, 0).await;
+        saved.focus(session, false);
+        master.focus(session, false);
+        let home = saved.owner.placement.workspace;
+        let head = saved.owner.output;
+        assert_eq!(
+            session.displayed_workspace(head),
+            Some((home, Mode::Master, false))
+        );
+        assert_eq!(session.displayed_tab(saved.owner), None);
+        assert!(session.flip(retry, session.state.started.elapsed(), retry.frame));
+        settle(session).await;
+        assert_eq!(
+            session.displayed_workspace(head),
+            Some((home, Mode::Deck, false))
+        );
+        assert_eq!(session.displayed_tab(saved.owner), Some((1, 2)));
+        last.focus(session, false);
+        saved.focus(session, true);
+        master.focus(session, false);
+        assert_eq!(master.app.focus_edges, edges);
+    });
+}
+
+#[test]
+#[ignore = "requires isolated Lavapipe"]
+fn deck_return_remembers_the_master_given_input_after_a_tab_closes() {
+    use crate::keyboard::Action;
+
+    render_desktop(async |session| {
+        let [mut master, mut first] = columns(session).await;
+        layout_shortcut(session, 57, 10);
+        settle(session).await;
+        session.state.shortcut(Action::ToggleDeck, None);
+        settle(session).await;
+        let mut middle = Tile::map(session, 220).await;
+        let mut last = Tile::map(session, 130).await;
+        for (time, key) in [(20, 103), (24, 105), (28, 106)] {
+            layout_shortcut(session, key, time);
+            settle(session).await;
+        }
+        middle.focus(session, true);
+        middle.app.toplevel.take().unwrap().destroy();
+        middle.conn.flush().unwrap();
+        settle(session).await;
+        // The next slot is visible, but the master was the last survivor
+        // raised. Keyboard history must not follow a structural successor.
+        master.focus(session, true);
+        last.focus(session, false);
+        assert_eq!(session.displayed_tab(last.owner), Some((2, 2)));
+        layout_shortcut(session, 57, 32);
+        settle(session).await;
+        session.input(TestInput::Motion(480., 120., 36));
+        session.input(TestInput::Button(0x110, true, 37));
+        session.input(TestInput::Button(0x110, false, 38));
+        settle(session).await;
+        first.focus(session, true);
+        session.state.shortcut(Action::ToggleDeck, None);
+        settle(session).await;
+        first.focus(session, false);
+        master.focus(session, true);
+        last.focus(session, false);
+        assert_eq!(session.displayed_tab(last.owner), Some((2, 2)));
+    });
+}
+
 fn layout_shortcut(s: &mut Session, key: u32, time: u32) {
     for (i, code) in [125, key, key, 125].into_iter().enumerate() {
         s.input(TestInput::Key(code, i < 2, time + i as u32));

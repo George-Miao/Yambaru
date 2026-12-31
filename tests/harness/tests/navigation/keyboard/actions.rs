@@ -14,6 +14,7 @@ use super::{
 use crate::{BLUE, BTN_LEFT, head, isolated, reset, server, status};
 
 mod columns;
+mod deck;
 mod desktops;
 mod expansion;
 mod floating;
@@ -42,6 +43,21 @@ const PAGE_DOWN: u32 = 109;
 fn change(server: &Server, key: u32, time: u32) {
     server.refresh(move |s| s.input(Key(key, true, time)));
     server.input(Key(key, false, time + 1));
+}
+
+fn focus(server: &Server, from: &mut Client, to: &mut Client, arrow: u32, time: u32) {
+    server.input(Key(SUPER, true, time));
+    tap(server, arrow, time + 1);
+    from.expect(Event::KeyboardFocus(false));
+    to.expect(Event::KeyboardFocus(true));
+    to.expect(Event::EnterKey(SUPER));
+    server.input(Key(SUPER, false, time + 3));
+    keys(to, &[(SUPER, false, time + 3)]);
+    tap(server, A, time + 4);
+    pair(to, A, time + 4);
+    keys(from, &[(SUPER, true, time)]);
+    assert_eq!(from.client.keyboard_focus(), None);
+    assert_eq!(to.client.keyboard_focus(), Some(Surface::Toplevel));
 }
 
 fn request(server: &Server) -> Option<Request> {

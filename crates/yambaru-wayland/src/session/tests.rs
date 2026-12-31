@@ -105,7 +105,7 @@ pub(super) struct Client {
     proposed_fullscreen: Option<bool>,
     pub(super) xdg: Option<xdg_surface::XdgSurface>,
     pub(super) subcompositor: Option<wl_subcompositor::WlSubcompositor>,
-    keys: Vec<(u32, wl_keyboard::KeyState)>,
+    pub(super) keys: Vec<(u32, wl_keyboard::KeyState)>,
     constraints: Option<ZwpPointerConstraintsV1>,
     locks: Vec<bool>,
     buttons: Vec<(u32, wl_pointer::ButtonState)>,

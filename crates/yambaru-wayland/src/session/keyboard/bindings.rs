@@ -98,6 +98,7 @@ impl Action {
                     | Self::ToggleVertical
                     | Self::ToggleGrid
                     | Self::ToggleMonocle
+                    | Self::ToggleDeck
                     | Self::ToggleSplit
                     | Self::SwitchSharing
                     | Self::AssistWindow { .. }

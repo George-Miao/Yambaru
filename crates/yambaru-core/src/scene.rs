@@ -13,7 +13,7 @@ pub use recent::{Choice, Visit, WindowScope};
 
 use crate::control::{Change, ColorKey, Content, Control, GrabId, Lifetime, Target, View};
 use crate::geometry::{Rect, Scale};
-use crate::layout::{CoordinateOverflow, Direction, Layout, Limits, Mode, Plan};
+use crate::layout::{CoordinateOverflow, Direction, Layer, Layout, Limits, Mapping, Mode, Plan};
 use crate::presented::Fit;
 use crate::{Desktop, Error, OutputId, Placement, WindowId, WorkspaceId};
 
@@ -219,7 +219,7 @@ impl Scene {
             head.area,
             pan,
             |id, _| clients.get(&id).map(|c| c.limits),
-            |id| clients[&id].geometry.is_some(),
+            |id| Mapping::Surface(clients[&id].geometry),
         )?;
         let views = project_views(projection.plan, workspace, output, head, &clients)
             .filter(|view| view.content == Content::Mapped)
@@ -260,7 +260,7 @@ impl Scene {
             let head = output(id);
             for window in desktop.eligible(workspace) {
                 let state = clients.entry(window).or_insert_with(|| client(window));
-                layout.set_client(window, state.limits, state.geometry.is_some());
+                layout.set_client(window, state.limits, state.geometry);
             }
             for edge in edges {
                 let window = edge.source.target().placement.window;
@@ -314,10 +314,11 @@ fn project_views(
         let clip = slot.clip?;
         let content = match clients[&slot.window].geometry {
             None => Content::Provisional,
-            Some(geometry) => {
-                Fit::new(geometry, slot.rect, clip)?;
-                Content::Mapped
-            }
+            Some(geometry) if Fit::new(geometry, slot.rect, clip).is_some() => Content::Mapped,
+            // A clipped deck cell can contain only the old buffer's bars.
+            // Ask for the chosen size without granting ownership or input.
+            Some(_) if plan.mode == Mode::Deck && slot.layer == Layer::Tile => Content::Provisional,
+            Some(_) => return None,
         };
         Some(View {
             target: Target {

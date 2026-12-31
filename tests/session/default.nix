@@ -513,6 +513,12 @@ let
     action = "toggle-monocle";
     cooldown_ms = 125;
   };
+  deck = {
+    code = 32;
+    modifiers = superCtrl;
+    action = "toggle-deck";
+    cooldown_ms = 150;
+  };
   toggleSplit = {
     code = 48;
     modifiers = [ "alt" ];
@@ -742,6 +748,10 @@ let
     modes.Arrange = [
       modeGrid
       {
+        symbol = "d";
+        action = "toggle-deck";
+      }
+      {
         symbol = "m";
         action = "enter-mode";
         name = "More";
@@ -828,6 +838,7 @@ let
     vertical
     grid
     monocle
+    deck
     toggleSplit
     rotateSplit
     cycleSplit
@@ -1609,6 +1620,7 @@ in
                 vertical
                 grid
                 monocle
+                deck
                 toggleSplit
                 rotateSplit
                 cycleSplit
@@ -1742,6 +1754,7 @@ in
           "modes": {
               "Arrange": [
                   {"code": 34, "action": "toggle-grid", "label": "Grid layout"},
+                  {"symbol": "d", "action": "toggle-deck"},
                   {"symbol": "m", "action": "enter-mode", "name": "More"},
               ],
               "More": [{"symbol": "f", "action": "toggle-floating"}],
@@ -1769,6 +1782,7 @@ in
           {"code": 47, "modifiers": ["super", "ctrl"], "action": "toggle-vertical", "cooldown_ms": 100},
           {"code": 34, "modifiers": ["super", "ctrl"], "action": "toggle-grid", "cooldown_ms": 100},
           {"code": 50, "modifiers": ["super", "ctrl"], "action": "toggle-monocle", "cooldown_ms": 125},
+          {"code": 32, "modifiers": ["super", "ctrl"], "action": "toggle-deck", "cooldown_ms": 150},
           {"code": 48, "modifiers": ["alt"], "action": "toggle-split", "cooldown_ms": 150},
           {"symbol": "b", "modifiers": ["alt", "shift"], "action": "rotate-split"},
           {"code": 48, "modifiers": ["alt", "ctrl"], "action": "cycle-split"},

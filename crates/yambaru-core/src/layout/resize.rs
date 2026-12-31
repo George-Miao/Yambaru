@@ -224,7 +224,7 @@ impl Layout {
                 output,
                 None,
                 |_, p| p.visible.then_some(p.limits),
-                |id| self.tiles[&id].mapped,
+                |id| self.mapping(id),
                 edit,
             )
             .ok()?;
@@ -360,7 +360,7 @@ impl Layout {
                 drag.output,
                 None,
                 |_, p| p.visible.then_some(p.limits),
-                |id| self.tiles[&id].mapped,
+                |id| self.mapping(id),
                 edit,
             )
             .ok()?;
@@ -409,7 +409,8 @@ impl Layout {
                 self.strip.pan = Some(0);
                 self.strip.pinned = true;
             }
-            Edit::Split(ratio) => self.ratio = ratio,
+            Edit::Split(ratio) if self.mode == Mode::Deck => self.deck.ratio = Some(ratio),
+            Edit::Split(ratio) => self.master_ratio = Some(ratio),
             Edit::Float { window, offset } if self.summoned(window) => {
                 self.scratchpad = Some((window, offset));
             }

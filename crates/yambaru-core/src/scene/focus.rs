@@ -5,7 +5,8 @@ use super::{Client, Output, Scene};
 use crate::control::{Control, Lifetime, Role, Target};
 use crate::geometry::{Point, Rect, Size};
 use crate::layout::{
-    ColumnEdit, CoordinateOverflow, Direction, Layer, Layout, Mode, SplitEdit, Target as Edge,
+    ColumnEdit, CoordinateOverflow, Direction, Layer, Layout, Mapping, Mode, SplitEdit,
+    Target as Edge,
 };
 use crate::{Placement, WindowId, WorkspaceId};
 
@@ -433,12 +434,25 @@ impl Scene {
                         })
                         .then_some(tile.limits)
                 },
-                &mut mapped,
+                |id| {
+                    if mapped(id) {
+                        layout.mapping(id)
+                    } else {
+                        Mapping::Surface(None)
+                    }
+                },
             )?
             .plan;
         // Provisional clients still consume geometry. Filtering them before
         // solving would change the lane and distance of their neighbors.
-        plan.slots.retain(|slot| mapped(slot.window));
+        plan.slots.retain(|slot| {
+            mapped(slot.window)
+                && (plan.mode != Mode::Deck
+                    || slot.layer != Layer::Tile
+                    || slot
+                        .clip
+                        .is_none_or(|clip| layout.mapping(slot.window).fits(slot.rect, clip)))
+        });
         let Some(next) = plan.neighbor(window, direction) else {
             return Ok(None);
         };

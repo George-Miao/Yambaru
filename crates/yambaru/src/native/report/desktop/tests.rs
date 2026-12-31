@@ -106,6 +106,12 @@ fn published_inventory() {
         assert_eq!(pending.outputs[i].workspaces[0].layout, Layout::Monocle);
         assert_eq!(pending.outputs[i].displayed, Some(shown));
 
+        session.workspace_layout(workspace, Mode::Deck).unwrap();
+        update(&handle, Some(&session));
+        let pending = handle.desktop().unwrap();
+        assert_eq!(pending.outputs[i].workspaces[0].layout, Layout::Deck);
+        assert_eq!(pending.outputs[i].displayed, Some(shown));
+
         session.workspace_layout(workspace, Mode::Split).unwrap();
         update(&handle, Some(&session));
         let pending = handle.desktop().unwrap();

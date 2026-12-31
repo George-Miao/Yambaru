@@ -59,8 +59,8 @@ pub struct Plan {
 
 impl Plan {
     /// Use unclipped centers so keyboard focus can reveal an offscreen column.
-    /// In a strip, move sideways one column at a time. Within that column
-    /// and elsewhere, prefer the same lane, then the nearest center.
+    /// In a strip or deck, move sideways one column at a time. Within that
+    /// column and elsewhere, prefer the same lane, then the nearest center.
     pub fn neighbor(&self, window: WindowId, direction: Direction) -> Option<WindowId> {
         let index = self.slots.iter().position(|slot| slot.window == window)?;
         let source = self.slots[index];
@@ -83,6 +83,25 @@ impl Plan {
                 siblings.next()
             };
             return next.map(|slot| slot.window);
+        }
+        // A one-unit deck projects both lanes at the same origin. The
+        // other side has no center to score until focus reveals it.
+        if self.mode == Mode::Deck
+            && source.layer == Layer::Tile
+            && source.clip.is_some()
+            && matches!(
+                (source.tab, direction),
+                (None, Direction::Right) | (Some(_), Direction::Left)
+            )
+            && let Some(other) = self.slots.iter().find(|slot| {
+                slot.layer == Layer::Tile
+                    && slot.rect.origin.x == source.rect.origin.x
+                    && slot.clip.is_none()
+                    && slot.tab != Some(Tab::Hidden)
+                    && slot.tab.is_some() != source.tab.is_some()
+            })
+        {
+            return Some(other.window);
         }
         if self.mode == Mode::Monocle && source.layer == Layer::Tile {
             // No geometric distance separates the stacked tiles. Rotate
@@ -116,17 +135,18 @@ impl Plan {
         // A split clips oversized clients to disjoint cells. Their raw
         // requested centers can extend beyond the next sibling's center.
         let bounds = |slot: &Slot| {
-            if self.mode == Mode::Split {
+            if matches!(self.mode, Mode::Split | Mode::Deck) {
                 slot.clip
             } else {
                 Some(slot.rect)
             }
         };
         let (center, low, high) = axes(bounds(&source)?);
-        let strip = self.mode.is_strip() && source.layer == Layer::Tile;
+        let banded =
+            (self.mode.is_strip() || self.mode == Mode::Deck) && source.layer == Layer::Tile;
         let leading = |slot: &Slot| self.mode.point(slot.rect.origin).x;
         let x = leading(&source);
-        let band = if !strip {
+        let band = if !banded {
             None
         } else if matches!(direction, Direction::Up | Direction::Down) {
             // Size caps can put the center of another band farther along
@@ -149,7 +169,7 @@ impl Plan {
         self.slots
             .iter()
             .filter(|slot| slot.tab != Some(Tab::Hidden))
-            .filter(|slot| !strip || slot.layer != Layer::Tile || Some(leading(slot)) == band)
+            .filter(|slot| !banded || slot.layer != Layer::Tile || Some(leading(slot)) == band)
             .filter(|slot| self.mode != Mode::Monocle || slot.clip.is_some())
             .filter_map(|slot| {
                 let (other, start, end) = axes(bounds(slot)?);

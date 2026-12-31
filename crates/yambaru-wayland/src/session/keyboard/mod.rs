@@ -176,6 +176,7 @@ pub enum Action {
     ToggleVertical,
     ToggleGrid,
     ToggleMonocle,
+    ToggleDeck,
     ToggleSplit,
     RotateSplit,
     CycleSplit,

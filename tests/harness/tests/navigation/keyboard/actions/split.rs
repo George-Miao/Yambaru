@@ -4,8 +4,8 @@ use super::expansion::steady;
 use super::grouping::{LEFT_BRACE, columns};
 use super::sizing::{R, rows};
 use super::{
-    A, BLUE, Client, Event, GREEN, Key, RED, SHIFT, SPACE, SUPER, Server, Surface, desktop, head,
-    keys, pair, pixel, resize, resize_pair, tap,
+    A, BLUE, Client, Event, GREEN, Key, RED, SHIFT, SPACE, SUPER, Server, Surface, desktop, focus,
+    head, keys, pair, pixel, resize, resize_pair, tap,
 };
 
 const TAB: u32 = 15;
@@ -131,21 +131,6 @@ fn rotation_and_ratio_survive_a_return_to_tabs() {
             keys(&mut first, &[]);
         },
     );
-}
-
-fn focus(server: &Server, from: &mut Client, to: &mut Client, arrow: u32, time: u32) {
-    server.input(Key(SUPER, true, time));
-    tap(server, arrow, time + 1);
-    from.expect(Event::KeyboardFocus(false));
-    to.expect(Event::KeyboardFocus(true));
-    to.expect(Event::EnterKey(SUPER));
-    server.input(Key(SUPER, false, time + 3));
-    keys(to, &[(SUPER, false, time + 3)]);
-    tap(server, A, time + 4);
-    pair(to, A, time + 4);
-    keys(from, &[(SUPER, true, time)]);
-    assert_eq!(from.client.keyboard_focus(), None);
-    assert_eq!(to.client.keyboard_focus(), Some(Surface::Toplevel));
 }
 
 #[test]

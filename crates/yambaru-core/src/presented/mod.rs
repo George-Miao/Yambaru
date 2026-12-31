@@ -839,6 +839,14 @@ impl Surface {
         Some(&self.outputs.get(&output)?.displayed.as_ref()?.0)
     }
 
+    /// Identity of the keyboard-capable role in the last accepted frame.
+    /// Unlike `displayed_role`, this is historical evidence only. A later
+    /// solve may already have withdrawn the placement before an unplug.
+    pub fn last_presented_owner(&self, output: OutputId) -> Option<Lifetime> {
+        let (frame, role) = self.outputs.get(&output)?.displayed.as_ref()?;
+        (*role == Role::Owner).then_some(frame.lifetime)
+    }
+
     /// Report a still-live placement's last presentation, not a planned
     /// transfer. Keep the old image as a preview until replacement, but
     /// never grant ownership without both a receipt and current authority.

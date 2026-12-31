@@ -4,7 +4,7 @@ Use the [delivery map](#delivery-map) to find a stage. Each checklist has expand
 
 See [AGENTS.md](../AGENTS.md) for ownership and review, and the README for the [target demo](../README.md#target-demo), [runtime contracts](../README.md#architecture) and [test fixtures](../README.md#test-pipeline).
 
-**Active: deck layout (S11.1), working ahead of gate C.** Keep master windows visible while cycling a separate tabbed stack. Preserve focus, the stack selection and each layout’s order across switches, member changes and output loss. Use existing actions and status surfaces, with no added compositor UI. Gate A still needs Framework pad and physical HDR evidence, B needs the native demo and C needs the deferred performance work.
+**Active: master controls for master-stack and deck (S05.3 and S11.1).** Expose adjustable master count and split width on the current workspace. These software extensions run ahead of gate C. The Framework pad and physical HDR checks, the native demo and deferred performance work remain open.
 
 ## Delivery map
 
@@ -709,6 +709,8 @@ Keep rendering on the session thread. The misses include software rendering and 
 **Acceptance · Gate D.** Enable each qualified feature for the device combinations that passed. Include a tested fallback for unavailable capabilities.
 
 </details>
+
+**S11.1** [Deck](../README.md#deck-layout) is opt-in. The headless desktop checked wrapped navigation and withheld frames behind the selected tab. The chosen tab kept the keyboard when another app arrived late, opened behind fullscreen or needed a resize before it could paint. Reconnecting an output restored keyboard delivery unless a client on the other display took over. The CPU fixture rejected a proposed switch before granting pointer or keyboard input. Under Vulkan, returning from master-stack waited for a successful flip, including after rejection or an unplug during the pending flip. A closing tab preserved the recovered keyboard owner. The installed Waybar guest changed the layout label and confirmed the corresponding panel reservation and terminal resize in both directions. Grouped outputs, tiled scratch space and terminal replacement remain open.
 
 ## Deferred scope
 

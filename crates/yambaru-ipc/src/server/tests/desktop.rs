@@ -257,6 +257,10 @@ fn strip_changes_keep_the_confirmed_tab_until_the_replacement_is_displayed() {
             (Layout::Vertical, Layout::Vertical, tab),
             (Layout::Grid, Layout::Vertical, tab),
             (Layout::Grid, Layout::Grid, None),
+            (Layout::Deck, Layout::Grid, None),
+            (Layout::Deck, Layout::Deck, tab),
+            (Layout::MasterStack, Layout::Deck, tab),
+            (Layout::MasterStack, Layout::MasterStack, None),
         ] {
             let output = &mut state.outputs[0];
             output.workspaces[0].layout = policy;
@@ -273,6 +277,35 @@ fn strip_changes_keep_the_confirmed_tab_until_the_replacement_is_displayed() {
 }
 
 #[test]
+fn only_the_displayed_deck_limits_tab_markers_to_one_stack() {
+    exercise(async |path, handle, stop| {
+        let request = Request::new(1, Command::Desktop);
+        let mut state = inventory(1);
+        let space = &mut state.outputs[0].workspaces[0];
+        space.layout = Layout::Deck;
+        for position in 1..=2 {
+            let mut tile = space.placements[0].clone();
+            tile.window.slot += position;
+            tile.always_on_top = false;
+            tile.focused = false;
+            tile.tab = Some(Tab { position, count: 2 });
+            space.placements.push(tile);
+        }
+        for displayed in [Layout::Scroll, Layout::Vertical] {
+            state.outputs[0].displayed.as_mut().unwrap().layout = displayed;
+            handle.publish_desktop(state.clone());
+            let mut client = Client::send(path, request).await.unwrap();
+            assert_eq!(*read(&mut client).await.state, state);
+        }
+        state.outputs[0].workspaces[0].layout = Layout::Scroll;
+        state.outputs[0].displayed.as_mut().unwrap().layout = Layout::Deck;
+        handle.publish_desktop(state);
+        rejected(path, request, Failure::Exhausted).await;
+        stop.send(()).unwrap();
+    });
+}
+
+#[test]
 fn invalid_or_hidden_tabs_revoke_the_desktop() {
     exercise(async |path, handle, stop| {
         let request = Request::new(1, Command::Desktop);
@@ -282,6 +315,7 @@ fn invalid_or_hidden_tabs_revoke_the_desktop() {
             (Layout::Monocle, Layout::Scroll),
             (Layout::Split, Layout::Scroll),
             (Layout::Grid, Layout::Vertical),
+            (Layout::MasterStack, Layout::Deck),
         ] {
             handle.publish_desktop(inventory(1));
             let mut state = inventory(1);

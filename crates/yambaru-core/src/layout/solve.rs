@@ -6,7 +6,8 @@ use std::ops::Range;
 use super::resize::{Divider, Edit};
 use super::split::Cut;
 use super::{
-    Center, Expansion, Insets, Layer, Layout, Limits, Mode, Plan, Preset, Ratio, Slot, Tab, Width,
+    Center, Expansion, Insets, Layer, Layout, Limits, Mapping, Mode, Order, Plan, Preset, Ratio,
+    Slot, Tab, Width,
 };
 use crate::WindowId;
 use crate::geometry::{Point, Rect, Size};
@@ -201,11 +202,12 @@ impl Grid {
     fn master(
         &mut self,
         layout: &Layout,
+        order: &Order,
         width: u32,
         tiled: impl Fn(WindowId) -> Option<Limits>,
         edit: Edit,
     ) -> Option<Divider> {
-        let rows = self.extend(&layout.master.windows, tiled);
+        let rows = self.extend(&order.windows, tiled);
         if rows.is_empty() {
             return None;
         }
@@ -220,9 +222,11 @@ impl Grid {
             return None;
         }
         let (left, right) = self.rows.split_at(split);
+        let deck = layout.mode == Mode::Deck;
         let ratio = match edit {
             Edit::Split(ratio) => ratio,
-            _ => layout.ratio,
+            _ if deck => layout.deck.ratio.unwrap_or(layout.ratio),
+            _ => layout.master_ratio.unwrap_or(layout.ratio),
         };
         let Partition {
             before: a,
@@ -235,19 +239,29 @@ impl Grid {
             widths(left),
             widths(right),
             ratio,
-            width < 2 && right.iter().any(|r| Some(r.id) == layout.master.focus),
+            width < 2 && right.iter().any(|r| Some(r.id) == order.focus),
         );
+        // When the divider itself can't fit, propose both lanes at their
+        // full one-unit extent. Pick a mapped side after fitting the stack.
+        let collapsed = deck && space == 1;
         self.bands.push(Band {
             rows: 0..split,
             x: 0,
-            width: a,
+            width: if collapsed { 1 } else { a },
             tab: None,
         });
         self.bands.push(Band {
             rows: split..rows.end,
-            x: i64::from(a + gap),
-            width: space - a,
-            tab: None,
+            x: if collapsed { 0 } else { i64::from(a + gap) },
+            width: if collapsed { 1 } else { space - a },
+            tab: deck.then(|| {
+                let deck = &layout.deck;
+                deck.selected
+                    .filter(|&id| deck.substitute.is_none() || right.iter().any(|row| row.id == id))
+                    .or(deck.substitute)
+                    .or(order.focus)
+                    .unwrap_or(right[0].id)
+            }),
         });
         (space >= 2).then_some(Divider { left: a, space })
     }
@@ -446,6 +460,7 @@ fn width_range(limits: impl Iterator<Item = Limits>) -> (u32, u32) {
 /// must never affect the next frame, even if its pan was clamped.
 pub(crate) struct Projection {
     pub(crate) plan: Plan,
+    deck: Option<WindowId>,
     anchor: Option<(WindowId, i64)>,
     offset: i64,
     pub(super) view: Option<Rect>,
@@ -462,7 +477,7 @@ impl Layout {
             output,
             None,
             |_, p| p.visible.then_some(p.limits),
-            |id| self.tiles[&id].mapped,
+            |id| self.mapping(id),
         )
     }
 
@@ -470,6 +485,23 @@ impl Layout {
     /// Use `Scale::pixels` on the resulting rectangles and clips per output.
     pub fn solve(&mut self, output: Rect) -> Result<Plan, CoordinateOverflow> {
         let projection = self.current_projection(output)?;
+        let opening = self.deck.opening.take();
+        // Pin the mapped fallback too. An earlier provisional slot must
+        // not take the stack when its first buffer eventually arrives.
+        if let Some(selected) = projection.deck {
+            if opening == Some(selected) {
+                self.select_deck(selected);
+            } else if self
+                .deck
+                .selected
+                .is_some_and(|id| id != selected && self.deck_master(id))
+            {
+                self.deck.substitute = Some(selected);
+            } else {
+                self.deck.selected = Some(selected);
+                self.deck.substitute = None;
+            }
+        }
         if let Some(anchor) = projection.anchor {
             self.strip.anchor = Some(anchor);
             self.strip.offset = projection.offset;
@@ -488,9 +520,9 @@ impl Layout {
         output: Rect,
         pan: Option<i32>,
         limits: impl Fn(WindowId, &super::Placement) -> Option<Limits>,
-        mapped: impl FnMut(WindowId) -> bool,
+        mapping: impl FnMut(WindowId) -> Mapping,
     ) -> Result<Projection, CoordinateOverflow> {
-        self.project_edit(output, pan, limits, mapped, Edit::Current)
+        self.project_edit(output, pan, limits, mapping, Edit::Current)
     }
 
     pub(super) fn project_edit(
@@ -498,7 +530,7 @@ impl Layout {
         output: Rect,
         pan: Option<i32>,
         limits: impl Fn(WindowId, &super::Placement) -> Option<Limits>,
-        mut mapped: impl FnMut(WindowId) -> bool,
+        mut mapping: impl FnMut(WindowId) -> Mapping,
         edit: Edit,
     ) -> Result<Projection, CoordinateOverflow> {
         let work = self.reserved.apply(output)?;
@@ -508,6 +540,7 @@ impl Layout {
                 work,
                 slots: Vec::new(),
             },
+            deck: None,
             anchor: None,
             offset: 0,
             view: None,
@@ -558,9 +591,14 @@ impl Layout {
                 grid.strip(self, width, Some(view.size.height()), tiled, edit)?;
                 self.strip.focus
             }
-            Mode::Master => {
-                projection.divider = grid.master(self, width, tiled, edit);
-                self.master.focus
+            Mode::Master | Mode::Deck => {
+                let order = if self.mode == Mode::Deck {
+                    &self.deck.order
+                } else {
+                    &self.master
+                };
+                projection.divider = grid.master(self, order, width, tiled, edit);
+                order.focus
             }
             Mode::Grid => {
                 grid.balanced(self, view, tiled);
@@ -578,7 +616,7 @@ impl Layout {
                     .windows
                     .iter()
                     .filter_map(|&id| Some((id, tiled(id)?)));
-                plan.stack(members, self.monocle.focus, view, view, &mut mapped);
+                plan.stack(members, self.monocle.focus, None, view, view, &mut mapping);
                 self.monocle.focus
             }
         };
@@ -600,9 +638,48 @@ impl Layout {
                     size: Size::new(band.width, view.size.height()).unwrap(),
                 };
                 let members = rows.iter().map(|r| (r.id, r.limits));
-                plan.stack(members, Some(selected), column, view, &mut mapped);
+                let active = plan.stack(
+                    members,
+                    Some(selected),
+                    self.deck.opening,
+                    column,
+                    view,
+                    &mut mapping,
+                );
+                if self.mode == Mode::Deck {
+                    projection.deck = active;
+                }
+            } else if self.mode == Mode::Deck && rows.len() > view.size.height() as usize {
+                let column = Rect {
+                    origin: point(x, i64::from(view.origin.y))?,
+                    size: Size::new(band.width, view.size.height()).unwrap(),
+                };
+                plan.crushed_masters(rows, column, focus, &mut mapping)?;
             } else {
                 plan.split(rows, x, band.width, view, self.gaps.inner, focus)?;
+            }
+        }
+        if width == 1
+            && let Some(active) = projection.deck
+        {
+            // Neither a proposal nor an unpaintable master can reserve the
+            // only pixel. Keep proposals clipped in for initial configures.
+            let stack = self.deck.opening == Some(active)
+                || focus == Some(active)
+                || !plan.slots.iter().any(|slot| {
+                    slot.tab.is_none()
+                        && slot
+                            .clip
+                            .is_some_and(|clip| mapping(slot.window).fits(slot.rect, clip))
+                });
+            for slot in &mut plan.slots {
+                if slot.tab.is_none() == stack
+                    && slot
+                        .clip
+                        .is_some_and(|clip| mapping(slot.window).fits(slot.rect, clip))
+                {
+                    slot.clip = None;
+                }
             }
         }
         let mut raised = None;
@@ -676,7 +753,7 @@ impl Layout {
                         .count()
                         == 1
                 }
-                Mode::Master | Mode::Grid | Mode::Split => {
+                Mode::Master | Mode::Deck | Mode::Grid | Mode::Split => {
                     self.tiles
                         .keys()
                         .filter(|&&id| tiled(id).is_some())
@@ -848,11 +925,12 @@ impl Plan {
         &mut self,
         members: impl Iterator<Item = (WindowId, Limits)>,
         preferred: Option<WindowId>,
+        opening: Option<WindowId>,
         bounds: Rect,
         view: Rect,
-        mut mapped: impl FnMut(WindowId) -> bool,
-    ) {
-        let tabs = self.mode.is_strip();
+        mut mapping: impl FnMut(WindowId) -> Mapping,
+    ) -> Option<WindowId> {
+        let tabs = self.mode != Mode::Monocle;
         let mut selected = None;
         let mut count = 0;
         for (window, limits) in members {
@@ -861,11 +939,19 @@ impl Plan {
                 size: limits.constrain(bounds.size.width(), bounds.size.height()),
             };
             let mut clip = rect.intersection(view);
-            let live = mapped(window);
+            let client = mapping(window);
+            // Bars alone cannot occupy the stack or take an arrow-key stop.
+            // Keep the proposed cell so the client can receive a usable size.
+            let live = client.live()
+                && (self.mode != Mode::Deck || clip.is_none_or(|crop| client.fits(rect, crop)));
             if live {
                 count += 1;
-                if selected.is_none() || Some(window) == preferred {
-                    if let Some((previous, _)) = selected.replace((self.slots.len(), count)) {
+                // A paintable first map outranks the saved tab, which in
+                // turn outranks the first available fallback.
+                let rank = (Some(window) == opening, Some(window) == preferred);
+                if selected.is_none_or(|(_, _, best)| rank > best) {
+                    if let Some((previous, ..)) = selected.replace((self.slots.len(), count, rank))
+                    {
                         self.slots[previous].clip = None;
                     }
                 } else {
@@ -880,9 +966,67 @@ impl Plan {
                 clip: clip.map(|area| self.mode.rect(area)),
             });
         }
-        if tabs && let Some((index, position)) = selected {
+        let (index, position, _) = selected?;
+        if tabs {
             self.slots[index].tab = Some(Tab::Active { position, count });
         }
+        Some(self.slots[index].window)
+    }
+
+    // Fewer vertical units than masters. Propose one-unit cells to all
+    // clients, but allocate them only to rows that can actually paint.
+    fn crushed_masters(
+        &mut self,
+        rows: &[Row],
+        column: Rect,
+        focus: Option<WindowId>,
+        mut mapping: impl FnMut(WindowId) -> Mapping,
+    ) -> Result<(), CoordinateOverflow> {
+        let width = column.size.width();
+        let mut left = column.size.height();
+        let start = self.slots.len();
+        let mut reserve = false;
+        for row in rows {
+            let rect = Rect {
+                origin: column.origin,
+                size: row.limits.constrain(width, 1),
+            };
+            let clip = Rect {
+                origin: column.origin,
+                size: Size::new(width.min(rect.size.width()), 1).unwrap(),
+            };
+            let paints = mapping(row.id).fits(rect, clip);
+            reserve |= paints && Some(row.id) == focus;
+            self.slots.push(Slot {
+                window: row.id,
+                layer: Layer::Tile,
+                tab: None,
+                rect,
+                // A nonpainting row needs only a configure at its proposed
+                // origin. The second pass gives real rows disjoint clips.
+                clip: (!paints).then_some(clip),
+            });
+        }
+        let mut y = i64::from(column.origin.y);
+        for slot in &mut self.slots[start..] {
+            if slot.clip.is_some() {
+                continue;
+            }
+            if Some(slot.window) == focus {
+                reserve = false;
+            }
+            if left <= u32::from(reserve) {
+                continue;
+            }
+            slot.rect.origin = point(i64::from(column.origin.x), y)?;
+            slot.clip = Some(Rect {
+                origin: slot.rect.origin,
+                size: Size::new(width.min(slot.rect.size.width()), 1).unwrap(),
+            });
+            left -= 1;
+            y += 1;
+        }
+        Ok(())
     }
 
     fn split(

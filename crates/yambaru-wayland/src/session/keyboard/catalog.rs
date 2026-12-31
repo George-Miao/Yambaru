@@ -496,6 +496,7 @@ impl Action {
             Self::ToggleVertical => "Toggle vertical strip",
             Self::ToggleGrid => "Toggle grid",
             Self::ToggleMonocle => "Toggle monocle",
+            Self::ToggleDeck => "Toggle deck",
             Self::ToggleSplit => "Toggle recursive splits",
             Self::RotateSplit => "Rotate split",
             Self::CycleSplit => "Cycle split ratio",

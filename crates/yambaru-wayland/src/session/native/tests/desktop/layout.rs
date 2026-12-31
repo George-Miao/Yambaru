@@ -78,6 +78,52 @@ fn a_virtual_desktop_keeps_the_visible_tile_until_the_next_workspace_frame() {
 }
 
 #[test]
+fn deck_needs_a_replacement_flip_before_the_hidden_tab_can_receive_input() {
+    let mut f = two_tiles();
+    f.session.input(TestInput::Motion(94., 62., 1));
+    let master = f
+        .session
+        .state
+        .workspace_target_at((24., 32.).into())
+        .unwrap();
+    let first = f.session.state.focused_target().unwrap();
+    let _last = attach(&mut f.session, &buffer(220));
+    let mut frame = 0;
+    show(&mut f, &mut frame);
+    let last = f.session.state.focused_target().unwrap();
+    assert_ne!(last, first);
+    act(&mut f, &mut frame, Action::ToggleDeck);
+    tile(&f, 24, 32, 73, master);
+    tile(&f, 72, 32, 220, last);
+    assert_eq!(f.session.displayed_tab(last), Some((2, 2)));
+    let owner = f.session.state.keyboard.current_focus().unwrap();
+
+    f.session.state.shortcut(Action::FocusDown, None);
+    f.session.state.update_workspaces().unwrap();
+    f.submit(1, 3);
+    assert!(f.session.state.discard_scanout(1, 3));
+    f.submit(1, 4);
+    assert_eq!(
+        f.session.state.keyboard.current_focus().as_ref(),
+        Some(&owner)
+    );
+    assert_eq!(f.session.displayed_role(first), None);
+    assert_ne!(
+        f.session.state.workspace_target_at((72., 32.).into()),
+        Some(first)
+    );
+    assert!(f.session.state.flipped(1, 4, ms(40)));
+    assert_eq!(
+        f.session.workspace_keyboard(),
+        Some((first.output, Some(first)))
+    );
+    assert_eq!(f.session.displayed_tab(first), Some((1, 2)));
+    assert_eq!(f.session.displayed_role(last), None);
+    tile(&f, 24, 32, 73, master);
+    tile(&f, 72, 32, 185, first);
+}
+
+#[test]
 fn fullscreen_requires_a_live_receipt_not_a_simulation_or_submission() {
     let mut f = desktop();
     let mut frame = 0;

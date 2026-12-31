@@ -75,6 +75,7 @@ pub enum Layout {
     Grid,
     Monocle,
     Split,
+    Deck,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -162,9 +163,13 @@ impl State {
                 return false;
             }
             let active = output.displayed.map(|view| view.workspace);
-            let strip = output
-                .displayed
-                .is_some_and(|view| matches!(view.layout, Layout::Scroll | Layout::Vertical));
+            // Strips may have several tabbed columns. A deck has only one
+            // stack, even while a new layout is waiting for its first flip.
+            let mut tabs = match output.displayed.map(|view| view.layout) {
+                Some(Layout::Scroll | Layout::Vertical) => MAX_PLACEMENTS,
+                Some(Layout::Deck) => 1,
+                _ => 0,
+            };
             if active.is_some() && self.keyboard == Some(output.key) {
                 keyboard = self.keyboard;
             }
@@ -182,14 +187,18 @@ impl State {
                 found |= current;
                 let visible = current && output.displayed.is_some_and(|view| !view.overview);
                 for placement in &workspace.placements {
+                    if let Some(tab) = placement.tab {
+                        if !placement.displayed
+                            || tabs == 0
+                            || !(2..=MAX_PLACEMENTS as u32).contains(&tab.count)
+                            || !(1..=tab.count).contains(&tab.position)
+                        {
+                            return false;
+                        }
+                        tabs -= 1;
+                    }
                     if !labels.take(&placement.tags)
                         || placement.displayed && !visible
-                        || placement.tab.is_some_and(|tab| {
-                            !placement.displayed
-                                || !strip
-                                || !(2..=MAX_PLACEMENTS as u32).contains(&tab.count)
-                                || !(1..=tab.count).contains(&tab.position)
-                        })
                         || placement.controller && !placement.displayed
                         || placement.focused
                             && (!placement.controller

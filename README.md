@@ -96,6 +96,8 @@ exact command and tty, then `kill -TERM PID` with its numeric process ID.
   highlighted half previews the direction. Drag with **Super + secondary**
   to resize a divider. Press **Super + B** or **Super + Space** to return
   to the previous layout. Switching back restores the surviving splits.
+- [Deck](#deck-layout) keeps a master tile visible beside a tabbed stack.
+  Add a `toggle-deck` shortcut to use it.
 - **Super + G** (`toggle-grid`) arranges the current workspace in a grid.
   Windows fill each column from top to bottom. Portrait displays favor
   taller columns. Drop on the top or bottom half of a tile to place a
@@ -157,6 +159,31 @@ exact command and tty, then `kill -TERM PID` with its numeric process ID.
 - **Super + P** opens the [SDR screenshot picker](#desktop-screenshots).
   **Super + Shift + P** saves the active output immediately.
   **Super + Ctrl + P** saves just the focused window.
+
+### Deck layout
+
+Deck keeps a master tile on the left and shows one of the remaining
+tiles on the right. There is no default shortcut. To use **Super + Ctrl + D**,
+add this to the desktop profile:
+
+```toml
+[[keyboard.extra_bindings]]
+code = 32
+modifiers = ["super", "ctrl"]
+action = "toggle-deck"
+```
+
+Use **Super + Left / Right** to change sides. With the stack focused,
+**Super + Up / Down** cycles through its mapped windows and wraps. Visiting
+the master leaves the selected tab in place. Drag the divider with
+**Super + secondary** to resize it. Deck and master-stack keep separate
+window orders and divider sizes. Use the same binding or **Super + Space**
+to return to your previous layout.
+
+`yam desktop` reports `deck` after the workspace is shown. A stack with
+at least two mapped members reports its active position in the existing
+`tab` field. Hidden tabs receive neither input nor frame callbacks on
+that workspace. No new indicator is drawn.
 
 ### Shortcut help
 
@@ -345,7 +372,7 @@ With [Home Manager](#optional-wayland-login), set
 of the same entries. Only the desktop accepts `extra_bindings`, even an
 empty list. The move actions, `stack-left`, `unstack`, `toggle-tabs`, `cycle-width`,
 `toggle-fit`, `cycle-height`, `reset-height`, `toggle-vertical`, `toggle-grid`,
-`toggle-split`, `rotate-split`, `cycle-split`, `toggle-monocle`,
+`toggle-deck`, `toggle-split`, `rotate-split`, `cycle-split`, `toggle-monocle`,
 `toggle-floating`, `toggle-always-on-top`, `toggle-sticky`, `toggle-maximized`, `toggle-fullscreen`,
 `toggle-simulated-fullscreen`, `minimize`, `restore-minimized`, `stash`,
 `toggle-scratchpad` and `cycle-scratchpad` are also desktop-only.

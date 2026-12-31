@@ -293,6 +293,7 @@ fn layout(mode: Mode) -> Layout {
         Mode::Grid => Layout::Grid,
         Mode::Monocle => Layout::Monocle,
         Mode::Split => Layout::Split,
+        Mode::Deck => Layout::Deck,
     }
 }
 

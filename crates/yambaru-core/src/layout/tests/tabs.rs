@@ -62,7 +62,7 @@ fn an_unmapped_preference_gets_a_proposal_without_hiding_live_tabs() {
     let mut state = group();
     let output = rect(0, 0, 800, 600);
     assert!(state.edit_column(B, ColumnEdit::ToggleTabs, |_| true));
-    state.set_client(B, Limits::default(), false);
+    state.set_client(B, Limits::default(), None);
     let proposals = state.solve(output).unwrap();
     assert_eq!(slot(&proposals, A).tab_position(), Some((1, 2)));
     assert_eq!(slot(&proposals, B).clip, Some(rect(0, 0, 400, 600)));
@@ -78,7 +78,7 @@ fn an_unmapped_preference_gets_a_proposal_without_hiding_live_tabs() {
     assert!(state.resize(grip, moved));
     assert_eq!(slot(&state.solve(output).unwrap(), A), preview);
 
-    state.set_client(B, Limits::default(), true);
+    state.set_client(B, Limits::default(), Some(preview.rect));
     state.focus(C);
     let all = state.solve(output).unwrap();
     assert_eq!(slot(&all, C).tab_position(), Some((3, 3)));

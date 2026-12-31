@@ -11,7 +11,7 @@ use smithay::wayland::shell::xdg::{ToplevelSurface, XdgToplevelSurfaceData};
 use yambaru_core::control::{Lifetime, Target, Transfer};
 use yambaru_core::layout::{Direction, Mode};
 use yambaru_core::scene::Neighbor;
-use yambaru_core::{Placement, WindowId};
+use yambaru_core::{OutputId, Placement, WindowId};
 
 use super::super::shell::{key, top};
 use super::{Focus, State, Workspaces};
@@ -187,13 +187,14 @@ impl State {
         self.dirty |= std::mem::take(&mut client.urgent);
         // A close can give the keyboard to a still-visible survivor before
         // the next flip. A minimize can do so on that flip. Both take
-        // precedence over the tree's structural successor for insertion.
+        // precedence over a structural successor when remembering the
+        // keyboard owner. In a deck this leaves the displayed tab alone.
         let owner = lab.scene.control().owner(id).unwrap();
         let workspace = owner.placement.workspace;
         if lab
             .scene
             .layout(workspace)
-            .is_some_and(|l| l.mode() == Mode::Split)
+            .is_some_and(|l| matches!(l.mode(), Mode::Deck | Mode::Split))
         {
             lab.scene.layout_mut(workspace).unwrap().resume(id);
         }
@@ -294,6 +295,45 @@ impl State {
             lab.pending_focus = Some(Focus::Target(lifetime));
         }
         self.dirty = true;
+    }
+
+    pub(super) fn returning_window(&self, output: OutputId) -> Option<Window> {
+        let lab = self.workspaces.as_ref()?;
+        let (previous, revision) = lab.displaced?;
+        let placement = previous.target().placement;
+        let desktop = lab.scene.desktop();
+        if revision != lab.focus_revision
+            || lab.keyboard_output.is_some()
+            || self.focused().is_some()
+            || !matches!(lab.pending_focus, None | Some(Focus::Survivor(_)))
+            || desktop.active(output) != Some(placement.workspace)
+            || !previous.still_joined(desktop)
+        {
+            return None;
+        }
+        if let Some(target) = lab.scene.control().owner(placement.window) {
+            if target.output != output || target.placement != placement {
+                return None;
+            }
+            self.presented_window(target, None)
+        } else {
+            // A layout change can hide the outgoing owner while its
+            // replacement is still queued. Resume the saved visible tab.
+            self.deck_replacement(output)
+        }
+    }
+
+    pub(super) fn deck_replacement(&self, output: OutputId) -> Option<Window> {
+        let lab = self.workspaces.as_ref()?;
+        let (workspace, Mode::Deck, false) = lab.view(output)? else {
+            return None;
+        };
+        let window = lab.scene.layout(workspace)?.deck_focus()?;
+        let target = lab.scene.control().owner(window)?;
+        if target.output != output || target.placement.workspace != workspace {
+            return None;
+        }
+        self.presented_window(target, None)
     }
 
     pub(super) fn presented_window(
@@ -491,14 +531,19 @@ impl State {
             return;
         }
         let lab = self.workspaces.as_mut().unwrap();
-        // A first buffer behind an expanded window has no slot to present.
-        // Do not strand the incumbent's exit shortcut or let a late map
-        // steal focus on restore. A visible copy can still earn its receipt.
+        // A covered first buffer or a deck slot showing only letterboxing
+        // has no input target. Keep the incumbent's shortcuts usable and
+        // don't let a later resize replay the abandoned focus request.
         if let Some(Focus::Window(mapped)) = &lab.pending_focus
             && let Some(window) = lab.family(mapped)
             && lab.scene.control().owner(window).is_none()
             && let Some(workspace) = lab.scene.desktop().home(window)
-            && lab.scene.covered(Placement { window, workspace })
+            && (lab.scene.covered(Placement { window, workspace })
+                || lab
+                    .scene
+                    .layout(workspace)
+                    .is_some_and(|layout| layout.mode() == Mode::Deck)
+                    && lab.scene.control().feedback(window).is_some())
         {
             lab.pending_focus = None;
         }

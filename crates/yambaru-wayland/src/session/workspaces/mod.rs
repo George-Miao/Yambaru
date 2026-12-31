@@ -135,6 +135,9 @@ pub(super) struct Workspaces {
     withheld: BTreeMap<OutputId, Withheld>,
     methods: Vec<paint::ShownMethod>,
     pending_focus: Option<Focus>,
+    // An empty survivor must not block ordinary input or consume a
+    // returning workspace's chance to restore its untouched owner.
+    displaced: Option<(Lifetime, u64)>,
     focus_revision: u64,
     keyboard_output: Option<OutputId>,
     cap: Option<Instant>,
@@ -234,6 +237,7 @@ impl Workspaces {
             withheld: BTreeMap::new(),
             methods: Vec::new(),
             pending_focus: None,
+            displaced: None,
             focus_revision: 0,
             keyboard_output: None,
             cap: None,
@@ -288,6 +292,13 @@ impl Workspaces {
 
     pub(super) fn disconnect(&mut self, head: usize) {
         let (id, _) = self.heads.remove(&head).expect("registered head");
+        if let Some(Focus::Survivor(Some(window))) = self.pending_focus
+            && let Some(member) = self.members.get(&window)
+            && let Some(surface) = self.clients[member].surface()
+            && let Some(owner) = surface.last_presented_owner(id)
+        {
+            self.displaced = Some((owner, self.focus_revision));
+        }
         if let Some(fps) = &mut self.fps {
             fps.remove(&head);
         }
@@ -807,6 +818,7 @@ impl State {
         lab.focus_revision += 1;
         lab.reveal = None;
         lab.follow = None;
+        lab.displaced = None;
         lab.pending_focus = window.filter(|_| defer).cloned().map(Focus::Window);
         if !defer {
             lab.keyboard_output = output;
@@ -906,6 +918,10 @@ impl State {
             }
             return;
         }
+        if let Some(window) = self.returning_window(output) {
+            self.focus(Some(&window));
+            return;
+        }
         match &lab.pending_focus {
             Some(Focus::Window(window)) => {
                 let window = self.modal_for(window).unwrap_or(window);
@@ -985,7 +1001,14 @@ impl State {
                 {
                     return;
                 }
-                self.restore_workspace_focus(Some(output));
+                // Returning to a deck may have covered the old owner. A
+                // master raised more recently in another layout isn't the
+                // replacement if the deck's own focus survived this flip.
+                if let Some(next) = self.deck_replacement(output) {
+                    self.focus(Some(&next));
+                } else {
+                    self.restore_workspace_focus(Some(output));
+                }
             }
         }
     }

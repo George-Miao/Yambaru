@@ -24,6 +24,12 @@ use super::{Focus, PlacementEffect, Policy, State, Workspaces, rect};
 
 const LAYOUT_WAIT: Duration = Duration::from_millis(70);
 
+// In these layouts choosing a newly registered tile can cover the
+// incumbent. Wait for permission to focus its first mapped buffer.
+fn selects_on_map(mode: Mode) -> bool {
+    matches!(mode, Mode::Deck | Mode::Monocle)
+}
+
 // A dialog and a toplevel have the same wire identity. Only an independent
 // window owns a desktop membership or a per-output presentation history.
 enum Role {
@@ -422,18 +428,24 @@ impl Workspaces {
     // Only an authorized first buffer may replace the tiled incumbent.
     // A provisional configure or stale launch must not cover the keyboard.
     pub(in crate::session) fn reveal_map(&mut self, window: &Window) {
-        if let Role::Member(id, _) = self.clients[&key(window)].role
-            && let Some(workspace) = self.scene.desktop().home(id)
-            && self.scene.desktop().is_visible(Placement {
-                window: id,
-                workspace,
-            })
+        let Role::Member(id, _) = self.clients[&key(window)].role else {
+            return;
+        };
+        let Some(workspace) = self.scene.desktop().home(id) else {
+            return;
+        };
+        let placement = Placement {
+            window: id,
+            workspace,
+        };
+        if self.scene.desktop().is_visible(placement)
+            && !self.scene.covered(placement)
             && self
                 .scene
                 .layout(workspace)
-                .is_some_and(|l| l.mode() == Mode::Monocle)
+                .is_some_and(|l| selects_on_map(l.mode()))
         {
-            self.scene.layout_mut(workspace).unwrap().reveal(id, 0);
+            self.scene.layout_mut(workspace).unwrap().reveal_on_map(id);
         }
     }
 
@@ -580,7 +592,7 @@ impl Workspaces {
                         && self
                             .scene
                             .layout(workspace)
-                            .is_none_or(|l| l.mode() != Mode::Monocle)
+                            .is_none_or(|l| !selects_on_map(l.mode()))
                     {
                         self.scene
                             .focus(Placement { window, workspace })

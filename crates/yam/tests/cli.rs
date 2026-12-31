@@ -176,6 +176,35 @@ fn desktop_reports_only_the_active_tabs_position_in_membership_order() {
                     placements: vec![placement(7, true, None), placement(8, true, None)],
                 }],
             },
+            desktop::Output {
+                key: key(9),
+                connector: "DP-3".into(),
+                displayed: Some(View {
+                    workspace: key(10),
+                    layout: Layout::Deck,
+                    overview: false,
+                }),
+                workspaces: vec![Workspace {
+                    key: key(10),
+                    layout: Layout::Deck,
+                    subscriptions: Vec::new(),
+                    placements: vec![
+                        placement(11, true, None),
+                        placement(12, false, None),
+                        Placement {
+                            focused: false,
+                            ..placement(
+                                13,
+                                true,
+                                Some(Tab {
+                                    position: 2,
+                                    count: 2,
+                                }),
+                            )
+                        },
+                    ],
+                }],
+            },
         ],
     };
     let (stop, server) = start(&socket, None, Some(state));
@@ -209,6 +238,17 @@ fn desktop_reports_only_the_active_tabs_position_in_membership_order() {
         assert_eq!(members[index]["displayed"], true);
         assert!(members[index].get("tab").is_none());
     }
+
+    let output = &reply["state"]["outputs"][2];
+    assert_eq!(output["displayed"]["layout"], "deck");
+    assert_eq!(output["workspaces"][0]["layout"], "deck");
+    let members = &output["workspaces"][0]["placements"];
+    assert!(members[0].get("tab").is_none());
+    assert!(members[1].get("tab").is_none());
+    assert_eq!(
+        members[2]["tab"],
+        serde_json::json!({"position": 2, "count": 2})
+    );
 }
 
 #[test]

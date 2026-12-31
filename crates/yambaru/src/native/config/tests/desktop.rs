@@ -174,6 +174,12 @@ fn extra_bindings_extend_only_the_selected_desktop_shortcuts() {
         cooldown_ms = 125
 
         [[keyboard.extra_bindings]]
+        code = 32
+        modifiers = ["super", "ctrl"]
+        action = "toggle-deck"
+        cooldown_ms = 150
+
+        [[keyboard.extra_bindings]]
         code = 48
         action = "toggle-split"
         cooldown_ms = 150
@@ -272,6 +278,7 @@ fn extra_bindings_extend_only_the_selected_desktop_shortcuts() {
         press(Key::Code(47), ctrl, Action::ToggleVertical, 100),
         press(Key::Code(34), ctrl, Action::ToggleGrid, 100),
         press(Key::Code(50), ctrl, Action::ToggleMonocle, 125),
+        press(Key::Code(32), ctrl, Action::ToggleDeck, 150),
         press(Key::Code(48), plain, Action::ToggleSplit, 150),
         press(
             symbol("b"),
@@ -656,6 +663,7 @@ fn native_rejects_desktop_commands_but_keeps_layout_switching() {
         "'toggle-vertical'",
         "'toggle-grid'",
         "'toggle-monocle'",
+        "'toggle-deck'",
         "'toggle-split'",
         "'rotate-split'",
         "'cycle-split'",
@@ -761,6 +769,7 @@ fn desktop_press_actions_reject_release_and_repeat() {
         "toggle-vertical",
         "toggle-grid",
         "toggle-monocle",
+        "toggle-deck",
         "toggle-split",
         "rotate-split",
         "cycle-split",

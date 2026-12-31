@@ -35,6 +35,10 @@ fn entry_aliases_and_nested_modes_keep_binding_order_and_literal_arguments() {
         label = "Grid layout"
 
         [[keyboard.modes.Arrange_1-X]]
+        symbol = "d"
+        action = "toggle-deck"
+
+        [[keyboard.modes.Arrange_1-X]]
         symbol = "m"
         action = "enter-mode"
         name = "More"
@@ -53,7 +57,8 @@ fn entry_aliases_and_nested_modes_keep_binding_order_and_literal_arguments() {
     assert_eq!(rows[0].key, Key::Code(34));
     assert_eq!(rows[0].action, Action::ToggleGrid);
     assert_eq!(rows[0].label.as_deref(), Some("Grid layout"));
-    assert_eq!(rows[1].action, Action::EnterMode("More".into()));
+    assert_eq!(rows[1].action, Action::ToggleDeck);
+    assert_eq!(rows[2].action, Action::EnterMode("More".into()));
     let Action::Spawn(argv) = &profile.modes["More"][0].action else {
         panic!("expected a literal spawn binding");
     };

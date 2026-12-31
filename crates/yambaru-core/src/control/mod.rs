@@ -21,7 +21,7 @@ pub struct ColorKey(pub u64);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Content {
-    /// Layout for an initial configure. No buffer, input or output membership.
+    /// Request an initial or usable buffer. No input or output membership.
     Provisional,
     /// Committed content whose fitted projection intersects the clip.
     Mapped,
@@ -162,10 +162,15 @@ impl Lifetime {
         self.target.placement == other.target.placement && self.joined == other.joined
     }
 
+    /// A hidden placement can still be the same member after output
+    /// replacement. Membership by itself never authorizes interaction.
+    pub fn still_joined(self, desktop: &Desktop) -> bool {
+        desktop.joined(self.target.placement) == Some(self.joined)
+    }
+
     pub(crate) fn member(self, desktop: &Desktop) -> bool {
         let Target { placement, output } = self.target;
-        desktop.output(placement.workspace) == Some(output)
-            && desktop.joined(placement) == Some(self.joined)
+        desktop.output(placement.workspace) == Some(output) && self.still_joined(desktop)
     }
 
     pub(crate) fn current(self, desktop: &Desktop) -> bool {
@@ -368,8 +373,8 @@ impl Control {
         self.windows.get(&window)?.owner
     }
 
-    /// Only a mapped owner drives feedback, except for the initial configure
-    /// when there is no mapped view. A proposal grants no interaction rights.
+    /// Only a mapped owner drives feedback. Without a mapped view a size
+    /// proposal can request a usable buffer, but grants no interaction rights.
     pub fn feedback(&self, window: WindowId) -> Option<Feedback> {
         let state = self.windows.get(&window)?;
         match state.owner {

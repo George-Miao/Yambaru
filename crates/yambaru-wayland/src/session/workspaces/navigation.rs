@@ -996,6 +996,7 @@ impl State {
                 }
             }
             Shortcut::ToggleLayout
+            | Shortcut::ToggleDeck
             | Shortcut::ToggleGrid
             | Shortcut::ToggleSplit
             | Shortcut::ToggleMonocle
@@ -1007,6 +1008,7 @@ impl State {
                     let layout = lab.scene.layout_mut(workspace).expect("active workspace");
                     let previous = layout.mode();
                     layout.toggle_mode(match action {
+                        Shortcut::ToggleDeck => Mode::Deck,
                         Shortcut::ToggleGrid => Mode::Grid,
                         Shortcut::ToggleSplit => Mode::Split,
                         Shortcut::ToggleMonocle => Mode::Monocle,

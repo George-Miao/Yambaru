@@ -48,6 +48,11 @@ def login(connector):
 [desktop]
 shell = {json.dumps(shell)}
 autostart = {json.dumps([[*SCRIPT, "--client", "foot"]])}
+
+[[keyboard.extra_bindings]]
+code = {e.KEY_D}
+modifiers = ["super"]
+action = "toggle-deck"
 ''')
     # The vertical label determines the height. Changing layout must grow
     # or shrink the strip and give the difference to the terminal.
@@ -255,6 +260,8 @@ def layouts(keyboard, head):
     for layout, *codes in (
         ("scroll",),
         ("master-stack", e.KEY_SPACE),
+        ("deck", e.KEY_D),
+        ("master-stack", e.KEY_D),
         ("grid", e.KEY_G),
         ("master-stack", e.KEY_G),
         ("monocle", e.KEY_LEFTSHIFT, e.KEY_M),
@@ -280,7 +287,7 @@ def layouts(keyboard, head):
             if not zones:
                 return False
             zone = int(zones[-1])
-            if layout in ("grid", "monocle"):
+            if layout in ("deck", "grid", "monocle"):
                 if not 32 < zone < previous:
                     return False
             elif zone <= previous:

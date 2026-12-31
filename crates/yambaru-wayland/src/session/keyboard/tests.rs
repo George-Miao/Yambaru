@@ -832,6 +832,7 @@ fn desktop_actions_only_fire_on_a_fresh_press_after_cooldown() {
         Action::ToggleVertical,
         Action::ToggleGrid,
         Action::ToggleMonocle,
+        Action::ToggleDeck,
         Action::ToggleSplit,
         Action::RotateSplit,
         Action::CycleSplit,

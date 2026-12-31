@@ -2,6 +2,7 @@ use super::*;
 use crate::geometry::{Point, Scale};
 
 mod columns;
+mod deck;
 mod heights;
 mod split;
 mod tabs;
@@ -153,7 +154,7 @@ fn rejecting_a_fit_preserves_the_rows_own_width_after_leaving_a_fitted_group() {
     state.set_client(
         A,
         Limits::new(Size::new(1, 750).unwrap(), Size::new(1500, 750).unwrap()).unwrap(),
-        true,
+        Some(geometry),
     );
     let visible = |rect, clip| crate::presented::Fit::new(geometry, rect, clip).is_some();
     assert!(!state.activate_edge(A, Direction::Right, output, Some((A, visible))));
