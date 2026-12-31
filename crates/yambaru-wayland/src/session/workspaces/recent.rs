@@ -257,7 +257,13 @@ impl State {
         if let Some(lab) = &mut self.workspaces
             && let Some(&(output, _)) = lab.heads.get(&id)
         {
-            let retiring = lab.keyboard_output == Some(output);
+            // The keyboard can be waiting for this head's first frame,
+            // not just owned by its last one. A parked controller stays in
+            // the scene but can never service that outstanding request.
+            let retiring = lab.keyboard_output == Some(output)
+                || lab.arrival(id).is_some()
+                || matches!(lab.pending_focus,Some(Focus::Survivor(Some(window)))
+                    if lab.scene.control().owner(window).is_some_and(|target|target.output==output));
             lab.parked.insert(output);
             lab.followers.remove(&output);
             lab.displayed.remove(&output);

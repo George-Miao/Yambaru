@@ -1,14 +1,13 @@
 use std::os::unix::net::UnixStream;
 
 use wayland_client::protocol::wl_keyboard::KeyState::{Pressed, Released};
-use wayland_client::protocol::wl_surface::WlSurface;
-use wayland_client::{Connection, EventQueue};
 use yambaru_core::control::Role;
 
+use super::direct::{Direct, present};
 use super::{
     Action, Binding, Fixture, HEAD, Key, Profile, Request, Session, Trigger, desktop, ms, press,
 };
-use crate::session::tests::{Client, configure_window, receive};
+use crate::session::tests::configure_window;
 
 const NOTES: u32 = 49;
 const OTHER: u32 = 24;
@@ -55,67 +54,16 @@ fn start(s: &mut Session) -> UnixStream {
     socket
 }
 
-struct Pad {
-    conn: Connection,
-    queue: EventQueue<Client>,
-    client: Client,
-    root: WlSurface,
-}
-
-impl Pad {
-    fn configure(s: &mut Session) -> Self {
-        let conn = Connection::from_socket(start(s)).unwrap();
-        let mut queue = conn.new_event_queue();
-        let mut client = Client::default();
-        conn.display().get_registry(&queue.handle(), ());
-        conn.flush().unwrap();
-        s.dispatch().unwrap();
-        receive(&mut queue, &mut client);
-        let root = configure_window(s, &conn, &mut queue, &mut client);
-        client
-            .seat
-            .as_ref()
-            .unwrap()
-            .get_keyboard(&queue.handle(), ());
-        client.toplevel.as_ref().unwrap().set_app_id("notes".into());
-        Self {
-            conn,
-            queue,
-            client,
-            root,
-        }
-    }
-
-    fn map(&self, s: &mut Session) {
-        let file = tempfile::tempfile().unwrap();
-        file.set_len(16384).unwrap();
-        self.client
-            .attach_buffer(&self.queue.handle(), &self.root, &file);
-        self.conn.flush().unwrap();
-        s.server.dispatch(&mut s.state).unwrap();
-        s.state.prepare_workspaces().unwrap();
-    }
-
-    fn focused(&mut self, s: &mut Session) -> bool {
-        self.conn.display().sync(&self.queue.handle(), ());
-        self.conn.flush().unwrap();
-        s.server.dispatch(&mut s.state).unwrap();
-        s.server.display.flush_clients().unwrap();
-        receive(&mut self.queue, &mut self.client);
-        self.client.focused.as_ref() == Some(&self.root)
-    }
-}
-
-fn present(s: &mut Session) {
-    s.state.update_workspaces().unwrap();
-    s.present_workspaces().unwrap();
+fn configure(s: &mut Session) -> Direct {
+    let socket = start(s);
+    Direct::configure(s, socket, "notes")
 }
 
 #[test]
 fn named_scratchpad_requires_its_own_connection_and_a_confirmed_first_frame() {
     let mut f = setup();
     let original = f.session.state.focused_target().unwrap();
-    let mut pad = Pad::configure(&mut f.session);
+    let mut pad = configure(&mut f.session);
     let s = &mut f.session;
     present(s);
     assert_eq!(
@@ -134,7 +82,7 @@ fn named_scratchpad_requires_its_own_connection_and_a_confirmed_first_frame() {
     assert_ne!(id, original.placement.window);
     let target = scene.control().owner(id).unwrap();
     assert_eq!(scene.desktop().summoned(), Some(target.placement));
-    assert_eq!(s.state.scratchpad_deadline(), None);
+    assert_eq!(s.state.direct_launch_deadline(), None);
     assert_eq!(s.displayed_role(target), None);
     assert!(!pad.focused(s));
     s.present_workspaces().unwrap();
@@ -157,8 +105,7 @@ fn named_scratchpad_requires_its_own_connection_and_a_confirmed_first_frame() {
             Some(id)
         );
     }
-    drop(pad);
-    s.dispatch().unwrap();
+    pad.close(s);
     present(s);
     assert!(!s.has_scratchpads());
     assert_eq!(s.state.focused_target(), Some(original));
@@ -175,14 +122,7 @@ fn recalling_a_named_pad_supersedes_a_submitted_hide_even_if_the_recall_flip_fai
         .unwrap()
         .get_keyboard(&f.queue.handle(), ());
     f.dispatch();
-    let mut pad = Pad::configure(&mut f.session);
-    let mut keys = pad.conn.new_event_queue();
-    let mut input = super::Client::default();
-    pad.client
-        .seat
-        .as_ref()
-        .unwrap()
-        .get_keyboard(&keys.handle(), ());
+    let mut pad = configure(&mut f.session);
     pad.map(&mut f.session);
     f.submit(1, 1);
     assert!(f.session.state.flipped(1, 1, ms(10)));
@@ -225,13 +165,11 @@ fn recalling_a_named_pad_supersedes_a_submitted_hide_even_if_the_recall_flip_fai
     assert_eq!(f.done(), []);
     f.queue.dispatch_pending(&mut f.client).unwrap();
     assert_eq!(f.client.focus_edges, edges);
-    keys.dispatch_pending(&mut input).unwrap();
-    assert!(input.keys.is_empty());
+    assert!(pad.client.keys.is_empty());
 
     press(&mut f.session, A);
     assert!(pad.focused(&mut f.session));
-    keys.dispatch_pending(&mut input).unwrap();
-    assert_eq!(input.keys, [(A, Pressed), (A, Released)]);
+    assert_eq!(pad.client.keys, [(A, Pressed), (A, Released)]);
     press(&mut f.session, NOTES);
     f.session.state.update_workspaces().unwrap();
     f.submit(1, 5);
@@ -252,14 +190,7 @@ fn recalling_a_named_pad_supersedes_a_submitted_hide_even_if_the_recall_flip_fai
 #[test]
 fn super_pressed_during_a_hide_survives_the_recall_without_typing_minus() {
     let mut f = setup();
-    let mut pad = Pad::configure(&mut f.session);
-    let mut keys = pad.conn.new_event_queue();
-    let mut input = super::Client::default();
-    pad.client
-        .seat
-        .as_ref()
-        .unwrap()
-        .get_keyboard(&keys.handle(), ());
+    let mut pad = configure(&mut f.session);
     let s = &mut f.session;
     pad.map(s);
     present(s);
@@ -282,15 +213,13 @@ fn super_pressed_during_a_hide_survives_the_recall_without_typing_minus() {
     logo(s, false);
     present(s);
     assert!(!pad.focused(s));
-    keys.dispatch_pending(&mut input).unwrap();
-    assert!(input.keys.is_empty());
+    assert!(pad.client.keys.is_empty());
     press(s, NOTES);
     present(s);
     assert!(pad.focused(s));
     press(s, 12);
     assert!(pad.focused(s));
-    keys.dispatch_pending(&mut input).unwrap();
-    assert_eq!(input.keys, [(12, Pressed), (12, Released)]);
+    assert_eq!(pad.client.keys, [(12, Pressed), (12, Released)]);
 }
 
 #[test]
@@ -319,12 +248,12 @@ fn scratchpad_failed_exec_slow_handshake_and_timeout_leave_the_same_empty_tail()
     s.dispatch().unwrap();
     assert!(!s.has_scratchpads());
     empty(s);
-    let slow = Pad::configure(s);
+    let slow = configure(s);
     empty(s);
     press(s, NOTES);
     assert_eq!(s.take_desktop_request(), None);
-    let until = s.state.scratchpad_deadline().unwrap();
-    s.state.retire_scratchpads(|| until);
+    let until = s.state.direct_launch_deadline().unwrap();
+    s.state.retire_direct_launches(|| until);
     // Repaint before libwayland delivers the destroyed callback. Even
     // this intermediate solve must preserve the *same* empty tail.
     s.state.update_workspaces().unwrap();
@@ -333,7 +262,7 @@ fn scratchpad_failed_exec_slow_handshake_and_timeout_leave_the_same_empty_tail()
     assert!(!s.has_scratchpads());
     empty(s);
     drop(slow);
-    let mut retry = Pad::configure(s);
+    let mut retry = configure(s);
     retry.map(s);
     s.present_workspaces().unwrap();
     assert!(retry.focused(s));
@@ -348,7 +277,7 @@ fn an_unrelated_first_map_with_the_same_app_id_cannot_claim_a_launch() {
     let mut f = setup();
     let s = &mut f.session;
     let original = s.state.focused_target().unwrap();
-    let mut pad = Pad::configure(s);
+    let mut pad = configure(s);
     let other = configure_window(s, &f.conn, &mut f.queue, &mut f.client);
     f.client
         .toplevel
@@ -384,7 +313,7 @@ fn an_unrelated_first_map_with_the_same_app_id_cannot_claim_a_launch() {
 fn a_late_scratchpad_map_does_not_steal_the_new_workspace() {
     let mut f = setup();
     let s = &mut f.session;
-    let mut pad = Pad::configure(s);
+    let mut pad = configure(s);
     let output = s.workspace_output(HEAD).unwrap();
     let tail = *s
         .workspace_scene()
@@ -421,7 +350,7 @@ fn lock_cancels_a_queued_launch_and_prevents_a_late_grant() {
     assert!(!s.has_scratchpads());
     let mut started = setup();
     let s = &mut started.session;
-    let mut pad = Pad::configure(s);
+    let mut pad = configure(s);
     assert!(s.request_lock());
     pad.map(s);
     assert!(!pad.focused(s));
@@ -429,4 +358,44 @@ fn lock_cancels_a_queued_launch_and_prevents_a_late_grant() {
     assert_eq!(s.workspace_scene().unwrap().desktop().summoned(), None);
     press(s, NOTES);
     assert_eq!(s.take_desktop_request(), None);
+}
+
+#[test]
+fn another_root_in_the_same_dispatch_keeps_its_own_floating_rule() {
+    use crate::{InitialPlacement, PlacementRules};
+    let mut f = setup();
+    let s = &mut f.session;
+    let original = s.state.focused_target().unwrap().placement;
+    let mut rules = PlacementRules::default();
+    rules
+        .try_insert(
+            "sibling".to_owned(),
+            InitialPlacement {
+                floating: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    s.install_placement_rules(rules);
+    let mut pad = configure(s);
+    pad.map_pair(s, false, false);
+    assert!(pad.focused(s));
+    let scene = s.workspace_scene().unwrap();
+    let desktop = scene.desktop();
+    let notes = desktop.named_scratchpad("notes").unwrap();
+    let other = desktop
+        .windows()
+        .find(|&w| w != notes && w != original.window)
+        .unwrap();
+    assert!(!desktop.is_scratchpad(other));
+    let tile = scene
+        .layout(original.workspace)
+        .unwrap()
+        .placement(other)
+        .unwrap();
+    assert!(tile.float_bounds().is_some());
+    assert_eq!(
+        s.displayed_role(scene.control().owner(other).unwrap()),
+        Some(Role::Owner)
+    );
 }

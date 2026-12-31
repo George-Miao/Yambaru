@@ -15,7 +15,7 @@ use smithay::wayland::compositor::{
     SurfaceAttributes, SurfaceData, TraversalAction, get_parent, with_states,
     with_surface_tree_downward,
 };
-use yambaru_core::control::{Lifetime, Target};
+use yambaru_core::control::{Lifetime, Role, Target};
 use yambaru_core::presented::Hit;
 
 use super::input::Regions;
@@ -33,6 +33,10 @@ pub(super) struct Layer {
     pub output: Option<usize>,
     pub projection: Option<Projection>,
     pub(super) lifetime: Option<Lifetime>,
+
+    // A painted preview stays inert until explicitly selected by the seat
+    // or replaced by an owner frame. Election alone grants no input.
+    pub(super) preview: bool,
 }
 
 pub(super) fn mapped_under(surface: &WlSurface, root: &WlSurface) -> bool {
@@ -75,11 +79,25 @@ impl Layer {
             && lab.family(&self.window) == Some(target.placement.window)
     }
 
+    pub(super) fn permits_input(&self, state: &State) -> bool {
+        !self.preview
+            || self
+                .lifetime
+                .is_some_and(|member| state.control().is_some_and(|c| c.selected(member)))
+    }
+
+    fn accepts(&self, state: &State, hit: Hit) -> bool {
+        // A live preview can still request a transfer. A newly elected
+        // owner cannot forward the same pixels as a client hit.
+        (hit == Hit::Preview || self.permits_input(state)) && state.modal_allows(&self.window)
+    }
+
     pub(super) fn hit_key(&self) -> impl PartialEq + '_ {
         (
             &self.surface,
             self.bounds,
             self.lifetime,
+            self.preview,
             self.projection.map(|p| (p.target, p.fit, p.popup)),
         )
     }
@@ -241,8 +259,9 @@ impl Queued {
     pub fn pace_layers(&mut self, id: usize, control: Option<&yambaru_core::control::Control>) {
         for layer in &mut self.layers {
             layer.output = Some(id);
-            if let Some(projection) = layer.projection {
-                layer.lifetime = control.and_then(|control| control.lifetime(projection.target));
+            if let (Some(projection), Some(control)) = (layer.projection, control) {
+                layer.lifetime = control.lifetime(projection.target);
+                layer.preview = control.role(projection.target) == Some(Role::Preview);
             }
             if let Some(last) = with_states(&layer.surface, last_callback) {
                 self.callbacks.push((layer.surface.clone(), last));
@@ -359,6 +378,7 @@ pub(super) fn tree(layers: &mut Vec<Layer>, window: &Window, root: &WlSurface, o
                     output: None,
                     projection: None,
                     lifetime: None,
+                    preview: false,
                 });
             }
         },
@@ -633,12 +653,12 @@ impl State {
 
     fn hit(&self, location: Point<f64, Logical>) -> Option<(&Layer, Hit)> {
         self.front(location)
-            .filter(|(layer, _)| self.modal_allows(&layer.window))
+            .filter(|(layer, hit)| layer.accepts(self, *hit))
     }
 
-    pub(super) fn modal_blocked(&self, location: Point<f64, Logical>) -> bool {
+    pub(super) fn blocked_hit(&self, location: Point<f64, Logical>) -> bool {
         self.front(location)
-            .is_some_and(|(layer, _)| !self.modal_allows(&layer.window))
+            .is_some_and(|(layer, hit)| !layer.accepts(self, hit))
     }
 
     pub(super) fn front(&self, location: Point<f64, Logical>) -> Option<(&Layer, Hit)> {
@@ -650,7 +670,7 @@ impl State {
         if self.awaiting_group_frame(head.id) {
             return None;
         }
-        self.layers.iter().find_map(|layer| {
+        let (layer, hit) = self.layers.iter().find_map(|layer| {
             if layer.output.is_some_and(|id| id != head.id) || !layer.surface.is_alive() {
                 return None;
             }
@@ -670,6 +690,7 @@ impl State {
                 }
             };
             if let Hit::Owner { x, y } = hit
+                && layer.permits_input(self)
                 && layer.regions.input.as_ref().is_some_and(|region| {
                     !region.contains(Point::<f64, Logical>::from((x, y)).to_i32_floor())
                 })
@@ -677,7 +698,13 @@ impl State {
                 return None;
             }
             Some((layer, hit))
-        })
+        })?;
+        if let Some(projection) = layer.projection
+            && self.retired_tile_at(location, Some(projection.target))
+        {
+            return None;
+        }
+        Some((layer, hit))
     }
 
     pub(super) fn layer_at(&self, location: Point<f64, Logical>) -> Option<&Layer> {

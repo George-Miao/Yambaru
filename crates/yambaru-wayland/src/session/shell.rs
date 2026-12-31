@@ -206,6 +206,13 @@ impl State {
             });
         }
         let focused = self.focused() == Some(window);
+        // A dialog can own the keyboard when its viewer unmaps first.
+        // Queue the return now, before either role loses the family link.
+        let closing_viewer = !focused
+            && self.workspaces.as_ref().is_some_and(|lab| {
+                self.focused()
+                    .is_some_and(|owner| lab.closing_viewer(window, owner))
+            });
         self.retire_press(top(window).wl_surface());
         self.clear_resize(window);
         self.space.unmap_elem(window);
@@ -223,7 +230,7 @@ impl State {
             // batch.
             self.refocus();
         }
-        if focused {
+        if focused || (closing_viewer && replacement.is_some()) {
             if self
                 .workspaces
                 .as_ref()
@@ -287,6 +294,9 @@ impl State {
         let visible = self.space.element_location(window).is_some();
         if mapped(top.wl_surface()) {
             let app_changed = app::apply(window);
+            if app_changed && self.focused() == Some(window) {
+                self.release_terminal_launches();
+            }
             identity(window).listable.set(true);
             if let Some(lab) = &mut self.workspaces {
                 lab.commit(window, app_changed);

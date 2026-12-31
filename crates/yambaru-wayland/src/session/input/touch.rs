@@ -56,6 +56,7 @@ impl Target {
                     layer.surface == *surface
                         && layer.output.is_none_or(|id| id == head.id)
                         && layer.lifetime == *lifetime
+                        && layer.permits_input(state)
                         && layer.current(state)
                         && state.modal_allows(&layer.window)
                 })?;
@@ -200,26 +201,27 @@ impl State {
     }
 
     fn touch_target(&mut self, location: Position, first: bool) -> Option<Target> {
-        let panel = self
-            .layer_at_point(Band::Above, location)
-            .or_else(|| {
-                if self.front(location).is_some() {
-                    return None;
-                }
+        // A withdrawn tile can still cover the background. It has no
+        // target, but it is still outside a grabbed menu or popup.
+        let mut retired = false;
+        let panel = self.layer_at_point(Band::Above, location).or_else(|| {
+            if self.front(location).is_some() {
+                return None;
+            }
+            retired = self.retired_tile_at(location, None);
+            if retired {
+                None
+            } else {
                 self.layer_at_point(Band::Below, location)
-            })
-            .cloned();
-        if self.layer_grabbed()
-            && !panel
-                .as_ref()
-                .is_some_and(|item| self.menu_target(&item.surface))
-        {
+            }
+        });
+        if self.layer_grabbed() && !panel.is_some_and(|item| self.menu_target(&item.surface)) {
             if first {
                 self.dismiss_menu();
             }
             return None;
         }
-        if let Some(item) = panel {
+        if let Some(item) = panel.cloned() {
             if !self.touch_allowed(&item.surface) {
                 return None;
             }
@@ -243,7 +245,7 @@ impl State {
             }
             return None;
         }
-        if self.modal_blocked(location) {
+        if retired || self.blocked_hit(location) {
             return None;
         }
         if first {

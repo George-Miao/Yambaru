@@ -32,7 +32,7 @@ PID = RUNTIME / "yambaru.pid"
 MANAGER = RUNTIME / "manager.globals"
 
 
-def terminal(name):
+def terminal(name, *, direct=False):
     # Trace only the disposable client. The public seat snapshot deliberately
     # omits application identities, and the launcher detaches standard IO.
     return ["sh", "-ec", '''
@@ -40,10 +40,15 @@ def terminal(name):
         echo "$1 $$" >> launches
         test "$WAYLAND_DISPLAY" = yambaru-0
         test "$XDG_SESSION_TYPE" = wayland
-        test -z "${DISPLAY+x}${WAYLAND_SOCKET+x}"
+        test -z "${DISPLAY+x}"
+        test "${WAYLAND_SOCKET+x}" = "$2"
+        if test -n "$2"; then
+            test "$WAYLAND_SOCKET" -ge 3
+            test -S "/proc/self/fd/$WAYLAND_SOCKET"
+        fi
         export WAYLAND_DEBUG=client
         exec foot --app-id="$1" 2>"$1.trace"
-    ''', "terminal", name]
+    ''', "terminal", name, "x" if direct else ""]
 
 
 def startup(command):
@@ -97,7 +102,7 @@ def login(command):
     assert status == 0, status
     released()
     launches = LAUNCHES.read_text().splitlines()
-    assert [line.split()[0] for line in launches] == ["startup", "scratch-tile", "bound"], launches
+    assert [line.split()[0] for line in launches] == ["startup", "viewer", "scratch-tile", "bound"], launches
     assert len((RUNTIME / "manager.starts").read_text().splitlines()) == 1
     print("desktop: clean exit", launches)
 
@@ -110,7 +115,7 @@ def chord(keyboard, *codes):
         key(keyboard, code, False)
 
 
-def framed(name, *, restored=None):
+def framed(name, *, restored=None, size=None):
     path = RUNTIME / f"{name}.trace"
     if not path.exists():
         return False
@@ -124,22 +129,31 @@ def framed(name, *, restored=None):
         return False
     surface = enter[1]
     start = 0
-    if restored:
-        offset, height = restored
-        # A blinking cursor can complete a frame between the scratchpad key
-        # and the new layout. Require the restored toplevel's own configure
-        # and a root surface callback requested after it was acknowledged.
-        notice = re.compile(rf"xdg_toplevel[@#]\d+\.configure\(\d+, {height},").search(trace, offset)
-        if not notice:
+    if restored or size:
+        # An unchanged tile can reuse its last configure over a replug.
+        # Reject stale geometry, and require a root callback requested
+        # after the client acknowledged the size, not just a cursor blink.
+        offset, height = restored if restored else (0, size[1])
+        notices = re.compile(r"xdg_toplevel[@#]\d+\.configure\((\d+), (\d+),")
+        serials = re.compile(r"(xdg_surface[@#]\d+)\.configure\((\d+)\)")
+        start = None
+        for offer in notices.finditer(trace, offset):
+            if int(offer[2]) != height or (size and int(offer[1]) != size[0]):
+                start = None
+            elif start is None:
+                # Foot can coalesce offers and ack only the later serial.
+                serial = serials.search(trace, offer.end())
+                if not serial:
+                    return False
+                ack = f"{serial[1]}.ack_configure({serial[2]})"
+                index = trace.find(ack, serial.end())
+                if index >= 0:
+                    # A frame request applies to the next surface commit.
+                    # Foot can request it before acking that same commit's
+                    # configure. A callback from an older commit cannot count.
+                    start = trace.rfind(f"{surface}.commit(", 0, index) + 1
+        if start is None:
             return False
-        serial = re.compile(r"(xdg_surface[@#]\d+)\.configure\((\d+)\)").search(trace, notice.end())
-        if not serial:
-            return False
-        ack = f"{serial[1]}.ack_configure({serial[2]})"
-        start = trace.find(ack, serial.end())
-        if start < 0:
-            return False
-        start += len(ack)
     frames = re.compile(rf"{surface}\.frame\(new id (wl_callback[@#]\d+)\)")
     for frame in frames.finditer(trace, start):
         if f"{frame[1]}.done(" in trace[frame.end():]:
@@ -291,6 +305,18 @@ def scratchpad(keyboard):
     print("desktop: scratchpad recovered after rejected reload and returned home")
 
 
+def keyboard_enter(name):
+    trace = RUNTIME / f"{name}.trace"
+    offset = trace.stat().st_size
+
+    def entered():
+        with trace.open("rb") as stream:
+            stream.seek(offset)
+            return re.search(rb"wl_keyboard[@#]\d+\.enter\(", stream.read())
+
+    return entered
+
+
 def named_scratchpad(keyboard):
     before = idle_head(None, focused=True, ready=lambda: framed("startup"))
     epoch, _, original, startup_window = inventory(before)
@@ -380,14 +406,7 @@ command = {json.dumps(command)}
         nonlocal head
         # Both transitions leave a focused seat. Require a fresh enter on
         # the expected client, not just a newer flip from a blinking cursor.
-        trace = RUNTIME / ("notes.trace" if shown else "startup.trace")
-        offset = trace.stat().st_size
-
-        def entered():
-            with trace.open("rb") as stream:
-                stream.seek(offset)
-                return re.search(rb"wl_keyboard[@#]\d+\.enter\(", stream.read())
-
+        entered = keyboard_enter("notes" if shown else "startup")
         chord(keyboard, code)
         head = idle_head(head["presented_frame"], focused=True, ready=entered)
         assert check(head, shown) == window and process.exists()
@@ -425,11 +444,16 @@ def close_terminal(keyboard, name, after=None):
     return empty_tail(head, ready=lambda: not process.exists())
 
 
-def inventory(head, *, at_home=True, layout=None):
+def desktop_record():
     record = json.loads(check_output(["yam", "desktop"], timeout=3, **pilot()))
     assert record["type"] == "desktop"
+    output, = record["state"]["outputs"]
+    return record, output
+
+
+def inventory(head, *, at_home=True, layout=None):
+    record, output = desktop_record()
     state = record["state"]
-    output, = state["outputs"]
     assert output["connector"] == head["connector"] and state["keyboard"] == output["key"]
     assert identity(output["displayed"]["workspace"]) == identity(head["workspace"])
     if layout is not None:
@@ -440,6 +464,136 @@ def inventory(head, *, at_home=True, layout=None):
     assert any(space["key"] == output["displayed"]["workspace"] and owner in space["placements"]
                for space in spaces)
     return record["epoch"], record["revision"], spaces, owner["window"]
+
+
+def replacement(keyboard, mouse):
+    initial = idle_head(None, focused=True, ready=lambda: framed("startup"))
+    _, _, solo, terminal_id = inventory(initial, layout="scroll")
+    width, height = initial["width"], initial["height"]
+    wide = width * 2 // 3
+    neighbor = ["sh", "-ec", '''
+        export WAYLAND_DEBUG=client
+        exec foot --app-id=neighbor 2>"$XDG_RUNTIME_DIR/neighbor.trace"
+    ''']
+    reload_profile(binding(e.KEY_ENTER, neighbor))
+    chord(keyboard, e.KEY_ENTER)
+    adjacent = idle_head(initial["presented_frame"], focused=True, ready=lambda: framed("neighbor"))
+    neighbor_id = inventory(adjacent)[-1]
+    assert neighbor_id != terminal_id
+    reload_profile(f'''
+[[keyboard.extra_bindings]]
+code = {e.KEY_Y}
+modifiers = ["super"]
+action = "cycle-master-width"
+''')
+    chord(keyboard, e.KEY_SPACE)
+    # The workspace layout changes on request. Wait for the output receipt
+    # before invoking an action that is only valid on the displayed layout.
+    master = idle_head(adjacent["presented_frame"], focused=True,
+                       ready=lambda: desktop_record()[1]["displayed"]["layout"] == "master-stack")
+    entered = keyboard_enter("startup")
+    chord(keyboard, e.KEY_LEFT)
+    selected = idle_head(master["presented_frame"], focused=True, ready=entered)
+    assert inventory(selected, layout="master-stack")[-1] == terminal_id
+    chord(keyboard, e.KEY_Y)
+
+    def tiled(name, divider=wide):
+        return (framed(name, size=(divider, height)) and
+                framed("neighbor", size=(width - divider, height)))
+
+    def sides(name):
+        # Cross the divider in both directions. The left target is beyond
+        # halfway, so a reset to equal columns cannot satisfy both enters.
+        left = (width * 7 // 12, height // 2)
+        right = (width * 5 // 6, height // 2)
+        aim_pointer(mouse, left, tolerance=16)
+        for client, target in (("neighbor", right), (name, left)):
+            path = RUNTIME / f"{client}.trace"
+            trace = path.read_bytes()
+            root = re.search(rb"wl_keyboard[@#]\d+\.enter\(\d+, (wl_surface[@#]\d+),", trace)[1]
+            enter = re.compile(rb"wl_pointer[@#]\d+\.enter\(\d+, " + root + rb",")
+            aim_pointer(mouse, target, tolerance=16)
+            idle_head(None, focused=True, ready=lambda: enter.search(path.read_bytes(), len(trace)))
+
+    try:
+        before = idle_head(selected["presented_frame"], focused=True, ready=lambda: tiled("startup"))
+    except TimeoutError:
+        # Only synthetic numeric geometry, never the raw Wayland trace.
+        for name, expected in (("startup", wide), ("neighbor", width - wide)):
+            trace = (RUNTIME / f"{name}.trace").read_text()
+            sizes = re.findall(r"xdg_toplevel[@#]\d+\.configure\((\d+), (\d+),", trace)
+            ready = framed(name, size=(expected, height))
+            print(f"desktop: {name} expects {expected}x{height}, recent offers {sizes[-4:]}, framed {ready}")
+        raise
+    epoch, _, original, owner = inventory(before, layout="master-stack")
+    assert owner == terminal_id
+    home, tail = original
+    peer, = [p for p in home["placements"] if p["window"] == neighbor_id]
+    assert peer["displayed"] and peer["home"] and not peer["focused"]
+    sides("startup")
+
+    def bind(command):
+        reload_profile(f'''
+[[keyboard.extra_bindings]]
+code = {e.KEY_Y}
+modifiers = ["super"]
+action = "replace-terminal"
+app_id = "startup"
+command = {json.dumps(command)}
+''')
+
+    def unchanged(head):
+        current, _, spaces, owner = inventory(head, layout="master-stack")
+        assert current == epoch and spaces == original and owner == terminal_id
+        sides("startup")
+
+    def replaced(head):
+        current, _, (active, empty), owner = inventory(head, layout="master-stack")
+        assert current == epoch and active["key"] == home["key"] and empty == tail
+        assert owner not in (terminal_id, neighbor_id) and peer in active["placements"]
+        old, child = [p for p in active["placements"] if p != peer]
+        assert old["window"] == terminal_id and child["window"] == owner
+        assert old["home"] and child["home"] and not child.get("scratchpad")
+        for name in ("controller", "displayed", "focused"):
+            assert not old[name] and child[name], name
+        sides("viewer")
+        return owner
+
+    bind(["/missing"])
+    offset = LOG.stat().st_size
+    chord(keyboard, e.KEY_Y)
+    diagnostic(offset, "yambaru: launch failed:")
+    unchanged(idle_head(None, focused=True, ready=lambda: tiled("startup")))
+
+    bind(terminal("viewer", direct=True))
+    chord(keyboard, e.KEY_Y)
+    shown = idle_head(before["presented_frame"], focused=True, ready=lambda: tiled("viewer"))
+    viewer = replaced(shown)
+    # The child can outlive this binding, its output generation and the
+    # active guest VT. Only the original terminal should return on close.
+    reload_profile("")
+    lifecycle()
+    shown = idle_head(None, focused=True, ready=lambda: tiled("viewer"))
+    assert replaced(shown) == viewer
+    entered = keyboard_enter("startup")
+    process = request_close(keyboard, "viewer", shown)
+    resumed = idle_head(shown["presented_frame"], focused=True,
+                        ready=lambda: not process.exists() and entered() and tiled("startup"))
+    unchanged(resumed)
+    print("desktop: terminal survived failed launch, viewer replug and confirmed slot return")
+    print("desktop: master and neighbor kept their sizes and pointer sides", wide, width - wide, height)
+
+    chord(keyboard, e.KEY_SPACE)
+    restored = idle_head(resumed["presented_frame"], focused=True,
+                         ready=lambda: tiled("startup", width // 2))
+    entered = keyboard_enter("neighbor")
+    chord(keyboard, e.KEY_RIGHT)
+    focused = idle_head(restored["presented_frame"], focused=True, ready=entered)
+    entered = keyboard_enter("startup")
+    chord(keyboard, e.KEY_Q)
+    assert "xdg_toplevel" in diagnostic(0, ".close()", RUNTIME / "neighbor.trace")
+    again = idle_head(focused["presented_frame"], focused=True, ready=entered)
+    assert inventory(again, layout="scroll")[2:] == (solo, terminal_id)
 
 
 def scratch_workspace(pair, keyboard, head):
@@ -1510,6 +1664,7 @@ def main():
         minimize(keyboard)
         scratchpad(keyboard)
         named_scratchpad(keyboard)
+        replacement(keyboard, mouse)
         close_terminal(keyboard, "startup")
         origin = idle_head(None, focused=False)
         destination = exercise(keyboard, mouse, pad, origin)

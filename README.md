@@ -498,6 +498,36 @@ those desktop features. Both use the same renderer selection and output
 color settings. HDR changes how a monitor displays the scene, not which
 desktop features are available.
 
+### Terminal replacement
+
+To open an app in place of a focused terminal, add a desktop shortcut.
+For example, **Super + Y** opens a new Foot window running `less`:
+
+```toml
+[[keyboard.extra_bindings]]
+code = 21
+modifiers = ["super"]
+action = "replace-terminal"
+app_id = "foot"
+command = ["foot", "--app-id=viewer", "less", "/etc/os-release"]
+```
+
+`app_id` must match the focused native Wayland terminal exactly. The
+command runs directly, without the terminal’s shell or working directory.
+Use a Wayland app that opens its own window on the inherited
+`WAYLAND_SOCKET`. The command must stay running for the life of the window.
+For a wrapper script, use `exec` rather than starting a background app.
+A failed launch leaves the terminal alone. If no window opens within
+30 seconds, you can try again.
+
+The first independent window on that connection takes the terminal’s
+place only if the same terminal still owns the keyboard on its home
+workspace. Switching away during startup lets the app open separately
+without taking focus. You can retry as soon as you return. The two windows
+keep their own identities, privacy settings and permissions. Close the new
+window to reveal the terminal.
+If the terminal exits first, the new window stays open.
+
 ### Moving columns and workspaces
 
 Bind these desktop actions to your preferred keys. For example, this adds

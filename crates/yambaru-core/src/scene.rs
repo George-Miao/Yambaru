@@ -4,6 +4,7 @@
 
 mod focus;
 mod recent;
+mod terminal;
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -58,6 +59,7 @@ struct WorkspaceLayout {
     layout: Layout,
     last_join: u64,
     edges: Vec<EdgeRequest>,
+    admission: Option<WindowId>,
 }
 
 // A release and a client commit may arrive in the same dispatch. Resolve
@@ -221,7 +223,7 @@ impl Scene {
             |id, _| clients.get(&id).map(|c| c.limits),
             |id| Mapping::Surface(clients[&id].geometry),
         )?;
-        let views = project_views(projection.plan, workspace, output, head, &clients)
+        let views = project_views(&projection.plan, workspace, output, head, &clients)
             .filter(|view| view.content == Content::Mapped)
             .collect();
         Ok(Some(views))
@@ -236,12 +238,14 @@ impl Scene {
         mut output: impl FnMut(OutputId) -> Output,
         mut client: impl FnMut(WindowId) -> Client,
     ) -> Result<Vec<Change>, SolveError> {
-        let desktop = &self.desktop;
+        let desktop = &mut self.desktop;
         self.layouts.retain(|&id, _| desktop.affinity(id).is_some());
+        for workspace in desktop.workspaces() {
+            self.layouts.entry(workspace).or_default();
+        }
         let mut clients = BTreeMap::new();
         let mut views = Vec::new();
-        for workspace in desktop.workspaces() {
-            let state = self.layouts.entry(workspace).or_default();
+        for (&workspace, state) in &mut self.layouts {
             state.sync_members(desktop, workspace);
             let edges = state.edges.drain(..);
             let layout = &mut state.layout;
@@ -280,15 +284,48 @@ impl Scene {
                 });
                 layout.activate_edge(window, edge.side, head.area, guard);
             }
-            let plan = layout.solve(head.area).map_err(|source| {
-                self.order.clear();
-                self.revealing = None;
-                SolveError {
-                    source,
-                    changes: self.control.withdraw(desktop),
+            let mut propose = |layout: &mut Layout, desktop: &Desktop| {
+                layout.propose(head.area).map_err(|source| {
+                    self.order.clear();
+                    self.revealing = None;
+                    SolveError {
+                        source,
+                        changes: self.control.withdraw(desktop),
+                    }
+                })
+            };
+            let start = views.len();
+            let mut projection = propose(layout, desktop)?;
+            views.extend(project_views(
+                &projection.plan,
+                workspace,
+                id,
+                head,
+                &clients,
+            ));
+            if let Some(restored) = state.reject_clipped(desktop, workspace, &views[start..]) {
+                drop(projection);
+                views.truncate(start);
+                for window in restored {
+                    if desktop.is_visible(Placement { window, workspace }) {
+                        let snapshot = clients.entry(window).or_insert_with(|| client(window));
+                        state
+                            .layout
+                            .set_client(window, snapshot.limits, snapshot.geometry);
+                    }
                 }
-            })?;
-            views.extend(project_views(plan, workspace, id, head, &clients));
+                projection = propose(&mut state.layout, desktop)?;
+                views.extend(project_views(
+                    &projection.plan,
+                    workspace,
+                    id,
+                    head,
+                    &clients,
+                ));
+            }
+            // A fallback tab chosen for a clipped viewer must not displace
+            // the terminal when its borrowed slot is returned.
+            state.layout.accept(&projection);
         }
         self.order.clear();
         self.order.extend(
@@ -304,13 +341,13 @@ impl Scene {
 }
 
 fn project_views(
-    plan: Plan,
+    plan: &Plan,
     workspace: WorkspaceId,
     output: OutputId,
     head: Output,
     clients: &BTreeMap<WindowId, Client>,
 ) -> impl Iterator<Item = View> {
-    plan.slots.into_iter().filter_map(move |slot| {
+    plan.slots.iter().filter_map(move |slot| {
         let clip = slot.clip?;
         let content = match clients[&slot.window].geometry {
             None => Content::Provisional,
@@ -342,21 +379,33 @@ impl WorkspaceLayout {
     fn sync_members(&mut self, desktop: &Desktop, workspace: WorkspaceId) {
         // Existence alone cannot distinguish a surviving placement from a new
         // one that reused its pair of IDs since we last looked.
-        self.layout.retain(|window| {
-            desktop
-                .joined(Placement { window, workspace })
-                .is_some_and(|joined| joined <= self.last_join)
-        });
+        self.layout.retain(
+            |window| {
+                desktop
+                    .slot_join(Placement { window, workspace })
+                    .is_some_and(|joined| joined <= self.last_join)
+            },
+            |terminal| desktop.focused(workspace) == Some(terminal),
+        );
         self.last_join = desktop.last_join(workspace);
         self.layout.scratchpad = desktop.scratchpad(workspace);
         // Eligibility is a filtered subsequence of the membership order. Keep
         // suppressed tiles in every layout order without projecting them.
         let mut eligible = desktop.eligible(workspace).peekable();
         for window in desktop.members(workspace) {
-            if self.layout.insert(window, Limits::default())
-                && let Some(bounds) = desktop.sticky_seed(Placement { window, workspace })
-            {
-                self.layout.set_float_bounds(window, Some(bounds));
+            if self.layout.placement(window).is_none() {
+                if let Some(terminal) = desktop.terminal_for(window)
+                    && desktop.home(window) == Some(workspace)
+                {
+                    // The home terminal was already solved at admission.
+                    // A tagged copy elsewhere gets its own ordinary slot.
+                    assert!(self.layout.insert_replacement(terminal, window));
+                } else {
+                    self.layout.insert(window, Limits::default());
+                    if let Some(bounds) = desktop.sticky_seed(Placement { window, workspace }) {
+                        self.layout.set_float_bounds(window, Some(bounds));
+                    }
+                }
             }
             let tile = self
                 .layout

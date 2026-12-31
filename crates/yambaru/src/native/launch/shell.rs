@@ -108,10 +108,10 @@ impl Shell {
             if let Some(Peer { child, socket }) = peer.take() {
                 match admit(*role, socket) {
                     Ok(()) if *role == Role::Clipboard => {
-                        self.state = State::Watching(watch(child));
+                        self.state = State::Watching(watch(child, ()));
                         return;
                     }
-                    Ok(()) => self.clients.push(watch(child)),
+                    Ok(()) => self.clients.push(watch(child, ())),
                     Err(error) => {
                         eprintln!("yambaru: cannot admit {}: {error}", role.label());
                         self.rejected.push(reject(child));

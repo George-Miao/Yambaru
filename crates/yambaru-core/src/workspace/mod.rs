@@ -10,12 +10,14 @@ use crate::{OutputId, Placement, WindowId, WorkspaceId};
 mod membership;
 mod outputs;
 mod scratchpad;
+mod terminal;
 
 #[cfg(test)]
 mod tests;
 
 pub use outputs::SavedOutput;
 use scratchpad::Pad;
+use terminal::HomeSlot;
 
 /// A temporary view participates in matching but never keeps a destination
 /// alive.
@@ -94,6 +96,7 @@ pub struct Desktop {
 #[derive(Debug)]
 struct Window {
     home: WorkspaceId,
+    slot: HomeSlot,
     tags: BTreeSet<Rc<str>>,
     minimized: Option<NonZeroU64>,
     pad: Option<Pad>,
@@ -115,6 +118,9 @@ type Sticky = BTreeMap<WindowId, Rect>;
 struct Membership {
     count: usize,
     joined: u64,
+
+    // A tag can outlive the borrowed home slot without losing membership.
+    slot_join: u64,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

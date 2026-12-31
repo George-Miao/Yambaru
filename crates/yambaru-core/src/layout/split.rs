@@ -116,20 +116,43 @@ impl Tree {
         None
     }
 
-    fn divide(&mut self, index: usize, id: WindowId, axis: Axis, after: bool) {
-        let mut pair = [
-            self.nodes[index],
-            Node::Leaf(id),
-            Node::Fork(axis, Ratio::default()),
-        ];
-        if !after {
-            pair.swap(0, 1);
+    // While the two leaves are still siblings, split around both. Otherwise
+    // closing the child would collapse the new, possibly edited, divider
+    // instead of the dormant one. A moved child is an ordinary leaf again.
+    fn branch(&self, index: usize, terminal: Option<WindowId>) -> usize {
+        if let Some(terminal) = terminal
+            && index != 0
+            && self.nodes[index - 1].window() == Some(terminal)
+            && matches!(self.nodes.get(index + 1), Some(Node::Fork(..)))
+        {
+            index + 1
+        } else {
+            index
         }
-        self.nodes.splice(index..=index, pair);
+    }
+
+    fn divide(&mut self, index: usize, id: WindowId, axis: Axis, after: bool) {
+        self.nodes.splice(
+            index + 1..index + 1,
+            [Node::Leaf(id), Node::Fork(axis, Ratio::default())],
+        );
+        if !after {
+            let start = self.start(index);
+            self.nodes[start..=index + 1].rotate_right(1);
+        }
         self.revision += 1;
     }
 
-    pub(super) fn insert(&mut self, window: WindowId) {
+    pub(super) fn insert_replacement(&mut self, terminal: WindowId, child: WindowId) {
+        let index = self.index(terminal).expect("terminal has a leaf");
+        self.divide(index, child, Axis::X, true);
+    }
+
+    pub(super) fn insert(
+        &mut self,
+        window: WindowId,
+        terminal: impl FnOnce(WindowId) -> Option<WindowId>,
+    ) {
         let Some(index) = self
             .focus
             .and_then(|w| self.index(w))
@@ -138,6 +161,7 @@ impl Tree {
             self.nodes.push(Node::Leaf(window));
             return;
         };
+        let index = self.branch(index, terminal(self.nodes[index].window().unwrap()));
         let axis = match self.parent(index).map(|i| self.nodes[i]) {
             Some(Node::Fork(axis, _)) => axis.other(),
             _ => Axis::X,
@@ -164,9 +188,10 @@ impl Tree {
         }
     }
 
-    pub(super) fn place(&mut self, window: WindowId, target: Target) {
+    pub(super) fn place(&mut self, window: WindowId, target: Target, terminal: Option<WindowId>) {
         self.detach(self.index(window).expect("source leaf"));
         let index = self.index(target.window).expect("destination leaf");
+        let index = self.branch(index, terminal);
         let (axis, after) = match target.direction {
             Direction::Left => (Axis::X, false),
             Direction::Right => (Axis::X, true),

@@ -30,6 +30,7 @@ mod help;
 mod jumps;
 mod recent;
 mod scratch;
+mod terminal;
 
 pub(super) fn render(heads: usize, test: impl AsyncFnOnce(&mut Session)) {
     run(heads, State::enable_render_workspaces, test);

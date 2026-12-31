@@ -7,7 +7,7 @@ mod shell;
 mod tests;
 mod xwayland;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::ffi::OsString;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
@@ -15,6 +15,7 @@ use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::rc::Rc;
 use std::sync::Arc;
+use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 use std::{env, io};
 
@@ -54,8 +55,44 @@ pub(super) fn check_user() -> io::Result<()> {
 pub(super) struct Launcher {
     display: Arc<str>,
     x11: Option<ClientEnv>,
+    exits: Rc<Exits>,
     starting: RefCell<Vec<JoinHandle<()>>>,
     clients: Rc<RefCell<Vec<JoinHandle<()>>>>,
+}
+
+// Killing the private peer queues Wayland cleanup but need not make a
+// socket readable. Coalesce exits until the next display dispatch.
+#[derive(Default)]
+struct Exits {
+    pending: Cell<bool>,
+    waiter: RefCell<Option<Waker>>,
+}
+
+impl Exits {
+    fn poll(self: &Rc<Self>, cx: &mut Context<'_>) -> Poll<()> {
+        if self.pending.take() {
+            return Poll::Ready(());
+        }
+        // Only the launcher and live terminal guards hold references.
+        if Rc::strong_count(self) > 1 {
+            let mut waiter = self.waiter.borrow_mut();
+            if !waiter.as_ref().is_some_and(|w| w.will_wake(cx.waker())) {
+                *waiter = Some(cx.waker().clone());
+            }
+        }
+        Poll::Pending
+    }
+}
+
+struct Notify(Rc<Exits>);
+
+impl Drop for Notify {
+    fn drop(&mut self) {
+        self.0.pending.set(true);
+        if let Some(waiter) = self.0.waiter.take() {
+            waiter.wake();
+        }
+    }
 }
 
 impl Launcher {
@@ -63,6 +100,7 @@ impl Launcher {
         Self {
             display: socket.into(),
             x11: xwayland.map(Xwayland::clients),
+            exits: Rc::default(),
             starting: RefCell::default(),
             clients: Rc::default(),
         }
@@ -70,20 +108,37 @@ impl Launcher {
 
     pub(super) fn spawn(&self, argv: Arc<[String]>) {
         let x11 = self.x11.clone();
-        self.launch(move |display| start(display, &argv, x11.as_ref()));
+        self.launch((), move |display| start(display, &argv, x11.as_ref()));
+    }
+
+    pub(super) fn poll_exit(&self, cx: &mut Context<'_>) -> Poll<()> {
+        self.exits.poll(cx)
+    }
+
+    pub(super) fn terminal<G: 'static>(&self, command: Arc<[String]>, peer: UnixStream, guard: G) {
+        // Tuple fields drop in order: disconnect the private peer before
+        // waking dispatch, including on rejection or cancelled launch.
+        self.direct(command, peer, (guard, Notify(self.exits.clone())));
+    }
+
+    pub(super) fn scratchpad(&self, command: Arc<[String]>, peer: UnixStream) {
+        self.direct(command, peer, ());
     }
 
     /// The session already registered the other end as an ordinary client.
-    /// Rejection or failed exec closes this end without a separate reply.
-    pub(super) fn scratchpad(&self, command: Arc<[String]>, peer: UnixStream) {
-        self.launch(move |display| {
+    fn direct<G: 'static>(&self, command: Arc<[String]>, peer: UnixStream, guard: G) {
+        self.launch(guard, move |display| {
             let mut command = desktop(display, &command)?;
             command.env_remove("XLOCAL");
             transfer(command, peer)
         });
     }
 
-    fn launch(&self, run: impl FnOnce(&str) -> io::Result<Child> + Send + 'static) {
+    fn launch<G: 'static>(
+        &self,
+        guard: G,
+        run: impl FnOnce(&str) -> io::Result<Child> + Send + 'static,
+    ) {
         let mut starting = self.starting.borrow_mut();
         starting.retain(|task| !task.is_finished());
         let mut clients = self.clients.borrow_mut();
@@ -97,11 +152,13 @@ impl Launcher {
         let display = self.display.clone();
         let clients = self.clients.clone();
         starting.push(spawn(async move {
+            // Keep the guard on the local task so cancellation revokes
+            // the peer even if the exec worker is still running.
             let result = spawn_blocking(move || run(&display))
                 .await
                 .unwrap_or_else(|_| Err(io::Error::other("launch worker failed")));
             match result {
-                Ok(child) => clients.borrow_mut().push(watch(child)),
+                Ok(child) => clients.borrow_mut().push(watch(child, guard)),
                 Err(error) => eprintln!("yambaru: launch failed: {error}"),
             }
         }));
@@ -116,10 +173,11 @@ impl Launcher {
     }
 }
 
-fn watch(child: Child) -> JoinHandle<()> {
+fn watch<G: 'static>(child: Child, guard: G) -> JoinHandle<()> {
     spawn(async move {
         let ready = monitor(&child);
         reap(child, ready.as_ref()).await;
+        drop(guard);
     })
 }
 

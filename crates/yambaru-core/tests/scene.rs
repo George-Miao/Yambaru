@@ -1,3 +1,6 @@
+#[path = "scene/terminal.rs"]
+mod terminal;
+
 use std::num::NonZeroU32;
 use std::time::Duration;
 

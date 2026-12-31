@@ -4,7 +4,7 @@
 use std::time::Instant;
 
 use yambaru_core::OutputId;
-use yambaru_core::control::{Grab, GrabId, Role};
+use yambaru_core::control::{Grab, GrabId};
 use yambaru_core::drag::{Action, Drag, Kind, Preview, ResizeEdge, Sample};
 use yambaru_core::layout::Layer;
 use yambaru_core::scene::Scene;
@@ -186,22 +186,15 @@ impl State {
         let Some(output) = self.pointer_output() else {
             return false;
         };
-        let lab = self.workspaces.as_ref().unwrap();
         let point = self.pointer.current_location();
-        self.layers.iter().any(|layer| {
-            let Some(p) = layer.projection else {
-                return false;
-            };
-            if p.target.output != output || layer.current(self) {
-                return false;
-            }
-            // A preview is a compositor hit, independent of the owner's
-            // input region. Popup overhangs belong only to the owner.
-            match lab.presented_tile(p.target) {
-                Some((_, Role::Preview, _)) => !p.popup && layer.body(point).is_some(),
-                _ => layer.contains(point),
-            }
-        })
+        self.retired_tile_at(point, None)
+            || self.layers.iter().any(|layer| {
+                layer
+                    .projection
+                    .is_some_and(|p| p.popup && p.target.output == output)
+                    && !layer.current(self)
+                    && layer.contains(point)
+            })
     }
 
     // Do not consult current modifiers for the matching release. All other

@@ -18,6 +18,7 @@ mod assist;
 mod catalog;
 mod globals;
 mod modes;
+mod terminal;
 
 const OPEN: Gate = Gate::Open(Scope::Workspace);
 const DESKTOP: Gate = Gate::Open(Scope::Desktop);

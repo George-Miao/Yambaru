@@ -6,6 +6,7 @@ mod axis;
 mod column;
 mod master;
 mod plan;
+mod replacement;
 mod resize;
 mod solve;
 mod split;
@@ -16,6 +17,7 @@ use std::num::{NonZeroU32, NonZeroUsize};
 pub use column::ColumnEdit;
 pub use master::MasterEdit;
 pub use plan::{Direction, Layer, Plan, Slot, Tab, Target};
+use replacement::Pair;
 pub use resize::Resize;
 pub(crate) use resize::ResizePress;
 pub use solve::CoordinateOverflow;
@@ -190,6 +192,8 @@ impl Mapping {
 #[derive(Debug)]
 struct Tile {
     placement: Placement,
+    pair: Option<Pair>,
+    inherited_float: bool,
     // Replay the same client snapshot when validating and previewing grips.
     mapping: Mapping,
     // Work-relative request while tiled. Removing the placement retires it.
@@ -201,6 +205,23 @@ struct Tile {
 }
 
 impl Tile {
+    fn new(limits: Limits) -> Self {
+        Self {
+            placement: Placement {
+                limits,
+                visible: true,
+                floating: None,
+            },
+            pair: None,
+            inherited_float: false,
+            mapping: Mapping::Direct,
+            last_float: None,
+            presets: [Preset::default(); 2],
+            pinned_from: None,
+            simulated_fullscreen: false,
+        }
+    }
+
     fn tiled(&self) -> bool {
         self.placement.visible && self.placement.floating.is_none()
     }
@@ -253,10 +274,14 @@ impl Column {
 }
 
 #[derive(Clone, Copy, Debug)]
-struct Reveal {
-    window: WindowId,
+enum Reveal {
     // After unstacking, show the old group too if both columns fit.
-    beside: Option<WindowId>,
+    Move {
+        window: WindowId,
+        beside: Option<WindowId>,
+    },
+    // Preserve the viewport whenever the incoming client can already paint.
+    Handoff(WindowId),
 }
 
 #[derive(Debug, Default)]
@@ -297,7 +322,7 @@ impl Strip {
 
     fn expose(&mut self, window: WindowId, beside: Option<WindowId>, delta: i32) {
         self.pan = Some(self.panned(delta).unwrap_or_default());
-        self.reveal = Some(Reveal { window, beside });
+        self.reveal = Some(Reveal::Move { window, beside });
     }
 
     fn column(&self, id: WindowId) -> Option<usize> {
@@ -333,27 +358,32 @@ impl Strip {
             .find(|&id| tiled(id))
     }
 
-    fn remove(&mut self, id: WindowId, tiled: impl Fn(WindowId) -> bool) {
+    fn remove(
+        &mut self,
+        id: WindowId,
+        tiles: &BTreeMap<WindowId, Tile>,
+        summoned: Option<WindowId>,
+    ) {
         let index = self
             .column(id)
             .expect("every placement belongs to a column");
-        self.detach(index, id);
+        self.detach(index, id, tiles);
         if self.columns.is_empty() {
             *self = Self::default();
             return;
         }
-        if let Some(reveal) = &mut self.reveal {
-            if reveal.window == id {
+        match &mut self.reveal {
+            Some(Reveal::Move { window, .. } | Reveal::Handoff(window)) if *window == id => {
                 self.reveal = None;
-            } else if reveal.beside == Some(id) {
-                reveal.beside = None;
             }
+            Some(Reveal::Move { beside, .. }) if *beside == Some(id) => *beside = None,
+            _ => {}
         }
         let focused = self.focus == Some(id);
         let insertion = self.insert_after == Some(id);
         let anchored = self.anchor.filter(|&(anchor, _)| anchor == id);
         if focused || insertion || anchored.is_some() {
-            let successor = self.successor(index, tiled);
+            let successor = self.successor(index, |w| tiles[&w].tiled() && Some(w) != summoned);
             if focused {
                 self.focus = successor;
             }
@@ -371,7 +401,7 @@ impl Strip {
         self.columns[index].selected = window;
     }
 
-    fn detach(&mut self, index: usize, id: WindowId) {
+    fn detach(&mut self, index: usize, id: WindowId, tiles: &BTreeMap<WindowId, Tile>) {
         let column = &mut self.columns[index];
         let position = column.rows.iter().position(|&row| row == id).unwrap();
         column.rows.remove(position);
@@ -381,8 +411,14 @@ impl Strip {
         }
         self.next_grouping += 1;
         column.grouping = self.next_grouping;
-        if column.rows.len() == 1 {
-            column.tabbed = false;
+        if column.tabbed {
+            // A dormant terminal and its viewer occupy one tab. Ordinary
+            // suppressed siblings, unlike a replacement, can return together.
+            column.tabbed = match column.rows.as_slice() {
+                [_] => false,
+                [a, b] => tiles[a].terminal() != Some(*b) && tiles[b].terminal() != Some(*a),
+                _ => true,
+            };
         }
         if column.selected == id {
             column.selected = column.rows[position.min(column.rows.len() - 1)];
@@ -392,26 +428,35 @@ impl Strip {
         }
     }
 
-    fn place(&mut self, id: WindowId, preset: Preset, target: Target, after: usize) {
+    fn place(
+        &mut self,
+        id: WindowId,
+        preset: Preset,
+        target: Target,
+        tiles: &BTreeMap<WindowId, Tile>,
+    ) {
         let source = self.column(id).unwrap();
         let split = matches!(target.direction, Direction::Left | Direction::Right);
         let rows = &mut self.columns[source].rows;
         if !split && rows.contains(&target.window) {
             // Reordering within a group keeps its row preference.
-            reorder(rows, id, target.window, after);
+            reorder(rows, id, target, tiles);
             return;
         }
 
-        self.detach(source, id);
+        if let Some(terminal) = tiles[&id].terminal() {
+            self.columns[source].transfer_row(id, terminal);
+        }
+        self.detach(source, id, tiles);
         let index = self.column(target.window).unwrap();
         if split {
+            let after = usize::from(target.direction == Direction::Right);
             self.add_column(index + after, id, preset);
         } else {
             self.next_grouping += 1;
             self.columns[index].grouping = self.next_grouping;
             let rows = &mut self.columns[index].rows;
-            let index = rows.iter().position(|&w| w == target.window).unwrap();
-            rows.insert(index + after, id);
+            rows.insert(drop_index(rows, target, tiles), id);
         }
     }
 }
@@ -424,9 +469,35 @@ struct Order {
     focus: Option<WindowId>,
 }
 
-fn reorder(windows: &mut [WindowId], id: WindowId, target: WindowId, after: usize) {
+fn drop_index(windows: &[WindowId], target: Target, tiles: &BTreeMap<WindowId, Tile>) -> usize {
+    let index = windows.iter().position(|&w| w == target.window).unwrap();
+    if matches!(target.direction, Direction::Right | Direction::Down) {
+        return index + 1;
+    }
+    slot_start(windows, index, tiles)
+}
+
+// Do not split a borrowed slot. Once the viewer moves away the two
+// placements are independent in this order, not necessarily the others.
+fn slot_start(windows: &[WindowId], index: usize, tiles: &BTreeMap<WindowId, Tile>) -> usize {
+    if index > 0 && tiles[&windows[index]].terminal() == Some(windows[index - 1]) {
+        return index - 1;
+    }
+    index
+}
+
+fn reorder(
+    windows: &mut [WindowId],
+    id: WindowId,
+    target: Target,
+    tiles: &BTreeMap<WindowId, Tile>,
+) {
     let from = windows.iter().position(|&w| w == id).unwrap();
-    let boundary = windows.iter().position(|&w| w == target).unwrap() + after;
+    let boundary = drop_index(windows, target, tiles);
+    move_to(windows, from, boundary);
+}
+
+fn move_to(windows: &mut [WindowId], from: usize, boundary: usize) {
     if from < boundary {
         windows[from..boundary].rotate_left(1);
     } else {
@@ -453,10 +524,6 @@ impl Order {
         if self.focus == Some(id) {
             self.focus = self.windows.get(index).or(self.windows.last()).copied();
         }
-    }
-
-    fn place(&mut self, id: WindowId, target: WindowId, after: usize) {
-        reorder(&mut self.windows, id, target, after);
     }
 
     fn swap(&mut self, a: WindowId, b: WindowId) -> bool {
@@ -516,6 +583,7 @@ pub struct Layout {
     monocle: Order,
     history: Vec<Mode>,
     raised: Option<WindowId>,
+    inherited_floats: Vec<replacement::FloatSlot>,
     // Back to front, independent of which ordinary float was last raised.
     pins: Vec<WindowId>,
     // Project a summoned window last without editing its ordinary tile,
@@ -545,6 +613,7 @@ impl Default for Layout {
             monocle: Order::default(),
             history: Vec::new(),
             raised: None,
+            inherited_floats: Vec::new(),
             pins: Vec::new(),
             scratchpad: None,
             expansion: None,
@@ -637,25 +706,14 @@ impl Layout {
         let std::collections::btree_map::Entry::Vacant(entry) = self.tiles.entry(id) else {
             return false;
         };
-        let preset = Preset::default();
-        entry.insert(Tile {
-            mapping: Mapping::Direct,
-            placement: Placement {
-                limits,
-                visible: true,
-                floating: None,
-            },
-            last_float: None,
-            presets: [preset; 2],
-            pinned_from: None,
-            simulated_fullscreen: false,
-        });
-        self.strip.insert(id, preset);
-        self.other_strip.insert(id, preset);
+        entry.insert(Tile::new(limits));
+        self.strip.insert(id, Preset::default());
+        self.other_strip.insert(id, Preset::default());
         self.master.insert(id);
         self.deck.order.insert(id);
         self.grid.insert(id);
-        self.split.insert(id);
+        self.split
+            .insert(id, |window| self.tiles[&window].terminal());
         self.monocle.insert(id);
         true
     }
@@ -669,17 +727,30 @@ impl Layout {
     }
 
     /// Retire missing placements through the same succession rules as a close.
-    pub(crate) fn retain(&mut self, mut keep: impl FnMut(WindowId) -> bool) {
+    pub(crate) fn retain(
+        &mut self,
+        mut keep: impl FnMut(WindowId) -> bool,
+        focused: impl Fn(WindowId) -> bool,
+    ) {
         let removed: Vec<_> = self.tiles.keys().copied().filter(|&id| !keep(id)).collect();
         for id in removed {
-            self.remove(id);
+            self.remove_member(id, &focused);
         }
     }
 
     pub fn remove(&mut self, id: WindowId) -> bool {
+        let focused = self.strip.insert_after == Some(id);
+        self.remove_member(id, |_| focused)
+    }
+
+    fn remove_member(&mut self, id: WindowId, focused: impl FnOnce(WindowId) -> bool) -> bool {
         let Some(tile) = self.tiles.remove(&id) else {
             return false;
         };
+        self.release_float_slot(id, &tile);
+        if let Some(pair) = tile.pair {
+            self.release_pair(id, pair, focused);
+        }
         if self.summoned(id) {
             self.scratchpad = None;
         }
@@ -687,9 +758,8 @@ impl Layout {
             self.pins.retain(|&pin| pin != id);
         }
         let summoned = self.scratchpad.map(|(window, _)| window);
-        let tiled = |window| self.tiles[&window].tiled() && Some(window) != summoned;
-        self.strip.remove(id, tiled);
-        self.other_strip.remove(id, tiled);
+        self.strip.remove(id, &self.tiles, summoned);
+        self.other_strip.remove(id, &self.tiles, summoned);
         if self.raised == Some(id) {
             self.raised = None;
         }
@@ -1094,11 +1164,7 @@ impl Layout {
         if id == target.window || !self.tiles.contains_key(&target.window) {
             return false;
         }
-        let after = usize::from(matches!(
-            target.direction,
-            Direction::Right | Direction::Down
-        ));
-        match self.mode {
+        let order = match self.mode {
             Mode::Scroll | Mode::Vertical => {
                 let preset = tile.presets[self.mode.strip_index()];
                 let direction = self.mode.direction(target.direction);
@@ -1109,15 +1175,21 @@ impl Layout {
                         direction,
                         ..target
                     },
-                    after,
+                    &self.tiles,
                 );
+                return true;
             }
-            Mode::Master => self.master.place(id, target.window, after),
-            Mode::Deck => self.deck.order.place(id, target.window, after),
-            Mode::Grid => self.grid.place(id, target.window, after),
-            Mode::Split => self.split.place(id, target),
-            Mode::Monocle => self.monocle.place(id, target.window, after),
-        }
+            Mode::Split => {
+                self.split
+                    .place(id, target, self.tiles[&target.window].terminal());
+                return true;
+            }
+            Mode::Master => &mut self.master,
+            Mode::Deck => &mut self.deck.order,
+            Mode::Grid => &mut self.grid,
+            Mode::Monocle => &mut self.monocle,
+        };
+        reorder(&mut order.windows, id, target, &self.tiles);
         true
     }
 

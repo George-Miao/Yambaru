@@ -1,3 +1,4 @@
+use super::solve::Projection;
 use super::{Column, Direction, Layer, Layout, Preset, Ratio, Rect, Target, Width};
 use crate::WindowId;
 
@@ -115,7 +116,14 @@ impl Layout {
 
     fn remember_fit(&mut self, index: usize, window: WindowId) {
         let column = &self.strip.columns[index];
-        if column.rows.len() == 1 {
+        // The dormant terminal isn't a second row sharing this width.
+        // The viewer must keep its own fit if it outlives that terminal.
+        if column.rows.len() == 1
+            || (column.rows.len() == 2
+                && self.tiles[&window]
+                    .terminal()
+                    .is_some_and(|terminal| column.rows.contains(&terminal)))
+        {
             self.tiles.get_mut(&window).unwrap().presets[self.mode.strip_index()] = column.preset;
         }
     }
@@ -146,7 +154,9 @@ impl Layout {
         }
         if let Some((owner, visible)) = guard
             && self.tile_column(owner).is_some()
-            && !self.keep_visible(output, owner, visible)
+            && !self.current_projection(output).is_ok_and(|mut projection| {
+                self.keep_visible(output, owner, visible, &mut projection)
+            })
         {
             let column = &mut self.strip.columns[index];
             column.preset.fit = old_fit;
@@ -159,22 +169,22 @@ impl Layout {
         true
     }
 
-    fn keep_visible(
+    pub(super) fn keep_visible(
         &mut self,
         output: Rect,
         owner: WindowId,
         visible: impl Fn(Rect, Rect) -> bool,
+        projection: &mut Projection,
     ) -> bool {
-        let project = |layout: &Layout| {
-            let p = layout.current_projection(output).ok()?;
-            let slot = p.plan.slots.into_iter().find(|s| s.window == owner)?;
+        let placement = |p: &Projection| {
+            let slot = p.plan.slots.iter().find(|s| s.window == owner)?;
             Some((
                 p.view?,
                 slot.rect,
                 slot.clip.is_some_and(|clip| visible(slot.rect, clip)),
             ))
         };
-        let Some((view, rect, shown)) = project(self) else {
+        let Some((view, rect, shown)) = placement(projection) else {
             return false;
         };
         if shown {
@@ -192,7 +202,10 @@ impl Layout {
         };
         let anchor = self.strip.anchor.replace((owner, x));
         let pan = self.strip.pan.replace(0);
-        if project(self).is_some_and(|(_, _, shown)| shown) {
+        if let Ok(corrected) = self.current_projection(output)
+            && placement(&corrected).is_some_and(|(_, _, shown)| shown)
+        {
+            *projection = corrected;
             return true;
         }
         // Bars across the other axis cannot be fixed by panning.
@@ -255,8 +268,18 @@ impl Layout {
                         .map(|i| row + 1 + i)
                 };
                 let Some(next) = next else { return false };
-                self.strip.columns[index].rows.swap(row, next);
-                self.strip.columns[index].selected = window;
+                let column = &mut self.strip.columns[index];
+                let rows = &mut column.rows;
+                // Cross a borrowed neighbor as a unit. When moving the
+                // viewer itself, leave its dormant row where it was.
+                let start = super::slot_start(rows, next, &self.tiles);
+                if start == next && super::slot_start(rows, row, &self.tiles) == row {
+                    rows.swap(row, next);
+                } else {
+                    let boundary = if row > next { start } else { next + 1 };
+                    super::move_to(rows, row, boundary);
+                }
+                column.selected = window;
             }
             ColumnEdit::StackLeft
             | ColumnEdit::Unstack

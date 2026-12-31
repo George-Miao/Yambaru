@@ -287,10 +287,16 @@ impl State {
         let role = top(window);
         let peer = role.wl_surface().client();
         let chooser = peer.as_ref().is_some_and(server::is_portal_chooser);
-        if !chooser && self.claim_scratchpad(window, may_focus) {
+        if !chooser && self.claim_direct_launch(window, may_focus) {
             return false;
         }
         let lab = self.workspaces.as_ref().unwrap();
+        // A sibling can still match its own placement rule. It cannot
+        // turn a single launch into two simultaneous focus requests.
+        let may_focus = may_focus
+            && !peer
+                .as_ref()
+                .is_some_and(|client| lab.launches.claimed(client));
         // Keep approval visible without displacing a Monocle or expanded
         // source. Only an admitted chooser connection gets this placement.
         let placement = if chooser {

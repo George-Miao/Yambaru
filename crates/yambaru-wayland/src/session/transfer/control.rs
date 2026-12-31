@@ -49,7 +49,7 @@ impl State {
         // An outside dismissal must not restore a blocked popup parent or
         // send either edge of this click to the newly revealed surface.
         if self.dismiss_blocked_popup(self.pointer.current_focus().as_ref())
-            || (free && self.pointer_inside && self.modal_blocked(self.pointer.current_location()))
+            || (free && self.pointer_inside && self.blocked_hit(self.pointer.current_location()))
         {
             self.control_mut().unwrap().consume(code);
             self.trigger = None;
@@ -190,6 +190,7 @@ impl State {
             }
             return self.layers.iter().find(|layer| {
                 layer.surface == surface
+                    && layer.permits_input(self)
                     && layer.current(self)
                     && layer.projection.is_some_and(|view| view.target == target)
             });

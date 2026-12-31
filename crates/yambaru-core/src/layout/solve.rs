@@ -7,7 +7,7 @@ use super::resize::{Divider, Edit};
 use super::split::Cut;
 use super::{
     Center, Expansion, Insets, Layer, Layout, Limits, Mapping, MasterSplit, Mode, Order, Plan,
-    Preset, Ratio, Slot, Tab, Width,
+    Preset, Ratio, Reveal, Slot, Tab, Width,
 };
 use crate::WindowId;
 use crate::geometry::{Point, Rect, Size};
@@ -355,7 +355,7 @@ impl Grid {
             Edit::Column { window, x, .. } => Some((window, x)),
             _ => None,
         };
-        let prior = if strip.reveal.is_some() {
+        let prior = if matches!(strip.reveal, Some(Reveal::Move { .. })) {
             // The drop has already reordered the bands. Applying a preview
             // delta to the moved anchor's new coordinate would pan twice.
             strip.offset
@@ -397,14 +397,14 @@ impl Grid {
                 return Err(CoordinateOverflow);
             }
             let mut offset = prior.saturating_add(delta).clamp(start, end);
-            if let Some(request) = strip.reveal
-                && let Some(band) = self.band(request.window)
+            if let Some(Reveal::Move { window, beside }) = strip.reveal
+                && let Some(band) = self.band(window)
             {
                 let mut flush = band.x + i64::from(band.width) - width;
                 let mut leading = band.x;
                 // Expulsion can put the old group on either side. Only
                 // include it when both constrained columns and their gap fit.
-                if let Some(other) = request.beside.and_then(|id| self.band(id)) {
+                if let Some(other) = beside.and_then(|id| self.band(id)) {
                     let start = leading.min(other.x);
                     let end = flush.max(other.x + i64::from(other.width) - width);
                     if end <= start {
@@ -467,6 +467,8 @@ fn width_range(limits: impl Iterator<Item = Limits>) -> (u32, u32) {
 /// must never affect the next frame, even if its pan was clamped.
 pub(crate) struct Projection {
     pub(crate) plan: Plan,
+    handoff_failed: bool,
+    manual_pan: bool,
     deck: Option<WindowId>,
     anchor: Option<(WindowId, i64)>,
     offset: i64,
@@ -491,7 +493,39 @@ impl Layout {
     /// Project one logical output. No anchor or pan is consumed on failure.
     /// Use `Scale::pixels` on the resulting rectangles and clips per output.
     pub fn solve(&mut self, output: Rect) -> Result<Plan, CoordinateOverflow> {
-        let projection = self.current_projection(output)?;
+        let projection = self.propose(output)?;
+        self.accept(&projection);
+        Ok(projection.plan)
+    }
+
+    pub(crate) fn propose(&mut self, output: Rect) -> Result<Projection, CoordinateOverflow> {
+        let mut projection = self.current_projection(output)?;
+        if projection.anchor.is_some()
+            && let Some(Reveal::Handoff(owner)) = self.strip.reveal
+            && self.tiled(owner)
+        {
+            let client = self.mapping(owner);
+            // A successful reveal may adjust the strip to compute a new
+            // projection. Leave it speculative until the scene accepts it.
+            let anchor = self.strip.anchor;
+            let pan = self.strip.pan;
+            projection.handoff_failed = !client.live()
+                || !self.keep_visible(
+                    output,
+                    owner,
+                    |rect, clip| client.fits(rect, clip),
+                    &mut projection,
+                );
+            self.strip.anchor = anchor;
+            self.strip.pan = pan;
+        }
+        Ok(projection)
+    }
+
+    pub(crate) fn accept(&mut self, projection: &Projection) {
+        if projection.handoff_failed {
+            return;
+        }
         let opening = self.deck.opening.take();
         // Pin the mapped fallback too. An earlier provisional slot must
         // not take the stack when its first buffer eventually arrives.
@@ -513,11 +547,8 @@ impl Layout {
             self.strip.anchor = Some(anchor);
             self.strip.offset = projection.offset;
             self.strip.reveal = None;
-            if self.strip.pan.is_some() {
-                self.strip.pan = Some(0);
-            }
+            self.strip.pan = projection.manual_pan.then_some(0);
         }
-        Ok(projection.plan)
     }
 
     /// `limits` describes the eligible placements in this snapshot. Inactive
@@ -547,6 +578,8 @@ impl Layout {
                 work,
                 slots: Vec::new(),
             },
+            handoff_failed: false,
+            manual_pan: self.strip.pan.is_some(),
             deck: None,
             anchor: None,
             offset: 0,
@@ -688,7 +721,7 @@ impl Layout {
             }
         }
         let mut raised = None;
-        for (&window, tile) in &self.tiles {
+        for (window, tile) in self.float_order() {
             let p = &tile.placement;
             if let Some(request) = p.floating
                 && tile.pinned_from.is_none()

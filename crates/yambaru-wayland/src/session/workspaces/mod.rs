@@ -50,6 +50,7 @@ mod hud;
 mod indicators;
 mod interaction;
 mod labels;
+mod launch;
 mod motion;
 mod navigation;
 mod paint;
@@ -121,7 +122,7 @@ pub(super) struct Workspaces {
     // Group followers publish independently. Until their next matching
     // frame they block input locally, never the initiating keyboard.
     followers: BTreeSet<OutputId>,
-    launches: scratchpad::Launches,
+    launches: launch::Launches,
     canvases: BTreeMap<OutputId, super::projected::Canvas>,
     #[cfg(feature = "test-input")]
     manual: Option<std::time::Duration>,
@@ -153,8 +154,8 @@ pub(super) struct Workspaces {
     // Role identities survive parent changes. Membership IDs do not.
     clients: BTreeMap<u64, Client>,
     members: BTreeMap<WindowId, u64>,
-    // Maximization to restore when the owner leaves fullscreen.
-    restore: BTreeMap<WorkspaceId, WindowId>,
+    // Independent fullscreen histories for a viewer and its hidden terminal.
+    restore: BTreeSet<Placement>,
     #[cfg(feature = "test-input")]
     frame: u64,
 }
@@ -166,6 +167,9 @@ enum Focus {
     // Only automatic close recovery follows a second prune before receipt.
     Replacement(OutputId, WorkspaceId),
     Window(Window),
+    // The new owner occupies an already selected slot. Only its own frame
+    // may complete the keyboard handoff. This is not another layout edit.
+    Arrival(Placement),
     Target(Lifetime),
     Switch(Box<recent::Switch>),
     Survivor(Option<WindowId>),
@@ -195,8 +199,25 @@ fn rect(bounds: Rectangle<i32, Logical>) -> Rect {
 
 impl Workspaces {
     pub(super) fn switching_workspace(&self) -> bool {
-        matches!(self.pending_focus, Some(Focus::Workspace(output, workspace, _))
-            if self.scene.desktop().active(output) == Some(workspace))
+        match self.pending_focus {
+            Some(Focus::Workspace(output, workspace, _)) => {
+                self.scene.desktop().active(output) == Some(workspace)
+            }
+            // The outgoing terminal may unmap before the child's first flip.
+            Some(Focus::Arrival(_)) => true,
+            _ => false,
+        }
+    }
+
+    // An incoming child has no presented owner to look up on disconnect.
+    // Remember its membership instead of an outgoing tagged terminal that
+    // can acquire a different controller while this home is detached.
+    fn arrival(&self, head: usize) -> Option<Lifetime> {
+        let Some(Focus::Arrival(placement)) = self.pending_focus else {
+            return None;
+        };
+        let output = self.heads.get(&head)?.0;
+        self.scene.control().lifetime(Target { output, placement })
     }
 
     fn pending_pad(&self) -> Option<Target> {
@@ -227,7 +248,7 @@ impl Workspaces {
             corners: corners::Trigger::default(),
             groups: WorkspaceGroups::default(),
             followers: BTreeSet::new(),
-            launches: scratchpad::Launches::default(),
+            launches: launch::Launches::default(),
             canvases: BTreeMap::new(),
             #[cfg(feature = "test-input")]
             manual: None,
@@ -259,7 +280,7 @@ impl Workspaces {
             open_on: 0,
             clients: BTreeMap::new(),
             members: BTreeMap::new(),
-            restore: BTreeMap::new(),
+            restore: BTreeSet::new(),
             #[cfg(feature = "test-input")]
             frame: 0,
         })
@@ -795,6 +816,7 @@ impl State {
             .iter()
             .any(|layer| {
                 layer.window == *window
+                    && layer.permits_input(self)
                     && layer.current(self)
                     && layer
                         .projection
@@ -807,10 +829,12 @@ impl State {
     // actually presents. Do not send new presses to a retired placement.
     pub(super) fn workspace_keyboard_blocked(&self) -> bool {
         self.workspaces.as_ref().is_some_and(|lab| {
-            matches!(lab.pending_focus, Some(Focus::Survivor(_)))
-                || self.focused().is_some_and(|window| {
-                    self.visible_owner(window).is_none() || !self.modal_allows(window)
-                })
+            matches!(
+                lab.pending_focus,
+                Some(Focus::Survivor(_) | Focus::Arrival(_))
+            ) || self.focused().is_some_and(|window| {
+                self.visible_owner(window).is_none() || !self.modal_allows(window)
+            })
         })
     }
 
@@ -825,7 +849,12 @@ impl State {
         if defer
             && matches!(
                 lab.pending_focus,
-                Some(Focus::Workspace(..) | Focus::Replacement(..) | Focus::Switch(_))
+                Some(
+                    Focus::Workspace(..)
+                        | Focus::Replacement(..)
+                        | Focus::Arrival(_)
+                        | Focus::Switch(_)
+                )
             )
         {
             return true;
@@ -841,17 +870,37 @@ impl State {
         defer
     }
 
+    pub(super) fn retire_last_input(&mut self, head: usize) {
+        // Another home can already be parked when its final peer goes
+        // away. Seat cancellation alone must not supersede that request.
+        let arrival = self
+            .workspaces
+            .as_ref()
+            .and_then(|lab| lab.arrival(head))
+            .or_else(|| self.parked_owner());
+        self.cancel_input();
+        if let Some(owner) = arrival {
+            let lab = self.workspaces.as_mut().unwrap();
+            lab.displaced = Some((owner, lab.focus_revision));
+        }
+    }
+
     pub(super) fn retire_workspace_focus(&mut self, head: usize) {
         let lab = self.workspaces.as_ref().expect("workspace session");
         let output = lab.heads[&head].0;
-        if lab.keyboard_output != Some(output) {
+        let arrival = lab.arrival(head);
+        if arrival.is_none() && (lab.keyboard_output != Some(output) || self.focused().is_none()) {
             return;
         }
-        let Some(window) = self.focused() else { return };
-        let family = lab.family(window);
+        let family = self.focused().and_then(|window| lab.family(window));
         let pending = self.workspaces.as_mut().unwrap().pending_focus.take();
         self.focus(None);
-        self.workspaces.as_mut().unwrap().pending_focus = match pending {
+        let lab = self.workspaces.as_mut().unwrap();
+        lab.pending_focus = match pending {
+            Some(Focus::Arrival(_)) => {
+                lab.displaced = arrival.map(|owner| (owner, lab.focus_revision));
+                None
+            }
             None => Some(Focus::Survivor(family)),
             Some(Focus::Workspace(id, ..)) if id == output => Some(Focus::Survivor(family)),
             Some(Focus::Target(lifetime)) if lifetime.target().output == output => {
@@ -898,9 +947,36 @@ impl State {
     }
 
     pub(super) fn focus_workspace(&mut self) {
-        if !self.navigation_blocked() {
-            self.restore_workspace_focus(None);
+        if self.navigation_blocked() {
+            return;
         }
+        // The first flip after losing every head happened with the keyboard
+        // inactive. Apply the saved home before consulting shell stack order.
+        let lab = self.workspaces.as_ref().expect("workspace session");
+        if let Some(owner) = self.parked_owner() {
+            let workspace = owner.target().placement.workspace;
+            let desktop = lab.scene.desktop();
+            if let Some(output) = desktop.output(workspace)
+                && desktop.active(output) == Some(workspace)
+                && !lab.parked.contains(&output)
+            {
+                // A peer can present first. Only the home receipt may
+                // complete this return; a newer seat action still wins.
+                if let Some(window) = self.returning_window(output) {
+                    self.focus(Some(&window));
+                    return;
+                }
+                if !lab.displayed.contains_key(&output) {
+                    // There is no deliberate background focus. If this head
+                    // disappears before its first receipt, a surviving head
+                    // must resume recovery on its next confirmed frame.
+                    self.workspaces.as_mut().unwrap().pending_focus =
+                        Some(Focus::Survivor(Some(owner.target().placement.window)));
+                    return;
+                }
+            }
+        }
+        self.restore_workspace_focus(None);
     }
 
     fn confirm_workspace_focus(&mut self, output: OutputId, revision: u64) {
@@ -945,6 +1021,17 @@ impl State {
                 let window = self.modal_for(window).unwrap_or(window);
                 if self.visible_owner(window) == Some(output) {
                     let window = window.clone();
+                    self.focus(Some(&window));
+                }
+            }
+            Some(Focus::Arrival(placement)) => {
+                let target = Target {
+                    output,
+                    placement: *placement,
+                };
+                if lab.scene.control().owner(placement.window) == Some(target)
+                    && let Some(window) = self.presented_window(target, None)
+                {
                     self.focus(Some(&window));
                 }
             }

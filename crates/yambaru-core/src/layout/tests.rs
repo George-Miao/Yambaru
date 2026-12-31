@@ -4,6 +4,7 @@ use crate::geometry::{Point, Scale};
 mod columns;
 mod deck;
 mod heights;
+mod replacement;
 mod split;
 mod tabs;
 mod vertical;

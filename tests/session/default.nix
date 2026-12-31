@@ -121,6 +121,27 @@ let
           modifiers = [ "super" ];
           action = "quit";
         }
+        {
+          code = 21;
+          modifiers = [ "super" ];
+          action = "replace-terminal";
+          app_id = "from-settings";
+          command = [
+            "sh"
+            "-ec"
+            ''
+              test "$WAYLAND_SOCKET" -ge 3
+              test -S "/proc/self/fd/$WAYLAND_SOCKET"
+              export WAYLAND_DEBUG=client
+              exec foot --app-id=settings-viewer 2>"$XDG_RUNTIME_DIR/settings-viewer.trace"
+            ''
+          ];
+        }
+        {
+          code = 16;
+          modifiers = [ "super" ];
+          action = "close";
+        }
       ];
     };
   };
@@ -368,6 +389,23 @@ let
     desktop.screencast = false;
     desktop.global_shortcuts = false;
     keyboard.extra_bindings = [ assist ];
+  };
+  replaceTerminal = {
+    code = 21;
+    action = "replace-terminal";
+    app_id = "org.example.Terminal";
+    command = [
+      "editor"
+      ""
+      "literal; $HOME"
+    ];
+  };
+  terminalProfile = file {
+    keyboard.bindings = [
+      enterMode
+      (replaceTerminal // { cooldown_ms = 100; })
+    ];
+    keyboard.modes.Arrange = [ replaceTerminal ];
   };
   globalProfile = file globalKeys;
   globalConflict = file (
@@ -1476,6 +1514,26 @@ in
     assert !(rejected { desktop.show_fps = true; });
     assert rejected { desktop.xwayland = "true"; };
     assert rejected { desktop.screen_reader = "true"; };
+    assert rejected { keyboard.modes.Arrange = [ (replaceTerminal // { cooldown_ms = 1; }) ]; };
+    assert lib.all
+      (
+        binding:
+        rejected { keyboard.extra_bindings = [ binding ]; }
+        && rejected { keyboard.modes.Arrange = [ binding ]; }
+      )
+      [
+        (removeAttrs replaceTerminal [ "app_id" ])
+        (removeAttrs replaceTerminal [ "command" ])
+        (replaceTerminal // { app_id = ""; })
+        (replaceTerminal // { app_id = "org.example.*"; })
+        (replaceTerminal // { command = [ ]; })
+        (replaceTerminal // { command = [ " " ]; })
+        (replaceTerminal // { command = "editor"; })
+        (replaceTerminal // { name = "notes"; })
+        (replaceTerminal // { workspace = 1; })
+        (replaceTerminal // { trigger = "release"; })
+        (replaceTerminal // { trigger = "repeat"; })
+      ];
     assert rejected { keyboard.modes.Arrange = [ assist ]; };
     assert lib.all (binding: rejected { keyboard.extra_bindings = [ binding ]; }) [
       (removeAttrs assist [ "app_id" ])
@@ -2151,6 +2209,13 @@ in
       opted_out = config.with_name("no-reload.toml")
       opted_out.symlink_to("${disableReload}")
       run([*check, opted_out], env={}, timeout=10, check=True)
+
+      terminal = tomllib.loads(Path("${terminalProfile}").read_text())["keyboard"]
+      replace = {"code": 21, "action": "replace-terminal", "app_id": "org.example.Terminal",
+                 "command": ["editor", "", "literal; $HOME"]}
+      assert terminal["bindings"][1] == {**replace, "cooldown_ms": 100}
+      assert terminal["modes"]["Arrange"] == [replace]
+      run([*check, "${terminalProfile}"], env={}, timeout=10, check=True)
 
       # A window grant needs neither of the portal services.
       assist = tomllib.loads(Path("${assistProfile}").read_text())

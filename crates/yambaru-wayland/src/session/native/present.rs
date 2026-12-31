@@ -103,7 +103,7 @@ impl State {
     }
 
     pub(super) fn retire_scanout(&mut self, id: usize) {
-        self.cancel_input();
+        self.retire_last_input(id);
         self.keyboard_active = false;
         if self.workspaces.is_none() {
             self.layers.clear();

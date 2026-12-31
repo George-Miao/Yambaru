@@ -22,6 +22,7 @@ use crate::{GrabOwner, GraphicsConfig, OutputConfig, SceneProfile, SignalPolicy,
 mod assist;
 mod capture;
 mod corners;
+mod direct;
 mod feedback;
 mod help;
 mod layout;
@@ -33,6 +34,7 @@ mod rejected;
 mod scratchpad;
 mod shortcuts;
 mod switch;
+mod terminal;
 
 // Use the desktop policy and a real XDG client on a local software output.
 // Only the guest binds a native seat and provides actual DRM flips.

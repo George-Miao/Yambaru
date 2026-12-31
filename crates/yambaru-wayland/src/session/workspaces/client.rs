@@ -19,6 +19,7 @@ use yambaru_core::{OutputId, Placement, WindowId, WorkspaceId, scene};
 
 use super::super::buffer;
 use super::super::shell::{key, top};
+use super::launch::Destination;
 use super::rules::Initial;
 use super::{Focus, PlacementEffect, Policy, State, Workspaces, rect};
 
@@ -204,16 +205,25 @@ impl Workspaces {
         });
     }
 
+    pub(in crate::session) fn closing_viewer(&self, root: &Window, focused: &Window) -> bool {
+        let Some(Role::Member(viewer, _)) = self.clients.get(&key(root)).map(|client| &client.role)
+        else {
+            return false;
+        };
+        self.family(focused) == Some(*viewer)
+            && self.scene.desktop().terminal_for(*viewer).is_some()
+    }
+
     pub(in crate::session) fn close(&mut self, window: &Window) -> Option<WorkspaceId> {
-        self.background.withdraw(key(window));
-        self.launches.take(key(window));
+        let key = key(window);
+        self.background.withdraw(key);
+        self.launches.unmap(key);
         self.activation.revoke(top(window).wl_surface());
         if matches!(&self.pending_focus, Some(Focus::Window(pending)) if pending == window) {
             self.pending_focus = None;
         }
         // A submitted switch may already have withdrawn the outgoing
         // controller. Read its receipt before retiring the surface.
-        let key = key(window);
         let outgoing = self.keyboard_output.and_then(|output| {
             let workspace = self.displayed.get(&output)?.workspace;
             let window = self.clients.get(&key)?.family()?;
@@ -237,7 +247,8 @@ impl Workspaces {
             self.keyboard_output == Some(target.output)
                 && self.scene.desktop().active(target.output) == Some(target.placement.workspace)
         });
-        let pending_tab = match self.pending_focus {
+        let replaced = self.scene.desktop().terminal_for(id).is_some();
+        let pending_selection = match self.pending_focus {
             Some(Focus::Target(lifetime)) => {
                 let target = lifetime.target();
                 target.placement.window == id
@@ -255,10 +266,26 @@ impl Workspaces {
             }
             _ => false,
         };
+        // Before releasing the loan, redirect an interrupted home request
+        // to the member underneath. Keep its revision: a later keyboard
+        // choice, a different membership, or a tagged copy cannot claim it.
+        if let Some((requested, _)) = &mut self.displaced
+            && requested.target().placement.window == id
+            && let Some(terminal) = requested.covered_terminal(self.scene.desktop())
+        {
+            *requested = terminal;
+        }
         self.scene.desktop_mut().close(id).expect("live membership");
         let desktop = self.scene.desktop();
         match self.pending_focus {
-            Some(Focus::Target(lifetime)) if pending_tab => {
+            Some(Focus::Arrival(slot)) if slot.window == id => {
+                self.focus_revision += 1;
+                self.pending_focus = desktop
+                    .output(slot.workspace)
+                    .filter(|&output| desktop.active(output) == Some(slot.workspace))
+                    .map(|output| Focus::Workspace(output, slot.workspace, None));
+            }
+            Some(Focus::Target(lifetime)) if pending_selection => {
                 // The destination can close between solve and flip. Invalidate
                 // its queued receipt and recover on the replacement's first
                 // flip.
@@ -295,7 +322,9 @@ impl Workspaces {
         (shown.workspace == owner.placement.workspace
             && shown.preview.is_none()
             && !shown.targets.is_passive()
-            && (outgoing.is_some() || next != shown.workspace))
+            // A terminal covered by this child is not a visible fallback
+            // yet. Its own first return frame must carry the handoff.
+            && (replaced || outgoing.is_some() || next != shown.workspace))
             .then_some(next)
     }
 
@@ -383,21 +412,21 @@ impl Workspaces {
         match (kind, set) {
             (Expansion::Maximized, _) if current == fullscreen => {
                 if set {
-                    self.restore.insert(workspace, window);
+                    self.restore.insert(placement);
                 } else {
-                    self.restore.remove(&workspace);
+                    self.restore.remove(&placement);
                 }
             }
             (Expansion::Fullscreen, true) if current != fullscreen => {
                 if current == maximized {
-                    self.restore.insert(workspace, window);
+                    self.restore.insert(placement);
                 } else {
-                    self.restore.remove(&workspace);
+                    self.restore.remove(&placement);
                 }
                 layout.expand(fullscreen);
             }
             (Expansion::Fullscreen, false) if current == fullscreen => {
-                let restore = self.restore.remove(&workspace) == Some(window);
+                let restore = self.restore.remove(&placement);
                 layout.expand(if restore { maximized } else { None });
             }
             (Expansion::Maximized, true) => {
@@ -493,7 +522,6 @@ impl Workspaces {
             let top = top(&client.window);
             let parent = top.parent();
             if parent.is_some() {
-                self.launches.take(key);
                 client.initial = None;
             }
             match (&mut client.role, parent) {
@@ -510,6 +538,7 @@ impl Workspaces {
                         client.respond |= !top.is_initial_configure_sent();
                         continue;
                     }
+                    let direct = self.launches.claimed(&peer);
                     let desktop = self.scene.desktop_mut();
                     // An app launch does not reserve a destination. Choose
                     // from the live presentations when membership is formed.
@@ -543,22 +572,25 @@ impl Workspaces {
                         // there is a real workspace to own the membership.
                         continue;
                     };
-                    let arrival = self.launches.take(key);
-                    let origin =
-                        arrival
-                            .as_ref()
-                            .and_then(|(_, origin)| *origin)
-                            .filter(|origin| {
-                                origin.revision == self.focus_revision
-                                    && desktop.active(origin.output) == Some(origin.workspace)
-                            });
+                    let arrival = self.launches.arrival(key);
+                    let origin = arrival.and_then(|(_, origin)| origin).filter(|origin| {
+                        origin.revision == self.focus_revision
+                            && desktop.active(origin.output) == Some(origin.workspace)
+                    });
                     let workspace = origin.map_or(workspace, |origin| origin.workspace);
+                    let follow = origin.filter(|_| {
+                        self.pending_focus.is_none()
+                            && self.follow.is_none()
+                            && self.reveal.is_none()
+                            && !self.navigation.active()
+                            && self.dialog.is_none()
+                    });
                     let window = desktop.open(workspace).map_err(io::Error::other)?;
                     self.members.insert(window, key);
                     client.last_focus = 0;
                     client.role =
                         Role::Member(window, mem::take(history).into_surface(window, LAYOUT_WAIT));
-                    if let Some((name, _)) = arrival {
+                    if let Some((Destination::Scratchpad(name), _)) = arrival {
                         let output = desktop.output(workspace).expect("live launch workspace");
                         let area = self
                             .heads
@@ -573,18 +605,23 @@ impl Workspaces {
                             area,
                             client.committed_size()
                         ));
-                        if origin.is_some()
-                            && self.pending_focus.is_none()
-                            && self.follow.is_none()
-                            && self.reveal.is_none()
-                            && !self.navigation.active()
-                            && self.dialog.is_none()
+                        if follow.is_some()
                             && let Some(ScratchChange::Shown(placement)) =
-                                self.scene.toggle_named_scratchpad(workspace, &name)
+                                self.scene.toggle_named_scratchpad(workspace, name)
                         {
                             self.follow = Some(Target { output, placement });
                         }
-                    } else if client.registered == self.focus_revision
+                    } else if let Some((Destination::Terminal { from, .. }, _)) = arrival {
+                        if follow.is_some() && self.scene.replace_terminal(*from, window) {
+                            // The layout already selected this slot. A second
+                            // explicit focus command would recenter a panned
+                            // strip.
+                            self.focus_revision += 1;
+                            self.pending_focus =
+                                Some(Focus::Arrival(Placement { window, workspace }));
+                        }
+                    } else if !direct
+                        && client.registered == self.focus_revision
                         && self.scene.control().grab().is_none()
                         && !self.navigation.active()
                         && self.dialog.is_none()
@@ -624,6 +661,12 @@ impl Workspaces {
                 waiting.push(id);
             }
         }
+        // A mapped client waiting for the first connected head keeps the
+        // claim. A completed promotion or a new parent consumes it.
+        self.launches.retire_maps(|root| {
+            let client = &self.clients[&root];
+            client.surface().is_some() || top(&client.window).parent().is_some()
+        });
         for id in waiting {
             let client = self.clients.get_mut(&self.members[&id]).unwrap();
             let Some(Initial::Waiting(decision)) = client.initial.take() else {
@@ -657,11 +700,14 @@ impl Workspaces {
     pub(super) fn configure(&mut self, started: Instant) -> io::Result<()> {
         let now = started.elapsed();
         let control = self.scene.control();
-        self.restore.retain(|workspace, window| {
+        let desktop = self.scene.desktop();
+        self.restore.retain(|&Placement { window, workspace }| {
             self.scene
-                .layout(*workspace)
+                .layout(workspace)
                 .and_then(|layout| layout.expansion())
-                == Some((*window, Expansion::Fullscreen))
+                == Some((window, Expansion::Fullscreen))
+                || (desktop.home(window) == Some(workspace)
+                    && desktop.replacement_for(window).is_some())
         });
         self.waiting.clear();
         for client in self.clients.values_mut() {

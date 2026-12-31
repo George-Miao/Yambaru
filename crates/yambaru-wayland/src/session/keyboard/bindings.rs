@@ -99,6 +99,7 @@ impl Action {
                     | Self::EnterMode(_)
                     | Self::SwitchWindow(_)
                     | Self::ToggleScratchWorkspace
+                    | Self::ReplaceTerminal { .. }
                     | Self::ToggleVertical
                     | Self::ToggleGrid
                     | Self::ToggleMonocle
@@ -481,35 +482,34 @@ impl Table<'_> {
                     "shortcut label requires 1-96 bytes without controls or surrounding whitespace",
                 ));
             }
-            let app = match &binding.action {
-                Action::GlobalShortcut { app_id, .. } | Action::AssistWindow { app_id, .. } => {
-                    Some(app_id)
-                }
-                _ => None,
-            };
-            if nested && (app.is_some() || binding.action == Action::StopGlobalShortcuts) {
+            let requires_super = matches!(
+                binding.action,
+                Action::GlobalShortcut { .. } | Action::AssistWindow { .. }
+            );
+            if nested && (requires_super || binding.action == Action::StopGlobalShortcuts) {
                 return Err(invalid("this shortcut requires a base binding"));
             }
-            if let Some(app_id) = app {
-                if !binding.modifiers.logo {
-                    return Err(invalid("application shortcuts require Super"));
-                }
-                if !(1..=255).contains(&app_id.len())
+            if requires_super && !binding.modifiers.logo {
+                return Err(invalid("application shortcuts require Super"));
+            }
+            if let Action::GlobalShortcut { app_id, .. }
+            | Action::AssistWindow { app_id, .. }
+            | Action::ReplaceTerminal { app_id, .. } = &binding.action
+                && (!(1..=255).contains(&app_id.len())
                     || !app_id
                         .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
-                {
-                    return Err(invalid(
-                        "shortcut app_id requires 1-255 ASCII letters, digits, dots, hyphens or \
-                         underscores",
-                    ));
-                }
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_')))
+            {
+                return Err(invalid(
+                    "shortcut app_id requires 1-255 ASCII letters, digits, dots, hyphens or \
+                     underscores",
+                ));
             }
             let mode_key = nested || matches!(binding.action, Action::EnterMode(_));
             if mode_key && (binding.trigger != Trigger::Press || binding.cooldown_ms != 0) {
                 return Err(invalid("mode shortcuts require a press without cooldown"));
             }
-            if (app.is_some() || binding.action.protective())
+            if (requires_super || binding.action.protective())
                 && (binding.trigger != Trigger::Press || binding.cooldown_ms != 0)
             {
                 return Err(invalid("this shortcut requires a press without cooldown"));
@@ -528,8 +528,10 @@ impl Table<'_> {
             {
                 return Err(invalid("close, quit and spawn shortcuts cannot repeat"));
             }
-            if let Action::Spawn(argv) = &binding.action {
-                validate_command(argv)?;
+            if let Action::Spawn(command) | Action::ReplaceTerminal { command, .. } =
+                &binding.action
+            {
+                validate_command(command)?;
             }
             if let Action::AssistWindow { command, .. } = &binding.action {
                 validate_command(command)?;
@@ -578,7 +580,7 @@ impl Table<'_> {
                         "mode shortcut conflicts with a protective shortcut",
                     ));
                 }
-                if (switching || mode_key || app.is_some()) && !reachable(map, blocked, chord) {
+                if (switching || mode_key || requires_super) && !reachable(map, blocked, chord) {
                     if implicit {
                         continue;
                     }

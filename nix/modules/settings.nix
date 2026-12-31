@@ -369,6 +369,7 @@ let
           "close"
           "quit"
           "spawn"
+          "replace-terminal"
         ]
       );
       description = "Desktop action to perform.";
@@ -379,7 +380,8 @@ let
       Use 1 to 96 UTF-8 bytes, with no control characters or surrounding whitespace.
     '';
     app_id = optional (types.strMatching "[a-zA-Z0-9._-]{1,255}") ''
-      Exact case-sensitive Wayland application ID for global-shortcut or assist-window.
+      Exact case-sensitive Wayland application ID for global-shortcut, assist-window
+      or the focused source of replace-terminal.
     '';
     name = optional (types.strMatching "[a-zA-Z0-9._-]{1,64}") ''
       Case-sensitive scratchpad, shortcut mode, global shortcut ID or workspace tag.
@@ -387,7 +389,7 @@ let
       Bindings for the same scratchpad must use identical commands.
     '';
     command = optional argv ''
-      Literal argument vector for spawn, scratchpad or assist-window only.
+      Literal argument vector for spawn, scratchpad, replace-terminal or assist-window.
       For assist-window, use a trusted helper with an absolute executable path.
       Press its base Super shortcut while the matching window is focused.
     '';
@@ -470,7 +472,7 @@ let
   checkBinding =
     inMode: b:
     let
-      targeted = b.action == "global-shortcut" || b.action == "assist-window";
+      requiresSuper = b.action == "global-shortcut" || b.action == "assist-window";
     in
     assert lib.assertMsg (
       (b ? code) != (b ? symbol)
@@ -487,13 +489,13 @@ let
       ] == (b ? name)
     ) "Set name exactly for scratchpads, shortcut modes, global shortcuts and workspace tags.";
     assert lib.assertMsg (
-      targeted == (b ? app_id)
-    ) "Set app_id exactly for global-shortcut and assist-window.";
+      (requiresSuper || b.action == "replace-terminal") == (b ? app_id)
+    ) "Set app_id exactly for global-shortcut, assist-window and replace-terminal.";
     assert lib.assertMsg (
-      !targeted || lib.elem "super" (b.modifiers or [ ])
+      !requiresSuper || lib.elem "super" (b.modifiers or [ ])
     ) "Yambaru global-shortcut and assist-window require Super.";
     assert lib.assertMsg (
-      !inMode || (!targeted && b.action != "stop-global-shortcuts")
+      !inMode || (!requiresSuper && b.action != "stop-global-shortcuts")
     ) "Yambaru global shortcuts, their stop key and assist-window cannot be bound in a mode.";
     assert lib.assertMsg (
       b.action != "enter-mode" || modeName.check b.name
@@ -502,9 +504,10 @@ let
       lib.elem b.action [
         "spawn"
         "scratchpad"
+        "replace-terminal"
         "assist-window"
       ] == (b ? command)
-    ) "Set command exactly for spawn, scratchpad and assist-window.";
+    ) "Set command exactly for spawn, scratchpad, replace-terminal and assist-window.";
     assert lib.assertMsg (
       b.action != "assist-window" || lib.hasPrefix "/" (builtins.head b.command)
     ) "Yambaru assist-window requires an absolute executable path.";
@@ -522,7 +525,7 @@ let
     assert lib.assertMsg (
       !(
         inMode
-        || targeted
+        || requiresSuper
         || lib.elem b.action [
           "lock"
           "stop-sharing"
@@ -573,6 +576,7 @@ let
         "screenshot-output"
         "screenshot-window"
         "toggle-scratch-workspace"
+        "replace-terminal"
         "move-to-previous-workspace"
         "move-to-next-workspace"
         "move-column-left"

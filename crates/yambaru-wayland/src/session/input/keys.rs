@@ -57,6 +57,11 @@ impl Keys {
         self.policy.can_recover_scratchpad()
     }
 
+    pub(in crate::session) fn cancel_terminal_requests(&mut self) {
+        self.requests
+            .retain(|request| !matches!(request, Request::ReplaceTerminal { .. }));
+    }
+
     pub(in crate::session) fn request(&mut self, request: Request) -> bool {
         // Limit the work between dispatches, reserving a final quit even
         // when a burst of presses has exhausted the spawn budget.
@@ -246,6 +251,7 @@ impl State {
         self.clear_resize_click();
         self.keys.inhibition = Inhibition::None;
         self.keys.requests.clear();
+        self.cancel_direct_requests();
         self.keys.releases.clear();
         let time = self.time();
         let now = Instant::now();

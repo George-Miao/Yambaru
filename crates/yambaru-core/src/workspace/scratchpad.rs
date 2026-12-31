@@ -94,7 +94,11 @@ impl Desktop {
         let space = self.visible_space(workspace)?;
         let skip = usize::from(cycle && self.summoned().is_some_and(|p| p.workspace == workspace));
         let (index, &window) = self.pool.iter().enumerate().skip(skip).find(|&(_, &id)| {
-            target.is_none_or(|window| window == id) && !space.hides(id, &self.windows[&id])
+            let placement = Placement {
+                window: id,
+                workspace,
+            };
+            target.is_none_or(|window| window == id) && !space.hides(placement, &self.windows[&id])
         })?;
         self.dismiss();
         self.pool.rotate_left(index);

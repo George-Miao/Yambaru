@@ -63,7 +63,7 @@ impl Scene {
         let resident = Placement { window, workspace };
         let current = |p| {
             self.desktop
-                .joined(p)
+                .slot_join(p)
                 .is_some_and(|join| join <= state.last_join)
         };
         resident != placement
@@ -358,6 +358,23 @@ impl Scene {
         let Some(rows @ [_, _, ..]) = layout.column_members(source.window) else {
             return self.move_home(from, workspace);
         };
+        // A terminal keeps a dormant row, not a second resident to move.
+        // Snapshot before moving the child makes that row eligible again.
+        let dormant = |&window: &WindowId| self.desktop.replaced(Placement { window, ..source });
+        let moving;
+        let rows = if rows.iter().any(dormant) {
+            moving = rows
+                .iter()
+                .copied()
+                .filter(|id| !dormant(id))
+                .collect::<Vec<_>>();
+            if moving.len() < 2 {
+                return self.move_home(from, workspace);
+            }
+            moving.as_slice()
+        } else {
+            rows
+        };
         if !self.anchored(from)
             || self.control.grab().is_some()
             || self.desktop.output(workspace) != Some(origin.output)
@@ -600,7 +617,7 @@ impl Scene {
         self.control.lifetime(self.control.owner(window)?)
     }
 
-    fn anchored(&self, origin: Lifetime) -> bool {
+    pub(super) fn anchored(&self, origin: Lifetime) -> bool {
         origin.current(&self.desktop)
             && self.controller(origin.target().placement.window) == Some(origin)
     }

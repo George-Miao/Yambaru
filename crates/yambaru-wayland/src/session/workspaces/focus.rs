@@ -314,18 +314,21 @@ impl State {
         self.presented_window(target, None)
     }
 
-    pub(super) fn returning_window(&self, output: OutputId) -> Option<Window> {
+    pub(super) fn parked_owner(&self) -> Option<Lifetime> {
         let lab = self.workspaces.as_ref()?;
         let (previous, revision) = lab.displaced?;
-        let placement = previous.target().placement;
-        let desktop = lab.scene.desktop();
-        if revision != lab.focus_revision
-            || lab.keyboard_output.is_some()
-            || self.focused().is_some()
-            || !matches!(lab.pending_focus, None | Some(Focus::Survivor(_)))
-            || desktop.active(output) != Some(placement.workspace)
-            || !previous.still_joined(desktop)
-        {
+        (revision == lab.focus_revision
+            && lab.keyboard_output.is_none()
+            && self.focused().is_none()
+            && matches!(lab.pending_focus, None | Some(Focus::Survivor(_)))
+            && previous.still_joined(lab.scene.desktop()))
+        .then_some(previous)
+    }
+
+    pub(super) fn returning_window(&self, output: OutputId) -> Option<Window> {
+        let placement = self.parked_owner()?.target().placement;
+        let lab = self.workspaces.as_ref()?;
+        if lab.scene.desktop().active(output) != Some(placement.workspace) {
             return None;
         }
         if let Some(target) = lab.scene.control().owner(placement.window) {
@@ -548,6 +551,15 @@ impl State {
             return;
         }
         let lab = self.workspaces.as_mut().unwrap();
+        // Rejecting the first projection restores the terminal selection.
+        // A donor that simply closed leaves the viewer selected and still
+        // entitled to its first confirmed receipt.
+        if let Some(Focus::Arrival(slot)) = lab.pending_focus
+            && (lab.scene.desktop().focused(slot.workspace) != Some(slot.window)
+                || lab.scene.desktop().home(slot.window) != Some(slot.workspace))
+        {
+            lab.pending_focus = None;
+        }
         // A covered first buffer or a deck slot showing only letterboxing
         // has no input target. Keep the incumbent's shortcuts usable and
         // don't let a later resize replay the abandoned focus request.

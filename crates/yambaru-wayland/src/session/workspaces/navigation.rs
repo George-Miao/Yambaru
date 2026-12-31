@@ -602,7 +602,7 @@ impl State {
 
     // An attached dialog can travel with its family, but it has no layout
     // slot or independent XDG expansion state to toggle.
-    fn shortcut_source(&self) -> Option<Lifetime> {
+    pub(super) fn shortcut_source(&self) -> Option<Lifetime> {
         let from = self.window_source()?;
         let lab = self.workspaces.as_ref()?;
         (lab.members.get(&from.target().placement.window) == Some(&self.focus_id()?))
@@ -1037,6 +1037,9 @@ impl State {
                 if self.shortcut_output().is_some() {
                     self.keys.request(Request::Quit);
                 }
+            }
+            Shortcut::ReplaceTerminal { app_id, command } => {
+                self.launch_terminal_child(app_id, command)
             }
             Shortcut::Spawn(argv) => {
                 if self.shortcut_output().is_some() {

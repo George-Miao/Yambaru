@@ -2,9 +2,18 @@ use std::collections::BTreeSet;
 use std::num::NonZeroU64;
 use std::rc::Rc;
 
-use super::{Desktop, Error, Membership, Sticky, Subscription, Window, Workspace, label, remember};
+use super::{
+    Desktop, Error, HomeSlot, Membership, Sticky, Subscription, Window, Workspace, label, remember,
+};
 use crate::geometry::Rect;
 use crate::{OutputId, Placement, WindowId, WorkspaceId};
+
+fn next_join(last: &mut u64) -> u64 {
+    *last = last
+        .checked_add(1)
+        .expect("workspace join serial exhausted");
+    *last
+}
 
 impl Workspace {
     pub(super) fn add(&mut self, window: WindowId) {
@@ -12,16 +21,22 @@ impl Workspace {
             .entry(window)
             .and_modify(|member| member.count += 1)
             .or_insert_with(|| {
-                self.last_join = self
-                    .last_join
-                    .checked_add(1)
-                    .expect("workspace join serial exhausted");
+                let joined = next_join(&mut self.last_join);
                 self.order.push(window);
                 Membership {
                     count: 1,
-                    joined: self.last_join,
+                    joined,
+                    slot_join: joined,
                 }
             });
+    }
+
+    // A surviving membership gets an ordinary tile, never a second
+    // occupant of the borrowed slot. Local hides and tags survive.
+    fn retire_slot(&mut self, window: WindowId) {
+        if let Some(member) = self.reasons.get_mut(&window) {
+            member.slot_join = next_join(&mut self.last_join);
+        }
     }
 
     fn remove_reason(&mut self, window: WindowId) -> bool {
@@ -75,8 +90,8 @@ impl Workspace {
         self.focus.retain(|id| self.reasons.contains_key(id));
     }
 
-    pub(super) fn hides(&self, id: WindowId, window: &Window) -> bool {
-        window.hidden || self.hidden.contains(&id)
+    pub(super) fn hides(&self, p: Placement, window: &Window) -> bool {
+        window.hidden || self.hidden.contains(&p.window) || window.replaced(p.workspace)
     }
 
     fn allows(&self, p: Placement, window: &Window) -> bool {
@@ -85,7 +100,7 @@ impl Workspace {
                 .pad
                 .as_ref()
                 .is_none_or(|pad| pad.workspace == Some(p.workspace))
-            && !self.hides(p.window, window)
+            && !self.hides(p, window)
     }
 }
 
@@ -202,6 +217,11 @@ impl Desktop {
         Some(space.reasons.get(&placement.window)?.joined)
     }
 
+    pub(crate) fn slot_join(&self, placement: Placement) -> Option<u64> {
+        let space = self.spaces.get(&placement.workspace)?;
+        Some(space.reasons.get(&placement.window)?.slot_join)
+    }
+
     pub(crate) fn last_join(&self, workspace: WorkspaceId) -> u64 {
         self.spaces[&workspace].last_join
     }
@@ -260,6 +280,7 @@ impl Desktop {
             id,
             Window {
                 home,
+                slot: HomeSlot::Initial,
                 tags: BTreeSet::new(),
                 minimized: None,
                 pad: None,
@@ -281,6 +302,7 @@ impl Desktop {
             return Ok(());
         }
         self.consume_tail(home)?;
+        let paired = self.release_home(window)?;
         self.windows
             .get_mut(&window)
             .expect("validated window")
@@ -288,6 +310,9 @@ impl Desktop {
         let from = self.spaces.get_mut(&old).expect("live home");
         from.homes -= 1;
         from.remove(window);
+        if paired {
+            from.retire_slot(window);
+        }
         let to = self.spaces.get_mut(&home).expect("validated home");
         to.homes += 1;
         to.add(window);
@@ -295,9 +320,16 @@ impl Desktop {
         Ok(())
     }
 
+    pub(crate) fn cancel_replacement(&mut self, child: WindowId) {
+        let home = self.windows[&child].home;
+        self.release_home(child).expect("live replacement");
+        self.spaces.get_mut(&home).unwrap().retire_slot(child);
+    }
+
     /// Remove every reference, even local hides whose tag no longer matches.
     pub fn close(&mut self, window: WindowId) -> Result<(), Error> {
-        let closed = self.windows.remove(&window).ok_or(Error::Window(window))?;
+        self.release_home(window)?;
+        let closed = self.windows.remove(&window).expect("validated window");
         self.window_ids.release(window);
         if closed.pad.is_some() {
             self.pool.retain(|&id| id != window);
@@ -527,7 +559,11 @@ impl Desktop {
             .filter_map(|&id| {
                 let window = &self.windows[&id];
                 let serial = window.minimized?;
-                (!space.hides(id, window)).then_some((serial, id))
+                let placement = Placement {
+                    window: id,
+                    workspace,
+                };
+                (!space.hides(placement, window)).then_some((serial, id))
             })
             .max()?;
         Some(Placement { window, workspace })

@@ -92,6 +92,7 @@ impl State {
     // A presentation may retire the prior owner before its replacement is
     // ready. Leave the seat without changing the pending focus request.
     pub(super) fn withdraw_window_focus(&mut self) {
+        self.release_terminal_launches();
         for window in self.space.elements() {
             window.set_activated(false);
         }
@@ -528,6 +529,7 @@ impl SeatHandler for State {
         self.keys.releases.clear();
         self.keys.inhibition = inhibit::Inhibition::None;
         self.invalidate_activation();
+        self.release_terminal_launches();
         self.selection_focus(focused);
         if let (Some(focus), Some(serialized)) = (focused, self.host_modifiers) {
             let modifiers = ModifiersState {

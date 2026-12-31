@@ -231,6 +231,10 @@ pub enum Action {
     ScreenshotWindow,
     Quit,
     Spawn(Arc<[String]>),
+    ReplaceTerminal {
+        app_id: Arc<str>,
+        command: Arc<[String]>,
+    },
 }
 
 impl fmt::Debug for Action {
@@ -243,6 +247,10 @@ impl fmt::Debug for Action {
 #[derive(Clone, PartialEq, Eq)]
 pub enum Request {
     Spawn(Arc<[String]>),
+    ReplaceTerminal {
+        window: yambaru_core::WindowId,
+        command: Arc<[String]>,
+    },
     Scratchpad {
         name: Arc<str>,
         command: Arc<[String]>,
@@ -258,6 +266,7 @@ impl fmt::Debug for Request {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::Spawn(_) => "Spawn",
+            Self::ReplaceTerminal { .. } => "ReplaceTerminal",
             Self::Scratchpad { .. } => "Scratchpad",
             Self::Assist { .. } => "Assist",
             Self::Quit => "Quit",

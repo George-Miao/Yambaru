@@ -35,6 +35,7 @@ const CLIENT: &str = "desktop-probe";
 const LITERAL: &str = "a b; '$HOME' *";
 const COMPATIBLE: &str = "compatibility enabled";
 const SCRATCHPAD: &str = "scratchpad '$HOME'";
+const TERMINAL: &str = "terminal child";
 const SIGNALS: [Signal; 4] = [SIGTERM, SIGINT, SIGUSR1, SIGHUP];
 const DEADLINE: Duration = Duration::from_secs(5);
 
@@ -46,7 +47,7 @@ fn expect_eof(mut socket: UnixStream, expected: &[u8]) {
 }
 
 #[test]
-fn scratchpad_rejection_closes_peer_at_desktop_capacity() {
+fn direct_launch_rejection_closes_peer_at_desktop_capacity() {
     yambaru::Driver::Polling.runtime().unwrap().block_on(async {
         // Fill admission without yielding to any exec worker.
         let launcher = Launcher::new("desk-1", None);
@@ -55,8 +56,43 @@ fn scratchpad_rejection_closes_peer_at_desktop_capacity() {
             launcher.spawn(empty.clone());
         }
         let (socket, peer) = UnixStream::pair().unwrap();
-        launcher.scratchpad(empty, peer);
+        let (closed, guard) = UnixStream::pair().unwrap();
+        launcher.terminal(empty, peer, guard);
         expect_eof(socket, &[]);
+        expect_eof(closed, &[]);
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(launcher.poll_exit(&mut cx).is_ready());
+        assert!(launcher.poll_exit(&mut cx).is_pending());
+    });
+}
+
+#[test]
+fn cancelling_terminal_launch_wakes_idle_dispatch_and_disconnects_peer() {
+    struct Dispatch(async_channel::Sender<()>);
+
+    impl std::task::Wake for Dispatch {
+        fn wake(self: Arc<Self>) {
+            self.0.try_send(()).unwrap();
+        }
+    }
+
+    yambaru::Driver::Polling.runtime().unwrap().block_on(async {
+        let launcher = Launcher::new("desk-1", None);
+        let (guard, peer) = UnixStream::pair().unwrap();
+        let held = peer.try_clone().unwrap();
+        launcher.terminal([].into(), peer, guard);
+        let (tx, rx) = async_channel::bounded(1);
+        let waker = Waker::from(Arc::new(Dispatch(tx)));
+        let mut cx = Context::from_waker(&waker);
+        assert!(launcher.poll_exit(&mut cx).is_pending());
+
+        // Cancel before the exec worker starts. The executor may drop
+        // the future on a later turn, so wait for the display wake.
+        let task = launcher.starting.take().pop().unwrap();
+        assert!(task.cancel().await.is_none());
+        timeout(DEADLINE, rx.recv()).await.unwrap().unwrap();
+        expect_eof(held, &[]);
+        assert!(launcher.poll_exit(&mut cx).is_ready());
     });
 }
 
@@ -143,6 +179,7 @@ fn compositor(dir: &Path) {
         let bridge = xwayland::fixture(base.path()).unwrap();
         exercise(dir, Some(&bridge), COMPATIBLE).await;
         exercise(dir, Some(&bridge), SCRATCHPAD).await;
+        exercise(dir, Some(&bridge), TERMINAL).await;
         bridge.settle().await.unwrap();
         for name in ["DISPLAY", "XAUTHORITY", "XAUTHLOCALHOSTNAME"] {
             assert!(env::var_os(name).unwrap() == "old");
@@ -159,6 +196,7 @@ async fn exercise(dir: &Path, bridge: Option<&Xwayland>, argument: &str) {
     let listener = PollFd::new(listener).unwrap();
     let launcher = Launcher::new("desk-1", bridge);
     let clients = launcher.clients.clone();
+    let exits = launcher.exits.clone();
     let missing = [dir.join("missing").display().to_string()].into();
     let argv = [CLIENT]
         .into_iter()
@@ -166,30 +204,62 @@ async fn exercise(dir: &Path, bridge: Option<&Xwayland>, argument: &str) {
         .chain(["--skip", argument])
         .map(str::to_owned)
         .collect();
-    let sockets = if argument == SCRATCHPAD {
-        let (failure, invalid) = UnixStream::pair().unwrap();
-        let (socket, peer) = UnixStream::pair().unwrap();
-        launcher.scratchpad(missing, invalid);
-        launcher.scratchpad(argv, peer);
-        Some((failure, socket))
-    } else {
-        launcher.spawn(missing);
-        launcher.spawn(argv);
-        None
-    };
+    let mut scratchpad = None;
+    let mut terminal = None;
+    match argument {
+        SCRATCHPAD => {
+            let (failure, invalid) = UnixStream::pair().unwrap();
+            let (socket, peer) = UnixStream::pair().unwrap();
+            launcher.scratchpad(missing, invalid);
+            launcher.scratchpad(argv, peer);
+            scratchpad = Some((failure, socket));
+        }
+        TERMINAL => {
+            // Keep a duplicate of the inherited endpoint. Only dropping
+            // the guard (here the server socket) can give it EOF.
+            let launch = |command| {
+                let (guard, peer) = UnixStream::pair().unwrap();
+                let held = peer.try_clone().unwrap();
+                launcher.terminal(command, peer, guard);
+                held
+            };
+            terminal = Some((launch(missing), launch(argv)));
+        }
+        _ => {
+            launcher.spawn(missing);
+            launcher.spawn(argv);
+        }
+    }
     timeout(DEADLINE, async {
         // Settlement must not wait on the live client. Only after it
         // completes do we release the client and await its own reaper.
         launcher.settle().await;
         listener.read_ready().await.unwrap();
         let barrier = listener.accept().unwrap();
-        if let Some((failure, socket)) = sockets {
+        if let Some((failure, socket)) = scratchpad {
             // The probe closed its Wayland connection before reaching the
             // barrier. Neither the worker nor the reaper may keep it alive.
             expect_eof(failure, &[]);
             expect_eof(socket, SCRATCHPAD.as_bytes());
         }
+        let held = terminal.map(|(failure, mut peer)| {
+            expect_eof(failure, &[]);
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(exits.poll(&mut cx).is_ready());
+            assert!(exits.poll(&mut cx).is_pending());
+            peer.set_nonblocking(true).unwrap();
+            assert_eq!(
+                peer.read(&mut [0]).unwrap_err().kind(),
+                io::ErrorKind::WouldBlock
+            );
+            peer
+        });
         drop(barrier);
+        if let Some(peer) = held {
+            // No other Wayland traffic or reaper join drives this wake.
+            std::future::poll_fn(|cx| exits.poll(cx)).await;
+            expect_eof(peer, &[]);
+        }
         for task in clients.take() {
             task.await.unwrap();
         }
@@ -214,7 +284,7 @@ fn client(dir: &Path) {
         assert!(env::var("DISPLAY").unwrap().starts_with(':'));
         assert!(Path::new(&env::var_os("XAUTHORITY").unwrap()).is_absolute());
     } else {
-        assert!(argument == LITERAL || argument == SCRATCHPAD);
+        assert!(argument == LITERAL || argument == SCRATCHPAD || argument == TERMINAL);
         assert!(env::var_os("DISPLAY").is_none());
         assert!(env::var_os("XAUTHORITY").is_none());
     }
@@ -234,7 +304,7 @@ fn client(dir: &Path) {
             .starts_with(b"socket:[")
             .then(|| fd.file_name())
     });
-    if argument == SCRATCHPAD {
+    if argument == SCRATCHPAD || argument == TERMINAL {
         assert!(env::var_os("XLOCAL").is_none());
         let fd = env::var_os("WAYLAND_SOCKET").unwrap();
         assert_eq!(sockets.next().as_ref(), Some(&fd));
@@ -243,7 +313,9 @@ fn client(dir: &Path) {
         // SAFETY: This isolated probe owns the socket inherited at exec.
         // Its descriptor was verified open above.
         let mut peer = unsafe { UnixStream::from_raw_fd(fd) };
-        peer.write_all(SCRATCHPAD.as_bytes()).unwrap();
+        if argument == SCRATCHPAD {
+            peer.write_all(SCRATCHPAD.as_bytes()).unwrap();
+        }
     } else {
         assert!(env::var_os("WAYLAND_SOCKET").is_none());
     }

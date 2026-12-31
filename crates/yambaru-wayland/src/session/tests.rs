@@ -338,6 +338,19 @@ pub(super) fn attach(
 ) {
     let (server, peer) = UnixStream::pair().unwrap();
     session.connect_test(1, server).unwrap();
+    attach_peer(session, file, peer)
+}
+
+pub(super) fn attach_peer(
+    session: &mut Session,
+    file: &File,
+    peer: UnixStream,
+) -> (
+    Connection,
+    EventQueue<Client>,
+    Client,
+    wl_surface::WlSurface,
+) {
     let conn = Connection::from_socket(peer).unwrap();
     let mut queue = conn.new_event_queue();
     let qh = queue.handle();

@@ -52,7 +52,7 @@ impl View {
         }
     }
 
-    fn clipped(mut self, desktop: &Desktop) -> Option<Self> {
+    pub(crate) fn clipped(mut self, desktop: &Desktop) -> Option<Self> {
         let Target { placement, output } = self.target;
         if desktop.output(placement.workspace) != Some(output) || !desktop.is_visible(placement) {
             return None;
@@ -168,6 +168,25 @@ impl Lifetime {
         desktop.joined(self.target.placement) == Some(self.joined)
     }
 
+    /// Identity behind a borrowed home, even while its output is unplugged.
+    /// The output here is historical: only a fresh owner frame grants input.
+    pub fn covered_terminal(self, desktop: &Desktop) -> Option<Self> {
+        let Target {
+            output,
+            mut placement,
+        } = self.target;
+        if !self.still_joined(desktop)
+            || desktop.home(placement.window) != Some(placement.workspace)
+        {
+            return None;
+        }
+        placement.window = desktop.terminal_for(placement.window)?;
+        Some(Self {
+            target: Target { output, placement },
+            joined: desktop.joined(placement)?,
+        })
+    }
+
     pub(crate) fn member(self, desktop: &Desktop) -> bool {
         let Target { placement, output } = self.target;
         desktop.output(placement.workspace) == Some(output) && self.still_joined(desktop)
@@ -188,11 +207,17 @@ struct Projection {
 #[derive(Debug, Default)]
 struct Window {
     owner: Option<Target>,
+    // Seat selection lasts exactly as long as this uninterrupted owner.
+    selected: bool,
     provisional: Option<Feedback>,
     // Mark views as they arrive, then sweep unseen outputs. A workspace change
     // on the same output must not cause a spurious leave/enter pair.
     views: BTreeMap<OutputId, Projection>,
     recent: Vec<(WorkspaceId, u64)>,
+
+    // An automatically promoted copy yields to the same home slot when
+    // the viewer leaves. Explicit control of the copy ends this preference.
+    displaced: Option<(WorkspaceId, u64)>,
 }
 
 impl Window {
@@ -228,11 +253,40 @@ impl Window {
         }
     }
 
-    fn elect(&mut self, home: WorkspaceId) {
-        if self.owner.is_some_and(|target| self.view(target).is_some()) {
-            return;
+    fn elect(&mut self, desktop: &Desktop, window: WindowId, home: WorkspaceId) {
+        if let Some((workspace, slot)) = self.displaced
+            && desktop.replacement_for(window).is_none()
+        {
+            let source = Placement { window, workspace };
+            if home != workspace
+                || desktop.slot_join(source) != Some(slot)
+                || desktop.focused(home) != Some(window)
+            {
+                self.displaced = None;
+            } else if let Some(output) = desktop.output(home)
+                && self
+                    .view(Target {
+                        placement: source,
+                        output,
+                    })
+                    .is_some()
+            {
+                // Re-run the ordinary home-first election only when the
+                // returning placement can paint, possibly on a new head.
+                self.displaced = None;
+                self.owner = None;
+            }
+        }
+        if let Some(owner) = self.owner {
+            if self.view(owner).is_some() {
+                return;
+            }
+            if desktop.replaced(owner.placement) {
+                self.displaced = desktop.slot_join(owner.placement).map(|slot| (home, slot));
+            }
         }
         self.owner = None;
+        self.selected = false;
         let best = self
             .views
             .values()
@@ -352,7 +406,7 @@ impl Control {
             let Some(home) = desktop.home(window) else {
                 return false;
             };
-            state.elect(home);
+            state.elect(desktop, window, home);
             state.provisional.is_some() || !state.recent.is_empty()
         });
         changes
@@ -399,6 +453,19 @@ impl Control {
         })
     }
 
+    /// An explicit transfer can use the fit of an already presented copy.
+    /// Automatic re-election, even of that same copy, cannot reuse it.
+    pub fn selected(&self, member: Lifetime) -> bool {
+        let target = member.target;
+        self.windows
+            .get(&target.placement.window)
+            .is_some_and(|state| {
+                state.selected
+                    && state.owner == Some(target)
+                    && state.recent.last() == Some(&(target.placement.workspace, member.joined))
+            })
+    }
+
     pub fn role(&self, target: Target) -> Option<Role> {
         let state = self.windows.get(&target.placement.window)?;
         state.view(target)?;
@@ -420,6 +487,13 @@ impl Control {
     /// not a command, even when it promotes a preview on another head.
     pub(crate) fn command(&mut self) {
         self.serial = self.serial.checked_add(1).expect("seat serial exhausted");
+    }
+
+    fn claim(&mut self, window: WindowId) {
+        self.windows
+            .get_mut(&window)
+            .expect("mapped target")
+            .displaced = None;
     }
 
     pub(crate) fn serial(&self) -> u64 {
@@ -458,6 +532,8 @@ impl Control {
         if state.view(target).is_none() {
             return Transfer::Rejected;
         }
+        state.displaced = None;
+        state.selected = true;
         if state.owner != Some(target) {
             state.select(target);
         }
@@ -496,6 +572,7 @@ impl Control {
         match self.role(target) {
             None => Click::Reject,
             Some(Role::Owner) => {
+                self.claim(target.placement.window);
                 self.command();
                 Click::Forward
             }
@@ -548,6 +625,9 @@ impl Control {
     ) -> Option<GrabId> {
         if self.grab.is_some() {
             return None;
+        }
+        if let Some(window) = window {
+            self.claim(window);
         }
         self.command();
         let id = GrabId {

@@ -37,6 +37,41 @@ use super::{Displayed, Visual, Workspaces};
 #[path = "status.rs"]
 mod status;
 
+// Dialogs and menus can extend past the fit, even when their root was
+// culled. Anchor each accepted layer between the surrounding root tiles.
+// The surface number only identifies a layer within this target and frame.
+#[derive(PartialEq)]
+struct PopupHit {
+    remaining: usize,
+    target: Target,
+    surface: u32,
+    start: Point<f64, Logical>,
+    end: Point<f64, Logical>,
+}
+
+impl PopupHit {
+    fn retired_at(&self, state: &State, point: Point<f64, Logical>) -> bool {
+        if point.x < self.start.x
+            || point.x >= self.end.x
+            || point.y < self.start.y
+            || point.y >= self.end.y
+        {
+            return false;
+        }
+        // Until pruning, defer to the live hit or its precise input mask.
+        state
+            .layers
+            .iter()
+            .find(|layer| {
+                layer
+                    .projection
+                    .is_some_and(|p| p.popup && p.target == self.target)
+                    && layer.surface.id().protocol_id() == self.surface
+            })
+            .is_none_or(|layer| !layer.current(state) && layer.contains(point))
+    }
+}
+
 // A drag may use the confirmed projection for placement, never a queued
 // guide. Canonical hits borrow State::layers. A displaced strip retains
 // its own hit regions without publishing any of them to the client seat.
@@ -56,6 +91,7 @@ pub(super) struct Targets {
     pub(super) indicators: Vec<(Rect, drag::Indicator)>,
     pub(super) shelf: Option<Shelf>,
     pub(super) obstructions: Vec<Rect>,
+    popups: Vec<PopupHit>,
     passive: Option<Vec<Layer>>,
 }
 
@@ -104,14 +140,26 @@ impl Targets {
         self.fullscreen = self
             .fullscreen
             .filter(|root| self.tiles.iter().any(|(view, ..)| view.target == *root));
-        for layer in layers
-            .iter()
-            .filter(|l| l.projection.is_some_and(|p| p.popup))
-        {
-            let start: Point<i32, Logical> = layer.global(Point::default()).to_i32_floor();
-            let end: Point<i32, Logical> = layer
-                .global(layer.bounds.size.to_f64().to_point())
-                .to_i32_ceil();
+        let mut tiles = self.tiles.iter().peekable();
+        for layer in layers {
+            let Some(projection) = layer.projection else {
+                continue;
+            };
+            if !projection.popup {
+                tiles.next_if(|(view, ..)| view.target == projection.target);
+                continue;
+            }
+            let start = layer.global(Point::default());
+            let end = layer.global(layer.bounds.size.to_f64().to_point());
+            self.popups.push(PopupHit {
+                remaining: tiles.len(),
+                target: projection.target,
+                surface: layer.surface.id().protocol_id(),
+                start,
+                end,
+            });
+            let start: Point<i32, Logical> = start.to_i32_floor();
+            let end: Point<i32, Logical> = end.to_i32_ceil();
             if let Some(size) = Size::new(end.x.abs_diff(start.x), end.y.abs_diff(start.y)) {
                 self.obstructions.push(Rect {
                     origin: Position {
@@ -259,6 +307,79 @@ impl State {
                 self.fullscreen_source(id, target, area, layer)
                     && self.exposed(layer, &queued.layers[..i])
             })
+    }
+
+    // Unmap and a late flip can both prune a whole tree from State::layers
+    // before its pixels disappear. The accepted fits remain front to back
+    // until the next presentation. They can block a hit, never grant one.
+    pub(in crate::session) fn retired_tile_at(
+        &self,
+        point: Point<f64, Logical>,
+        behind: Option<Target>,
+    ) -> bool {
+        let Some(lab) = self.workspaces.as_ref() else {
+            return false;
+        };
+        let output = behind.map(|target| target.output).or_else(|| {
+            let output = self.space.output_under(point).next()?;
+            let head = self.heads.iter().find(|head| head.output == *output)?;
+            Some(lab.heads.get(&head.id)?.0)
+        });
+        let Some(targets) = output.and_then(|id| lab.displayed_targets(id)) else {
+            return false;
+        };
+        if targets.is_passive() {
+            return false;
+        }
+        let mut tiles = targets.tiles.iter();
+        let mut popups = targets.popups.iter().peekable();
+        loop {
+            while let Some(popup) = popups.next_if(|p| p.remaining == tiles.len()) {
+                if Some(popup.target) == behind {
+                    return false;
+                }
+                if popup.retired_at(self, point) {
+                    return true;
+                }
+            }
+            let Some((view, fit, tile)) = tiles.next() else {
+                return false;
+            };
+            let target = view.target;
+            if Some(target) == behind {
+                return false;
+            }
+            if !fit.contains(point.x, point.y) {
+                continue;
+            }
+            let presented = tile.as_ref().and_then(drag::Tile::presented);
+            if let Some((lifetime, ..)) = presented
+                && lab.scene.control().lifetime(target) == Some(lifetime)
+                && lab.members.contains_key(&target.placement.window)
+            {
+                continue;
+            }
+            // Before pruning, honor the tree's precise masks instead.
+            let mut missing = true;
+            for layer in self.layers.iter().filter(|layer| {
+                layer
+                    .projection
+                    .is_some_and(|p| !p.popup && p.target == target)
+            }) {
+                missing = false;
+                if !layer.current(self)
+                    && match presented {
+                        Some((_, Role::Preview, _)) => layer.body(point).is_some(),
+                        _ => layer.contains(point),
+                    }
+                {
+                    return true;
+                }
+            }
+            if missing {
+                return true;
+            }
+        }
     }
 
     pub(super) fn with_drag_sample<R>(
@@ -558,6 +679,7 @@ impl WorkspaceFrame {
                 _ => true,
             }
             || old.tiles != new.tiles
+            || old.popups != new.popups
             || old.indicators != new.indicators
             || old.obstructions != new.obstructions
             || old.shelf.is_some() != new.shelf.is_some()

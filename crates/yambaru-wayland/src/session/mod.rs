@@ -301,7 +301,7 @@ impl Session {
             .chain(self.state.assistance.deadline())
             .chain(self.native.as_deref().and_then(native::Native::deadline))
             .chain(self.state.retired.deadline())
-            .chain(self.state.scratchpad_deadline())
+            .chain(self.state.direct_launch_deadline())
             .chain(self.state.cast_deadline());
         if let Some(gpu) = &self.gpu {
             // KMS rejection can require an SDR repaint after this turn's
@@ -397,7 +397,7 @@ impl Session {
             native.dispatch(&mut self.state, &mut self.gpu)?;
         }
         self.server.dispatch(&mut self.state)?;
-        self.state.retire_scratchpads(Instant::now);
+        self.state.retire_direct_launches(Instant::now);
         self.state.sync_cast();
         if !self.state.locked() {
             self.dispatch_desktop();

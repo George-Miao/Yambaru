@@ -4,7 +4,7 @@ Use the [delivery map](#delivery-map) to find a stage. Each checklist has expand
 
 See [AGENTS.md](../AGENTS.md) for ownership and review, and the README for the [target demo](../README.md#target-demo), [runtime contracts](../README.md#architecture) and [test fixtures](../README.md#test-pipeline).
 
-**Active: explicit terminal replacement (S11.1).** Let a chosen program take the focused terminal’s place only after it opens a window. Restore the terminal’s slot and keyboard on child exit, keep it usable through launch failure and verify the pair across hotplug. This work runs ahead of gate C. Gate A still needs Framework pad and physical HDR evidence, B needs the native demo and C needs the deferred performance work.
+**Active: drawing tablets (S11.2).** Map tablet tools to a fixed connector, the active display or the focused placement. Check hover, pressure, tip and button routing, cancellation, rotation and fractional scaling before adding desktop magnification. This work runs ahead of gate C. Gate A still needs Framework pad and physical HDR evidence, B needs the native demo and C needs the deferred performance work.
 
 ## Delivery map
 
@@ -690,7 +690,7 @@ Keep rendering on the session thread. The misses include software rendering and 
 
 **Gate D: specialist features** | Needs gate C | Qualify each item independently
 
-- [ ] **S11.1** Policy: restore focus, slots and layouts across deck mode, grouped outputs, tiled scratch space and terminal replacement.
+- [x] **S11.1** Policy: restore focus, slots and layouts across deck mode, grouped outputs, tiled scratch space and terminal replacement.
 - [ ] **S11.2** Session: verify magnification and tablet mappings across zoom, rotation, scaling and output removal.
 - [ ] **S11.3** Graphics: validate ICC transforms, independent mirrors and private virtual displays per target.
 - [ ] **S11.4** Display: exercise multi-GPU import or copy, asynchronous flips, DRM leases, revocation and session recovery.
@@ -716,9 +716,11 @@ Keep rendering on the session thread. The misses include software rendering and 
 
 **S11.1** [Master controls](../README.md#master-count-and-width) also work in Deck. Promoting or demoting a selected tab kept its keyboard focus, even after a click on a retired tab or shared preview during a rejected flip. Hidden tabs received their frames only when visible. The installed guest alternated Deck and master-stack and recovered each divider independently.
 
-**S11.1** [Grouped workspace switching](../README.md#grouped-workspace-switching) follows explicit keyboard, overview and swipe selections. Two headless clients switched in both directions across unequal lists. Cancelling a preview, applying a window rule and moving a window left the peer alone. Replacing the group map waited for the next selection. Confirming the current overview card resynchronized a populated peer without handing it the keyboard. A parked display kept its page across replug. Vulkan presented the outputs in opposite orders and rejected one flip in each direction. The initiating display could keep typing while the peer rejected clicks, shortcuts and hot corners until its frame arrived. The installed profile preserved literal connector names. Terminal replacement remains open.
+**S11.1** [Grouped workspace switching](../README.md#grouped-workspace-switching) follows explicit keyboard, overview and swipe selections. Two headless clients switched in both directions across unequal lists. Cancelling a preview, applying a window rule and moving a window left the peer alone. Replacing the group map waited for the next selection. Confirming the current overview card resynchronized a populated peer without handing it the keyboard. A parked display kept its page across replug. Vulkan presented the outputs in opposite orders and rejected one flip in each direction. The initiating display could keep typing while the peer rejected clicks, shortcuts and hot corners until its frame arrived. The installed profile preserved literal connector names.
 
 **S11.1** A [tiled scratch workspace](../README.md#tiled-scratch-workspace) kept its own layout and focused window without switching a grouped peer. The headless clients restored the home keyboard even after a sticky window took focus on scratch. The Vulkan fixture rejected flips in both directions and held the return frame while the outgoing client unmapped its root. In the installed desktop guest, an unused page disappeared on return. A populated page kept the same terminal, restored its original keyboard owner and returned home after the terminal exited. Affinity and pruning checks covered unplug, reclaim and deliberate workspace moves.
+
+**S11.1** [Terminal replacement](../README.md#terminal-replacement) uses a direct Wayland connection per command. Wire clients exercised reversed first maps, immediate retry, timeout, cancellation and process exit while a helper retained the socket. A cancelled sibling kept its own placement rule without taking focus. A rejected return kept old tiles and dialog edges inert. Automatic promotion on another display waited for its own confirmed frame, including after a previous transfer back. After both displays reconnected, the secondary display waited for the home frame unless rollback parked the home or it disconnected again. Either app could exit before the first flip or while unplugged without overriding a later keyboard choice. Layout checks covered manual pan, overlapping floats, stacked rows, maximize history and a rejected Deck viewer. Vulkan checked both flip directions and the adjacent tile. Two Foot clients in the desktop guest checked widths of 853 and 427 pixels and pointer hits across launch failure, hotplug, VT return and viewer exit. The installed login launched a viewer from generated settings and returned typing to the original terminal.
 
 ## Deferred scope
 

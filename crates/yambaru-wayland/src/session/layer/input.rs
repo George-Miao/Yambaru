@@ -209,6 +209,16 @@ impl State {
             self.dismiss_menu();
             return true;
         }
+        if hit.is_none()
+            && self.layer.input.demand.is_some()
+            && self.pointer_inside
+            && self.front(self.pointer.current_location()).is_none()
+            && self.withdrawn_tile_hit()
+        {
+            self.control_mut().expect("workspace tile").consume(code);
+            self.trigger = None;
+            return true;
+        }
         self.focus_layer_hit(hit.as_deref());
         self.layer.input.press = hit.map(|target| Press {
             target,

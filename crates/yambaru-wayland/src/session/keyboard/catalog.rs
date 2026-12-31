@@ -542,6 +542,7 @@ impl Action {
             Self::ScreenshotWindow => "Take screenshot of focused window",
             Self::Quit => "Quit compositor",
             Self::Spawn(_) => "Run command",
+            Self::ReplaceTerminal { .. } => "Replace focused terminal",
         }
     }
 }

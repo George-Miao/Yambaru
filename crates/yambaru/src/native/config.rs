@@ -776,6 +776,7 @@ enum Command {
     ScreenshotOutput,
     ScreenshotWindow,
     Spawn,
+    ReplaceTerminal,
     ToggleLayout,
     ToggleVertical,
     ToggleGrid,
@@ -832,7 +833,12 @@ impl Command {
         {
             return Err(invalid("workspace requires a numbered workspace action"));
         }
-        if app_id.is_some() && !matches!(self, Self::GlobalShortcut | Self::AssistWindow) {
+        if app_id.is_some()
+            && !matches!(
+                self,
+                Self::GlobalShortcut | Self::AssistWindow | Self::ReplaceTerminal
+            )
+        {
             return Err(invalid("unexpected app_id for this keyboard action"));
         }
         if name.is_some()
@@ -847,7 +853,12 @@ impl Command {
         {
             return Err(invalid("unexpected name for this keyboard action"));
         }
-        if argv.is_some() && !matches!(self, Self::Spawn | Self::Scratchpad | Self::AssistWindow) {
+        if argv.is_some()
+            && !matches!(
+                self,
+                Self::Spawn | Self::Scratchpad | Self::AssistWindow | Self::ReplaceTerminal
+            )
+        {
             return Err(invalid("unexpected command for this keyboard action"));
         }
         Ok(match self {
@@ -931,6 +942,16 @@ impl Command {
             Self::Spawn => {
                 let argv = argv.ok_or_else(|| invalid("spawn binding requires command"))?;
                 Action::Spawn(argv.into())
+            }
+            Self::ReplaceTerminal => {
+                let app_id =
+                    app_id.ok_or_else(|| invalid("replace-terminal binding requires app_id"))?;
+                let command =
+                    argv.ok_or_else(|| invalid("replace-terminal binding requires command"))?;
+                Action::ReplaceTerminal {
+                    app_id: app_id.into(),
+                    command: command.into(),
+                }
             }
             Self::ToggleLayout => Action::ToggleLayout,
             Self::ToggleVertical => Action::ToggleVertical,
@@ -1235,6 +1256,7 @@ mod tests {
     mod profile;
     mod screen_reader;
     mod shell;
+    mod terminal;
     mod touchscreens;
     mod workspace_groups;
     mod xwayland;

@@ -692,6 +692,94 @@ fn keyboard_follows_committed_intent_and_real_clicks() {
 
 #[test]
 #[ignore = "requires the opt-in headless workspace session"]
+fn retired_tile_keeps_the_lower_panel_inert_until_the_next_frame() {
+    use wayland_client::protocol::wl_touch::Event::{Down, Frame, Up};
+    use yambaru_wayland::native::Touch;
+    run(
+        "retired_tile_keeps_the_lower_panel_inert_until_the_next_frame",
+        |runtime, server| {
+            server.call(|s| s.set_touch_capability(true));
+            let (app, output) = window(runtime, server, 0, BLUE);
+            let (_other, _) = window(runtime, server, 0, GREEN);
+            let mut panel = notice(server, output);
+            panel.role.set_layer(Layer::Bottom);
+            panel
+                .role
+                .set_keyboard_interactivity(KeyboardInteractivity::OnDemand);
+            panel.show();
+            panel.listen_touch();
+            let tap = |s: &mut Session, time| {
+                for phase in [
+                    Touch::Down {
+                        slot: 0,
+                        position: (112. / 640., 40. / 480.),
+                        time,
+                    },
+                    Touch::Frame,
+                    Touch::Up {
+                        slot: 0,
+                        time: time + 1,
+                    },
+                    Touch::Frame,
+                ] {
+                    s.workspace_touch(8, Some("Yambaru-0"), phase);
+                }
+            };
+            let mut menu = notice(server, output);
+            menu.role.set_margin(0, 0, 0, 400);
+            menu.show();
+            click(server, 448., 40., 1);
+            menu.buttons(&pair(BTN_LEFT, 2));
+            let popup = menu.popup();
+            let surface = app.client.surface().clone();
+            let conn = app.client.connection().clone();
+            // Withhold the survivor's full-width configure. Input at the
+            // layout deadline still sees the old first tile, not the panel.
+            server.at_deadline(
+                move |s| {
+                    assert_eq!(pixel(s, 0, 112, 40), BLUE);
+                    s.workspace_layout(head(s, 0).1, Mode::Master).unwrap();
+                    surface.attach(None, 0, 0);
+                    surface.commit();
+                    conn.flush().unwrap();
+                },
+                move |s| {
+                    assert_eq!(pixel(s, 0, 112, 40), BLUE);
+                    // The first touch dismisses the unrelated menu, but
+                    // neither it nor a fresh touch may reach the panel.
+                    tap(s, 5);
+                    tap(s, 7);
+                },
+            );
+            menu.dismiss(popup);
+            assert!(panel.touches().is_empty());
+            assert_eq!(panel.keyboard(), None);
+            server.refresh(|s| {
+                let (output, _) = head(s, 0);
+                let empty = *s
+                    .workspace_scene()
+                    .unwrap()
+                    .desktop()
+                    .list(output)
+                    .unwrap()
+                    .last()
+                    .unwrap();
+                s.workspace_activate(empty).unwrap();
+            });
+            server.call(move |s| {
+                assert_eq!(pixel(s, 0, 112, 40), RED);
+                tap(s, 9);
+            });
+            assert!(
+                matches!(panel.touches().as_slice(), [Down { surface, x: 48., y: 40., .. }, Frame, Up { .. }, Frame] if *surface == panel.surface)
+            );
+            assert_eq!(panel.keyboard(), Some(&panel.surface));
+        },
+    );
+}
+
+#[test]
+#[ignore = "requires the opt-in headless workspace session"]
 fn touch_targets_the_presented_menu_and_consumes_its_outside_dismissal() {
     use wayland_client::protocol::wl_touch::Event::{Down, Frame, Up};
     use yambaru_wayland::native::Touch;

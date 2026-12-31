@@ -149,7 +149,9 @@ impl State {
             .or_else(|| self.pointer_layer(location).map(Plane::Window))
             .or_else(|| {
                 self.layer_at_point(Band::Below, location)
-                    .filter(|_| self.workspace_target_at(location).is_none())
+                    .filter(|_| {
+                        self.front(location).is_none() && !self.retired_tile_at(location, None)
+                    })
                     .map(|p| Plane::Panel(p))
             })
             .filter(|plane| self.menu_target(plane.surface()))

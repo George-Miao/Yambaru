@@ -494,6 +494,15 @@ pub(super) async fn run(
                                 }
                             }
                         }
+                        Request::ReplaceTerminal { window, command } => {
+                            match session.borrow_mut().open_terminal_child(window) {
+                                Ok(Some((peer, guard))) => launcher.terminal(command, peer, guard),
+                                Ok(None) => (),
+                                Err(error) => {
+                                    eprintln!("yambaru: terminal child launch failed: {error}")
+                                }
+                            }
+                        }
                         Request::Quit => return Ok(()),
                     }
                 }
@@ -504,7 +513,11 @@ pub(super) async fn run(
             export.dispatch(&mut session.borrow_mut(), event);
             let deadline = session.borrow().deadline();
             let ready = poll_fn(|cx| {
-                if redispatch.replace(false) {
+                if redispatch.replace(false)
+                    || launcher
+                        .as_ref()
+                        .is_some_and(|l| l.poll_exit(cx).is_ready())
+                {
                     return Poll::Ready(Ok(()));
                 }
                 session.borrow().poll_ready(cx)

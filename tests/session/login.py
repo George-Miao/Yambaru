@@ -13,7 +13,7 @@ from evdev import UInput, ecodes as e
 
 from desktop import (
     FORBIDDEN, KEYS, PID, binding, capture, chord, desktop, empty_tail, framed, idle_head,
-    quit_with_terminal, released, startup,
+    inventory, keyboard_enter, quit_with_terminal, released, startup,
 )
 from devices import check_udev
 from native import devices, key
@@ -180,6 +180,34 @@ def hup_base(profile, reason=""):
         check=True, **pilot())
     line = diagnostic(offset, "yambaru: config reload ")
     assert f"yambaru: config reload rejected: {reason}" in line
+
+
+def replace_terminal(keyboard, head):
+    active = scaled_state(31)
+    epoch, _, original, terminal = inventory(head)
+    chord(keyboard, e.KEY_Y)
+    shown = idle_head(head["presented_frame"], focused=True, ready=lambda: framed("settings-viewer"))
+    current, _, (home, tail), viewer = inventory(shown)
+    assert current == epoch and viewer != terminal
+    assert home["key"] == original[0]["key"] and tail == original[1]
+    old, child = home["placements"]
+    assert old["window"] == terminal and child["window"] == viewer
+    for flag in ("displayed", "controller", "focused"):
+        assert not old[flag] and child[flag]
+
+    entered = keyboard_enter("from-settings")
+    chord(keyboard, e.KEY_Q)
+    assert "xdg_toplevel" in diagnostic(0, ".close()", RUNTIME / "settings-viewer.trace")
+    resumed = idle_head(shown["presented_frame"], focused=True, ready=entered)
+    assert inventory(resumed)[2:] == (original, terminal)
+    assert scaled_state(31) == active
+    trace = RUNTIME / "from-settings.trace"
+    offset = trace.stat().st_size
+    for down in (True, False):
+        key(keyboard, e.KEY_A, down)
+    released_key = re.compile(rf"wl_keyboard[@#]\d+\.key\(\d+, \d+, {e.KEY_A}, 0\)".encode())
+    idle_head(None, focused=True, ready=lambda: released_key.search(trace.read_bytes(), offset))
+    print("session: generated replacement presented settings-viewer and returned keyboard to from-settings")
 
 
 def confirmed_reload(mouse):
@@ -632,8 +660,9 @@ def main():
         start(export=False, scale=1.5, fallback="unavailable")
         print("session: timing at 60001 millihertz fell back to 60000 without rounding")
         check_environment()
-        frame = desktop(None, focused=True, ready=lambda: framed("from-settings"))
-        print("session: generated profile presented foot", frame)
+        head = idle_head(None, focused=True, ready=lambda: framed("from-settings"))
+        print("session: generated profile presented foot", head["presented_frame"])
+        replace_terminal(keyboard, head)
         confirmed_reload(mouse)
         rollback(mouse)
         # The accepted non-default quit binding came from the malformed file.
