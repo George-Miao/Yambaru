@@ -44,6 +44,15 @@ enum SampleKind {
     Live,
     Transient,
     Exit,
+    Departing,
+}
+
+impl SampleKind {
+    // Outgoing pages are display-only. Closing snapshots still mask
+    // captures, except on mirrors where they are local decoration.
+    fn omitted(self, share: Option<Share<'_>>) -> bool {
+        self == Self::Departing || self == Self::Exit && matches!(share, Some(Share::Mirror(_)))
+    }
 }
 
 struct Sample {
@@ -95,12 +104,6 @@ enum Share<'a> {
 }
 
 impl Share<'_> {
-    // A closing snapshot is local decoration, not a private live window
-    // that should leave a moving black mask on the projector.
-    fn omits(self, sample: &Sample) -> bool {
-        matches!(self, Self::Mirror(_)) && sample.kind == SampleKind::Exit
-    }
-
     fn cursor(self) -> bool {
         matches!(self, Self::Cast(ticket) if ticket.cursor())
     }

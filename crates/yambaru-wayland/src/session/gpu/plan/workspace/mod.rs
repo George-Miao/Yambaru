@@ -1,6 +1,7 @@
 //! One plan per real submission. Only a matching flip promotes the sampled
 //! pose, immutable source copies and the renderer's prior working image.
 
+use std::borrow::Cow;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -169,7 +170,7 @@ struct Receipt {
 enum Content<'a> {
     Display(&'a Scene, Magnification),
     Capture(&'a [bool]),
-    Shared(&'a [bool], Share<'a>, &'a [Window]),
+    Shared(&'a [bool], Share<'a>, Cow<'a, [Window]>),
 }
 
 impl Head {
@@ -487,7 +488,7 @@ impl Receipt {
         content: Content<'_>,
     ) -> Result<Frame, Error> {
         let scene = &self.scene;
-        let mut windows = self.windows.as_slice();
+        let mut windows = Cow::Borrowed(self.windows.as_slice());
         let (shell, denied, share, magnification) = match content {
             Content::Display(shell, view) => (Some(shell), None, None, view),
             Content::Capture(mask) => (None, Some(mask), None, Magnification::default()),
@@ -516,6 +517,7 @@ impl Receipt {
             scene.samples.len()
         };
         let offset = draws.len();
+        let mut omitted = false;
         for index in 0..=limit {
             if index == self.foreground
                 && let Some(shell) = shell
@@ -530,7 +532,11 @@ impl Receipt {
                     draws.push(shell.draw(i, pass.cursor, false));
                 }
             }
-            if index < limit && !share.is_some_and(|s| s.omits(&scene.samples[index])) {
+            if index < limit {
+                if denied.is_some() && scene.samples[index].kind.omitted(share) {
+                    omitted = true;
+                    continue;
+                }
                 draws.push(scene.draw(index, pass.cursor, denied.is_some_and(|mask| mask[index])));
             }
         }
@@ -594,13 +600,19 @@ impl Receipt {
             cursor: None,
             readback: false,
         };
-        let mut shifted;
-        if offset != 0 {
-            shifted = windows.to_vec();
-            for window in &mut shifted {
-                window.first += offset;
-            }
-            windows = &shifted;
+        // Evidence and masks use receipt indices. Only the renderer sees
+        // the shell/fill prefix and the removal of whole snapshot groups.
+        if offset != 0 || omitted {
+            let mut removed = 0;
+            windows.to_mut().retain_mut(|window| {
+                if omitted && scene.samples[window.first].kind.omitted(share) {
+                    removed += window.count;
+                    false
+                } else {
+                    window.first = window.first - removed + offset;
+                    true
+                }
+            });
         }
         let scene = WindowScene {
             magnification,
@@ -609,7 +621,7 @@ impl Receipt {
                 .clock
                 .filter(|_| share.is_none())
                 .map(|time| panel(size, time)),
-            windows,
+            windows: &windows,
             damage,
         };
         if matches!(share, Some(Share::Mirror(_))) {

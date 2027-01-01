@@ -93,7 +93,7 @@ impl View {
             window.role = v.role;
             window.opacity = v.sample.opacity;
             if self.hook {
-                window.animation = Some(animation(v, scale));
+                window.animation = Some(animation(v.fit, v.sample, scale));
             }
         } else if ghost {
             window.role = Role::Active;
@@ -113,15 +113,14 @@ fn edges(rect: Rect) -> [f64; 4] {
     ]
 }
 
-fn animation(visual: &Visual, scale: f32) -> Animation {
-    let sample = visual.sample;
+fn animation(fit: Fit, sample: motion::Sample, scale: f32) -> Animation {
     let event = match sample.event {
         motion::Event::Open => Event::Open,
         motion::Event::Resize | motion::Event::Expand => Event::Resize,
         motion::Event::Close => Event::Close,
         motion::Event::Move | motion::Event::Settle | motion::Event::Stable => Event::Stable,
     };
-    let [l, t, r, b] = visual.fit.bounds();
+    let [l, t, r, b] = fit.bounds();
     let stable = event == Event::Stable;
     Animation {
         event,
@@ -228,6 +227,7 @@ impl Receipt {
             });
         }
 
+        self.departing(view, plan);
         // Stage and receipt order is front-to-back; Vulkan consumes the
         // opposite order. A disappearing body occupies its old stack slot,
         // never the place of a new occupant of a recycled window id.
@@ -273,6 +273,42 @@ impl Receipt {
                 .push(view.group(first, count, ghost, None, None, true));
         }
         Ok(())
+    }
+
+    fn departing(&mut self, view: View, plan: &WorkspaceFrame) {
+        let page = plan.departing();
+        if page.layers.is_empty() {
+            return;
+        }
+        // Render the outgoing page locally, never in captures, mirrors,
+        // membership, presentation feedback or the next closing snapshot.
+        let members = self.scene.members.take();
+        let mut layers = page.layers.iter().rev().peekable();
+        for visual in page.visuals.iter().rev() {
+            let first = self.scene.samples.len();
+            let mut body = None;
+            while let Some(layer) =
+                layers.next_if(|layer| projection(layer).target == visual.target)
+            {
+                if let Some(part) = self.project(view, layer, None, true) {
+                    self.scene.samples[part.index].kind = SampleKind::Departing;
+                    body = Some(projection(layer));
+                }
+            }
+            if let Some(p) = body {
+                let count = self.scene.samples.len() - first;
+                let mut window = view.group(first, count, p, None, None, false);
+                window.role = visual.role;
+                window.opacity = visual.opacity;
+                if view.hook
+                    && let Some(sample) = plan.departing_sample(visual.target)
+                {
+                    window.animation = Some(animation(visual.fit, sample, window.scale));
+                }
+                self.windows.push(window);
+            }
+        }
+        self.scene.members = members;
     }
 
     fn live(
@@ -388,6 +424,7 @@ impl Receipt {
             target: visual.target,
             fit: visual.fit,
             style: Some(visual.style),
+            page: None,
             popup: false,
         };
         for part in &body.parts {

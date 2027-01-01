@@ -63,6 +63,7 @@ fn pair() -> (Control, Projection, Target) {
     let projection = Projection {
         fit: Fit::new(rect(8, 4, 48, 40), view.slot, view.clip).unwrap(),
         target: view.target,
+        page: None,
         style: None,
         popup: false,
     };
@@ -180,6 +181,48 @@ fn grouped_workspace_clips_at_centers_without_resnapping_the_source_or_menu() {
 }
 
 #[test]
+fn popup_overhang_stops_at_the_page_seam_without_shifting_texels() {
+    let (control, p, _) = pair();
+    let slot = rect(648, 8, 4, 4);
+    let page = rect(640, 9, 15, 471);
+    let popup = Projection {
+        fit: Fit::new(rect(0, 0, 4, 4), slot, page).unwrap(),
+        page: Some(page),
+        popup: true,
+        ..p
+    };
+    let bounds = Bounds::new((-4, -4).into(), (16, 16).into());
+    assert_eq!(
+        popup.visible_bounds(bounds),
+        ((644., 9.).into(), (655., 20.).into())
+    );
+    assert_eq!(
+        popup.hit(bounds, (645., 9.).into(), &control),
+        Some(Hit::Owner { x: 1., y: 5. })
+    );
+    assert_eq!(popup.hit(bounds, (645., 8.99).into(), &control), None);
+    assert_eq!(popup.hit(bounds, (655., 10.).into(), &control), None);
+
+    // At 150%, the top includes center 13.5 and the right excludes 22.5.
+    let screen = Rectangle::from_size((960, 720).into());
+    let origin = (640., 0.).into();
+    for raster in [
+        popup.raster(bounds, origin, 1.5, screen, None),
+        popup.grouped(bounds, origin, 1.5, screen, None),
+    ] {
+        let raster = raster.unwrap();
+        assert_eq!(
+            raster.visible,
+            Rectangle::from_extremities((6, 13), (22, 30))
+        );
+        assert_eq!(
+            raster.full,
+            Rectangle::from_extremities((6., 6.), (30., 30.))
+        );
+    }
+}
+
+#[test]
 fn fractional_scene_preserves_the_linear_copy_not_the_backdrop_or_input() {
     use std::os::fd::AsFd;
 
@@ -232,6 +275,7 @@ fn fractional_scene_preserves_the_linear_copy_not_the_backdrop_or_input() {
                         damage,
                         backdrop: &mut [],
                         cast: None,
+                        departing: &mut Default::default(),
                     },
                 )
                 .unwrap()
@@ -283,6 +327,7 @@ fn fractional_scene_preserves_the_linear_copy_not_the_backdrop_or_input() {
                     damage: &[],
                     backdrop: &mut panels,
                     cast: None,
+                    departing: &mut Default::default(),
                 },
             )
             .unwrap();

@@ -392,29 +392,41 @@ fn returning_to_an_animated_workspace_waits_for_visible_input_layers() {
     f.session.workspace_time(Duration::ZERO).unwrap();
     f.session
         .set_workspace_scene(SceneProfile {
-            timing: Timing::new(200, 0, 0, 0, 0).unwrap(),
+            timing: Timing::new(0, 200, 0, 0, 0).unwrap(),
             ..SceneProfile::default()
         })
         .unwrap();
     activate(&mut f, away);
     assert_eq!(sync(&mut f), [Leave]);
+    f.session.workspace_time(ms(200)).unwrap();
+    f.session.present_workspaces().unwrap();
     activate(&mut f, home);
     assert_eq!(sync(&mut f), []);
     assert!(f.session.workspace_scene_active(HEAD).unwrap());
-    f.session.workspace_time(ms(50)).unwrap();
+    f.session.workspace_time(ms(250)).unwrap();
     f.submit(1, 1);
     assert!(f.session.state.discard_scanout(1, 1));
     assert_eq!(sync(&mut f), []);
     f.session.present_workspaces().unwrap();
     assert_eq!(sync(&mut f), [Enter]);
 
-    // A fresh activation supersedes the unfulfilled request, even if
-    // the clock advances far enough for the previous fade to finish.
+    // Reversing while this client is still visible grants focus on that
+    // receipt. The outgoing image alone never keeps the keyboard.
     activate(&mut f, away);
     assert_eq!(sync(&mut f), [Leave]);
     activate(&mut f, home);
+    assert_eq!(sync(&mut f), [Enter]);
     activate(&mut f, away);
-    f.session.workspace_time(ms(300)).unwrap();
+    assert_eq!(sync(&mut f), [Leave]);
+    f.session.workspace_time(ms(450)).unwrap();
+    f.session.present_workspaces().unwrap();
+
+    // A fresh activation supersedes the unfulfilled request, even if
+    // the clock advances far enough for the previous switch to finish.
+    activate(&mut f, home);
+    assert_eq!(sync(&mut f), []);
+    activate(&mut f, away);
+    f.session.workspace_time(ms(700)).unwrap();
     f.session.present_workspaces().unwrap();
     assert_eq!(sync(&mut f), []);
     assert_eq!(f.session.state.focus_id(), None);

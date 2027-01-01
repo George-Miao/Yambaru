@@ -116,6 +116,9 @@ struct Motion {
     x: f64,
     y: f64,
     axis: Option<Axis>,
+    // The workspace already visible beside the origin when the fingers
+    // took over an unfinished switch, and the origin's offset at that time.
+    caught: Option<(WorkspaceId, i32)>,
 }
 
 impl Motion {
@@ -124,6 +127,14 @@ impl Motion {
             Axis::Horizontal => self.x,
             Axis::Vertical => self.y,
         }
+    }
+
+    fn crosses(self, axis: Axis) -> bool {
+        let travel = self.distance(axis);
+        let offset = self.caught.map_or(0, |(_, offset)| offset);
+        // Completing a previous slide is not a second workspace switch.
+        // Require a deliberate stroke *and* enough of the requested page.
+        travel.abs() >= SWITCH && (travel + f64::from(offset)) * travel.signum() >= SWITCH
     }
 
     fn update(&mut self, dx: f64, dy: f64) {
@@ -257,6 +268,13 @@ impl Session {
             && match &self.mode {
                 // Never renumber a card just because it scrolled out of view.
                 Mode::Overview(overview) => list == overview.order.as_ref(),
+                Mode::Swipe(_, _, motion)
+                    if motion
+                        .caught
+                        .is_some_and(|(id, _)| desktop.output(id) != Some(self.output)) =>
+                {
+                    false
+                }
                 _ => Cards::at(list, self.origin.index) == Some(self.origin),
             }
     }
@@ -275,7 +293,7 @@ impl Session {
             Mode::Swipe(_, pan, motion) => {
                 let axis = motion.axis?;
                 let delta = motion.distance(axis).round() as i32;
-                if delta == 0 {
+                if delta == 0 && motion.caught.is_none() {
                     return None;
                 }
                 if axis == pan {
@@ -285,11 +303,12 @@ impl Session {
                         delta: -delta,
                     })
                 } else {
-                    let destination = if delta < 0 {
-                        self.origin.next
-                    } else {
-                        self.origin.previous
-                    }?;
+                    let delta = delta.saturating_add(motion.caught.map_or(0, |(_, offset)| offset));
+                    let destination = match motion.caught {
+                        Some((id, offset)) if delta == 0 || offset.signum() == delta.signum() => id,
+                        _ if delta < 0 => self.origin.next?,
+                        _ => self.origin.previous?,
+                    };
                     Some(Preview::Switch {
                         output,
                         origin,
@@ -387,6 +406,24 @@ impl Navigation {
         }
     }
 
+    /// Take over a confirmed switch on the first axis-locked swipe update.
+    /// Subsequent updates are relative to this same frame, not the previous
+    /// preview. A pan or an update from another sequence cannot acquire it.
+    pub fn catch_slide(&mut self, seq: Sequence, axis: Axis, neighbor: WorkspaceId, offset: i32) {
+        if let Some(Session {
+            mode: Mode::Swipe(owner, pan, motion),
+            ..
+        }) = &mut self.session
+            && *owner == seq
+            && *pan != axis
+            && motion.axis == Some(axis)
+            && offset != 0
+            && motion.caught.is_none()
+        {
+            motion.caught = Some((neighbor, offset));
+        }
+    }
+
     /// Absolute scale since begin. Only a completed inward gesture enters
     /// overview; spreading back out before release reverses the request.
     pub fn pinch(&mut self, desktop: &Desktop, seq: Sequence, scale: f64) {
@@ -439,7 +476,7 @@ impl Navigation {
                     destination,
                     axis,
                     ..
-                } if motion.distance(axis).abs() >= SWITCH => Some(Action::Activate {
+                } if motion.crosses(axis) => Some(Action::Activate {
                     output,
                     workspace: destination,
                 }),

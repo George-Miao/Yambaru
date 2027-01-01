@@ -51,6 +51,7 @@ fn repaint(
                 damage,
                 backdrop: &mut backdrop,
                 cast: None,
+                departing: &mut Default::default(),
             },
         )
         .unwrap();
@@ -92,6 +93,7 @@ fn stationary_backdrop_skips_linear_resolve_and_retires_only_its_footprint() {
                 damage: &[],
                 backdrop: &mut backdrop,
                 cast: None,
+                departing: &mut Default::default(),
             },
         )
         .unwrap();

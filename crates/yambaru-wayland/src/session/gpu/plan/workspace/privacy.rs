@@ -353,31 +353,13 @@ impl Head {
             presented: workspace.presented,
             owners: Vec::new(),
         };
-        let mut windows = shown.shared_windows(share);
+        let windows = shown.shared_windows(share);
         let denied = shown.mask(state, self, Request::Shared(&mut evidence, share, &windows));
-        // The mask and evidence use original indices. Rebase surviving
-        // groups onto the compact draw list only when an exit was omitted.
-        if matches!(share, Share::Mirror(_))
-            && windows
-                .iter()
-                .any(|w| share.omits(&shown.scene.samples[w.first]))
-        {
-            let mut removed = 0;
-            windows.to_mut().retain_mut(|window| {
-                if share.omits(&shown.scene.samples[window.first]) {
-                    removed += window.count;
-                    false
-                } else {
-                    window.first -= removed;
-                    true
-                }
-            });
-        }
         let frame = shown.render(
             state.buffers.renderer(),
             pass,
             None,
-            Content::Shared(&denied, share, &windows),
+            Content::Shared(&denied, share, windows),
         )?;
         Ok((frame, evidence))
     }

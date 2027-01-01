@@ -118,6 +118,38 @@ fn a_reversal_can_cross_the_origin_but_release_moves_at_most_one_neighbor() {
 }
 
 #[test]
+fn catching_a_slide_counts_only_the_part_beyond_the_origin_for_another_switch() {
+    let (d, output, [previous, origin, next, _]) = strip();
+    for (travel, delta, destination, commit) in [
+        (-120., 180, previous, None),
+        (-300., 0, previous, None),
+        (-395.99, -96, next, None),
+        (-396., -96, next, Some(next)),
+        (95.99, 396, previous, None),
+        (96., 396, previous, Some(previous)),
+    ] {
+        let mut nav = Navigation::default();
+        let seq = start(&mut nav, &d, output);
+        nav.swipe(&d, seq, 0., travel);
+        nav.catch_slide(seq, Axis::Vertical, previous, 300);
+        assert_eq!(
+            nav.preview(),
+            Some(Preview::Switch {
+                output,
+                origin,
+                destination,
+                axis: Axis::Vertical,
+                delta
+            })
+        );
+        assert_eq!(
+            nav.end(&d, seq, false),
+            commit.map(|workspace| Action::Activate { output, workspace })
+        );
+    }
+}
+
+#[test]
 fn vertical_pan_keeps_a_separate_horizontal_switch_threshold() {
     let (d, output, [_, origin, next, _]) = strip();
     let mut nav = Navigation::default();

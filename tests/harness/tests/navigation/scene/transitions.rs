@@ -1,9 +1,15 @@
+mod focus;
+mod swipe;
+
 use std::path::Path;
 
 use yambaru_wayland::{SceneProfile, Style, Timing};
 
 use super::{accept, advance, scene};
-use crate::{BLUE, Event, GREEN, RED, Server, pixel, reset, run, window};
+use crate::{
+    BLUE, Event, GREEN, Motion, Pages, Phase, RED, Server, delta, end, frame, head, pixel, reset,
+    run, status, swipe, window,
+};
 
 fn style() -> Style {
     Style {
@@ -11,6 +17,7 @@ fn style() -> Style {
         ring: 0,
         shadow: 0,
         inactive_dim: 0,
+        preview_dim: 0,
         ..Style::default()
     }
 }
@@ -237,6 +244,302 @@ fn fractional_letterbox_keeps_the_same_edge_on_fullscreen_entry() {
             assert_eq!(entered[1], BLUE);
             advance(server, 200);
             server.call(|s| assert_eq!(pixel(s, 1, 230, 0), BLUE));
+        },
+    );
+}
+
+#[test]
+#[ignore = "requires the opt-in headless workspace session"]
+fn workspaces_share_a_moving_edge() {
+    run("scene::transitions::workspaces_share_a_moving_edge", slide);
+}
+
+fn slide(runtime: &Path, server: &Server) {
+    motion(server);
+    let pages = Pages::new(runtime, server, 1);
+    enable(server);
+    server.refresh(move |s| s.workspace_activate(pages.second).unwrap());
+    server.call(|s| {
+        assert_eq!(
+            pixel(s, 1, 165, 360),
+            RED,
+            "outgoing page vanished at switch"
+        );
+        assert_eq!(s.workspace_scene_active(1), Some(true));
+        assert_eq!(s.workspace_scene_active(0), Some(false));
+    });
+    advance(server, 50);
+    server.call(|s| {
+        assert_eq!(pixel(s, 1, 165, 20), RED);
+        assert_eq!(pixel(s, 1, 165, 695), GREEN);
+    });
+    advance(server, 220);
+    server.call(|s| assert_eq!(pixel(s, 1, 165, 20), GREEN));
+}
+
+#[test]
+#[ignore = "requires the opt-in headless workspace session"]
+fn switch_release_and_cancel_keep_both_sides_of_the_swipe() {
+    run(
+        "scene::transitions::switch_release_and_cancel_keep_both_sides_of_the_swipe",
+        |runtime, server| {
+            motion(server);
+            let pages = Pages::new(runtime, server, 0);
+            enable(server);
+            server.input(Motion(216., 178., 1));
+            let seam = || {
+                server.call(|s| {
+                    let seam = (0..480)
+                        .find(|&y| pixel(s, 0, 128, y) == GREEN)
+                        .unwrap_or(480);
+                    for y in 0..480 {
+                        assert_eq!(
+                            pixel(s, 0, 128, y),
+                            if y < seam { RED } else { GREEN },
+                            "row {y}"
+                        );
+                    }
+                    seam
+                })
+            };
+            let drag = |t| {
+                frame(
+                    server,
+                    [swipe(1, Phase::Begin, t), swipe(1, delta(0., -140.), t + 1)],
+                )
+            };
+            drag(2);
+            assert_eq!(seam(), 340);
+            frame(server, [swipe(1, end(true), 4)]);
+            assert_eq!(seam(), 340);
+            advance(server, 65);
+            assert!((341..480).contains(&seam()));
+            advance(server, 280);
+            assert_eq!(seam(), 480);
+            assert_eq!(status(server, 0), pages.start);
+            drag(5);
+            assert_eq!(seam(), 340);
+            frame(server, [swipe(1, end(false), 7)]);
+            assert_eq!(seam(), 340);
+            advance(server, 370);
+            assert!((1..340).contains(&seam()));
+            advance(server, 560);
+            assert_eq!(seam(), 0);
+            assert_eq!(status(server, 0), pages.switched());
+        },
+    );
+}
+
+#[test]
+#[ignore = "requires the opt-in headless workspace session"]
+fn rapid_page_changes_keep_the_visible_stack_and_stop_on_reduced_motion() {
+    run(
+        "scene::transitions::rapid_page_changes_keep_the_visible_stack_and_stop_on_reduced_motion",
+        |runtime, server| {
+            motion(server);
+            let pages = Pages::new(runtime, server, 0);
+            let second = pages.second;
+            let tail = server.call(|s| {
+                *s.workspace_scene()
+                    .unwrap()
+                    .desktop()
+                    .list(head(s, 0).0)
+                    .unwrap()
+                    .last()
+                    .unwrap()
+            });
+            assert_ne!(tail, second);
+            enable(server);
+            server.refresh(move |s| s.workspace_activate(second).unwrap());
+            advance(server, 48);
+            let strip =
+                || server.call(|s| (0..480).map(|y| pixel(s, 0, 120, y)).collect::<Vec<_>>());
+            let before = strip();
+            assert_eq!(before[0], RED);
+            assert_eq!(before[479], GREEN);
+            server.refresh(move |s| s.workspace_activate(tail).unwrap());
+            assert_eq!(strip(), before);
+            advance(server, 105);
+            let mid = strip();
+            assert!(mid.contains(&GREEN));
+            assert_ne!(mid[479], GREEN);
+            server.refresh(|s| {
+                s.set_workspace_scene(SceneProfile {
+                    style: style(),
+                    timing: Timing::REDUCED,
+                })
+                .unwrap()
+            });
+            let empty = strip();
+            assert!(!empty.contains(&RED) && !empty.contains(&GREEN));
+            server.call(|s| assert_eq!(s.workspace_scene_active(0), Some(false)));
+            server.refresh(move |s| s.workspace_activate(second).unwrap());
+            assert!(strip().iter().all(|&p| p == GREEN));
+        },
+    );
+}
+
+#[test]
+#[ignore = "requires the opt-in headless workspace session"]
+fn vertical_layout_switches_across_the_width_and_zero_move_skips_the_open() {
+    use yambaru_core::layout::Mode;
+
+    run("scene::transitions::vertical_layout_switches_across_the_width_and_zero_move_skips_the_open", |runtime, server| {
+        motion(server);
+        let mut pages=Pages::new(runtime,server,0);
+        let (first,second)=(pages.first,pages.second);
+        server.refresh(move|s|s.workspace_layout(first,Mode::Vertical).unwrap());
+        accept(&mut pages.red,640,240,RED);
+        enable(server);
+        server.refresh(move|s|s.workspace_activate(second).unwrap());
+        server.call(|s|assert_eq!(pixel(s,0,639,120),RED));
+        advance(server,40);
+        server.call(|s| {
+            let seam = (0..640).find(|&x|pixel(s,0,x,120)==GREEN).unwrap();
+            assert!((1..640).contains(&seam));
+            assert_eq!(pixel(s,0,seam-1,120),RED);
+            assert_eq!(pixel(s,0,seam,400),GREEN);
+        });
+        advance(server,200);
+        server.refresh(move|s| {
+            s.set_workspace_scene(SceneProfile {style:style(),timing:Timing::new(200,0,200,150,240).unwrap()}).unwrap();
+            s.workspace_activate(first).unwrap();
+        });
+        server.call(|s| {
+            assert_eq!(pixel(s,0,639,120),RED);
+            assert_eq!(s.workspace_scene_active(0),Some(false));
+        });
+    });
+}
+
+#[test]
+#[ignore = "requires the opt-in headless workspace session"]
+fn fullscreen_and_page_motion_share_the_same_visible_edges() {
+    run(
+        "scene::transitions::fullscreen_and_page_motion_share_the_same_visible_edges",
+        |runtime, server| {
+            motion(server);
+            let mut pages = Pages::new(runtime, server, 0);
+            let (first, second) = (pages.first, pages.second);
+            enable(server);
+            server.refresh(move |s| s.workspace_activate(second).unwrap());
+            advance(server, 60);
+            let row = || server.call(|s| (0..640).map(|x| pixel(s, 0, x, 460)).collect::<Vec<_>>());
+            let initial = row();
+            assert_eq!(initial[319], GREEN);
+            assert_ne!(initial[320], GREEN);
+            reset(&mut pages.green);
+            pages.green.client.shell().1.set_fullscreen(None);
+            accept(&mut pages.green, 640, 480, BLUE);
+            let edge = || row().into_iter().take_while(|&p| p == BLUE).count();
+            assert_eq!(edge(), 320);
+            advance(server, 95);
+            let halfway = edge();
+            assert!((321..640).contains(&halfway));
+            server.refresh(move |s| s.workspace_activate(first).unwrap());
+            assert_eq!(
+                edge(),
+                halfway,
+                "switch refit the stretched outgoing client"
+            );
+            server.refresh(move |s| s.workspace_activate(second).unwrap());
+            assert_eq!(edge(), halfway, "reversal discarded the displayed stretch");
+            advance(server, 295);
+            assert_eq!(edge(), 640);
+        },
+    );
+}
+
+#[test]
+#[ignore = "requires the opt-in headless workspace session"]
+fn hiding_a_departing_member_stops_sampling_it() {
+    run(
+        "scene::transitions::hiding_a_departing_member_stops_sampling_it",
+        |runtime, server| {
+            motion(server);
+            let pages = Pages::new(runtime, server, 0);
+            let placement = server.call(|s| super::owner(s, 0));
+            enable(server);
+            server.refresh(move |s| s.workspace_activate(pages.second).unwrap());
+            advance(server, 40);
+            server.call(|s| assert_eq!(pixel(s, 0, 128, 20), RED));
+            server.refresh(move |s| s.workspace_hide(placement).unwrap());
+            server.call(|s| {
+                assert_ne!(pixel(s, 0, 128, 20), RED);
+                assert_eq!(pixel(s, 0, 128, 460), GREEN);
+            });
+        },
+    );
+}
+
+#[test]
+#[ignore = "requires the opt-in headless workspace session"]
+fn dismissing_a_menu_after_landing_erases_its_overhang() {
+    run(
+        "scene::transitions::dismissing_a_menu_after_landing_erases_its_overhang",
+        |runtime, server| {
+            motion(server);
+            let mut pages = Pages::new(runtime, server, 0);
+            server.call(|s| {
+                s.workspace_float(super::owner(s, 0), Some(super::rect(50, 100, 88, 120)))
+                    .unwrap()
+            });
+            accept(&mut pages.red, 88, 120, RED);
+            let sample = || server.call(|s| pixel(s, 0, 140, 180));
+            let clear = sample();
+            enable(server);
+            server.refresh(move |s| s.workspace_activate(pages.second).unwrap());
+            advance(server, 200);
+            server.refresh(move |s| s.workspace_activate(pages.first).unwrap());
+            advance(server, 320);
+            let (_, _, menu) = pages.red.client.show_children().unwrap();
+            pages.red.expect(Event::Frame(menu));
+            advance(server, 400);
+            assert_ne!(sample(), clear);
+            pages.red.client.dismiss_popup().unwrap();
+            pages.red.sync();
+            server.frames(
+                |s| s.input(Motion(200., 350., 5)),
+                move |s| pixel(s, 0, 140, 180) == clear,
+            );
+        },
+    );
+}
+
+#[test]
+#[ignore = "requires the opt-in headless workspace session"]
+fn fullscreen_retains_the_moving_neighbor_until_covered() {
+    run(
+        "scene::transitions::fullscreen_retains_the_moving_neighbor_until_covered",
+        |runtime, server| {
+            motion(server);
+            let mut pages = Pages::new(runtime, server, 0);
+            server.refresh(move |s| s.workspace_activate(pages.second).unwrap());
+            let _peer = window(runtime, server, 0, "Right", BLUE);
+            server.call(|s| assert_eq!(pixel(s, 0, 610, 460), BLUE));
+            server.refresh(move |s| s.workspace_activate(pages.first).unwrap());
+            enable(server);
+            server.refresh(move |s| s.workspace_activate(pages.second).unwrap());
+            advance(server, 60);
+            reset(&mut pages.green);
+            pages.green.client.shell().1.set_fullscreen(None);
+            accept(&mut pages.green, 640, 480, GREEN);
+            server.call(|s| {
+                assert_eq!(pixel(s, 0, 610, 460), BLUE);
+                assert_ne!(pixel(s, 0, 610, 140), BLUE);
+            });
+            advance(server, 95);
+            server.call(|s| {
+                assert_eq!(pixel(s, 0, 610, 140), BLUE);
+                assert_eq!(pixel(s, 0, 610, 460), BLUE);
+            });
+            advance(server, 260);
+            server.call(|s| assert_eq!(pixel(s, 0, 610, 460), GREEN));
+            reset(&mut pages.green);
+            pages.green.client.fullscreen(None).unwrap();
+            accept(&mut pages.green, 320, 480, GREEN);
+            advance(server, 320);
+            server.call(|s| assert_eq!(pixel(s, 0, 610, 460), BLUE));
         },
     );
 }

@@ -6,7 +6,7 @@ use wayland_client::protocol::wl_shm::{Format, WlShm};
 use yambaru_color::Kind;
 
 use super::{Client, Session, Tile, plain_tiles, render_desktop, settle, sync, wait};
-use crate::keyboard::Profile;
+use crate::keyboard::{Action, Profile};
 use crate::{SceneProfile, Style, TestInput, Timing};
 
 const PERIOD: Duration = Duration::from_millis(200);
@@ -70,6 +70,90 @@ fn check(pixels: &[[u8; 4]], x: usize, y: usize, shade: u8) {
     let [b, g, r, a] = pixels[y * 640 + x];
     assert_eq!([g, r, a], [b, b, 255]);
     assert!(b.abs_diff(shade) <= 1, "({x}, {y}): {b} vs {shade}");
+}
+
+const FIRST: [u8; 2] = [60, 100];
+const SECOND: [u8; 2] = [160, 200];
+
+// The seam is the bottom of the first page and the top of the second,
+// regardless of travel direction. Check the bands relative to that seam:
+// revealing two stationary windows through a moving clip must not pass.
+async fn pages(session: &mut Session, at: Duration) -> usize {
+    session.workspace_time(at).unwrap();
+    let frame = wait(session, 0).await;
+    let pixels = session.resolved(0, Kind::Sdr).unwrap().1.as_chunks::<4>().0;
+    let seam = (0..480)
+        .find(|&y| pixels[y * 640 + 160][0] > 128)
+        .unwrap_or(480);
+    for y in 0..480 {
+        let (bands, row) = if y < seam {
+            (FIRST, 480 - seam + y)
+        } else {
+            (SECOND, y - seam)
+        };
+        check(pixels, 160, y, bands[row / 240]);
+    }
+    assert!(session.flip(frame, session.state.started.elapsed(), frame.frame));
+    settle(session).await;
+    seam
+}
+
+#[test]
+#[ignore = "requires isolated Lavapipe"]
+fn adjacent_workspaces_slide_together_in_both_directions() {
+    render_desktop(async |session| {
+        desktop(session);
+        let (first, _first_shm) = half_width(session, FIRST).await;
+        settle(session).await;
+        // Compare public pixels in the export color space, independently
+        // of the scanout transfer function used by the band checks.
+        let public_gray = super::super::cast::capture(session).await[(400 * 640 + 160) * 4];
+        assert!(public_gray > 0);
+        session.state.shortcut(Action::NextWorkspace, None);
+        settle(session).await;
+        let (second, _second_shm) = half_width(session, SECOND).await;
+        settle(session).await;
+        animate(session).await;
+
+        session.state.shortcut(Action::PreviousWorkspace, None);
+        assert_eq!(pages(session, Duration::ZERO).await, 0);
+        let down = pages(session, PERIOD / 5).await;
+        assert!((1..480).contains(&down));
+        let at = |s: &Session, y: usize| s.state.workspace_target_at((160., y as f64).into());
+        assert_eq!(at(session, down - 1), Some(first.owner));
+        assert_eq!(at(session, down), None, "outgoing page took input");
+        let public = super::super::cast::capture(session).await;
+        let image = public.as_chunks::<4>().0;
+        check(image, 160, down - 1, public_gray);
+        check(image, 160, down, 0);
+        assert!(pages(session, PERIOD / 2).await > down);
+        assert_eq!(pages(session, PERIOD).await, 480);
+
+        session.state.shortcut(Action::NextWorkspace, None);
+        assert_eq!(pages(session, PERIOD).await, 480);
+        let up = pages(session, PERIOD + PERIOD / 5).await;
+        assert!((1..480).contains(&up));
+        assert!(pages(session, PERIOD + PERIOD / 2).await < up);
+        assert_eq!(pages(session, PERIOD * 2).await, 0);
+        assert_eq!(at(session, 0), Some(second.owner));
+
+        // Reversing before presentation must start from the last visible
+        // seam, not the rejected frame or either destination.
+        session.state.shortcut(Action::PreviousWorkspace, None);
+        assert_eq!(pages(session, PERIOD * 2).await, 0);
+        let turn = PERIOD * 2 + PERIOD / 5;
+        let before = pages(session, turn).await;
+        session.workspace_time(turn + PERIOD / 5).unwrap();
+        let pending = wait(session, 0).await;
+        session.state.shortcut(Action::NextWorkspace, None);
+        assert!(session.fail(pending));
+        assert_eq!(pages(session, turn + PERIOD / 5).await, before);
+        assert_eq!(at(session, before - 1), None);
+        assert_eq!(at(session, before), Some(second.owner));
+        assert!((1..before).contains(&pages(session, turn + PERIOD / 2).await));
+        assert_eq!(pages(session, PERIOD * 4).await, 0);
+        assert_eq!(session.workspace_scene_active(0), Some(false));
+    });
 }
 
 async fn width(session: &mut Session, tile: &Tile, shade: u8) -> f64 {

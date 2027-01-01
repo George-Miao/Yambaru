@@ -30,7 +30,7 @@ mod linear;
 mod sampling;
 
 pub(super) use coverage::{body_exposed, occluded, solid_parts, union_rect};
-pub(super) use linear::{Canvas, Scene, Snapshot, Visual, overlay};
+pub(super) use linear::{Canvas, Departing, Scene, Snapshot, Visual, overlay};
 
 #[cfg(test)]
 pub(super) mod tests;
@@ -43,8 +43,13 @@ type Pixels = Rectangle<i32, Physical>;
 pub(super) struct Projection {
     pub target: Target,
     pub fit: Fit,
+
+    // Menus and dialogs can escape the parent fit, but not its moving page.
+    pub page: Option<Rect>,
+
     // Captured alongside the fit, including for a passive preview or ghost.
     pub style: Option<Style>,
+
     pub popup: bool,
 }
 
@@ -68,16 +73,31 @@ impl Projection {
     }
 
     pub(super) fn visible_bounds(self, bounds: Bounds) -> (Location, Location) {
-        self.visible(self.edges(bounds), self.fit.clip())
+        let clip = if self.popup {
+            self.page.map(rect_edges)
+        } else {
+            Some(self.fit.clip())
+        };
+        Self::visible(self.edges(bounds), clip)
+    }
+
+    pub(super) fn contains(self, location: Location) -> bool {
+        if !self.popup {
+            return self.fit.contains(location.x, location.y);
+        }
+        self.page.is_none_or(|page| {
+            let [x, y, right, bottom] = rect_edges(page);
+            x <= location.x && location.x < right && y <= location.y && location.y < bottom
+        })
     }
 
     // The caller already selected the output. A popup can extend beyond its
     // parent but must not become a transfer target after ownership changes.
     pub fn hit(self, bounds: Bounds, location: Location, control: &Control) -> Option<Hit> {
-        if !self.popup && !self.fit.contains(location.x, location.y) {
+        if !self.contains(location) {
             return None;
         }
-        let (a, b) = self.visible_bounds(bounds);
+        let (a, b) = self.edges(bounds);
         if !(a.x <= location.x && location.x < b.x && a.y <= location.y && location.y < b.y) {
             return None;
         }
@@ -94,9 +114,11 @@ impl Projection {
         }
     }
 
-    fn visible(self, (mut a, mut b): (Location, Location), clip: [f64; 4]) -> (Location, Location) {
-        if !self.popup {
-            let [x, y, right, bottom] = clip;
+    fn visible(
+        (mut a, mut b): (Location, Location),
+        clip: Option<[f64; 4]>,
+    ) -> (Location, Location) {
+        if let Some([x, y, right, bottom]) = clip {
             a.x = a.x.max(x);
             a.y = a.y.max(y);
             b.x = b.x.min(right);
@@ -113,7 +135,16 @@ impl Projection {
         output: Pixels,
         workspace: Option<&Fit>,
     ) -> Option<Raster> {
-        self.snapped(bounds, origin, scale, output, workspace, self.fit.clip())
+        let (output, clip) = if self.popup {
+            let crop = match self.page {
+                Some(page) => hard_clip(rect_viewport(page, origin, scale, workspace), output)?,
+                None => output,
+            };
+            (crop, None)
+        } else {
+            (output, Some(self.fit.clip()))
+        };
+        self.snapped(bounds, origin, scale, output, workspace, clip)
     }
 
     // Group clips apply at pixel centers, unlike the source texel grid. Do
@@ -130,7 +161,14 @@ impl Projection {
             return self.raster(bounds, origin, scale, output, workspace);
         }
         let crop = hard_clip(viewport(self.fit, origin, scale, workspace), output)?;
-        self.snapped(bounds, origin, scale, crop, workspace, self.fit.bounds())
+        self.snapped(
+            bounds,
+            origin,
+            scale,
+            crop,
+            workspace,
+            Some(self.fit.bounds()),
+        )
     }
 
     fn snapped(
@@ -140,7 +178,7 @@ impl Projection {
         scale: f64,
         output: Pixels,
         workspace: Option<&Fit>,
-        clip: [f64; 4],
+        clip: Option<[f64; 4]>,
     ) -> Option<Raster> {
         // Round both ends in output space. Half ties go toward the positive
         // axis, including for surfaces beginning left of a scrolled clip.
@@ -152,7 +190,7 @@ impl Projection {
             pixel(point, origin, scale)
         };
         let ends = self.edges(bounds);
-        let (a, b) = self.visible(ends, clip);
+        let (a, b) = Self::visible(ends, clip);
         // Clip before constructing an integer rectangle. A surface spanning
         // both ends of the output may be wider than i32::MAX in pixels.
         let mut a = edge(a).to_i32_round::<i32>();
@@ -178,9 +216,22 @@ pub(super) fn viewport(
     scale: f64,
     workspace: Option<&Fit>,
 ) -> [f32; 4] {
-    let crop = fit.viewport();
-    let mut a = (f64::from(crop.origin.x), f64::from(crop.origin.y));
-    let mut b = (crop.right() as f64, crop.bottom() as f64);
+    rect_viewport(fit.viewport(), origin, scale, workspace)
+}
+
+fn rect_edges(rect: Rect) -> [f64; 4] {
+    [
+        f64::from(rect.origin.x),
+        f64::from(rect.origin.y),
+        rect.right() as f64,
+        rect.bottom() as f64,
+    ]
+}
+
+fn rect_viewport(crop: Rect, origin: Location, scale: f64, workspace: Option<&Fit>) -> [f32; 4] {
+    let [x, y, right, bottom] = rect_edges(crop);
+    let mut a = (x, y);
+    let mut b = (right, bottom);
     if let Some(outer) = workspace {
         a = outer.map(a.0, a.1);
         b = outer.map(b.0, b.1);

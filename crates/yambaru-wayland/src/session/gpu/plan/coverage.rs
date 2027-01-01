@@ -32,17 +32,19 @@ impl Scene {
         mut visit: impl FnMut(usize),
     ) {
         let size = [self.clip.size.w as u32, self.clip.size.h as u32];
-        let (glass, hook, cursor, mut covered) = match stack {
-            Stack::File { glass, hook } => (glass, hook, true, Region32::default()),
+        let (glass, hook, share, mut covered) = match stack {
+            Stack::File { glass, hook } => (glass, hook, None, Region32::default()),
             Stack::Shared { share, .. } => {
                 let covered = match share {
                     Share::Cast(ticket) => ticket.covered(),
                     Share::Mirror(_) => Region32::default(),
                 };
-                (false, None, share.cursor(), covered)
+                (false, None, Some(share), covered)
             }
         };
-        if cursor && let Some(hot) = self.image.cross {
+        if share.is_none_or(Share::cursor)
+            && let Some(hot) = self.image.cross
+        {
             for rect in crosshair(hot) {
                 covered = union_rect(&covered, rect);
             }
@@ -56,8 +58,8 @@ impl Scene {
             }
             let group = windows.last().filter(|w| i < w.first + w.count);
             let blocked = denied(i);
-            if let Stack::Shared { limit, share } = stack
-                && (blocked && i >= limit || share.omits(&self.samples[i]))
+            if self.samples[i].kind.omitted(share)
+                || matches!(stack, Stack::Shared { limit, .. } if blocked && i >= limit)
             {
                 continue;
             }

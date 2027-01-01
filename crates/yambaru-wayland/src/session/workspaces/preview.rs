@@ -248,11 +248,11 @@ impl Workspaces {
         })
     }
 
-    pub(super) fn preview_pass(&self, head: usize) -> Option<Pass> {
+    pub(super) fn preview_pass(&self, head: usize, preview: Preview) -> Option<Pass> {
         let &(output, spec) = self.heads.get(&head)?;
         let area = spec.area;
         let mut pass = Pass::default();
-        match self.navigation.preview()? {
+        match preview {
             Preview::Pan {
                 output: id,
                 workspace,
@@ -274,7 +274,7 @@ impl Workspaces {
                 let delta = delta.clamp(-extent, extent);
                 let adjacent = delta - delta.signum() * extent;
                 for (workspace, offset) in [(origin, delta), (destination, adjacent)] {
-                    if offset.abs() == extent {
+                    if offset.abs() == extent || delta == 0 && workspace == destination {
                         continue;
                     }
                     let mut slot = area;
@@ -374,6 +374,7 @@ impl Workspaces {
             Some(Projection {
                 target,
                 fit,
+                page: None,
                 style,
                 popup: false,
             }),

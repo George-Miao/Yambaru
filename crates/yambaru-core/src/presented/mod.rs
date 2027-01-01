@@ -33,6 +33,13 @@ impl From<Rect> for Body {
 }
 
 impl Body {
+    /// Translate the painted edges without rounding fractional insets.
+    pub fn translated(self, delta: Point) -> Self {
+        let [l, t, r, b] = self.0;
+        let (x, y) = (f64::from(delta.x), f64::from(delta.y));
+        Self([l + x, t + y, r + x, b + y])
+    }
+
     pub fn glide(self, target: Self, progress: f32) -> Self {
         if progress <= 0. {
             return self;
@@ -141,7 +148,8 @@ impl Fit {
         (left < right && top < bottom).then_some(fit)
     }
 
-    fn posed(geometry: Rect, slot: Rect, viewport: Rect, radius: u32, sizing: Sizing) -> Self {
+    /// Preserve the sampled body even if it is currently outside the viewport.
+    pub fn posed(geometry: Rect, slot: Rect, viewport: Rect, radius: u32, sizing: Sizing) -> Self {
         let (projection, bounds) = match sizing {
             Sizing::Contain => {
                 let projection = Projection::contained(geometry.size, slot);

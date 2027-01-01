@@ -311,7 +311,20 @@ impl State {
             Phase::Update { delta, scale, .. } => {
                 let before = lab.navigation.preview();
                 match kind {
-                    Kind::Swipe => lab.navigation.swipe(desktop, seq, delta.0, delta.1),
+                    Kind::Swipe => {
+                        lab.navigation.swipe(desktop, seq, delta.0, delta.1);
+                        if before.is_none()
+                            && let Some(origin) = lab.navigation.swipe_origin()
+                            && let Some(output) = desktop.output(origin)
+                            && let Some(shown) =
+                                lab.displayed.get(&output).filter(|d| d.workspace == origin)
+                            && let Some((axis, neighbor, offset)) =
+                                shown.picture.interrupted_slide()
+                            && desktop.output(neighbor) == Some(output)
+                        {
+                            lab.navigation.catch_slide(seq, axis, neighbor, offset);
+                        }
+                    }
                     Kind::Pinch => lab.navigation.pinch(desktop, seq, scale),
                 }
                 let preview = lab.navigation.preview();

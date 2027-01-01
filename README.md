@@ -2021,7 +2021,10 @@ Durations are whole milliseconds from 0 to 2000. Zero skips that transition.
 Entering or leaving fullscreen moves all four window edges together over
 `resize_ms`. The window keeps its height when the new buffer is wider. Reversing
 partway starts from the last displayed size, not the abandoned destination.
-Direct drags track the pointer; `settle_ms` controls the return or landing.
+Workspace shortcuts slide both pages together over `move_ms`. The next page
+enters from below, or from the right in a vertical layout. Reverse a switch
+and both pages continue from the last displayed position. Direct drags and
+swipes follow your input; `settle_ms` controls the return or landing.
 `reduced = true` skips all transitions but still checks the duration limits.
 
 Replace the config or guest hook and send `kill -HUP "$pid"` to the daemon.

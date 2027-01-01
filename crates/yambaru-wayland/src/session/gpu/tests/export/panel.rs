@@ -7,11 +7,80 @@ use compio::time::timeout;
 use wayland_client::{Connection, Proxy};
 use wayland_server::ListeningSocket;
 use yambaru_render::Renderer;
-use yambaru_render::effects::Program;
+use yambaru_render::effects::{Program, WindowProgram};
 
 use super::{Session, TestInput, assert_green, attach, pixel, ready, sample, wait, workspace};
-use crate::GraphicsConfig;
 use crate::session::tests::{Client, attach_window, receive};
+use crate::{GraphicsConfig, SceneProfile, Timing, WindowConfig};
+
+#[test]
+#[ignore = "requires isolated Lavapipe"]
+fn workspace_export_hides_the_departing_page_even_from_panel_alpha() {
+    workspace::render(1, async |session| {
+        session.input(TestInput::Motion(540., 410., 1));
+        session.fixture_time(0);
+        // Paint white over clear space, black over either a client or an
+        // opaque redaction. Ordinary SDR readback would hide the difference.
+        let mut hook = tempfile::NamedTempFile::new().unwrap();
+        hook.write_all(
+            b"fn effect(bg: vec4f, t: f32, p: f32, white: f32) -> vec4f {
+                return vec4f(vec3f(white * (1.0 - bg.a)), 1.0);
+            }",
+        )
+        .unwrap();
+        let mut tint = tempfile::NamedTempFile::new().unwrap();
+        tint.write_all(b"fn window(p:vec4f,uv:vec2f,e:u32,t:f32,s:f32,n:vec2f,k:f32,w:f32)->vec3f{return vec3f(0.,w,0.);}").unwrap();
+        session
+            .configure_scene(
+                GraphicsConfig {
+                    effect: Some(Program::load(hook.path()).unwrap()),
+                    ..Default::default()
+                },
+                Some(WindowConfig {
+                    profile: SceneProfile {
+                        timing: Timing::new(0, 200, 0, 0, 0).unwrap(),
+                        style: Default::default(),
+                    },
+                    hook: Some(WindowProgram::load(tint.path()).unwrap()),
+                    ..Default::default()
+                }),
+            )
+            .unwrap();
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(&[255; 64 * 64 * 4]).unwrap();
+        let _client = attach(session, &file);
+        workspace::settle(session).await;
+        // Mapping may first submit the empty desktop. Sample a cursor
+        // update over the fully settled client, before retiring the slot.
+        session.input(TestInput::Motion(530., 410., 2));
+        let baseline = wait(session, 0).await;
+        let tint = pixel(session, 0, 110, 240);
+        assert!(tint[1] > 220 && tint[2] < 30, "{tint:?}");
+        assert!(session.flip(baseline, session.state.started.elapsed(), baseline.frame));
+        workspace::settle(session).await;
+
+        // At the first flip the old page keeps the tint outside the panel,
+        // but only the new, empty workspace is part of the capture.
+        let output = session.workspace_output(0).unwrap();
+        let second = session
+            .workspace_scene()
+            .unwrap()
+            .desktop()
+            .list(output)
+            .unwrap()[1];
+        session.workspace_activate(second).unwrap();
+        let frame = wait(session, 0).await;
+        assert_eq!(pixel(session, 0, 110, 240), tint);
+        let over_client = pixel(session, 0, 176, 240);
+        assert!(over_client[0] < 5, "{over_client:?}");
+        assert!(session.flip(frame, session.state.started.elapsed(), frame.frame));
+        session.fixture_export(0).unwrap();
+        ready(session).await;
+        let image = session.take_export().unwrap().unwrap();
+        let over_clear = sample(&image, 176, 240);
+        assert!(over_clear[0] > 220, "{over_clear:?}");
+    });
+}
 
 #[test]
 #[ignore = "requires isolated Lavapipe"]

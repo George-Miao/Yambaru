@@ -98,7 +98,7 @@ impl Layer {
             self.bounds,
             self.lifetime,
             self.preview,
-            self.projection.map(|p| (p.target, p.fit, p.popup)),
+            self.projection.map(|p| (p.target, p.fit, p.page, p.popup)),
         )
     }
 
@@ -106,7 +106,7 @@ impl Layer {
     // a smaller input region, but that cannot expose another window's tile.
     pub(super) fn body(&self, point: Point<f64, Logical>) -> Option<Point<f64, Logical>> {
         let projection = self.projection?;
-        if !projection.popup && !projection.fit.contains(point.x, point.y) {
+        if !projection.contains(point) {
             return None;
         }
         let local = self.local(point);

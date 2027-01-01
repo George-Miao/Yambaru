@@ -42,8 +42,17 @@ pub(in crate::session) struct Visual {
     pub snapshot: Option<Snapshot>,
 }
 
+/// A paint-only stack below the incoming workspace. Kept out of the
+/// admitted layer list, cast monitors and retained closing-image cache.
+#[derive(Default)]
+pub(in crate::session) struct Departing {
+    pub layers: Vec<Layer>,
+    pub visuals: Vec<Visual>,
+}
+
 pub(in crate::session) struct Scene<'a> {
     pub visuals: &'a [Visual],
+    pub departing: &'a mut Departing,
     pub damage: &'a [PixelRect],
     pub backdrop: &'a mut [Option<Sample>],
     pub cast: Option<&'a mut Drafts>,
@@ -237,6 +246,15 @@ impl Canvas {
             }
             break repaint;
         };
+        if !scene.departing.layers.is_empty() {
+            painter.render(
+                &mut scene.departing.layers,
+                &scene.departing.visuals,
+                &[],
+                &mut repaint,
+                None,
+            )?;
+        }
         let mut monitors = scene
             .cast
             .into_iter()

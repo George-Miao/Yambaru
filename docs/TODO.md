@@ -4,7 +4,7 @@ Use the [delivery map](#delivery-map) to find a stage. Each checklist has expand
 
 See [AGENTS.md](../AGENTS.md) for ownership and review, and the README for the [target demo](../README.md#target-demo), [runtime contracts](../README.md#architecture) and [test fixtures](../README.md#test-pipeline).
 
-**Active: desktop motion (S06.4).** Move outgoing and incoming workspaces together. Verify interruptions and measure frame scheduling independently of the [Framework trial](#s07). Gate A needs physical pad and HDR evidence. Gate B needs the native demo. Gate C needs the [pointer confinement check](#s10) and deferred performance qualification. Gate D still needs physical device combinations.
+**Active: native frame pacing (S10.1).** Measure the refresh budget after a flip, then check the native session in isolated guests. The [Framework trial](#s07) still needs a repeat with two Tern windows and Zen. Gate A needs physical pad and HDR evidence. Gate B needs the native demo. Gate C needs the [pointer confinement check](#s10) and deferred performance qualification. Gate D still needs physical device combinations.
 
 ## Delivery map
 
@@ -302,6 +302,8 @@ Super+Shift+Space switches the focused window between floating and tiled. Its pl
 **S06.4** After unplug during a resize, the surviving display needs no extra animation frames. The headless check verifies that advancing animation time leaves only the withdrawn display's five-second Wayland cleanup timer, with its original deadline.
 
 **S06.4** Fullscreen now expands from the displayed window edges, including when a differently shaped buffer arrives early or late. Headless clients check vertical coverage, reversal, closing mid-resize, neighboring tiles and a half-pixel inset at 150% scale. The Vulkan check follows the moving edge and confirms that a rejected frame does not move the hit boundary.
+
+**S06.4** Workspace shortcuts and swipes move both pages along the same edge. Reversals and interrupted swipes start from the last displayed positions, including a partially resized window. Headless clients check both axes, a 150% output, modal focus, a layout change on release and a third workspace requested before a flip. Vulkan readback checks the moving contents on both sides, pointer ownership and omission of the departing page from capture.
 
 `nix develop -c cargo xtask navigation` runs real Wayland clients on private 100% and 150% outputs. The checks follow displayed pixels and input through axis lock, cancellation, overview, focus changes and unplug. A live preview can display a new buffer without taking control or receiving a frame callback.
 

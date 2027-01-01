@@ -78,7 +78,7 @@ impl PopupHit {
 #[derive(Default)]
 pub(super) struct Targets {
     head: Option<drag::Head>,
-    layout: Option<Mode>,
+    pub(super) layout: Option<Mode>,
     has_tabs: bool,
     pub(super) fullscreen: Option<Target>,
     fullscreen_exposed: bool,
@@ -149,8 +149,7 @@ impl Targets {
                 tiles.next_if(|(view, ..)| view.target == projection.target);
                 continue;
             }
-            let start = layer.global(Point::default());
-            let end = layer.global(layer.bounds.size.to_f64().to_point());
+            let (start, end) = projection.visible_bounds(layer.bounds);
             self.popups.push(PopupHit {
                 remaining: tiles.len(),
                 target: projection.target,
@@ -481,6 +480,7 @@ pub(in crate::session) struct WorkspaceFrame {
     opening_owner: bool,
     pub(super) targets: Targets,
     picture: Picture,
+    departing: projected::Departing,
     pass: Pass,
     ghost: Vec<Layer>,
     work: Vec<(WindowId, Submission)>,
@@ -636,6 +636,17 @@ impl WorkspaceFrame {
         &self.picture.visuals
     }
 
+    pub(in crate::session) fn departing_sample(
+        &self,
+        target: Target,
+    ) -> Option<yambaru_core::motion::Sample> {
+        self.picture.departing_sample(target)
+    }
+
+    pub(in crate::session) fn departing(&self) -> &projected::Departing {
+        &self.departing
+    }
+
     pub(in crate::session) fn damage(&self) -> &[PixelRect] {
         &self.picture.damage
     }
@@ -690,6 +701,7 @@ impl WorkspaceFrame {
         let old = &shown.targets;
         let new = &self.targets;
         !self.damage().is_empty()
+            || self.picture.sliding() || shown.picture.sliding()
             || shown.magnification != self.magnification
             || shown.workspace != self.workspace
             || shown.focus_revision != self.focus_revision
@@ -858,6 +870,16 @@ impl State {
         }
         let output = plan.output;
         let spec = lab.heads.values().find(|(id, _)| *id == output).unwrap().1;
+        if let Some(profile) = profile {
+            plan.picture.switch(
+                lab,
+                output,
+                spec.area,
+                plan.workspace,
+                profile.timing,
+                &mut plan.departing,
+            );
+        }
         let control = lab.scene.control();
         let layout = lab.scene.layout(plan.workspace);
         let fullscreen = layout
@@ -907,24 +929,25 @@ impl State {
             let client = lab.clients.get_mut(&member).unwrap();
             let style = client.style.or(profile.map(|p| p.style));
             let surface = client.surface_mut().expect("independent toplevel");
+            let mut viewport = view.clip;
+            let mut offscreen = false;
             let frame = match (&pose, style) {
                 (Some(pose), Some(style)) => {
                     let (clip, sizing) = pose.projection(view, spec.area);
-                    surface.plan_at(
-                        control,
-                        target,
-                        pose.sample.slot,
-                        clip,
-                        style.radius.into(),
-                        sizing,
-                    )
+                    viewport = clip;
+                    let local = pose.sample.slot;
+                    let projected = plan.picture.place(local, clip, sizing);
+                    offscreen = projected.is_none();
+                    let (slot, clip, sizing) = projected.unwrap_or((local, clip, sizing));
+                    surface.plan_at(control, target, slot, clip, style.radius.into(), sizing)
                 }
                 _ => surface.plan(control, target),
             }
             .expect("visible committed view");
             let fit = frame.fit();
             let owner = control.role(target) == Some(Role::Owner);
-            let transparent = pose.as_ref().is_some_and(|pose| pose.sample.opacity == 0.);
+            let transparent =
+                offscreen || pose.as_ref().is_some_and(|pose| pose.sample.opacity == 0.);
             // An expansion can outlive control. Only a mapped owner in
             // this ordinary frame can cover the output's stationary UI.
             if owner && !transparent && fullscreen == Some(target) {
@@ -942,7 +965,7 @@ impl State {
                 };
                 plan.picture
                     .visuals
-                    .push(pose.visual(fit, frame.commit(), role, style));
+                    .push(pose.visual(fit, viewport, frame.commit(), role, style));
             }
             plan.targets.has_tabs |= view.tab.is_some();
             plan.targets
@@ -954,10 +977,11 @@ impl State {
             let projection = Projection {
                 target,
                 fit,
+                page: plan.picture.page(),
                 style,
                 popup: false,
             };
-            if owner {
+            if owner && !offscreen {
                 // A late modal cannot cover or replace a live hard popup.
                 if grabbed == Some(member) {
                     Self::collect_popups(&mut queued.layers, root, origin, Some(projection));
@@ -995,10 +1019,10 @@ impl State {
             }
             let menus = owner && grabbed != Some(member);
             if transparent {
-                plan.opening_owner |= owner;
+                plan.opening_owner |= owner && !plan.picture.sliding();
                 // An opening tree gets no input, callbacks or shelf tile on
                 // the blank receipt. Its mapped menus have their own pixels.
-                if menus {
+                if menus && !offscreen {
                     Self::collect_popups(&mut queued.layers, root, origin, Some(projection));
                 }
             } else {
@@ -1006,7 +1030,13 @@ impl State {
             }
             plan.work.push((id, frame.into()));
         }
-        plan.picture.retain(lab, output, plan.targets.fullscreen);
+        plan.picture.retain(
+            lab,
+            output,
+            plan.targets.fullscreen,
+            spec.area,
+            &mut plan.departing,
+        );
     }
 
     /// Stage one real GPU submission. Admission, failure and presentation
@@ -1045,6 +1075,7 @@ impl State {
             opening_owner: false,
             picture: Picture::new(self.scene_time(), lab.profile.is_some()),
             pass: Pass::default(),
+            departing: projected::Departing::default(),
             ghost: Vec::new(),
             targets: Targets {
                 head: drag::Head::new(&lab.scene, output, lab.heads[&id].1),
@@ -1056,10 +1087,12 @@ impl State {
             work: Vec::new(),
             methods: Vec::new(),
         });
-        let passive = preview.and_then(|_| lab.preview_pass(id)).or_else(|| {
-            plan.preview = None;
-            self.drag_pass(id)
-        });
+        let passive = preview
+            .and_then(|preview| lab.preview_pass(id, preview))
+            .or_else(|| {
+                plan.preview = None;
+                self.drag_pass(id)
+            });
         if let Some(mut pass) = passive {
             if matches!(plan.preview, Some(Preview::Overview { .. })) {
                 plan.targets.labels = lab.navigation.labels();
@@ -1071,7 +1104,11 @@ impl State {
                     .passive(&lab.scene, pan, &pass.views, &queued.layers);
             }
             if lab.profile.is_some() {
-                pass.track(&mut plan.picture);
+                if matches!(plan.preview, Some(Preview::Switch { .. })) {
+                    plan.picture.remember_swipe(lab, &queued.layers);
+                } else {
+                    pass.track(&mut plan.picture);
+                }
             }
             plan.pass = pass;
         } else {
@@ -1124,7 +1161,8 @@ impl State {
             );
             let scene = projected::Scene {
                 visuals: &visuals,
-                damage: plan.damage(),
+                departing: &mut plan.departing,
+                damage: &plan.picture.damage,
                 backdrop: &mut below,
                 cast: cast.as_mut(),
             };
@@ -1339,6 +1377,29 @@ impl State {
         lab.resolve(*plan, false);
     }
 
+    // A family tile may cross the seam before its centered modal or
+    // remembered float. Check the actual window after publishing layers,
+    // exactly as focus restoration will, before consuming its request.
+    fn waiting_for_slide_owner(&self, output: OutputId) -> bool {
+        let lab = self.workspaces.as_ref().unwrap();
+        let Some(shown) = lab.displayed.get(&output).filter(|d| d.picture.sliding()) else {
+            return false;
+        };
+        let control = lab.scene.control();
+        if let Some(target) = lab
+            .scene
+            .desktop()
+            .focused(shown.workspace)
+            .and_then(|id| control.owner(id))
+            && shown.picture.visuals.iter().any(|v| v.target == target)
+        {
+            return self.presented_window(target, None).is_none();
+        }
+        let owner = |target| control.role(target) == Some(Role::Owner);
+        shown.picture.visuals.iter().any(|v| owner(v.target))
+            && !shown.targets.tiles.iter().any(|(v, ..)| owner(v.target))
+    }
+
     pub(in crate::session) fn confirm_workspace(&mut self, id: usize, vblank: Option<u32>) {
         let time = vblank.unwrap_or_else(|| self.scene_time().as_millis() as u32);
         let mut queued = mem::take(&mut self.head(id).queued);
@@ -1354,8 +1415,8 @@ impl State {
             .is_some_and(|target| self.fullscreen_exposed(id, target, &queued));
         let output = plan.output;
         let revision = plan.focus_revision;
-        let opening_owner = plan.opening_owner;
         let lab = self.workspaces.as_mut().unwrap();
+        let opening_owner = plan.opening_owner;
         #[cfg(feature = "test-input")]
         if !self.native {
             lab.callback_clock = super::background::VirtualClock::accepted(vblank, lab.manual);
@@ -1454,7 +1515,7 @@ impl State {
             // The first opening sample has no client layer. It is not an
             // empty workspace: leave focus pending for the first visible
             // flip, subject to the same focus revision as any other flip.
-            if !opening_owner {
+            if !opening_owner && !self.waiting_for_slide_owner(output) {
                 self.confirm_workspace_focus(output, revision);
             }
             // A second head can flip before the dialog clears here. Ask

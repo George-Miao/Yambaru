@@ -155,6 +155,20 @@ impl Lifetime {
         self.target
     }
 
+    /// A page can be painted while inactive, but not after suppression,
+    /// removal or reassignment. This token never grants input by itself.
+    pub fn eligible(desktop: &Desktop, target: Target) -> Option<Self> {
+        let placement = target.placement;
+        if desktop.output(placement.workspace) != Some(target.output) || !desktop.allows(placement)
+        {
+            return None;
+        }
+        Some(Self {
+            target,
+            joined: desktop.joined(placement)?,
+        })
+    }
+
     /// The same uninterrupted placement, possibly on a replacement output.
     /// This does not authorize input: check the current owner and its
     /// presentation separately.
