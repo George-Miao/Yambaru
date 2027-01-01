@@ -1,6 +1,6 @@
 # Yambaru TODO
 
-**Active: [S10.1](#s10).** Investigate uneven workspace frame pacing on the Framework.
+**Active: [S10.1](#s10).** Reduce work between workspace frames and measure native presentation. Physical gates remain open.
 
 ## Delivery map
 
@@ -127,6 +127,13 @@ Framework Laptop 13 Pro: Linux 7.3.9, Intel `xe`, `eDP-1` at 2880x1920, 120 Hz, 
 - [x] **S10.1** [Compare rendering and motion](references/Compositor-Motion.md) and automate terminal and browser actions on Yambaru, niri and Hyprland.
 - [x] **S10.1** Show unchanged tiles on the first frame after focus, swaps and workspace return. Verified both directions with idle clients, late replies and a full configure queue.
 - [x] **S10.1** Copy only unchanged pixels from the previous Vulkan frame on partial redraws. Verify SDR and HDR edges against full redraws.
+- [ ] **S10.1** Check swipe release against the unchanged-size configure rule.
+- [x] **S10.1** Redraw the desktop in full at 99% damage or above. Keep control-only receipts and smaller patches.
+- [ ] **S10.1** Report scanout copy, packed readback and flip intervals per output.
+- [ ] **S10.1** Resolve into shared Vulkan and KMS buffers with explicit fences and a dumb-buffer fallback.
+- [ ] **S10.1** Render one frame ahead of a pending flip without publishing its state.
+- [ ] **S10.1** Import compatible client DMA-BUFs without a CPU copy and retire every acquired read safely.
+- [ ] **S10.1** Reuse composed workspace pages and avoid recalculating layout during translation. Invalidate both on content and geometry changes.
 - [ ] **S10.1** Repeat the 120 Hz Framework comparison after the motion and redraw fixes. Investigate the reported 40 to 60 FPS by timing the full-frame readback and display buffer copy separately from GPU rendering.
 - [ ] **S10.1** Trace dispatch, configure, commit, GPU readiness and first confirmed flip. Separate distinct Tern images, small and full redraws and display completions. Measure physical pointer and typing latency.
 - [ ] **S10.1** Collect per-output median and p99 input, preparation, recording, submission and GPU times plus missed deadlines during scrolling, SDR capture and slow subscriptions on mixed-refresh HDR and SDR hardware. Bound background rates. Try a render thread only if justified.
@@ -137,7 +144,7 @@ Framework Laptop 13 Pro: Linux 7.3.9, Intel `xe`, `eDP-1` at 2880x1920, 120 Hz, 
 
 75 Hz Pixman guest, two Tern windows and Firefox 162: first primary framebuffer change after left focus, left swap or workspace return took 7.26 to 11.66 ms (5 samples, one round), previously 78.23 to 85.77 ms (15 samples, three rounds).
 
-Lavapipe, 480x320 with two styled windows: repainting all but a 12-pixel panel cost 12% to 13% more GPU time than a full redraw before the change and -2% to +4% afterward (three runs, 32 samples per case, medians within each run). This does not measure hardware FPS.
+Lavapipe, 480x320 with two styled windows, after limiting the history copy to unchanged pixels: partial redraws used 7.5% less GPU time than full redraws at 80% coverage and 2.4% more at 99.1% (median of three paired runs, 32 samples per case). This does not measure hardware FPS.
 
 Framework baseline at 2880x1920, 120 Hz and 170% with two Tern windows and Firefox. During the switch back to the terminals, the median interval between primary framebuffer changes was 15.73 ms on Yambaru, 8.73 ms on niri and 8.72 ms on Hyprland. In the other direction Yambaru reached 8.32 ms. These changes do not prove distinct images or input-to-photon latency.
 

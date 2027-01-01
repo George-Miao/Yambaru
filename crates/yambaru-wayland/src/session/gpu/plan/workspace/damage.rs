@@ -38,6 +38,19 @@ impl Bounds {
         });
     }
 
+    // Only desktop plans carry the complete scene. Keep smaller patches:
+    // copying the thin undamaged perimeter still wins at 80% coverage.
+    fn repaint(self) -> Option<[i32; 4]> {
+        let [l, t, r, b] = self.area?;
+        let total = i64::from(self.width) * i64::from(self.height);
+        let changed = i64::from(r - l) * i64::from(b - t);
+        if total - changed <= total / 100 {
+            Some([0, 0, self.width, self.height])
+        } else {
+            self.area
+        }
+    }
+
     fn rect(&mut self, pixels: Pixels) {
         let (x, y) = (pixels.loc.x, pixels.loc.y);
         self.add([
@@ -248,13 +261,36 @@ impl Receipt {
                 damage.add([x, y, x + w as i32, y + h as i32]);
             }
         }
-        damage.area
+        damage.repaint()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repaint_keeps_a_panel_but_drops_a_one_percent_sliver() {
+        let repaint = |areas: &[[i32; 4]]| {
+            let mut bounds = Bounds {
+                width: 2880,
+                height: 2000,
+                area: None,
+            };
+            for &rect in areas {
+                bounds.add(rect);
+            }
+            bounds.repaint()
+        };
+        assert_eq!(repaint(&[[0, -20, 2880, 0]]), None);
+        let panel = [0, 21, 2880, 2000];
+        assert_eq!(repaint(&[panel]), Some(panel));
+        // Separate moving windows combine into one repair rectangle.
+        assert_eq!(
+            repaint(&[[-40, 20, 1200, 2000], [1600, 20, 2900, 2000]]),
+            Some([0, 0, 2880, 2000])
+        );
+    }
 
     #[test]
     fn moving_halo_repaints_both_positions_but_not_the_adjacent_viewport() {
