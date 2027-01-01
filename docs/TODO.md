@@ -4,7 +4,7 @@ Use the [delivery map](#delivery-map) to find a stage. Each checklist has expand
 
 See [AGENTS.md](../AGENTS.md) for ownership and review, and the README for the [target demo](../README.md#target-demo), [runtime contracts](../README.md#architecture) and [test fixtures](../README.md#test-pipeline).
 
-**Active: fullscreen motion and comparison profiling (S06.4, S10.1).** Fullscreen pixel checks passed. Match niri timing and measure the common application workload before optimizing. Keep the [timed Framework recovery check](#s07) pending fresh approval. Gate A needs physical pad and HDR evidence. Gate B needs the native demo. Gate C needs the [pointer confinement check](#s10) and performance qualification. Gate D still needs physical device combinations.
+**Active: Framework foreground profile (S07.2, S10.1).** [Timed return](#s07) passed, including operator input on tty1. Use a private login for the two-terminal and browser workload on Yambaru, niri and Hyprland. Separate VM timing, KMS state changes and confirmed frames before optimizing. Gate A needs physical pad and HDR evidence. Gate B needs the native demo. Gate C needs the [pointer confinement check](#s10) and performance qualification. Gate D still needs physical device combinations.
 
 ## Delivery map
 
@@ -356,7 +356,7 @@ The [window scene lab](../README.md#window-scene-lab) uses the last displayed fr
 
 - [x] **S07.1** Validate TOML and Nix settings, resolve includes and reload rules atomically with rollback.
 - [x] **S07.2** Package the session and CLI, status reporting, Waybar, portals, NixOS and Home Manager modules.
-- [ ] **S07.2** Recover the original login after a manual trial, including when Yambaru stops responding. Verify the physical return separately on the Framework.
+- [x] **S07.2** Recover the original login after a manual trial, including a stalled guest desktop. Check timed physical return on the Framework.
 - [x] **S07.3** Provide panels, decorations, selection, restricted data control, output controls, idle handling and SDR screenshots.
 - [x] **S07.4** Authorize privileged protocols and keep all outputs covered through hotplug and locker failure.
 - [ ] **S07.5** Ship sensible desktop defaults. A new user should be able to launch apps, manage windows and workspaces, and exit safely without writing a config.
@@ -412,7 +412,9 @@ The desktop can reload [protected application IDs](../README.md#output-color-and
 
 **S07.2** `yambaru-native-trial` on VKMS returned to the same Wayland login after keyboard quit, a killed or stopped compositor, the active time limit and display unplug. The test driver did not supply the return. The stopped compositor took about ten seconds to recover, including cleanup. Selecting a third VT left it active. Waiting longer than the active limit did not shorten the trial.
 
-**S07.2** The guest also returned when cancellation arrived after Linux had selected the spare VT but logind still reported the original login. Removing the only keyboard with **Ctrl+Alt+F7** triggered a return even with the volume controls still connected. The native smoke guest passed separately. Verify the [timed trial](../README.md#manual-desktop-trial-linux) on the Framework before resuming the app workload. Leave physical recovery open until the original session displays and accepts input again.
+**S07.2** The guest also returned when cancellation arrived after Linux had selected the spare VT but logind still reported the original login. Removing the only keyboard with **Ctrl+Alt+F7** triggered a return even with the volume controls still connected. The native smoke guest passed separately.
+
+**S07.2** The subsequent [timed trial](../README.md#manual-desktop-trial-linux) on the Framework Laptop 13 Pro (Intel Core Ultra Series 3, Linux 7.3.9, `xe`) presented Vulkan SDR XR24 on `eDP-1` at 2880x1920, 120 Hz, scale 1.7. Link depth was not reported. After 10 seconds on tty8, the operator returned automatically to the original unlocked tty1. niri reported the same mode and the user confirmed input via the desktop notification. This qualifies timed return, not a physical freeze or a forced GPU reset.
 
 **S07.2** `nix build -L .#checks.x86_64-linux.yambaru-desktop-vm` exercises the normal package on VKMS as a regular user. It checks that a startup terminal opens once across VT changes and hotplug, a rejected reload keeps the working shortcut, and a failed launch doesn't prevent the next one. It also exercises navigation, three-finger drag and clean exit with a live terminal.
 
