@@ -367,7 +367,6 @@ impl Session {
     pub fn bind_vkms(
         socket: &str,
         config: Config,
-        renderer: Renderer,
         binding: impl FnMut() + 'static,
     ) -> io::Result<Self> {
         let icd = std::env::var("VK_DRIVER_FILES").map_err(io::Error::other)?;
@@ -376,8 +375,11 @@ impl Session {
             || std::env::var("YAMBARU_LAVAPIPE").as_ref() != Ok(&icd)
             || icd.contains(':')
             || !icd.contains("lvp_icd")
-            || !renderer.device_name().contains("llvmpipe")
         {
+            return Err(io::Error::other("VKMS fixture requires isolated Lavapipe"));
+        }
+        let renderer = Renderer::new(None).map_err(io::Error::other)?;
+        if !renderer.device_name().contains("llvmpipe") {
             return Err(io::Error::other("VKMS fixture requires isolated Lavapipe"));
         }
         let mut session = Self::bind_native(socket, Some("vkms"), config, binding)?;
@@ -391,10 +393,9 @@ impl Session {
     pub fn bind_vkms_desktop(
         socket: &str,
         config: Config,
-        renderer: Renderer,
         binding: impl FnMut() + 'static,
     ) -> io::Result<Self> {
-        let mut session = Self::bind_vkms(socket, config, renderer, binding)?;
+        let mut session = Self::bind_vkms(socket, config, binding)?;
         session.state.enable_desktop()?;
         Ok(session)
     }
@@ -419,10 +420,9 @@ impl Session {
     pub fn bind_vkms_scene(
         socket: &str,
         config: Config,
-        renderer: Renderer,
         binding: impl FnMut() + 'static,
     ) -> io::Result<Self> {
-        let mut session = Self::bind_vkms(socket, config, renderer, binding)?;
+        let mut session = Self::bind_vkms(socket, config, binding)?;
         session.state.enable_render_workspaces()?;
         Ok(session)
     }

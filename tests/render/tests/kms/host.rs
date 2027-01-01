@@ -10,7 +10,7 @@ use std::{env, fs, io, thread};
 use yambaru::{Driver, next};
 use yambaru_color::Calibration;
 use yambaru_color_tests::monitor;
-use yambaru_render::{Renderer, Target};
+use yambaru_render::Target;
 use yambaru_wayland::keyboard::{Action, Binding, Key, Modifiers, Profile, Trigger};
 use yambaru_wayland::native::Config;
 use yambaru_wayland::{
@@ -326,20 +326,13 @@ pub(super) fn run(scenario: Scenario, test: impl FnOnce(&Path, &Host)) {
     thread::scope(|scope| {
         let server = scope.spawn(move || {
             Driver::Polling.runtime().unwrap().block_on(async move {
-                let renderer = || {
-                    let renderer = Renderer::new(None).unwrap();
-                    eprintln!("VKMS software renderer: {}", renderer.device_name());
-                    renderer
-                };
                 let mut session = match scenario {
-                    Scenario::Heads => {
-                        Session::bind_vkms(SOCKET, Config::default(), renderer(), || {})
-                    }
+                    Scenario::Heads => Session::bind_vkms(SOCKET, Config::default(), || {}),
                     Scenario::Mirror(Backend::Pixman) => {
                         Session::bind_desktop(SOCKET, Some("vkms"), Config::default(), || {})
                     }
                     Scenario::Primary | Scenario::Lease | Scenario::Mirror(Backend::Lavapipe) => {
-                        Session::bind_vkms_desktop(SOCKET, Config::default(), renderer(), || {})
+                        Session::bind_vkms_desktop(SOCKET, Config::default(), || {})
                     }
                 }
                 .unwrap();

@@ -25,10 +25,20 @@ pub(super) enum Target<'a> {
     Workspaces(Option<std::os::unix::net::UnixStream>),
 
     #[cfg(feature = "test-input")]
-    Render,
+    Render {
+        desktop: bool,
+    },
 }
 
 impl Target<'_> {
+    fn desktop(&self) -> bool {
+        #[cfg(feature = "test-input")]
+        if let Self::Render { desktop } = self {
+            return *desktop;
+        }
+        matches!(self, Self::Desktop(_))
+    }
+
     fn admit(&self, window: &WindowConfig) -> io::Result<()> {
         match (self, window.hook.is_some()) {
             (Self::Native(_), _) => Err(io::Error::other(
@@ -36,7 +46,7 @@ impl Target<'_> {
             )),
 
             #[cfg(feature = "test-input")]
-            (Self::Render, _) => Ok(()),
+            (Self::Render { desktop: false }, _) => Ok(()),
 
             (_, true) => Err(io::Error::other(
                 "window hooks require a GPU workspace guest",
@@ -71,7 +81,7 @@ pub(super) fn target(
             ));
         }
         if driver == Some("vkms") && render {
-            return Ok(Target::Render);
+            return Ok(Target::Render { desktop });
         }
     }
     Ok(if desktop {
@@ -190,16 +200,51 @@ fn presented(session: &Session) -> bool {
         })
 }
 
+#[cfg(feature = "test-input")]
+fn chord(session: &mut Session, command: u8) -> io::Result<()> {
+    use std::time::Duration;
+
+    use evdev::KeyCode as Key;
+    use rustix::time::{ClockId, clock_gettime};
+    use yambaru_wayland::TestInput;
+
+    let keys: &[Key] = match command {
+        b'L' => &[Key::KEY_LEFTMETA, Key::KEY_LEFTSHIFT, Key::KEY_LEFT],
+        b'R' => &[Key::KEY_LEFTMETA, Key::KEY_LEFTSHIFT, Key::KEY_RIGHT],
+        b'l' => &[Key::KEY_LEFTMETA, Key::KEY_LEFT],
+        b'r' => &[Key::KEY_LEFTMETA, Key::KEY_RIGHT],
+        b'f' => &[Key::KEY_LEFTMETA, Key::KEY_F],
+        b'd' => &[Key::KEY_LEFTMETA, Key::KEY_LEFTSHIFT, Key::KEY_DOWN],
+        b'u' => &[Key::KEY_LEFTMETA, Key::KEY_PAGEUP],
+        b'n' => &[Key::KEY_LEFTMETA, Key::KEY_PAGEDOWN],
+        _ => return Err(io::Error::other("--profile-fd: unknown shortcut")),
+    };
+    if !presented(session) {
+        return Err(io::Error::other("--profile-fd: desktop unavailable"));
+    }
+    let time = Duration::try_from(clock_gettime(ClockId::Monotonic))
+        .expect("monotonic clock")
+        .as_millis() as u32;
+    for key in keys {
+        session.input(TestInput::Key(key.code().into(), true, time));
+    }
+    for key in keys.iter().rev() {
+        session.input(TestInput::Key(key.code().into(), false, time));
+    }
+    Ok(())
+}
+
 pub(super) async fn run(
     socket: &str,
     target: Target<'_>,
     source: Option<Source>,
     connector: Option<String>,
+    #[cfg(feature = "test-input")] profile: Option<std::os::unix::net::UnixStream>,
     ready: impl FnOnce(),
     shutdown: impl Future<Output = io::Result<()>>,
 ) -> io::Result<()> {
     let mut shutdown = pin!(shutdown);
-    let desktop = matches!(target, Target::Desktop(_));
+    let desktop = target.desktop();
     let stop = async { shutdown.as_mut().await.map(|()| None) };
     let startup = async {
         match &source {
@@ -275,6 +320,8 @@ pub(super) async fn run(
     let redispatch = Cell::new(false);
     let requested = Cell::new(None);
     let display = async {
+        #[cfg(feature = "test-input")]
+        let profile = profile.map(compio::runtime::fd::PollFd::new).transpose()?;
         let watch = source.map(Source::watch).transpose()?;
         let requests = (desktop && ipc_reload).then_some(&publisher);
         let eligible = || {
@@ -397,6 +444,8 @@ pub(super) async fn run(
         let mut picker: Option<Pick> = None;
         let mut startup = Some((ready, autostart, shell_commands));
         let mut event = None;
+        #[cfg(feature = "test-input")]
+        let mut command = None;
         loop {
             if !dispatch(
                 &session,
@@ -408,6 +457,18 @@ pub(super) async fn run(
                 apply,
             )? {
                 return Ok(());
+            }
+            // Drain any seat revocation or lock deadline before accepting a
+            // shortcut. Dispatch the balanced chord before yielding again.
+            #[cfg(feature = "test-input")]
+            if let Some(command) = command.take() {
+                update(
+                    &mut session.borrow_mut(),
+                    &publisher,
+                    Turn::Dispatch,
+                    |session| chord(session, command),
+                )?;
+                continue;
             }
             {
                 let session = session.borrow();
@@ -605,6 +666,22 @@ pub(super) async fn run(
             };
             let services = or(assistance, or(broker, or(admission, or(satellite, image))));
             let wake = or(supervisor, or(selection, or(announcements, services)));
+            #[cfg(feature = "test-input")]
+            let wake = or(wake, async {
+                use rustix::net::{RecvFlags, recv};
+
+                let Some(fd) = &profile else {
+                    return pending().await;
+                };
+                fd.read_ready().await?;
+                let mut byte = [0];
+                let (_, len) = recv(&**fd, &mut byte[..], RecvFlags::DONTWAIT)?;
+                if len == 0 {
+                    return Err(io::Error::other("--profile-fd: peer closed"));
+                }
+                command = Some(byte[0]);
+                Ok(None)
+            });
             event = next(ready, deadline, or(settings, wake))
                 .await?
                 .transpose()?
@@ -686,15 +763,10 @@ fn bind(
     config: config::ProfileSet,
     binding: impl FnMut() + 'static,
 ) -> io::Result<Session> {
+    let desktop = target.desktop();
     let mut session = match target {
         Target::Native(driver) => Session::bind_native(socket, driver, config.pads, binding)?,
-        Target::Desktop(driver) => {
-            let mut session = Session::bind_desktop(socket, driver, config.pads, binding)?;
-            session.set_idle_lock(config.idle_lock)?;
-            session.set_lock_display_off(config.lock_display_off)?;
-            session.set_show_fps(config.show_fps);
-            session
-        }
+        Target::Desktop(driver) => Session::bind_desktop(socket, driver, config.pads, binding)?,
 
         #[cfg(feature = "test-input")]
         Target::Workspaces(provider) => {
@@ -706,16 +778,23 @@ fn bind(
         }
 
         #[cfg(feature = "test-input")]
-        Target::Render => {
-            let renderer = yambaru_render::Renderer::new(None).map_err(io::Error::other)?;
-            // Only the initial profile can opt this guest into workspaces.
-            if config.window.is_some() {
-                Session::bind_vkms_scene(socket, config.pads, renderer, binding)?
+        Target::Render { desktop } => {
+            // Only the initial profile can opt a non-desktop guest into
+            // workspaces.
+            if desktop {
+                Session::bind_vkms_desktop(socket, config.pads, binding)?
+            } else if config.window.is_some() {
+                Session::bind_vkms_scene(socket, config.pads, binding)?
             } else {
-                Session::bind_vkms(socket, config.pads, renderer, binding)?
+                Session::bind_vkms(socket, config.pads, binding)?
             }
         }
     };
+    if desktop {
+        session.set_idle_lock(config.idle_lock)?;
+        session.set_lock_display_off(config.lock_display_off)?;
+        session.set_show_fps(config.show_fps);
+    }
     session.configure_scene(config.graphics, config.window)?;
     if let Some(keyboard) = config.keyboard {
         session.install_keyboard(keyboard);
@@ -730,9 +809,14 @@ fn check_guest(
     workspaces: bool,
     render: bool,
 ) -> io::Result<()> {
-    if desktop && (workspaces || render) {
+    if desktop && workspaces {
         return Err(io::Error::other(
-            "--desktop conflicts with VKMS guest controls",
+            "--desktop conflicts with YAMBARU_WORKSPACES_VKMS",
+        ));
+    }
+    if desktop && render && driver != Some("vkms") {
+        return Err(io::Error::other(
+            "the render guest requires --drm-driver vkms",
         ));
     }
     if !workspaces {
@@ -759,9 +843,11 @@ fn workspace_guest_rejects_automatic_or_physical_drm_and_the_render_guest() {
 }
 
 #[test]
-fn desktop_can_use_vkms_but_not_a_guest_renderer_or_provider() {
+fn desktop_render_guest_requires_explicit_vkms_and_no_workspace_provider() {
     assert!(check_guest(Some("vkms"), true, false, false).is_ok());
-    assert!(check_guest(Some("vkms"), true, false, true).is_err());
+    assert!(check_guest(Some("vkms"), true, false, true).is_ok());
+    assert!(check_guest(None, true, false, true).is_err());
+    assert!(check_guest(Some("vkms"), true, true, true).is_err());
     assert!(check_guest(Some("vkms"), true, true, false).is_err());
     assert!(check_guest(Some("amdgpu"), true, false, true).is_err());
 }

@@ -5,7 +5,7 @@ edition = "2024"
 publish = false
 
 [features]
-test-input = ["dep:async-channel", "yambaru-wayland/test-input"]
+test-input = ["dep:async-channel", "rustix/time", "yambaru-wayland/test-input"]
 
 [dependencies]
 ash.workspace = true

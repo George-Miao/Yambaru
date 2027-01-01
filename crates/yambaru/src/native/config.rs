@@ -1585,7 +1585,8 @@ mod tests {
         #[cfg(feature = "test-input")]
         {
             assert!(Target::Workspaces(None).admit(&window).is_err());
-            Target::Render.admit(&window).unwrap();
+            Target::Render { desktop: false }.admit(&window).unwrap();
+            assert!(Target::Render { desktop: true }.admit(&window).is_err());
         }
     }
 

@@ -91,6 +91,17 @@ struct Args {
     )]
     input_method_fd: Option<i32>,
 
+    /// Inherited private shortcut socket for native desktop profiling.
+    #[cfg(feature = "test-input")]
+    #[arg(
+        long,
+        requires_all = ["native", "desktop", "config"],
+        conflicts_with_all = ["probe", "headless", "nested", "check_config", "input_method_fd"],
+        value_name = "N",
+        value_parser = clap::value_parser!(i32).range(3..)
+    )]
+    profile_fd: Option<i32>,
+
     /// Arm one private SDR PNG export per SIGUSR1 for this native connector.
     #[arg(
         long,
@@ -168,6 +179,12 @@ fn main() -> ExitCode {
 fn start(args: Args) -> io::Result<()> {
     // Claim any explicitly inherited socket before opening descriptors or
     // starting workers. Nested and headless sessions never use a native target.
+    #[cfg(feature = "test-input")]
+    let profile = args
+        .profile_fd
+        .map(provider::inherit)
+        .transpose()
+        .map_err(|error| io::Error::new(error.kind(), format!("--profile-fd: {error}")))?;
     let target = args
         .native
         .then(|| {
@@ -206,6 +223,8 @@ fn start(args: Args) -> io::Result<()> {
             target,
             config,
             args.export_sdr,
+            #[cfg(feature = "test-input")]
+            profile,
             ready,
             shutdown,
         ));
@@ -398,6 +417,7 @@ mod tests {
             "--config=other.toml",
             "--export-sdr=DP-1",
             "--input-method-fd=3",
+            "--profile-fd=3",
             "--socket=yambaru-0",
             "--driver=auto",
         ] {
@@ -550,6 +570,32 @@ mod tests {
                 Args::try_parse_from(["yambaru", "--native", "--input-method-fd", fd]).is_err()
             );
         }
+    }
+
+    #[test]
+    fn profile_socket_requires_a_configured_native_test_desktop() {
+        let config = "--config=desk.toml";
+        let profile = "--profile-fd=3";
+        let desktop = ["yambaru", "--native", "--desktop", config, profile];
+        assert_eq!(
+            Args::try_parse_from(desktop).is_ok(),
+            cfg!(feature = "test-input")
+        );
+        for args in [
+            ["yambaru", "--native", "--desktop", profile],
+            ["yambaru", "--native", config, profile],
+            ["yambaru", "--desktop", config, profile],
+        ] {
+            assert!(Args::try_parse_from(args).is_err(), "{args:?}");
+        }
+        for mode in ["--probe", "--headless", "--nested"] {
+            assert!(Args::try_parse_from(["yambaru", mode, profile]).is_err());
+        }
+        assert!(Args::try_parse_from(desktop.into_iter().chain(["--input-method-fd=4"])).is_err());
+        assert!(
+            Args::try_parse_from(["yambaru", "--native", "--desktop", config, "--profile-fd=2"])
+                .is_err()
+        );
     }
 
     #[test]
