@@ -353,6 +353,8 @@ The [window scene lab](../README.md#window-scene-lab) uses the last displayed fr
 - [ ] **S07.2** Recover the original login after a manual trial, including when Yambaru stops responding. Verify the physical return separately on the Framework.
 - [x] **S07.3** Provide panels, decorations, selection, restricted data control, output controls, idle handling and SDR screenshots.
 - [x] **S07.4** Authorize privileged protocols and keep all outputs covered through hotplug and locker failure.
+- [ ] **S07.5** Ship sensible desktop defaults. A new user should be able to launch apps, manage windows and workspaces, and exit safely without writing a config.
+- [ ] **S07.6** Build a complete, opt-in onboarding wizard that introduces Yambaru through hands-on tasks using the user's actual bindings.
 - [ ] **Exit** Exercise login, rollback, reload under grab, slow subscribers, lock and recovery, hotplug and resume. Run the native demo.
 
 <details>
@@ -367,6 +369,10 @@ The [window scene lab](../README.md#window-scene-lab) uses the last displayed fr
 **S07.3 - Desktop.** Add decorations, panels, selection, restricted data control, output power, mode rollback, rotation and idle inhibition. Revalidate on resume. Export SDR screenshots by region, window or output.
 
 **S07.4 - Lock.** Authorize privileged protocols through trusted session context. Revoke input and capture, invalidate cached previews and cover every display before confirming lock. Keep the cover through hotplug and locker failure.
+
+**S07.5 - Default configuration.** Start from a clean login without a user file. Provide a working terminal and launcher, consistent shortcuts, readable window focus, motion and reduced motion, per-display scaling and usable mouse and touchpad settings. Keep diagnostics off. Publish an editable example matching the built-in defaults. Test both paths on a fresh account and preserve existing overrides on upgrade.
+
+**S07.6 - Onboarding wizard.** After S07.5, let users explicitly start, skip, resume and replay a guided tour. Teach the scrolling layout by opening two apps, focusing, swapping, resizing, floating, toggling fullscreen and moving between workspaces and outputs. Cover gestures and keyboard alternatives, display setup, customizing shortcuts, validating and reloading config, recovery and safe exit. Show a preview before saving, preserve existing settings on cancel or failure, and test completion with both default and remapped bindings. Do not add a startup overlay.
 
 **Acceptance · Gate B.** Exercise a clean login, invalid configuration, reload during a grab, a slow subscriber, lock during a popup, locker restart and unlock in the VM. Test hotplug and resume with simulated outputs and hardware. Verify rollback and complete lock coverage. Run the [target demo](../README.md#target-demo) on a native setup.
 
