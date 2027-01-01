@@ -377,11 +377,16 @@ impl State {
         } else {
             self.transfer.hover.clone()
         };
-        if old != location
-            || self.pointer_origin != hit.as_ref().map(|(_, origin)| *origin)
-            || previous.as_ref() != hit.as_ref().map(|(surface, _)| surface)
-        {
-            self.move_pointer(location, hit, self.time());
+        let focus = hit.as_ref().map(|(surface, _)| surface);
+        let changed = old != location || previous.as_ref() != focus;
+        if changed || self.pointer_origin != hit.as_ref().map(|(_, origin)| *origin) {
+            // A flip can move the same surface under a stationary cursor.
+            // Send its new local coordinates without invalidating the next
+            // image. Grabs can move content; constraints and cursor changes
+            // request their own repaint during delivery.
+            let repaint = changed || self.pointer.is_grabbed();
+            self.send_pointer(location, hit, self.time());
+            self.dirty |= repaint;
         }
     }
 
@@ -453,6 +458,11 @@ impl State {
     }
 
     fn move_pointer(&mut self, location: Position, hit: Option<Hit>, time: u32) {
+        self.send_pointer(location, hit, time);
+        self.dirty = true;
+    }
+
+    fn send_pointer(&mut self, location: Position, hit: Option<Hit>, time: u32) {
         if self.scroll.entered.is_some()
             && !self.button_focus()
             && self.pointer.current_focus().as_ref() != hit.as_ref().map(|(surface, _)| surface)
@@ -475,7 +485,6 @@ impl State {
         );
         pointer.frame(self);
         self.sync_constraint();
-        self.dirty = true;
     }
 
     pub(super) fn motion(&mut self, location: Position, time: u32) {

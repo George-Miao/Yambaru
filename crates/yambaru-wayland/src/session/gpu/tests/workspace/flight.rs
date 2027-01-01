@@ -1,5 +1,7 @@
 use std::time::{Duration, Instant};
 
+use wayland_client::protocol::wl_pointer;
+use wayland_client::{Connection, Dispatch, QueueHandle};
 use yambaru_render::Target;
 
 use super::{
@@ -113,6 +115,97 @@ fn a_keyboard_move_arms_the_next_pose_without_an_unrelated_commit() {
     });
 }
 
+#[derive(Default)]
+struct Pointer(Vec<f64>);
+
+impl Dispatch<wl_pointer::WlPointer, ()> for Pointer {
+    fn event(
+        pointer: &mut Self,
+        _: &wl_pointer::WlPointer,
+        event: wl_pointer::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wl_pointer::Event::Motion { surface_x, .. } = event {
+            pointer.0.push(surface_x);
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires isolated Lavapipe"]
+fn a_moving_tile_remaps_the_stationary_pointer_without_replacing_its_successor() {
+    render_desktop(async |session| {
+        let [_left, mut right] = columns(session).await;
+        let mut events = right.conn.new_event_queue();
+        let mut pointer = Pointer::default();
+        right
+            .app
+            .seat
+            .as_ref()
+            .unwrap()
+            .get_pointer(&events.handle(), ());
+        right.conn.flush().unwrap();
+        session.input(TestInput::Motion(480., 240., 2));
+        session
+            .set_workspace_scene(SceneProfile {
+                timing: Timing::new(0, 200, 200, 0, 0).unwrap(),
+                ..Default::default()
+            })
+            .unwrap();
+        settle(session).await;
+        session.state.shortcut(Action::MoveColumnLeft, None);
+        settle(session).await;
+        right.focus(session, true);
+        events.dispatch_pending(&mut pointer).unwrap();
+        pointer.0.clear();
+
+        // The client stays under the cursor for the first few flips. Only
+        // the local coordinates change, and only on confirmed presentation.
+        let ms = Duration::from_millis;
+        session.workspace_time(ms(8)).unwrap();
+        let mut first = wait(session, 0).await;
+        let mut replaced = 0;
+        for n in 1..=3 {
+            arm(session);
+            session.workspace_time(ms((n + 1) * 8)).unwrap();
+            let next = successor(session, first);
+            assert!(session.flip(first, ms(n * 8), n));
+            first = wait(session, 0).await;
+            replaced += usize::from(first != next);
+            right.focus(session, true);
+            events.dispatch_pending(&mut pointer).unwrap();
+            assert_eq!(pointer.0.len(), n as usize);
+        }
+        assert!(pointer.0.windows(2).all(|x| x[0] < x[1]));
+        assert_eq!(replaced, 0);
+
+        // A real commit dispatched with the flip must still supersede the
+        // queued sample. Its input mask only becomes effective on its flip.
+        arm(session);
+        session.workspace_time(ms(36)).unwrap();
+        let stale = successor(session, first);
+        let empty = right
+            .app
+            .compositor
+            .as_ref()
+            .unwrap()
+            .create_region(&right.queue.handle(), ());
+        right.root.set_input_region(Some(&empty));
+        right.root.commit();
+        right.conn.flush().unwrap();
+        assert!(session.flip(first, ms(32), 4));
+        let latest = wait(session, 0).await;
+        assert!(latest.revision > stale.revision);
+        let hit = |s: &Session| s.state.workspace_target_at((480., 240.).into());
+        assert_eq!(hit(session), Some(right.owner));
+        assert!(session.flip(latest, ms(40), 5));
+        assert_eq!(hit(session), None);
+        session.workspace_time(ms(200)).unwrap();
+        settle(session).await;
+    });
+}
 #[test]
 #[ignore = "requires isolated Lavapipe"]
 fn reversal_waits_for_the_preceding_pose_instead_of_jumping_back() {

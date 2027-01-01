@@ -1,6 +1,6 @@
 # Yambaru TODO
 
-**Active: [S10.1](#s10).** Trace the uneven return to Tern and the delay before fullscreen on the Framework. Physical gates remain open.
+**Active: [S06.4](#s06) and [S10.1](#s10).** Fix the half-height squeeze on expansion and investigate scrolling in the 40s on the Framework. Physical gates remain open.
 
 ## Delivery map
 
@@ -135,6 +135,10 @@ Framework Laptop 13 Pro: Linux 7.3.9, Intel `xe`, `eDP-1` at 2880x1920, 120 Hz, 
 - [x] **S10.1** Use up to three shared display buffers per eligible output. Retry temporary backpressure and fall back to dumb buffers after rejection. Dual VKMS verified the fallback, direct scanout, mirrors, lock and hotplug.
 - [x] **S10.1** Render one desktop frame ahead of a pending flip without publishing its state. Check feedback, hit regions, reversal, discard, disconnect and measured vblank sequence wrap.
 - [x] **S10.1** Verify shared display buffers on the Framework. Xe reported `timing.gbm` on all 31 settled action receipts, with no packed readback or CPU display copy reported. The initial modeset used the copy path.
+- [x] **S10.1** Preserve the rendered successor when motion changes only a stationary pointer's local coordinates. In the isolated test, all three renders survived remapping and an input-region commit still replaced the stale one.
+- [ ] **S10.1** Reuse eligible workspace content alongside mixed window trees at 170% with Waybar, wallpaper and FPS visible.
+- [ ] **S10.1** Start the FPS sample at the first confirmed motion frame. Keep idle boundaries and missed refreshes in the raw output timings.
+- [ ] **S10.1** Bound intermediate image allocations while a window grows to the work area. Check the first expansion separately from warmed slots.
 - [ ] **S10.1** Sustain 120 Hz in both workspace directions. Locate the two-refresh intervals during return to Tern and distinguish the long tail from motion before changing pacing.
 - [x] **S10.1** Detach verified same-device linear client buffers on a private Vulkan queue. Guest checks covered rewrite after release, denied submission, cancellation, copier loss, delayed fences and independent scanout reads.
 - [ ] **S10.1** Verify which Tern and browser buffers qualify on physical Xe. The guest proves the GPU copy, not native exporter identification.
@@ -173,6 +177,8 @@ Dispatch to **first observed primary framebuffer change** (median ms). Before is
 The observer excluded 491 of 1,591 Yambaru intervals around slow DRM reads in 29 actions. On return to Tern the median observed interval was 10.88 ms (33 of 88 usable), previously 15.73 ms. niri measured 8.74 ms and Hyprland 8.67 ms without observation gaps. Do not extrapolate a full-run FPS from the filtered subset.
 
 Yambaru's **confirmed** trailing windows retain at most 31 intervals per action. Excluding the pre-action idle boundary, returning to Tern took one refresh 59 times, two refreshes 26 times and 158.33 ms once (86 intervals). Returning to Firefox took one refresh 90 times, two refreshes twice and three refreshes once (93 intervals). Median GPU work on the 31 settled frames was 1.77 ms, not a measure of peak motion cost.
+
+Manual trace on `7b4a3b4`, same Framework at 170% with Waybar, wallpaper and FPS: 4,014 confirmed flips and 1,969 discarded renders. Of 1,685 consecutive active intervals ending in horizontal motion, 267 missed a refresh. Workspace slides missed 81 of 736. A discard occurred in 272 of those 348 late intervals. No workspace page was reused. All 209 rolling readings of 40 to 49 FPS included an earlier gap longer than 50 ms after a non-animating frame. First expansion peaked at 38.70 ms of renderer preparation. Repeat on hardware after corrections.
 
 ## S11
 
