@@ -1,6 +1,6 @@
 # Yambaru TODO
 
-**Active: [S06.4](#s06) and [S10.1](#s10).** Fix the half-height squeeze on expansion and investigate scrolling in the 40s on the Framework. Physical gates remain open.
+**Active: [S10.1](#s10) and [S06.4](#s06).** Repeat the Framework scrolling and expansion trace at 170%. Compare missed refreshes, discarded renders, cached pages and the first resize. Confirm window height in fit, maximize and fullscreen. Physical gates remain open.
 
 ## Delivery map
 
@@ -139,7 +139,7 @@ Framework Laptop 13 Pro: Linux 7.3.9, Intel `xe`, `eDP-1` at 2880x1920, 120 Hz, 
 - [x] **S10.1** Preserve the rendered successor when motion changes only a stationary pointer's local coordinates. In the isolated test, all three renders survived remapping and an input-region commit still replaced the stale one.
 - [x] **S10.1** Reuse static windows beside repainting and partially clipped surface trees. At 170% with an exclusive panel, wallpaper and FPS, Lavapipe kept the original image through index changes, drew mismatched crops live and recovered on aligned frames. Measure reuse with Waybar on the Framework.
 - [x] **S10.1** Start the FPS sample at the first confirmed motion frame. Replaying 4,014 Framework flips reduced active readings in the 40s from 155 to 10 without changing any raw interval. This measures the counter, not a rendering speedup.
-- [ ] **S10.1** Bound intermediate image allocations while a window grows to the work area. Check the first expansion separately from warmed slots.
+- [x] **S10.1** Bound intermediate image allocations during expansion. A 41-step Lavapipe replay on one 2880x1920 slot needed 2 images instead of 17, with no replacements on the warm pass. Verified fallback with a full allocation table and injected Vulkan memory pressure. Native latency remains unmeasured after the change.
 - [ ] **S10.1** Sustain 120 Hz in both workspace directions. Locate the two-refresh intervals during return to Tern and distinguish the long tail from motion before changing pacing.
 - [x] **S10.1** Detach verified same-device linear client buffers on a private Vulkan queue. Guest checks covered rewrite after release, denied submission, cancellation, copier loss, delayed fences and independent scanout reads.
 - [ ] **S10.1** Verify which Tern and browser buffers qualify on physical Xe. The guest proves the GPU copy, not native exporter identification.

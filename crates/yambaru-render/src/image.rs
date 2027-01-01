@@ -8,7 +8,7 @@ use ash::vk;
 pub use upload::Upload;
 use yambaru_color::Calibration;
 
-use crate::device::{Gpu, Mapped};
+use crate::device::{Gpu, Mapped, WORKING};
 use crate::dmabuf::Allocation;
 use crate::frame::Slot;
 use crate::lease::Read;
@@ -135,16 +135,47 @@ impl Image {
         format: vk::Format,
         sampled: bool,
     ) -> Result<Self, Error> {
+        Self::attachment(gpu, size, format, sampled, |info, bits| {
+            gpu.allocate(info, bits, vk::MemoryPropertyFlags::DEVICE_LOCAL)
+        })
+    }
+
+    /// Try optional space without reclaiming cached client uploads. A full
+    /// heap or allocation table must still allow a smaller live attachment.
+    pub fn spare(gpu: &Rc<Gpu>, size: [u32; 2]) -> Result<Option<Self>, Error> {
+        let result = Self::attachment(gpu, size, WORKING, true, |info, bits| {
+            gpu.device
+                .allocate(info, bits, vk::MemoryPropertyFlags::DEVICE_LOCAL)
+        });
+        match result {
+            Ok(image) => Ok(Some(image)),
+            Err(
+                Error::Busy
+                | Error::NoMemoryType
+                | Error::Vulkan(
+                    vk::Result::ERROR_OUT_OF_DEVICE_MEMORY | vk::Result::ERROR_OUT_OF_HOST_MEMORY,
+                ),
+            ) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn attachment(
+        gpu: &Rc<Gpu>,
+        size: [u32; 2],
+        format: vk::Format,
+        sampled: bool,
+        allocate: impl FnOnce(vk::MemoryAllocateInfo<'_>, u32) -> Result<vk::DeviceMemory, Error>,
+    ) -> Result<Self, Error> {
         let mut usage = vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC;
         if sampled {
             usage |= vk::ImageUsageFlags::SAMPLED;
         }
         let info = image_info(size, format).usage(usage);
         let mut image = Self::create(gpu, &info, false, |_, req| {
-            gpu.allocate(
+            allocate(
                 vk::MemoryAllocateInfo::default().allocation_size(req.size),
                 req.memory_type_bits,
-                vk::MemoryPropertyFlags::DEVICE_LOCAL,
             )
         })?;
         if sampled {

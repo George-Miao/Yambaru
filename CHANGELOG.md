@@ -24,6 +24,7 @@ Changes by [delivery item](docs/TODO.md). Unreleased unless dated.
 - **S10.1** Scrolling a window under a stationary pointer no longer discards the next rendered frame just to tell the client its new pointer coordinates. A new surface commit still supersedes the queued frame.
 - **S10.1** The FPS counter starts a new sample when motion reaches the display, so a pause before scrolling no longer lowers the reading. Stalls during motion still count, and output timings retain idle gaps.
 - **S10.1** Workspace slides can reuse unchanged windows even when a neighbor repaints or has a clipped child. At fractional scale the compositor draws live when a cached image would miss the panel edge by a pixel.
+- **S10.1** Growing a window reuses larger Vulkan images instead of replacing them every 64 pixels. Under memory pressure the renderer can fall back to the size needed for the current frame.
 - **S10.2** Added opt-in direct scanout for eligible fullscreen SDR buffers, variable refresh, color temperature controls and a shortcut to release pointer constraints.
 
 ## [S09](docs/TODO.md#s09) - Compatibility and sharing

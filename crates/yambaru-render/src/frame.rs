@@ -841,19 +841,77 @@ impl Slot {
     }
 
     fn reserve(&mut self, size: [u32; 2], behind: bool) -> Result<(), Error> {
-        let gpu = &self.gpu;
-        for image in std::iter::once(&mut self.scratch).chain(behind.then_some(&mut self.backdrop))
+        let fits = |image: &Image| image.size[0] >= size[0] && image.size[1] >= size[1];
+        if self.scratch.as_ref().is_some_and(fits)
+            && (!behind || self.backdrop.as_ref().is_some_and(fits))
         {
-            if image
-                .as_ref()
-                .is_none_or(|i| i.size[0] < size[0] || i.size[1] < size[1])
+            return Ok(());
+        }
+        let rounded =
+            std::array::from_fn(|k| size[k].next_multiple_of(64).min(self.storage.size[k]));
+        if !behind && let Some(old) = &self.scratch {
+            // Grow only the insufficient axis. Do not replace a full-height
+            // image every 64 pixels or shrink it for a wide, shallow crop.
+            let capacity = std::array::from_fn(|k| {
+                let n = old.size[k];
+                if size[k] <= n {
+                    n
+                } else {
+                    rounded[k].max(n * 2).min(self.storage.size[k])
+                }
+            });
+            if capacity != rounded
+                && let Some(image) = Image::spare(&self.gpu, capacity)?
             {
-                let capacity =
-                    std::array::from_fn(|k| size[k].next_multiple_of(64).min(self.storage.size[k]));
-                *image = Some(Image::target(gpu, capacity, WORKING, true)?);
+                self.scratch = Some(image);
+                return Ok(());
             }
         }
-        Ok(())
+
+        // Keep ordinary 64-pixel reuse, including when the allocation
+        // table first needs to reclaim uploads. A paired effect can give
+        // up both idle attachments; a page reservation must preserve the
+        // old scratch for a possible smaller, live damage pass.
+        let mut attachments = [&mut self.scratch, &mut self.backdrop];
+        let targets = &mut attachments[..if behind { 2 } else { 1 }];
+        if behind {
+            for image in &mut *targets {
+                if !image.as_ref().is_some_and(fits) {
+                    **image = None;
+                }
+            }
+        }
+        let provision = |images: &mut [&mut Option<Image>], extent| {
+            for image in images {
+                if !image.as_ref().is_some_and(fits) {
+                    **image = Some(Image::target(&self.gpu, extent, WORKING, true)?);
+                }
+            }
+            Ok(())
+        };
+        match provision(targets, rounded) {
+            Err(
+                error @ (Error::NoMemoryType
+                | Error::Vulkan(
+                    vk::Result::ERROR_OUT_OF_DEVICE_MEMORY | vk::Result::ERROR_OUT_OF_HOST_MEMORY,
+                )),
+            ) => {
+                let mut smaller = rounded != size;
+                if behind {
+                    for image in &mut *targets {
+                        if image.as_ref().is_some_and(|i| i.size != size) {
+                            **image = None;
+                            smaller = true;
+                        }
+                    }
+                }
+                if !smaller {
+                    return Err(error);
+                }
+                provision(targets, size)
+            }
+            result => result,
+        }
     }
 
     fn new(gpu: &Rc<Gpu>, storage: Storage) -> Result<Self, Error> {
