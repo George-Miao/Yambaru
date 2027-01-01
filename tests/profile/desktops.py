@@ -108,14 +108,21 @@ def _one(items, what):
     return items[0]
 
 
+def native_output(env):
+    native = json.loads(check_output(["yam", "snapshot"], env=env, timeout=3))["native"]
+    head = _one(native["outputs"], "native output")
+    if not native["active"] or not head["presented_frame"]:
+        raise BlockingIOError("waiting for an active native output")
+    return head
+
+
 def _yambaru(env):
     record = json.loads(check_output(["yam", "desktop"], env=env, timeout=3))
     state = record["state"]
     output = _one(state["outputs"], "desktop output")
-    native = json.loads(check_output(["yam", "snapshot"], env=env, timeout=3))["native"]
-    head = _one(native["outputs"], "native output")
+    head = native_output(env)
     view, shown = output["displayed"], head.get("workspace")
-    if not native["active"] or not view or not shown or not head["presented_frame"]:
+    if not view or not shown:
         raise BlockingIOError("waiting for a presented workspace")
     if head.get("timing_fallback"):
         raise ValueError(f"requested mode unavailable: {head['timing_fallback']}")
@@ -142,7 +149,7 @@ def _yambaru(env):
         focused=focused, windows=sorted(windows), fullscreen=None,
         presented_frame=head["presented_frame"], backend=head["backend"], driver=head["driver"],
         drm_primary=head.get("drm_primary"), drm_render=head.get("drm_render"),
-        cross_device=head["cross_device"],
+        cross_device=head["cross_device"], signal=head["signal"], timing=head.get("timing"),
     )
 
 

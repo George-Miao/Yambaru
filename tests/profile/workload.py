@@ -147,6 +147,8 @@ def desktop_session(params, root, runtime):
                              s["workspace"] == space and s["focused"] in expected
                              and set(s["windows"]) == set(ids.values()), timeout=4)
             witness = dict(focused=expected[state["focused"]], workspace=space)
+            if name == "yambaru" and not params["guest"]:
+                witness["at_focus"] = dict(frame=state["presented_frame"], timing=state["timing"])
             if action in ("fullscreen", "restore"):
                 active = action == "fullscreen"
                 if state["fullscreen"] not in (None, active):
@@ -157,7 +159,7 @@ def desktop_session(params, root, runtime):
         yield dict(pid=desktop.pid, output=initial, browser=page.size(False)), perform
 
 
-def measure(params, ready, perform):
+def measure(params, ready, perform, *, settled=None):
     pid = ready["pid"]
     card = Path(params["card"])
     refresh = params["refresh_mhz"]
@@ -181,6 +183,11 @@ def measure(params, ready, perform):
             if not witness:
                 raise RuntimeError(f"missing confirmation for {action}")
             result.update(witness)
+            if settled is not None:
+                # Read after the sampler's quiet tail, never in its timed loop.
+                # The history is a rolling window, not an action-local counter.
+                head = settled()
+                result["settled"] = dict(frame=head["presented_frame"], timing=head.get("timing"))
             if "unreliable_intervals" in result:
                 suspect = set(result["unreliable_intervals"])
                 result["raw_intervals_ms"] = result["intervals_ms"]

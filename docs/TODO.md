@@ -1,6 +1,6 @@
 # Yambaru TODO
 
-**Active: [S10.1](#s10).** Repeat the 120 Hz Framework comparison and verify which display and client buffer paths are active. Physical gates remain open.
+**Active: [S10.1](#s10).** Trace the uneven return to Tern and the delay before fullscreen on the Framework. Physical gates remain open.
 
 ## Delivery map
 
@@ -134,12 +134,14 @@ Framework Laptop 13 Pro: Linux 7.3.9, Intel `xe`, `eDP-1` at 2880x1920, 120 Hz, 
 - [x] **S10.1** Check direct Vulkan output against packed host output in a disposable DMA-BUF guest. XR24 and XR30 matched with calibration, magnification and retained history. This does not test a physical connector.
 - [x] **S10.1** Use up to three shared display buffers per eligible output. Retry temporary backpressure and fall back to dumb buffers after rejection. Dual VKMS verified the fallback, direct scanout, mirrors, lock and hotplug.
 - [x] **S10.1** Render one desktop frame ahead of a pending flip without publishing its state. Check feedback, hit regions, reversal, discard, disconnect and measured vblank sequence wrap.
-- [ ] **S10.1** Verify `timing.gbm` and sustained frame pacing on the Framework. The software guest does not prove that Xe accepts the shared display buffers.
+- [x] **S10.1** Verify shared display buffers on the Framework. Xe reported `timing.gbm` on all 31 settled action receipts, with no packed readback or CPU display copy reported. The initial modeset used the copy path.
+- [ ] **S10.1** Sustain 120 Hz in both workspace directions. Locate the two-refresh intervals during return to Tern and distinguish the long tail from motion before changing pacing.
 - [x] **S10.1** Detach verified same-device linear client buffers on a private Vulkan queue. Guest checks covered rewrite after release, denied submission, cancellation, copier loss, delayed fences and independent scanout reads.
 - [ ] **S10.1** Verify which Tern and browser buffers qualify on physical Xe. The guest proves the GPU copy, not native exporter identification.
 - [x] **S10.1** Reuse layout while a gesture only translates windows. Check reversal, clamping, cropping and updates during a swipe.
 - [x] **S10.1** Reuse styled workspace pages while their sampling grid matches. Isolated Vulkan tests cover moving stripes at 170%, focus rings, rejected updates, live wallpaper, cursor, capture privacy and weak HDR light through translucent windows.
-- [ ] **S10.1** Repeat Tern and browser scrolling, workspace switches and fullscreen transitions at 120 Hz on the Framework, niri and Hyprland. Compare confirmed flip intervals, GPU work, readback and display copies against the reported 40 to 60 FPS.
+- [x] **S10.1** Repeat horizontal focus and swaps, workspace switches and fullscreen transitions with two Tern windows and Firefox on all three compositors. Keep Yambaru's confirmed flip window and latest stage costs separate from primary framebuffer observations.
+- [ ] **S10.1** Compare scrolling within Tern and Firefox to moving the same static windows. Record GPU, readback and CPU copy costs for every confirmed frame during motion, not only the last one.
 - [ ] **S10.1** Trace dispatch, configure, commit, GPU readiness and first confirmed flip. Separate distinct Tern images, small and full redraws and display completions. Measure physical pointer and typing latency.
 - [ ] **S10.1** Collect per-output median and p99 input, preparation, recording, submission and GPU times plus missed deadlines during scrolling, SDR capture and slow subscriptions on mixed-refresh HDR and SDR hardware. Bound background rates. Try a render thread only if justified.
 - [x] **S10.2** Verify scale-1 SDR direct scanout against composition in VKMS. Add opt-in VRR, temperature controls and escapable pointer constraints.
@@ -151,20 +153,26 @@ Framework Laptop 13 Pro: Linux 7.3.9, Intel `xe`, `eDP-1` at 2880x1920, 120 Hz, 
 
 Lavapipe, 480x320 with two styled windows, after limiting the history copy to unchanged pixels: partial redraws used 7.5% less GPU time than full redraws at 80% coverage and 2.4% more at 99.1% (median of three paired runs, 32 samples per case). This does not measure hardware FPS.
 
-Framework baseline at 2880x1920, 120 Hz and 170% with two Tern windows and Firefox. During the switch back to the terminals, the median interval between primary framebuffer changes was 15.73 ms on Yambaru, 8.73 ms on niri and 8.72 ms on Hyprland. In the other direction Yambaru reached 8.32 ms. These changes do not prove distinct images or input-to-photon latency.
+### Framework comparison
 
-Time to the **first** primary framebuffer change in the same baseline (median ms):
+2 January 2027, `dbd611c`, Framework Laptop 13 Pro (Intel Core Ultra Series 3), Linux 7.3.9, `xe`, eDP-1 at 2880x1920, 120 Hz and 170%. Yambaru Vulkan presented SDR/XR24; link depth unknown. Three rounds per compositor, 31 actions each, two Tern 1.0.1 windows and Firefox 162.0. Each compositor reproduced its baseline browser geometry, which differs slightly across desktops. The original niri login and mode were restored.
 
-| Action | Yambaru | niri 26.04 | Hyprland 0.57.2 |
-|---|---:|---:|---:|
-| Focus left | 81.65 | 13.62 | 15.59 |
-| Focus right | 8.84 | 13.67 | 15.26 |
-| Swap left | 80.80 | 10.48 | 14.76 |
-| Swap right | 9.82 | 14.03 | 11.54 |
-| Back to terminals | 80.73 | 9.07 | 16.16 |
-| Back to Firefox | 78.37 | 13.63 | 13.54 |
-| Enter fullscreen | 41.13 | 25.45 | 14.78 |
-| Restore | 77.72 | 23.91 | 15.21 |
+Dispatch to **first observed primary framebuffer change** (median ms). Before is the previous Framework run. Parentheses give usable repeats for Yambaru now. These are not confirmed flips, distinct images or input-to-photon latency.
+
+| Action | Yambaru before | Yambaru now | niri 26.04 | Hyprland 0.57.2 |
+|---|---:|---:|---:|---:|
+| Focus left | 81.65 | 6.97 (5/6) | 13.63 | 14.98 |
+| Focus right | 8.84 | 7.02 (6/6) | 14.43 | 15.37 |
+| Swap left | 80.80 | 5.66 (1/3) | 15.01 | 15.88 |
+| Swap right | 9.82 | unavailable (0/3) | 10.25 | 15.99 |
+| Back to terminals | 80.73 | 6.62 (2/3) | 12.60 | 15.92 |
+| Back to Firefox | 78.37 | 8.10 (3/3) | 11.13 | 13.30 |
+| Enter fullscreen | 41.13 | 58.02 (3/3) | 22.64 | 16.26 |
+| Restore | 77.72 | 33.93 (3/3) | 25.84 | 16.04 |
+
+The observer excluded 491 of 1,591 Yambaru intervals around slow DRM reads in 29 actions. On return to Tern the median observed interval was 10.88 ms (33 of 88 usable), previously 15.73 ms. niri measured 8.74 ms and Hyprland 8.67 ms without observation gaps. Do not extrapolate a full-run FPS from the filtered subset.
+
+Yambaru's **confirmed** trailing windows retain at most 31 intervals per action. Excluding the pre-action idle boundary, returning to Tern took one refresh 59 times, two refreshes 26 times and 158.33 ms once (86 intervals). Returning to Firefox took one refresh 90 times, two refreshes twice and three refreshes once (93 intervals). Median GPU work on the 31 settled frames was 1.77 ms, not a measure of peak motion cost.
 
 ## S11
 

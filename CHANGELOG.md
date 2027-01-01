@@ -20,6 +20,7 @@ Changes by [delivery item](docs/TODO.md). Unreleased unless dated.
 - **S10.1** Eligible displays can now render the next desktop frame while a flip is pending. Input and client feedback still follow confirmed flips. `timing.gbm` identifies shared display buffers; unsupported paths keep the CPU copy.
 - **S10.1** Compatible linear DMA-BUFs from the same Xe GPU can be copied into private textures without passing pixels through the CPU. Other clients keep the existing upload path.
 - **S10.1** Workspace slides reuse unchanged window groups while wallpaper, overlays and the cursor stay live. Fractional crops, changing content and overlapping layers that could lose HDR detail render live instead.
+- **S10.1** Foreground comparisons now save Yambaru's confirmed timing at focus and after each action settles. The [Framework rerun](docs/TODO.md#framework-comparison) confirmed shared display buffers and faster first workspace changes, but uneven returns to Tern and slower fullscreen entry.
 - **S10.2** Added opt-in direct scanout for eligible fullscreen SDR buffers, variable refresh, color temperature controls and a shortcut to release pointer constraints.
 
 ## [S09](docs/TODO.md#s09) - Compatibility and sharing

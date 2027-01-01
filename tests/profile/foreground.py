@@ -11,6 +11,7 @@ import sys
 from tempfile import TemporaryDirectory, mkdtemp
 import traceback
 
+from desktops import native_output
 from runner import Seat, private_runtime, require, scale_units
 from smoke import ACTIVE, discover
 from trial import cancellation, children, dedicated_login, enter, foreground, owns_console, restore, retire_clients
@@ -33,7 +34,12 @@ def device():
 def worker(root, params, report, gpu):
     try:
         with desktop_session(params, root / "home", root) as (ready, perform):
-            result = measure(params, ready, perform)
+            settled = None
+            if params["name"] == "yambaru":
+                env = dict(PATH=os.environ["PATH"], XDG_RUNTIME_DIR=str(root),
+                           YAMBARU_SOCKET=str(root / "yambaru.sock"))
+                settled = lambda: native_output(env)
+            result = measure(params, ready, perform, settled=settled)
         gpu.check(params["connector"])
         result.update(versions=json.loads(os.environ["YAMBARU_VERSIONS"]),
                       model=Path("/sys/class/dmi/id/product_name").read_text().strip()
