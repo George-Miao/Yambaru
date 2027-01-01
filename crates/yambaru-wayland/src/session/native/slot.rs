@@ -12,6 +12,10 @@ use yambaru_render::Frame;
 
 use super::State;
 
+mod mirror;
+
+const STRIP: usize = 32;
+
 // The next KMS back buffer is the previous front, not the latest one.
 // Repair what it missed as well as the compositor's new repaint. The first
 // two writes of each uninterrupted pair must initialize both buffers.
@@ -188,7 +192,6 @@ impl<'a> Slot<'a> {
     // in strips for quarter turns: reuse source cache lines while keeping
     // writes contiguous, including the last partial strip on padded modes.
     fn rotate(self, transform: Transform, src: &[[u8; 4]]) {
-        const STRIP: usize = 32;
         let (width, height) = (self.size.w as usize, self.size.h as usize);
         assert_eq!(src.len(), width * height);
         if transform == Transform::_180 {

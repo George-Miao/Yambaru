@@ -30,8 +30,17 @@ pub(crate) struct Glass {
     pub split: usize,
 }
 
+// Privacy and slot isolation are independent of the output encoding.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Audience {
+    Display,
+    Capture,
+    Mirror,
+}
+
 pub(crate) struct Scene<'a> {
     pub plan: Plan<'a>,
+    pub audience: Audience,
     pub dest: Destination,
     pub glass: Option<Glass>,
     pub windows: &'a [Window],
@@ -59,6 +68,40 @@ impl<'a> Scene<'a> {
         dest: Destination,
         scene: WindowScene<'a>,
     ) -> Result<Self, Error> {
+        let audience = if dest.color().is_some_and(|t| t.kind() == Kind::Capture) {
+            Audience::Capture
+        } else {
+            Audience::Display
+        };
+        Self::prepare(plan, dest, scene, audience)
+    }
+
+    pub fn mirror(
+        plan: Plan<'a>,
+        target: Target,
+        seed: u32,
+        scene: WindowScene<'a>,
+    ) -> Result<Self, Error> {
+        if target.kind() == Kind::Capture || scene.damage.is_some() {
+            return Err(Error::InvalidLayout);
+        }
+        Self::prepare(
+            Plan {
+                cursor: None,
+                ..plan
+            },
+            Destination::Resolve { target, seed },
+            scene,
+            Audience::Mirror,
+        )
+    }
+
+    fn prepare(
+        plan: Plan<'a>,
+        dest: Destination,
+        scene: WindowScene<'a>,
+        audience: Audience,
+    ) -> Result<Self, Error> {
         let WindowScene {
             panel,
             windows,
@@ -69,9 +112,8 @@ impl<'a> Scene<'a> {
         let target = dest.color();
         let calibration = calibration.filter(|_| target.is_some_and(|t| t.kind() == Kind::Sdr));
         let target = target.unwrap_or(Target::SDR);
-        let capture = target.kind() == Kind::Capture;
-        if !magnification.fits(plan.size) || (capture && magnification != Magnification::default())
-        {
+        let public = audience != Audience::Display;
+        if !magnification.fits(plan.size) || (public && magnification != Magnification::default()) {
             return Err(Error::InvalidLayout);
         }
         let mut end = 0;
@@ -86,26 +128,16 @@ impl<'a> Scene<'a> {
                 .filter(|&n| n <= plan.draws.len())
                 .ok_or(Error::InvalidLayout)?;
             w.validate()?;
-            if capture && w.closing() {
+            if public && w.closing() {
                 force.resize(plan.draws.len(), false);
                 force[w.first..end].fill(true);
             }
         }
-        let mut denied = if !force.is_empty() {
-            effects::redactions_with(plan.draws, plan.cursor, &force)
-        } else if capture {
-            effects::redactions(plan.draws, plan.cursor)
+        let denied = if public {
+            effects::redactions(plan, windows, &force)
         } else {
             Vec::new()
         };
-        if capture {
-            for &w in windows {
-                let members = &mut denied[w.first..w.first + w.count];
-                if !w.direct() && members.contains(&true) {
-                    members.fill(true);
-                }
-            }
-        }
         // Public draw geometry must be well formed even when clipped or
         // transparent. Only sampled layers need device and lease admission.
         // A redaction is geometry alone: never inspect its source metadata.
@@ -136,6 +168,7 @@ impl<'a> Scene<'a> {
         };
         Ok(Self {
             plan,
+            audience,
             dest,
             glass,
             windows,
@@ -217,10 +250,6 @@ impl<'a> Scene<'a> {
             }
         }
         (size, behind)
-    }
-
-    pub fn capture(&self) -> bool {
-        self.dest.color().is_some_and(|t| t.kind() == Kind::Capture)
     }
 
     pub fn len(&self) -> usize {

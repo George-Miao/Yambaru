@@ -4,9 +4,9 @@ pub(super) use desktop::{picked, publish};
 use yambaru_ipc::native::{
     Acceleration, Backend, DirectReason, DirectScanout, Encoding, Format, Gesture, GestureKind,
     GestureRoute, GestureState, GrabOwner, Keyboard, LayoutMemory, Lock, MAX_MICE, MAX_OUTPUTS,
-    MAX_PADS, Mouse, Output, Pad, PlacementEffect, PlacementOutput, PlacementWorkspace, Report,
-    ResolutionSource, Seat, Setting, Signal, SignalFailure, SignalPolicy, Switches, TimingFallback,
-    Vrr, VrrPolicy, VrrReason, Workspace, WorkspaceMode,
+    MAX_PADS, MirroredFrame, Mouse, Output, Pad, PlacementEffect, PlacementOutput,
+    PlacementWorkspace, Report, ResolutionSource, Seat, Setting, Signal, SignalFailure,
+    SignalPolicy, Switches, TimingFallback, Vrr, VrrPolicy, VrrReason, Workspace, WorkspaceMode,
 };
 use yambaru_kms as kms;
 use yambaru_wayland::{
@@ -219,6 +219,7 @@ pub(super) fn sample(session: &Session) -> Report {
                 driver: out.driver.to_owned(),
                 drm_primary: Some(out.drm_primary),
                 connector: out.connector.to_owned(),
+                mirror_of: out.mirror_of.map(str::to_owned),
                 width: out.width,
                 height: out.height,
                 refresh_mhz: out.refresh_mhz,
@@ -234,6 +235,10 @@ pub(super) fn sample(session: &Session) -> Report {
                 vrr: Some(vrr(&out, locked)),
                 direct_scanout: Some(direct_scanout(&out)),
                 presented_frame: out.presented_frame,
+                mirrored_frame: out
+                    .mirrored_frame
+                    .filter(|_| status.active)
+                    .map(|(generation, frame)| MirroredFrame { generation, frame }),
                 fps: out.fps,
                 last_frame_us: out.last_frame_us,
                 backend: Some(backend),
@@ -350,6 +355,7 @@ mod tests {
             driver: "vkms",
             drm_primary: (226, 0),
             connector: "Virtual-1",
+            mirror_of: None,
             generation: 1,
             width: 1280,
             height: 720,
@@ -371,6 +377,7 @@ mod tests {
             direct_active: false,
             direct_reason: Some(yambaru_wayland::DirectReason::Disabled),
             presented_frame: None,
+            mirrored_frame: None,
             fps: None,
             last_frame_us: None,
             workspace: None,

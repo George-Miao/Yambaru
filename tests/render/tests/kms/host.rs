@@ -17,11 +17,20 @@ use yambaru_wayland::{
     Temperature, TestInput,
 };
 
+use super::mirror::{Backend, Change, Probe, Style};
+
+#[derive(Clone, Copy)]
+pub(super) enum Scenario {
+    Heads,
+    Primary,
+    Mirror(Backend),
+}
+
 const SOCKET: &str = "yambaru-0";
 
 // The configfs device is named by nix/multihead.nix. The kernel assigns
 // connector numbers, which need not start at 1 on this boot.
-fn display_config(direct: bool) -> io::Result<GraphicsConfig> {
+pub(super) fn display_config(direct: bool) -> io::Result<GraphicsConfig> {
     let mut ids = Vec::new();
     for card in fs::read_dir("/sys/bus/faux/devices/dual/drm")? {
         let card = card?;
@@ -99,6 +108,7 @@ enum Request {
         temperature: u16,
     },
     Capture(String),
+    Mirror(Change),
     Lock,
 }
 
@@ -215,6 +225,11 @@ impl Host {
         assert!(matches!(self.reply(), Reply::Ready));
     }
 
+    pub fn mirror(&self, change: Change) {
+        self.requests.try_send(Request::Mirror(change)).unwrap();
+        assert!(matches!(self.reply(), Reply::Ready));
+    }
+
     pub fn lock(&self) {
         self.requests.try_send(Request::Lock).unwrap();
         assert!(matches!(self.reply(), Reply::Ready));
@@ -259,7 +274,7 @@ impl Host {
     }
 }
 
-pub(super) fn run(desktop: bool, test: impl FnOnce(&Path, &Host)) {
+pub(super) fn run(scenario: Scenario, test: impl FnOnce(&Path, &Host)) {
     assert_eq!(env::var("YAMBARU_RENDER_KVM").as_deref(), Ok("1"));
     assert_eq!(env::var("YAMBARU_RENDER_VKMS").as_deref(), Ok("1"));
     assert_eq!(env::var("LIBSEAT_BACKEND").as_deref(), Ok("logind"));
@@ -273,15 +288,24 @@ pub(super) fn run(desktop: bool, test: impl FnOnce(&Path, &Host)) {
     thread::scope(|scope| {
         let server = scope.spawn(move || {
             Driver::Polling.runtime().unwrap().block_on(async move {
-                let renderer = Renderer::new(None).unwrap();
-                eprintln!("VKMS software renderer: {}", renderer.device_name());
-                let mut session = if desktop {
-                    Session::bind_vkms_desktop(SOCKET, Config::default(), renderer, || {})
-                } else {
-                    Session::bind_vkms(SOCKET, Config::default(), renderer, || {})
+                let renderer = || {
+                    let renderer = Renderer::new(None).unwrap();
+                    eprintln!("VKMS software renderer: {}", renderer.device_name());
+                    renderer
+                };
+                let mut session = match scenario {
+                    Scenario::Heads => {
+                        Session::bind_vkms(SOCKET, Config::default(), renderer(), || {})
+                    }
+                    Scenario::Mirror(Backend::Pixman) => {
+                        Session::bind_desktop(SOCKET, Some("vkms"), Config::default(), || {})
+                    }
+                    Scenario::Primary | Scenario::Mirror(Backend::Lavapipe) => {
+                        Session::bind_vkms_desktop(SOCKET, Config::default(), renderer(), || {})
+                    }
                 }
                 .unwrap();
-                if desktop {
+                if !matches!(scenario, Scenario::Heads) {
                     let profile = Profile {
                         bindings: Some(
                             [(63, Action::ZoomIn), (64, Action::ResetZoom)]
@@ -300,10 +324,15 @@ pub(super) fn run(desktop: bool, test: impl FnOnce(&Path, &Host)) {
                     };
                     session.install_keyboard(profile.prepare().unwrap());
                 }
-                session
-                    .configure_graphics(display_config(desktop).unwrap())
-                    .unwrap();
-                let served = serve(&mut session, commands, results).await;
+                let (config, probe) = match scenario {
+                    Scenario::Mirror(backend) => {
+                        (Style::Public.config(), Some(Probe::new(backend)))
+                    }
+                    Scenario::Primary => (display_config(true), None),
+                    Scenario::Heads => (display_config(false), None),
+                };
+                session.configure_graphics(config.unwrap()).unwrap();
+                let served = serve(&mut session, commands, results, probe).await;
                 let drained = session.drain().await;
                 served.and(drained).unwrap();
             });
@@ -379,8 +408,7 @@ impl Observations {
                     ));
                     eprintln!(
                         "vkms presented generation={id} connector={} frame={} revision={} \
-                         time_ns={} msc={msc} sent_bgra_88_100={sent:?} primary={} reason={:?} \
-                         signal={signal:?}",
+                         time_ns={} msc={msc} primary={} reason={:?} signal={signal:?}",
                         out.connector,
                         target.frame,
                         target.revision,
@@ -501,6 +529,7 @@ async fn serve(
     session: &mut Session,
     commands: async_channel::Receiver<Request>,
     replies: mpsc::SyncSender<Reply>,
+    mut probe: Option<Probe>,
 ) -> io::Result<()> {
     let mut observations = Observations::default();
     let mut ready = false;
@@ -510,7 +539,10 @@ async fn serve(
     let mut hold = None;
     let mut resolving = None;
     while session.dispatch()? {
-        let active = observations.observe(session);
+        let active = match &mut probe {
+            Some(probe) => probe.confirmed(session),
+            None => observations.observe(session),
+        };
         // The driver has accepted a real atomic update. Pause only the
         // event loop, after flushing clients and before handling its flip.
         if let Some(id) = hold
@@ -629,6 +661,10 @@ async fn serve(
                 Some(Reply::Ready)
             }
             Some(Request::Resume | Request::Retune) => unreachable!("no paused primary"),
+            Some(Request::Mirror(change)) => {
+                probe.as_mut().unwrap().begin(session, change)?;
+                continue;
+            }
             Some(Request::Lock) => {
                 assert!(session.request_lock());
                 covering = true;
@@ -666,7 +702,7 @@ async fn serve(
                 );
                 Reply::Export(result.unwrap().bgra, replacement)
             }),
-            None if active && !ready => {
+            None if active && (!ready || probe.is_some()) => {
                 ready = true;
                 Some(Reply::Ready)
             }

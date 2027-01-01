@@ -44,7 +44,9 @@ impl Pipeline {
                 continue;
             }
             let Some(commit) = controller
-                .filter(|n| !head.stopped && n.accepts_offers(head.id))
+                .filter(|n| {
+                    !head.stopped && state.mirror_epoch(head.id) == 0 && n.accepts_offers(head.id)
+                })
                 .and_then(|_| state.fullscreen_commit(head.id))
             else {
                 head.offer = None;
@@ -74,7 +76,7 @@ impl Pipeline {
 
 impl Head {
     pub(super) fn capturing(&self, state: &State, export: Option<usize>) -> bool {
-        export == Some(self.id) || state.capturing(self.id)
+        export == Some(self.id) || state.capturing(self.id) || state.mirror_epoch(self.id) != 0
     }
 
     pub(super) fn prepare_capture(&mut self, state: &mut State, export: Option<usize>) {
@@ -89,9 +91,12 @@ impl Head {
                 && state.cast_frame(self.id).is_none()
                 && still,
         );
-        if !self.scanout_requested && scene.needs_composition() && self.capturing(state, export) {
-            // A screenshot can arrive on an otherwise unchanged desktop.
-            // A pending direct flip is not a replacement for composition.
+        if !self.scanout_requested
+            && (scene.mirror_changed(state.mirror_epoch(self.id))
+                || scene.needs_composition() && self.capturing(state, export))
+        {
+            // A mirror can attach while a plane is active or the desktop
+            // is idle. A pending direct flip supplies no usable receipt.
             self.scanout_requested = true;
             state.dirty = true;
         }

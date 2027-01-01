@@ -1,15 +1,16 @@
 #[path = "../client/mod.rs"]
 pub mod client;
 mod host;
+mod mirror;
 mod primary;
 
 use std::env;
-use std::fs::File;
+use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use client::{Buffer, Client, Event};
-use host::{Host, Output};
+use host::{Host, Output, Scenario};
 use yambaru_harness::ClientEvent as Window;
 use yambaru_render::Target;
 use yambaru_wayland::SignalPolicy;
@@ -23,11 +24,22 @@ const YELLOW: Color = [0, 255, 255, 255];
 #[test]
 #[ignore = "requires the dual-output VKMS guest"]
 fn dual_vkms() {
-    host::run(false, exercise);
+    host::run(Scenario::Heads, exercise);
     println!("dual VKMS: two heads, survivor and replacement presented");
     println!("dual VKMS: HDR and auto fell back to SDR (Edid) through replug");
-    host::run(true, primary::exercise);
-    host::run(true, primary::unplug);
+    host::run(Scenario::Primary, primary::exercise);
+    for backend in [mirror::Backend::Lavapipe, mirror::Backend::Pixman] {
+        host::run(Scenario::Mirror(backend), |socket, host| {
+            mirror::exercise(socket, host, backend);
+        });
+    }
+    host::run(Scenario::Primary, primary::unplug);
+}
+
+fn checkpoint(name: &str) {
+    File::create_new(Path::new(&env::var_os("XDG_RUNTIME_DIR").unwrap()).join(name)).unwrap();
+    // The VM driver bounds each rendezvous and checks the test exit marker.
+    assert_eq!(fs::read("/run/primary-observed").unwrap(), b"1\n");
 }
 
 fn outputs<const N: usize>(host: &Host) -> [Output; N] {
@@ -172,11 +184,11 @@ impl View {
         let sent = receipt.sent.expect("ordinary native session must compose");
         assert!(
             sent.into_iter().zip(color).all(|(a, b)| a.abs_diff(b) <= 1),
-            "commit {id}: sent {sent:?}, expected {color:?}"
+            "commit {id}: scanout sample did not match the SHM content"
         );
         println!(
             "VKMS {} {}x{}@{}mHz wl_output={} commit={id} {target:?} time_ns={} msc={sequence} \
-             refresh_ns={refresh} flags={flags} sent_bgra_88_100={sent:?}",
+             refresh_ns={refresh} flags={flags} SHM sample matched",
             output.connector,
             output.width,
             output.height,

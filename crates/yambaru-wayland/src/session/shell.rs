@@ -216,6 +216,7 @@ impl State {
         self.retire_press(top(window).wl_surface());
         self.clear_resize(window);
         self.space.unmap_elem(window);
+        self.mirror_role_changed(root);
         self.recheck_captures();
         let replacement = self.workspaces.as_mut().and_then(|lab| lab.close(window));
         self.retire_window(window);
@@ -294,8 +295,11 @@ impl State {
         let visible = self.space.element_location(window).is_some();
         if mapped(top.wl_surface()) {
             let app_changed = app::apply(window);
-            if app_changed && self.focused() == Some(window) {
-                self.release_terminal_launches();
+            if app_changed {
+                self.mirror_role_changed(top.wl_surface());
+                if self.focused() == Some(window) {
+                    self.release_terminal_launches();
+                }
             }
             identity(window).listable.set(true);
             if let Some(lab) = &mut self.workspaces {
@@ -627,6 +631,7 @@ impl XdgShellHandler for State {
     fn app_id_changed(&mut self, surface: ToplevelSurface) {
         self.assist_identity_changed(surface.wl_surface());
         self.shortcut_identity_changed(surface.wl_surface());
+        self.mirror_role_changed(surface.wl_surface());
         // A protected rename retires a listed window immediately. Returning
         // to a public name must not relist it before a fresh root commit.
         if !self.graphics.private_apps.is_empty()
@@ -643,6 +648,7 @@ impl XdgShellHandler for State {
     }
 
     fn parent_changed(&mut self, surface: ToplevelSurface) {
+        self.mirror_role_changed(surface.wl_surface());
         // A clipped or off-output ancestor is still mapped. A role awaiting
         // its first buffer is not, so assigning it is equivalent to null.
         if let Some(parent) = surface.parent() {

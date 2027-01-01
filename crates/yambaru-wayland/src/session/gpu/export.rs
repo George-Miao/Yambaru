@@ -41,7 +41,7 @@ pub(super) enum Capture {
 }
 
 pub(super) struct Job {
-    source: usize,
+    pub(super) source: usize,
     pub(super) queue: Queue,
     retry: Option<Retry>,
 }
@@ -60,6 +60,10 @@ impl Head {
 }
 
 impl Job {
+    pub(super) fn waiting_for_slot(&self) -> bool {
+        matches!(self.retry, Some(Retry::Slot(_)))
+    }
+
     pub(super) fn deadline(&self) -> Option<Instant> {
         match self.retry {
             Some(Retry::Slot(at)) => Some(at),
@@ -107,7 +111,7 @@ fn revoked() -> io::Error {
 
 impl Capture {
     pub(super) fn waiting_for_slot(&self) -> bool {
-        matches!(self, Self::Pending(job, _) if matches!(job.retry, Some(Retry::Slot(_))))
+        matches!(self, Self::Pending(job, _) if job.waiting_for_slot())
     }
 
     pub fn queue(&self) -> Option<&Queue> {
@@ -145,13 +149,13 @@ impl Pipeline {
         if !matches!(self.capture, Capture::Idle) {
             return Err(io::ErrorKind::WouldBlock.into());
         }
-        let job = self.job(id)?;
+        let job = self.job(id, None)?;
         let permit = state.export_watch.issue();
         self.capture = Capture::Pending(Box::new(job), permit.clone());
         Ok(permit)
     }
 
-    pub(super) fn job(&mut self, id: usize) -> io::Result<Job> {
+    pub(super) fn job(&mut self, id: usize, sink: Option<usize>) -> io::Result<Job> {
         let head = self
             .heads
             .iter()
@@ -164,10 +168,11 @@ impl Pipeline {
             ));
         }
         self.revision += 1;
+        let output = sink.unwrap_or(id) as u64;
         let mut queue = Queue::new(
             lease::Output {
                 epoch: self.epoch,
-                connector: id as u64,
+                connector: output,
                 generation: head.generation,
             },
             head.refresh,
@@ -175,7 +180,7 @@ impl Pipeline {
         queue.schedule(
             Target {
                 epoch: self.epoch,
-                output: id as u64,
+                output,
                 generation: head.generation,
                 frame: self.revision,
                 revision: self.revision,
@@ -205,6 +210,7 @@ impl Pipeline {
     }
 
     pub(in super::super) fn revoke(&mut self, source: Option<usize>) {
+        self.revoke_mirrors(source);
         if let Some(id) = self.capture.source()
             && source.is_none_or(|source| source == id)
             && !matches!(&self.capture, Capture::Ready(_, Err(e), _) if e.kind() == io::ErrorKind::Interrupted)

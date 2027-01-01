@@ -16,6 +16,7 @@ use crate::session::native::slot::Slot;
 use crate::{GraphicsConfig, OutputConfig, OutputRotation};
 
 mod corners;
+mod mirror;
 mod permission;
 mod ring;
 mod sample;

@@ -64,6 +64,7 @@ pkgs.testers.runNixOSTest {
     limit = timedelta(seconds=45)
     heads = "/sys/bus/faux/devices/dual/drm/card*/card*-Virtual-*/status"
     connector = "/sys/kernel/config/vkms/dual/connectors/v2/status"
+    source = "/sys/kernel/config/vkms/dual/connectors/v1/status"
 
     def expect_heads(connected: int) -> None:
         print(machine.succeed(f"grep -H . {heads}"))
@@ -74,23 +75,76 @@ pkgs.testers.runNixOSTest {
         machine.wait_until_succeeds(f"test -f {root}/{marker} || test -f {root}/exit", timeout=limit)
         machine.succeed(f"test -f {root}/{marker}")
 
-    def checksums(marker: str) -> list[str]:
+    def checksums(marker: str, skip: int = -1) -> list[str]:
         wait_for(marker)
         # Only the guest driver opens CRC debugfs. Each control switch and
         # sample is on this test's configfs device, never another card.
-        values = machine.succeed("""
+        values = machine.succeed("skip=" + str(skip) + """
             set -euo pipefail
             card=$(basename /sys/bus/faux/devices/dual/drm/card[0-9]*)
+            index=-1
             for crc in /sys/kernel/debug/dri/''${card#card}/*/crc; do
+                index=$((index + 1))
+                # An unplugged CRTC no longer produces CRC events.
+                if [ "$index" = "$skip" ]; then continue; fi
                 echo auto > "$crc/control"
                 # Closing data stops CRC collection. VKMS accepts "auto" as
                 # the source, not "none"; the stream is not seekable.
                 timeout 8 awk 'NR == 4 {print $2; exit}' "$crc/data"
             done
         """, timeout=limit).splitlines()
-        assert len(values) == 2 and all(int(value, 16) >= 0 for value in values), values
+        assert len(values) == (1 if skip >= 0 else 2)
+        assert all(int(value, 16) >= 0 for value in values)
         machine.succeed("echo 1 > /run/primary-observed", timeout=limit)
         return values
+
+    def mirror(backend: str, desktop: int, dark: str) -> None:
+        # Each encoder has one possible CRTC. Identify the first connector
+        # by its observed primary flips, never by DRM object numbering.
+        def pair(marker: str) -> tuple[str, str]:
+            values = checksums(f"{backend}-{marker}")
+            return values[desktop], values[1 - desktop]
+
+        cursor, clean = pair("cursor")
+        local, copy = pair("public")
+        assert dark not in (local, copy)
+        assert cursor != local and clean == copy
+        warm, unchanged = pair("warm-source")
+        assert warm != local and unchanged == copy
+        original, tinted = pair("warm-sink")
+        assert original == local and tinted not in (copy, dark)
+        original, profiled = pair("calibrated")
+        assert original == local and profiled not in (copy, tinted, dark)
+        assert pair("neutral") == (local, copy)
+
+        original, masked = pair("local")
+        assert original == local and masked not in (copy, dark)
+        notes, protected = pair("notes")
+        assert notes != local and protected == masked
+        slides, shared = pair("slides")
+        assert slides != notes and shared not in (masked, dark)
+        assert pair("global") == (slides, shared)
+        private, protected = pair("global-notes")
+        assert private != slides and protected == shared
+        original, restored = pair("restored")
+        assert original == private and restored not in (shared, dark)
+
+        machine.succeed(f"echo 2 > {source}; udevadm settle")
+        expect_heads(1)
+        assert checksums(f"{backend}-offline", skip=desktop) == [dark]
+        machine.succeed(f"echo 1 > {source}; udevadm settle")
+        expect_heads(2)
+        recovered, resumed = pair("recovered")
+        assert dark not in (recovered, resumed)
+        updated, mirrored = pair("updated")
+        assert updated != recovered and mirrored not in (dark, resumed)
+        assert pair("locked") == (dark, dark)
+        machine.succeed(f"echo 2 > {source}; udevadm settle")
+        expect_heads(1)
+        assert checksums(f"{backend}-mirror-only", skip=desktop) == [dark]
+        machine.succeed(f"echo 1 > {source}; udevadm settle")
+        expect_heads(2)
+        print(f"VKMS mirror: {backend} CRCs isolated both transforms and masks; black on unplug and lock")
 
     machine.wait_for_unit("multi-user.target")
     machine.wait_for_file(f"{root}/session", timeout=limit)
@@ -132,8 +186,10 @@ pkgs.testers.runNixOSTest {
         print("VKMS primary: composed and direct CRCs match; peer unchanged")
         covered = checksums("primary-covered")
         assert covered == [black[changed], black[changed]]
+        for backend in ("Lavapipe", "Pixman"):
+            mirror(backend, changed, black[changed])
         wait_for("primary-unplug")
-        machine.succeed("echo 2 > /sys/kernel/config/vkms/dual/connectors/v1/status; udevadm settle")
+        machine.succeed(f"echo 2 > {source}; udevadm settle")
         expect_heads(1)
         wait_for("exit")
         machine.succeed(f"grep -qx 0 {root}/exit")
@@ -148,6 +204,8 @@ pkgs.testers.runNixOSTest {
     assert "VKMS primary: acquire, replacement, capture, cursor, fit, color, privacy, disable and lock verified" in output
     assert "VKMS primary: unplug released the active plane and preserved its peer" in output
     assert "VKMS signal: pending primary retired before verified SDR fallback" in output
+    for backend in ("Lavapipe", "Pixman"):
+        assert f"VKMS mirror: {backend} confirmed single desktop, isolated color and privacy, replug and lock" in output
     assert "test result: ok. 1 passed; 0 failed; 0 ignored" in output
   '';
 }

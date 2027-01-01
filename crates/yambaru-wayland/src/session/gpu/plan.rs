@@ -39,13 +39,20 @@ pub(super) struct Image {
     cross: Option<Point<i32, Physical>>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SampleKind {
+    Live,
+    Transient,
+    Exit,
+}
+
 struct Sample {
     texture: Rc<Texture>,
     format: Format,
     patch: Option<[i32; 4]>,
     color: Color,
     private: bool,
-    transient: bool,
+    kind: SampleKind,
     source: [f32; 4],
     transform: Rotation,
     opaque: Opacity,
@@ -73,12 +80,30 @@ struct Scene {
     overlays: usize,
 }
 
-struct Pass<'a> {
-    target: Target,
-    deadline: Instant,
-    destination: Destination,
-    cursor: &'a Texture,
-    calibration: Option<&'a DisplayCalibration>,
+pub(super) struct Pass<'a> {
+    pub target: Target,
+    pub deadline: Instant,
+    pub destination: Destination,
+    pub cursor: &'a Texture,
+    pub calibration: Option<&'a DisplayCalibration>,
+}
+
+#[derive(Clone, Copy)]
+enum Share<'a> {
+    Cast(&'a cast::Ticket),
+    Mirror(usize),
+}
+
+impl Share<'_> {
+    // A closing snapshot is local decoration, not a private live window
+    // that should leave a moving black mask on the projector.
+    fn omits(self, sample: &Sample) -> bool {
+        matches!(self, Self::Mirror(_)) && sample.kind == SampleKind::Exit
+    }
+
+    fn cursor(self) -> bool {
+        matches!(self, Self::Cast(ticket) if ticket.cursor())
+    }
 }
 
 impl Head {
@@ -583,7 +608,7 @@ impl Scene {
             format: sample.content.layout.format,
             patch: None,
             private,
-            transient: false,
+            kind: SampleKind::Live,
             color: sample.color,
             source: [
                 src.loc.x as f32,

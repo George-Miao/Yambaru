@@ -22,7 +22,7 @@ use yambaru_core::geometry::Rect;
 use yambaru_core::presented::{Fit, Hit};
 
 use super::buffer;
-use super::cast::paint::{BACKGROUND, Draft};
+use super::cast::paint::{BACKGROUND, Draft, Drafts};
 use super::scene::Layer;
 
 mod coverage;
@@ -223,7 +223,7 @@ pub(super) fn draw(
     image: &mut Image<'static, 'static>,
     layers: &mut Vec<Layer>,
     backdrop: &mut [Option<Sample>],
-    cast: Option<&mut Draft>,
+    cast: Option<&mut Drafts>,
 ) -> io::Result<()> {
     compose(
         renderer,
@@ -240,7 +240,7 @@ pub(super) enum Pass<'a> {
         &'a [(Rect, Color32F)],
         bool,
         &'a mut [Option<Sample>],
-        Option<&'a mut Draft>,
+        Option<&'a mut Drafts>,
     ),
     Ghost(&'a mut Option<Image<'static, 'static>>, bool),
     Overlay(bool),
@@ -329,13 +329,15 @@ pub(super) fn compose(
         frame.finish()
     })();
     if paint.is_ok()
-        && let Some(draft) = cast
+        && let Some(drafts) = cast
     {
-        match paint_monitor(renderer, draft, layers, &elements, screen) {
-            Ok(blocks) => draft.record(layers, &elements, blocks, |_, area, covered| {
-                !occluded(covered, area)
-            }),
-            Err(_) => draft.failed = true,
+        for draft in drafts.iter_mut() {
+            match paint_monitor(renderer, draft, layers, &elements, screen) {
+                Ok(blocks) => draft.record(layers, &elements, blocks, |_, area, covered| {
+                    !occluded(covered, area)
+                }),
+                Err(_) => draft.failed = true,
+            }
         }
     }
     renderer

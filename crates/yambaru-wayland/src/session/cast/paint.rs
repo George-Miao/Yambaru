@@ -2,9 +2,11 @@
 //! target is never a scanout, cached desktop, or client mapping. Only a flip
 //! of that submission can promote it for delivery at the end of dispatch.
 
+mod mirror;
+
 use std::collections::BTreeMap;
 use std::time::Duration;
-use std::{io, mem, slice};
+use std::{io, slice};
 
 use rustix::time::{ClockId, clock_gettime};
 use smithay::backend::renderer::pixman::PixmanRenderer;
@@ -12,10 +14,12 @@ use smithay::input::pointer::CursorImageStatus;
 use smithay::reexports::pixman::{Box32, FormatCode, Image, Operation, Region32};
 use smithay::utils::{Physical, Point, Rectangle};
 use smithay::wayland::compositor::TraversalAction;
-use wayland_server::Resource;
 use wayland_server::protocol::wl_surface::WlSurface;
+use wayland_server::{Resource, Weak};
+use yambaru_color::style::Style;
 use yambaru_core::control::{Lifetime, Target};
 
+pub(super) use self::mirror::Mirrors;
 use super::super::projected::{self, Projection, union_rect};
 use super::super::render::{DrawnOverlays, crosshair};
 use super::super::scene::{Layer, mapped_under};
@@ -116,17 +120,40 @@ enum Phase {
     Failed,
 }
 
+// All requests share the display's imports, not their permissions, targets
+// or visibility proofs. Only the export ticket can request a cursor.
+pub(in crate::session) struct Drafts {
+    cast: Option<Draft>,
+    mirrors: Option<Mirrors>,
+}
+
+impl Drafts {
+    pub(in crate::session) fn iter_mut(&mut self) -> impl Iterator<Item = &mut Draft> {
+        self.cast
+            .iter_mut()
+            .chain(self.mirrors.iter_mut().flat_map(Mirrors::drafts))
+    }
+}
+
 pub(in crate::session) struct Draft {
     pub(in crate::session) image: Bitmap,
     pub(in crate::session) allowed: BTreeMap<Target, Lifetime>,
+    audience: Audience,
     covered: Region32,
     pub(in crate::session) failed: bool,
     sources: Vec<Sample>,
-    cursor: Option<Cursor>,
+}
+
+// The cursor is never an input to a mirror. Retain at most one kind of
+// additional visibility proof alongside the public window list.
+enum Audience {
+    Capture,
+    WithCursor(Cursor),
+    Mirror(usize),
 }
 
 struct Sample {
-    surface: WlSurface,
+    surface: Weak<WlSurface>,
     lifetime: Lifetime,
     key: u64,
 }
@@ -182,9 +209,22 @@ pub(super) fn allowed(state: &State, layer: &Layer) -> Option<Lifetime> {
 }
 
 impl Draft {
-    fn new(ticket: &Ticket) -> io::Result<Self> {
-        let [w, h] = ticket.size().map(|n| n as usize);
-        let mut image = Image::new(FormatCode::X8R8G8B8, w, h, true).map_err(io::Error::other)?;
+    fn new(
+        size: [u32; 2],
+        covered: Region32,
+        audience: Audience,
+        spare: Option<Bitmap>,
+    ) -> io::Result<Self> {
+        let [w, h] = size.map(|n| n as usize);
+        let mut image = if let Some(mut image) = spare.filter(|i| i.width() == w && i.height() == h)
+        {
+            // The last draw may have installed a clip. Clear the entire
+            // allocation before any permitted layer can blend over it.
+            image.set_clip_region32(None).map_err(io::Error::other)?;
+            image
+        } else {
+            Image::new(FormatCode::X8R8G8B8, w, h, true).map_err(io::Error::other)?
+        };
         image
             .fill_boxes(
                 Operation::Src,
@@ -200,11 +240,19 @@ impl Draft {
         Ok(Self {
             image,
             allowed: BTreeMap::new(),
-            covered: ticket.covered(),
+            audience,
+            covered,
             sources: Vec::new(),
-            cursor: None,
             failed: false,
         })
+    }
+
+    pub(in crate::session) fn style(&self, style: Style) -> Style {
+        if matches!(self.audience, Audience::Mirror(_)) {
+            crate::session::mirror::style(style)
+        } else {
+            style
+        }
     }
 
     // The renderer supplies guaranteed opacity in draw order. Walk public
@@ -220,7 +268,7 @@ impl Draft {
             let Some((_, raster, ..)) = sample else {
                 continue;
             };
-            let Some(p) = layer.projection.filter(|p| !p.popup) else {
+            let Some(mut p) = layer.projection.filter(|p| !p.popup) else {
                 continue;
             };
             let Some(&lifetime) = self.allowed.get(&p.target) else {
@@ -229,9 +277,11 @@ impl Draft {
             while blocks.last().is_some_and(|(at, _)| *at <= index) {
                 self.covered = union_rect(&self.covered, blocks.pop().unwrap().1);
             }
+            // A display ring can hide pixels that reach the mirror.
+            p.style = p.style.map(|style| self.style(style));
             if visible(p, raster.visible, &self.covered) {
                 self.sources.push(Sample {
-                    surface: layer.surface.clone(),
+                    surface: layer.surface.downgrade(),
                     lifetime,
                     key: shell::key(&layer.window),
                 });
@@ -240,6 +290,11 @@ impl Draft {
     }
 
     fn current(&self, state: &State, head: usize) -> bool {
+        let sink = match &self.audience {
+            Audience::Mirror(id) => Some(*id),
+            Audience::WithCursor(cursor) if !cursor.current(state) => return false,
+            _ => None,
+        };
         // Presentation preserves front-to-back order, but can prune a layer.
         // Do not let a recreated placement redeem a retired lifetime.
         let mut shown = state
@@ -252,40 +307,67 @@ impl Draft {
                  lifetime,
                  key,
              }| {
+                let Ok(surface) = surface.upgrade() else {
+                    return false;
+                };
                 shown
-                    .find(|layer| layer.surface == *surface && layer.lifetime == Some(*lifetime))
+                    .find(|layer| layer.surface == surface && layer.lifetime == Some(*lifetime))
                     .is_some_and(|layer| {
                         layer.current(state)
                             && shell::key(&layer.window) == *key
                             && allowed(state, layer) == Some(*lifetime)
-                            && mapped_under(surface, layer.window.toplevel().unwrap().wl_surface())
+                            && sink.is_none_or(|id| {
+                                !layer.preview
+                                    && state.mirror_owner(*lifetime)
+                                    && !state.mirror_hidden(id, &layer.window)
+                            })
+                            && mapped_under(&surface, layer.window.toplevel().unwrap().wl_surface())
                     })
             },
-        ) && self
-            .cursor
-            .as_ref()
-            .is_none_or(|cursor| cursor.current(state))
+        )
     }
 
-    fn bytes(&mut self) -> &[u8] {
+    fn make_opaque(&mut self) {
         let image = &mut self.image;
         assert_eq!(image.stride(), image.width() * 4);
-        // SAFETY: This is the fresh, initialized XRGB image allocated here,
+        // SAFETY: This is the owned, initialized XRGB image allocated here,
         // not a front buffer. All synchronous Pixman frames have finished;
         // its exclusive borrow excludes any further rendering or release.
         let pixels =
             unsafe { slice::from_raw_parts_mut(image.data(), image.width() * image.height()) };
         // The unused X channel can contain arbitrary client padding.
-        for pixel in &mut *pixels {
+        for pixel in pixels {
             *pixel |= 0xff00_0000;
         }
-        // SAFETY: All four bytes of every packed native word are initialized.
-        unsafe { slice::from_raw_parts(pixels.as_ptr().cast(), mem::size_of_val(pixels)) }
+    }
+
+    fn bytes(&self) -> &[u8] {
+        let image = &self.image;
+        // SAFETY: The initialized, tightly packed XRGB image stays immutable
+        // after make_opaque and the slice borrows its entire allocation.
+        unsafe { slice::from_raw_parts(image.data().cast(), image.stride() * image.height()) }
     }
 }
 
 impl State {
     pub(in crate::session) fn begin_cast(
+        &mut self,
+        head: usize,
+        image: &Bitmap,
+        layers: &[Layer],
+        passive: bool,
+        marker: Option<Point<i32, Physical>>,
+    ) -> Option<Drafts> {
+        let cast = self.ticket_draft(head, layers, passive, marker);
+        let mirrors = if passive {
+            None
+        } else {
+            self.begin_mirrors(head, image, layers)
+        };
+        (cast.is_some() || mirrors.is_some()).then_some(Drafts { cast, mirrors })
+    }
+
+    fn ticket_draft(
         &mut self,
         head: usize,
         layers: &[Layer],
@@ -299,7 +381,12 @@ impl State {
         {
             return None;
         }
-        let Ok(mut draft) = Draft::new(&job.ticket) else {
+        let Ok(mut draft) = Draft::new(
+            job.ticket.size(),
+            job.ticket.covered(),
+            Audience::Capture,
+            None,
+        ) else {
             self.cast.paint.as_mut().unwrap().phase = Phase::Failed;
             return None;
         };
@@ -326,11 +413,14 @@ impl State {
 
     pub(in crate::session) fn stage_cast(
         &mut self,
-        mut draft: Draft,
+        drafts: Drafts,
         overlays: &DrawnOverlays,
         renderer: &mut PixmanRenderer,
     ) {
-        let Some(job) = self.cast.paint.as_ref() else {
+        if let Some(mirrors) = drafts.mirrors {
+            self.cast.mirrors.push(mirrors);
+        }
+        let (Some(mut draft), Some(job)) = (drafts.cast, self.cast.paint.as_ref()) else {
             return;
         };
         if job.ticket.cursor() {
@@ -341,7 +431,7 @@ impl State {
                     if cursor.nodes.is_empty() {
                         false
                     } else {
-                        draft.cursor = Some(cursor);
+                        draft.audience = Audience::WithCursor(cursor);
                         true
                     }
                 }
@@ -356,7 +446,7 @@ impl State {
         } else {
             self.record_cast(
                 draft.sources.iter().map(|source| source.key),
-                draft.cursor.is_some(),
+                matches!(draft.audience, Audience::WithCursor(_)),
             );
             Phase::Painted(draft, None)
         };
@@ -364,6 +454,7 @@ impl State {
     }
 
     pub(in crate::session) fn reject_cast(&mut self, id: usize) {
+        self.reject_mirrors(id);
         if let Some(job) = &mut self.cast.paint
             && job.ticket.head() == id
             && matches!(job.phase, Phase::Painted(_, None))
@@ -375,6 +466,7 @@ impl State {
     }
 
     pub(in crate::session) fn confirm_cast(&mut self, id: usize, time: Option<Duration>) {
+        self.confirm_mirrors(id);
         let Some(job) = &mut self.cast.paint else {
             return;
         };
@@ -404,6 +496,7 @@ impl State {
             match &mut job.phase {
                 Phase::Failed => self.fail_cast(job.ticket),
                 Phase::Painted(draft, Some(stamp)) if draft.current(self, job.ticket.head()) => {
+                    draft.make_opaque();
                     self.publish_cast(job.ticket, draft.bytes(), *stamp);
                 }
                 Phase::Painted(_, Some(_)) => {

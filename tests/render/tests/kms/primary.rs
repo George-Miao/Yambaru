@@ -2,7 +2,7 @@
 //! client can wait for that observation but cannot complete a flip itself.
 
 use std::env;
-use std::fs::{self, File};
+use std::fs::File;
 use std::path::Path;
 
 use wayland_protocols::wp::pointer_constraints::zv1::client::zwp_pointer_constraints_v1::Lifetime;
@@ -10,16 +10,10 @@ use wayland_protocols::wp::presentation_time::client::wp_presentation_feedback::
 use yambaru_wayland::DirectReason;
 
 use super::host::Presented;
-use super::{Client, Event, Host, Output, RED, View, Window, outputs};
+use super::{Client, Event, Host, Output, RED, View, Window, checkpoint, outputs};
 
 const WHITE: [u8; 4] = [255; 4];
 const BLACK: [u8; 4] = [0, 0, 0, 255];
-
-fn checkpoint(name: &str) {
-    File::create_new(Path::new(&env::var_os("XDG_RUNTIME_DIR").unwrap()).join(name)).unwrap();
-    // The VM driver bounds each rendezvous and checks the test exit marker.
-    assert_eq!(fs::read("/run/primary-observed").unwrap(), b"1\n");
-}
 
 fn presented(
     client: &mut Client,

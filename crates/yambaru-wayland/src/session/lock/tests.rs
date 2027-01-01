@@ -44,6 +44,51 @@ fn every_head_needs_a_new_receipt_including_hotplug_during_lock() {
 }
 
 #[test]
+fn mirror_connected_first_needs_its_own_black_flip_after_wake() {
+    use wayland_server::ListeningSocket;
+
+    use crate::session::{OutputConfig, Session};
+
+    let dir = tempfile::tempdir().unwrap();
+    let listener = ListeningSocket::bind_absolute(dir.path().join("mirror-lock")).unwrap();
+    let mut session = Session::create(listener, "seat0", || {}).unwrap();
+    let state = &mut session.state;
+    state.enable_desktop().unwrap();
+    let mode = smithay::output::Mode {
+        size: (96, 64).into(),
+        refresh: 60_000,
+    };
+    let config = OutputConfig {
+        mirror_of: Some("Panel".into()),
+        ..Default::default()
+    };
+    let sink = state
+        .map_scanout(1, "vkms", "Projector", mode, &config)
+        .unwrap();
+    state.add_mirror(1, sink, "Panel".into(), Vec::new());
+    state
+        .map_scanout(2, "vkms", "Panel", mode, &OutputConfig::default())
+        .unwrap();
+    state.sync_mirrors();
+    assert!(state.request_lock());
+    assert_eq!(
+        state.lock.screens.iter().map(|s| s.id).collect::<Vec<_>>(),
+        [1, 2]
+    );
+    let cover = state.lock_frame(1);
+    state.lock_presented(state.lock_frame(2), None);
+    assert!(!state.lock.complete());
+    state.lock_presented(cover, None);
+    assert!(state.lock.complete());
+    state.invalidate_lock_output(1);
+    state.lock_presented(cover, None);
+    assert!(!state.lock.complete());
+    state.remove_mirror(1);
+    state.sync_mirrors();
+    assert!(state.lock.complete());
+}
+
+#[test]
 fn connector_reuse_and_scale_change_retire_even_successful_old_flips() {
     let mut lock = Lock::default();
     lock.transition(Phase::Orphaned);
@@ -80,6 +125,8 @@ fn parked_or_unverified_scanout_cannot_reuse_a_previous_flip() {
         driver: "vkms",
         drm_primary: (226, 1),
         connector: "panel",
+        mirror_of: None,
+        mirrored_frame: None,
         width: 640,
         height: 480,
         refresh_mhz: 60_000,

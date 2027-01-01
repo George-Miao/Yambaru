@@ -7,6 +7,7 @@ use yambaru_core::geometry::Scale;
 use yambaru_kms::{SignalPolicy, VideoMode};
 use yambaru_render::effects::{Program, WindowProgram};
 
+use super::workspaces::valid_selector;
 use super::{AppearanceRules, Background, SceneProfile, Session, State};
 
 /// Counterclockwise rotation of desktop pixels in the scanout framebuffer.
@@ -57,9 +58,32 @@ pub struct OutputConfig {
     /// Physical pixels per logical pixel. Only the desktop permits a value
     /// other than 1×.
     pub scale: Scale,
+
+    /// Exact source connector for a display-only desktop mirror.
+    pub mirror_of: Option<String>,
+
+    /// Additional protected app IDs for this mirror only.
+    pub mirror_private_apps: Vec<String>,
+}
+
+#[derive(PartialEq)]
+struct FixedOutput<'a> {
+    timing: Option<VideoMode>,
+    rotation: OutputRotation,
+    scale: Scale,
+    mirror_of: Option<&'a str>,
 }
 
 impl OutputConfig {
+    fn fixed(&self) -> FixedOutput<'_> {
+        FixedOutput {
+            timing: self.timing,
+            rotation: self.rotation,
+            scale: self.scale,
+            mirror_of: self.mirror_of.as_deref(),
+        }
+    }
+
     /// Construct a desktop output scale in 1/120 increments, from 1× to 3×.
     pub fn scale_120(units: u32) -> io::Result<Scale> {
         Scale::new(units)
@@ -82,6 +106,8 @@ impl Default for OutputConfig {
             temperature: Temperature::NEUTRAL,
             calibration: None,
             scale: Scale::new(120).unwrap(),
+            mirror_of: None,
+            mirror_private_apps: Vec::new(),
         }
     }
 }
@@ -96,35 +122,136 @@ pub struct GraphicsConfig {
 impl GraphicsConfig {
     // An entry containing only live settings may appear or disappear.
     // Compare the effective fixed policy, including unplugged heads.
-    fn fixed_outputs(&self) -> impl Iterator<Item = (&str, OutputConfig)> {
-        self.outputs.iter().filter_map(|(name, config)| {
-            let fixed = OutputConfig {
-                timing: config.timing,
-                rotation: config.rotation,
-                scale: config.scale,
-                ..OutputConfig::default()
-            };
-            (fixed != OutputConfig::default()).then_some((name.as_str(), fixed))
+    fn fixed_outputs(&self) -> impl Iterator<Item = (&str, FixedOutput<'_>)> {
+        let default = OutputConfig::default();
+        self.outputs.iter().filter_map(move |(name, config)| {
+            let fixed = config.fixed();
+            (fixed != default.fixed()).then_some((name.as_str(), fixed))
         })
     }
 
-    /// Prepare exact, case-sensitive app ID hints for desktop set comparison.
-    /// Profiles do this off the session thread; direct callers may supply an
-    /// unordered list. Neither duplicates nor order affect capture permission.
+    /// Validate mirror permissions on the complete desktop profile and
+    /// normalize exact, case-sensitive app IDs. Profiles do this off the
+    /// session thread; direct callers may supply unordered lists.
     pub fn normalize_desktop_privacy(&mut self) -> io::Result<()> {
-        let apps = &mut self.private_apps;
-        if apps.iter().any(|id| id.is_empty() || id.trim() != id) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "expected exact protected app IDs",
-            ));
+        for (sink, output) in &self.outputs {
+            let Some(source) = &output.mirror_of else {
+                if !output.mirror_private_apps.is_empty() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "mirror_private_apps requires mirror_of",
+                    ));
+                }
+                continue;
+            };
+            if !valid_selector(sink) || !valid_selector(source) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "mirror connectors require exact names of 1 to 255 bytes without controls",
+                ));
+            }
+            // A source need not have settings. If it does, this also rules
+            // out self-references and cycles without walking a graph.
+            if self
+                .outputs
+                .get(source)
+                .is_some_and(|o| o.mirror_of.is_some())
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "mirror_of cannot name another mirror or itself",
+                ));
+            }
+            if output.scale.units() != 120
+                || output.direct_scanout
+                || output.vrr == VrrMode::Fullscreen
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "mirrors require scale 1, no direct_scanout and no fullscreen VRR",
+                ));
+            }
         }
-        if !apps.is_sorted_by(|a, b| a < b) {
-            apps.sort_unstable();
-            apps.dedup();
+        normalize_apps(&mut self.private_apps)?;
+        for output in self.outputs.values_mut() {
+            normalize_apps(&mut output.mirror_private_apps)?;
         }
         Ok(())
     }
+
+    fn prepare_outputs(&mut self, desktop: bool, active: Option<&Self>) -> io::Result<()> {
+        if desktop {
+            self.normalize_desktop_privacy()?;
+        }
+        for output in self.outputs.values() {
+            OutputConfig::scale_120(output.scale.units())?;
+            if !desktop && (output.mirror_of.is_some() || !output.mirror_private_apps.is_empty()) {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "output mirrors require the native desktop",
+                ));
+            }
+            if !desktop && output.calibration.is_some() {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "display calibration requires the native desktop",
+                ));
+            }
+            if !desktop && output.direct_scanout {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "direct scanout requires the native desktop",
+                ));
+            }
+            if !desktop && output.vrr == VrrMode::Fullscreen {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "fullscreen VRR requires the native desktop",
+                ));
+            }
+            if !desktop && output.timing.is_some() {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "output timing requires the native desktop",
+                ));
+            }
+            if !desktop && output.rotation != OutputRotation::default() {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "output rotation requires the native desktop",
+                ));
+            }
+            if !desktop && output.scale.units() != 120 {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "output scaling requires the native desktop",
+                ));
+            }
+            Target::capture(output.white_nits)
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+        }
+        if active.is_some_and(|current| self.fixed_outputs().ne(current.fixed_outputs())) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "output policy cannot change during a native session",
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn normalize_apps(apps: &mut Vec<String>) -> io::Result<()> {
+    if apps.iter().any(|id| id.is_empty() || id.trim() != id) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "expected exact protected app IDs",
+        ));
+    }
+    if !apps.is_sorted_by(|a, b| a < b) {
+        apps.sort_unstable();
+        apps.dedup();
+    }
+    Ok(())
 }
 
 /// The hook is compiled off the session thread, alongside the panel program.
@@ -193,63 +320,17 @@ impl Session {
                 "the native desktop does not support shader hooks",
             ));
         }
-        for output in config.outputs.values() {
-            OutputConfig::scale_120(output.scale.units())?;
-            if !desktop && output.calibration.is_some() {
-                return Err(io::Error::new(
-                    io::ErrorKind::Unsupported,
-                    "display calibration requires the native desktop",
-                ));
-            }
-            if !desktop && output.direct_scanout {
-                return Err(io::Error::new(
-                    io::ErrorKind::Unsupported,
-                    "direct scanout requires the native desktop",
-                ));
-            }
-            if !desktop && output.vrr == VrrMode::Fullscreen {
-                return Err(io::Error::new(
-                    io::ErrorKind::Unsupported,
-                    "fullscreen VRR requires the native desktop",
-                ));
-            }
-            if !desktop && output.timing.is_some() {
-                return Err(io::Error::new(
-                    io::ErrorKind::Unsupported,
-                    "output timing requires the native desktop",
-                ));
-            }
-            if !desktop && output.rotation != OutputRotation::default() {
-                return Err(io::Error::new(
-                    io::ErrorKind::Unsupported,
-                    "output rotation requires the native desktop",
-                ));
-            }
-            if !desktop && output.scale.units() != 120 {
-                return Err(io::Error::new(
-                    io::ErrorKind::Unsupported,
-                    "output scaling requires the native desktop",
-                ));
-            }
-            Target::capture(output.white_nits)
-                .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
-        }
-        if self.native.as_ref().is_some_and(|native| native.started())
-            && config
-                .fixed_outputs()
-                .ne(self.state.graphics.fixed_outputs())
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "output policy cannot change during a native session",
-            ));
-        }
+        let active = self
+            .native
+            .as_ref()
+            .filter(|native| native.started())
+            .map(|_| &self.state.graphics);
+        config.prepare_outputs(desktop, active)?;
         // Compare the actual compiled hooks. A reload may have rebuilt
         // identical programs just to change one connector's white point.
         let effects_changed =
             config.effect != self.state.graphics.effect || hook != self.state.window_hook.as_ref();
         if desktop {
-            config.normalize_desktop_privacy()?;
             if let Some(gpu) = &mut self.gpu {
                 gpu.calibrate(&mut self.state, &config)?;
             }
@@ -265,6 +346,7 @@ impl Session {
         // before installing any part of the new scene.
         let privacy_changed = self.state.graphics.private_apps != config.private_apps;
         if privacy_changed {
+            self.state.invalidate_mirrors();
             self.state.stop_sharing();
             self.state.privacy_revision += 1;
         }
@@ -337,5 +419,70 @@ impl Session {
                 gpu.invalidate(&mut self.state);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mirror(source: &str, apps: &[&str]) -> GraphicsConfig {
+        GraphicsConfig {
+            outputs: BTreeMap::from([(
+                "Projector".into(),
+                OutputConfig {
+                    mirror_of: Some(source.into()),
+                    mirror_private_apps: apps.iter().map(|id| (*id).to_owned()).collect(),
+                    ..Default::default()
+                },
+            )]),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn direct_mirror_policy_requires_desktop_and_an_independent_source() {
+        let mut config = mirror("Panel", &["Chat"]);
+        let error = config.prepare_outputs(false, None).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+        config.outputs.get_mut("Projector").unwrap().mirror_of = None;
+        assert!(config.prepare_outputs(true, None).is_err());
+        let mut chain = mirror("Panel", &[]);
+        chain.outputs.entry("Panel".into()).or_default().mirror_of = Some("Other".into());
+        assert!(chain.prepare_outputs(true, None).is_err());
+        assert!(
+            mirror("Panel", &[" Chat"])
+                .prepare_outputs(true, None)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn unplugged_mirror_binding_is_fixed_but_color_and_privacy_are_live() {
+        let mut active = mirror("Panel", &["Chat", "Mail"]);
+        active.prepare_outputs(true, None).unwrap();
+        for mut changed in [
+            GraphicsConfig::default(),
+            mirror("Other", &["Chat", "Mail"]),
+        ] {
+            changed.private_apps.push("Vault".into());
+            let error = changed.prepare_outputs(true, Some(&active)).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        }
+        let mut live = mirror("Panel", &["Mail", "Notes", "Mail"]);
+        live.private_apps.push("Vault".into());
+        live.outputs.get_mut("Projector").unwrap().temperature = Temperature::new(3700).unwrap();
+        live.outputs.entry("Panel".into()).or_default().white_nits = 180;
+        live.prepare_outputs(true, Some(&active)).unwrap();
+        assert_eq!(
+            live.outputs["Projector"].mirror_private_apps,
+            ["Mail", "Notes"]
+        );
+        assert_eq!(live.private_apps, ["Vault"]);
+        assert_eq!(live.outputs["Projector"].temperature.kelvin(), 3700);
+        assert!(
+            live.prepare_outputs(true, Some(&GraphicsConfig::default()))
+                .is_err()
+        );
     }
 }

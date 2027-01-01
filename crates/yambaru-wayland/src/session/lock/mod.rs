@@ -251,7 +251,9 @@ impl Session {
     /// the [`Self::lock_interval`] observed at request time.
     pub fn lock_covered(&self) -> bool {
         let lock = &self.state.lock;
-        self.state.keyboard_active
+        // A mirror-only seat still has physical scanouts to cover, but it
+        // has no interactive desktop and cannot grant locker focus.
+        (self.state.keyboard_active || self.state.heads.is_empty())
             && lock.covering()
             && lock.complete()
             && self
@@ -333,6 +335,7 @@ impl State {
         self.reap_locker();
         if !self.covering() {
             self.lock.transition(Phase::Orphaned);
+            self.invalidate_mirrors();
             self.lock_outputs();
             self.dirty = true;
             self.enter_lock();
@@ -377,6 +380,10 @@ impl State {
             self.heads
                 .iter()
                 .any(|head| head.id == id && &head.output == output)
+                || self
+                    .mirrors
+                    .outputs()
+                    .any(|(key, target)| key == id && target == output)
         });
         for head in &self.heads {
             let bounds = self
@@ -384,6 +391,18 @@ impl State {
                 .output_geometry(&head.output)
                 .expect("mapped lock output");
             self.dirty |= self.lock.map(head.id, &head.output, bounds.size);
+        }
+        if !self.mirrors.is_empty() {
+            // There is no wl_output to give to a locker. Count this panel's
+            // own black flip instead. Native generations are allocated in
+            // connection order, including mirrors interleaved with heads.
+            for (id, output) in self.mirrors.outputs() {
+                let size = super::render::upright_mode(output)
+                    .expect("mirror timing")
+                    .size;
+                self.dirty |= self.lock.map(id, output, (size.w, size.h).into());
+            }
+            self.lock.screens.sort_unstable_by_key(|screen| screen.id);
         }
         if focused {
             self.sync_lock_focus();
@@ -439,7 +458,7 @@ impl State {
             return;
         }
         self.reap_locker();
-        if self.lock.complete() {
+        if !self.heads.is_empty() && self.lock.complete() {
             match &mut self.lock.phase {
                 Phase::Admitted(Peer {
                     grant: Some(grant), ..
@@ -455,6 +474,7 @@ impl State {
                 }
                 Phase::Restoring => {
                     self.lock.transition(Phase::Open);
+                    self.invalidate_mirrors();
                     self.leave_lock();
                     return;
                 }

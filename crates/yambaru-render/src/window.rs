@@ -23,8 +23,8 @@ pub struct WindowScene<'a> {
     pub windows: &'a [Window],
     pub damage: Option<Damage<'a>>,
 
-    /// Applied only at display resolve, after the cursor. Captures require
-    /// the identity view. Linear readback and history always remain unscaled.
+    /// Applied only at display resolve, after the cursor. Captures and mirrors
+    /// require the identity view. Linear readback and history remain unscaled.
     pub magnification: Magnification,
 
     /// Replaces the final sRGB encoding only on an SDR display. HDR and
@@ -129,7 +129,7 @@ impl Window {
         0.5 - (length - radius) + 8. * f32::EPSILON * length >= ring
     }
 
-    /// Solid clear for an entire protected group in an export. Direct draws
+    /// Solid clear for a protected group on a public target. Direct draws
     /// instead mask their individual rectangles, and clipped groups draw
     /// nothing.
     pub fn redaction_rect(self, size: [u32; 2]) -> Option<[i32; 4]> {

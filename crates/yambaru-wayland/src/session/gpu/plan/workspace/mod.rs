@@ -14,7 +14,8 @@ use yambaru_render::{
 };
 
 use super::{
-    Head, Image, Opacity, Pass, Pixels, Sample, Scene, State, opaque_region, panel, union_rect,
+    Head, Image, Opacity, Pass, Pixels, Sample, Scene, Share, State, opaque_region, panel,
+    union_rect,
 };
 use crate::session::cast;
 use crate::session::workspaces::Hud;
@@ -47,6 +48,13 @@ impl Workspace {
 
     pub fn waiting(&self) -> bool {
         self.waiting
+    }
+
+    pub fn mirror_changed(&self, epoch: u64) -> bool {
+        self.pending
+            .as_ref()
+            .or(self.shown.as_ref())
+            .is_some_and(|receipt| receipt.mirror_epoch != epoch)
     }
 
     pub fn admitted(&mut self) {
@@ -131,6 +139,8 @@ impl Resolve {
 }
 
 struct Receipt {
+    frame: u64,
+    mirror_epoch: u64,
     scene: Scene,
     // Shell textures live only through the display submission. Keep only
     // the exact ordering, commit and destination for the next damage pass.
@@ -158,7 +168,7 @@ struct Receipt {
 enum Content<'a> {
     Display(&'a Scene, Magnification),
     Capture(&'a [bool]),
-    Cast(&'a [bool], bool),
+    Shared(&'a [bool], Share<'a>, &'a [Window]),
 }
 
 impl Head {
@@ -226,6 +236,8 @@ impl Head {
             None
         };
         let mut next = Receipt {
+            frame: target.frame,
+            mirror_epoch: state.mirror_epoch(self.id),
             scene,
             shell: Image::default(),
             below: 0,
@@ -306,10 +318,13 @@ impl Head {
             return Err(Error::InvalidDmaBuf);
         }
         let plan = queued.workspace.as_ref().unwrap();
-        // Each indicator epoch needs its own real, full presentation, even
-        // when a new grant would paint exactly the same edge as the last.
-        let prior = previous
-            .filter(|p| p.current && p.indicator.as_ref().map(|(frame, _)| *frame) == grant);
+        // A permission interval starts with a real presentation, even if
+        // the desktop and any sharing indicator look exactly as before.
+        let prior = previous.filter(|p| {
+            p.current
+                && p.mirror_epoch == next.mirror_epoch
+                && p.indicator.as_ref().map(|(frame, _)| *frame) == grant
+        });
         let rect = prior.and_then(|old| next.damage(old, plan.damage(), &shell.image));
         // A new commit may carry callbacks, feedback or input regions even
         // if it kept the old texture. It still needs a real presentation.
@@ -463,11 +478,13 @@ impl Receipt {
         content: Content<'_>,
     ) -> Result<Frame, Error> {
         let scene = &self.scene;
-        let (shell, denied, cast, magnification) = match content {
+        let mut windows = self.windows.as_slice();
+        let (shell, denied, share, magnification) = match content {
             Content::Display(shell, view) => (Some(shell), None, None, view),
             Content::Capture(mask) => (None, Some(mask), None, Magnification::default()),
-            Content::Cast(mask, cursor) => {
-                (None, Some(mask), Some(cursor), Magnification::default())
+            Content::Shared(mask, share, groups) => {
+                windows = groups;
+                (None, Some(mask), Some(share), Magnification::default())
             }
         };
         let count = shell.map_or(0, |s| s.samples.len());
@@ -477,14 +494,14 @@ impl Receipt {
                 draws.push(shell.draw(i, pass.cursor, false));
             }
         }
-        if cast.is_none() {
+        if share.is_none() {
             for fill in &self.fills {
                 draws.push(fill.draw());
             }
         }
-        // A portal receives neither the navigation stack nor the trailing
-        // ghost, drag icon or arbitrary HUD. Cursor is separately negotiated.
-        let limit = if cast.is_some() {
+        // Shared targets receive neither the navigation stack nor the
+        // trailing ghost, drag icon or HUD. Only casts can request a cursor.
+        let limit = if share.is_some() {
             self.cast_limit()
         } else {
             scene.samples.len()
@@ -504,11 +521,11 @@ impl Receipt {
                     draws.push(shell.draw(i, pass.cursor, false));
                 }
             }
-            if index < limit {
+            if index < limit && !share.is_some_and(|s| s.omits(&scene.samples[index])) {
                 draws.push(scene.draw(index, pass.cursor, denied.is_some_and(|mask| mask[index])));
             }
         }
-        if let Some(true) = cast {
+        if share.is_some_and(Share::cursor) {
             for index in self.cursor..scene.samples.len() {
                 if !denied.unwrap()[index] {
                     draws.push(scene.draw(index, pass.cursor, false));
@@ -532,7 +549,7 @@ impl Receipt {
                 draws.push(upload.draw());
             }
         }
-        if cast != Some(false) {
+        if share.is_none_or(Share::cursor) {
             scene.crosshair(&mut draws, pass.cursor);
         }
         // Keep the original cursor in captures; place only the display's
@@ -568,36 +585,29 @@ impl Receipt {
             cursor: None,
             readback: false,
         };
-        let windows = if cast.is_some() {
-            &self.windows[..self.windows.partition_point(|window| window.first < limit)]
-        } else {
-            &self.windows[..]
-        };
         let mut shifted;
-        let windows =
-            if offset != 0 || cast.is_some() && windows.iter().any(|w| w.animation.is_some()) {
-                shifted = windows.to_vec();
-                for window in &mut shifted {
-                    window.first += offset;
-                    if cast.is_some() {
-                        window.animation = None;
-                    }
-                }
-                &shifted[..]
-            } else {
-                windows
-            };
+        if offset != 0 {
+            shifted = windows.to_vec();
+            for window in &mut shifted {
+                window.first += offset;
+            }
+            windows = &shifted;
+        }
         let scene = WindowScene {
             magnification,
             calibration: pass.calibration,
             panel: self
                 .clock
-                .filter(|_| cast.is_none())
+                .filter(|_| share.is_none())
                 .map(|time| panel(size, time)),
             windows,
             damage,
         };
-        renderer.windows(plan, pass.destination, 0, scene)
+        if matches!(share, Some(Share::Mirror(_))) {
+            renderer.mirror(plan, pass.destination, 0, scene)
+        } else {
+            renderer.windows(plan, pass.destination, 0, scene)
+        }
     }
 }
 

@@ -163,11 +163,14 @@ impl State {
     }
 
     pub(in crate::session) fn private_window(&self, window: &Window) -> bool {
+        self.private_for(window, &self.graphics.private_apps)
+    }
+
+    pub(in crate::session) fn private_for(&self, window: &Window, apps: &[String]) -> bool {
         let root = window.toplevel().unwrap().wl_surface();
         if protected(root) {
             return true;
         }
-        let apps = &self.graphics.private_apps;
         if apps.is_empty() {
             return false;
         }

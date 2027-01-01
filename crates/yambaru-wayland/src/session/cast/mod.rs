@@ -1,5 +1,6 @@
-//! One filtered display render at a time. A portal grant can write only to
-//! its own buffer. Local stills go to the encoder or the private picker.
+//! One export at a time. A portal grant can write only to its own buffer.
+//! Local stills go to the encoder or the private picker. Display mirrors
+//! have independent targets and never participate in an export grant.
 
 mod display;
 mod feed;
@@ -56,6 +57,7 @@ pub(super) struct Cast {
     picker: Option<Box<picker::Picker>>,
     shot: Option<Box<Shot>>,
     paint: Option<paint::Job>,
+    mirrors: Vec<paint::Mirrors>,
     sampled: Sampled,
     next: Option<Instant>,
 }

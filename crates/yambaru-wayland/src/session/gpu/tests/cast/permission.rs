@@ -55,7 +55,7 @@ async fn resolve(session: &mut Session, mut portal: Portal) -> (Portal, [u8; 4])
 
     let ticket = session.state.next_cast().unwrap();
     let gpu = session.gpu.as_mut().unwrap();
-    let mut job = gpu.job(ticket.head()).unwrap();
+    let mut job = gpu.job(ticket.head(), None).unwrap();
     let (target, deadline) = job.queue.due(Instant::now()).unwrap();
     let (frame, evidence) = gpu.heads[0]
         .capture_cast(&mut session.state, target, deadline, &gpu.cursor, &ticket)

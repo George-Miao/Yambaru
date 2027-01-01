@@ -6,7 +6,7 @@ use yambaru_render::effects::WindowProgram;
 use yambaru_render::{Format, Window};
 
 use super::{
-    Opacity, Pixels, Region32, Scene, cast, crosshair, occluded, panel, union_rect, workspace,
+    Opacity, Pixels, Region32, Scene, Share, crosshair, occluded, panel, union_rect, workspace,
 };
 use crate::session::projected::{body_exposed, solid_parts};
 
@@ -15,21 +15,12 @@ pub(super) enum Stack<'a> {
         glass: bool,
         hook: Option<&'a WindowProgram>,
     },
-    // Monitor and shortcut passes remove hooks, glass and shell overlays.
-    // A denied cursor is omitted, not a mask over the window behind it.
+    // Shared passes remove hooks, glass and shell overlays. A denied
+    // cursor is omitted, not a mask over the window behind it.
     Shared {
         limit: usize,
-        ticket: &'a cast::Ticket,
+        share: Share<'a>,
     },
-}
-
-impl Stack<'_> {
-    fn mask(&self, mut window: Window, size: [u32; 2]) -> Option<[i32; 4]> {
-        if matches!(self, Self::Shared { .. }) {
-            window.animation = None;
-        }
-        window.redaction_rect(size)
-    }
 }
 
 impl Scene {
@@ -43,7 +34,13 @@ impl Scene {
         let size = [self.clip.size.w as u32, self.clip.size.h as u32];
         let (glass, hook, cursor, mut covered) = match stack {
             Stack::File { glass, hook } => (glass, hook, true, Region32::default()),
-            Stack::Shared { ticket, .. } => (false, None, ticket.cursor(), ticket.covered()),
+            Stack::Shared { share, .. } => {
+                let covered = match share {
+                    Share::Cast(ticket) => ticket.covered(),
+                    Share::Mirror(_) => Region32::default(),
+                };
+                (false, None, share.cursor(), covered)
+            }
         };
         if cursor && let Some(hot) = self.image.cross {
             for rect in crosshair(hot) {
@@ -59,12 +56,14 @@ impl Scene {
             }
             let group = windows.last().filter(|w| i < w.first + w.count);
             let blocked = denied(i);
-            if blocked && matches!(stack, Stack::Shared { limit, .. } if i >= limit) {
+            if let Stack::Shared { limit, share } = stack
+                && (blocked && i >= limit || share.omits(&self.samples[i]))
+            {
                 continue;
             }
             let mut rect = self.image.surfaces[i].1.intersection(self.clip).unwrap();
             if let Some(window) = group {
-                if blocked && let Some([l, t, r, b]) = stack.mask(*window, size) {
+                if blocked && let Some([l, t, r, b]) = window.redaction_rect(size) {
                     if i == window.first {
                         covered = covered.union_rect(l, t, r.abs_diff(l), b.abs_diff(t));
                     }

@@ -842,8 +842,9 @@ Only `--desktop` accepts `scale`. It defaults to 1 and ranges from 1 to 3
 in steps of 1/120. You can reload [signal mode and reference white](#output-color-and-protected-windows),
 [color temperature](#display-temperature), [ICC profiles](#display-icc-profiles),
 [variable refresh](#variable-refresh)
-and [direct scanout](#direct-scanout). Changing scale, rotation or timing
-rejects the entire update. Restart the session for those changes.
+and [direct scanout](#direct-scanout). Changing scale, rotation, timing or
+[mirror source](#presentation-mirrors) rejects the entire update. Restart
+the session for those changes.
 
 Each file needs `version = 1`. Include paths are absolute or relative to
 the file that lists them, without shell or wildcard expansion. Tables merge
@@ -907,6 +908,48 @@ reloading only the profile does not interrupt a share. `yam snapshot`
 reports `native.outputs[].icc_configured`, not the file path or a panel
 measurement. Check the presented signal separately.
 
+### Presentation mirrors
+
+For a projector or second monitor, add a `mirror_of` entry to the
+`--native --desktop` profile before login. Use exact connector names from
+`yam snapshot`. For example, keep the laptop interactive and present its
+public workspace on HDMI:
+
+```toml
+version = 1
+
+[outputs."HDMI-A-1"]
+mirror_of = "eDP-1"
+mirror_private_apps = ["org.example.Chat"]
+```
+
+The projector has no workspace or input of its own. It is not a screenshot
+or sharing target. The view excludes the pointer, wallpaper and bar,
+notifications, popups, transient windows, desktop zoom and lock UI.
+A window shared across displays is visible only on a mirror of its owner,
+not on a mirror of a preview. Local focus and urgency rings stay off the
+projector. It goes black in overview, on lock or when the source name is
+missing or ambiguous. It follows the same connector after replug.
+
+[Protected apps](#output-color-and-protected-windows) stay hidden everywhere
+outside the local desktop. `mirror_private_apps` adds exact, case-sensitive
+app IDs for this projector only. These IDs are client-supplied, not proof of
+identity. [Reload](#reload-desktop-settings) to change the extra list without
+changing a screenshot or portal share. Changing `mirror_of` requires a new
+session, even when the projector is unplugged.
+
+The source may use fractional scale. Each mirror fits the full view with
+black bars as needed and uses its own rotation, timing, signal, temperature
+and [ICC profile](#display-icc-profiles). Keep the mirror at scale 1,
+leave `direct_scanout` off and use `vrr = "off"` or `"always"`. Multiple
+mirrors may name one source, but not another mirror. The source uses
+composition while mirrored.
+
+In `yam snapshot`, the mirror's `presented_frame` identifies its own
+confirmed flip, including black. `mirrored_frame` identifies the source `generation`
+and `frame` actually copied. A slower mirror can skip source frames. No
+source sample is reported for a blank, locked or disconnected view.
+
 ### Variable refresh
 
 Adaptive refresh (VRR) is off by default. Set it per monitor and
@@ -955,7 +998,7 @@ This requires a Vulkan desktop, an unrotated SDR output at scale 1,
 unobscured fullscreen surface. The surface must use an opaque, linear XRGB8888
 DMA-BUF in sRGB, starting at offset zero, with exactly the output's pixel
 dimensions. A fullscreen request alone is not enough. The pointer must be
-off the output or hidden. Overlays, protected content, captures, effects,
+off the output or hidden. Overlays, protected content, mirrors, captures, effects,
 [desktop magnification](#desktop-magnification), HDR and other color
 adjustments require composition.
 
@@ -2694,6 +2737,9 @@ and checks its replacement and the surviving head. The client compares
 presentation times and sequences against DRM flip completions. The color samples
 are from images submitted to KMS, not read back from a panel. This test does
 not claim hardware timestamps, physical refresh timing or HDR support.
+The [mirror](#presentation-mirrors) scenarios use both Pixman and Lavapipe.
+They compare the two virtual CRTCs' checksums after verified flips, including
+changes to color, privacy, pointer position, source connection and lock.
 
 ## Color qualification
 

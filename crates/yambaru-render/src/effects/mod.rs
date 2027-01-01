@@ -14,7 +14,7 @@ use naga::front::wgsl;
 use naga::valid::{Capabilities, ValidationFlags, Validator};
 use naga::{Expression, Statement, TypeInner};
 pub use privacy::Privacy;
-pub(crate) use privacy::{redactions, redactions_with};
+pub(crate) use privacy::redactions;
 pub use window::{Animation, Event, WindowProgram};
 
 /// One animation snapshot. Reuse it for every destination in a frame.

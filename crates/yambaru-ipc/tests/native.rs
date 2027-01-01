@@ -11,9 +11,9 @@ use futures_util::future::join;
 use yambaru_ipc::native::{
     Acceleration, Backend, DirectReason, DirectScanout, Encoding, Format, Gesture, GestureKind,
     GestureRoute, GestureState, GrabOwner, Keyboard, LayoutMemory, Lock, MAX_MICE, MAX_OUTPUTS,
-    MAX_PADS, Mouse, Output, Pad, PlacementEffect, PlacementOutput, PlacementWorkspace, Report,
-    ResolutionSource, Seat, Setting, Signal, SignalFailure, SignalPolicy, Switches, TimingFallback,
-    Vrr, VrrPolicy, VrrReason, Workspace, WorkspaceMode,
+    MAX_PADS, MirroredFrame, Mouse, Output, Pad, PlacementEffect, PlacementOutput,
+    PlacementWorkspace, Report, ResolutionSource, Seat, Setting, Signal, SignalFailure,
+    SignalPolicy, Switches, TimingFallback, Vrr, VrrPolicy, VrrReason, Workspace, WorkspaceMode,
 };
 use yambaru_ipc::{Client, Command, Failure, Outcome, Reply, Request, Server};
 
@@ -86,6 +86,7 @@ fn output(generation: u64) -> Output {
         driver: "vkms".into(),
         drm_primary: None,
         connector: "Virtual-1".into(),
+        mirror_of: None,
         width: 1280,
         height: 720,
         refresh_mhz: 60_000,
@@ -98,10 +99,25 @@ fn output(generation: u64) -> Output {
         direct_scanout: None,
         signal: SDR,
         presented_frame: None,
+        mirrored_frame: None,
         fps: None,
         last_frame_us: None,
         backend: None,
         workspace: None,
+    }
+}
+
+fn mirror() -> Output {
+    Output {
+        connector: "Virtual-2".into(),
+        mirror_of: Some("Virtual-1".into()),
+        signal: PRESENTED_SDR,
+        presented_frame: Some(12),
+        mirrored_frame: Some(MirroredFrame {
+            generation: 1,
+            frame: 7,
+        }),
+        ..output(2)
     }
 }
 
@@ -145,6 +161,8 @@ fn explicit_queries_sample_local_state_without_publishing_motion_revisions() {
             let mut legacy = serde_json::to_value(&before.native).unwrap();
             for key in [
                 "drm_primary",
+                "mirror_of",
+                "mirrored_frame",
                 "timing_fallback",
                 "temperature_kelvin",
                 "icc_configured",
@@ -159,6 +177,8 @@ fn explicit_queries_sample_local_state_without_publishing_motion_revisions() {
             legacy["outputs"][0].as_object_mut().unwrap().remove("rotation");
             let original: Report = serde_json::from_value(legacy.clone()).unwrap();
             assert_eq!(original.outputs[0].drm_primary, None);
+            assert_eq!(original.outputs[0].mirror_of, None);
+            assert_eq!(original.outputs[0].mirrored_frame, None);
             assert_eq!(original.outputs[0].rotation, 0);
             assert_eq!(original.outputs[0].temperature_kelvin, None);
             assert_eq!(original.outputs[0].icc_configured,None);
@@ -197,6 +217,7 @@ fn explicit_queries_sample_local_state_without_publishing_motion_revisions() {
                     reason: Some(DirectReason::Software),
                 });
                 current.outputs[0].signal = PRESENTED_SDR;
+                current.outputs.push(mirror());
                 current.keyboard = Some(Keyboard {
                     group: 1,
                     layout: "German".into(),
@@ -248,6 +269,20 @@ fn explicit_queries_sample_local_state_without_publishing_motion_revisions() {
             assert_eq!(before.result, during.result);
             let legacy = serde_json::to_value(&during.native).unwrap();
             assert_eq!(legacy["outputs"][0]["drm_primary"], serde_json::json!([226, 3]));
+            // The source advanced to frame 8 before the sink caught up.
+            let sink = &legacy["outputs"][1];
+            assert_eq!(sink["mirror_of"], "Virtual-1");
+            assert_eq!(sink["presented_frame"], 12);
+            assert_eq!(sink["mirrored_frame"], serde_json::json!({"generation": 1, "frame": 7}));
+            for malformed in [
+                serde_json::json!({"frame": 7}),
+                serde_json::json!({"generation": 1}),
+                serde_json::json!({"generation": 1, "frame": -1}),
+            ] {
+                let mut invalid = sink.clone();
+                invalid["mirrored_frame"] = malformed;
+                assert!(serde_json::from_value::<Output>(invalid).is_err());
+            }
             assert_eq!(legacy["outputs"][0]["vrr"]["inactive_reason"], "no-fullscreen");
             assert_eq!(
                 legacy["outputs"][0]["direct_scanout"],
@@ -291,7 +326,9 @@ fn explicit_queries_sample_local_state_without_publishing_motion_revisions() {
                 });
                 report.seat.keys_down = 2;
                 for requested in [true, false] {
+                    let generation = report.outputs.len() as u64 + 1;
                     report.outputs.push(Output {
+                        connector: format!("Virtual-{generation}"),
                         backend: Some(Backend::Vulkan),
                         signal: PRESENTED_SDR,
                         presented_frame: Some(9),
@@ -300,7 +337,7 @@ fn explicit_queries_sample_local_state_without_publishing_motion_revisions() {
                             active: true,
                             reason: Some(DirectReason::Private),
                         }),
-                        ..output(report.outputs.len() as u64 + 1)
+                        ..output(generation)
                     });
                 }
                 report.redact(lock);
@@ -317,14 +354,17 @@ fn explicit_queries_sample_local_state_without_publishing_motion_revisions() {
                 assert!(json["outputs"][0].get("last_frame_us").is_none());
                 assert_eq!(json["outputs"][0]["backend"], "pixman");
                 assert!(json["outputs"][0].get("workspace").is_none());
-                for index in [0, 1] {
+                assert_eq!(json["outputs"][1]["mirror_of"], "Virtual-1");
+                assert!(json["outputs"][1]["presented_frame"].is_null());
+                assert!(json["outputs"][1].get("mirrored_frame").is_none());
+                for index in [0, 2] {
                     assert_eq!(
                         json["outputs"][index]["direct_scanout"],
                         serde_json::json!({"requested": true, "active": false, "reason": "locked"})
                     );
                 }
                 assert_eq!(
-                    json["outputs"][2]["direct_scanout"],
+                    json["outputs"][3]["direct_scanout"],
                     serde_json::json!({"requested": false, "active": false, "reason": "disabled"})
                 );
                 assert_eq!(reply.result, pending.result);
@@ -506,6 +546,72 @@ fn invalid_input_reports_are_rejected_without_truncating_the_next_sample() {
             state.borrow_mut().active = true;
             let full = query(&path, Command::Snapshot, 0).await;
             assert_eq!(full.native.as_deref(), Some(&*state.borrow()));
+
+            // A disconnected or ambiguous controller can only drive a blank
+            // sink. A newly attached generation cannot inherit its receipt.
+            state.borrow_mut().outputs = vec![mirror()];
+            rejected().await;
+            state.borrow_mut().outputs[0].mirrored_frame = None;
+            let blank = query(&path, Command::Snapshot, 0).await;
+            assert_eq!(blank.native.as_deref(), Some(&*state.borrow()));
+            for name in [String::new(), "Virtual-2".into(), "é".repeat(128)] {
+                state.borrow_mut().outputs[0].mirror_of = Some(name);
+                rejected().await;
+            }
+            let source = |generation, presented_frame| Output {
+                signal: PRESENTED_SDR,
+                presented_frame,
+                ..output(generation)
+            };
+            state.borrow_mut().outputs = vec![mirror(), source(1, Some(7)), source(3, Some(8))];
+            rejected().await;
+            state.borrow_mut().outputs.pop();
+            for invalid in [source(3, Some(8)), source(1, None), source(1, Some(6))] {
+                state.borrow_mut().outputs[1] = invalid;
+                rejected().await;
+            }
+            state.borrow_mut().outputs[1] = source(1, Some(7));
+            for invalid in [
+                Output {
+                    mirror_of: None,
+                    ..mirror()
+                },
+                Output {
+                    presented_frame: None,
+                    ..mirror()
+                },
+                Output {
+                    workspace: Some(Workspace {
+                        slot: 1,
+                        generation: 1,
+                        switches: 0,
+                        mode: WorkspaceMode::Idle,
+                        offset: 0,
+                        overview_number: None,
+                    }),
+                    ..mirror()
+                },
+                Output {
+                    direct_scanout: Some(DirectScanout {
+                        requested: true,
+                        active: true,
+                        reason: None,
+                    }),
+                    ..mirror()
+                },
+            ] {
+                state.borrow_mut().outputs[0] = invalid;
+                rejected().await;
+            }
+            state.borrow_mut().outputs[0] = mirror();
+            state.borrow_mut().lock = Some(Lock::Covering);
+            rejected().await;
+            state.borrow_mut().lock = None;
+            state.borrow_mut().active = false;
+            rejected().await;
+            state.borrow_mut().active = true;
+            let synced = query(&path, Command::Snapshot, 0).await;
+            assert_eq!(synced.native.as_deref(), Some(&*state.borrow()));
             stop.send(()).unwrap();
         };
         let (result, ()) = timeout(Duration::from_secs(3), join(run, check))
@@ -540,7 +646,14 @@ fn full_native_report_with_direct_scanout_and_escaped_names_fits_one_frame() {
                     generation: u64::MAX - i as u64,
                     driver: name.clone(),
                     drm_primary: Some((u32::MAX, u32::MAX)),
-                    connector: name.clone(),
+                    // Keep one unambiguous source and use equally expensive
+                    // escaped bytes for the other connectors.
+                    connector: if i == 0 {
+                        name.clone()
+                    } else {
+                        "\x01".repeat(255)
+                    },
+                    mirror_of: (i != 0).then(|| name.clone()),
                     width: i32::MAX,
                     height: i32::MAX,
                     refresh_mhz: u32::MAX,
@@ -570,10 +683,14 @@ fn full_native_report_with_direct_scanout_and_escaped_names_fits_one_frame() {
                         ..PRESENTED_SDR
                     },
                     presented_frame: Some(u64::MAX),
+                    mirrored_frame: (i != 0).then_some(MirroredFrame {
+                        generation: u64::MAX,
+                        frame: u64::MAX,
+                    }),
                     fps: Some(u32::MAX),
                     last_frame_us: Some(u32::MAX),
                     backend: Some(Backend::Vulkan),
-                    workspace: Some(Workspace {
+                    workspace: (i == 0).then_some(Workspace {
                         slot: u32::MAX,
                         generation: u32::MAX,
                         switches: u64::MAX,

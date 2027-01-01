@@ -587,6 +587,9 @@ impl State {
     }
 
     pub(super) fn discard_scene(&mut self, id: usize) {
+        // Unlike a declined submission, an invalidated flip may already
+        // have replaced the physical image. Neither copy is authoritative.
+        self.clear_mirror_paint(Some(id));
         self.reject_cast(id);
         if self.head(id).queued.workspace.is_some() {
             self.discard_workspace(id);

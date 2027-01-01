@@ -1,6 +1,8 @@
 //! Drive protocol dispatch separately from presentation to exercise races
 //! without sleeps. The renderer tests share this private socketpair client.
 
+mod mirror;
+
 use std::fs::File;
 use std::io::ErrorKind;
 use std::os::fd::AsFd;

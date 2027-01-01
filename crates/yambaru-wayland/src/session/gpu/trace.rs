@@ -147,6 +147,7 @@ impl Session {
                     && gpu.retiring.is_empty()
                     && matches!(gpu.capture, Capture::Idle)
                     && gpu.feed.is_none()
+                    && gpu.mirrors.is_empty()
                     && gpu.outputs_idle()
             })
     }

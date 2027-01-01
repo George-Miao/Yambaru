@@ -10,7 +10,7 @@ use yambaru_render::effects::{Animation, Event, WindowProgram};
 use yambaru_render::{Damage, Window, WindowScene};
 
 use super::{
-    Draw, Error, Output, Panel, Plan, Privacy, Texture, close, plan, renderer, solid, wait,
+    Draw, Error, Output, Panel, Plan, Privacy, Texture, Zoom, close, plan, renderer, solid, wait,
 };
 
 fn fill(texture: &Texture, size: [u32; 2]) -> Draw<'_> {
@@ -157,6 +157,13 @@ fn windows_redact_closing_ancestor_before_backdrop_and_cursor() {
     close(p[2], [2.03, 0.5 / 12., 2., 1.]);
     close(p[6 * 20 + 3], [0., 0., 0., 1.]);
     close(p[6 * 20 + 2], [2.03, 2.03, 2.03, 1.]);
+
+    let mirror = r.mirror(plan, Output::SDR, 0, scene).unwrap();
+    wait(&mirror);
+    let public = mirror.pixels().unwrap().unwrap();
+    // Same permitted backdrop and ancestry, but no cursor on the mirror.
+    assert_eq!(&public[..159], &p[..159]);
+    close(public[159], [2.03, 2.03, 2.03, 1.]);
 }
 
 #[test]
@@ -389,6 +396,114 @@ fn windows_admit_only_sources_inside_the_viewport_and_repaint() {
         assert_eq!(image.xrgb8888().unwrap(), first.xrgb8888().unwrap());
         assert!(image.commits().is_empty());
     }
+}
+
+#[test]
+#[ignore = "requires isolated Lavapipe"]
+fn mirror_denies_group_descendants_before_layout_and_device_admission() {
+    let mut r = renderer();
+    let other = renderer();
+    let foreign = solid(&other, [255; 4]);
+    let white = solid(&r, [255; 4]);
+    let size = [7, 1];
+    let hidden = |x, parent| Draw {
+        privacy: Privacy {
+            private: false,
+            parent,
+        },
+        ..Draw::new(&foreign, [x, 0])
+    };
+    // Only the second group's last member is private. Its sibling owns
+    // the first group, whose other member owns a separate placement.
+    let draws = [
+        fill(&white, size),
+        hidden(0, Some(3)),
+        hidden(1, None),
+        hidden(2, None),
+        Draw {
+            privacy: Privacy {
+                private: true,
+                parent: None,
+            },
+            ..hidden(3, None)
+        },
+        Draw {
+            source: [f32::NAN; 4],
+            ..hidden(4, Some(2))
+        },
+        hidden(5, Some(usize::MAX)),
+    ];
+    let group = |first, x| Window {
+        opacity: 0.5,
+        ..Window::plain(first, 2, [x, 0., x + 2., 1.])
+    };
+    let windows = [group(1, 0.), group(3, 2.)];
+    let scene = WindowScene {
+        windows: &windows,
+        ..Default::default()
+    };
+    let request = Plan {
+        cursor: Some(Draw::new(&foreign, [6, 0])),
+        ..plan(size, &draws)
+    };
+    let mirror = r.mirror(request, Output::SDR, 0, scene).unwrap();
+    wait(&mirror);
+    let pixels = mirror.pixels().unwrap().unwrap();
+    for &pixel in &pixels[..6] {
+        close(pixel, [0., 0., 0., 1.]);
+    }
+    close(pixels[6], [2.03, 2.03, 2.03, 1.]);
+}
+
+#[test]
+#[ignore = "requires isolated Lavapipe"]
+fn mirror_never_retains_display_pixels_or_accepts_a_display_view() {
+    let mut r = renderer();
+    let white = solid(&r, [255; 4]);
+    let size = [4, 4];
+    let mut private = fill(&white, size);
+    private.privacy.private = true;
+    let request = Plan {
+        readback: false,
+        ..plan(size, std::slice::from_ref(&private))
+    };
+    let scene = WindowScene::default();
+    let source = r.windows(request, Output::SDR, 0, scene).unwrap();
+    wait(&source);
+    let history = source.history().unwrap();
+    let retained = WindowScene {
+        damage: Some(Damage {
+            previous: &history,
+            rect: [0; 4],
+        }),
+        ..scene
+    };
+    let zoomed = WindowScene {
+        magnification: Zoom::default().increased().view(size, [1., 1.]).unwrap(),
+        ..scene
+    };
+    for (target, invalid) in [
+        (Output::CAPTURE, scene),
+        (Output::SDR, retained),
+        (Output::SDR, zoomed),
+    ] {
+        assert!(matches!(
+            r.mirror(request, target, 0, invalid),
+            Err(Error::InvalidLayout)
+        ));
+    }
+    let mirror = r.mirror(request, Output::SDR, 0, scene).unwrap();
+    wait(&mirror);
+    assert!(mirror.history().is_none());
+    assert_eq!(
+        mirror.xrgb8888().unwrap().unwrap(),
+        [[0, 0, 0, 255]; 16].as_flattened()
+    );
+    let restored = r.windows(request, Output::SDR, 0, retained).unwrap();
+    wait(&restored);
+    assert_eq!(restored.repaint(), [0; 4]);
+    assert_eq!(restored.xrgb8888().unwrap(), source.xrgb8888().unwrap());
+    assert_ne!(restored.xrgb8888().unwrap(), mirror.xrgb8888().unwrap());
 }
 
 #[test]

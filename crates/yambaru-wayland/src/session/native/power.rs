@@ -63,6 +63,9 @@ impl Native {
         self.display
             .disable_deadline()
             .or_else(|| self.standby.as_ref()?.deadline())
+            .into_iter()
+            .chain(self.mirror_deadline())
+            .min()
     }
 }
 

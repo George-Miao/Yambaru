@@ -504,6 +504,8 @@ struct Output {
     scale: Option<f64>,
     rotation: Option<u16>,
     timing: Option<OutputTiming>,
+    mirror_of: Option<String>,
+    mirror_private_apps: Option<Vec<String>>,
 }
 
 #[derive(Deserialize)]
@@ -531,6 +533,13 @@ impl Output {
         profiles: &mut icc::Profiles,
         stage: &mut &'static str,
     ) -> io::Result<OutputConfig> {
+        if self.mirror_of.is_some() && !desktop {
+            return Err(invalid("mirror_of requires --desktop"));
+        }
+        // Even an explicit empty list is a mirror-only setting in TOML.
+        if self.mirror_private_apps.is_some() && self.mirror_of.is_none() {
+            return Err(invalid("mirror_private_apps requires mirror_of"));
+        }
         let timing = match self.timing {
             None => None,
             Some(_) if !desktop => return Err(invalid("output timing requires --desktop")),
@@ -601,6 +610,8 @@ impl Output {
             temperature,
             calibration,
             scale,
+            mirror_of: self.mirror_of,
+            mirror_private_apps: self.mirror_private_apps.unwrap_or_default(),
         })
     }
 }
@@ -1250,12 +1261,11 @@ fn resolve(
     };
     // Only desktop reloads compare effective sets. Other targets require
     // the original startup list, including its order and duplicates.
-    if desktop {
-        graphics.normalize_desktop_privacy().map_err(invalid)?;
-    } else if graphics
-        .private_apps
-        .iter()
-        .any(|id| id.trim().is_empty() || id.trim() != id)
+    if !desktop
+        && graphics
+            .private_apps
+            .iter()
+            .any(|id| id.trim().is_empty() || id.trim() != id)
     {
         return Err(invalid("expected exact protected app IDs"));
     }
@@ -1267,11 +1277,15 @@ fn resolve(
         return Err(invalid("scene.window.hook is not supported with --desktop"));
     }
     for (connector, output) in file.outputs {
-        *stage = "check output names, mode, vrr, direct_scanout, scale, white_nits and \
-                  temperature_kelvin";
+        *stage = "check output names, mode, vrr, direct_scanout, scale, white_nits, \
+                  temperature_kelvin, mirror_of and mirror_private_apps";
         exact_connector(&connector)?;
         let settings = output.resolve(desktop, profiles, stage)?;
         graphics.outputs.insert(connector, settings);
+    }
+    if desktop {
+        *stage = "check private app IDs, mirror_of and mirror_private_apps";
+        graphics.normalize_desktop_privacy().map_err(invalid)?;
     }
     // Omitting [keyboard] restores defaults; omitting [scene.window]
     // clears the window profile.
@@ -1342,6 +1356,7 @@ mod tests {
     mod ipc_pick;
     mod ipc_reload;
     mod lock;
+    mod mirrors;
     mod modes;
     mod placement;
     mod privacy;

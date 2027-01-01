@@ -1,35 +1,75 @@
-use crate::Draw;
+use crate::{Plan, Window};
 
-/// Capture policy for a placement, independent of its texture and opacity.
+/// Public visibility for a placement, independent of its texture and opacity.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Privacy {
     /// Includes inherited restrictions from ancestors omitted from the plan.
     pub private: bool,
 
     /// Index in `Plan::draws`, in either stacking direction. A missing or
-    /// cyclic reference denies capture of the entire dependent branch.
+    /// cyclic reference protects the entire dependent branch.
     pub parent: Option<usize>,
 }
 
-/// Resolve one immutable capture snapshot before acquiring or sampling draws.
-/// A set bit requires an opaque placeholder, including for the trailing cursor.
-pub(crate) fn redactions(draws: &[Draw<'_>], cursor: Option<Draw<'_>>) -> Vec<bool> {
-    redactions_with(draws, cursor, &[])
-}
-
-/// An outgoing snapshot can be denied independently of its original draw.
-/// Apply that restriction at the ancestor, not just to its final mask bit.
-pub(crate) fn redactions_with(
-    draws: &[Draw<'_>],
-    cursor: Option<Draw<'_>>,
-    force: &[bool],
-) -> Vec<bool> {
-    resolve(
-        draws.len(),
-        |i| draws[i].privacy,
-        cursor.map(|d| d.privacy),
+/// Resolve the policy before acquiring or sampling draws. Closing snapshots
+/// are restricted at the ancestor, not just in the final mask.
+pub(crate) fn redactions(plan: Plan<'_>, windows: &[Window], force: &[bool]) -> Vec<bool> {
+    let mut denied = resolve(
+        plan.draws.len(),
+        |i| plan.draws[i].privacy,
+        plan.cursor.map(|d| d.privacy),
         force,
-    )
+    );
+    let mut expanded = false;
+    for &w in windows {
+        if w.count > 1 && !w.direct() {
+            let members = &mut denied[w.first..w.first + w.count];
+            if members.contains(&true) && members.contains(&false) {
+                members.fill(true);
+                expanded = true;
+            }
+        }
+    }
+    if !expanded {
+        return denied;
+    }
+
+    // A formerly public sibling can itself own another subtree. Follow
+    // those edges too, even across isolated groups in reverse stacking
+    // order. Only permitted draws have a guaranteed in-range parent.
+    let links = plan
+        .draws
+        .iter()
+        .chain(plan.cursor.as_ref())
+        .enumerate()
+        .filter(|&(i, _)| !denied[i])
+        .filter_map(|(i, draw)| Some((i, draw.privacy.parent?)));
+    let mut pending: Vec<_> = links
+        .clone()
+        .filter_map(|(i, parent)| denied[parent].then_some(i))
+        .collect();
+    if pending.is_empty() {
+        return denied;
+    }
+    let mut children = vec![Vec::new(); denied.len()];
+    for (i, parent) in links {
+        if !denied[parent] {
+            children[parent].push(i);
+        }
+    }
+    while let Some(i) = pending.pop() {
+        if denied[i] {
+            continue;
+        }
+        let index = windows.partition_point(|w| w.first + w.count <= i);
+        let group = windows.get(index).filter(|w| w.first <= i && !w.direct());
+        let members = group.map_or(i..i + 1, |w| w.first..w.first + w.count);
+        for member in members {
+            denied[member] = true;
+            pending.extend_from_slice(&children[member]);
+        }
+    }
+    denied
 }
 
 fn resolve(

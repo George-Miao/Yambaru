@@ -234,6 +234,70 @@ fn capture_and_hdr_ignore_the_sdr_profile_byte_for_byte() {
 
 #[test]
 #[ignore = "requires isolated validated Lavapipe"]
+fn mirror_redacts_before_its_own_sdr_profile_or_hdr_resolve() {
+    let mut gpu = renderer();
+    let textures = patches(&gpu);
+    let [editor, video] = strips(&textures);
+    let white = upload(&gpu, Format::Xrgb8888, [1, 1], &[[255; 4]]);
+    let mut private = Draw::new(&white, [4, 0]);
+    private.size = [4, SIZE[1]];
+    private.privacy.private = true;
+    let draws = [editor, video, private];
+    let request = plan(SIZE, &draws);
+    let expected = |public| {
+        move |x, y| {
+            if (4..8).contains(&x) {
+                Light {
+                    nits: [if public { 0. } else { WHITE }; 3],
+                    transmittance: 0.,
+                }
+            } else {
+                light(x, y)
+            }
+        }
+    };
+    let source = gpu
+        .windows(request, Target::SDR, SEED, WindowScene::default())
+        .unwrap();
+    let profile = prepare(&gpu, &matrix_profile(mixed(), GAMMA));
+    let scene = WindowScene {
+        calibration: Some(&profile),
+        ..Default::default()
+    };
+    let warm = Target::SDR.with_temperature(Temperature::new(3500).unwrap());
+    let hdr = Destination::Hdr;
+    let calibrated = gpu.mirror(request, warm, SEED, scene).unwrap();
+    let pq = gpu.mirror(request, target(hdr), SEED, scene).unwrap();
+    let cool = Target::hdr10(100, 2000)
+        .unwrap()
+        .with_temperature(Temperature::new(10_000).unwrap());
+    let dimmer = gpu.mirror(request, cool, SEED, scene).unwrap();
+    let capture = ready(gpu.windows(request, Target::CAPTURE, SEED, scene).unwrap());
+    check(&ready(source), DISPLAY, SIZE, 1, expected(false));
+    check(&capture, Destination::Capture, SIZE, 1, expected(true));
+    check(&ready(pq), hdr, SIZE, 1, expected(true));
+    let calibrated = ready(calibrated);
+    assert_eq!(calibrated.pixels().unwrap(), capture.pixels().unwrap());
+    check_display(&calibrated, &capture, warm, mixed(), GAMMA);
+
+    // Changing SDR reference white on the PQ mirror affects the editor
+    // but not the tagged video. The destination gain applies to both.
+    let dimmer = ready(dimmer);
+    let packed = bytes(&dimmer, hdr);
+    for (index, nits) in [(31, 100.), (4 * 32 + 24, pq_nits(769. / 1023.)), (4, 0.)] {
+        let actual = unpack(&packed[index], hdr);
+        let ideal = cool.gains().map(|gain| pq_code(nits * f64::from(gain)));
+        for (got, want) in actual.into_iter().zip(ideal) {
+            assert!(
+                got.abs_diff(want.round() as u16) <= 1,
+                "{index}: {actual:?} vs {ideal:?}"
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires isolated validated Lavapipe"]
 fn replacing_and_removing_profiles_preserves_undamaged_history() {
     let mut gpu = renderer();
     let textures = patches(&gpu);

@@ -28,7 +28,7 @@ pub(in crate::session) use self::pixels::overlay;
 use self::pixels::{Light, Plane, Repaint, screen, solid};
 pub(in crate::session) use self::shade::Snapshot;
 use self::shade::View;
-use super::{Draft, Layer, Location, Pass, Pixels, Sample, pixel, prepare};
+use super::{Draft, Drafts, Layer, Location, Pass, Pixels, Sample, pixel, prepare};
 
 type Bitmap = Image<'static, 'static>;
 
@@ -46,7 +46,7 @@ pub(in crate::session) struct Scene<'a> {
     pub visuals: &'a [Visual],
     pub damage: &'a [PixelRect],
     pub backdrop: &'a mut [Option<Sample>],
-    pub cast: Option<&'a mut Draft>,
+    pub cast: Option<&'a mut Drafts>,
 }
 
 struct Cached {
@@ -237,14 +237,20 @@ impl Canvas {
             }
             break repaint;
         };
+        let mut monitors = scene
+            .cast
+            .into_iter()
+            .flat_map(Drafts::iter_mut)
+            .filter_map(|draft| Monitor::new(draft, full));
         let mut cache = Cache {
             previous: mem::take(&mut self.live),
             current: &mut self.live,
             remaining: 32 * 1024 * 1024,
-            monitor: scene.cast.and_then(|draft| Monitor::new(draft, full)),
+            first: monitors.next(),
+            others: monitors.collect(),
         };
         painter.render(layers, scene.visuals, &[], &mut repaint, Some(&mut cache))?;
-        if let Some(mut monitor) = cache.monitor {
+        for monitor in cache.monitors() {
             monitor.pixels.store(&mut monitor.draft.image);
         }
         self.base = base;
@@ -285,7 +291,16 @@ struct Cache<'a> {
     previous: BTreeMap<Target, Cached>,
     current: &'a mut BTreeMap<Target, Cached>,
     remaining: usize,
-    monitor: Option<Monitor<'a>>,
+
+    // Keep the ordinary single export or mirror inline.
+    first: Option<Monitor<'a>>,
+    others: Vec<Monitor<'a>>,
+}
+
+impl<'a> Cache<'a> {
+    fn monitors(&mut self) -> impl Iterator<Item = &mut Monitor<'a>> {
+        self.first.iter_mut().chain(&mut self.others)
+    }
 }
 
 // Only the current, unstyled and detached body can be shared between the
@@ -443,12 +458,10 @@ impl<'a> Painter<'a> {
                     .partition_point(|layer| layer.projection.is_some_and(|p| p.popup));
                 end = start;
                 let (popups, body) = group.split_at_mut(split);
-                if let Some(monitor) = cache
-                    .as_deref_mut()
-                    .and_then(|cache| cache.monitor.as_mut())
-                    && !monitor.draft.allowed.contains_key(&visual.target)
-                {
-                    monitor.mask(start + split, body);
+                for monitor in cache.as_deref_mut().into_iter().flat_map(Cache::monitors) {
+                    if !monitor.draft.allowed.contains_key(&visual.target) {
+                        monitor.mask(start + split, body);
+                    }
                 }
                 if visual.opacity == 0. || visual.style.opacity == 0 {
                     body.fill_with(|| None);
@@ -456,24 +469,25 @@ impl<'a> Painter<'a> {
                     for mut dst in repaint.planes() {
                         view.paint(&mut dst, visual, &copy, viewport);
                     }
-                    if let Some(monitor) = cache
-                        .as_deref_mut()
-                        .and_then(|cache| cache.monitor.as_mut())
-                        && monitor.draft.allowed.contains_key(&visual.target)
-                    {
-                        for mut dst in monitor.pixels.planes() {
-                            view.paint(&mut dst, visual, &copy, viewport);
+                    for monitor in cache.as_deref_mut().into_iter().flat_map(Cache::monitors) {
+                        if !monitor.draft.allowed.contains_key(&visual.target) {
+                            continue;
                         }
-                        monitor.occlude(behind, view, visual, viewport, body);
+                        let visual = Visual {
+                            style: monitor.draft.style(visual.style),
+                            snapshot: None,
+                            ..*visual
+                        };
+                        for mut dst in monitor.pixels.planes() {
+                            view.paint(&mut dst, &visual, &copy, viewport);
+                        }
+                        monitor.occlude(behind, view, &visual, viewport, body);
                     }
                 }
                 // Menus and dialogs follow the pose but do not inherit the
                 // silhouette. They must never enter the retained close image.
                 if !popups.is_empty() {
-                    if let Some(monitor) = cache
-                        .as_deref_mut()
-                        .and_then(|cache| cache.monitor.as_mut())
-                    {
+                    for monitor in cache.as_deref_mut().into_iter().flat_map(Cache::monitors) {
                         monitor.mask(start, popups);
                     }
                     for mut dst in repaint.planes() {
@@ -492,7 +506,7 @@ impl<'a> Painter<'a> {
             .upscale_filter(TextureFilter::Linear)
             .map_err(io::Error::other)?;
         result?;
-        if let Some(monitor) = cache.and_then(|cache| cache.monitor.as_mut()) {
+        for monitor in cache.into_iter().flat_map(Cache::monitors) {
             monitor.draft.record(
                 layers,
                 &samples,

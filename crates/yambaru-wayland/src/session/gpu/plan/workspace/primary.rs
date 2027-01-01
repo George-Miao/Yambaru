@@ -8,6 +8,7 @@ use yambaru_color::Color as SourceColor;
 use yambaru_render::lease::Commit;
 use yambaru_render::{Draw, Error, Format, Plan, Target, Transform, WindowScene};
 
+use super::super::SampleKind;
 use super::{Head, Receipt, Resolve, State, Workspace};
 use crate::DirectReason;
 use crate::session::scene::Queued;
@@ -177,7 +178,7 @@ impl Receipt {
             return Err(Layers);
         }
         let sample = &self.scene.samples[0];
-        if sample.transient {
+        if sample.kind != SampleKind::Live {
             return Err(Layers);
         }
         if !self.resolve.unadjusted() || sample.color != SourceColor::SRGB {

@@ -311,6 +311,8 @@ fn snapshot_exposes_the_current_native_sample_at_the_top_level() {
             rotation: 270,
             temperature_kelvin: Some(3200),
             icc_configured: Some(true),
+            mirror_of: None,
+            mirrored_frame: None,
             vrr: Some(Vrr {
                 requested: VrrPolicy::Always,
                 capable: true,

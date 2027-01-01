@@ -22,12 +22,14 @@ mod calibration;
 mod export;
 mod feed;
 mod membership;
+mod mirror;
 mod plan;
 mod primary;
 mod privacy;
 
 use export::Capture;
 pub use export::Export;
+pub(in crate::session) use mirror::Mirror;
 pub use privacy::ExportPermit;
 pub(super) use privacy::ExportWatch;
 #[cfg(all(test, feature = "test-input"))]
@@ -48,6 +50,7 @@ pub(super) struct Pipeline {
     retiring: Vec<Queue>,
     capture: Capture,
     feed: Option<Box<feed::Feed>>,
+    mirrors: Vec<mirror::Transfer>,
 }
 
 struct Head {
@@ -182,6 +185,7 @@ impl Pipeline {
             retiring: Vec::new(),
             capture: Capture::Idle,
             feed: None,
+            mirrors: Vec::new(),
         }))
     }
 
@@ -351,6 +355,11 @@ impl Pipeline {
             .chain(self.retiring.iter().filter_map(Queue::deadline))
             .chain(self.capture.deadline())
             .chain(self.feed.as_ref().and_then(|feed| feed.job.deadline()))
+            .chain(
+                self.mirrors
+                    .iter()
+                    .filter_map(|mirror| mirror.job.deadline()),
+            )
             .min()
     }
 
@@ -360,7 +369,8 @@ impl Pipeline {
             .iter()
             .chain(self.heads.iter().map(|head| &head.queue))
             .chain(self.capture.queue())
-            .chain(self.feed.as_ref().map(|feed| &feed.job.queue));
+            .chain(self.feed.as_ref().map(|feed| &feed.job.queue))
+            .chain(self.mirrors.iter().map(|mirror| &mirror.job.queue));
         super::any_ready(queues.map(|queue| queue.poll_ready(cx)))
     }
 

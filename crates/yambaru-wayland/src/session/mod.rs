@@ -56,6 +56,7 @@ mod input;
 pub mod keyboard;
 mod layer;
 mod lock;
+mod mirror;
 mod native;
 mod presentation;
 mod projected;
@@ -158,6 +159,7 @@ struct State {
     layer: layer::Layers,
     workspace_lists: workspaces::Lists,
     lock: lock::Lock,
+    mirrors: mirror::Mirrors,
     cast: cast::Cast,
     seats: SeatState<Self>,
     seat: Seat<Self>,
@@ -529,6 +531,12 @@ impl Session {
         // Deliver only after those decisions, even when no repaint was due.
         self.state.sync_cast();
         self.dispatch_cast()?;
+        if !self.state.mirrors.is_empty()
+            && let Some(native) = &mut self.native
+        {
+            native.paint_mirrors(&mut self.state, self.gpu.as_deref_mut())?;
+            native.suspend_if_revoked(&mut self.state, self.gpu.as_deref_mut());
+        }
         if !self.state.locked() {
             self.state.pace_background();
         }
@@ -632,6 +640,7 @@ impl State {
             layer: layer::Layers::new(&display),
             workspace_lists: workspaces::Lists::new(&display),
             lock: lock::Lock::new(&display),
+            mirrors: mirror::Mirrors::default(),
             cast: cast::Cast::default(),
             display,
             seats,

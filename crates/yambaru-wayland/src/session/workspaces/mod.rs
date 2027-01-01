@@ -179,7 +179,7 @@ enum Focus {
     Survivor(Option<WindowId>),
 }
 
-fn valid_selector(value: &str) -> bool {
+pub(super) fn valid_selector(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 255
         && value.trim() == value

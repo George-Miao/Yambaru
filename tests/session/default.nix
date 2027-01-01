@@ -194,6 +194,16 @@ let
       ]
     ];
   };
+  mirrorProfile = file {
+    outputs.Projector = {
+      mirror_of = "Panel";
+      mirror_private_apps = [ "org.example.Chat" ];
+      vrr = "always";
+      rotation = 90;
+      scale = 1;
+      direct_scanout = false;
+    };
+  };
   lockBinding = overrides: {
     keyboard.bindings = [
       (
@@ -1343,6 +1353,34 @@ in
     assert rejected { outputs.DP-1.direct_scanout = "true"; };
     assert rejected { outputs.DP-1.vrr = true; };
     assert rejected { outputs.DP-1.vrr = "auto"; };
+    assert rejected { outputs.DP-1.mirror_of = 1; };
+    assert rejected { outputs.DP-1.mirror_of = ""; };
+    assert rejected { outputs.DP-1.mirror_of = "Panel "; };
+    assert rejected { outputs.DP-1.mirror_of = lib.concatStrings (lib.replicate 128 "é"); };
+    assert rejected { outputs.${lib.concatStrings (lib.replicate 128 "é")}.mirror_of = "Panel"; };
+    assert rejected { outputs.DP-1.mirror_of = "DP-1"; };
+    assert rejected {
+      outputs.DP-1.mirror_of = "DP-2";
+      outputs.DP-2.mirror_of = "Panel";
+    };
+    assert rejected { outputs.DP-1.mirror_private_apps = [ ]; };
+    assert lib.all
+      (
+        settings:
+        rejected {
+          outputs.DP-1 = settings // {
+            mirror_of = "Panel";
+          };
+        }
+      )
+      [
+        { mirror_private_apps = "Chat"; }
+        { mirror_private_apps = [ " Chat" ]; }
+        { mirror_private_apps = [ "" ]; }
+        { scale = 1.5; }
+        { direct_scanout = true; }
+        { vrr = "fullscreen"; }
+      ];
     assert rejected { outputs.DP-1.temperature_kelvin = 1999; };
     assert rejected { outputs.DP-1.temperature_kelvin = 10001; };
     assert rejected { outputs.DP-1.temperature_kelvin = 4500.5; };
@@ -2162,6 +2200,23 @@ in
       assert missing.returncode == 1, missing.returncode
       config.with_name("base.toml").symlink_to("${base}")
       run([*check, config], env={}, timeout=10, check=True)
+      mirrors = config.with_name("mirrors.toml")
+      mirrors.symlink_to("${mirrorProfile}")
+      assert tomllib.loads(mirrors.read_text())["outputs"]["Projector"] == {
+          "mirror_of": "Panel", "mirror_private_apps": ["org.example.Chat"],
+          "vrr": "always", "rotation": 90, "scale": 1, "direct_scanout": False,
+      }
+      run([*check, mirrors], env={}, timeout=10, check=True)
+      chain = config.with_name("chain.toml")
+      chain.symlink_to("${
+        file {
+          include = [ "mirrors.toml" ];
+          outputs.Panel.mirror_of = "Other";
+        }
+      }")
+      conflict = run([*check, chain], env={}, timeout=10, capture_output=True)
+      assert conflict.returncode == 1 and b"mirror_of" in conflict.stderr, conflict.stderr
+      assert b"org.example.Chat" not in conflict.stderr
       assert tomllib.loads(Path("${touchProfile}").read_text())["touchscreens"] == {
           "USB Touch Panel": {"output": "Virtual-1"},
           "pci-0000:00:14.0-usb-0:2:1.0": {"output": "DP-2"},

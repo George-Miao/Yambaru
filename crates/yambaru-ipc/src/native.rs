@@ -10,6 +10,8 @@ pub const MAX_OUTPUTS: usize = 64;
 pub const MAX_PADS: usize = 64;
 pub const MAX_MICE: usize = 64;
 
+const MAX_NAME: usize = 255;
+
 /// State of the entire session, not a specific surface, credential or client.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -53,6 +55,7 @@ impl Report {
         for output in &mut self.outputs {
             output.direct_scanout = output.direct_scanout.map(DirectScanout::redacted);
             output.presented_frame = None;
+            output.mirrored_frame = None;
             output.fps = None;
             output.last_frame_us = None;
             output.workspace = None;
@@ -62,7 +65,6 @@ impl Report {
     /// Bounds JSON cost independently of the transport's 1 MiB frame cap.
     /// Reject an incomplete report rather than silently hiding devices.
     pub(crate) fn fits(&self) -> bool {
-        const MAX_NAME: usize = 255;
         self.outputs.len() <= MAX_OUTPUTS
             && self.pads.len() <= MAX_PADS
             && self.mice.as_ref().is_none_or(|mice| {
@@ -91,9 +93,46 @@ impl Report {
                             .direct_scanout
                             .is_none_or(|state| state == state.redacted()))
                     && ((self.active && self.lock.is_none())
-                        || (output.fps.is_none() && output.last_frame_us.is_none()))
+                        || (output.fps.is_none()
+                            && output.last_frame_us.is_none()
+                            && output.mirrored_frame.is_none()))
+                    && self.valid_mirror(output)
             })
             && self.seat.pointer.iter().all(|v| v.is_finite())
+    }
+
+    fn valid_mirror(&self, output: &Output) -> bool {
+        let Some(name) = output.mirror_of.as_deref() else {
+            return output.mirrored_frame.is_none();
+        };
+        if !(1..=MAX_NAME).contains(&name.len())
+            || name.trim() != name
+            || name == output.connector
+            || output.workspace.is_some()
+            || output.direct_scanout.is_some_and(|state| state.active)
+        {
+            return false;
+        }
+
+        // The configured connector survives unplug or ambiguity. A receipt
+        // requires exactly one controller, which may already be further ahead.
+        let mut sources = self.outputs.iter().filter(|head| head.connector == name);
+        let Some(sample) = output.mirrored_frame else {
+            return sources.all(|source| source.mirror_of.is_none());
+        };
+        let Some(source) = sources.next() else {
+            return false;
+        };
+        sources.next().is_none()
+            && source.mirror_of.is_none()
+            && output.presented_frame.is_some_and(|frame| frame != 0)
+            && sample.generation != 0
+            && sample.generation != output.generation
+            && sample.generation == source.generation
+            && sample.frame != 0
+            && source
+                .presented_frame
+                .is_some_and(|frame| sample.frame <= frame)
     }
 }
 
@@ -107,6 +146,11 @@ pub struct Output {
     pub drm_primary: Option<(u32, u32)>,
 
     pub connector: String,
+
+    /// Configured source connector of a display-only mirror, even when blank.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mirror_of: Option<String>,
+
     pub width: i32,
     pub height: i32,
     pub refresh_mhz: u32,
@@ -140,6 +184,11 @@ pub struct Output {
     /// output replacement, even if the connector name was reused.
     pub presented_frame: Option<u64>,
 
+    /// Source copied by this output's confirmed flip. Absent for a blank
+    /// mirror, while protected or when the source is no longer valid.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mirrored_frame: Option<MirroredFrame>,
+
     /// Confirmed flips per second, rounded to the nearest integer. Absent
     /// while idle, protected or without two recent flips in this generation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -156,6 +205,13 @@ pub struct Output {
     /// Present only when the completed frame displayed a workspace.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub workspace: Option<Workspace>,
+}
+
+/// The source output's generation and presented frame, not the mirror's.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct MirroredFrame {
+    pub generation: u64,
+    pub frame: u64,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]

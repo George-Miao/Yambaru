@@ -10,7 +10,7 @@ use yambaru_core::presented::Fit;
 use yambaru_render::effects::{Animation, Event};
 use yambaru_render::{Draw, Error, Format, Layout, Texture, Window};
 
-use super::super::{Rotation, buffer};
+use super::super::{Rotation, SampleKind, buffer};
 use super::{Opacity, Pixels, Receipt, Sample, Scene, State, damage};
 use crate::session::layer::Band;
 use crate::session::projected::{self, Projection};
@@ -296,9 +296,9 @@ impl Receipt {
             if (state.desktop() || self.indicator.is_some())
                 && !private
                 && let Some(part) = &part
+                && (p.popup || state.transient_window(&layer.window))
             {
-                self.scene.samples[part.index].transient =
-                    p.popup || state.transient_window(&layer.window);
+                self.scene.samples[part.index].kind = SampleKind::Transient;
             }
             accepted.push(part.is_some());
             if !p.popup
@@ -413,7 +413,7 @@ impl Receipt {
                 source: part.source,
                 transform: old.transform,
                 private: true,
-                transient: false,
+                kind: SampleKind::Exit,
                 feedback: None,
                 opaque: Opacity::Unknown,
             };

@@ -1029,7 +1029,7 @@ impl State {
     ) -> io::Result<()> {
         let mut plan = self.prepare_workspace(id, queued);
         let cursor = self.output_cursor(head, plan.magnification);
-        let mut cast = self.begin_cast(id, &queued.layers, plan.passive(), cursor.marker);
+        let mut cast = self.begin_cast(id, image, &queued.layers, plan.passive(), cursor.marker);
         let mut below = queued.sample_panels(
             self.layer_surfaces(id, Band::Below, false),
             head,
@@ -1300,6 +1300,18 @@ impl State {
             lab.callback_clock = super::background::VirtualClock::accepted(vblank, lab.manual);
         }
         let refresh = lab.shelf_changed(output, &plan.targets);
+        // Passive frames keep the canonical layers for input recovery, not
+        // for presentation on a slower projector. Revoke once on entry, even
+        // if the user exits overview before that projector's next flip.
+        if !publish
+            && !self.mirrors.is_empty()
+            && lab
+                .displayed
+                .get(&output)
+                .is_none_or(|old| old.preview.is_none() && !old.targets.is_passive())
+        {
+            self.mirrors.withdraw(id);
+        }
         if let Some(old) = lab.displayed.get(&output)
             && old.magnification != plan.magnification
         {

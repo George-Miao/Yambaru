@@ -12,7 +12,7 @@ use crate::device::{BYTES, Gpu, SYNC, WORKING};
 use crate::effects::{Panel, Program, WindowProgram};
 use crate::image::{Backing, Image};
 use crate::lease::Commit;
-use crate::passes::{Layer, Scene};
+use crate::passes::{Audience, Layer, Scene};
 use crate::pipeline::Installed;
 use crate::readback::Readback;
 use crate::scene::Destination;
@@ -113,7 +113,7 @@ pub(crate) struct Slot {
     pub scratch: Option<Image>,
     pub backdrop: Option<Image>,
     identity: Option<Identity>,
-    capture: bool,
+    audience: Audience,
     pub pool: vk::CommandPool,
     pub cmd: vk::CommandBuffer,
     pub queries: vk::QueryPool,
@@ -282,6 +282,24 @@ impl Renderer {
         )?)
     }
 
+    /// Recompose a public workspace for an independent display. The caller
+    /// omits shell and auxiliary roles. The explicit cursor is ignored, and
+    /// private and closing inputs are redacted before sampling or effects.
+    /// Only the destination's display transform applies, including its SDR
+    /// calibration. Mirror frames neither consume nor produce display history.
+    ///
+    /// A capture target, damage or magnification returns
+    /// [`Error::InvalidLayout`].
+    pub fn mirror(
+        &mut self,
+        plan: Plan<'_>,
+        target: yambaru_color::Target,
+        seed: u32,
+        scene: WindowScene<'_>,
+    ) -> Result<Frame, Error> {
+        self.submit_inner(Scene::mirror(plan, target, seed, scene)?)
+    }
+
     /// Render the destination's permitted backdrop, then translucent glass,
     /// trailing overlays, the cursor and finally the destination transform.
     pub fn panel(
@@ -321,18 +339,20 @@ impl Renderer {
         }
         self.retire()?;
         let color = scene.dest.color();
-        let identity = color.filter(|_| !scene.capture()).map(|color| Identity {
-            linear: Linear {
-                epoch: plan.target.epoch,
-                output: plan.target.output,
-                generation: plan.target.generation,
-                color: color.with_temperature(Temperature::NEUTRAL),
-                revision: self.revision,
-            },
-            temperature: color.temperature(),
-            magnification: scene.magnification,
-            calibration: scene.calibration.map(|c| c.profile().clone()),
-        });
+        let identity = color
+            .filter(|_| scene.audience == Audience::Display)
+            .map(|color| Identity {
+                linear: Linear {
+                    epoch: plan.target.epoch,
+                    output: plan.target.output,
+                    generation: plan.target.generation,
+                    color: color.with_temperature(Temperature::NEUTRAL),
+                    revision: self.revision,
+                },
+                temperature: color.temperature(),
+                magnification: scene.magnification,
+                calibration: scene.calibration.map(|c| c.profile().clone()),
+            });
         let full = scene.repaint;
         let compatible = scene.damage.is_some_and(|damage| {
             let slot = &damage.previous.slot;
@@ -362,7 +382,7 @@ impl Renderer {
                 && f.slot.readback.is_some() == plan.readback
                 && f.slot.packed.as_ref().map(|p| p.format) == format
                 && f.slot.blur.is_some() == scene.glass.is_some()
-                && f.slot.capture == scene.capture()
+                && f.slot.audience == scene.audience
         };
         let mut idle = None;
         for (index, flight) in self.flights.iter().enumerate() {
@@ -662,7 +682,7 @@ impl Slot {
             readback,
             packed,
             blur,
-            capture: scene.capture(),
+            audience: scene.audience,
             identity: None,
             scratch: None,
             backdrop: None,
@@ -730,8 +750,8 @@ impl Frame {
         self.repaint
     }
 
-    /// Resolved, non-capture working image available for later composition
-    /// on this queue. Publish history only after presentation. A linear
+    /// Working image of an ordinary display, never a capture or mirror.
+    /// Publish history only after presentation. A linear
     /// readback instead transitions the image to transfer source layout.
     pub fn history(&self) -> Option<History> {
         (self.slot.identity.is_some() && self.slot.readback.is_none()).then(|| History {

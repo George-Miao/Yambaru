@@ -31,6 +31,7 @@ use super::{
 use crate::native::{Config, Delivery, Input, Mouse, Pad, Stats, Switches};
 
 mod input;
+mod mirror;
 mod power;
 mod present;
 mod primary;
@@ -53,6 +54,10 @@ pub struct NativeOutput<'a> {
     pub drm_primary: (u32, u32),
 
     pub connector: &'a str,
+    /// A display-only sink has no workspace, even if its source is unplugged.
+    pub mirror_of: Option<&'a str>,
+    /// Source generation and frame sampled by the last verified mirror flip.
+    pub mirrored_frame: Option<(u64, u64)>,
     pub width: i32,
     pub height: i32,
     pub refresh_mhz: u32,
@@ -112,7 +117,7 @@ pub struct NativeStatus<'a> {
 }
 
 impl NativeStatus<'_> {
-    /// In connection order. The first connected head is primary.
+    /// In connection order. The first non-mirror head is primary.
     pub fn outputs(&self) -> impl Iterator<Item = NativeOutput<'_>> {
         let measure = self.active && !self.state.locked();
         self.screens.iter().map(move |screen| {
@@ -121,11 +126,14 @@ impl NativeStatus<'_> {
             } else {
                 None
             };
+            let config = self.state.graphics.outputs.get(&screen.mode.connector);
             NativeOutput {
                 generation: screen.mode.id.get(),
                 driver: &screen.mode.driver,
                 drm_primary: screen.mode.primary,
                 connector: &screen.mode.connector,
+                mirror_of: config.and_then(|output| output.mirror_of.as_deref()),
+                mirrored_frame: self.mirrored_frame(screen),
                 width: screen.mode.width,
                 height: screen.mode.height,
                 refresh_mhz: screen.mode.refresh_mhz,
@@ -139,12 +147,7 @@ impl NativeStatus<'_> {
                 signal: screen.reported_signal(),
                 white_nits: screen.requested_white(),
                 temperature_kelvin: screen.temperature.kelvin(),
-                icc_configured: self
-                    .state
-                    .graphics
-                    .outputs
-                    .get(&screen.mode.connector)
-                    .is_some_and(|o| o.calibration.is_some()),
+                icc_configured: config.is_some_and(|o| o.calibration.is_some()),
                 direct_scanout: screen.direct_scanout,
                 // Policy gates new submissions, not the last confirmed plane.
                 direct_active: measure
@@ -266,6 +269,7 @@ struct Screen {
     vrr_request: Option<bool>,
     filter: Option<temperature::Filter>,
     receipt: Receipt,
+    mirror: Option<Box<mirror::Mirror>>,
     // Only a matching, confirmed flip lets the next alternating slot reuse
     // these pixels. The display never lends it before then.
     damage: Option<slot::Damage>,
@@ -445,7 +449,7 @@ impl Native {
         let screen = self
             .screens
             .iter()
-            .find(|s| s.mode.connector == connector && !s.parked())
+            .find(|s| s.mirror.is_none() && s.mode.connector == connector && !s.parked())
             .ok_or(io::ErrorKind::NotFound)?;
         if self.seat != Activation::Ready || !screen.ready() {
             return Err(io::ErrorKind::WouldBlock.into());
@@ -457,9 +461,10 @@ impl Native {
     // that activation or fallback has reached a verified scanout.
     pub(super) fn portal_ready(&self, state: &State) -> bool {
         self.seat == Activation::Ready
-            && !self.screens.is_empty()
+            && self.screens.iter().any(|screen| screen.mirror.is_none())
             && self.screens.iter().all(|screen| {
-                screen.ready()
+                screen.mirror.is_some()
+                    || screen.ready()
                     || (screen.settled()
                         && screen
                             .receipt
@@ -489,11 +494,7 @@ impl Native {
                 // Only request a new composition for a CRTC change which can
                 // proceed now. A pending flip supplies its own next wake.
                 if self.display.request_vrr(screen.mode.id, enable)? {
-                    if let Some(gpu) = gpu.as_deref_mut() {
-                        gpu.request_scanout(state, screen.mode.id.get() as usize);
-                    } else {
-                        screen.dirty = true;
-                    }
+                    screen.request_scanout(state, gpu.as_deref_mut());
                 }
                 screen.vrr_request = Some(enable);
             }
@@ -507,6 +508,7 @@ impl Native {
         mut gpu: Option<&mut Pipeline>,
         config: &GraphicsConfig,
     ) {
+        state.reload_mirror_privacy(config);
         let mut switching = false;
         let fallback = OutputConfig::default();
         for screen in &mut self.screens {
@@ -514,7 +516,7 @@ impl Native {
                 .outputs
                 .get(&screen.mode.connector)
                 .unwrap_or(&fallback);
-            if screen.stage_signal(output) {
+            if screen.stage_signal(output) && screen.mirror.is_none() {
                 switching = true;
                 if let Some(gpu) = gpu.as_deref_mut() {
                     gpu.revoke(Some(screen.mode.id.get() as usize));
@@ -524,7 +526,9 @@ impl Native {
             if screen.direct_scanout != output.direct_scanout {
                 screen.direct_scanout = output.direct_scanout;
                 screen.direct_reason = Some(DirectReason::NoBuffer);
-                if let Some(gpu) = gpu.as_deref_mut() {
+                if screen.mirror.is_none()
+                    && let Some(gpu) = gpu.as_deref_mut()
+                {
                     // Re-evaluate even an unchanged fullscreen surface. On
                     // disable, an in-flight primary also needs a successor.
                     gpu.request_scanout(state, screen.mode.id.get() as usize);
@@ -541,8 +545,11 @@ impl Native {
             }
             screen.temperature = output.temperature;
             screen.damage = None;
+            if screen.mirror.is_some() {
+                screen.request_scanout(state, gpu.as_deref_mut());
+            }
             if let Some(gpu) = gpu.as_deref_mut() {
-                if tint_changed {
+                if tint_changed && screen.mirror.is_none() {
                     gpu.set_temperature(state, screen.mode.id.get() as usize, output.temperature);
                 }
             } else {
@@ -610,6 +617,10 @@ impl Native {
                     screen.vrr_request = None;
                     screen.dirty = true;
                     state.invalidate_lock_output(id.get() as usize);
+                    if let Some(mirror) = &mut screen.mirror {
+                        mirror.discard(state, id.get() as usize);
+                        screen.request_scanout(state, gpu.as_deref_mut());
+                    }
                 }
                 Event::Discarded {
                     id,
@@ -631,8 +642,13 @@ impl Native {
                     screen.vrr_request = None;
                     let head = id.get() as usize;
                     state.invalidate_lock_output(head);
-                    state.discard_capture(head, refresh_only);
                     screen.signal = self.display.signal(id)?;
+                    if let Some(mirror) = &mut screen.mirror {
+                        mirror.discard(state, head);
+                        screen.request_scanout(state, gpu.as_deref_mut());
+                        continue;
+                    }
+                    state.discard_capture(head, refresh_only);
                     let discarded = match gpu {
                         Some(pipeline) => pipeline.discarded(state, id.get(), frame),
                         None => state.discard_scanout(id.get(), frame),
@@ -660,8 +676,11 @@ impl Native {
                     flags.set(Kind::Vsync, stamp.vsync);
                     flags.set(Kind::HwClock, stamp.hardware_clock);
                     flags.set(Kind::HwCompletion, stamp.hardware_completion);
-                    let confirmed = match gpu {
-                        Some(gpu) => gpu.flipped(
+                    let signal = self.display.signal(id)?;
+                    let confirmed = if let Some(mirror) = &mut screen.mirror {
+                        mirror.confirm(state, id.get() as usize, frame, signal.settled)
+                    } else if let Some(gpu) = gpu {
+                        gpu.flipped(
                             state,
                             id.get(),
                             frame,
@@ -671,8 +690,9 @@ impl Native {
                                 flags,
                                 variable: self.display.vrr(id)?.active,
                             },
-                        ),
-                        None => state.flipped(id.get(), frame, stamp.time),
+                        )
+                    } else {
+                        state.flipped(id.get(), frame, stamp.time)
                     };
                     // Settle a submitted change or revisit a request that
                     // had to wait for this flip, including after wake.
@@ -680,7 +700,6 @@ impl Native {
                     // A revoked desktop receipt can still have completed a
                     // KMS transition. Render the next cover for the actual
                     // signal without granting access on that stale flip.
-                    let signal = self.display.signal(id)?;
                     if confirmed {
                         screen.receipt = Receipt::Presented(frame);
                         if !state.locked() {
@@ -692,16 +711,18 @@ impl Native {
                         // A matching KMS event replaced the previous picture
                         // even if its shell, lock or sharing receipt expired.
                         screen.receipt = screen.receipt.rejected(signal.settled);
-                        state.withdraw_scanout(id.get() as usize);
-                        if let Some(pipeline) = gpu.as_mut() {
-                            pipeline.request_scanout(state, id.get() as usize);
-                        } else {
-                            screen.dirty = true;
+                        if screen.mirror.is_none() {
+                            state.withdraw_scanout(id.get() as usize);
                         }
+                        screen.request_scanout(state, gpu.as_deref_mut());
                     }
                     if signal != screen.signal {
                         screen.signal = signal;
-                        if let Some(pipeline) = gpu.as_mut() {
+                        if screen.mirror.is_some() {
+                            if !signal.settled {
+                                screen.request_scanout(state, gpu.as_deref_mut());
+                            }
+                        } else if let Some(pipeline) = gpu.as_mut() {
                             pipeline.retarget(state, id.get() as usize, screen.destination()?);
                         }
                     }
@@ -710,12 +731,20 @@ impl Native {
         }
         // A VT transition retires all heads together. Do not push every
         // window onto a transient survivor while the batch is still changing.
-        if topology && state.workspaces.is_none() {
-            state.rehome_scanouts();
+        if topology {
+            if state.workspaces.is_none() {
+                state.rehome_scanouts();
+            }
+            state.sync_mirrors();
         }
-        let visible = self.screens.iter().any(Screen::ready);
+        let visible = self.screens.iter().any(Screen::ready_for_input);
         // A seat with no connector still owns input and tracks device changes.
-        if self.seat == Activation::Enabling && (visible || self.screens.iter().all(Screen::parked))
+        if self.seat == Activation::Enabling
+            && (visible
+                || self
+                    .screens
+                    .iter()
+                    .all(|s| s.mirror.is_some() || s.parked()))
         {
             self.enable()?;
         } else if visible && !state.keyboard_active {
@@ -793,7 +822,7 @@ impl Native {
         }
         self.screens
             .iter()
-            .filter(|screen| screen.idle(state))
+            .filter(|screen| screen.mirror.is_none() && screen.idle(state))
             .filter_map(|screen| {
                 // A lock request or newly granted UI after paint hasn't yet
                 // propagated to screen.dirty. Busy heads have their own wake.
@@ -832,14 +861,16 @@ impl Native {
                 state.refresh();
             }
             for screen in &mut self.screens {
-                screen.dirty = true;
+                if screen.mirror.is_none() {
+                    screen.dirty = true;
+                }
             }
         }
         let now = Instant::now();
         for screen in &mut self.screens {
             let id = screen.mode.id;
             let index = id.get() as usize;
-            if !screen.idle(state) {
+            if screen.mirror.is_some() || !screen.idle(state) {
                 continue;
             }
             let ready = if screen.dirty {
@@ -880,7 +911,12 @@ impl Native {
                 screen.retry_software(state);
             }
         }
-        if workspace && !self.screens.iter().any(|s| s.dirty && !s.parked()) {
+        if workspace
+            && !self
+                .screens
+                .iter()
+                .any(|s| s.mirror.is_none() && s.dirty && !s.parked())
+        {
             state.workspace_admitted();
         }
         Ok(())
@@ -982,6 +1018,7 @@ impl Native {
         while let Some(screen) = self.screens.last() {
             self.remove(state, gpu.as_deref_mut(), screen.mode.id);
         }
+        state.lock_outputs();
     }
 
     fn add(
@@ -1048,6 +1085,10 @@ impl Native {
         };
         let id = mode.id.get() as usize;
         let head = state.map_scanout(id, &mode.driver, &mode.connector, timing, &config)?;
+        let mirror = config.mirror_of.map(|source| {
+            state.add_mirror(id, head.clone(), source, config.mirror_private_apps);
+            Box::default()
+        });
         let mut screen = Screen {
             mode,
             head,
@@ -1066,14 +1107,17 @@ impl Native {
                 None
             },
             receipt: Receipt::Absent,
+            mirror,
             damage: None,
             dirty: true,
         };
-        if let Some(gpu) = gpu {
-            gpu.add(id, screen.head.clone())?;
-            gpu.retarget(state, id, screen.destination()?);
-        } else {
-            screen.retry_software(state);
+        if screen.mirror.is_none() {
+            if let Some(gpu) = gpu {
+                gpu.add(id, screen.head.clone())?;
+                gpu.retarget(state, id, screen.destination()?);
+            } else {
+                screen.retry_software(state);
+            }
         }
         self.screens.push(screen);
         state.dirty = true;
@@ -1084,15 +1128,27 @@ impl Native {
         let Some(index) = self.screens.iter().position(|s| s.mode.id == id) else {
             return;
         };
-        reset_fps(&self.screens.remove(index).head);
+        let removed = self.screens.remove(index);
+        reset_fps(&removed.head);
         let head = id.get() as usize;
         if let Some(gpu) = gpu {
-            gpu.remove(head);
+            if removed.mirror.is_some() {
+                gpu.cancel_mirror(head);
+            } else {
+                gpu.remove(head);
+            }
             if self.screens.is_empty() {
                 state.buffers.set_device(&state.display, None);
             }
         }
-        if self.screens.iter().any(Screen::ready) {
+        if removed.mirror.is_some() {
+            state.remove_mirror(head);
+            return;
+        }
+        if !state.mirrors.is_empty() {
+            state.clear_mirror_paint(Some(head));
+        }
+        if self.screens.iter().any(Screen::ready_for_input) {
             state.remove_output(head);
             return;
         }
@@ -1125,6 +1181,13 @@ impl State {
                 model: connector.to_owned(),
             },
         );
+        if config.mirror_of.is_some() {
+            // Retain timing for the physical controller and lock fence, but
+            // publish no Wayland global, layer target or input coordinates.
+            output.change_current_state(Some(timing), Some(config.rotation.0), None, None);
+            output.set_preferred(timing);
+            return Ok(output);
+        }
         // Match Space::output_geometry, including the partial last logical
         // column. Reuse gaps on unplug without moving any surviving output.
         let scale = f64::from(config.scale.units()) / 120.;
@@ -1174,6 +1237,10 @@ impl Screen {
         self.receipt.frame().is_some() && self.settled()
     }
 
+    fn ready_for_input(&self) -> bool {
+        self.mirror.is_none() && self.ready()
+    }
+
     fn vrr_eligible(&self, state: &State) -> bool {
         self.ready()
             && !state.locked()
@@ -1196,6 +1263,9 @@ impl Screen {
     }
 
     fn idle(&self, state: &State) -> bool {
+        if let Some(mirror) = &self.mirror {
+            return !self.parked() && mirror.idle();
+        }
         !self.parked()
             && state
                 .heads

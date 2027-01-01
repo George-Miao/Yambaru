@@ -58,10 +58,15 @@ impl Screen {
             return Ok(());
         };
         let id = self.mode.id.get() as usize;
-        let queued = &state.head(id).queued;
-        // Pending work owns a fence or flip wake. A queued plan alone has
-        // no pixels yet, so it may use the replacement destination.
-        if !self.signal.settled || queued.key.is_some() || queued.rendering.is_some() {
+        // An offscreen mirror pass can be cancelled until it reaches KMS.
+        // A submitted flip must retire on its original destination.
+        let busy = if let Some(mirror) = &self.mirror {
+            !mirror.idle()
+        } else {
+            let queued = &state.head(id).queued;
+            queued.key.is_some() || queued.rendering.is_some()
+        };
+        if !self.signal.settled || busy {
             return Ok(());
         }
         let pq = gpu.is_some() && state.buffers.renderer().supports_hdr();
@@ -76,7 +81,9 @@ impl Screen {
         self.damage = None;
         reset_fps(&self.head);
         state.invalidate_lock_output(id);
-        if let Some(gpu) = gpu {
+        if self.mirror.is_some() {
+            self.request_scanout(state, gpu);
+        } else if let Some(gpu) = gpu {
             gpu.retarget(state, id, self.destination()?);
             // Even identical SDR fallback needs a new, verified modeset.
             gpu.request_scanout(state, id);

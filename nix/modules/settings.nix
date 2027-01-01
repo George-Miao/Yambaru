@@ -71,6 +71,15 @@ let
     n: n >= 1 && n <= 3 && (builtins.floor (n * 120 + 0.5)) / 120.0 == n
   );
   output = table {
+    mirror_of = optional ruleSelector ''
+      Present the public workspace of this exact connector on a display-only
+      output. A mirror cannot be a source. Requires scale 1, no direct scanout
+      and no fullscreen VRR. Changing this setting requires a new session.
+    '';
+    mirror_private_apps = optional (listOf (addCheck types.str exact)) ''
+      Additional exact application IDs to hide only on this mirror. The global
+      private_apps list still applies. Reload to update the redactions.
+    '';
     mode =
       optional
         (enum [
@@ -659,12 +668,35 @@ let
       layouts = keys.layouts or [ ];
       variants = keys.variants or [ ];
       inheritedLayouts = settings ? include && !(keys ? layouts);
+      outputs = settings.outputs or { };
+      checkMirror =
+        name:
+        let
+          head = outputs.${name};
+        in
+        if !(head ? mirror_of || head ? mirror_private_apps) then
+          true
+        else
+          assert lib.assertMsg (ruleSelector.check name) "Invalid Yambaru mirror connector name.";
+          # An included profile can supply the source. The compositor checks
+          # the complete topology after merging all output settings.
+          assert lib.assertMsg (
+            head ? mirror_of || settings ? include
+          ) "Yambaru mirror_private_apps requires mirror_of.";
+          assert lib.assertMsg (
+            !(head ? mirror_of) || !((outputs.${head.mirror_of} or { }) ? mirror_of)
+          ) "A Yambaru mirror cannot mirror itself or another mirror.";
+          assert lib.assertMsg (
+            (head.scale or 1) == 1 && !(head.direct_scanout or false) && (head.vrr or "off") != "fullscreen"
+          ) "Yambaru mirrors require scale 1, no direct_scanout and no fullscreen VRR.";
+          true;
       corners = settings.desktop.overview_corners or { };
       groups = settings.desktop.workspace_groups or { };
       rules = settings.desktop.rules or [ ];
       appearance = settings.scene.window.rules or [ ];
     in
     # Validate the combined settings, not individual module contributions.
+    assert lib.all checkMirror (builtins.attrNames outputs);
     assert lib.assertMsg (lib.all (mapping: (mapping ? output) != (mapping ? target)) (
       builtins.attrValues (settings.tablets or { })
     )) "Each Yambaru tablet requires exactly one output or target.";

@@ -81,7 +81,7 @@ impl Pipeline {
         let mut feed = if let Some(feed) = self.feed.take() {
             feed
         } else if let Some(ticket) = state.next_cast() {
-            let Ok(job) = self.job(ticket.head()) else {
+            let Ok(job) = self.job(ticket.head(), None) else {
                 state.fail_cast(ticket);
                 return Ok(());
             };
