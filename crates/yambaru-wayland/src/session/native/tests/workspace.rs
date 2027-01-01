@@ -167,6 +167,55 @@ fn native_release_precedes_dependent_press_but_not_forwarded_up() {
 
 #[cfg(feature = "test-input")]
 #[test]
+fn native_motion_uses_the_flip_instead_of_waiting_another_sample_interval() {
+    use std::time::Instant;
+
+    use yambaru_core::geometry::{Point, Rect, Size};
+
+    use crate::{SceneProfile, Timing};
+
+    let (mut f, target) = displayed();
+    let output = &f.session.outputs[HEAD].head;
+    let mut mode = output.current_mode().unwrap();
+    mode.refresh = 120_000;
+    output.change_current_state(Some(mode), None, None, None);
+    f.session
+        .set_workspace_scene(SceneProfile {
+            timing: Timing::new(0, 200, 200, 0, 0).unwrap(),
+            ..Default::default()
+        })
+        .unwrap();
+    f.session.present_workspaces().unwrap();
+    f.session
+        .workspace_float(
+            target.placement,
+            Some(Rect {
+                origin: Point { x: 48, y: 0 },
+                size: Size::new(48, 64).unwrap(),
+            }),
+        )
+        .unwrap();
+    request(&mut f, 31);
+    let sample = Instant::now();
+    f.submit(1, 1);
+    f.session.state.workspace_admitted();
+    assert!(!f.session.state.flipped(1, 2, ms(7)));
+    assert_eq!(f.done(), []);
+    assert!(f.session.state.flipped(1, 1, ms(8)));
+    assert_eq!(f.done(), [31]);
+
+    // The sample started only 2 ms before vblank. A virtual output
+    // displaying the same pose still needs its software interval.
+    let flip = sample + ms(2);
+    let state = &mut f.session.state;
+    assert!(state.scene_due(HEAD, flip));
+    state.native = false;
+    assert!(!state.scene_due(HEAD, flip));
+    assert!(state.scene_deadline(HEAD).is_some());
+}
+
+#[cfg(feature = "test-input")]
+#[test]
 fn only_confirmed_motion_can_retarget_input_or_release_a_callback() {
     use std::time::Duration;
 

@@ -4,7 +4,7 @@ Use the [delivery map](#delivery-map) to find a stage. Each checklist has expand
 
 See [AGENTS.md](../AGENTS.md) for ownership and review, and the README for the [target demo](../README.md#target-demo), [runtime contracts](../README.md#architecture) and [test fixtures](../README.md#test-pipeline).
 
-**Active: native frame pacing (S10.1).** Measure the refresh budget after a flip, then check the native session in isolated guests. The [Framework trial](#s07) still needs a repeat with two Tern windows and Zen. Gate A needs physical pad and HDR evidence. Gate B needs the native demo. Gate C needs the [pointer confinement check](#s10) and deferred performance qualification. Gate D still needs physical device combinations.
+**Active: Framework follow-up (S10.1).** Repeat the [Framework trial](#s07) with two Tern windows and one Zen window at 170% scale. Compare confirmed presentation intervals, not the nominal refresh rate. Gate A needs physical pad and HDR evidence. Gate B needs the native demo. Gate C needs the [pointer confinement check](#s10) and deferred performance qualification. Gate D still needs physical device combinations.
 
 ## Delivery map
 
@@ -644,6 +644,8 @@ A separate diagnostic release traced a synthetic foot terminal on the same panel
 **S10.1** Vulkan now reuses unchanged subsurface pixels. Frame callbacks and input-only changes still wait for a real flip. The GPU tests compare whole images, callback order and a clipped ancestor moving its child without moving either sampled edge. In an isolated Tern trace, all 82 unchanged frames previously repainted the 1440x1920 window. In a second trace, 39 of 89 needed no repaint and 50 updated only the FPS counter. For single-row and larger updates, new terminal textures reached the panel at 42.14 and 58.15 per second, up from 30.48 and 38.44. Total flips were 98.18 and 83.08 per second, including repeated images. Median linear buffer copy time was 2.47 ms (148 reads). These short synthetic traces do not measure typing latency.
 
 **S10.1** With two Tern windows and one Zen window on the Framework at 170% scale, the operator observed roughly 50-60 FPS on the 120 Hz display. The trial felt faster than before but still slower than niri. Compare this workload separately from the two lighter presentation samples in [S07](#s07).
+
+**S10.1** Native motion and queued redraws no longer wait for a software refresh timer after the matching display flip. In an isolated Vulkan queue test with a simulated 120 Hz clock, a flip 2 ms after the previous sample removed a 6.33 ms wait. That left 8.33 ms instead of 2 ms for the next frame. A stale flip did not release work, the independent 60 Hz output kept its deadline and a pending resize still blocked the affected output. The native trial, smoke, installed session, dual-output and navigation guests passed, including small and full redraws at scale 1.7 on VKMS. These checks do not measure the Framework workload.
 
 **Framework repeat.** Three paired trials of the installed release used the same 120 Hz panel, scale 1.7, Vulkan, XR24 and visible FPS counter as the baseline. Each case used 48 consecutive `wp_presentation` intervals. The table gives the median of three results per column. All six trials returned to niri. The installed wire and offscreen checks passed.
 

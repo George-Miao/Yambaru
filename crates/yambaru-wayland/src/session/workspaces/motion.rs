@@ -160,6 +160,12 @@ impl State {
         if self.scene_manual() || !self.scene_active(id) {
             return None;
         }
+        // KMS already gates Pixman on an idle screen and arms the GPU
+        // tick on a confirmed flip. Waiting a full interval from the last
+        // sample here spends the next frame's preparation time twice.
+        if self.native {
+            return Some(self.workspace_barrier_for(id).unwrap_or(self.started));
+        }
         let refresh = self
             .heads
             .iter()

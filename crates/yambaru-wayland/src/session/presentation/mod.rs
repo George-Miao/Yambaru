@@ -153,6 +153,16 @@ impl Queue {
         Ok(())
     }
 
+    // A plan coalesced during scanout can still carry the previous
+    // composition's refresh floor. Do not advance any other deadline.
+    pub fn release_pacing(&mut self, until: Instant, now: Instant) {
+        if let Some((_, deadline)) = &mut self.next
+            && *deadline == until
+        {
+            *deadline = now;
+        }
+    }
+
     pub fn due(&self, now: Instant) -> Option<(Target, Instant)> {
         self.next
             .filter(|(_, deadline)| self.current.is_none() && now >= *deadline)

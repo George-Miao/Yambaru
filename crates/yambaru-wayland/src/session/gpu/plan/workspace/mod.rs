@@ -449,8 +449,8 @@ impl Head {
             queued.rendering = Some(target);
         }
         next.shell = shell.image;
-        // The queue still waits for completion. Only a controller-accepted
-        // async flip lets the next plan run without a refresh-period delay.
+        // Keep the fallback interval until a matching KMS completion.
+        // An accepted async flip has no nominal refresh floor.
         self.next = if direct == Some(FlipMode::Async) {
             start
         } else {

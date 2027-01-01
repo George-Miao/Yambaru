@@ -566,10 +566,16 @@ impl Pipeline {
         else {
             return false;
         };
-        self.confirm(state, target, stamp)
+        self.confirm(state, target, stamp, Some(Instant::now()))
     }
 
-    fn confirm(&mut self, state: &mut State, target: Target, stamp: Stamp) -> bool {
+    fn confirm(
+        &mut self,
+        state: &mut State,
+        target: Target,
+        stamp: Stamp,
+        native_flip: Option<Instant>,
+    ) -> bool {
         let Some(index) = self
             .heads
             .iter()
@@ -598,6 +604,13 @@ impl Pipeline {
         }
         if !head.queue.flipped(target, &head.output, stamp) {
             return false;
+        }
+        // A matched KMS completion paces this head, even when composition
+        // began late in the previous refresh. Release both an already
+        // coalesced plan and the floor for commits arriving after the flip.
+        if let Some(now) = native_flip.filter(|now| *now < head.next) {
+            head.queue.release_pacing(head.next, now);
+            head.next = now;
         }
         #[cfg(feature = "test-input")]
         head.trace.flipped(head.refresh, target, stamp);
@@ -756,7 +769,7 @@ impl Session {
         }
         self.gpu
             .as_mut()
-            .is_some_and(|gpu| gpu.confirm(&mut self.state, target, stamp))
+            .is_some_and(|gpu| gpu.confirm(&mut self.state, target, stamp, None))
     }
 
     pub(super) fn reject(&mut self, target: Target) -> bool {

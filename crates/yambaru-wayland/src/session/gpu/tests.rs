@@ -429,6 +429,88 @@ fn failed_signal_restores_from_a_fresh_frame_or_stops_only_its_head() {
 
 #[test]
 #[ignore = "requires isolated Lavapipe"]
+fn native_flip_releases_only_its_coalesced_plan_and_keeps_the_configure_barrier() {
+    use smithay::output::Mode;
+    use wayland_protocols::wp::presentation_time::server::wp_presentation_feedback::Kind;
+
+    use super::Stamp;
+
+    workspace::render(0, async |session| {
+        for (id, refresh) in [120_000, 60_000].into_iter().enumerate() {
+            let mode = Mode {
+                size: (64, 64).into(),
+                refresh,
+            };
+            let state = &mut session.state;
+            let output = state.output_mode(id, (64 * id as i32, 0).into(), 1., mode);
+            state
+                .connect_workspace(id, &output, &output.name())
+                .unwrap();
+            session.add_gpu_output(id, output).unwrap();
+        }
+        let fast = wait(session, 0).await;
+        let slow = wait(session, 1).await;
+        let gpu = session.gpu.as_mut().unwrap();
+        let ms = Duration::from_millis;
+        let software_due = gpu.heads[0].next;
+        let start = software_due - gpu.heads[0].refresh;
+        let flip = start + ms(2);
+        let cap = flip + ms(50);
+        for _ in 0..2 {
+            gpu.revision += 1;
+            for head in &mut gpu.heads {
+                let at = head.next - head.refresh + ms(1);
+                head.schedule(gpu.epoch, gpu.revision, at).unwrap();
+                assert_eq!(head.deadline(), None);
+            }
+        }
+        gpu.heads[0].workspace.as_mut().unwrap().request(Some(cap));
+        let stamp = Stamp {
+            time: ms(8),
+            sequence: 1,
+            flags: Kind::empty(),
+            variable: true,
+        };
+        let stale = Target {
+            generation: fast.generation + 1,
+            ..fast
+        };
+        assert!(!gpu.confirm(&mut session.state, stale, stamp, Some(flip)));
+        assert_eq!(gpu.heads[0].deadline(), None);
+        assert!(gpu.confirm(&mut session.state, fast, stamp, Some(flip)));
+        let head = &mut gpu.heads[0];
+        let (latest, due) = head.queue.due(flip).unwrap();
+        assert_eq!(latest.frame, gpu.revision);
+        assert_eq!(due, flip);
+        assert_eq!(head.deadline(), Some(cap));
+        head.workspace.as_mut().unwrap().request(None);
+        assert_eq!(head.deadline(), Some(flip));
+
+        // Three milliseconds of preparation fits only if we start before
+        // the previous sample's refresh interval expires.
+        let next_vblank = flip + head.refresh;
+        assert!(software_due + ms(3) > next_vblank);
+        assert!(due + ms(3) < next_vblank);
+        assert_eq!(software_due - due, head.refresh - ms(2));
+        assert!(head.queue.failed(latest));
+        gpu.revision += 1;
+        head.schedule(gpu.epoch, gpu.revision, flip + ms(1))
+            .unwrap();
+        assert!(head.queue.due(flip + ms(1)).is_some());
+
+        // The other head stays busy, and a virtual flip cannot shorten
+        // its own software pacing interval.
+        assert_eq!(gpu.heads[1].deadline(), None);
+        let slow_due = gpu.heads[1].next;
+        assert!(session.flip(slow, ms(16), 1));
+        let other = &session.gpu.as_ref().unwrap().heads[1];
+        assert_eq!(other.deadline(), Some(slow_due));
+        assert!(other.queue.due(slow_due - ms(1)).is_none());
+    });
+}
+
+#[test]
+#[ignore = "requires isolated Lavapipe"]
 fn measurement_requires_all_heads_to_finish_warmup() {
     let icd = std::env::var("VK_DRIVER_FILES").unwrap();
     assert!(icd.contains("lvp_icd") && !icd.contains(':'));
