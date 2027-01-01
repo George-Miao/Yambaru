@@ -22,19 +22,26 @@ impl Source {
                 .old_layout(Layout::GENERAL)
                 .src_queue_family_index(vk::QUEUE_FAMILY_FOREIGN_EXT)
                 .dst_queue_family_index(gpu.family),
+            Backing::Detached { acquired } if !acquired.get() => barrier
+                .old_layout(Layout::TRANSFER_DST_OPTIMAL)
+                .src_queue_family_index(vk::QUEUE_FAMILY_EXTERNAL)
+                .dst_queue_family_index(gpu.family),
             Backing::Shm { uploaded } if !uploaded.get() => barrier
                 .old_layout(Layout::PREINITIALIZED)
                 .src_access_mask(Access::HOST_WRITE),
-            Backing::Shm { .. } => return,
+            Backing::Shm { .. } | Backing::Detached { .. } => return,
         };
-        // SAFETY: Once per distinct source per command buffer. A successful SHM
-        // submission permanently transitions the image; external images arrive
-        // acquired from the producer in GENERAL and are returned after this
-        // pass.
+        // SAFETY: Once per distinct source per command buffer. SHM and
+        // detached images stay acquired after the first successful submit.
+        // Only leased DMA-BUFs return to their producer after each pass.
         unsafe {
             gpu.raw.cmd_pipeline_barrier(
                 cmd,
-                Stage::ALL_COMMANDS | Stage::HOST,
+                if matches!(self.backing, Backing::Shm { .. }) {
+                    Stage::HOST
+                } else {
+                    Stage::ALL_COMMANDS
+                },
                 Stage::FRAGMENT_SHADER,
                 vk::DependencyFlags::empty(),
                 &[],

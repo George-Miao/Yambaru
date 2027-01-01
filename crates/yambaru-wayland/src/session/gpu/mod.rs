@@ -789,7 +789,14 @@ impl Session {
             Some(gpu) => gpu.drain(&mut self.state).await,
             None => Ok(()),
         };
-        result.and(self.server.display.flush_clients())
+        // An importer can finish during KMS retirement after the bounded
+        // client drain timed out. Deliver those releases on the final flush.
+        if self.gpu.is_some() {
+            self.state.buffers.renderer().retire_copies();
+        }
+        result
+            .and(self.state.buffers.check_releases())
+            .and(self.server.display.flush_clients())
     }
 }
 

@@ -10,7 +10,7 @@ use std::os::fd::{AsRawFd, BorrowedFd, IntoRawFd};
 
 use ash::{ext, khr, vk};
 pub(crate) use client::Copies;
-pub use client::{CopyJob, Pixels};
+pub use client::{ClientPlane, CopyJob, Pixels, Transfer};
 pub use scanout::Scanout;
 pub(crate) use scanout::Write;
 
@@ -131,6 +131,7 @@ pub(crate) fn probe(
         display,
         hdr,
         copy,
+        detach: client::Detach::probe(instance, physical)?,
     }))
 }
 
@@ -192,6 +193,7 @@ pub(crate) struct Support {
     display: Option<Plane>,
     hdr: Option<Plane>,
     copy: Option<Plane>,
+    pub(crate) detach: Option<client::Detach>,
 }
 
 impl Support {

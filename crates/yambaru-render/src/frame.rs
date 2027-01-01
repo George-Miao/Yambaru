@@ -83,7 +83,10 @@ struct Linear {
 impl Texture {
     /// Only detached uploads may outlive the mapped client in a close.
     pub fn is_owned(&self) -> bool {
-        matches!(self.0.backing, Backing::Shm { .. })
+        matches!(
+            self.0.backing,
+            Backing::Shm { .. } | Backing::Detached { .. }
+        )
     }
 }
 
@@ -621,6 +624,7 @@ impl Flight {
         }
         for texture in &self.sources {
             match &texture.0.backing {
+                Backing::Detached { acquired } => acquired.set(true),
                 Backing::Shm { uploaded } => uploaded.set(true),
                 Backing::DmaBuf { released, .. } => released.set(next),
             }

@@ -87,21 +87,45 @@ impl Image {
             Memory::Device(memory) => *memory,
             Memory::Upload(map) => map.memory,
         };
+        // SAFETY: The allocator uses this image's requirements.
+        unsafe { raw.bind_image_memory(handle, memory, 0)? };
+        image.with_view(info.format, opaque)
+    }
+
+    /// # Safety
+    /// Take exclusive ownership of a bound image and its allocation on this
+    /// device, with no pending commands and the specified format and extent.
+    pub unsafe fn from_bound(
+        gpu: &Rc<Gpu>,
+        handle: vk::Image,
+        memory: vk::DeviceMemory,
+        size: [u32; 2],
+        format: Format,
+    ) -> Result<Self, Error> {
+        Self {
+            gpu: gpu.clone(),
+            handle,
+            memory: Some(Memory::Device(memory)),
+            view: vk::ImageView::null(),
+            descriptor: vk::DescriptorSet::null(),
+            size,
+        }
+        .with_view(format.vk(), format.opaque())
+    }
+
+    fn with_view(mut self, format: vk::Format, opaque: bool) -> Result<Self, Error> {
         let mut view = vk::ImageViewCreateInfo::default()
-            .image(handle)
-            .format(info.format)
+            .image(self.handle)
+            .format(format)
             .view_type(vk::ImageViewType::TYPE_2D)
             .subresource_range(color());
         if opaque {
             view = view.components(vk::ComponentMapping::default().a(vk::ComponentSwizzle::ONE));
         }
-        // SAFETY: The allocator uses this image's requirements. Only the
-        // sampled XRGB view needs a non-identity component mapping.
-        unsafe {
-            raw.bind_image_memory(handle, memory, 0)?;
-            image.view = raw.create_image_view(&view, None)?;
-        }
-        Ok(image)
+        // SAFETY: Only the sampled XRGB view needs a non-identity component
+        // mapping. The image is already bound and has this exact format.
+        self.view = unsafe { self.gpu.raw.create_image_view(&view, None)? };
+        Ok(self)
     }
 
     pub fn target(
@@ -219,6 +243,9 @@ pub(crate) struct Source {
 }
 
 pub(crate) enum Backing {
+    Detached {
+        acquired: Cell<bool>,
+    },
     Shm {
         uploaded: Cell<bool>,
     },

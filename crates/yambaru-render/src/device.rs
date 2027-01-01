@@ -1,5 +1,7 @@
 use std::cell::Cell;
 use std::ffi::CStr;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
 
 use ash::{Entry, ext, khr, vk};
 
@@ -78,7 +80,7 @@ impl Instance {
 
 impl Drop for Instance {
     fn drop(&mut self) {
-        // SAFETY: Gpu destroys its only device first, including on
+        // SAFETY: Device destroys the logical device first, including on
         // initialization failure.
         unsafe { self.0.destroy_instance(None) };
     }
@@ -157,8 +159,28 @@ pub(crate) struct Mapped {
     types: u32,
 }
 
+// ANV can hold its per-device VM bind lock across a blocking Xe import.
+// Never make the session's queue share that lock with a client import.
+#[derive(Clone)]
+pub(crate) struct Copier {
+    pub lost: Arc<AtomicBool>,
+    pub device: Arc<Device>,
+    pub queue: Arc<Mutex<vk::Queue>>,
+    pub fd: khr::external_memory_fd::Device,
+}
+
+// A timed-out importer can outlive the session. The last owner releases
+// the logical device before dropping its reference to the Vulkan instance.
+pub(crate) struct Device {
+    _instance: Arc<Instance>,
+    pub raw: ash::Device,
+    memory: vk::PhysicalDeviceMemoryProperties,
+    limit: u32,
+    allocated: AtomicU32,
+}
+
 pub(crate) struct Gpu {
-    _instance: Instance,
+    pub device: Arc<Device>,
     identity: Option<Identity>,
     pub raw: ash::Device,
     pub family: u32,
@@ -167,6 +189,7 @@ pub(crate) struct Gpu {
     pub upload: Extents,
     pub output: Extents,
     pub imports: Option<dmabuf::Imports>,
+    pub copier: Option<Copier>,
     pub export: Option<khr::external_semaphore_fd::Device>,
     pub ownership: vk::Semaphore,
     pub released: Cell<u64>,
@@ -174,14 +197,12 @@ pub(crate) struct Gpu {
     pub timestamp_bits: u32,
     pub limits: vk::PhysicalDeviceLimits,
     pub name: String,
-    memory: vk::PhysicalDeviceMemoryProperties,
-    allocated: Cell<u32>,
     spares: [Cell<Option<Mapped>>; 2],
 }
 
 impl Gpu {
     pub fn new(node: Option<DrmNode>, allow_blocking_export: bool) -> Result<Self, Error> {
-        let instance = Instance::new()?;
+        let instance = Arc::new(Instance::new()?);
         let vk = &instance.0;
         // SAFETY: Physical device handles remain valid for this instance's
         // lifetime.
@@ -304,10 +325,43 @@ impl Gpu {
             let raw = unsafe { vk.create_device(physical, &info, None)? };
             // SAFETY: The requested queue is at index zero in this family.
             let queue = unsafe { raw.get_device_queue(family, 0) };
+            let device = |raw| {
+                Arc::new(Device {
+                    _instance: instance.clone(),
+                    raw,
+                    memory,
+                    limit: props.limits.max_memory_allocation_count,
+                    allocated: AtomicU32::new(0),
+                })
+            };
+            let copier = if import.as_ref().is_some_and(|s| s.detach.is_some()) {
+                // The same physical device and feature set allow a private
+                // optimal image to cross devices via OPAQUE_FD. A driver
+                // refusing the extra device leaves CPU detachment available.
+                // SAFETY: Exactly the supported device create info above.
+                match unsafe { vk.create_device(physical, &info, None) } {
+                    Ok(copy) => Some(Copier {
+                        lost: Arc::default(),
+                        // SAFETY: The same queue family and index are enabled.
+                        queue: Arc::new(Mutex::new(unsafe { copy.get_device_queue(family, 0) })),
+                        fd: khr::external_memory_fd::Device::new(vk, &copy),
+                        device: device(copy),
+                    }),
+                    Err(vk::Result::ERROR_DEVICE_LOST) => {
+                        // SAFETY: No object or submission was created on raw.
+                        unsafe { raw.destroy_device(None) };
+                        return Err(vk::Result::ERROR_DEVICE_LOST.into());
+                    }
+                    Err(_) => None,
+                }
+            } else {
+                None
+            };
             let imports = import.map(|max| dmabuf::Imports::new(vk, &raw, max));
             let export = can_export.then(|| khr::external_semaphore_fd::Device::new(vk, &raw));
             let mut gpu = Self {
-                _instance: instance,
+                device: device(raw.clone()),
+                copier,
                 identity,
                 raw,
                 family,
@@ -327,8 +381,6 @@ impl Gpu {
                     .expect("Vulkan device names are terminated")
                     .to_string_lossy()
                     .into_owned(),
-                memory,
-                allocated: Cell::new(0),
                 spares: Default::default(),
             };
             if gpu.imports.is_some() {
@@ -481,24 +533,72 @@ impl Gpu {
         bits: u32,
         flags: vk::MemoryPropertyFlags,
     ) -> Result<vk::DeviceMemory, Error> {
-        if self.allocated.get() >= self.limits.max_memory_allocation_count && !self.free_spares() {
-            return Err(Error::Busy);
-        }
-        let index = (0..self.memory.memory_type_count)
+        self.device.reserve().or_else(|error| {
+            if self.free_spares() {
+                self.device.reserve()
+            } else {
+                Err(error)
+            }
+        })?;
+        self.device.allocate_reserved(info, bits, flags, |info| {
+            self.with_reclaim(|| {
+                // SAFETY: The validated allocation and any import descriptor
+                // remain live until an allocation succeeds.
+                unsafe { self.raw.allocate_memory(info, None) }
+            })
+        })
+    }
+
+    pub fn free(&self, memory: vk::DeviceMemory) {
+        self.device.free(memory);
+    }
+}
+
+impl Device {
+    fn reserve(&self) -> Result<(), Error> {
+        // This is a count only. Access to resources is synchronized separately.
+        self.allocated
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                (n < self.limit).then(|| n + 1)
+            })
+            .map(|_| ())
+            .map_err(|_| Error::Busy)
+    }
+
+    pub fn allocate(
+        &self,
+        info: vk::MemoryAllocateInfo<'_>,
+        bits: u32,
+        flags: vk::MemoryPropertyFlags,
+    ) -> Result<vk::DeviceMemory, Error> {
+        self.reserve()?;
+        self.allocate_reserved(info, bits, flags, |info| {
+            // SAFETY: Worker-owned resources and import descriptors. A failed
+            // allocation never consumes the FD.
+            unsafe { self.raw.allocate_memory(info, None) }
+        })
+    }
+
+    fn allocate_reserved(
+        &self,
+        info: vk::MemoryAllocateInfo<'_>,
+        bits: u32,
+        flags: vk::MemoryPropertyFlags,
+        allocate: impl FnOnce(&vk::MemoryAllocateInfo<'_>) -> Result<vk::DeviceMemory, vk::Result>,
+    ) -> Result<vk::DeviceMemory, Error> {
+        let result = (0..self.memory.memory_type_count)
             .find(|&i| {
                 bits & (1 << i) != 0
                     && self.memory.memory_types[i as usize]
                         .property_flags
                         .contains(flags)
             })
-            .ok_or(Error::NoMemoryType)?;
-        let info = info.memory_type_index(index);
-        // SAFETY: Size and type mask are from this resource's requirements;
-        // import callers also intersect the FD memory mask and own the FD until
-        // success.
-        let memory = self.with_reclaim(|| unsafe { self.raw.allocate_memory(&info, None) })?;
-        self.allocated.set(self.allocated.get() + 1);
-        Ok(memory)
+            .ok_or(Error::NoMemoryType)
+            .and_then(|index| allocate(&info.memory_type_index(index)).map_err(Error::from));
+        if result.is_err() {
+            self.allocated.fetch_sub(1, Ordering::Relaxed);
+        }
+        result
     }
 
     pub fn free(&self, memory: vk::DeviceMemory) {
@@ -506,7 +606,7 @@ impl Gpu {
             // SAFETY: Only called by the owner after its image/buffer was
             // destroyed.
             unsafe { self.raw.free_memory(memory, None) };
-            self.allocated.set(self.allocated.get() - 1);
+            self.allocated.fetch_sub(1, Ordering::Relaxed);
         }
     }
 }
@@ -515,12 +615,16 @@ impl Drop for Gpu {
     fn drop(&mut self) {
         self.free_spares();
         self.pipeline.destroy(&self.raw);
-        // SAFETY: All GPU resources own this device through Rc and the queue
-        // was drained.
-        unsafe {
-            self.raw.destroy_semaphore(self.ownership, None);
-            self.raw.destroy_device(None);
-        }
+        // SAFETY: Only session-owned submissions use this semaphore.
+        unsafe { self.raw.destroy_semaphore(self.ownership, None) };
+    }
+}
+
+impl Drop for Device {
+    fn drop(&mut self) {
+        // SAFETY: The queue owner and every worker have released their last
+        // resource. A flight of unknown status retains its device instead.
+        unsafe { self.raw.destroy_device(None) };
     }
 }
 

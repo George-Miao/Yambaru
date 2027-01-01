@@ -18,6 +18,7 @@ Changes by [delivery item](docs/TODO.md). Unreleased unless dated.
 - **S10.1** `yam snapshot` now reports confirmed flip intervals and separates GPU rendering, packed readback and CPU display copies under each output's `timing`. Costs are in microseconds. Missing stages are omitted.
 - **S10.1** Vulkan can write SDR and HDR display codes directly to dedicated linear display buffers, without reading the packed image back to the CPU.
 - **S10.1** Eligible displays can now render the next desktop frame while a flip is pending. Input and client feedback still follow confirmed flips. `timing.gbm` identifies shared display buffers; unsupported paths keep the CPU copy.
+- **S10.1** Compatible linear DMA-BUFs from the same Xe GPU can be copied into private textures without passing pixels through the CPU. Other clients keep the existing upload path.
 - **S10.2** Added opt-in direct scanout for eligible fullscreen SDR buffers, variable refresh, color temperature controls and a shortcut to release pointer constraints.
 
 ## [S09](docs/TODO.md#s09) - Compatibility and sharing

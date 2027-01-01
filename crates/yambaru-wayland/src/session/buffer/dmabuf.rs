@@ -1,8 +1,8 @@
 //! Advertise only explicit single-plane linear RGB. Keep the supplied plane
 //! index, modifier and flags intact until validated, including on create_immed.
 
-use std::os::fd::{AsFd, OwnedFd};
-use std::sync::Mutex;
+use std::os::fd::OwnedFd;
+use std::sync::{Arc, Mutex};
 
 use smithay::backend::allocator::Fourcc;
 use wayland_protocols::wp::linux_dmabuf::zv1::server::zwp_linux_buffer_params_v1::{
@@ -14,7 +14,7 @@ use wayland_protocols::wp::linux_dmabuf::zv1::server::zwp_linux_dmabuf_v1::{
 use wayland_server::protocol::wl_buffer::{self, WlBuffer};
 use wayland_server::protocol::wl_shm;
 use wayland_server::{Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, Resource};
-use yambaru_render::{Format, Layout, Renderer};
+use yambaru_render::{ClientPlane, Format, Layout, Renderer};
 
 use super::State;
 
@@ -35,10 +35,7 @@ pub(in crate::session) fn shm_formats(renderer: &Renderer) -> impl Iterator<Item
     })
 }
 
-pub(super) struct Dma {
-    pub layout: Layout,
-    pub fd: OwnedFd,
-}
+pub(super) type Dma = Arc<ClientPlane>;
 
 pub(super) fn register(
     display: &DisplayHandle,
@@ -147,11 +144,8 @@ impl Planes {
         if flags != 0 || plane.modifier != LINEAR || !renderer.accepts(format, LINEAR) {
             return Ok(None);
         }
-        match renderer.validate_dmabuf(layout, LINEAR, plane.fd.as_fd()) {
-            Ok(()) => Ok(Some(Dma {
-                layout,
-                fd: plane.fd,
-            })),
+        match renderer.register_dmabuf(layout, LINEAR, plane.fd) {
+            Ok(plane) => Ok(Some(Arc::new(plane))),
             Err(yambaru_render::Error::InvalidLayout) => Err(Error::OutOfBounds),
             Err(_) => Ok(None),
         }

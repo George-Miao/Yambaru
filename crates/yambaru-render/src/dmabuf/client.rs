@@ -1,9 +1,16 @@
+mod origin;
+mod transfer;
+
 use std::cell::RefCell;
 use std::io;
 use std::os::fd::{BorrowedFd, OwnedFd};
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
+
+pub use origin::ClientPlane;
+pub(crate) use transfer::Detach;
+pub use transfer::Transfer;
 
 use super::{Allocation, Imports, snapshot};
 use crate::lease::{Commit, Read};
@@ -17,14 +24,18 @@ const MAX_BYTES: u64 = 256 << 20;
 
 const QUEUED: u8 = 0;
 const RUNNING: u8 = 1;
-const REAPING: u8 = 2;
-const DONE: u8 = 3;
+const TRANSFER: u8 = 2;
+const REAPING: u8 = 3;
+const DONE: u8 = 4;
 
-// The normal worker wakes its own join handle. Only a failed exchange
-// handed to the reaper can outlive that wakeup.
+// GPU transfers and CPU exchanges handed to the reaper can outlive the
+// originating task. Retire their reads independently of its join result.
 #[derive(Debug, Default)]
 struct Status {
     phase: AtomicU8,
+    abandoned: AtomicBool,
+    sealed: AtomicBool,
+    copied: AtomicBool,
     waiter: Mutex<Option<Waker>>,
 }
 
@@ -32,7 +43,7 @@ impl Status {
     fn poll(&self, cx: &mut Context<'_>) -> Poll<()> {
         match self.phase.load(Ordering::Acquire) {
             DONE => Poll::Ready(()),
-            REAPING => {
+            TRANSFER | REAPING => {
                 let mut waiter = self.waiter.lock().unwrap();
                 if self.phase.load(Ordering::Acquire) == DONE {
                     return Poll::Ready(());
@@ -94,11 +105,7 @@ impl CopyJob {
     /// Cache synchronization may wait for a producer even after the commit's
     /// original acquire fence signals. This method never touches Vulkan.
     pub fn run(self) -> Result<Pixels, Error> {
-        self.source
-            .state
-            .phase
-            .compare_exchange(QUEUED, RUNNING, Ordering::AcqRel, Ordering::Acquire)
-            .map_err(|_| io::Error::from(io::ErrorKind::Interrupted))?;
+        self.source.start()?;
         let bytes = self.target.copy(self.source, self.layout, self.extent)?;
         Ok(Pixels {
             commit: self.commit,
@@ -120,6 +127,14 @@ impl Source {
         }
     }
 
+    fn start(&self) -> io::Result<()> {
+        self.state
+            .phase
+            .compare_exchange(QUEUED, RUNNING, Ordering::AcqRel, Ordering::Acquire)
+            .map(|_| ())
+            .map_err(|_| io::ErrorKind::Interrupted.into())
+    }
+
     #[cfg(target_arch = "x86_64")]
     pub fn defer(&self) {
         let _ = self.state.phase.compare_exchange(
@@ -133,7 +148,10 @@ impl Source {
 
 impl Drop for Source {
     fn drop(&mut self) {
-        if self.state.phase.swap(DONE, Ordering::Release) == REAPING {
+        if matches!(
+            self.state.phase.swap(DONE, Ordering::Release),
+            TRANSFER | REAPING
+        ) {
             let waiter = self.state.waiter.lock().unwrap().take();
             if let Some(waker) = waiter {
                 waker.wake();
@@ -162,13 +180,22 @@ impl Pending {
         ) {
             return Err(self.read);
         }
+        self.finish();
         Ok(())
+    }
+
+    fn finish(self) {
+        if self.state.abandoned.load(Ordering::Acquire) {
+            self.read.abandon();
+        }
     }
 }
 
 #[derive(Default)]
 pub(crate) struct Copies {
     pending: RefCell<Vec<Pending>>,
+    origin: origin::Origin,
+
     #[cfg(target_arch = "x86_64")]
     readers: snapshot::stream::Pool,
 }
@@ -179,6 +206,17 @@ impl Copies {
             .borrow()
             .iter()
             .any(|p| p.allocation == allocation)
+    }
+
+    fn admit(&self, allocation: Allocation, bytes: u64) -> Result<(), Error> {
+        let pending = self.pending.borrow();
+        if pending.len() >= MAX_PENDING
+            || pending.iter().map(|p| p.bytes).sum::<u64>() + bytes > MAX_BYTES
+            || self.contains(allocation)
+        {
+            return Err(Error::Busy);
+        }
+        Ok(())
     }
 }
 
@@ -236,6 +274,43 @@ impl Renderer {
         Ok(())
     }
 
+    fn admit(
+        &self,
+        layout: Layout,
+        modifier: u64,
+        fd: BorrowedFd<'_>,
+    ) -> Result<(&Imports, Allocation, u64), Error> {
+        let (imports, allocation, bytes) = self.client_plane(layout, modifier, fd)?;
+        if imports.live.borrow().contains(&allocation) {
+            return Err(Error::Busy);
+        }
+        self.copies.admit(allocation, bytes)?;
+        Ok((imports, allocation, bytes))
+    }
+
+    fn worker(&self, layout: Layout, modifier: u64, read: &Read) -> Result<(Source, usize), Error> {
+        let fd = read.dmabuf().ok_or(Error::InvalidDmaBuf)?;
+        let (_, allocation, bytes) = self.admit(layout, modifier, fd)?;
+        Ok((self.retain_worker(read, allocation, bytes)?, bytes as usize))
+    }
+
+    fn retain_worker(
+        &self,
+        read: &Read,
+        allocation: Allocation,
+        bytes: u64,
+    ) -> Result<Source, Error> {
+        let fd = read.dmabuf().ok_or(Error::InvalidDmaBuf)?;
+        let source = Source::new(fd.try_clone_to_owned()?);
+        self.copies.pending.borrow_mut().push(Pending {
+            allocation,
+            bytes,
+            read: read.clone(),
+            state: Arc::clone(&source.state),
+        });
+        Ok(source)
+    }
+
     /// Retain the acquired read until the copy ends. Revalidate the actual
     /// lease FD, never a caller-supplied alias. Retry [`Error::Busy`] after
     /// retirement, including when reusing an allocation with a new layout.
@@ -245,34 +320,17 @@ impl Renderer {
         modifier: u64,
         read: &Read,
     ) -> Result<CopyJob, Error> {
-        let fd = read.dmabuf().ok_or(Error::InvalidDmaBuf)?;
-        let (imports, allocation, bytes) = self.client_plane(layout, modifier, fd)?;
-        if imports.live.borrow().contains(&allocation) || self.copies.contains(allocation) {
-            return Err(Error::Busy);
-        }
-        let mut pending = self.copies.pending.borrow_mut();
-        if pending.len() == MAX_PENDING
-            || pending.iter().map(|p| p.bytes).sum::<u64>() + bytes > MAX_BYTES
-        {
-            return Err(Error::Busy);
-        }
-        let job = CopyJob {
-            source: Source::new(fd.try_clone_to_owned()?),
+        let (source, extent) = self.worker(layout, modifier, read)?;
+        Ok(CopyJob {
+            source,
             layout,
-            extent: bytes as usize,
+            extent,
             target: snapshot::Target {
                 #[cfg(target_arch = "x86_64")]
                 slot: self.copies.readers.reserve(layout),
             },
             commit: read.commit(),
-        };
-        pending.push(Pending {
-            allocation,
-            bytes,
-            read: read.clone(),
-            state: Arc::clone(&job.source.state),
-        });
-        Ok(job)
+        })
     }
 
     /// Also watch for read completions that outlive a failed copy task.
@@ -284,6 +342,14 @@ impl Renderer {
             }
         }
         Poll::Pending
+    }
+
+    /// Close every outstanding submission ticket without waiting for a
+    /// driver lock. Already claimed reads still need a confirmed completion.
+    pub fn cancel_transfers(&self) {
+        for pending in self.copies.pending.borrow().iter() {
+            pending.state.sealed.store(true, Ordering::Release);
+        }
     }
 
     /// Release completed and canceled reads on the session thread. Call
@@ -301,7 +367,7 @@ impl Renderer {
             let completed = pending.swap_remove(index);
             drop(pending);
             // A release callback may immediately reuse the allocation.
-            drop(completed);
+            completed.finish();
         }
     }
 }
@@ -338,6 +404,38 @@ mod tests {
         std::thread::spawn(move || drop(source)).join().unwrap();
         assert!(observer.0.load(Ordering::Acquire));
         assert!(state.poll(&mut cx).is_ready());
+    }
+
+    #[test]
+    fn uncertain_gpu_completion_denies_reuse_even_after_a_scanout_hold_ends() {
+        let id = Commit {
+            epoch: 1,
+            surface: 2,
+            generation: 1,
+            serial: 3,
+        };
+        let released = Rc::new(Cell::new(None));
+        let observed = released.clone();
+        let lease = Lease::ready(id, move |_, result| {
+            observed.set(Some(result.unwrap_err().kind()));
+        });
+        let read = lease.read(id).unwrap();
+        let scanout = read.clone();
+        drop(lease);
+        let pending = Pending {
+            allocation: Allocation(1, 2),
+            bytes: 4096,
+            read,
+            state: Arc::new(Status {
+                phase: AtomicU8::new(DONE),
+                abandoned: AtomicBool::new(true),
+                ..Status::default()
+            }),
+        };
+        pending.finish();
+        assert_eq!(released.get(), None);
+        drop(scanout);
+        assert_eq!(released.get(), Some(io::ErrorKind::ConnectionAborted));
     }
 
     #[test]

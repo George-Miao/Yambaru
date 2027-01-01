@@ -17,7 +17,7 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::future::poll_fn;
 use std::io;
-use std::os::fd::OwnedFd;
+use std::os::fd::{AsFd, OwnedFd};
 use std::rc::Rc;
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
@@ -392,6 +392,8 @@ impl Buffers {
         if let Some(gpu) = &mut self.gpu
             && gpu.global.is_some()
         {
+            gpu.renderer
+                .set_client_device(device.as_ref().map(|fd| fd.as_fd()));
             gpu.timelines.set_device(display, device);
         }
     }
@@ -720,6 +722,7 @@ impl Buffers {
                 gpu.display.disable_global::<State>(global);
             }
         }
+        gpu.renderer.set_client_device(None);
         gpu.timelines.set_device(&gpu.display, None);
         gpu.batches.clear();
         for surface in gpu
@@ -732,25 +735,44 @@ impl Buffers {
             });
         }
         gpu.surfaces.clear();
-        let mut result = Ok(());
-        while let Some(job) = gpu.jobs.last() {
-            poll_fn(|cx| job.poll_ready(cx)).await;
-            gpu.renderer.retire_copies();
-            result = result.and(gpu.jobs.pop().unwrap().finish(&gpu.renderer, None));
+        if gpu.jobs.is_empty() && gpu.renderer.retire_copies() == 0 {
+            return gpu.releases.check();
         }
-        if gpu.renderer.retire_copies() != 0 {
-            // A stalled exporter must not prevent terminal shutdown. On a
-            // timeout, renderer teardown leaves any outstanding lease pinned.
-            let retired = poll_fn(|cx| {
-                while gpu.renderer.retire_copies() != 0 {
-                    std::task::ready!(gpu.renderer.poll_copy_release(cx));
+        let mut failure = None;
+        // Retire reads independently of join results. A canceled transfer
+        // may still be inside the driver, and one stalled importer must not
+        // prevent another surface's confirmed release before the final flush.
+        let retired = poll_fn(|cx| {
+            loop {
+                let pending = gpu.renderer.retire_copies();
+                if let Some(index) = gpu
+                    .jobs
+                    .iter()
+                    .position(|job| job.poll_ready(cx).is_ready())
+                {
+                    let job = gpu.jobs.swap_remove(index);
+                    if let Err(error) = job.finish(&gpu.renderer, None) {
+                        failure.get_or_insert(error);
+                    }
+                    continue;
                 }
-                Poll::Ready(())
-            });
-            compio::time::timeout(Duration::from_secs(1), retired)
-                .await
-                .map_err(|_| io::ErrorKind::TimedOut)?;
+                if pending == 0 && gpu.jobs.is_empty() {
+                    return Poll::Ready(());
+                }
+                std::task::ready!(gpu.renderer.poll_copy_release(cx));
+            }
+        });
+        // On timeout the worker pins its device. Renderer teardown cannot
+        // signal reuse for a read whose completion has not been established.
+        if compio::time::timeout(Duration::from_secs(1), retired)
+            .await
+            .is_err()
+        {
+            gpu.renderer.cancel_transfers();
+            gpu.jobs.clear();
+            gpu.renderer.retire_copies();
+            return Err(io::ErrorKind::TimedOut.into());
         }
-        result.and(gpu.releases.check())
+        failure.map_or(Ok(()), Err).and(gpu.releases.check())
     }
 }

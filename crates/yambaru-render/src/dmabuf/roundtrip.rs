@@ -9,7 +9,7 @@ use crate::image::HOST;
 use crate::lease::{Commit, Flip, Lease, Output, Scanout};
 use crate::{Draw, Plan, Target};
 
-fn export(renderer: &Renderer) -> Result<(OwnedFd, Layout), Error> {
+pub(super) fn export(renderer: &Renderer) -> Result<(OwnedFd, Layout), Error> {
     export_format(renderer, Format::Xrgb8888)
 }
 

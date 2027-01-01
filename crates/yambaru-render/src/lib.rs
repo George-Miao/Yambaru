@@ -16,7 +16,7 @@ mod scene;
 mod window;
 
 pub use device::DrmNode;
-pub use dmabuf::{CopyJob, Pixels, Scanout};
+pub use dmabuf::{ClientPlane, CopyJob, Pixels, Scanout, Transfer};
 pub use frame::{Frame, History, Renderer, Timings};
 pub use image::{DisplayCalibration, Texture, Upload};
 pub use scene::{Draw, Error, Format, Layout, Plan, Target, Transform};

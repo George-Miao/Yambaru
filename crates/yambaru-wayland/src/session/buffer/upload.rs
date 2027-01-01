@@ -2,13 +2,14 @@ use std::{
     cell::{Cell, RefCell},
     collections::HashMap,
     io,
+    os::fd::AsFd,
     pin::Pin,
     rc::{Rc, Weak},
     task::{Context, Poll, Waker},
     time::Instant,
 };
 
-use compio::runtime::{JoinHandle, spawn_blocking};
+use compio::runtime::{JoinHandle, spawn, spawn_blocking};
 use smithay::wayland::shm::with_buffer_contents;
 use wayland_protocols::wp::{
     linux_drm_syncobj::v1::server::wp_linux_drm_syncobj_surface_v1,
@@ -111,7 +112,7 @@ impl Releases {
             drop(usage);
         };
         let (layout, lease, source) = if let Some(Some(dma)) = buffer.data::<Option<Dma>>() {
-            let Ok(fd) = dma.fd.try_clone() else {
+            let Ok(fd) = dma.as_fd().try_clone_to_owned() else {
                 self.failure
                     .set(Some(io::Error::other("could not retain DMA-BUF plane")));
                 return None;
@@ -138,7 +139,7 @@ impl Releases {
                 // protocol violation by a previously admitted DMA-BUF.
                 Lease::implicit(id, fd, report).ok()?
             };
-            (dma.layout, lease, Source::Dma(buffer.downgrade()))
+            (dma.layout(), lease, Source::Dma(buffer))
         } else {
             let layout = with_buffer_contents(&buffer, |_, len, data| {
                 let layout = Layout {
@@ -184,8 +185,10 @@ pub(in crate::session) struct Content {
 
 enum Source {
     Shm(WlBuffer),
-    Dma(wayland_server::Weak<WlBuffer>),
+    Dma(WlBuffer),
 }
+
+type Offer = (Read, wayland_server::Weak<WlBuffer>);
 
 enum Storage {
     Client {
@@ -193,7 +196,7 @@ enum Storage {
         source: Source,
         wait: Option<Wait>,
     },
-    Copying(Option<(Read, wayland_server::Weak<WlBuffer>)>),
+    Copying(Option<Offer>),
     Ready(Rc<Texture>),
     Failed,
 }
@@ -201,6 +204,8 @@ enum Storage {
 enum Wait {
     Fence(Wake),
     Submission(Instant),
+    Job(Option<Offer>),
+    Fallback,
 }
 
 impl Content {
@@ -261,7 +266,9 @@ impl Content {
         else {
             return Ok(());
         };
-        if matches!(wait, Some(Wait::Submission(time)) if *time > Instant::now()) {
+        if matches!(wait, Some(Wait::Job(_)))
+            || matches!(wait, Some(Wait::Submission(time)) if *time > Instant::now())
+        {
             return Ok(());
         }
         let read = match lease.read(self.id) {
@@ -280,30 +287,42 @@ impl Content {
                 return Ok(());
             }
         };
-        *wait = None;
+        let fallback = matches!(wait, Some(Wait::Fallback));
+        if !fallback {
+            *wait = None;
+        }
         *storage = match source {
             Source::Shm(shm) => match upload_shm(renderer, shm, self.layout)? {
                 Some(texture) => Storage::Ready(Rc::new(texture)),
                 None => Storage::Failed,
             },
-            Source::Dma(buffer) => match renderer.copy_dmabuf(self.layout, LINEAR, &read) {
-                Ok(copy) => {
-                    jobs.push(Job {
-                        target: Rc::downgrade(self),
-                        handle: RefCell::new(spawn_blocking(move || copy.run())),
-                        result: RefCell::new(None),
-                    });
-                    // The renderer independently pins its worker's read.
-                    // Displacing this content can drop our offer immediately.
-                    Storage::Copying(
-                        (planes && self.layout.format == Format::Xrgb8888)
-                            .then(|| (read, buffer.clone())),
-                    )
+            Source::Dma(buffer) => {
+                match Work::start(renderer, buffer, self.layout, &read, fallback) {
+                    Ok(work) => {
+                        let copy = matches!(work, Work::Copy(_));
+                        let offer = (!matches!(work, Work::Probe(_))
+                            && planes
+                            && self.layout.format == Format::Xrgb8888)
+                            .then(|| (read, buffer.downgrade()));
+                        jobs.push(Job {
+                            target: Rc::downgrade(self),
+                            work: RefCell::new(work),
+                        });
+                        if !copy {
+                            // Preserve the lease for a possible CPU fallback.
+                            // Supersession drops it, not the renderer's read.
+                            *wait = Some(Wait::Job(offer));
+                            return Ok(());
+                        }
+                        Storage::Copying(offer)
+                    }
+                    Err(Error::Busy) => return Ok(()),
+                    Err(Error::Io(_) | Error::InvalidDmaBuf | Error::InvalidLayout) => {
+                        Storage::Failed
+                    }
+                    Err(error) => return Err(io::Error::other(error)),
                 }
-                Err(Error::Busy) => return Ok(()),
-                Err(Error::Io(_) | Error::InvalidDmaBuf | Error::InvalidLayout) => Storage::Failed,
-                Err(error) => return Err(io::Error::other(error)),
-            },
+            }
         };
         Ok(())
     }
@@ -321,7 +340,7 @@ impl super::Buffers {
                     && let Storage::Client { source, .. } = &mut *content.storage.borrow_mut()
                     && let Source::Shm(shm) = source
                 {
-                    *source = Source::Dma(shm.downgrade());
+                    *source = Source::Dma(shm.clone());
                     removed += 1;
                 }
             });
@@ -349,23 +368,77 @@ fn upload_shm(
 
 pub(super) struct Job {
     target: Weak<Content>,
-    handle: RefCell<JoinHandle<Result<Pixels, Error>>>,
-    result: RefCell<Option<io::Result<Result<Pixels, Error>>>>,
+    work: RefCell<Work>,
+}
+
+enum Work {
+    Probe(JoinHandle<()>),
+    Copy(JoinHandle<Result<Pixels, Error>>),
+    Transfer(JoinHandle<io::Result<Completed>>),
+    Ready(io::Result<Completed>),
+}
+
+enum Completed {
+    Probe,
+    Copy(Result<Pixels, Error>),
+    Transfer(Commit, Option<Texture>),
+}
+
+impl Work {
+    fn start(
+        renderer: &Renderer,
+        buffer: &WlBuffer,
+        layout: Layout,
+        read: &Read,
+        fallback: bool,
+    ) -> Result<Self, Error> {
+        if !fallback && let Some(Some(plane)) = buffer.data::<Option<Dma>>() {
+            if let Some(probe) = renderer.probe_dmabuf(plane, read)? {
+                return Ok(Self::Probe(spawn_blocking(probe)));
+            }
+            if let Some((transfer, run)) = renderer.transfer_dmabuf(plane, read)? {
+                let worker = spawn_blocking(run);
+                return Ok(Self::Transfer(spawn(async move {
+                    let id = transfer.commit();
+                    let texture = transfer
+                        .wait(async { worker.await.map_err(io::Error::from)? })
+                        .await
+                        .map_err(io::Error::other)?;
+                    Ok(Completed::Transfer(id, texture))
+                })));
+            }
+        }
+        let copy = renderer.copy_dmabuf(layout, LINEAR, read)?;
+        Ok(Self::Copy(spawn_blocking(move || copy.run())))
+    }
 }
 
 impl Job {
     pub fn poll_ready(&self, cx: &mut Context<'_>) -> Poll<()> {
-        let mut handle = self.handle.borrow_mut();
-        if self.result.borrow().is_none() {
-            let result = std::task::ready!(Pin::new(&mut *handle).poll(cx));
-            self.result
-                .replace(Some(result.map_err(|e| io::Error::other(e.to_string()))));
-        }
+        let mut work = self.work.borrow_mut();
+        let result = match &mut *work {
+            Work::Probe(handle) => std::task::ready!(Pin::new(handle).poll(cx))
+                .map(|_| Completed::Probe)
+                .map_err(io::Error::from),
+            Work::Copy(handle) => std::task::ready!(Pin::new(handle).poll(cx))
+                .map(Completed::Copy)
+                .map_err(io::Error::from),
+            Work::Transfer(handle) => std::task::ready!(Pin::new(handle).poll(cx))
+                .map_err(io::Error::from)
+                .and_then(|result| result),
+            Work::Ready(_) => return Poll::Ready(()),
+        };
+        *work = Work::Ready(result);
         Poll::Ready(())
     }
 
     pub fn finished(&self) -> bool {
-        let finished = self.handle.borrow().is_finished();
+        let finished = match &*self.work.borrow() {
+            Work::Probe(task) => task.is_finished(),
+            Work::Copy(task) => task.is_finished(),
+            Work::Transfer(task) => task.is_finished(),
+            Work::Ready(_) => return true,
+        };
         finished
             && self
                 .poll_ready(&mut Context::from_waker(Waker::noop()))
@@ -373,22 +446,40 @@ impl Job {
     }
 
     pub fn finish(self, renderer: &Renderer, planes: Option<&mut Vec<Plane>>) -> io::Result<()> {
-        let pixels = self.result.into_inner().unwrap()?;
+        let Work::Ready(result) = self.work.into_inner() else {
+            unreachable!("job is complete")
+        };
+        let completed = result?;
         let Some(content) = self.target.upgrade() else {
             return Ok(());
         };
-        let copying = content.storage.replace(Storage::Failed);
-        let Ok(pixels) = pixels else {
-            return Ok(());
+        let retry = match &completed {
+            Completed::Probe => Some(None),
+            Completed::Transfer(commit, None) if *commit == content.id => {
+                Some(Some(Wait::Fallback))
+            }
+            _ => None,
         };
-        if pixels.commit() != content.id {
+        if let Some(retry) = retry {
+            if let Storage::Client { wait, .. } = &mut *content.storage.borrow_mut() {
+                *wait = retry;
+            }
             return Ok(());
         }
-        let texture = renderer
-            .upload(pixels.layout(), pixels.bytes())
-            .map_err(io::Error::other)?;
+        let copying = content.storage.replace(Storage::Failed);
+        let texture = match completed {
+            Completed::Transfer(commit, Some(texture)) if commit == content.id => texture,
+            Completed::Copy(Ok(pixels)) if pixels.commit() == content.id => renderer
+                .upload(pixels.layout(), pixels.bytes())
+                .map_err(io::Error::other)?,
+            _ => return Ok(()),
+        };
         content.storage.replace(Storage::Ready(Rc::new(texture)));
-        if let Storage::Copying(Some((read, buffer))) = copying
+        if let Storage::Copying(Some((read, buffer)))
+        | Storage::Client {
+            wait: Some(Wait::Job(Some((read, buffer)))),
+            ..
+        } = copying
             && let Some(planes) = planes
             && buffer.upgrade().is_ok()
         {

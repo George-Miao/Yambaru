@@ -135,7 +135,8 @@ Framework Laptop 13 Pro: Linux 7.3.9, Intel `xe`, `eDP-1` at 2880x1920, 120 Hz, 
 - [x] **S10.1** Use up to three shared display buffers per eligible output. Retry temporary backpressure and fall back to dumb buffers after rejection. Dual VKMS verified the fallback, direct scanout, mirrors, lock and hotplug.
 - [x] **S10.1** Render one desktop frame ahead of a pending flip without publishing its state. Check feedback, hit regions, reversal, discard, disconnect and measured vblank sequence wrap.
 - [ ] **S10.1** Verify `timing.gbm` and sustained frame pacing on the Framework. The software guest does not prove that Xe accepts the shared display buffers.
-- [ ] **S10.1** Import compatible client DMA-BUFs without a CPU copy and retire every acquired read safely.
+- [x] **S10.1** Detach verified same-device linear client buffers on a private Vulkan queue. Guest checks covered rewrite after release, denied submission, cancellation, copier loss, delayed fences and independent scanout reads.
+- [ ] **S10.1** Verify which Tern and browser buffers qualify on physical Xe. The guest proves the GPU copy, not native exporter identification.
 - [x] **S10.1** Reuse layout while a gesture only translates windows. Check reversal, clamping, cropping and updates during a swipe.
 - [ ] **S10.1** Reuse composed workspace pages during translation. Invalidate them on content and geometry changes.
 - [ ] **S10.1** Repeat the 120 Hz Framework comparison after the motion and redraw fixes. Investigate the reported 40 to 60 FPS by timing the full-frame readback and display buffer copy separately from GPU rendering.
