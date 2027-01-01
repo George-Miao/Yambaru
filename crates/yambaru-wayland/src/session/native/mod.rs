@@ -136,7 +136,7 @@ impl NativeStatus<'_> {
     pub fn outputs(&self) -> impl Iterator<Item = NativeOutput<'_>> {
         let measure = self.active && !self.state.locked();
         self.screens.iter().map(move |screen| {
-            let (sample, timing) = if measure && screen.ready() {
+            let (fps, timing) = if measure && screen.ready() {
                 rate::snapshot(&screen.head)
             } else {
                 (None, None)
@@ -166,8 +166,10 @@ impl NativeStatus<'_> {
                 rotation: screen.head.current_transform().degrees(),
                 scale: screen.head.current_scale().fractional_scale(),
                 presented_frame: screen.receipt.frame(),
-                fps: sample.map(|s| s.fps),
-                last_frame_us: sample.map(|s| s.last_frame_us),
+                fps,
+                last_frame_us: timing
+                    .as_ref()
+                    .and_then(|t| t.flip_intervals_us().last().copied()),
                 timing,
                 workspace: self.state.workspace_status(screen.mode.id.get() as usize),
                 signal: screen.reported_signal(),
@@ -774,6 +776,7 @@ impl Native {
                                 cost.filter(|(pending, _)| *pending == frame)
                                     .map(|(_, cost)| cost)
                                     .unwrap_or_default(),
+                                state.shown_motion(id.get() as usize),
                             );
                         }
                     } else {

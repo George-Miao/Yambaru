@@ -137,7 +137,7 @@ Framework Laptop 13 Pro: Linux 7.3.9, Intel `xe`, `eDP-1` at 2880x1920, 120 Hz, 
 - [x] **S10.1** Verify shared display buffers on the Framework. Xe reported `timing.gbm` on all 31 settled action receipts, with no packed readback or CPU display copy reported. The initial modeset used the copy path.
 - [x] **S10.1** Preserve the rendered successor when motion changes only a stationary pointer's local coordinates. In the isolated test, all three renders survived remapping and an input-region commit still replaced the stale one.
 - [ ] **S10.1** Reuse eligible workspace content alongside mixed window trees at 170% with Waybar, wallpaper and FPS visible.
-- [ ] **S10.1** Start the FPS sample at the first confirmed motion frame. Keep idle boundaries and missed refreshes in the raw output timings.
+- [x] **S10.1** Start the FPS sample at the first confirmed motion frame. Replaying 4,014 Framework flips reduced active readings in the 40s from 155 to 10 without changing any raw interval. This measures the counter, not a rendering speedup.
 - [ ] **S10.1** Bound intermediate image allocations while a window grows to the work area. Check the first expansion separately from warmed slots.
 - [ ] **S10.1** Sustain 120 Hz in both workspace directions. Locate the two-refresh intervals during return to Tern and distinguish the long tail from motion before changing pacing.
 - [x] **S10.1** Detach verified same-device linear client buffers on a private Vulkan queue. Guest checks covered rewrite after release, denied submission, cancellation, copier loss, delayed fences and independent scanout reads.

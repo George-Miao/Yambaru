@@ -153,8 +153,12 @@ impl State {
         self.picture(id).map_or(&[], |picture| &picture.visuals)
     }
 
+    pub(in crate::session) fn shown_motion(&self, id: usize) -> bool {
+        self.picture(id).is_some_and(Picture::active)
+    }
+
     pub(in crate::session) fn scene_active(&self, id: usize) -> bool {
-        self.scene_profile().is_some() && self.picture(id).is_some_and(Picture::active)
+        self.scene_profile().is_some() && self.shown_motion(id)
     }
 
     pub(in crate::session) fn scene_deadline(&self, id: usize) -> Option<Instant> {

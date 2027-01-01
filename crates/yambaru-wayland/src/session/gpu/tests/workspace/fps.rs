@@ -4,7 +4,10 @@ use wayland_server::ListeningSocket;
 use yambaru_color::Kind;
 
 use super::super::cast;
-use super::{Session, TestInput, columns, render_desktop, unshaded, wait};
+use super::{
+    SceneProfile, Session, TestInput, Timing, columns, render_desktop, settle, unshaded, wait,
+};
+use crate::keyboard::Action;
 use crate::session::cast::tests::Portal;
 use crate::session::{Target, native};
 
@@ -97,6 +100,32 @@ fn scanout(session: &Session) -> [usize; 7] {
         let offset = (y * 640 + x) * 4;
         image[offset..offset + 3].iter().all(|&v| v > 180)
     })
+}
+
+#[test]
+#[ignore = "requires isolated Lavapipe"]
+fn a_profile_reload_cannot_reclassify_an_in_flight_motion_frame() {
+    render_desktop(async |session| {
+        let _tiles = columns(session).await;
+        session
+            .set_workspace_scene(SceneProfile {
+                timing: Timing::new(0, 200, 200, 0, 0).unwrap(),
+                ..Default::default()
+            })
+            .unwrap();
+        settle(session).await;
+        session.state.shortcut(Action::MoveColumnLeft, None);
+        let frame = wait(session, 0).await;
+        assert!(!session.state.shown_motion(0));
+        session
+            .state
+            .install_workspace_scene(None, Default::default());
+        assert!(session.flip(frame, session.state.started.elapsed(), frame.frame));
+        assert!(session.state.shown_motion(0));
+        assert!(!session.state.scene_active(0));
+        settle(session).await;
+        assert!(!session.state.shown_motion(0));
+    });
 }
 
 #[test]

@@ -242,8 +242,8 @@ pub struct Output {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mirrored_frame: Option<MirroredFrame>,
 
-    /// Confirmed flips per second, rounded to the nearest integer. Absent
-    /// while idle, protected or without two recent flips in this generation.
+    /// Confirmed flips per second. A new desktop animation starts a fresh
+    /// sample. Absent while idle, protected or without two recent samples.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fps: Option<u32>,
 
@@ -263,8 +263,8 @@ pub struct Output {
     pub workspace: Option<Workspace>,
 }
 
-/// Oldest to newest measured intervals in the FPS window, plus the latest
-/// confirmed frame's costs. Missing costs are unavailable, not zero.
+/// Oldest to newest measured intervals, including gaps before animations,
+/// plus the latest confirmed frame's costs. Missing costs are not zero.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct FrameTiming {
     pub flip_intervals_us: Vec<u32>,
