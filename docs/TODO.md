@@ -72,6 +72,8 @@ Work in this order where prerequisites allow. These follow-ups do not change the
 
 Physical drag and fast-start tests belong to S02. The VM confirmed device recognition only.
 
+**S00.1** Use the pinned development shell for omp's Rust language server, including standard library sources. Check navigation across crate boundaries from outside the shell.
+
 **S00.3** The nine private session suites ran 187 Wayland harness cases under feature names. All 108 selected WLCS cases passed with the renamed fixture patch. The input trace replayed identically twice and the six retired numbered selectors returned usage errors. The native, headless, renderer and color Nix checks evaluated; this rename did not repeat the VM runs.
 
 ## S01

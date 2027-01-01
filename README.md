@@ -1784,6 +1784,11 @@ Use x86_64 Linux with Nix and the `nix-command` and `flakes` experimental
 features enabled. Run these commands from the checkout root. No global Rust or
 libinput installation is needed.
 
+The shell includes `rust-analyzer` and matching standard library sources.
+From the checkout root, omp starts the server through `nix develop` even
+when launched outside the shell. In an existing session, use `lsp reload --file '*'`
+to pick up the project configuration.
+
 ```sh
 nix develop -c cargo xtask verify
 nix build

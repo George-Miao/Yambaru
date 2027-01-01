@@ -186,6 +186,10 @@ Changes are grouped by [delivery stage](docs/TODO.md) and use the same item IDs 
 
 ## [S00](docs/TODO.md#s00) - Build and contracts
 
+### Unreleased
+
+- **S00.1** Added `rust-analyzer` and standard library sources to the devshell. omp starts the server in that shell without a system-wide Rust installation.
+
 ### 2026-12-25
 
 - **S00.1** Added a pinned Nix devshell and locked Rust workspace. `nix develop -c cargo fmt --all` uses nightly rustfmt for the Rust 2024 profile and groups imports as specified in [rustfmt.toml](rustfmt.toml). The compiler stays on stable. Shared dependency versions and paths now live in `[workspace.dependencies]`. The shell, package and tests use libinput 1.32.0 with only the three-finger drag patch. The system library is unchanged.

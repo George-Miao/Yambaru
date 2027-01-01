@@ -18,6 +18,7 @@ pkgs.devshell.mkShell {
     ++ deps.testTools
     ++ [
       pkgs.rustc
+      pkgs.rust-analyzer
       pkgs.cargo
       rustfmt
       pkgs.clippy
@@ -34,6 +35,10 @@ pkgs.devshell.mkShell {
     ];
 
   env = [
+    {
+      name = "RUST_SRC_PATH";
+      value = pkgs.rustPlatform.rustLibSrc;
+    }
     {
       name = "YAMBARU_LABEL_ATLAS";
       value = "${deps.labelAtlas}";

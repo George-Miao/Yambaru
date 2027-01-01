@@ -1,0 +1,10 @@
+{
+  "servers": {
+    "rust-analyzer": {
+      "command": "nix",
+      "args": ["develop", "-c", "rust-analyzer"],
+      "warmupTimeoutMs": 30000,
+      "initOptions": { "checkOnSave": false }
+    }
+  }
+}
