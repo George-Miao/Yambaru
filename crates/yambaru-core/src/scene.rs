@@ -3,6 +3,7 @@
 //! it keeps each surface's configure and presentation history across solves.
 
 mod focus;
+mod pan;
 mod recent;
 mod terminal;
 
@@ -11,6 +12,7 @@ use std::fmt;
 use std::rc::Rc;
 
 pub use focus::{Neighbor, Reveal, ScratchChange, valid_shortcut_name};
+pub use pan::Pan;
 pub use recent::{Choice, Visit, WindowScope};
 
 use crate::control::{Change, ColorKey, Content, Control, GrabId, Lifetime, Target, View};

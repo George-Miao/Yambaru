@@ -395,11 +395,15 @@ impl Pipeline {
         }
         // Keep fence retirement and previously submitted flips live during
         // the drain. Wake or cancellation always requests a complete repaint.
-        if std::mem::take(&mut state.dirty) && !native.as_ref().is_some_and(|n| n.paused()) {
-            if workspace {
-                state.update_workspaces()?;
-            } else if !covering {
-                state.refresh();
+        let dirty = std::mem::take(&mut state.dirty);
+        let motion = state.take_workspace_motion();
+        if (dirty || (workspace && motion)) && !native.as_ref().is_some_and(|n| n.paused()) {
+            if dirty {
+                if workspace {
+                    state.update_workspaces()?;
+                } else if !covering {
+                    state.refresh();
+                }
             }
             self.revision += 1;
             let now = Instant::now();

@@ -207,7 +207,10 @@ impl State {
     pub(super) fn navigation_changed(&mut self) {
         // Escape, keyboard selection and another pointing device invalidate
         // the pending touch, even if the next card has the same number.
-        self.workspaces.as_mut().unwrap().input.touch = None;
+        let lab = self.workspaces.as_mut().unwrap();
+        lab.input.touch = None;
+        lab.motion_pending = false;
+        lab.swipe = Default::default();
         self.sync_absolute();
         self.suppress_shortcuts();
         self.invalidate_activation();
@@ -336,8 +339,21 @@ impl State {
                 {
                     lab.navigation.cancel();
                 }
-                if !lab.navigation.active() || before != preview {
+                if !lab.navigation.active() {
                     self.navigation_changed();
+                } else if before != preview {
+                    // Within this sequence the output, origin and axis are
+                    // fixed. Crossing the origin can change the second page.
+                    match (before, preview) {
+                        (Some(Preview::Pan { .. }), Some(Preview::Pan { .. })) => {
+                            lab.motion_pending = true;
+                        }
+                        (
+                            Some(Preview::Switch { destination: a, .. }),
+                            Some(Preview::Switch { destination: b, .. }),
+                        ) if a == b => lab.motion_pending = true,
+                        _ => self.navigation_changed(),
+                    }
                 }
             }
             Phase::End { cancelled } => {

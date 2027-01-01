@@ -127,14 +127,15 @@ Framework Laptop 13 Pro: Linux 7.3.9, Intel `xe`, `eDP-1` at 2880x1920, 120 Hz, 
 - [x] **S10.1** [Compare rendering and motion](references/Compositor-Motion.md) and automate terminal and browser actions on Yambaru, niri and Hyprland.
 - [x] **S10.1** Show unchanged tiles on the first frame after focus, swaps and workspace return. Verified both directions with idle clients, late replies and a full configure queue.
 - [x] **S10.1** Copy only unchanged pixels from the previous Vulkan frame on partial redraws. Verify SDR and HDR edges against full redraws.
-- [ ] **S10.1** Check swipe release against the unchanged-size configure rule.
+- [x] **S10.1** Check both swipe directions with an idle client. Reuse matching geometry on release and wait on a concurrent resize.
 - [x] **S10.1** Redraw the desktop in full at 99% damage or above. Keep control-only receipts and smaller patches.
 - [ ] **S10.1** Report scanout copy, packed readback and flip intervals per output.
 - [x] **S10.1** Keep display buffers pinned through pending, confirmed and discarded flips. Check SDR and PQ fences, rejected commits and dumb-buffer recovery in KMS tests.
 - [ ] **S10.1** Resolve into shared Vulkan and KMS buffers with explicit fences and a dumb-buffer fallback.
 - [ ] **S10.1** Render one frame ahead of a pending flip without publishing its state.
 - [ ] **S10.1** Import compatible client DMA-BUFs without a CPU copy and retire every acquired read safely.
-- [ ] **S10.1** Reuse composed workspace pages and avoid recalculating layout during translation. Invalidate both on content and geometry changes.
+- [x] **S10.1** Reuse layout while a gesture only translates windows. Check reversal, clamping, cropping and updates during a swipe.
+- [ ] **S10.1** Reuse composed workspace pages during translation. Invalidate them on content and geometry changes.
 - [ ] **S10.1** Repeat the 120 Hz Framework comparison after the motion and redraw fixes. Investigate the reported 40 to 60 FPS by timing the full-frame readback and display buffer copy separately from GPU rendering.
 - [ ] **S10.1** Trace dispatch, configure, commit, GPU readiness and first confirmed flip. Separate distinct Tern images, small and full redraws and display completions. Measure physical pointer and typing latency.
 - [ ] **S10.1** Collect per-output median and p99 input, preparation, recording, submission and GPU times plus missed deadlines during scrolling, SDR capture and slow subscriptions on mixed-refresh HDR and SDR hardware. Bound background rates. Try a render thread only if justified.

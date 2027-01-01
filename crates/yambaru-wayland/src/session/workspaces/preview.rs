@@ -1,6 +1,9 @@
 //! Only accepted pixels supply overview targets. Passive layers grant no
 //! client input, callbacks, output membership or control.
 
+use std::cell::OnceCell;
+use std::num::NonZeroI32;
+
 use smithay::backend::renderer::Color32F;
 use smithay::utils::{Logical, Point};
 use yambaru_core::control::{Target, View};
@@ -16,6 +19,18 @@ use super::super::scene::{Layer, mapped_under};
 use super::super::shell::top;
 use super::Workspaces;
 use super::motion::Picture;
+
+#[cfg(all(test, feature = "test-input"))]
+mod tests;
+
+// A seat has one swipe. A new pair, release, or any ordinary scene
+// update drops both projections. Build only the pages actually sampled;
+// even a cache hit walks the current surface trees for this frame.
+#[derive(Default)]
+pub(super) struct Swipe {
+    pages: [OnceCell<Option<Vec<View>>>; 2],
+    pan: OnceCell<Option<scene::Pan>>,
+}
 
 #[derive(Default)]
 pub(super) struct Pass {
@@ -258,7 +273,17 @@ impl Workspaces {
                 workspace,
                 delta,
             } if id == output => {
-                self.collect_preview(&mut pass, output, spec, workspace, Some(delta))?;
+                if let Some(delta) = NonZeroI32::new(delta)
+                    && let Some(pan) = self
+                        .swipe
+                        .pan
+                        .get_or_init(|| self.scene.preview_pan(output, spec, delta))
+                {
+                    pass.views.extend(pan.views(delta));
+                    self.collect_views(&mut pass.layers, &pass.views)?;
+                } else {
+                    self.collect_preview(&mut pass, output, spec, workspace, Some(delta))?;
+                }
             }
             Preview::Switch {
                 output: id,
@@ -273,7 +298,12 @@ impl Workspaces {
                 } as i32;
                 let delta = delta.clamp(-extent, extent);
                 let adjacent = delta - delta.signum() * extent;
-                for (workspace, offset) in [(origin, delta), (destination, adjacent)] {
+                for (page, (workspace, offset)) in self
+                    .swipe
+                    .pages
+                    .iter()
+                    .zip([(origin, delta), (destination, adjacent)])
+                {
                     if offset.abs() == extent || delta == 0 && workspace == destination {
                         continue;
                     }
@@ -284,7 +314,10 @@ impl Workspaces {
                     };
                     *coordinate = coordinate.checked_add(offset)?;
                     pass.fits.push((workspace, Fit::new(area, slot, area)?));
-                    self.collect_preview(&mut pass, output, spec, workspace, None)?;
+                    let views = page
+                        .get_or_init(|| self.preview_views(output, spec, workspace, None))
+                        .as_ref()?;
+                    self.collect_views(&mut pass.layers, views)?;
                 }
             }
             Preview::Overview {
@@ -333,6 +366,20 @@ impl Workspaces {
         Some(pass)
     }
 
+    fn preview_views(
+        &self,
+        output: OutputId,
+        spec: scene::Output,
+        workspace: WorkspaceId,
+        pan: Option<i32>,
+    ) -> Option<Vec<View>> {
+        self.scene
+            .preview(output, workspace, spec, pan, |id| {
+                self.clients[&self.members[&id]].state()
+            })
+            .ok()?
+    }
+
     fn collect_preview(
         &self,
         pass: &mut Pass,
@@ -341,16 +388,16 @@ impl Workspaces {
         workspace: WorkspaceId,
         pan: Option<i32>,
     ) -> Option<()> {
-        let views = self
-            .scene
-            .preview(output, workspace, spec, pan, |id| {
-                self.clients[&self.members[&id]].state()
-            })
-            .ok()??;
-        for view in views.iter().rev() {
-            self.collect_passive(&mut pass.layers, view.target, view.slot, view.clip)?;
-        }
+        let views = self.preview_views(output, spec, workspace, pan)?;
+        self.collect_views(&mut pass.layers, &views)?;
         pass.views.extend(views);
+        Some(())
+    }
+
+    fn collect_views(&self, layers: &mut Vec<Layer>, views: &[View]) -> Option<()> {
+        for view in views.iter().rev() {
+            self.collect_passive(layers, view.target, view.slot, view.clip)?;
+        }
         Some(())
     }
 

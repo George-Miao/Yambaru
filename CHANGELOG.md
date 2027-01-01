@@ -14,6 +14,7 @@ Changes by [delivery item](docs/TODO.md). Unreleased unless dated.
 - **S10.1** Added per-output timing, an opt-in FPS counter and motion comparisons with niri and Hyprland. Removed an extra refresh wait after a flip. Focus, swaps and workspace return now reuse unchanged tiles without a new resize wait. Fullscreen and maximize changes still wait for the client.
 - **S10.1** Partial Vulkan redraws now copy only unchanged regions of the previous frame. The desktop skips that copy at 99% damage or above.
 - **S10.1** KMS can present fenced GBM buffers without disturbing the fallback display buffers on a rejected commit.
+- **S10.1** Repeated swipe updates now move the existing layout instead of recalculating window sizes. An idle client can return on release without replying again.
 - **S10.2** Added opt-in direct scanout for eligible fullscreen SDR buffers, variable refresh, color temperature controls and a shortcut to release pointer constraints.
 
 ## [S09](docs/TODO.md#s09) - Compatibility and sharing

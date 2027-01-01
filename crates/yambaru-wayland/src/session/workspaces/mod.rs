@@ -138,6 +138,8 @@ pub(super) struct Workspaces {
     reveal: Option<Reveal>,
     follow: Option<Target>,
     navigation: Navigation,
+    swipe: preview::Swipe,
+    motion_pending: bool,
     dialog: Option<dialog::Dialog>,
     dialog_serial: u64,
     parked: BTreeSet<OutputId>,
@@ -269,6 +271,8 @@ impl Workspaces {
             follow: None,
             scene: Scene::new(NEXT_EPOCH.fetch_add(1, Ordering::Relaxed)),
             navigation: Navigation::default(),
+            swipe: preview::Swipe::default(),
+            motion_pending: false,
             dialog: None,
             dialog_serial: 0,
             parked: BTreeSet::new(),
@@ -1127,24 +1131,36 @@ impl State {
         }
     }
 
+    // Offset changes can race a client commit or a release in the same
+    // dispatch. Never let a motion request consume the ordinary dirty bit.
+    pub(super) fn take_workspace_motion(&mut self) -> bool {
+        self.workspaces
+            .as_mut()
+            .is_some_and(|lab| std::mem::take(&mut lab.motion_pending))
+    }
+
     pub(super) fn prepare_workspaces(&mut self) -> io::Result<()> {
         if !self.locked() {
             self.sync_grab();
         }
         // Never repopulate a revoked scene while painting a cover. The first
         // authenticated desktop repaint solves against current clients.
-        if self.dirty && !self.covering() {
-            self.update_workspaces()?;
+        let motion = self.take_workspace_motion();
+        if !self.covering() {
+            if self.dirty {
+                self.update_workspaces()?;
+            } else {
+                self.dirty = motion;
+            }
         }
         Ok(())
     }
 
     pub(super) fn update_workspaces(&mut self) -> io::Result<()> {
         self.refresh();
-        self.workspaces
-            .as_mut()
-            .expect("workspace session")
-            .membership()?;
+        let lab = self.workspaces.as_mut().expect("workspace session");
+        lab.swipe = preview::Swipe::default();
+        lab.membership()?;
         self.reserve_layers();
         self.reconcile_navigation();
         let lab = self.workspaces.as_deref_mut().unwrap();

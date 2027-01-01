@@ -92,6 +92,19 @@ struct Grid {
     bands: Vec<Band>,
 }
 
+struct Scroll {
+    offset: i64,
+    anchor: WindowId,
+    travel: Option<Travel>,
+}
+
+// Relative to the projected slots, not to the last sampled frame.
+pub(crate) struct Travel {
+    pub(crate) base: i64,
+    pub(crate) start: i64,
+    pub(crate) end: i64,
+}
+
 /// A finite split with optional padding. The leading size and the grip
 /// bounds are derived from the same pair of client or subtree limits.
 pub(super) struct Partition {
@@ -329,7 +342,7 @@ impl Grid {
         pan: Option<i32>,
         tiled: impl Fn(WindowId) -> bool,
         edit: Edit,
-    ) -> Result<(i64, WindowId), CoordinateOverflow> {
+    ) -> Result<Scroll, CoordinateOverflow> {
         let strip = &layout.strip;
         let first = &self.bands[0];
         let last = self.bands.last().unwrap();
@@ -427,7 +440,17 @@ impl Grid {
                 .iter()
                 .find(|b| b.x + i64::from(b.width) > offset)
                 .unwrap();
-            return Ok((offset, self.rows[anchor.rows.start].id));
+            let travel = (pan.is_some() && strip.reveal.is_none() && strip.pan.unwrap_or(0) == 0)
+                .then(|| Travel {
+                    base: prior - offset,
+                    start: start - offset,
+                    end: end - offset,
+                });
+            return Ok(Scroll {
+                offset,
+                anchor: self.rows[anchor.rows.start].id,
+                travel,
+            });
         }
         let slack = width - i64::from(focus.width);
         let offset = if centered {
@@ -450,7 +473,11 @@ impl Grid {
                 .clamp(focus.x - slack.max(0), focus.x)
                 .clamp(0, (extent - width).max(0))
         };
-        Ok((offset, id))
+        Ok(Scroll {
+            offset,
+            anchor: id,
+            travel: None,
+        })
     }
 }
 
@@ -468,6 +495,7 @@ fn width_range(limits: impl Iterator<Item = Limits>) -> (u32, u32) {
 /// must never affect the next frame, even if its pan was clamped.
 pub(crate) struct Projection {
     pub(crate) plan: Plan,
+    pub(crate) travel: Option<Travel>,
     handoff_failed: bool,
     manual_pan: bool,
     deck: Option<WindowId>,
@@ -596,6 +624,7 @@ impl Layout {
                 work,
                 slots: Vec::new(),
             },
+            travel: None,
             handoff_failed: false,
             manual_pan: self.strip.pan.is_some(),
             deck: None,
@@ -680,8 +709,10 @@ impl Layout {
         };
         let mut offset = 0;
         if self.mode.is_strip() && !grid.bands.is_empty() {
-            let (scroll, id) = grid.scroll(self, view, pan, |id| tiled(id).is_some(), edit)?;
-            offset = scroll;
+            let scroll = grid.scroll(self, view, pan, |id| tiled(id).is_some(), edit)?;
+            let id = scroll.anchor;
+            offset = scroll.offset;
+            projection.travel = scroll.travel;
             projection.offset = offset;
             projection.anchor = Some((id, grid.band(id).unwrap().x - offset));
         }
@@ -854,7 +885,7 @@ impl Layout {
         }
         let (grid, view) = self.strip_grid(output)?;
         let offset = |pan| grid.scroll(self, view, pan, |id| self.tiled(id), Edit::Current);
-        let movement = offset(Some(delta)).ok()?.0 - offset(None).ok()?.0;
+        let movement = offset(Some(delta)).ok()?.offset - offset(None).ok()?.offset;
         movement.try_into().ok()
     }
 }
