@@ -12,6 +12,7 @@ import time
 import unittest
 
 import runner
+import trial
 
 
 DESKTOP_LINE = b"PASS desktop: workspace and focused foot presented across reloads.\n"
@@ -156,6 +157,31 @@ class SeatTests(unittest.TestCase):
         del self.desktop["LockedHint"]
         with self.assertRaises(RuntimeError):
             self.seat.validate(self.test, self.desktop)
+
+    def test_cancel_after_kernel_handoff_waits_for_logind_before_return(self):
+        # Replay the old and new seat reports with the kernel already on
+        # tty8. Cancellation is readable before the first stale reply.
+        published = self.test, self.desktop
+        reports = iter([published, ({**self.test, "Active": "yes", "State": "active"},
+                                    {**self.desktop, "Active": "no", "State": "online"})])
+
+        class Handoff(runner.Seat):
+            def selected(self, deadline):
+                nonlocal published
+                published = next(reports)
+                return self.active(deadline).id
+
+            def active(self, deadline, *, returning=False):
+                return self.validate(*published, returning=returning)
+
+        seat = Handoff(self.seat.test, self.seat.desktop)
+        reader, writer = socket.socketpair()
+        with reader, writer, tempfile.TemporaryFile() as console:
+            console.write(b"tty8\n")
+            console.flush()
+            writer.sendall(b"x")
+            self.assertFalse(trial.enter(seat, console, reader.fileno()))
+            self.assertEqual(seat.active(None, returning=True), seat.test)
 
     def test_stale_active_console_rows_cannot_reclaim_another_users_seat(self):
         self.desktop.update(State="online", Active="no")

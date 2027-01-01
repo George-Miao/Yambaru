@@ -77,6 +77,9 @@ impl Report {
                     && (1..=MAX_NAME).contains(&keyboard.layout.len())
                     && (1..=5000).contains(&keyboard.repeat_delay_ms)
                     && keyboard.repeat_rate_hz <= 100
+                    && keyboard.vt_keys.is_none_or(|mask| {
+                        mask < 1 << 12 && (mask == 0 || keyboard.sources != Some(0))
+                    })
             })
             && self.pads.iter().all(|pad| {
                 pad.name.len() <= MAX_NAME
@@ -490,6 +493,12 @@ pub struct Keyboard {
     /// Count of admitted keyboards. Older providers omit this count.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sources: Option<usize>,
+
+    /// Bits 0 through 11 correspond to F1 through F12. Each set bit requires
+    /// one admitted keyboard reporting Ctrl, Alt and that physical key.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vt_keys: Option<u16>,
+
     /// True when no release command awaits a decision, regardless of held keys.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub settled: Option<bool>,

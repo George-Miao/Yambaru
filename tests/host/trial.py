@@ -60,22 +60,22 @@ def enter(seat, console, stop):
         if foreground(console) == original:
             require(seat.validate(test, home) == seat.desktop, "original desktop is not in front")
             print(f"Waiting on {spare}; {original} stays active.", flush=True)
-            if any(fd == stop for fd, _ in watch.poll()):
+            if any(fd == stop for fd, _ in watch.poll()) and foreground(console) == original:
                 return False
-    # Linux notifies tty0/active before logind finishes transferring the seat.
-    # Wait only for this switch. Never request it, or follow another login.
+    # Once the kernel selects the spare, let logind finish the transfer
+    # even on cancellation. Otherwise restore() can see the old login
+    # still active, return early and strand the operator on a blank VT.
+    watch.unregister(stop)
     deadline = monotonic() + RETURN
     while True:
         require(foreground(console) == spare, "another VT took the foreground")
-        active = login("show-seat", "seat0", "-p", "ActiveSession", "--value",
-                       deadline=deadline).strip()
+        active = seat.selected(deadline)
         if active == seat.test.id:
             require(seat.active(deadline) == seat.test, "spare login is no longer active")
             return not select.select([stop], [], [], 0)[0]
         require(active in ("", seat.desktop.id), "another login took the foreground")
         require(monotonic() < deadline, "logind did not activate this console")
-        if any(fd == stop for fd, _ in watch.poll(50)):
-            return False
+        watch.poll(50)
 
 
 def owns_console(seat, console):
@@ -162,7 +162,7 @@ def connected(port):
         return False
 
 
-def unavailable(root, env):
+def unavailable(root, env, return_vt):
     # Snapshot replies come from the same thread as input and scanout. An
     # idle desktop needs no new frames, but must still answer this request.
     if not (Path(env["XDG_RUNTIME_DIR"]) / "yambaru.sock").is_socket():
@@ -177,12 +177,14 @@ def unavailable(root, env):
     native = json.loads(reply.stdout)["native"]
     if reason := initial_wait(native, False):
         return reason
-    if not native.get("keyboard", {}).get("sources"):
-        return "no keyboard"
+    # A power button or volume control can be an admitted keyboard too.
+    keyboard = native.get("keyboard") or {}
+    if not keyboard.get("vt_keys", 0) & (1 << (return_vt - 1)):
+        return f"no keyboard for tty{return_vt}"
     return None
 
 
-def run_desktop(command, root, env, console, stop, port, *, duration):
+def run_desktop(command, root, env, console, stop, port, *, duration, return_vt):
     watch = select.poll()
     watch.register(stop, select.POLLIN)
     watch.register(console, select.POLLPRI)
@@ -212,7 +214,7 @@ def run_desktop(command, root, env, console, stop, port, *, duration):
             if duration is not None and monotonic() - started >= duration:
                 print("Trial duration reached.", flush=True)
                 break
-            reason = unavailable(root, env)
+            reason = unavailable(root, env, return_vt)
             if reason is None:
                 if not confirmed:
                     print("Trial desktop ready.", flush=True)
@@ -252,7 +254,8 @@ def desktop(seat, console, stop, root, args):
     require(seat.active() == seat.test and owns_console(seat, console),
             "spare console lost before startup")
     if not select.select([stop], [], [], 0)[0]:
-        run_desktop(command, root, env, console, stop, ports[0], duration=args.duration)
+        run_desktop(command, root, env, console, stop, ports[0], duration=args.duration,
+                    return_vt=int(seat.desktop.vt))
 
 
 def main():
@@ -272,6 +275,7 @@ def main():
         with seat.claim():
             dedicated_login(runtime)
             try:
+                require(int(seat.desktop.vt) <= 12, "original desktop needs a VT from tty1 to tty12")
                 if not enter(seat, console, stop):
                     return
                 with TemporaryDirectory(prefix="yambaru-trial-", dir=runtime) as directory:

@@ -1,6 +1,6 @@
 """Exercise the installed spare-VT trial only in the disposable VKMS guest."""
 
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import ctypes
 import json
 import os
@@ -14,7 +14,7 @@ from subprocess import DEVNULL, PIPE, Popen, check_output, run
 import sys
 from time import monotonic, sleep, time
 
-from evdev import ecodes as e
+from evdev import UInput, ecodes as e
 
 from desktop import KEYS, chord
 from devices import vkms_node
@@ -170,12 +170,44 @@ def client(members, root, name):
         return process
 
 
-def exercise(members, keyboard, mouse, leader, *, departure):
-    root = wait_for("private trial sockets", private_runtime)
-    connector = vkms_port().parent.name.split("-", 1)[1]
+def private_user(root):
     user = pilot()
     user["cwd"] = root
     user["env"].update(HOME=str(root), XDG_RUNTIME_DIR=str(root))
+    return user
+
+
+def lost_keyboard(original, card):
+    with untouched(card):
+        session, service, leader, members = waiting("trial-keyboard", original, card)
+    with ExitStack() as keep:
+        with devices(keys=KEYS):
+            activate(session, "tty4")
+            root = wait_for("private trial sockets", private_runtime)
+            user = private_user(root)
+
+            def keyboard():
+                reply = json.loads(check_output(["yam", "snapshot"], timeout=3, **user))
+                return reply["native"]["keyboard"]
+
+            wait_for("keyboard accepted", lambda: "Trial desktop ready." in journal(leader.name))
+            initial = keyboard()
+            # The test keyboard has F1-F10 and F12, but no F11.
+            assert initial["vt_keys"] == 0xbff, initial
+            keep.enter_context(UInput({e.EV_KEY: [e.KEY_VOLUMEUP, e.KEY_VOLUMEDOWN]},
+                                      name="Yambaru Volume"))
+            wait_for("volume controls admitted", lambda: keyboard()["sources"] == initial["sources"] + 1)
+        wait_for("only auxiliary keys remain", lambda: (k := keyboard())["vt_keys"] == 0 and
+                 k["sources"] == initial["sources"] > 0)
+        retired(original, card, service, leader, members, failed=True,
+                message="yambaru-native-trial: trial timed out: no keyboard for tty7")
+    print("PASS trial: a media-only keyboard did not keep the operator on tty4.")
+
+
+def exercise(members, keyboard, mouse, leader, *, departure):
+    root = wait_for("private trial sockets", private_runtime)
+    connector = vkms_port().parent.name.split("-", 1)[1]
+    user = private_user(root)
 
     def query(command):
         return json.loads(check_output(["yam", command], timeout=3, **user))
@@ -332,6 +364,25 @@ def main():
         assert path.is_socket() and not select.select([other], [], [], 0)[0]
         path.unlink()
     print("PASS trial: cancellation kept tty7 active, VKMS and the other socket untouched.")
+    # Only in this disposable guest: hold logind's published seat state
+    # behind the kernel foreground. Cancel precisely during that interval.
+    with untouched(card):
+        _, service, leader, members = waiting("trial-transfer", original, card)
+        send(leader, signal.SIGSTOP)
+        wait_for("launcher stopped", lambda: "State:\tT" in (leader / "status").read_text())
+    with ExitStack() as release:
+        run(["systemctl", "freeze", "systemd-logind.service"], check=True, timeout=3)
+        release.callback(run, ["systemctl", "thaw", "systemd-logind.service"], check=True, timeout=3)
+        release.callback(send, leader, signal.SIGCONT)
+        run(["chvt", "4"], check=True, timeout=3)
+        assert ACTIVE_TTY.read_text().strip() == "tty4"
+        seat = Path("/run/systemd/seats/seat0").read_text().splitlines()
+        assert f"ACTIVE={original[0][0]}" in seat, seat
+        send(leader, signal.SIGTERM)
+    retired(original, card, service, leader, members, message="Returned to tty7.")
+    assert "Trial desktop ready." not in journal(leader.name)
+    print("PASS trial: cancellation during manual entry restored tty7.")
+    lost_keyboard(original, card)
     departures = {
         "switch": "Trial VT changed.",
         "keys": "Trial VT changed.",
@@ -344,20 +395,35 @@ def main():
     }
     with devices(keys=KEYS) as (keyboard, mouse):
         for departure, message in departures.items():
-            options = ("--duration", "6") if departure == "timed" else ()
+            duration = 6
+            options = ("--duration", str(duration)) if departure == "timed" else ()
             with untouched(card):
                 session, service, leader, members = waiting(f"trial-{departure}", original, card, *options)
+                if departure == "timed":
+                    # Prove that a wait longer than the entire active budget
+                    # leaves this exact login alive and the desktop untouched.
+                    pidfd = os.pidfd_open(int(leader.name))
+                    try:
+                        assert not select.select([pidfd], [], [], duration + 1)[0]
+                    finally:
+                        os.close(pidfd)
             selected = monotonic()
             activate(session, "tty4")
             exercise(members, keyboard, mouse, leader, departure=departure)
             if departure == "switch":
                 activate(original[0][0], "tty7")
+            if departure == "timed":
+                wait_for(message, lambda: message in journal(leader.name))
+                # Compare the actual expiry notice with manual entry. Never
+                # credit shutdown or scope cleanup time to the active budget.
+                lines = check_output(["journalctl", "-b", "--quiet", "--no-pager", "-o", "json",
+                                      "--output-fields=MESSAGE", f"_PID={leader.name}"], text=True, timeout=2)
+                record, = [r for r in map(json.loads, lines.splitlines()) if r["MESSAGE"] == message]
+                assert int(record["__MONOTONIC_TIMESTAMP"]) / 1e6 - selected >= duration
             retired(original, card, service, leader, members, message=message,
                     failed=departure in ("crash", "stalled"), away=departure == "away")
             if departure == "keys":
                 assert "Returned to tty7." not in journal(leader.name)
-            if departure == "timed":
-                assert monotonic() - selected >= 6, "time spent waiting counted against the trial"
             print(f"PASS trial: {departure} preserved the original login and released VKMS.")
 
 

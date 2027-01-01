@@ -268,6 +268,7 @@ pub(super) fn sample(session: &Session) -> Report {
                 repeat_delay_ms: keyboard.repeat_delay_ms,
                 repeat_rate_hz: keyboard.repeat_rate_hz,
                 sources: Some(status.keyboard_sources()),
+                vt_keys: Some(status.keyboard_vt_keys()),
                 settled: Some(status.keyboard_settled()),
             }
         }),

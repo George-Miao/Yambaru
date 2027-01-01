@@ -154,15 +154,37 @@ pub(crate) enum VtKey {
     Other,
 }
 
+impl VtKey {
+    const ALT: [u32; 2] = [56, 100];
+    const CTRL: [u32; 2] = [29, 97];
+    const FUNCTIONS: [u32; 12] = [59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 87, 88];
+
+    // Qualify one keyboard before combining masks. A modifier on another
+    // connection cannot make this device a self-contained escape route.
+    pub(super) fn mask(has_key: impl Fn(u32) -> bool) -> u16 {
+        if !Self::CTRL.into_iter().any(&has_key) || !Self::ALT.into_iter().any(&has_key) {
+            return 0;
+        }
+        let mut mask = 0;
+        for (bit, code) in Self::FUNCTIONS.into_iter().enumerate() {
+            if has_key(code) {
+                mask |= 1 << bit;
+            }
+        }
+        mask
+    }
+}
+
 impl From<u32> for VtKey {
     fn from(code: u32) -> Self {
         match code {
-            29 | 97 => Self::Ctrl,
-            56 | 100 => Self::Alt,
             42 | 54 | 125 | 126 => Self::ShiftOrSuper,
-            59..=68 => Self::Function((code - 59 + 1) as u8),
-            87..=88 => Self::Function((code - 87 + 11) as u8),
-            _ => Self::Other,
+            _ if Self::CTRL.contains(&code) => Self::Ctrl,
+            _ if Self::ALT.contains(&code) => Self::Alt,
+            _ => Self::FUNCTIONS
+                .iter()
+                .position(|&key| key == code)
+                .map_or(Self::Other, |bit| Self::Function(bit as u8 + 1)),
         }
     }
 }

@@ -4,7 +4,7 @@ Use the [delivery map](#delivery-map) to find a stage. Each checklist has expand
 
 See [AGENTS.md](../AGENTS.md) for ownership and review, and the README for the [target demo](../README.md#target-demo), [runtime contracts](../README.md#architecture) and [test fixtures](../README.md#test-pipeline).
 
-**Active: Framework trial recovery (S02.1, S07.2).** Native switching and locked display wake passed on VKMS. Check loss of the only usable keyboard and cancellation during manual entry before a physical trial. Defer the S10.1 comparison with two Tern windows and one Zen window at 170% scale. Gate A needs physical pad and HDR evidence. Gate B needs the native demo. Gate C needs the [pointer confinement check](#s10) and deferred performance qualification. Gate D still needs physical device combinations.
+**Active: Framework trial recovery (S02.1, S07.2).** Guest recovery passed. Only with fresh operator approval, run a short [timed trial](../README.md#manual-desktop-trial-linux) and verify keyboard input and display recovery on the original Framework login. Defer the S10.1 comparison with two Tern windows and one Zen window at 170% scale. Gate A needs physical pad and HDR evidence. Gate B needs the native demo. Gate C needs the [pointer confinement check](#s10) and deferred performance qualification. Gate D still needs physical device combinations.
 
 ## Delivery map
 
@@ -397,7 +397,9 @@ The desktop can reload [protected application IDs](../README.md#output-color-and
 
 **S07.2** A later trial on the same Framework, kernel and driver (requested scale 170%) left the operator unable to return from tty10. The operator restarted. The journal shows niri pausing and Yambaru processing keyboard and touchpad events 43 seconds later. It records neither a return to tty1 nor a kernel panic or GPU reset. Mode and link depth were not verified in that run. The cause of the apparent freeze is unresolved.
 
-**S07.2** `yambaru-native-trial` on VKMS returned to the same Wayland login after keyboard quit, a killed compositor, a stopped compositor, the active time limit and display unplug. The test driver no longer supplies the return on these paths. The stopped compositor took about ten seconds to recover, including cleanup. Selecting a third VT left it active. The waiting login still has no time limit. A physical return with the new safeguards is pending.
+**S07.2** `yambaru-native-trial` on VKMS returned to the same Wayland login after keyboard quit, a killed or stopped compositor, the active time limit and display unplug. The test driver did not supply the return. The stopped compositor took about ten seconds to recover, including cleanup. Selecting a third VT left it active. Waiting longer than the active limit did not shorten the trial.
+
+**S07.2** The guest also returned when cancellation arrived after Linux had selected the spare VT but logind still reported the original login. Removing the only keyboard with **Ctrl+Alt+F7** triggered a return even with the volume controls still connected. The native smoke guest passed separately. Verify the [timed trial](../README.md#manual-desktop-trial-linux) on the Framework before resuming the app workload. Leave physical recovery open until the original session displays and accepts input again.
 
 **S07.2** `nix build -L .#checks.x86_64-linux.yambaru-desktop-vm` exercises the normal package on VKMS as a regular user. It checks that a startup terminal opens once across VT changes and hotplug, a rejected reload keeps the working shortcut, and a failed launch doesn't prevent the next one. It also exercises navigation, three-finger drag and clean exit with a live terminal.
 

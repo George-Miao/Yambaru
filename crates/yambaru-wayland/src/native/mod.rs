@@ -66,9 +66,18 @@ struct Connection {
     binding: Binding,
     device: Device,
     pointer: Pointer,
+    keyboard_vt_keys: Option<u16>,
     switches: Switches,
     touchscreen: Option<Touchscreen>,
     tablet: Option<Digitizer>,
+}
+
+// None is not a keyboard. A media-key device still counts as a source
+// even when it cannot produce any console chord.
+fn probe_keyboard(device: &Device) -> Option<u16> {
+    device
+        .has_capability(DeviceCapability::Keyboard)
+        .then(|| VtKey::mask(|code| device.keyboard_has_key(code) == Ok(true)))
 }
 
 fn retire_source(
@@ -220,6 +229,7 @@ impl Input {
             };
             retire_source(&mut self.seat, connection.binding.id, &nodes, emit);
             if let Change::Resumed(hardware) = change {
+                connection.keyboard_vt_keys = probe_keyboard(&connection.device);
                 connection
                     .pointer
                     .resume(&mut connection.device, hardware, &self.seat);
@@ -236,6 +246,7 @@ impl Input {
             if let Some((binding, hardware)) = bound {
                 self.devices.push(Connection {
                     pointer: Pointer::add(&mut device, binding.id, hardware, &self.seat),
+                    keyboard_vt_keys: probe_keyboard(&device),
                     switches: Switches::probe(&device),
                     touchscreen: Touchscreen::probe(&device),
                     tablet: Digitizer::probe(&device),
@@ -332,15 +343,20 @@ impl Input {
         self.ready.is_some() && !self.stale && self.nodes.borrow().live(release)
     }
 
-    /// Admitted keyboard-capable connections, without device identities.
-    pub fn keyboard_sources(&self) -> usize {
+    fn admitted_keyboards(&self) -> impl Iterator<Item = (u64, u16)> {
         self.devices
             .iter()
-            .filter(|connection| {
-                connection.binding.active()
-                    && connection.device.has_capability(DeviceCapability::Keyboard)
-            })
-            .count()
+            .filter(|connection| connection.binding.active())
+            .filter_map(|connection| Some((connection.binding.id, connection.keyboard_vt_keys?)))
+    }
+
+    /// Admitted keyboard-capable connections, without device identities.
+    pub fn keyboard_sources(&self) -> usize {
+        self.admitted_keyboards().count()
+    }
+
+    pub(crate) fn keyboard_vt_keys(&self) -> u16 {
+        self.nodes.borrow().vt_keys(self.admitted_keyboards())
     }
 
     pub(crate) fn measure(&mut self, enabled: bool) {

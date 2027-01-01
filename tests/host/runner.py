@@ -135,16 +135,19 @@ class Seat:
         require(current == source.id, "active seat changed")
         return self.desktop if source == self.test else self.test
 
+    def selected(self, deadline):
+        return login("show-seat", "seat0", "-p", "ActiveSession", "--value",
+                     deadline=deadline).strip()
+
     def switch(self, source, deadline, *, before_activate=None):
         # Session properties are separate calls. Recheck the seat itself
         # immediately before activation, including on the return path.
-        query = ("show-seat", "seat0", "-p", "ActiveSession", "--value")
-        target = self.activation(source, login(*query, deadline=deadline).strip())
+        target = self.activation(source, self.selected(deadline))
         if before_activate:
             before_activate()
         login("activate", target.id, deadline=deadline)
         until = min(deadline, time.monotonic() + 3)
-        while login(*query, deadline=until).strip() != target.id:
+        while self.selected(until) != target.id:
             require(time.monotonic() < until, "VT activation timed out")
             time.sleep(0.05)
         require(self.active(deadline, returning=target == self.desktop) == target, "seat changed")

@@ -244,6 +244,7 @@ fn explicit_queries_sample_local_state_without_publishing_motion_revisions() {
                     repeat_delay_ms: 1,
                     repeat_rate_hz: 0,
                     sources: None,
+                    vt_keys: None,
                     settled: None,
                 });
                 current.switches = Some(Switches {
@@ -329,11 +330,13 @@ fn explicit_queries_sample_local_state_without_publishing_motion_revisions() {
                 })
             );
             assert!(legacy["keyboard"].get("sources").is_none());
+            assert!(legacy["keyboard"].get("vt_keys").is_none());
             assert!(legacy["keyboard"].get("settled").is_none());
             {
                 let mut current = state.borrow_mut();
                 let keyboard = current.keyboard.as_mut().unwrap();
                 keyboard.sources = Some(2);
+                keyboard.vt_keys = Some(0x801);
                 keyboard.settled = Some(false);
             }
             let pending = query(&path, Command::Snapshot, 0).await;
@@ -421,6 +424,7 @@ fn explicit_queries_sample_local_state_without_publishing_motion_revisions() {
                 current.seat.initial_placement = None;
                 let keyboard = current.keyboard.as_mut().unwrap();
                 keyboard.sources = Some(0);
+                keyboard.vt_keys = Some(0);
                 keyboard.settled = Some(true);
                 current.pads.clear();
                 current.mice = Some(Vec::new());
@@ -438,12 +442,18 @@ fn explicit_queries_sample_local_state_without_publishing_motion_revisions() {
             let suspended = query(&path, Command::Snapshot, 0).await;
             assert_eq!(suspended.result, pending.result);
             let prior = pending.native.unwrap().keyboard.unwrap();
-            assert_eq!((prior.sources, prior.settled), (Some(2), Some(false)));
+            assert_eq!(
+                (prior.sources, prior.vt_keys, prior.settled),
+                (Some(2), Some(0x801), Some(false))
+            );
             assert_eq!(suspended.native.as_deref(), Some(&*state.borrow()));
             assert!(suspended.native.unwrap().outputs.is_empty());
             {
                 let mut current = state.borrow_mut();
                 current.active = true;
+                let keyboard = current.keyboard.as_mut().unwrap();
+                keyboard.sources = Some(1);
+                keyboard.vt_keys = Some(0x004);
                 current.outputs.push(output(2));
                 current.seat.initial_placement = Some(PlacementEffect {
                     output: PlacementOutput::Matched,
@@ -520,6 +530,7 @@ fn invalid_input_reports_are_rejected_without_truncating_the_next_sample() {
             repeat_delay_ms,
             repeat_rate_hz,
             sources: None,
+            vt_keys: None,
             settled: None,
         };
         let mut mice: Vec<_> = (0..MAX_MICE as u64).map(mouse).collect();
@@ -563,6 +574,16 @@ fn invalid_input_reports_are_rejected_without_truncating_the_next_sample() {
                 keyboard(0, "German", 0, 25),
                 keyboard(0, "German", 5001, 25),
                 keyboard(0, "German", 400, 101),
+                Keyboard {
+                    sources: Some(1),
+                    vt_keys: Some(1 << 12),
+                    ..keyboard(0, "German", 400, 25)
+                },
+                Keyboard {
+                    sources: Some(0),
+                    vt_keys: Some(1),
+                    ..keyboard(0, "German", 400, 25)
+                },
             ] {
                 state.borrow_mut().keyboard = Some(invalid);
                 rejected().await;
@@ -945,6 +966,7 @@ fn full_native_report_with_direct_scanout_and_escaped_names_fits_one_frame() {
                 repeat_delay_ms: 5000,
                 repeat_rate_hz: 100,
                 sources: Some(usize::MAX),
+                vt_keys: Some(0xfff),
                 settled: Some(false),
             }),
             switches: Some(Switches {

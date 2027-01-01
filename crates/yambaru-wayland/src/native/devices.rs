@@ -351,6 +351,18 @@ impl Nodes {
         self.connected(id).is_some_and(Node::live)
     }
 
+    // A restricted close or HUP can precede the queued DeviceRemoved.
+    // Don't renew a trial on a source that cannot authorize the shortcut.
+    pub(super) fn vt_keys(&self, keyboards: impl Iterator<Item = (u64, u16)>) -> u16 {
+        keyboards.fold(0, |mask, (id, keys)| {
+            if keys & !mask != 0 && self.device_live(id) {
+                mask | keys
+            } else {
+                mask
+            }
+        })
+    }
+
     pub fn live(&self, release: Release) -> bool {
         let live = |generation| {
             self.records
@@ -841,6 +853,23 @@ mod tests {
                 ]
             );
         }
+    }
+
+    #[test]
+    fn vt_keys_disappear_on_hangup_and_close_before_queued_removal() {
+        let mut nodes = Nodes::default();
+        let (first, peer) = UnixStream::pair().unwrap();
+        let (second, _peer) = UnixStream::pair().unwrap();
+        nodes.opened("event1".into(), first.as_raw_fd(), Err("keyboard"));
+        nodes.opened("event2".into(), second.as_raw_fd(), Err("keyboard"));
+        let (a, _) = nodes.bind("event1").unwrap();
+        let (b, _) = nodes.bind("event2").unwrap();
+        let admitted = [(a.id, 0x041), (b.id, 0x801)];
+        assert_eq!(nodes.vt_keys(admitted.into_iter()), 0x841);
+        drop(peer);
+        assert_eq!(nodes.vt_keys(admitted.into_iter()), 0x801);
+        nodes.closed(second.as_raw_fd());
+        assert_eq!(nodes.vt_keys(admitted.into_iter()), 0);
     }
 
     #[test]

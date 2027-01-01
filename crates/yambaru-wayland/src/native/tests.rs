@@ -4,7 +4,7 @@ use smithay::backend::input::{Axis, AxisSource};
 use smithay::input::pointer::AxisFrame;
 
 use super::pad::{calibration, filter};
-use super::seat::{Control, Motion, Seat};
+use super::seat::{Control, Motion, Seat, VtKey};
 use super::{
     BATCH, Config, Event, Gesture, GestureState, MouseProfile, Owner, Phase, Profile, Queue,
     ResolutionSource,
@@ -12,6 +12,16 @@ use super::{
 use crate::Trackpad;
 
 const LEFT: Control = Control::Button(0x110);
+
+#[test]
+fn vt_keys_require_a_complete_chord_on_one_keyboard() {
+    let mask = |keys: &[u32]| VtKey::mask(|code| keys.contains(&code));
+    assert_eq!(mask(&[29, 56, 59, 68, 87, 88]), 0xe01);
+    assert_eq!(mask(&[97, 100, 60, 69, 86]), 0x002);
+    assert_eq!(mask(&[29, 100, 69, 86]), 0);
+    assert_eq!(mask(&[29, 59]) | mask(&[56, 59]), 0);
+    assert_eq!(mask(&[97, 56]) | mask(&[88]), 0);
+}
 
 #[test]
 fn deferred_profile_survives_cancel_and_replug_without_carrying_a_grab() {

@@ -428,6 +428,7 @@ fn native_report() -> Report {
             repeat_delay_ms: 450,
             repeat_rate_hz: 0,
             sources: Some(0),
+            vt_keys: Some(0),
             settled: Some(true),
         }),
         switches: Some(Switches {
@@ -604,6 +605,7 @@ fn snapshot_exposes_the_current_native_sample_at_the_top_level() {
             "repeat_delay_ms": 450,
             "repeat_rate_hz": 0,
             "sources": 0,
+            "vt_keys": 0,
             "settled": true,
         })
     );

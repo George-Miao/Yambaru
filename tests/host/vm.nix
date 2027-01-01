@@ -60,6 +60,11 @@ pkgs.testers.runNixOSTest {
     hardware.graphics.enable = trial;
     services.udev.extraRules = ''
       SUBSYSTEM=="input", KERNEL=="event*", ATTRS{name}=="Yambaru Touchpad", ENV{ID_INTEGRATION}="internal"
+    ''
+    # The trial must be able to lose its last full keyboard. Keep the
+    # emulated consoles available to Linux, but out of the libinput seat.
+    + pkgs.lib.optionalString trial ''
+      SUBSYSTEM=="input", KERNEL=="event*", ENV{ID_INPUT_KEYBOARD}=="1", ATTRS{name}!="Yambaru Keyboard", ENV{LIBINPUT_IGNORE_DEVICE}="1"
     '';
     users.users.pilot = {
       isNormalUser = true;

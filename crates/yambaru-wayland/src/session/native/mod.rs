@@ -215,6 +215,12 @@ impl NativeStatus<'_> {
         self.input.map_or(0, Input::keyboard_sources)
     }
 
+    /// Bit 0 through 11 indicate Ctrl+Alt+F1 through F12 on an admitted
+    /// keyboard.
+    pub fn keyboard_vt_keys(&self) -> u16 {
+        self.input.map_or(0, Input::keyboard_vt_keys)
+    }
+
     /// No native release command is awaiting its final source check.
     pub fn keyboard_settled(&self) -> bool {
         self.state.release_deadline().is_none()

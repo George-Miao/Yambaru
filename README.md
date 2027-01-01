@@ -1921,9 +1921,10 @@ nix build -L .#checks.x86_64-linux.yambaru-native-smoke
 The [manual trial](#manual-desktop-trial-linux) guest checks that waiting
 and cancellation leave the original login untouched. It selects the spare
 VT in the guest and checks the wallpaper and bar on VKMS. It verifies
-return to the same login after keyboard exit, a crash, a stopped compositor,
-the active time limit and display unplug. Selecting a third VT must leave
-that VT active.
+return to the same login after cancellation during entry, keyboard exit,
+a crash, a stopped compositor, the active time limit, display unplug and
+loss of the only full keyboard. The guest also selects a third VT and
+checks that it stays active.
 The smoke guest exercises [ordinary, desktop and cadence trials](#optional-native-smoke-test-linux)
 with VKMS. A virtual touchpad covers input checks. It checks that `verify` returns to the
 same Wayland login after each trial. This does not qualify a physical
@@ -2534,8 +2535,10 @@ Waybar with `yam waybar --output` pinned to the display, without opening
 any application windows or changing your normal desktop. The trial has
 no PAM locker. Do not leave it unattended.
 
-Use one unlocked Wayland or X11 desktop for your user on `seat0`, one
-connected physical display and a spare, **unused** VT. You need systemd-logind,
+Use one unlocked Wayland or X11 desktop for your user on `seat0` (`tty1`
+to `tty12`), one connected physical display and a spare, **unused** VT.
+Logind must allow VT switches (on minimal NixOS, set
+`security.polkit.enable = true;`). You need
 a private `XDG_RUNTIME_DIR` and Linux 5.11 or later with `CONFIG_PROC_CHILDREN`
 (readable `/proc/thread-self/children`). Start with no background jobs in
 that console. Note the original VT for recovery. On x86_64 Linux, build
@@ -2582,8 +2585,9 @@ After `Waiting on tty10`, press **Ctrl+Alt+F10** when you want to enter.
 tty1) **or press Super+Shift+Q**. Either ends this disposable trial.
 If you are still on the trial VT, the launcher asks logind to return
 to your original login. It checks both login identities and the foreground
-VT first. Switching away ends the trial without requesting a return.
-It never unlocks a desktop.
+VT first. If it observes a switch away, it skips the request. This is
+best effort: a simultaneous switch can race a request already sent to
+logind. The launcher never unlocks a desktop.
 
 Keep `--duration 120` for a first test. It ends the trial after two minutes
 of running Yambaru, even if the keyboard stops working. Use a positive
@@ -2591,8 +2595,13 @@ number of seconds or omit the option for no time limit. Time spent waiting
 to enter does not count.
 
 The launcher also checks for a responsive `yam snapshot`, an active seat,
-a confirmed frame and a keyboard. It allows ten seconds at startup and
-six seconds after a good response. An idle desktop does not need to redraw.
+a confirmed frame and a keyboard that reports Ctrl, Alt and the function
+key for the original VT on the same device. Media keys alone do not count.
+`yam snapshot` reports these combinations in `native.keyboard.vt_keys`: bit
+0 represents Ctrl+Alt+F1 and bit 11 represents Ctrl+Alt+F12. This checks
+the device, not permission to switch. The launcher allows ten seconds at
+startup and six seconds after a good response. An idle desktop does not
+need to redraw.
 A timeout, crash or disconnected display ends the trial. Allow a few more
 seconds for cleanup and return. These safeguards need a working kernel
 and logind. Keep a second login available for recovery. To try again,
