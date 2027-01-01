@@ -123,6 +123,8 @@ impl Lock {
     }
 
     fn transition(&mut self, phase: Phase) {
+        // A wake can leave no logical focus to detach at this handoff.
+        self.input.end_wake();
         if let Phase::Admitted(peer) = &self.phase {
             server::revoke_locker(&peer.client);
         }
@@ -442,7 +444,7 @@ impl State {
     }
 
     pub(super) fn lock_focus(&self) -> Option<&WlSurface> {
-        if !self.lock.grant()?.confirmed || !self.lock.complete() {
+        if self.waking_keyboard() || !self.lock.grant()?.confirmed || !self.lock.complete() {
             return None;
         }
         self.lock.screens.iter().find_map(|screen| {

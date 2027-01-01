@@ -7,6 +7,10 @@ use compio::time::sleep_until;
 use wayland_client::protocol::wl_keyboard::KeyState;
 use wayland_client::protocol::{wl_keyboard, wl_registry, wl_seat};
 use wayland_client::{Connection, Dispatch, QueueHandle, WEnum, delegate_noop};
+use wayland_protocols::wp::keyboard_shortcuts_inhibit::zv1::client::{
+    zwp_keyboard_shortcuts_inhibit_manager_v1::ZwpKeyboardShortcutsInhibitManagerV1,
+    zwp_keyboard_shortcuts_inhibitor_v1::{self, ZwpKeyboardShortcutsInhibitorV1},
+};
 use yambaru_core::Subscription;
 use yambaru_core::control::Transfer;
 use yambaru_core::geometry::{Point, Rect, Size};
@@ -15,6 +19,7 @@ use yambaru_render::effects::Program;
 
 use super::{Event, Fixture, HEAD, Session, Target, TestInput, attach, ms};
 use crate::keyboard::{Action, Binding, Key, Profile, Request, Trigger};
+use crate::native::replay_keys;
 use crate::session::cast::tests::Portal;
 use crate::session::tests::attach_window;
 use crate::{GrabOwner, GraphicsConfig, OutputConfig, SceneProfile, SignalPolicy, WindowConfig};
@@ -82,6 +87,8 @@ fn press(session: &mut Session, code: u32) {
 struct Client {
     globals: BTreeSet<String>,
     keys: Vec<(u32, KeyState)>,
+    shortcuts: Option<ZwpKeyboardShortcutsInhibitManagerV1>,
+    inhibited: bool,
 }
 
 impl Dispatch<wl_registry::WlRegistry, ()> for Client {
@@ -100,6 +107,8 @@ impl Dispatch<wl_registry::WlRegistry, ()> for Client {
             if interface == "wl_seat" {
                 let seat: wl_seat::WlSeat = registry.bind(name, 1, qh, ());
                 seat.get_keyboard(qh, ());
+            } else if interface == "zwp_keyboard_shortcuts_inhibit_manager_v1" {
+                client.shortcuts = Some(registry.bind(name, 1, qh, ()));
             }
             client.globals.insert(interface);
         }
@@ -107,6 +116,20 @@ impl Dispatch<wl_registry::WlRegistry, ()> for Client {
 }
 
 delegate_noop!(Client: ignore wl_seat::WlSeat);
+delegate_noop!(Client: ZwpKeyboardShortcutsInhibitManagerV1);
+
+impl Dispatch<ZwpKeyboardShortcutsInhibitorV1, ()> for Client {
+    fn event(
+        client: &mut Self,
+        _: &ZwpKeyboardShortcutsInhibitorV1,
+        event: zwp_keyboard_shortcuts_inhibitor_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        client.inhibited = matches!(event, zwp_keyboard_shortcuts_inhibitor_v1::Event::Active);
+    }
+}
 
 impl Dispatch<wl_keyboard::WlKeyboard, ()> for Client {
     fn event(
@@ -160,6 +183,120 @@ fn desktop_exposes_activation_and_forwards_f12_without_ime_admission() {
         client.keys,
         [(88, KeyState::Pressed), (88, KeyState::Released)]
     );
+}
+
+#[test]
+fn vt_denial_and_same_console_balance_input_even_with_shortcuts_inhibited() {
+    use KeyState::{Pressed, Released};
+
+    let mut f = desktop();
+    let mut queue = f.conn.new_event_queue();
+    f.conn.display().get_registry(&queue.handle(), ());
+    let mut client = Client::default();
+    assert_eq!(f.done(), []);
+    queue.dispatch_pending(&mut client).unwrap();
+    let _inhibitor = client.shortcuts.as_ref().unwrap().inhibit_shortcuts(
+        &f.surface,
+        f.client.seat.as_ref().unwrap(),
+        &queue.handle(),
+        (),
+    );
+    assert_eq!(f.done(), []);
+    queue.dispatch_pending(&mut client).unwrap();
+    assert!(client.inhibited);
+
+    let mut switches = Vec::new();
+    let edges = [
+        (29, true),
+        (56, true),
+        (65, true),
+        (65, true),
+        (65, false),
+        (88, true),
+        (56, false),
+        (29, false),
+        (88, false),
+        (65, true),
+        (65, false),
+        (88, true),
+        (88, false),
+    ];
+    replay_keys(&edges, |event, sources| {
+        f.session.state.device_event(event, sources, |vt| {
+            switches.push(vt);
+            if vt == 7 {
+                Err(ErrorKind::PermissionDenied.into())
+            } else {
+                Ok(())
+            }
+        });
+    });
+    assert_eq!(switches, [7, 12]);
+
+    // Synthetic modifiers reach XKB, but cannot turn a real F key into
+    // a console request.
+    let s = &mut f.session;
+    s.input(TestInput::Key(29, true, 20));
+    s.input(TestInput::Key(56, true, 21));
+    replay_keys(&[(65, true), (65, false)], |event, sources| {
+        s.state
+            .device_event(event, sources, |_| panic!("synthetic modifiers"));
+    });
+    s.input(TestInput::Key(56, false, 22));
+    s.input(TestInput::Key(29, false, 23));
+    assert_eq!(f.done(), []);
+    queue.dispatch_pending(&mut client).unwrap();
+    assert_eq!(
+        client.keys,
+        [
+            (29, Pressed),
+            (56, Pressed),
+            (56, Released),
+            (29, Released),
+            (65, Pressed),
+            (65, Released),
+            (88, Pressed),
+            (88, Released),
+            (29, Pressed),
+            (56, Pressed),
+            (65, Pressed),
+            (65, Released),
+            (56, Released),
+            (29, Released),
+        ]
+    );
+    assert!(f.session.state.keyboard.pressed_keys().is_empty());
+    assert!(client.inhibited);
+}
+
+#[test]
+fn vt_chord_works_without_lock_focus_but_not_across_a_pending_reset() {
+    let mut f = desktop();
+    let state = &mut f.session.state;
+    assert!(state.request_lock());
+    let edges = [
+        (97, true),
+        (100, true),
+        (87, true),
+        (87, false),
+        (100, false),
+        (97, false),
+    ];
+    replay_keys(&edges, |event, sources| {
+        state.device_event(event, sources, |_| panic!("old lock generation"));
+    });
+    assert!(state.take_lock_reset());
+    let mut requested = None;
+    replay_keys(&edges, |event, sources| {
+        state.device_event(event, sources, |vt| {
+            requested = Some(vt);
+            Ok(())
+        });
+    });
+    assert_eq!(requested, Some(11));
+    assert!(state.locked());
+    assert!(state.keyboard.current_focus().is_none());
+    assert!(state.keyboard.pressed_keys().is_empty());
 }
 
 #[test]

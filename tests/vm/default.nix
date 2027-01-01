@@ -100,6 +100,8 @@ let
       uid = 1000;
     };
     services.getty.autologinUser = "pilot";
+    # Exercise libseat's unprivileged SwitchTo under stock logind policy.
+    security.polkit.enable = pkgs.lib.mkIf (compare || lock) true;
     i18n.defaultLocale = "en_US.UTF-8";
     virtualisation.cores = 2;
     systemd.tmpfiles.rules = [ "p /run/start-yambaru 0644 root root -" ];

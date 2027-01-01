@@ -90,6 +90,7 @@ pub struct Release {
 #[derive(Clone, Copy)]
 pub(super) enum Source<'a> {
     Other,
+    Vt { target: u8, live: bool },
     Release(Release),
     Touch(Option<&'a str>),
     Tablet(TabletInfo<'a>),
@@ -139,6 +140,18 @@ impl<'a> Sources<'a> {
     pub fn live(self, release: Release) -> bool {
         self.nodes.live(release)
     }
+
+    // A stale or denied chord is still reserved. Never reinterpret its F key
+    // as a client press or a desktop shortcut.
+    pub(crate) fn reserve_vt(self, switch: impl FnOnce(u8) -> io::Result<()>) -> bool {
+        let Source::Vt { target, live } = self.source else {
+            return false;
+        };
+        if live && let Err(error) = switch(target) {
+            let _ = writeln!(io::stderr(), "Could not switch to VT {target}: {error}");
+        }
+        true
+    }
 }
 
 /// A device can outlive its restricted descriptor, e.g. on lid close.
@@ -167,16 +180,21 @@ impl Binding {
         self.node(nodes).is_some_and(|node| node.fd.is_none())
     }
 
-    pub fn sources<'a>(&self, nodes: &'a Nodes, event: &Event) -> Sources<'a> {
+    pub fn sources<'a>(&self, nodes: &'a Nodes, seat: &Seat, event: &Event) -> Sources<'a> {
         let mut sources = Sources::new(nodes);
-        if let Event::Key {
+        let Event::Key {
             device,
-            down: false,
+            code,
+            down,
             cancelled: false,
             ..
         } = event
-            && let Some(terminal) = self.generation
-        {
+        else {
+            return sources;
+        };
+        if *down {
+            sources.source = seat.key_source(*device, *code, nodes);
+        } else if let Some(terminal) = self.generation {
             let origin = if *device == self.id {
                 terminal
             } else {
@@ -329,6 +347,10 @@ impl Nodes {
             .find(|node| node.connection == Some(id) && node.fd.is_some())
     }
 
+    pub(super) fn device_live(&self, id: u64) -> bool {
+        self.connected(id).is_some_and(Node::live)
+    }
+
     pub fn live(&self, release: Release) -> bool {
         let live = |generation| {
             self.records
@@ -411,6 +433,23 @@ where
 }
 
 #[cfg(test)]
+pub(crate) fn replay_keys(edges: &[(u32, bool)], mut emit: impl FnMut(Event, Sources<'_>)) {
+    let (socket, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
+    let mut nodes = RefCell::new(Nodes::default());
+    nodes
+        .get_mut()
+        .opened("event1".into(), socket.as_raw_fd(), Err("keyboard"));
+    let (keyboard, _) = nodes.get_mut().bind("event1").unwrap();
+    let mut seat = Seat::default();
+    for (i, &(code, down)) in edges.iter().enumerate() {
+        let time = (i as u64 + 1) * 1_000;
+        if let Some(event) = keyboard.control(&nodes, &mut seat, Control::Key(code), down, time) {
+            emit(event, keyboard.sources(nodes.get_mut(), &seat, &event));
+        }
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn with_release<T>(
     test: impl FnOnce(Sources<'_>, std::os::unix::net::UnixStream) -> T,
 ) -> T {
@@ -426,7 +465,7 @@ pub(crate) fn with_release<T>(
     let up = keyboard
         .control(&nodes, &mut seat, key, false, 2_000)
         .unwrap();
-    test(keyboard.sources(nodes.get_mut(), &up), peer)
+    test(keyboard.sources(nodes.get_mut(), &seat, &up), peer)
 }
 
 #[cfg(test)]
@@ -752,6 +791,98 @@ mod tests {
     }
 
     #[test]
+    fn vt_targets_use_exact_physical_modifiers_and_skip_the_keypad_gap() {
+        for (ctrl, alt) in [(29, 56), (97, 100), (29, 100), (97, 56)] {
+            let mut edges = vec![(ctrl, true), (alt, true)];
+            for code in 58..=89 {
+                edges.extend([(code, true), (code, false)]);
+            }
+            for extra in [42, 54, 125, 126] {
+                edges.extend([(extra, true), (65, true), (65, false), (extra, false)]);
+            }
+            edges.extend([
+                (alt, false),
+                (59, true),
+                (59, false),
+                (ctrl, false),
+                (alt, true),
+                (88, true),
+                (88, false),
+                (alt, false),
+            ]);
+            let mut switches = Vec::new();
+            replay_keys(&edges, |event, sources| {
+                sources.reserve_vt(|target| {
+                    let Event::Key {
+                        code, down: true, ..
+                    } = event
+                    else {
+                        panic!("switch on a release");
+                    };
+                    switches.push((code, target));
+                    Ok(())
+                });
+            });
+            assert_eq!(
+                switches,
+                [
+                    (59, 1),
+                    (60, 2),
+                    (61, 3),
+                    (62, 4),
+                    (63, 5),
+                    (64, 6),
+                    (65, 7),
+                    (66, 8),
+                    (67, 9),
+                    (68, 10),
+                    (87, 11),
+                    (88, 12),
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn vt_switch_rejects_stale_sources_and_revoked_shared_modifiers() {
+        let mut nodes = Nodes::default();
+        let (first, sender) = UnixStream::pair().unwrap();
+        let (second, peer) = UnixStream::pair().unwrap();
+        nodes.opened("event1".into(), first.as_raw_fd(), Err("keyboard"));
+        nodes.opened("event2".into(), second.as_raw_fd(), Err("keyboard"));
+        let (origin, _) = nodes.bind("event1").unwrap();
+        let (usb, _) = nodes.bind("event2").unwrap();
+        let mut seat = Seat::default();
+        let ctrl = Control::Key(29);
+        let f7 = Control::Key(65);
+        seat.control(origin.id, ctrl, true, 1_000);
+        seat.control(usb.id, Control::Key(56), true, 2_000);
+        let attempt = |seat: &mut Seat| {
+            let event = seat.control(usb.id, f7, true, 3_000).unwrap();
+            let mut target = None;
+            assert!(usb.sources(&nodes, seat, &event).reserve_vt(|vt| {
+                target = Some(vt);
+                Ok(())
+            }));
+            seat.control(usb.id, f7, false, 4_000);
+            target
+        };
+        assert_eq!(attempt(&mut seat), Some(7));
+        drop(sender);
+        assert_eq!(attempt(&mut seat), None);
+        seat.control(usb.id, ctrl, true, 5_000);
+        seat.cancel(origin.id, 6_000, &mut drop);
+        assert_eq!(attempt(&mut seat), None);
+        seat.control(usb.id, ctrl, false, 7_000);
+        seat.control(usb.id, ctrl, true, 8_000);
+        assert_eq!(attempt(&mut seat), Some(7));
+        drop(peer);
+        assert_eq!(attempt(&mut seat), None);
+        seat.cancel(usb.id, 9_000, &mut drop);
+        assert_eq!(seat.count(false), 0);
+    }
+
+    #[test]
     fn close_revokes_the_key_only_at_its_queued_up_and_only_once() {
         let mut nodes = RefCell::new(Nodes::default());
         let mut seat = Seat::default();
@@ -819,7 +950,12 @@ mod tests {
         assert!(matches!(up, Event::Key {
             device, code: 32, down: false, time: 3, cancelled: true
         } if device == first.id));
-        assert!(first.sources(nodes.get_mut(), &up).release().is_none());
+        assert!(
+            first
+                .sources(nodes.get_mut(), &seat, &up)
+                .release()
+                .is_none()
+        );
         assert!(matches!(
             first.release(&nodes, &mut seat, action, 3_000, true),
             Some(Event::KeyRevoked { device, code: 33 }) if device == first.id
@@ -831,14 +967,18 @@ mod tests {
         assert!(matches!(up, Event::Key {
             device, code: 33, down: false, time: 4, cancelled: true
         } if device == first.id));
-        assert!(last.sources(nodes.get_mut(), &up).release().is_none());
+        assert!(
+            last.sources(nodes.get_mut(), &seat, &up)
+                .release()
+                .is_none()
+        );
         assert_eq!(seat.count(false), 0);
 
         last.control(&nodes, &mut seat, action, true, 5_000);
         let up = last
             .release(&nodes, &mut seat, action, 6_000, false)
             .unwrap();
-        let sources = last.sources(nodes.get_mut(), &up);
+        let sources = last.sources(nodes.get_mut(), &seat, &up);
         assert!(sources.live(sources.release().unwrap()));
     }
 
@@ -860,11 +1000,14 @@ mod tests {
         let up = keyboard
             .control(&nodes, &mut seat, key, false, 2_000)
             .unwrap();
-        let release = keyboard.sources(nodes.get_mut(), &up).release().unwrap();
+        let release = keyboard
+            .sources(nodes.get_mut(), &seat, &up)
+            .release()
+            .unwrap();
         let down = keyboard
             .control(&nodes, &mut seat, key, true, 3_000)
             .unwrap();
-        let sources = keyboard.sources(nodes.get_mut(), &down);
+        let sources = keyboard.sources(nodes.get_mut(), &seat, &down);
         assert!(sources.release().is_none());
         assert!(sources.live(release));
         let up = keyboard
@@ -873,7 +1016,10 @@ mod tests {
         assert!(
             matches!(up, Event::Key {device, code:33, down:false, time:4, ..} if device == keyboard.id)
         );
-        let second = keyboard.sources(nodes.get_mut(), &up).release().unwrap();
+        let second = keyboard
+            .sources(nodes.get_mut(), &seat, &up)
+            .release()
+            .unwrap();
         drop(writer);
         assert!(!nodes.get_mut().live(second));
         let mut bytes = [0; 2];
@@ -911,7 +1057,7 @@ mod tests {
             assert!(
                 matches!(up, Event::Key {device, code:33, time:4, down:false, ..} if device == first.id)
             );
-            let release = last.sources(nodes.get_mut(), &up).release().unwrap();
+            let release = last.sources(nodes.get_mut(), &seat, &up).release().unwrap();
             if let Some(index) = lost {
                 writers[index] = None;
             }
@@ -981,7 +1127,10 @@ mod tests {
         let up = keyboard
             .control(&nodes, &mut seat, key, false, 2_000)
             .unwrap();
-        let old = keyboard.sources(nodes.get_mut(), &up).release().unwrap();
+        let old = keyboard
+            .sources(nodes.get_mut(), &seat, &up)
+            .release()
+            .unwrap();
         nodes.get_mut().closed(fd);
         let (replacement, _peer) = UnixStream::pair().unwrap();
         rustix::io::dup2(&replacement, &mut reader).unwrap();
@@ -993,7 +1142,10 @@ mod tests {
         let up = keyboard
             .control(&nodes, &mut seat, key, false, 4_000)
             .unwrap();
-        let new = keyboard.sources(nodes.get_mut(), &up).release().unwrap();
+        let new = keyboard
+            .sources(nodes.get_mut(), &seat, &up)
+            .release()
+            .unwrap();
         assert!(nodes.get_mut().live(new));
         keyboard.retire(nodes.get_mut());
         assert!(!nodes.get_mut().live(new));

@@ -228,6 +228,15 @@ impl Display {
         self.seat.devices.clone()
     }
 
+    /// Ask the active seat to switch to a numbered console. Even on success,
+    /// keep dispatching normally until the broker reports [`Event::Disabled`].
+    pub fn switch_vt(&mut self, vt: u8) -> io::Result<()> {
+        if !(1..=12).contains(&vt) {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        self.seat.switch_session(vt.into())
+    }
+
     /// Opt in before the first dispatch. No additional cards are acquired.
     pub fn enable_leasing(&mut self) {
         if self.seat.starting() {

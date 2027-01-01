@@ -1296,6 +1296,50 @@ fn stop_sharing_requires_reachable_keys_in_each_layout() {
 }
 
 #[test]
+fn vt_reservation_rejects_bindings_with_only_a_remapped_console_chord() {
+    // Physical Alt is the only Super on this keyboard.
+    let map = xkb::Keymap::new_from_string(
+        &xkb::Context::new(xkb::CONTEXT_NO_FLAGS),
+        r#"xkb_keymap {
+            xkb_keycodes {
+                <LCTL> = 37; <LALT> = 64; <FK07> = 73; <AC01> = 38;
+            };
+            xkb_types { include "basic" };
+            xkb_compatibility { include "complete" };
+            xkb_symbols {
+                key <LCTL> { [ Control_L ] }; key <LALT> { [ Super_L ] };
+                key <FK07> { [ F7 ] }; key <AC01> { [ a ] };
+                modifier_map Control { <LCTL> };
+                modifier_map Mod4 { <LALT> };
+            };
+        };"#
+        .into(),
+        xkb::KEYMAP_FORMAT_TEXT_V1,
+        xkb::KEYMAP_COMPILE_NO_FLAGS,
+    )
+    .unwrap();
+    let plan = |code, action| {
+        super::Plan::compile(
+            &map,
+            vec![Binding {
+                action,
+                modifiers: Modifiers {
+                    ctrl: true,
+                    ..SUPER
+                },
+                ..shortcut(Key::Code(code), Trigger::Press)
+            }],
+            false,
+            Default::default(),
+        )
+    };
+    assert!(plan(30, Action::StopSharing).unwrap().can_stop_sharing);
+    assert!(plan(30, Action::Lock).is_ok());
+    assert!(plan(65, Action::StopSharing).is_err());
+    assert!(plan(65, Action::Lock).is_err());
+}
+
+#[test]
 fn stop_sharing_accepts_mapped_extended_evdev_keys() {
     let now = Instant::now();
     // KEY_SELECT and KEY_ALS_TOGGLE live on opposite sides of BTN_DPAD.

@@ -169,6 +169,18 @@ impl Seat {
         self.devices.0.phase.get() == Phase::Active
     }
 
+    pub fn switch_session(&mut self, session: i32) -> io::Result<()> {
+        if !self.active() || !self.queue.borrow().is_empty() {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        self.devices
+            .0
+            .seat
+            .borrow_mut()
+            .switch_session(session)
+            .map_err(|e| io::Error::from_raw_os_error(e.0))
+    }
+
     // Logind can drop DRM master before delivering PauseDevice. Stop
     // admitting work, but never acknowledge a disable we haven't received.
     pub fn revoke(&mut self) {

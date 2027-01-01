@@ -18,7 +18,7 @@ from evdev import ecodes as e
 
 from desktop import KEYS, PID, chord, startup
 from login import CONFIG, INSTALLED, check_environment, launch
-from native import devices, key
+from native import console_chord, devices, key
 from navigation import spread
 from pad import open_pad
 from session import (
@@ -344,9 +344,9 @@ def replug(status, *, asleep=False):
     print("lock: confirmed new VKMS generation", new["generation"])
 
 
-def locked_vt_roundtrip(status):
+def locked_vt_roundtrip(status, keyboard=None, *, asleep=False):
     require_guest()
-    old = covered(status)
+    old = wait_for(standby) if asleep else covered(status)
     owner = locker()
     assert owner
 
@@ -359,15 +359,32 @@ def locked_vt_roundtrip(status):
         assert not state["pads"] and state["seat"]["focus"] is None
         return True
 
-    run(["chvt", "2"], check=True, timeout=5)
+    if asleep:
+        # Force the first chord to span wake and a fresh scanout. Do not
+        # release or replay Ctrl to help the compositor recover its state.
+        assert inventory() == status.hidden and not crtc_active()
+        status.quiet()
+        key(keyboard, e.KEY_LEFTCTRL, True)
+        wait_for(crtc_active)
+        key(keyboard, e.KEY_LEFTALT, True)
+        press(keyboard, e.KEY_F2)
+        key(keyboard, e.KEY_LEFTALT, False)
+        key(keyboard, e.KEY_LEFTCTRL, False)
+    elif keyboard is None:
+        run(["chvt", "2"], check=True, timeout=5)
+    else:
+        console_chord(keyboard, e.KEY_F2)
     wait_for(inactive)
+    assert Path("/sys/class/tty/tty0/active").read_text().strip() == "tty2"
     assert inventory() == status.hidden and locker() == owner
     status.quiet()
     run(["chvt", "1"], check=True, timeout=5)
     new = covered(status)
     check_login()
     assert new["connector"] == old["connector"] and new["generation"] > old["generation"]
-    assert locker() == owner and PROBE.read_text() == "before"
+    assert locker() == owner and PROBE.read_text() == ("manual" if asleep else "before")
+    if asleep:
+        print("lock: the first Ctrl+Alt+F2 chord switched from confirmed standby")
     print("lock: VT return restored the private locker on a fresh covered output")
 
 
@@ -516,6 +533,7 @@ def exercise(keyboard, pad, status, feedback):
     assert feedback.read(monotonic() + 8) is False
     replug(status)
     locked_vt_roundtrip(status)
+    locked_vt_roundtrip(status, keyboard)
     feedback.quiet()
     authenticate(keyboard, password, status)
 
@@ -549,6 +567,7 @@ def exercise(keyboard, pad, status, feedback):
     replug(status, asleep=True)
     assert crtc_active()
     print("lock: unplug during standby restored a fresh covered output")
+    locked_vt_roundtrip(status, keyboard, asleep=True)
     feedback.quiet()
     authenticate(keyboard, password, status, wake=True)
     status.shown(probe(keyboard, e.KEY_C, "manual", "idle"))

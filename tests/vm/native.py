@@ -2,6 +2,7 @@
 
 import math
 from contextlib import contextmanager
+from pathlib import Path
 from subprocess import run
 
 from evdev import UInput, ecodes as e
@@ -9,7 +10,8 @@ from evdev import UInput, ecodes as e
 from devices import KEYBOARD, MOUSE, check_udev
 from pad import open_pad
 from session import (
-    clients, lifecycle, presented, profile, reload_profile, seat, snapshot, start,
+    check_login, clients, lifecycle, presented, profile, reload_profile, seat,
+    snapshot, start, wait_for_head,
 )
 
 
@@ -254,6 +256,63 @@ resolution_x = 42
     profile(snapshot(lambda n: n["pads"] == defaults))
 
 
+def console_chord(keyboard, function):
+    codes = (e.KEY_LEFTCTRL, e.KEY_LEFTALT, function)
+    for code in codes:
+        key(keyboard, code, True)
+    for code in reversed(codes):
+        key(keyboard, code, False)
+
+
+def console_switch(pair, keyboard, mouse):
+    active = Path("/sys/class/tty/tty0/active")
+    modifiers = (e.KEY_LEFTCTRL, e.KEY_LEFTALT)
+
+    def forward(code, down):
+        key(keyboard, code, down)
+        pair.wait("key", client="A", key=code, pressed=down)
+
+    # Either modifier alone leaves both edges of F2 with the client.
+    for modifier in modifiers:
+        forward(modifier, True)
+        forward(e.KEY_F2, True)
+        forward(e.KEY_F2, False)
+        forward(modifier, False)
+
+    before = wait_for_head()
+    assert active.read_text().strip() == "tty1"
+    for code in modifiers:
+        forward(code, True)
+    pair.events.clear()
+    key(keyboard, e.KEY_F2, True)
+    away = snapshot(lambda n: not n["active"] and not n["outputs"] and not n["pads"]
+                    and active.read_text().strip() == "tty2")
+    idle(away["seat"])
+
+    # Release on the other console. Only the return trip uses chvt.
+    for code in (e.KEY_F2, e.KEY_LEFTALT, e.KEY_LEFTCTRL):
+        key(keyboard, code, False)
+    run(["chvt", "1"], check=True, timeout=5)
+    wait_for_head(before)
+    check_login()
+    assert active.read_text().strip() == "tty1"
+    idle(seat())
+    pair.sync()
+    # Seat loss must balance both modifiers without leaking F2.
+    released = [(ev["client"], ev["key"], ev["pressed"]) for ev in pair.all("key")]
+    assert sorted(released) == sorted(("A", code, False) for code in modifiers), released
+
+    # The basic session drops focus on output loss. Refocus the same client.
+    aim(mouse)
+    for down in (True, False):
+        key(mouse, e.BTN_LEFT, down)
+        pair.wait("button", client="A", button=e.BTN_LEFT, pressed=down)
+    for code in (e.KEY_F2, e.KEY_A):
+        forward(code, True)
+        forward(code, False)
+    idle(seat())
+
+
 def exercise(pair, mouse, pad):
     previous = point(pair, pad)
     previous = selection(pair, mouse, pad, previous, pending=True)
@@ -304,12 +363,8 @@ def main():
                 pair.sync()
                 assert not any(pair.all(name) for name in TRANSFER)
                 profiles(pair, mouse, pad, restored["pads"])
-
-            # Exercise keyboard last: do not race disable-while-typing.
-            for down in (True, False):
-                key(keyboard, e.KEY_A, down)
-                pair.wait("key", client="A", key=e.KEY_A, pressed=down)
-            idle(seat())
+                # Exercise keyboard last: do not race disable-while-typing.
+                console_switch(pair, keyboard, mouse)
         with open_pad():
             profile(snapshot(lambda n: n["pads"]))
             lifecycle()

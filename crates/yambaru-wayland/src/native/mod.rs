@@ -19,10 +19,10 @@ use std::rc::Rc;
 use std::task::{Context, Poll};
 
 use compio::runtime::fd::PollFd;
-#[cfg(test)]
-pub(crate) use devices::with_release;
 use devices::{Binding, Change, Nodes, Restricted, Source};
 pub use devices::{Release, Sources};
+#[cfg(test)]
+pub(crate) use devices::{replay_keys, with_release};
 pub use events::keyboard_resets_supported;
 use input::event::{DeviceEvent, EventTrait};
 use input::{Device, DeviceCapability, Event as InputEvent, Libinput};
@@ -30,9 +30,9 @@ pub use pad::{Acceleration, Config, Pad, Profile, ResolutionSource};
 use pointer::Pointer;
 pub use pointer::{Mouse, MouseProfile, Setting};
 use rustix::time::{ClockId, clock_gettime};
-pub(crate) use seat::FingerScroll;
 use seat::Seat;
 pub use seat::{Event, Gesture, GestureInfo, GestureState, Owner, Phase, Stats};
+pub(crate) use seat::{FingerScroll, VtKey};
 pub use switches::Switches;
 use tablet::Digitizer;
 pub use tablet::{Tablet, TabletInfo, TabletTarget, Tip, Tool};
@@ -257,7 +257,7 @@ impl Input {
         {
             let nodes = self.nodes.borrow();
             let connection = &self.devices[index];
-            let mut sources = connection.binding.sources(&nodes, &event);
+            let mut sources = connection.binding.sources(&nodes, &self.seat, &event);
             match event {
                 Event::Touch { .. } => {
                     if let Some(screen) = &connection.touchscreen {

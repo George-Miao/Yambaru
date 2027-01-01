@@ -814,6 +814,7 @@ impl Native {
         if let Some(input) = &mut self.input {
             let locked = state.locked();
             let sleeping = self.display.sleeping();
+            let waking = state.waking_keyboard();
             input.measure(!locked);
             // A lock shortcut can revoke this very batch. Leave the tail
             // for reset_lock_input rather than measuring or forwarding it.
@@ -822,12 +823,12 @@ impl Native {
                     state.interrupt_assistance();
                     return true;
                 };
-                if sleeping {
+                if sleeping && !waking {
                     // Unplug still retires the advertised objects. It must
                     // not wake the display or deliver any queued input.
                     state.retire_device(&event);
-                    // Consume the wake edge and stop this batch. The new
-                    // cover must take keyboard ownership from scratch.
+                    // Consume the wake edge. Subsequent keys can complete a
+                    // physical console chord, but have no client focus.
                     if input::activity(&event) {
                         self.display.wake();
                         return false;
@@ -840,9 +841,14 @@ impl Native {
                 {
                     state.dirty |= timer.reset();
                 }
-                state.source_event(event, Some(sources));
-                locked || !state.locked()
+                state.device_event(event, sources, |vt| self.display.switch_vt(vt))
+                    && (locked || !state.locked())
             })?;
+            // Standby starts with a drained seat and no held keys. Only a
+            // fresh physical down can start a keyboard wake.
+            if sleeping || waking {
+                state.sync_key_wake(input.keys_down() != 0);
+            }
             if state.assistance.armed() && input.pointer_busy() {
                 state.interrupt_assistance();
             }

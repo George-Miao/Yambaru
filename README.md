@@ -13,8 +13,9 @@ See the [implementation plan and checklist](docs/TODO.md), [changelog](CHANGELOG
 text login, not inside another desktop. This test leaves a shell behind
 the compositor. Do not rely on it as a [locked login](#session-lock).
 Save your work and keep a second login open for recovery, for example over
-SSH. Don't rely on a VT shortcut to get out. Physical gestures are not
-yet qualified. Displays start in SDR by default. You can
+SSH. For an independent exit timer, start with the
+[manual desktop trial](#manual-desktop-trial-linux). Physical gestures
+are not yet qualified. Displays start in SDR by default. You can
 [request HDR per display](#output-color-and-protected-windows) at login.
 Physical HDR signaling has not been verified.
 
@@ -36,6 +37,14 @@ Press **Super + Return** to open a terminal. **Super + Q** asks the focused
 window to close; **Super + Shift + Q** exits the compositor. If necessary,
 use `ps -u "$USER" -o pid,tty,args` from your second login to identify this
 exact command and tty, then `kill -TERM PID` with its numeric process ID.
+
+On a native seat, press **Ctrl + Alt + F1** through **F12** to request
+the corresponding Linux console. For example, use **Ctrl + Alt + F1**
+for tty1. Use **Fn** as well if the keyboard sends media keys by default.
+Switching does not quit a regular desktop or unlock it. The seat manager
+can deny a switch, and a frozen compositor cannot process the shortcut.
+With logind, the active session needs permission to switch VTs. On minimal
+NixOS systems this can require `security.polkit.enable = true;`.
 
 - **Super + Page Up / Page Down** goes to the previous or next workspace
   on the active output. Open a terminal on the empty last workspace to
@@ -465,7 +474,9 @@ merge, `extra_bindings` appends to that result. A later `extra_bindings`
 list replaces earlier extras; `extra_bindings = []` clears only extras.
 A collision in any keyboard layout, including aliases or conflicts with
 protected shortcuts, rejects the entire configuration rather than overriding
-a shortcut.
+a shortcut. **Ctrl + Alt + F1** through **F12** are reserved for native
+console switching. These physical chords take precedence over modes, app
+shortcut inhibition and keyboard remapping.
 
 **Named scratchpad:** add a shortcut such as **Super + N** to launch
 a terminal the first time and show or hide that same window thereafter:
@@ -1819,9 +1830,10 @@ for headless shell access and work area checks.
 `yambaru-session-vm` runs that entry with and without a profile. Use
 `yambaru-apps-vm` to test copying from Firefox to foot across workspaces
 and compare the two status streams, not the panel. Use `yambaru-lock-vm`
-for manual and idle locking, output reconnection, locker restart and PAM
-unlock in a disposable guest. Its AT-SPI observer checks that locking removes
-the provider and unlocking restores it. `yambaru-sleep-vm` checks logind's sleep
+for manual and idle locking, console switching while locked, output
+reconnection, locker restart and PAM unlock in a disposable guest. Its
+AT-SPI observer checks that locking removes the provider and unlocking
+restores it. `yambaru-sleep-vm` checks logind's sleep
 delay inhibitor, session lock requests and direct `yam lock` receipts,
 not suspend, wake or authentication. Use `yambaru-shell-vm` to exercise Waybar
 layout updates, panel space and dismissing a mako notification.
@@ -1890,6 +1902,8 @@ The guest checks VKMS and creates a keyboard, mouse and Type B touchpad using
 uinput. It compares stock and patched libinput, then runs Yambaru as an
 unprivileged tty user. It checks page flips, text selection, file URI transfer
 between two clients, cancellation on device removal and seat reactivation.
+It switches away with **Ctrl+Alt+F2**, then checks that input works again
+after returning to the original console.
 The guest needs no host input devices or GPU. A host probe
 that reports `pending` for a missing display or inaccessible input node is not
 evidence of support or failure. Run the probe in the target session for native
@@ -2564,10 +2578,12 @@ journalctl -b --no-pager -o cat "_PID=$pid"
 ```
 
 After `Waiting on tty10`, press **Ctrl+Alt+F10** when you want to enter.
-**Super+Shift+Q** ends the trial. If you are still on the trial VT,
-the launcher asks logind to return to your original login. It checks both
-login identities and the foreground VT first. Switching away ends the trial
-without requesting a return. It never unlocks a desktop.
+**To leave, select the original VT** (for example, **Ctrl+Alt+F1** for
+tty1) **or press Super+Shift+Q**. Either ends this disposable trial.
+If you are still on the trial VT, the launcher asks logind to return
+to your original login. It checks both login identities and the foreground
+VT first. Switching away ends the trial without requesting a return.
+It never unlocks a desktop.
 
 Keep `--duration 120` for a first test. It ends the trial after two minutes
 of running Yambaru, even if the keyboard stops working. Use a positive

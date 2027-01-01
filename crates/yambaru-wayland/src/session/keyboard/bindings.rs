@@ -13,6 +13,7 @@ use super::{
     Action, Binding, ESC, F12, Key, Modifiers, Policy, SUPER, Trigger, invalid, validate_command,
     workspace_bindings,
 };
+use crate::native::VtKey;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::session) enum Scope {
@@ -259,16 +260,19 @@ fn blocked_modifiers(map: &xkb::Keymap) -> BTreeMap<(u32, u32), ModifiersState> 
 }
 
 impl Modifiers {
-    fn with(self, mods: &ModifiersState) -> Option<Self> {
+    fn with(mut self, mods: &ModifiersState) -> Option<Self> {
         if mods.iso_level3_shift || mods.iso_level5_shift {
             return None;
         }
-        Some(Self {
-            ctrl: self.ctrl || mods.ctrl,
-            alt: self.alt || mods.alt,
-            shift: self.shift || mods.shift,
-            logo: self.logo || mods.logo,
-        })
+        self.include(mods);
+        Some(self)
+    }
+
+    fn include(&mut self, mods: &ModifiersState) {
+        self.ctrl |= mods.ctrl;
+        self.alt |= mods.alt;
+        self.shift |= mods.shift;
+        self.logo |= mods.logo;
     }
 }
 
@@ -298,17 +302,38 @@ pub(super) fn reachable(
     if blocked.contains_key(&(code, group)) || !mapped(code) {
         return false;
     }
+    // XKB may put Super on physical Alt, for example. An Fn chord must
+    // have a realization without physical Ctrl, without physical Alt, or
+    // with a physical Shift/Super key that contributes to the chord.
+    let mut console = matches!(VtKey::from(code), VtKey::Function(_));
     let mut available = Modifiers::default();
+    let mut without_ctrl = Modifiers::default();
+    let mut without_alt = Modifiers::default();
     for (&(key, layout), mods) in blocked {
-        if layout == group
-            && required.with(mods) == Some(required)
-            && mapped(key)
-            && let Some(merged) = available.with(mods)
-        {
-            available = merged;
+        if layout != group || required.with(mods) != Some(required) || !mapped(key) {
+            continue;
+        }
+        available.include(mods);
+        if console {
+            let physical = VtKey::from(key);
+            if physical == VtKey::ShiftOrSuper && (mods.ctrl || mods.alt || mods.shift || mods.logo)
+            {
+                console = false;
+                continue;
+            }
+            if physical != VtKey::Ctrl {
+                without_ctrl.include(mods);
+            }
+            if physical != VtKey::Alt {
+                without_alt.include(mods);
+            }
         }
     }
-    available == required
+    if console {
+        without_ctrl == required || without_alt == required
+    } else {
+        available == required
+    }
 }
 
 impl Plan {
@@ -577,9 +602,12 @@ impl Table<'_> {
                 Err(_) if implicit => continue,
                 Err(error) => return Err(error),
             };
+            let ctrl_alt = modifiers.ctrl && modifiers.alt && !modifiers.shift && !modifiers.logo;
             let mut chords = Vec::with_capacity(matches.len());
             for (code, group) in matches {
+                let function = matches!(VtKey::from(code), VtKey::Function(_));
                 if code == F12
+                    || (function && ctrl_alt)
                     || (code == ESC && (modifiers == SUPER || switching))
                     || (nested && matches!(code, ESC | 104 | 109))
                 {
@@ -593,7 +621,11 @@ impl Table<'_> {
                         "mode shortcut conflicts with a protective shortcut",
                     ));
                 }
-                if (switching || mode_key || requires_super) && !reachable(map, blocked, chord) {
+                // A remap can make the reserved physical chord the only
+                // way to invoke an apparently unrelated action, even Lock.
+                if (function || switching || mode_key || requires_super)
+                    && !reachable(map, blocked, chord)
+                {
                     if implicit {
                         continue;
                     }

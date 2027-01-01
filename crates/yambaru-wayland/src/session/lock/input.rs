@@ -13,7 +13,27 @@ use crate::session::{State, native};
 #[derive(Default)]
 pub(super) struct Input {
     desktop: Option<Desktop>,
-    reset: bool,
+    reset: Reset,
+}
+
+#[derive(Default, PartialEq, Eq)]
+enum Reset {
+    #[default]
+    Idle,
+
+    // Revoke client focus immediately, but keep the physical seat until
+    // the wake keys are released or the lock owner changes.
+    Waking,
+
+    Pending,
+}
+
+impl Input {
+    pub(super) fn end_wake(&mut self) {
+        if self.reset == Reset::Waking {
+            self.reset = Reset::Pending;
+        }
+    }
 }
 
 struct Desktop {
@@ -25,12 +45,28 @@ struct Desktop {
 }
 
 impl State {
+    pub(in crate::session) fn waking_keyboard(&self) -> bool {
+        self.lock.input.reset == Reset::Waking
+    }
+
+    pub(in crate::session) fn sync_key_wake(&mut self, held: bool) {
+        if !held {
+            self.lock.input.end_wake();
+        } else if self.covering() && !self.lock_reset_pending() {
+            self.lock.input.reset = Reset::Waking;
+        }
+    }
+
     pub(in crate::session) fn lock_reset_pending(&self) -> bool {
-        self.lock.input.reset
+        self.lock.input.reset == Reset::Pending
     }
 
     pub(in crate::session) fn take_lock_reset(&mut self) -> bool {
-        std::mem::take(&mut self.lock.input.reset)
+        if !self.lock_reset_pending() {
+            return false;
+        }
+        self.lock.input.reset = Reset::Idle;
+        true
     }
 
     pub(in crate::session) fn enter_lock(&mut self) {
@@ -68,7 +104,7 @@ impl State {
 
     pub(in crate::session) fn detach_keyboard(&mut self) {
         self.clear_keyboard();
-        self.lock.input.reset = true;
+        self.lock.input.reset = Reset::Pending;
     }
 
     pub(in crate::session) fn clear_keyboard(&mut self) {
@@ -119,7 +155,11 @@ impl State {
             return;
         }
         let next = next.cloned();
-        self.detach_keyboard();
+        if self.waking_keyboard() {
+            self.clear_keyboard();
+        } else {
+            self.detach_keyboard();
+        }
         self.restore_modifiers();
         if next.is_some() {
             self.keyboard

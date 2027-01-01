@@ -1,8 +1,9 @@
+use std::os::unix::net::UnixStream;
 use std::sync::Arc;
 
 use wayland_server::ListeningSocket;
 
-use crate::native::{Event, with_release};
+use crate::native::{Event, replay_keys, with_release};
 use crate::session::keyboard::{Action, Binding, Key, Profile, Request, Trigger};
 use crate::session::tests::attach;
 use crate::session::{Session, Target, TestInput};
@@ -95,6 +96,42 @@ fn lock_retires_queued_commands_repeat_and_unsettled_source_release() {
             assert_eq!(state.keys.status().group, 1);
             assert_eq!(session.take_desktop_request(), None);
         });
+    });
+}
+
+#[test]
+fn locker_loss_revokes_a_wake_chord_even_without_keyboard_focus() {
+    with_desktop(|session| {
+        let (socket, _peer) = UnixStream::pair().unwrap();
+        session.admit_locker(socket).unwrap();
+        assert!(session.state.take_lock_reset());
+
+        // A black cover can sleep before the locker has a surface. Hold
+        // both modifiers across its death; only the first F key may switch.
+        let mut switches = Vec::new();
+        let edges = [(29, true), (56, true), (60, true), (60, false), (61, true)];
+        replay_keys(&edges, |event, sources| {
+            if matches!(event, Event::Key { code: 29, .. }) {
+                session.state.sync_key_wake(true);
+                return;
+            }
+            session.state.device_event(event, sources, |vt| {
+                switches.push(vt);
+                Ok(())
+            });
+            if matches!(
+                event,
+                Event::Key {
+                    code: 60,
+                    down: false,
+                    ..
+                }
+            ) {
+                session.locker_exited();
+            }
+        });
+        assert!(session.needs_locker());
+        assert_eq!(switches, [2]);
     });
 }
 

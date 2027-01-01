@@ -109,6 +109,35 @@ fn reachable_cycles_and_nested_actions_follow_the_effective_layout() {
 }
 
 #[test]
+fn vt_reservation_rejects_physical_and_symbolic_bindings_before_cataloguing() {
+    let chord = |key, action| Binding {
+        action,
+        modifiers: Modifiers {
+            ctrl: true,
+            alt: true,
+            ..Modifiers::default()
+        },
+        ..shortcut(key, Trigger::Press)
+    };
+    for (key, action) in [
+        (Key::Code(59), Action::StopSharing),
+        (Key::Symbol("F7".into()), Action::StopGlobalShortcuts),
+        (Key::Code(68), Action::RestoreMinimized),
+        (Key::Symbol("F11".into()), Action::Lock),
+        (Key::Code(88), Action::NextLayout),
+    ] {
+        reject(profile(vec![chord(key, action)]));
+    }
+    reject(arrange(vec![chord(Key::Code(87), Action::ToggleGrid)]));
+    let mut shifted = chord(Key::Code(65), Action::StopSharing);
+    shifted.modifiers.shift = true;
+    assert!(profile(vec![shifted]).prepare().unwrap().can_stop_sharing());
+    let mut logo = chord(Key::Symbol("F11".into()), Action::ToggleGrid);
+    logo.modifiers.logo = true;
+    assert!(keys(arrange(vec![logo])).mode(0, "Arrange").is_some());
+}
+
+#[test]
 fn every_prefix_needs_a_target_and_a_usable_table_in_the_same_group() {
     reject(profile(vec![logo(32, enter("private"))]));
     reject(arrange(vec![press(34, enter("arrange"))]));

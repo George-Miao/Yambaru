@@ -97,6 +97,29 @@ impl State {
         }
     }
 
+    // Stop the batch at a console request. Libseat can queue a disable
+    // during switch_session; dispatch it before accepting more input.
+    pub(super) fn device_event(
+        &mut self,
+        event: Event,
+        sources: Sources<'_>,
+        switch: impl FnOnce(u8) -> std::io::Result<()>,
+    ) -> bool {
+        // Reserve the physical chord even without client or lock focus.
+        // No policy press means its matching up is ignored.
+        if !self.lock_reset_pending() && sources.reserve_vt(switch) {
+            self.interrupt_assistance();
+            self.cancel_corner();
+            self.clear_resize_click();
+            if !self.locked() && self.keyboard_active {
+                self.activity(Instant::now());
+            }
+            return false;
+        }
+        self.source_event(event, Some(sources));
+        true
+    }
+
     pub(super) fn native_event(&mut self, event: Event) {
         self.source_event(event, None);
     }

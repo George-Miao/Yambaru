@@ -1,6 +1,7 @@
 use smithay::backend::input::{Axis, AxisSource};
 use smithay::input::pointer::AxisFrame;
 
+use super::devices::{Nodes, Source};
 use super::{Config, Tablet, Touch};
 use crate::{Trackpad, TrackpadError};
 
@@ -140,6 +141,30 @@ pub struct Stats {
 pub(super) enum Control {
     Key(u32),
     Button(u32),
+}
+
+// Linux evdev codes, before the XKB offset or any layout remapping.
+// The binding compiler and the physical seat must agree on the reservation.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum VtKey {
+    Ctrl,
+    Alt,
+    ShiftOrSuper,
+    Function(u8),
+    Other,
+}
+
+impl From<u32> for VtKey {
+    fn from(code: u32) -> Self {
+        match code {
+            29 | 97 => Self::Ctrl,
+            56 | 100 => Self::Alt,
+            42 | 54 | 125 | 126 => Self::ShiftOrSuper,
+            59..=68 => Self::Function((code - 59 + 1) as u8),
+            87..=88 => Self::Function((code - 87 + 11) as u8),
+            _ => Self::Other,
+        }
+    }
 }
 
 // Exactly one holder carries the logical press. The first connection
@@ -439,6 +464,43 @@ impl Seat {
             (true, _) => Some(self.edge(device, control, true, time_us, false)),
             (false, Control::Button(code)) => Some(Event::ButtonShared { code }),
             (false, Control::Key(_)) => None,
+        }
+    }
+
+    // Only the first logical down reaches here. Use the physical holders,
+    // not XKB: a grab or an unpresented lock can own no keyboard focus.
+    pub(super) fn key_source(&self, device: u64, code: u32, nodes: &Nodes) -> Source<'static> {
+        let VtKey::Function(target) = VtKey::from(code) else {
+            return Source::Other;
+        };
+        let mut ctrl = false;
+        let mut alt = false;
+        let mut live = true;
+        for press in &self.held {
+            let Control::Key(key) = press.control else {
+                continue;
+            };
+            let modifier = match VtKey::from(key) {
+                VtKey::Ctrl => &mut ctrl,
+                VtKey::Alt => &mut alt,
+                VtKey::ShiftOrSuper => return Source::Other,
+                _ => continue,
+            };
+            match press.claim {
+                Claim::Duplicate => continue,
+                Claim::Revoked(_) => live = false,
+                Claim::Inherited(origin) => live &= origin == device || nodes.device_live(origin),
+                Claim::Owner => {}
+            }
+            *modifier = true;
+            live &= press.device == device || nodes.device_live(press.device);
+        }
+        if !ctrl || !alt {
+            return Source::Other;
+        }
+        Source::Vt {
+            target,
+            live: live && nodes.device_live(device),
         }
     }
 

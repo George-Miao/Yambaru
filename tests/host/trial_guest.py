@@ -19,7 +19,7 @@ from evdev import ecodes as e
 from desktop import KEYS, chord
 from devices import vkms_node
 from guest import ACTIVE_TTY, active_session, check_released, desktop, login
-from native import devices
+from native import console_chord, devices
 from session import DISPLAY, RUNTIME, pilot, scanout, vkms_port
 from smoke import desktop_receipt, initial_wait
 
@@ -202,11 +202,6 @@ def exercise(members, keyboard, mouse, leader, *, departure):
     def running(name):
         return wait_for(name, lambda: client(members, root, name))
 
-    server = running("yambaru")
-    wallpaper = running("wpaperd")
-    bar = running("waybar")
-    status = running("yam")
-
     def current_wallpaper():
         result = run(["wpaperctl", "get-wallpaper", connector], timeout=2,
                      text=True, capture_output=True, **user)
@@ -214,6 +209,13 @@ def exercise(members, keyboard, mouse, leader, *, departure):
 
     wait_for("wpaperd selected the generated image", current_wallpaper)
     wait_for("initial confirmed desktop", view)
+    # A package wrapper can already have the target executable's name
+    # while execve is replacing its environment. Require the live service
+    # on the private runtime before inspecting the process and its HOME.
+    server = running("yambaru")
+    wallpaper = running("wpaperd")
+    status = running("yam")
+    bar = running("waybar")
     if departure in ("stalled", "crash", "timed", "away"):
         wait_for("supervised desktop", lambda: "Trial desktop ready." in journal(leader.name))
         if departure == "stalled":
@@ -230,6 +232,17 @@ def exercise(members, keyboard, mouse, leader, *, departure):
     wait_for("pointer motion", lambda: query("snapshot")["native"]["seat"]["motions"] > motions)
     frame, empty, pointer = wait_for("empty workspace", view)
     assert pointer[1] > 64 and not client(members, root, "foot")
+
+    def open_terminal(after):
+        chord(keyboard, e.KEY_ENTER)
+        wait_for("displayed focused foot", lambda: view(after, empty))
+        assert bar.exists() and wallpaper.exists() and status.exists()
+        return running("foot")
+
+    if departure == "keys":
+        open_terminal(frame)
+        console_chord(keyboard, e.KEY_F7)
+        return
 
     def picture(after, previous=None):
         state = view(after)
@@ -291,10 +304,7 @@ def exercise(members, keyboard, mouse, leader, *, departure):
     assert same_minute
     print("PASS trial: a layout change on an empty desktop updated the rendered Waybar status.")
 
-    chord(keyboard, e.KEY_ENTER)
-    foot = running("foot")
-    wait_for("displayed focused foot", lambda: view(frame, empty))
-    assert bar.exists() and wallpaper.exists() and status.exists()
+    foot = open_terminal(frame)
     print("PASS trial: empty desktop and focused foot on VKMS at 1.5.")
     # A detached client which cannot react to Wayland EOF must not keep the
     # login or any inherited trial descendants alive after the operator quits.
@@ -323,8 +333,9 @@ def main():
         path.unlink()
     print("PASS trial: cancellation kept tty7 active, VKMS and the other socket untouched.")
     departures = {
-        "switch": None,
-        "away": None,
+        "switch": "Trial VT changed.",
+        "keys": "Trial VT changed.",
+        "away": "Trial VT changed.",
         "quit": "Trial desktop exited normally.",
         "crash": "yambaru-native-trial: trial desktop exited -9",
         "stalled": "yambaru-native-trial: trial timed out: no snapshot reply",
@@ -343,6 +354,8 @@ def main():
                 activate(original[0][0], "tty7")
             retired(original, card, service, leader, members, message=message,
                     failed=departure in ("crash", "stalled"), away=departure == "away")
+            if departure == "keys":
+                assert "Returned to tty7." not in journal(leader.name)
             if departure == "timed":
                 assert monotonic() - selected >= 6, "time spent waiting counted against the trial"
             print(f"PASS trial: {departure} preserved the original login and released VKMS.")

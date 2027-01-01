@@ -203,6 +203,8 @@ def run_desktop(command, root, env, console, stop, port, *, duration):
             # status has no pollable change event.
             ready = dict(watch.poll(1000))
             if ready:
+                if console.fileno() in ready:
+                    print("Trial VT changed.", flush=True)
                 break
             if not connected(port):
                 print("Trial display disconnected.", flush=True)

@@ -4,7 +4,7 @@ Use the [delivery map](#delivery-map) to find a stage. Each checklist has expand
 
 See [AGENTS.md](../AGENTS.md) for ownership and review, and the README for the [target demo](../README.md#target-demo), [runtime contracts](../README.md#architecture) and [test fixtures](../README.md#test-pipeline).
 
-**Active: Framework trial recovery (S02.1, S07.2).** The guest can recover a stalled trial. Check native console shortcuts in the guest before any further physical trial. Defer the S10.1 comparison with two Tern windows and one Zen window at 170% scale. Gate A needs physical pad and HDR evidence. Gate B needs the native demo. Gate C needs the [pointer confinement check](#s10) and deferred performance qualification. Gate D still needs physical device combinations.
+**Active: Framework trial recovery (S02.1, S07.2).** Native switching and locked display wake passed on VKMS. Check loss of the only usable keyboard and cancellation during manual entry before a physical trial. Defer the S10.1 comparison with two Tern windows and one Zen window at 170% scale. Gate A needs physical pad and HDR evidence. Gate B needs the native demo. Gate C needs the [pointer confinement check](#s10) and deferred performance qualification. Gate D still needs physical device combinations.
 
 ## Delivery map
 
@@ -121,6 +121,8 @@ On the Framework Laptop 13 Pro, the packaged nested session on niri 26.04 displa
 </details>
 
 The native input guest ran the compositor as an unprivileged tty user on Linux 6.18.68 with VKMS at 1280x720, 60 Hz and scale 1. The guest observed 72 gain applications for 72 pad motions, seven balanced presses and releases, two text selections and one URI transfer. Removing the pad during another drag canceled it without a drop. Reload deferred changes during a grab. Output replug and VT resume presented fresh frames.
+
+**S02.1** The regular VKMS guest originally stayed on tty1 after **Ctrl+Alt+F2**. With native switching and stock logind authorization it reached tty2, balanced the client’s modifier keys and accepted input again on tty1. The lock guest switched on the first chord from standby and returned to the same locker. In the trial guest, **Ctrl+Alt+F7** returned from a focused `foot` window without the launcher requesting the switch. The Framework return remains unverified.
 
 **S02.1** Switching VTs immediately after replug could end the session while a frame was being submitted. DRM denied a page flip before libseat reported the switch. In the installed VKMS guest, three back-to-back replug and VT cycles now return to the original focused window at 1920x1080. A separate instrumented run recovered from two early revocations in 16 returns. The seat, login, desktop, lock and sleep guests passed. A missing disable still fails after one second; a renderer permission error is not a VT switch. Physical pad qualification remains open.
 
