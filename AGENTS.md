@@ -10,7 +10,7 @@ Yambaru is a Rust Wayland compositor for Linux.
 
 ## Ownership
 
-Split independent changes among subagents in temporary Git worktrees. Agree on interfaces and fixtures first. Assign one writer per path and coordinate exceptions with the owner. Return each change to `main` for verification against the combined working files. Subagents leave the trackers and commits to the integrator.
+Split independent changes among subagents in temporary Git worktrees under `../yambaru-worktrees/` relative to the main checkout. Leave other projects untouched. Agree on interfaces and fixtures first. Assign one writer per path and coordinate exceptions with the owner. Return each change to `main` for verification against the combined working files. Subagents leave the trackers and commits to the integrator.
 
 Some paths below are reserved for future work, not required crates.
 
