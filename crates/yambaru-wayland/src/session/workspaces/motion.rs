@@ -218,7 +218,7 @@ impl Visual {
             return self.fit;
         }
         let sizing = self.stretch.map_or(Sizing::Contain, |s| {
-            Sizing::Stretch(s.from.glide(s.to, self.sample.progress))
+            Sizing::Stretch(s.from.blend(s.to, self.sample.phase))
         });
         Fit::posed(
             self.commit.geometry,
@@ -640,8 +640,8 @@ impl Pose {
         };
         if let Some(stretch) = self.stretch {
             (
-                motion::glide_clip(stretch.crop, clip, self.sample.progress),
-                Sizing::Stretch(stretch.from.glide(stretch.to, self.sample.progress)),
+                motion::blend(stretch.crop, clip, self.sample.phase),
+                Sizing::Stretch(stretch.from.blend(stretch.to, self.sample.phase)),
             )
         } else {
             (

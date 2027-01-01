@@ -20,6 +20,7 @@ from desktop import KEYS, chord
 from devices import vkms_node
 from guest import ACTIVE_TTY, active_session, check_released, desktop, login
 from native import console_chord, devices
+from scanout import Scanout
 from session import DISPLAY, RUNTIME, pilot, scanout, vkms_port
 from smoke import desktop_receipt, initial_wait
 
@@ -338,12 +339,32 @@ def exercise(members, keyboard, mouse, leader, *, departure):
 
     foot = open_terminal(frame)
     print("PASS trial: empty desktop and focused foot on VKMS at 1.5.")
+    # Stop terminal cursor and bar updates in this disposable guest. No
+    # client changes can supply an intermediate workspace scanout.
+    send(bar, signal.SIGSTOP)
+    send(foot, signal.SIGSTOP)
+    native = query("snapshot")["native"]
+    head, = native["outputs"]
+    start = head["workspace"]
+    minor = vkms_port().parent.parent.name.removeprefix("card")
+    crc = Path("/sys/kernel/debug/dri") / minor / "crtc-0/crc"
+    with Scanout(crc, head["refresh_mhz"], int(server.name)) as output:
+        for key, returning in ((e.KEY_PAGEDOWN, False), (e.KEY_PAGEUP, True)):
+            result = output.sample("workspace", lambda: chord(keyboard, key))
+            assert result["status"] == "ok" and result["changed_frames"] >= 2, result
+            native = query("snapshot")["native"]
+            shown, = native["outputs"]
+            workspace = shown["workspace"]
+            same = all(workspace[k] == start[k] for k in ("slot", "generation"))
+            assert same == returning and shown["presented_frame"] > head["presented_frame"], shown
+            assert (native["seat"]["focus"] is not None) == returning, native["seat"]
+            head = shown
+    print("PASS trial: Super+PageDown and Super+PageUp showed intermediate VKMS frames.")
+    send(bar, signal.SIGCONT)
     # A detached client which cannot react to Wayland EOF must not keep the
     # login or any inherited trial descendants alive after the operator quits.
-    send(foot, signal.SIGSTOP)
     send(wallpaper, signal.SIGSTOP)
     chord(keyboard, e.KEY_LEFTSHIFT, e.KEY_Q)
-
 
 def main():
     if sys.argv[1:] != ["--disposable-vm"] or os.getuid() != 0 or not vkms_port().is_file():

@@ -2006,7 +2006,9 @@ one in the guest:
   workspaces and permits a [window hook](#window-hook). Without the table
   it starts the original renderer; a reload cannot switch it to workspaces.
 
-This version 1 example shows the defaults for an enabled profile:
+Enable window motion by adding `[scene.window]` to a version 1 profile.
+Omit the duration keys to use the [niri-style curves](docs/references/Compositor-Motion.md).
+The commented values below show how to override individual transitions:
 
 ```toml
 version = 1
@@ -2019,11 +2021,11 @@ shadow = 12
 
 [scene.window.motion]
 reduced = false
-open_ms = 160
-move_ms = 180
-resize_ms = 200
-close_ms = 140
-settle_ms = 280
+# open_ms = 160
+# move_ms = 180
+# resize_ms = 200
+# close_ms = 140
+# settle_ms = 280
 ```
 
 `radius`, `ring` width and `shadow` reach are whole logical pixels (0 to
@@ -2034,13 +2036,17 @@ Rings distinguish active, inactive, urgent and preview windows. Input
 follows the displayed window, not its destination, shadow or clipped corners.
 A closing image cannot take input.
 
-Durations are whole milliseconds from 0 to 2000. Zero skips that transition.
+Windows move, resize and restore with a spring that settles without overshoot
+(about 326 ms from rest). Workspace switches use a faster spring (about 291 ms).
+Opening and closing take 150 ms, with exponential and quadratic fades respectively.
+To override one transition, set its duration in whole milliseconds from 0 to
+2000. An explicit value uses the timed curve; zero skips that transition.
 `Super+F` and an application's fullscreen request show the new layout at its
 full size on the first frame that carries it. If the app is slow to resize,
 only the old image grows while you wait. A different aspect ratio is centered
 without stretching the new image. Restore animates from the last displayed
-edges over `resize_ms`.
-Workspace shortcuts slide both pages together over `move_ms`. The next page
+edges. `resize_ms` sets a custom restore duration.
+Workspace shortcuts slide both pages together (override with `move_ms`). The next page
 enters from below, or from the right in a vertical layout. Reverse a switch
 and both pages continue from the last displayed position. Direct drags and
 swipes follow your input; `settle_ms` controls the return or landing.
@@ -2532,7 +2538,8 @@ send commands to it.
 
 The trial uses a **temporary home and runtime**. It does not inherit the
 original session bus. Do not keep files or long-running processes in it.
-It runs as your user, not in a security sandbox. It starts wpaperd and
+It runs as your user, not in a security sandbox. It uses the default [window
+motion](#window-scene-lab) and starts wpaperd and
 Waybar with `yam waybar --output` pinned to the display, without opening
 any application windows or changing your normal desktop. The trial has
 no PAM locker. Do not leave it unattended.

@@ -8,8 +8,9 @@ use std::time::Duration;
 use yambaru_color::style::Role;
 use yambaru_core::control::{Lifetime, Target, View};
 use yambaru_core::geometry::{Point, Rect};
-use yambaru_core::layout::{Expansion, Mode};
-use yambaru_core::motion::{Event, Motion, Sample, Timing, glide};
+use yambaru_core::layout::Expansion;
+use yambaru_core::layout::Mode;
+use yambaru_core::motion::{Event, Motion, Sample, Timing, WorkspaceTiming};
 use yambaru_core::navigation::{Axis, Preview};
 use yambaru_core::presented::{Body, Fit, Sizing};
 use yambaru_core::{OutputId, WorkspaceId};
@@ -42,7 +43,7 @@ pub(super) struct Slide {
     area: Rect,
     axis: Axis,
     start: Duration,
-    duration: Duration,
+    timing: WorkspaceTiming,
     gesture: bool,
     from: i64,
     offset: i64,
@@ -87,15 +88,10 @@ fn shift(mut rect: Rect, by: Point) -> Option<Rect> {
 impl Slide {
     fn sample(&self, at: Duration, area: Rect, timing: Timing) -> Option<Self> {
         let elapsed = at.saturating_sub(self.start);
-        let ms = if self.gesture {
-            timing.settle_ms()
-        } else {
-            timing.move_ms()
-        };
-        if self.area != area || ms == 0 || elapsed >= self.duration {
+        if self.area != area || timing.workspace(self.gesture).disabled() {
             return None;
         }
-        let phase = glide(elapsed.div_duration_f64(self.duration));
+        let phase = self.timing.phase(elapsed);
         let offset = (self.from as f64 * (1. - phase)).round() as i64;
         (offset != 0).then(|| Self {
             offset,
@@ -120,12 +116,8 @@ impl Slide {
             return shown.picture.slide.as_ref()?.sample(at, area, timing);
         }
         let gesture = shown.preview.is_some();
-        let ms = if gesture {
-            timing.settle_ms()
-        } else {
-            timing.move_ms()
-        };
-        if ms == 0 || shown.targets.is_passive() {
+        let timing = timing.workspace(gesture);
+        if timing.disabled() || shown.targets.is_passive() {
             return None;
         }
         let (axis, from, pages) =
@@ -134,7 +126,7 @@ impl Slide {
             area,
             axis,
             start: at,
-            duration: Duration::from_millis(ms.into()),
+            timing,
             gesture,
             from,
             offset: from,

@@ -572,3 +572,48 @@ fn fullscreen_retains_the_moving_neighbor_until_covered() {
         },
     );
 }
+
+#[test]
+#[ignore = "requires the opt-in headless workspace session"]
+fn desktop_spring_reverses_from_the_confirmed_seam() {
+    run(
+        "scene::transitions::desktop_spring_reverses_from_the_confirmed_seam",
+        |runtime, server| {
+            motion(server);
+            let pages = Pages::new(runtime, server, 0);
+            let (first, second) = (pages.first, pages.second);
+            server.refresh(|s| {
+                s.set_workspace_scene(SceneProfile {
+                    timing: Timing::default(),
+                    style: style(),
+                })
+                .unwrap()
+            });
+            let check = |seam: usize| {
+                server.call(move |s| {
+                    assert_eq!(pixel(s, 0, 120, seam - 1), RED);
+                    assert_eq!(pixel(s, 0, 120, seam), GREEN);
+                })
+            };
+            server.refresh(move |s| s.workspace_activate(second).unwrap());
+            advance(server, 16);
+            check(436);
+            advance(server, 50);
+            check(255);
+            // The old motion's 100 ms sample has not been presented.
+            server.refresh(move |s| {
+                s.workspace_time(std::time::Duration::from_millis(100))
+                    .unwrap();
+                s.workspace_activate(first).unwrap();
+            });
+            check(255);
+            advance(server, 150);
+            check(361);
+            advance(server, 392);
+            server.call(|s| {
+                assert_eq!(pixel(s, 0, 120, 479), RED);
+                assert_eq!(s.workspace_scene_active(0), Some(false));
+            });
+        },
+    );
+}

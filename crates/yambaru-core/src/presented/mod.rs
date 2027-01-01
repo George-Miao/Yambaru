@@ -40,14 +40,13 @@ impl Body {
         Self([l + x, t + y, r + x, b + y])
     }
 
-    pub fn glide(self, target: Self, progress: f32) -> Self {
-        if progress <= 0. {
+    pub fn blend(self, target: Self, phase: f64) -> Self {
+        if phase <= 0. {
             return self;
         }
-        if progress >= 1. {
+        if phase >= 1. {
             return target;
         }
-        let phase = crate::motion::glide(progress.into());
         Self(std::array::from_fn(|i| {
             (target.0[i] - self.0[i]).mul_add(phase, self.0[i])
         }))

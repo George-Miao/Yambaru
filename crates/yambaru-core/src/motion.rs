@@ -17,41 +17,57 @@ pub enum Event {
     Close,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Unset durations use the desktop's physical springs or opening/closing
+/// curves. An explicit millisecond duration selects the timed transition
+/// for just that event. In particular, zero is different from unset.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Timing {
-    open: u16,
-    movement: u16,
-    resize: u16,
-    close: u16,
-    settle: u16,
+    open: Option<u16>,
+    movement: Option<u16>,
+    resize: Option<u16>,
+    close: Option<u16>,
+    settle: Option<u16>,
 }
 
-impl Default for Timing {
-    fn default() -> Self {
-        Self {
-            open: 160,
-            movement: 180,
-            resize: 200,
-            close: 140,
-            settle: 280,
-        }
-    }
+// Critically damped unit mass, from rest. The deadline is the decay
+// envelope at epsilon = 0.0001, not a number of rendered frames.
+const DECAY: f64 = 4. * std::f64::consts::LN_10;
+
+fn spring_duration(stiffness: f64) -> Duration {
+    Duration::from_secs_f64(DECAY / stiffness.sqrt())
 }
 
 impl Timing {
     pub const REDUCED: Self = Self {
-        open: 0,
-        movement: 0,
-        resize: 0,
-        close: 0,
-        settle: 0,
+        open: Some(0),
+        movement: Some(0),
+        resize: Some(0),
+        close: Some(0),
+        settle: Some(0),
     };
 
     /// Each duration is in milliseconds, at most two seconds. Zero disables
     /// just that transition, including any associated shader phase.
     pub fn new(open: u16, movement: u16, resize: u16, close: u16, settle: u16) -> Option<Self> {
+        Self::configured(
+            Some(open),
+            Some(movement),
+            Some(resize),
+            Some(close),
+            Some(settle),
+        )
+    }
+
+    pub fn configured(
+        open: Option<u16>,
+        movement: Option<u16>,
+        resize: Option<u16>,
+        close: Option<u16>,
+        settle: Option<u16>,
+    ) -> Option<Self> {
         [open, movement, resize, close, settle]
             .into_iter()
+            .flatten()
             .all(|ms| ms <= 2000)
             .then_some(Self {
                 open,
@@ -63,35 +79,78 @@ impl Timing {
     }
 
     pub fn open_ms(self) -> u16 {
-        self.open
+        self.open.unwrap_or(150)
     }
 
     pub fn move_ms(self) -> u16 {
-        self.movement
+        millis(self.duration(Event::Move))
     }
 
     pub fn resize_ms(self) -> u16 {
-        self.resize
+        millis(self.duration(Event::Resize))
     }
 
     pub fn close_ms(self) -> u16 {
-        self.close
+        self.close.unwrap_or(150)
     }
 
     pub fn settle_ms(self) -> u16 {
-        self.settle
+        millis(self.duration(Event::Settle))
     }
 
-    fn duration(self, event: Event) -> Duration {
-        let ms = match event {
-            Event::Stable => 0,
+    fn configured_ms(self, event: Event) -> Option<u16> {
+        match event {
+            Event::Stable => Some(0),
             Event::Open => self.open,
             Event::Move => self.movement,
             Event::Resize | Event::Expand => self.resize,
             Event::Settle => self.settle,
             Event::Close => self.close,
-        };
-        Duration::from_millis(ms.into())
+        }
+    }
+
+    fn duration(self, event: Event) -> Duration {
+        match self.configured_ms(event) {
+            Some(ms) => Duration::from_millis(ms.into()),
+            None if matches!(event, Event::Open | Event::Close) => Duration::from_millis(150),
+            None => spring_duration(800.),
+        }
+    }
+
+    /// Workspace switches have a stiffer spring than window movement. A
+    /// timed keyboard switch follows move_ms; a gesture follows settle_ms.
+    pub fn workspace(self, gesture: bool) -> WorkspaceTiming {
+        let ms = if gesture { self.settle } else { self.movement };
+        WorkspaceTiming(ms)
+    }
+}
+
+fn millis(duration: Duration) -> u16 {
+    duration.as_micros().div_ceil(1000) as u16
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct WorkspaceTiming(Option<u16>);
+
+impl WorkspaceTiming {
+    pub fn disabled(self) -> bool {
+        self.0 == Some(0)
+    }
+
+    pub fn phase(self, elapsed: Duration) -> f64 {
+        let duration = self.0.map_or_else(
+            || spring_duration(1000.),
+            |ms| Duration::from_millis(ms.into()),
+        );
+        if elapsed >= duration {
+            return 1.;
+        }
+        let t = elapsed.div_duration_f64(duration);
+        if self.0.is_some() {
+            damped(t, 6.)
+        } else {
+            spring(t)
+        }
     }
 }
 
@@ -105,6 +164,8 @@ pub struct Sample {
     /// Linear phase for event hooks. Geometry and opacity are already eased.
     pub progress: f32,
 
+    /// One exact eased sample for the body, clip and projected content.
+    pub phase: f64,
     pub elapsed: Duration,
 
     /// Only active samples need another frame. An inactive transparent sample
@@ -120,6 +181,7 @@ pub struct Motion {
     event: Event,
     start: Duration,
     duration: Duration,
+    timed: bool,
 }
 
 impl Motion {
@@ -131,6 +193,7 @@ impl Motion {
             event: Event::Open,
             start: now,
             duration: timing.duration(Event::Open),
+            timed: timing.open.is_some(),
         }
     }
 
@@ -143,6 +206,7 @@ impl Motion {
             event: Event::Stable,
             start: Duration::ZERO,
             duration: Duration::ZERO,
+            timed: true,
         }
     }
 
@@ -167,6 +231,7 @@ impl Motion {
             event: Event::Expand,
             start: now,
             duration: timing.duration(Event::Expand),
+            timed: timing.resize.is_some(),
         }
     }
 
@@ -198,6 +263,7 @@ impl Motion {
             event,
             start: now,
             duration: timing.duration(event),
+            timed: timing.configured_ms(event).is_some(),
         };
     }
 
@@ -212,6 +278,7 @@ impl Motion {
             to: shown.slot,
             opacity: shown.opacity,
             event: Event::Close,
+            timed: timing.close.is_some(),
             start: now,
             duration: if shown.opacity == 0.0 {
                 Duration::ZERO
@@ -230,16 +297,24 @@ impl Motion {
                 opacity,
                 event: Event::Stable,
                 progress: 1.0,
+                phase: 1.,
                 elapsed: self.duration,
                 active: false,
             };
         }
 
         let t = elapsed.div_duration_f64(self.duration);
-        let (slot, phase) = if matches!(self.event, Event::Settle | Event::Expand) {
+        let (slot, phase) = if !self.timed {
+            let phase = match self.event {
+                Event::Open => 1. - (-10. * t).exp2(),
+                Event::Close => t * (2. - t),
+                _ => spring(t),
+            };
+            (blend(self.from, self.to, phase), phase)
+        } else if matches!(self.event, Event::Settle | Event::Expand) {
             let phase = match self.event {
                 Event::Settle => damped(t, 8.),
-                _ => glide(t),
+                _ => damped(t, 6.),
             };
             (blend(self.from, self.to, phase), phase)
         } else if self.from == self.to {
@@ -258,34 +333,32 @@ impl Motion {
             opacity: self.opacity + (opacity - self.opacity) * phase as f32,
             event: self.event,
             progress: (t as f32).min(1.0_f32.next_down()),
+            phase,
             elapsed,
             active: true,
         }
     }
 }
 
-/// A quick initial response and a soft landing without overshoot. Sampling
-/// by elapsed fraction keeps the motion independent of the display rate.
-pub fn glide(progress: f64) -> f64 {
-    damped(progress.clamp(0., 1.), 6.)
+fn step(x: f64) -> f64 {
+    1. - (1. + x) * (-x).exp()
+}
+
+fn spring(progress: f64) -> f64 {
+    step(DECAY * progress)
 }
 
 fn damped(progress: f64, rate: f64) -> f64 {
-    let step = |x: f64| 1. - (1. + x) * (-x).exp();
     step(rate * progress) / step(rate)
 }
 
 /// Move the viewport and its window on the same rounded logical edges.
-pub fn glide_clip(from: Rect, to: Rect, progress: f32) -> Rect {
+pub fn blend(from: Rect, to: Rect, phase: f64) -> Rect {
     if from == to {
         return to;
     }
-    blend(from, to, glide(progress.into()))
-}
-
-fn blend(from: Rect, to: Rect, phase: f64) -> Rect {
     const UNIT: i128 = 1 << 53;
-    let weight = (phase * UNIT as f64).round() as i128;
+    let weight = (phase.clamp(0., 1.) * UNIT as f64).round() as i128;
     interpolate(from, to, weight, UNIT)
 }
 

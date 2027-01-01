@@ -475,13 +475,12 @@ struct Motion {
 
 impl Motion {
     fn resolve(self) -> io::Result<Timing> {
-        let base = Timing::default();
-        let timing = Timing::new(
-            self.open_ms.unwrap_or(base.open_ms()),
-            self.move_ms.unwrap_or(base.move_ms()),
-            self.resize_ms.unwrap_or(base.resize_ms()),
-            self.close_ms.unwrap_or(base.close_ms()),
-            self.settle_ms.unwrap_or(base.settle_ms()),
+        let timing = Timing::configured(
+            self.open_ms,
+            self.move_ms,
+            self.resize_ms,
+            self.close_ms,
+            self.settle_ms,
         )
         .ok_or_else(|| invalid("expected motion durations in 0..=2000 ms"))?;
         Ok(if self.reduced {

@@ -128,5 +128,6 @@ shell = {json.dumps(shell, ensure_ascii=False)}
 [outputs.{json.dumps(connector, ensure_ascii=False)}]
 mode = "sdr"
 scale = {scale}
+[scene.window]
 {KEYBOARD}''', encoding="utf-8")
     return profile

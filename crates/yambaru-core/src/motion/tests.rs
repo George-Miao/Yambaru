@@ -242,3 +242,54 @@ fn fullscreen_takes_over_an_unfinished_maximize_with_the_same_destination() {
     assert_eq!(motion.sample(ms(300)).slot, target);
     assert!(!motion.sample(ms(300)).active);
 }
+
+#[test]
+fn default_motion_matches_wall_time_at_the_displayed_edges() {
+    let timing = Timing::default();
+    let start = rect(-1000, 0, 320, 480);
+    let target = rect(0, 0, 320, 480);
+    let mut motion = Motion::track(start);
+    motion.retarget(motion.sample(ms(0)), target, ms(5), timing);
+    // Critical response of a unit mass at k=800. At 120 Hz the first
+    // samples are small; skipping frames does not change the trajectory.
+    for (elapsed, x) in [
+        (8, -978),
+        (16, -924),
+        (50, -587),
+        (100, -226),
+        (200, -23),
+        (325, -1),
+    ] {
+        let s = motion.sample(ms(5 + elapsed));
+        assert_eq!(s.slot, rect(x, 0, 320, 480));
+        assert!(s.active);
+    }
+    assert!(!motion.sample(ms(331)).active);
+    let wide = rect(0, 0, 1320, 480);
+    let mut resize = Motion::track(target);
+    resize.retarget(resize.sample(ms(0)), wide, ms(20), timing);
+    let grow = resize.sample(ms(120));
+    assert_eq!(grow.slot.size.width(), 1094);
+    let reverse = Motion::expand(grow, target, ms(145), timing);
+    assert_eq!(reverse.sample(ms(145)).slot, grow.slot);
+    assert_eq!(reverse.sample(ms(245)).slot.size.width(), 495);
+    assert_eq!(reverse.sample(ms(471)).slot, target);
+}
+
+#[test]
+fn independent_duration_overrides_do_not_replace_other_curves() {
+    let timing = Timing::configured(None, Some(0), None, None, None).unwrap();
+    let slot = rect(0, 0, 100, 180);
+    let mut window = Motion::open(slot, ms(0), timing);
+    assert_eq!(window.sample(ms(75)).opacity, 0.96875);
+    let full = window.sample(ms(150));
+    assert!(!full.active);
+    window.close(full, ms(150), timing);
+    assert_eq!(window.sample(ms(225)).opacity, 0.25);
+    assert_eq!(window.sample(ms(300)).opacity, 0.);
+    assert_eq!(timing.workspace(false).phase(ms(0)), 1.);
+    let landing = timing.workspace(true);
+    assert_eq!((480. * landing.phase(ms(50))).round(), 225.);
+    assert!(landing.phase(ms(291)) < 1.);
+    assert_eq!(landing.phase(ms(292)), 1.);
+}
