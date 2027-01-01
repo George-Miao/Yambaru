@@ -5,6 +5,7 @@ use crate::frame::Slot;
 use crate::image::{Backing, Image, Source};
 use crate::passes::{Layer, Scene};
 use crate::scene::Destination;
+use crate::window::{edges, intersect};
 use crate::{Error, Texture, Window};
 
 impl Source {
@@ -177,9 +178,25 @@ impl Slot {
             .white();
         let pipeline = &self.target.gpu.pipeline;
         if let Some(damage) = scene.damage {
-            let rect = self.begin(&self.target, vk::AttachmentLoadOp::DONT_CARE);
-            self.copy(&damage.previous.slot.target, rect, vk::Offset2D::default());
-            if scene.repaint.extent.width != 0 {
+            let full = self.begin(&self.target, vk::AttachmentLoadOp::DONT_CARE);
+            // A scroll can leave only a panel-sized strip unchanged. Copy
+            // those pixels, not the history under the entire moving scene.
+            let [_, _, width, height] = edges(full);
+            let [l, t, r, b] = edges(scene.repaint);
+            let retained = [
+                [0, 0, width, t],
+                [0, b, width, height],
+                [0, t, l, b],
+                [r, t, width, b],
+            ];
+            self.copy(
+                &damage.previous.slot.target,
+                retained
+                    .into_iter()
+                    .filter_map(|rect| intersect(full, rect)),
+                vk::Offset2D::default(),
+            );
+            if l < r && t < b {
                 self.clear(scene.repaint, 0.);
             }
         } else {
@@ -223,7 +240,7 @@ impl Slot {
         self.end();
     }
 
-    fn copy(&self, src: &Image, rect: vk::Rect2D, offset: vk::Offset2D) {
+    fn copy(&self, src: &Image, rects: impl IntoIterator<Item = vk::Rect2D>, offset: vk::Offset2D) {
         self.bind(self.target.gpu.pipeline.retain);
         self.push(
             0,
@@ -234,7 +251,10 @@ impl Slot {
                 0,
             ],
         );
-        self.draw(src, rect);
+        self.bind_image(0, src);
+        for rect in rects {
+            self.triangle(rect);
+        }
     }
 
     fn group<'a>(
@@ -257,7 +277,7 @@ impl Slot {
         let behind = if backdrop {
             let image = self.backdrop.as_ref().expect("window backdrop");
             self.begin_area(image, vk::AttachmentLoadOp::DONT_CARE, local);
-            self.copy(&self.target, local, rect.offset);
+            self.copy(&self.target, [local], rect.offset);
             self.end();
             self.sample(image);
             image
@@ -407,6 +427,10 @@ impl Slot {
 
     fn draw(&self, image: &Image, rect: vk::Rect2D) {
         self.bind_image(0, image);
+        self.triangle(rect);
+    }
+
+    fn triangle(&self, rect: vk::Rect2D) {
         let gpu = &self.target.gpu;
         // SAFETY: The clipped triangle needs no vertex buffers.
         unsafe {

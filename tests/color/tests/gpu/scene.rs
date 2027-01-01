@@ -397,6 +397,57 @@ fn history_matches_full_redraw() {
 
 #[test]
 #[ignore = "requires isolated validated Lavapipe"]
+fn repaint_clears_old_content_right_up_to_a_retained_edge() {
+    let mut gpu = renderer();
+    let size = [17, 11];
+    let solid = upload(&gpu, Format::Xrgb8888, [1, 1], &[[210, 180, 30, 255]]);
+    let old = [patch(&solid, [0, 0], size, 1.)];
+    for dest in [Destination::Display, Destination::Hdr] {
+        let mut initial = plan(size, &old);
+        initial.readback = false;
+        let prior = ready(submit(&mut gpu, initial, dest, &[]));
+        let history = prior.history().unwrap();
+        let blank = ready(submit(&mut gpu, plan(size, &[]), dest, &[]));
+        // Erase a moving desktop beneath a one-pixel panel on any edge,
+        // then exercise all four borders and a one-pixel repair.
+        for rect in [
+            [0, 1, 17, 11],
+            [1, 0, 17, 11],
+            [0, 0, 16, 11],
+            [0, 0, 17, 10],
+            [1, 1, 16, 10],
+            [8, 5, 9, 6],
+        ] {
+            let [l, t, r, b] = rect;
+            let mut request = plan(size, &[]);
+            request.target.frame += 1;
+            request.target.revision += 1;
+            let scene = WindowScene {
+                damage: Some(Damage {
+                    previous: &history,
+                    rect,
+                }),
+                ..Default::default()
+            };
+            let changed = ready(gpu.windows(request, target(dest), SEED, scene).unwrap());
+            assert_eq!(changed.repaint(), rect);
+            let before = bytes(&prior, dest);
+            let cleared = bytes(&blank, dest);
+            for (i, &pixel) in bytes(&changed, dest).iter().enumerate() {
+                let (x, y) = (i as i32 % 17, i as i32 / 17);
+                let expected = if (l..r).contains(&x) && (t..b).contains(&y) {
+                    cleared[i]
+                } else {
+                    before[i]
+                };
+                assert_eq!(pixel, expected, "damage={rect:?} at ({x}, {y})");
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires isolated validated Lavapipe"]
 fn temperature_resolves_the_complete_retained_image_without_repainting_layers() {
     let mut gpu = renderer();
     let size = [8, 6];
