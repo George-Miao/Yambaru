@@ -21,6 +21,7 @@ pub(super) struct Sample {
 /// run or could not be measured. GPU time excludes the packed host transfer.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FrameCost {
+    pub gbm: bool,
     pub gpu_us: Option<u32>,
     pub readback_us: Option<u32>,
     pub scanout_copy_us: Option<u32>,
@@ -30,6 +31,7 @@ impl FrameCost {
     pub(super) fn measured(frame: &Frame, copy: Option<Duration>) -> Self {
         let micros = |d: Duration| d.as_micros().min(u128::from(u32::MAX)) as u32;
         let mut cost = Self {
+            gbm: frame.scanout().is_some(),
             scanout_copy_us: copy.map(micros),
             ..Default::default()
         };

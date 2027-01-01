@@ -1,5 +1,5 @@
-//! A controller owns at most one immutable submission per output. Only the
-//! owner of a confirmed flip can publish that output's geometry or callbacks.
+//! Each output can own one accepted flip and one subsequent GPU render.
+//! Only the confirmed flip can publish that output's geometry or callbacks.
 
 use std::future::poll_fn;
 use std::io;
@@ -21,6 +21,7 @@ use super::{Session, State, buffer, color, lock};
 mod calibration;
 mod export;
 mod feed;
+mod flight;
 mod membership;
 mod mirror;
 mod plan;
@@ -83,6 +84,7 @@ impl Head {
             // Neither a desktop configure barrier nor the old image's refresh
             // budget may delay a cover. Drop retained textures, preview
             // sources and damage history in both directions.
+            self.cancel_successor(state);
             self.cover = cover;
             self.workspace = None;
             self.image = None;
@@ -92,24 +94,24 @@ impl Head {
         }
     }
 
-    fn receipt<'a>(&self, state: &'a State) -> &'a super::scene::Queued {
-        &state
+    fn output<'a>(&self, state: &'a State) -> &'a super::Head {
+        state
             .heads
             .iter()
             .find(|head| head.id == self.id)
             .expect("connected output")
-            .queued
     }
 
     fn reject(&mut self, state: &mut State, target: Target) {
-        self.queue.failed(target);
         self.withdraw(state);
+        self.queue.failed(target);
         state.dirty = true;
     }
 
     fn withdraw(&mut self, state: &mut State) {
+        self.cancel_successor(state);
         state.discard_scene(self.id);
-        self.members.queued.clear();
+        self.members.discard();
         self.image = None;
         if let Some(workspace) = &mut self.workspace {
             workspace.reject();
@@ -233,6 +235,7 @@ impl Pipeline {
             .iter_mut()
             .find(|head| head.id == id)
             .expect("mapped output");
+        head.cancel_successor(state);
         head.scanout_requested = true;
         state.dirty = true;
     }
@@ -260,6 +263,7 @@ impl Pipeline {
         if next == Some(head.destination) {
             return;
         }
+        head.cancel_successor(state);
         // A temperature change is not a signal transition. Keep captures,
         // coverage and pending flips. The next composition cannot reuse an
         // old display resolve, even if that frame is still in flight.
@@ -318,6 +322,7 @@ impl Pipeline {
 
     pub fn invalidate(&mut self, state: &mut State) {
         for head in &mut self.heads {
+            head.cancel_successor(state);
             head.image = None;
             if let Some(workspace) = &mut head.workspace {
                 workspace.invalidate();
@@ -421,7 +426,8 @@ impl Pipeline {
         let now = Instant::now();
         for index in 0..self.heads.len() {
             let head = &mut self.heads[index];
-            let queued = head.receipt(state);
+            head.check_successor(state, self.capture.pending_source(), native.as_deref());
+            let queued = &head.output(state).queued;
             if let Some(target) = queued.rendering
                 && (queued.lock != Some(state.lock_frame(head.id))
                     || queued.cast
@@ -452,17 +458,26 @@ impl Pipeline {
                     .is_some_and(|scene| scene.blocked(now))
             {
                 head.retry = None;
-                let primary = native
-                    .as_deref_mut()
-                    .filter(|n| n.wants_plane(head.id))
-                    .map(|controller| primary::Primary {
-                        controller,
-                        capture: head.capturing(state, self.capture.pending_source()),
-                    });
+                let overlap = head.queue.submitted().is_some();
                 let copying = head
                     .workspace
                     .as_ref()
                     .is_some_and(|scene| scene.copy_requested());
+                let scanout = if !copying
+                    && !state.locked()
+                    && let Some(controller) = native.as_deref_mut()
+                {
+                    controller.scanout(head.id, state.buffers.renderer())?
+                } else {
+                    None
+                };
+                let primary = native
+                    .as_deref_mut()
+                    .filter(|n| !overlap && n.wants_plane(head.id))
+                    .map(|controller| primary::Primary {
+                        controller,
+                        capture: head.capturing(state, self.capture.pending_source()),
+                    });
                 let result = if copying {
                     let result = head.copy_shown(state, target, at);
                     if result.is_ok()
@@ -472,13 +487,54 @@ impl Pipeline {
                     }
                     result
                 } else {
-                    head.compose(state, target, at, &self.cursor, clock, primary)
+                    if overlap {
+                        head.exchange(state);
+                    }
+                    let display = plan::Display {
+                        primary,
+                        scanout: scanout.as_ref(),
+                    };
+                    let result = head.compose(state, target, at, &self.cursor, clock, display);
+                    if overlap {
+                        head.exchange(state);
+                        head.queue.hold();
+                    }
+                    result
                 };
                 match result {
                     Ok(()) => {
                         if !copying && let Some(scene) = &mut head.workspace {
                             scene.admitted();
                         }
+                    }
+                    // A failed export can still own GPU work but cannot yield
+                    // a scanout frame. Retry on host memory, never downgrade
+                    // the signal or discard the accepted predecessor here.
+                    Err(ref error)
+                        if scanout.is_some()
+                            && !error.is_device_lost()
+                            && !matches!(error, Error::Busy) =>
+                    {
+                        native
+                            .as_deref_mut()
+                            .unwrap()
+                            .disable_scanout_buffers(head.id);
+                        if overlap {
+                            state.dirty = true;
+                        } else {
+                            head.reject(state, target);
+                        }
+                        continue;
+                    }
+                    // The flip can free a slot. A signal fallback also has to
+                    // wait for that acceptance to retire before reconfiguring.
+                    Err(error)
+                        if overlap
+                            && (matches!(error, Error::Busy)
+                                || (!error.is_device_lost()
+                                    && head.destination.kind() == yambaru_color::Kind::Hdr10)) =>
+                    {
+                        continue;
                     }
                     Err(Error::Busy) => {
                         // No slot was admitted. Keep the unsent plan eligible
@@ -528,15 +584,31 @@ impl Pipeline {
                 self.retarget_at(state, index, next);
                 continue;
             }
-            let accepted = result.inspect_err(|_| head.withdraw(state))?;
+            let accepted = result.inspect_err(|_| {
+                if head.queue.submitted().is_none() {
+                    head.withdraw(state);
+                }
+            })?;
             if let Some(target) = accepted {
-                head.scanout_requested = false;
+                let transition = std::mem::take(&mut head.scanout_requested);
                 let queued = &mut state.head(head.id).queued;
                 queued.rendering = None;
                 queued.key = Some((target.generation, target.frame));
                 #[cfg(feature = "test-input")]
                 head.trace
                     .submitted(head.queue.submitted_frame().unwrap())?;
+                if !transition
+                    && !state.scene_manual()
+                    && native.as_ref().is_some_and(|n| n.can_overlap(head.id))
+                {
+                    head.arm(
+                        state,
+                        self.capture.pending_source(),
+                        self.epoch,
+                        &mut self.revision,
+                        Instant::now(),
+                    )?;
+                }
             }
         }
         if workspace
@@ -560,7 +632,14 @@ impl Pipeline {
         Ok(())
     }
 
-    pub fn flipped(&mut self, state: &mut State, output: u64, frame: u64, stamp: Stamp) -> bool {
+    pub fn flipped(
+        &mut self,
+        state: &mut State,
+        output: u64,
+        frame: u64,
+        stamp: Stamp,
+        measured: bool,
+    ) -> bool {
         let Some(target) = self
             .heads
             .iter()
@@ -570,7 +649,7 @@ impl Pipeline {
         else {
             return false;
         };
-        self.confirm(state, target, stamp, Some(Instant::now()))
+        self.confirm(state, target, stamp, Some((Instant::now(), measured)))
     }
 
     fn confirm(
@@ -578,7 +657,7 @@ impl Pipeline {
         state: &mut State,
         target: Target,
         stamp: Stamp,
-        native_flip: Option<Instant>,
+        native_flip: Option<(Instant, bool)>,
     ) -> bool {
         let Some(index) = self
             .heads
@@ -591,8 +670,9 @@ impl Pipeline {
         // Queue::flipped also publishes presentation feedback. Retire a stale
         // KMS acceptance before *any* client, color or scene publication.
         let current = state.lock_frame(head.id);
-        let queued = head.receipt(state);
-        if queued.lock != Some(current)
+        let queued = &head.output(state).queued;
+        if queued.key != Some((target.generation, target.frame))
+            || queued.lock != Some(current)
             || head.stale_copy(state)
             || !state.cast_allows_flip(head.id, queued.cast)
             || !queued.shell_current(state)
@@ -612,12 +692,18 @@ impl Pipeline {
         // A matched KMS completion paces this head, even when composition
         // began late in the previous refresh. Release both an already
         // coalesced plan and the floor for commits arriving after the flip.
-        if let Some(now) = native_flip.filter(|now| *now < head.next) {
+        if let Some((now, _)) = native_flip.filter(|(now, _)| *now < head.next) {
             head.queue.release_pacing(head.next, now);
             head.next = now;
         }
         #[cfg(feature = "test-input")]
-        head.trace.flipped(head.refresh, target, stamp);
+        head.trace.flipped(
+            head.refresh,
+            target,
+            stamp,
+            head.queue.speculative(),
+            native_flip.is_some_and(|(_, measured)| measured),
+        );
         if head
             .workspace
             .as_mut()
@@ -631,13 +717,21 @@ impl Pipeline {
         }
         let published = state.flipped(target.generation, target.frame, stamp.time);
         if published {
+            let following = head.queue.speculative().is_some();
             if let Some(scene) = &mut head.workspace {
-                // A manual clock can advance while an earlier sample is
-                // still queued. Catch up once, without arming a wall timer.
-                scene.confirm(state.virtual_deadline(head.id), stamp.time);
+                // A pending successor already owns the next animation sample.
+                // Manual clocks still catch up once, without a wall timer.
+                let tick = if following {
+                    None
+                } else {
+                    state.virtual_deadline(head.id)
+                };
+                scene.confirm(tick, stamp.time);
             }
             membership::flipped(&mut self.heads, index);
-            if !current.covering() && state.animating() {
+            if following {
+                self.heads[index].exchange(state);
+            } else if !current.covering() && state.animating() {
                 // Rearm this head at its own refresh cadence. A sibling's
                 // flip cannot drive an unchanged frame on this head.
                 self.heads[index].image = None;

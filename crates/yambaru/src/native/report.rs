@@ -250,6 +250,7 @@ pub(super) fn sample(session: &Session) -> Report {
                     .as_ref()
                     .map(|t| yambaru_ipc::native::FrameTiming {
                         flip_intervals_us: t.flip_intervals_us().to_vec(),
+                        gbm: t.cost.gbm,
                         gpu_us: t.cost.gpu_us,
                         readback_us: t.cost.readback_us,
                         scanout_copy_us: t.cost.scanout_copy_us,

@@ -103,6 +103,11 @@ pub(super) struct Head {
     pub id: usize,
     pub output: Output,
     pub queued: super::scene::Queued,
+
+    // Only the native GPU can render a successor behind an accepted flip.
+    // Both receipts participate in surface retirement, neither in hit tests.
+    pub following: super::scene::Queued,
+
     pub shell: Vec<Rc<layer::Surface>>,
     global: GlobalId,
 }
@@ -225,6 +230,7 @@ impl State {
             id,
             output: output.clone(),
             queued: super::scene::Queued::default(),
+            following: super::scene::Queued::default(),
             shell: Vec::new(),
             global: output.create_global::<Self>(&self.display),
         });

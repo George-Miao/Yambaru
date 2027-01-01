@@ -53,6 +53,7 @@ impl Series {
 pub(super) struct Trace {
     start: Option<Instant>,
     deadline: Option<Instant>,
+    successor: Option<(Target, Instant, bool)>,
     last: Option<(Target, Stamp)>,
     samples: u64,
     missed: u64,
@@ -89,12 +90,63 @@ impl Trace {
         self.samples += 1;
     }
 
-    pub fn flipped(&mut self, refresh: Duration, target: Target, stamp: Stamp) {
+    pub fn flipped(
+        &mut self,
+        refresh: Duration,
+        target: Target,
+        stamp: Stamp,
+        following: Option<Target>,
+        measured: bool,
+    ) {
+        let now = Instant::now();
+        let deadline = self.deadline.take().unwrap();
+        let missed = match self.successor.take() {
+            // An overlapping render's first opportunity is the vblank after
+            // its predecessor. Event dispatch latency is not a skipped flip.
+            Some((next, at, previous)) if next == target => (previous && measured)
+                .then(|| skipped(self.last.unwrap().1, stamp, refresh))
+                .flatten()
+                .unwrap_or_else(|| now.duration_since(at) > refresh),
+            _ => now.duration_since(deadline) > refresh,
+        };
+        self.missed += u64::from(missed);
+        self.successor = following.map(|next| (next, now, measured));
         self.last = Some((target, stamp));
-        // A missed presentation is a confirmed flip later than one full
-        // refresh after the scheduled repaint, including a stalled controller.
-        self.missed += u64::from(self.deadline.take().unwrap().elapsed() > refresh);
     }
+}
+
+fn skipped(previous: Stamp, current: Stamp, refresh: Duration) -> Option<bool> {
+    // Synchronous DRM completions carry a sequence independently of the
+    // stronger presentation guarantees advertised to Wayland clients.
+    if !previous.variable && !current.variable {
+        let delta = (current.sequence as u32).wrapping_sub(previous.sequence as u32);
+        if (1..=i32::MAX as u32).contains(&delta) {
+            return Some(delta > 1);
+        }
+    }
+    if current.time > previous.time {
+        // Round to the nearest refresh when only the presentation clock
+        // is available. Kernel timestamps can be quantized to microseconds.
+        return Some(current.time - previous.time > refresh + refresh / 2);
+    }
+    None
+}
+
+#[test]
+fn confirmed_successors_use_the_output_clock_even_at_sequence_wrap() {
+    use wayland_protocols::wp::presentation_time::server::wp_presentation_feedback::Kind;
+
+    let stamp = |sequence, us| Stamp {
+        time: Duration::from_micros(us),
+        sequence,
+        flags: Kind::empty(),
+        variable: false,
+    };
+    let refresh = Duration::from_nanos(8_333_333);
+    let previous = stamp(u32::MAX.into(), 0);
+    assert_eq!(skipped(previous, stamp(0, 8_334), refresh), Some(false));
+    assert_eq!(skipped(previous, stamp(1, 16_667), refresh), Some(true));
+    assert_eq!(skipped(stamp(0, 0), stamp(0, 8_334), refresh), Some(false));
 }
 
 impl Pipeline {

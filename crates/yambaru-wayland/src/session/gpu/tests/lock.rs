@@ -443,7 +443,7 @@ fn unsent_desktop_retires_before_shm_cover_and_fresh_unlock() {
             deadline,
             &gpu.cursor,
             clock,
-            None,
+            Default::default(),
         )
         .unwrap();
         assert_eq!(session.state.head(0).queued.rendering, Some(unsent));

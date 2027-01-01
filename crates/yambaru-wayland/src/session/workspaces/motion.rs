@@ -285,8 +285,12 @@ impl Picture {
         }
     }
 
-    fn active(&self) -> bool {
+    pub(super) fn active(&self) -> bool {
         self.has_departures() || self.visuals.iter().any(|v| v.sample.active)
+    }
+
+    pub(super) fn stretching(&self) -> bool {
+        self.visuals.iter().any(|v| v.stretch.is_some())
     }
 
     pub(super) fn has_departures(&self) -> bool {

@@ -475,9 +475,9 @@ fn native_flip_releases_only_its_coalesced_plan_and_keeps_the_configure_barrier(
             generation: fast.generation + 1,
             ..fast
         };
-        assert!(!gpu.confirm(&mut session.state, stale, stamp, Some(flip)));
+        assert!(!gpu.confirm(&mut session.state, stale, stamp, Some((flip, true))));
         assert_eq!(gpu.heads[0].deadline(), None);
-        assert!(gpu.confirm(&mut session.state, fast, stamp, Some(flip)));
+        assert!(gpu.confirm(&mut session.state, fast, stamp, Some((flip, true))));
         let head = &mut gpu.heads[0];
         let (latest, due) = head.queue.due(flip).unwrap();
         assert_eq!(latest.frame, gpu.revision);

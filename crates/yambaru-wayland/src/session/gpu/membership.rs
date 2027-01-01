@@ -23,6 +23,9 @@ pub(super) struct Members {
     passive: bool,
     overlays: Overlays,
     next: Overlays,
+    following: Surfaces,
+    following_passive: bool,
+    following_overlays: Overlays,
 }
 
 // Passive previews preserve the canonical output membership, not the cursor
@@ -61,15 +64,25 @@ impl Members {
             .then_some((path, surface))
     }
 
+    pub fn exchange(&mut self) {
+        mem::swap(&mut self.queued, &mut self.following);
+        mem::swap(&mut self.passive, &mut self.following_passive);
+        mem::swap(&mut self.next, &mut self.following_overlays);
+    }
+
+    pub fn discard(&mut self) {
+        self.queued.clear();
+        self.passive = false;
+        self.next.leaves.clear();
+        self.next.nodes.clear();
+    }
+
     pub fn retain_shown(&mut self) {
         self.passive = true;
     }
 
     pub fn stage(&mut self) -> Surfaces {
-        self.passive = false;
-        self.next.leaves.clear();
-        self.next.nodes.clear();
-        self.queued.clear();
+        self.discard();
         mem::take(&mut self.queued)
     }
 

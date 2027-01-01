@@ -49,34 +49,27 @@ pub(super) struct Queue {
     refresh: Duration,
     last: Option<Target>,
     next: Option<(Target, Instant)>,
+    rendering: Option<Rendering>,
     current: Option<Submission>,
     connected: bool,
 }
 
-// Only rendering can require a fence or survive cancellation. Both other
-// variants have already been accepted by KMS and wait solely for a flip.
+// Only KMS acceptance creates a submission. An ordinary composed desktop
+// may lend its successor one render slot, never another KMS submission.
 enum Submission {
-    Rendering(Rendering),
-    Composed(Frame, Vec<Feedback>),
+    Composed {
+        frame: Frame,
+        feedback: Vec<Feedback>,
+        overlap: bool,
+    },
     Direct(Target, Vec<Feedback>),
 }
 
 impl Submission {
     fn target(&self) -> Target {
         match self {
-            Self::Rendering(slot) => slot.frame.target,
-            Self::Composed(frame, _) => frame.target,
+            Self::Composed { frame, .. } => frame.target,
             Self::Direct(target, _) => *target,
-        }
-    }
-
-    fn dispatchable(&self, now: Instant) -> bool {
-        let Self::Rendering(slot) = self else {
-            return false;
-        };
-        match &slot.state {
-            State::First(at) | State::Check(at) | State::Retry(at) => now >= *at,
-            State::Fence(wake) => wake.signaled.get(),
         }
     }
 }
@@ -85,9 +78,17 @@ struct Rendering {
     frame: Frame,
     feedback: Option<Vec<Feedback>>,
     state: State,
+    speculative: bool,
 }
 
 impl Rendering {
+    fn dispatchable(&self, now: Instant) -> bool {
+        match &self.state {
+            State::First(at) | State::Check(at) | State::Retry(at) => now >= *at,
+            State::Fence(wake) => wake.signaled.get(),
+        }
+    }
+
     fn wait(&mut self, now: Instant, refresh: Duration) -> io::Result<()> {
         // A binary semaphore can signal just before the authoritative
         // fence. Do not re-arm an already readable semaphore in a loop.
@@ -129,6 +130,7 @@ impl Queue {
             refresh,
             last: None,
             next: None,
+            rendering: None,
             current: None,
             connected: true,
         }
@@ -163,26 +165,66 @@ impl Queue {
         }
     }
 
+    pub fn has_plan(&self) -> bool {
+        self.next.is_some()
+    }
+
+    pub fn allow_overlap(&mut self) {
+        let Some(Submission::Composed { overlap, .. }) = &mut self.current else {
+            unreachable!("only an accepted composition can arm the next render")
+        };
+        *overlap = true;
+    }
+
+    pub fn hold(&mut self) {
+        if let Some(Submission::Composed { overlap, .. }) = &mut self.current {
+            *overlap = false;
+        }
+    }
+
+    pub fn speculative(&self) -> Option<Target> {
+        let slot = self.rendering.as_ref()?;
+        (slot.speculative && slot.feedback.is_some()).then_some(slot.frame.target)
+    }
+
+    pub fn allows_overlap(&self) -> bool {
+        matches!(
+            self.current,
+            Some(Submission::Composed { overlap: true, .. })
+        )
+    }
+
+    fn can_render(&self) -> bool {
+        self.rendering.is_none() && (self.current.is_none() || self.allows_overlap())
+    }
+
     pub fn due(&self, now: Instant) -> Option<(Target, Instant)> {
         self.next
-            .filter(|(_, deadline)| self.current.is_none() && now >= *deadline)
+            .filter(|(_, deadline)| self.can_render() && now >= *deadline)
+    }
+
+    // A flip is the next useful wake while KMS owns the previous buffer.
+    // A cancelled render, however, can retire independently of that flip.
+    fn draining(&self) -> Option<&Rendering> {
+        self.rendering
+            .as_ref()
+            .filter(|slot| self.current.is_none() || slot.feedback.is_none())
     }
 
     /// The session races the earliest deadline across all heads against
     /// `poll_ready`, input and protocol traffic. Never wake on a blocked plan.
     pub fn deadline(&self) -> Option<Instant> {
-        match &self.current {
-            None => self.next.map(|(_, deadline)| deadline),
-            Some(Submission::Rendering(slot)) => match &slot.state {
-                State::First(at) | State::Check(at) | State::Retry(at) => Some(*at),
-                State::Fence(_) => None,
-            },
-            Some(Submission::Composed(..) | Submission::Direct(..)) => None,
+        if self.can_render() {
+            return self.next.map(|(_, deadline)| deadline);
+        }
+        match &self.draining()?.state {
+            State::First(at) | State::Check(at) | State::Retry(at) => Some(*at),
+            State::Fence(_) => None,
         }
     }
 
     pub fn poll_ready(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        if let Some(Submission::Rendering(slot)) = &self.current
+        if let Some(slot) = self.draining()
             && let State::Fence(wake) = &slot.state
         {
             return wake.poll_ready(cx);
@@ -193,7 +235,7 @@ impl Queue {
     fn check_plan(&self, target: Target, deadline: Instant) -> io::Result<()> {
         // Only schedule can install a plan for this incarnation, and
         // disconnect clears it before any further submission.
-        if self.current.is_some() || self.next != Some((target, deadline)) {
+        if !self.can_render() || self.next != Some((target, deadline)) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "unexpected frame",
@@ -213,6 +255,9 @@ impl Queue {
         submit: impl FnOnce() -> io::Result<Option<FlipMode>>,
     ) -> io::Result<Option<FlipMode>> {
         self.check_plan(target, deadline)?;
+        if self.current.is_some() {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
         let Some(mode) = submit()? else {
             return Ok(None);
         };
@@ -226,11 +271,13 @@ impl Queue {
     pub fn submit(&mut self, frame: Frame, feedback: Vec<Feedback>) -> io::Result<()> {
         self.check_plan(frame.target, frame.deadline)?;
         self.next = None;
-        self.current = Some(Submission::Rendering(Rendering {
+        self.hold();
+        self.rendering = Some(Rendering {
             state: State::First(frame.timings.submitted),
             frame,
             feedback: Some(feedback),
-        }));
+            speculative: self.current.is_some(),
+        });
         Ok(())
     }
 
@@ -244,17 +291,16 @@ impl Queue {
         present: impl FnOnce(&Frame) -> io::Result<bool>,
     ) -> io::Result<Option<Target>> {
         // Taking the slot makes every terminal error discard exactly once.
-        let Some(Submission::Rendering(mut slot)) =
-            self.current.take_if(|slot| slot.dispatchable(now))
-        else {
+        if !self.draining().is_some_and(|slot| slot.dispatchable(now)) {
             return Ok(None);
-        };
+        }
+        let mut slot = self.rendering.take().unwrap();
         if !matches!(slot.state, State::Retry(_))
             && !slot.frame.is_ready().map_err(io::Error::other)?
         {
             // Even an FD registration error must leave a retirement deadline.
             let result = slot.wait(now, self.refresh);
-            self.current = Some(Submission::Rendering(slot));
+            self.rendering = Some(slot);
             result?;
             return Ok(None);
         }
@@ -264,27 +310,27 @@ impl Queue {
         if !present(&slot.frame)? {
             slot.feedback = Some(feedback);
             slot.state = State::Retry(now + self.refresh);
-            self.current = Some(Submission::Rendering(slot));
+            self.rendering = Some(slot);
             return Ok(None);
         }
         let target = slot.frame.target;
-        self.current = Some(Submission::Composed(slot.frame, feedback));
+        self.current = Some(Submission::Composed {
+            frame: slot.frame,
+            feedback,
+            overlap: false,
+        });
         Ok(Some(target))
     }
 
     pub fn submitted_frame(&self) -> Option<&Frame> {
         match self.current.as_ref()? {
-            Submission::Composed(frame, _) => Some(frame),
+            Submission::Composed { frame, .. } => Some(frame),
             _ => None,
         }
     }
 
     pub fn submitted(&self) -> Option<Target> {
-        let slot = self.current.as_ref()?;
-        match slot {
-            Submission::Rendering(_) => None,
-            _ => Some(slot.target()),
-        }
+        self.current.as_ref().map(Submission::target)
     }
 
     /// GPU completion, frame callbacks and successful atomic submission are
@@ -292,9 +338,9 @@ impl Queue {
     pub fn flipped(&mut self, target: Target, head: &Output, mut stamp: Stamp) -> bool {
         let (feedback, direct) = match &mut self.current {
             Some(Submission::Direct(id, feedback)) if *id == target => (feedback, true),
-            Some(Submission::Composed(frame, feedback)) if frame.target == target => {
-                (feedback, false)
-            }
+            Some(Submission::Composed {
+                frame, feedback, ..
+            }) if frame.target == target => (feedback, false),
             _ => return false,
         };
         stamp.flags.set(Kind::ZeroCopy, direct);
@@ -312,16 +358,22 @@ impl Queue {
             self.next = None;
             return true;
         }
-        let Some(slot) = &mut self.current else {
-            return false;
-        };
-        if slot.target() != target {
+        if let Some(slot) = &mut self.rendering
+            && slot.frame.target == target
+        {
+            if matches!(slot.state, State::Retry(_)) {
+                self.rendering = None;
+                return true;
+            }
+            return slot.feedback.take().is_some();
+        }
+        if self.submitted() != Some(target) {
             return false;
         }
-        if let Submission::Rendering(slot) = slot
-            && !matches!(slot.state, State::Retry(_))
-        {
-            return slot.feedback.take().is_some();
+        // A successor may contain damage relative to this exact image.
+        // Retire its fence but never send it after losing the predecessor.
+        if let Some(next) = self.speculative() {
+            self.failed(next);
         }
         self.current = None;
         true
@@ -331,12 +383,13 @@ impl Queue {
     pub fn disconnect(&mut self) {
         self.connected = false;
         self.next = None;
-        if let Some(slot) = &self.current {
-            self.failed(slot.target());
+        self.current = None;
+        if let Some(slot) = &self.rendering {
+            self.failed(slot.frame.target);
         }
     }
 
     pub fn is_idle(&self) -> bool {
-        self.next.is_none() && self.current.is_none()
+        self.next.is_none() && self.rendering.is_none() && self.current.is_none()
     }
 }

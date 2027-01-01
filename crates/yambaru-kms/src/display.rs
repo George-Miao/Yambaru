@@ -725,6 +725,12 @@ impl Display {
         }
     }
 
+    /// No path can presently submit. A refusal during seat or topology
+    /// reconciliation is not evidence against an output's buffer format.
+    pub fn submissions_blocked(&self) -> bool {
+        !self.seat.active() || self.hotplug.more
+    }
+
     /// Allocate one explicit LINEAR DMA-BUF on this generation's GPU. `None`
     /// leaves the ordinary [`Self::present`] path available when the driver,
     /// plane or current session cannot support fenced composition.
@@ -733,10 +739,10 @@ impl Display {
         id: OutputId,
         encoding: Encoding,
     ) -> io::Result<Option<ScanoutBuffer>> {
-        let heads = self.heads.as_mut().ok_or(io::ErrorKind::NotFound)?;
-        if !self.seat.active() || self.hotplug.more {
+        if self.submissions_blocked() {
             return Ok(None);
         }
+        let heads = self.heads.as_mut().ok_or(io::ErrorKind::NotFound)?;
         match heads.allocate_scanout(id, encoding) {
             Err(error) if denied(&error) => {
                 self.revoke();
@@ -789,10 +795,10 @@ impl Display {
         id: OutputId,
         submit: impl FnOnce(&mut Scanout, &mut u64) -> Result<bool, PresentError>,
     ) -> io::Result<bool> {
-        let heads = self.heads.as_mut().ok_or(io::ErrorKind::NotFound)?;
-        if !self.seat.active() || self.hotplug.more {
+        if self.submissions_blocked() {
             return Ok(false);
         }
+        let heads = self.heads.as_mut().ok_or(io::ErrorKind::NotFound)?;
         match heads.present(id, submit) {
             Ok(accepted) => Ok(accepted),
             Err(PresentError::Retired) => Ok(false),

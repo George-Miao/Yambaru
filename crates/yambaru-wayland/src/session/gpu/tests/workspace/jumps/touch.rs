@@ -287,7 +287,7 @@ fn unmapping_a_composed_thumbnail_retires_the_unsent_image() {
             deadline,
             &gpu.cursor,
             clock,
-            None,
+            Default::default(),
         )
         .unwrap();
         assert_eq!(session.state.head(0).queued.rendering, Some(unsent));

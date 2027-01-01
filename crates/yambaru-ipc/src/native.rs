@@ -268,6 +268,9 @@ pub struct Output {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct FrameTiming {
     pub flip_intervals_us: Vec<u32>,
+    /// The last composition used one shared Vulkan and KMS buffer.
+    #[serde(default)]
+    pub gbm: bool,
     /// Command buffer time excluding the packed readback.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gpu_us: Option<u32>,

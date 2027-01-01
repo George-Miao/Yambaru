@@ -244,6 +244,85 @@ async fn drive(
 
 #[test]
 #[ignore = "requires isolated Lavapipe"]
+fn overlap_serializes_back_buffer_access_and_retires_both_slots_on_disconnect() {
+    let driver = std::env::var("VK_DRIVER_FILES").unwrap();
+    assert!(driver.contains("lvp_icd") && !driver.contains(':'));
+    Runtime::new().unwrap().block_on(async {
+        let mut renderer = Renderer::new(None).unwrap();
+        let mut peer = Peer::new();
+        let output = peer.session.outputs[0].head.clone();
+        let mut queue = Queue::new(LEFT, PERIOD);
+        let first = target(LEFT, 1);
+        let second = target(LEFT, 2);
+        submit(&mut queue, &mut renderer, first, &[], vec![peer.request(1)]);
+        drive(&mut queue, &mut renderer, || Ok(true)).await.unwrap();
+        queue.allow_overlap();
+        let now = Instant::now();
+        queue.schedule(second, now).unwrap();
+        let mut feedback = vec![peer.request(2)];
+        assert!(
+            queue
+                .try_direct(second, now, &mut feedback, || panic!(
+                    "second atomic commit"
+                ))
+                .is_err()
+        );
+        materialize(&mut queue, &mut renderer, &[], feedback);
+        assert_eq!(queue.deadline(), None);
+        assert_eq!(
+            queue
+                .dispatch(now + PERIOD, |_| panic!("overwrote front buffer"))
+                .unwrap(),
+            None
+        );
+        assert!(!queue.flipped(second, &output, stamp()));
+        assert_eq!(queue.submitted_frame().unwrap().target, first);
+        assert!(peer.events().is_empty());
+        assert!(queue.flipped(first, &output, stamp()));
+        assert_eq!(
+            peer.events(),
+            [Event::Presented(1, 1 << 33, 123, 16_000_000, (1 << 35) + 7)]
+        );
+        drive(&mut queue, &mut renderer, || Ok(false))
+            .await
+            .unwrap();
+        assert_eq!(queue.submitted(), None);
+        let retry = queue.deadline().unwrap();
+        assert_eq!(
+            queue
+                .dispatch(retry - PERIOD, |_| panic!("early retry"))
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            queue
+                .dispatch(retry, |frame| {
+                    assert_eq!(frame.target, second);
+                    Ok(true)
+                })
+                .unwrap(),
+            Some(second)
+        );
+        queue.allow_overlap();
+        submit(
+            &mut queue,
+            &mut renderer,
+            target(LEFT, 3),
+            &[],
+            vec![peer.request(3)],
+        );
+        queue.disconnect();
+        assert!(!queue.flipped(second, &output, stamp()));
+        assert_eq!(peer.events(), [Event::Discarded(2), Event::Discarded(3)]);
+        drive(&mut queue, &mut renderer, || panic!("disconnected"))
+            .await
+            .unwrap();
+        assert!(queue.is_idle());
+    });
+}
+
+#[test]
+#[ignore = "requires isolated Lavapipe"]
 fn stalled_output_does_not_block_acquire_input_timers_or_other_flips() {
     let driver = std::env::var("VK_DRIVER_FILES").unwrap();
     assert!(driver.contains("lvp_icd") && !driver.contains(':'));

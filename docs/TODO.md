@@ -132,8 +132,9 @@ Framework Laptop 13 Pro: Linux 7.3.9, Intel `xe`, `eDP-1` at 2880x1920, 120 Hz, 
 - [x] **S10.1** Report scanout copy, packed readback and up to 31 confirmed flip intervals per output in `yam snapshot`. Cover idle, discontinuity, mirror and lock boundaries.
 - [x] **S10.1** Keep display buffers pinned through pending, confirmed and discarded flips. Check SDR and PQ fences, rejected commits and dumb-buffer recovery in KMS tests.
 - [x] **S10.1** Check direct Vulkan output against packed host output in a disposable DMA-BUF guest. XR24 and XR30 matched with calibration, magnification and retained history. This does not test a physical connector.
-- [ ] **S10.1** Resolve into shared Vulkan and KMS buffers with explicit fences and a dumb-buffer fallback.
-- [ ] **S10.1** Render one frame ahead of a pending flip without publishing its state.
+- [x] **S10.1** Use up to three shared display buffers per eligible output. Retry temporary backpressure and fall back to dumb buffers after rejection. Dual VKMS verified the fallback, direct scanout, mirrors, lock and hotplug.
+- [x] **S10.1** Render one desktop frame ahead of a pending flip without publishing its state. Check feedback, hit regions, reversal, discard, disconnect and measured vblank sequence wrap.
+- [ ] **S10.1** Verify `timing.gbm` and sustained frame pacing on the Framework. The software guest does not prove that Xe accepts the shared display buffers.
 - [ ] **S10.1** Import compatible client DMA-BUFs without a CPU copy and retire every acquired read safely.
 - [x] **S10.1** Reuse layout while a gesture only translates windows. Check reversal, clamping, cropping and updates during a swipe.
 - [ ] **S10.1** Reuse composed workspace pages during translation. Invalidate them on content and geometry changes.

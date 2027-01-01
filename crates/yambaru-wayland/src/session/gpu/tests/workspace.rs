@@ -24,6 +24,7 @@ use crate::{GraphicsConfig, SceneProfile, Style, Timing, WindowConfig, Workspace
 
 mod damage;
 mod feedback;
+mod flight;
 mod fps;
 mod groups;
 mod help;

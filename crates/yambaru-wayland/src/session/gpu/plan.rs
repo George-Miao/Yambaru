@@ -89,6 +89,12 @@ struct Scene {
     overlays: usize,
 }
 
+#[derive(Default)]
+pub(super) struct Display<'a> {
+    pub primary: Option<super::primary::Primary<'a>>,
+    pub scanout: Option<&'a yambaru_render::Scanout>,
+}
+
 pub(super) struct Pass<'a> {
     pub target: Target,
     pub deadline: Instant,
@@ -117,10 +123,10 @@ impl Head {
         deadline: Instant,
         cursor: &Texture,
         clock: Option<f32>,
-        primary: Option<super::primary::Primary<'_>>,
+        display: Display<'_>,
     ) -> Result<(), Error> {
         if self.workspace.is_some() {
-            return self.compose_workspace(state, target, deadline, cursor, clock, primary);
+            return self.compose_workspace(state, target, deadline, cursor, clock, display);
         }
         let start = Instant::now();
         let mut queued = std::mem::take(&mut state.head(self.id).queued);
@@ -148,6 +154,7 @@ impl Head {
                 calibration: self.calibration.as_ref(),
             },
             clock,
+            display.scanout,
         )?;
         #[cfg(feature = "test-input")]
         self.trace.started(start);
@@ -184,6 +191,7 @@ impl Head {
                 calibration: None,
             },
             clock,
+            None,
         )?;
         Ok((frame, scene.sources(&sources, clock.is_some())))
     }
@@ -302,6 +310,7 @@ impl Scene {
         renderer: &mut Renderer,
         pass: Pass<'_>,
         clock: Option<f32>,
+        scanout: Option<&yambaru_render::Scanout>,
     ) -> Result<Frame, Error> {
         let Pass {
             destination,
@@ -329,7 +338,10 @@ impl Scene {
             calibration,
             ..Default::default()
         };
-        renderer.windows(plan, destination, 0, scene)
+        match scanout {
+            Some(out) => renderer.windows_scanout(plan, destination, 0, scene, out),
+            None => renderer.windows(plan, destination, 0, scene),
+        }
     }
 }
 

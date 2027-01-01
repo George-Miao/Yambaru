@@ -462,6 +462,9 @@ impl Heads {
                         io::ErrorKind::NotFound
                             | io::ErrorKind::Unsupported
                             | io::ErrorKind::PermissionDenied
+                    ) || matches!(
+                        Errno::from_io_error(&e),
+                        Some(Errno::MFILE | Errno::NFILE)
                     ) =>
                 {
                     return Ok(None);

@@ -734,17 +734,18 @@ impl State {
             false
         });
         for head in &mut self.heads {
-            let queued = &mut head.queued;
-            queued.layers.retain(|layer| {
-                if layer.window != *window {
-                    return true;
-                }
-                queued.withdrawn = true;
-                queued
-                    .callbacks
-                    .retain(|(surface, _)| surface != &layer.surface);
-                false
-            });
+            for queued in [&mut head.queued, &mut head.following] {
+                queued.layers.retain(|layer| {
+                    if layer.window != *window {
+                        return true;
+                    }
+                    queued.withdrawn = true;
+                    queued
+                        .callbacks
+                        .retain(|(surface, _)| surface != &layer.surface);
+                    false
+                });
+            }
         }
     }
 
@@ -761,10 +762,11 @@ impl State {
                 self.retire_ime_surface(surface);
                 for head in &mut self.heads {
                     head.output.leave(surface);
-                    let queued = &mut head.queued;
-                    queued.withdrawn |= queued.retire(surface);
-                    if let Some(frame) = queued.workspace.as_mut() {
-                        queued.withdrawn |= frame.retire_method(surface);
+                    for queued in [&mut head.queued, &mut head.following] {
+                        queued.withdrawn |= queued.retire(surface);
+                        if let Some(frame) = queued.workspace.as_mut() {
+                            queued.withdrawn |= frame.retire_method(surface);
+                        }
                     }
                 }
             },

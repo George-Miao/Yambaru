@@ -41,6 +41,7 @@ mod present;
 mod primary;
 mod rate;
 pub(super) mod route;
+mod scanout;
 mod signal;
 pub use primary::DirectReason;
 pub(super) mod slot;
@@ -296,6 +297,7 @@ struct Screen {
     filter: Option<temperature::Filter>,
     receipt: Receipt,
     pending_cost: Option<(u64, FrameCost)>,
+    pool: scanout::Pool,
     mirror: Option<Box<mirror::Mirror>>,
     // Only a matching, confirmed flip lets the next alternating slot reuse
     // these pixels. The display never lends it before then.
@@ -751,6 +753,7 @@ impl Native {
                                 flags,
                                 variable: self.display.vrr(id)?.active,
                             },
+                            !stamp.estimated,
                         )
                     } else {
                         state.flipped(id.get(), frame, stamp.time)
@@ -1006,12 +1009,23 @@ impl Native {
         screen.destination()
     }
 
+    pub(super) fn can_overlap(&self, head: usize) -> bool {
+        !self.paused()
+            && self
+                .screens
+                .iter()
+                .any(|screen| screen.mode.id.get() as usize == head && screen.ready_for_input())
+    }
+
     pub(super) fn present(&mut self, state: &State, frame: &Frame) -> io::Result<Submission> {
         let screen = self
             .screens
             .iter_mut()
             .find(|s| s.mode.id.get() == frame.target.output)
             .ok_or(io::ErrorKind::NotFound)?;
+        if let Some(out) = frame.scanout() {
+            return screen.present_scanout(&mut self.display, state, frame, out);
+        }
         let id = screen.mode.id;
         let encoding = screen.signal.target;
         let mut damage = None;
@@ -1147,6 +1161,7 @@ impl Native {
             },
             receipt: Receipt::Absent,
             pending_cost: None,
+            pool: scanout::Pool::default(),
             mirror,
             damage: None,
             dirty: true,

@@ -221,6 +221,7 @@ fn explicit_queries_sample_local_state_without_publishing_motion_revisions() {
                 current.outputs[0].last_frame_us = Some(16_667);
                 current.outputs[0].timing = Some(yambaru_ipc::native::FrameTiming {
                     flip_intervals_us: vec![25_000, 16_667],
+                    gbm: false,
                     gpu_us: None,
                     readback_us: None,
                     scanout_copy_us: None,
@@ -630,6 +631,7 @@ fn invalid_input_reports_are_rejected_without_truncating_the_next_sample() {
             for intervals in [vec![], vec![1], vec![16_667; 32]] {
                 state.borrow_mut().outputs[0].timing = Some(yambaru_ipc::native::FrameTiming {
                     flip_intervals_us: intervals,
+                    gbm: false,
                     gpu_us: None,
                     readback_us: None,
                     scanout_copy_us: None,
@@ -948,6 +950,7 @@ fn full_native_report_with_direct_scanout_and_escaped_names_fits_one_frame() {
                     last_frame_us: Some(u32::MAX),
                     timing: Some(yambaru_ipc::native::FrameTiming {
                         flip_intervals_us: vec![u32::MAX; 31],
+                        gbm: false,
                         gpu_us: Some(u32::MAX),
                         readback_us: Some(u32::MAX),
                         scanout_copy_us: Some(u32::MAX),

@@ -35,6 +35,7 @@ pub(in crate::session::gpu) struct Workspace {
     shown: Option<Receipt>,
     presented: Duration,
     pending: Option<Receipt>,
+    rendering: Option<Receipt>,
     tick: Option<Instant>,
     barrier: Option<Instant>,
     waiting: bool,
@@ -87,8 +88,17 @@ impl Workspace {
         self.pending = None;
     }
 
+    pub fn exchange(&mut self) {
+        std::mem::swap(&mut self.pending, &mut self.rendering);
+    }
+
     pub fn invalidate(&mut self) {
-        for receipt in self.shown.iter_mut().chain(&mut self.pending) {
+        for receipt in self
+            .shown
+            .iter_mut()
+            .chain(&mut self.pending)
+            .chain(&mut self.rendering)
+        {
             receipt.current = false;
             receipt.history = None;
         }
@@ -168,7 +178,11 @@ struct Receipt {
 }
 
 enum Content<'a> {
-    Display(&'a Scene, Magnification),
+    Display(
+        &'a Scene,
+        Magnification,
+        Option<&'a yambaru_render::Scanout>,
+    ),
     Capture(&'a [bool]),
     Shared(&'a [bool], Share<'a>, Cow<'a, [Window]>),
 }
@@ -181,7 +195,7 @@ impl Head {
         deadline: Instant,
         cursor: &Texture,
         clock: Option<f32>,
-        primary: Option<crate::session::gpu::primary::Primary<'_>>,
+        display: super::Display<'_>,
     ) -> Result<(), Error> {
         let start = Instant::now();
         let offer = self.offer.take();
@@ -322,7 +336,9 @@ impl Head {
         let plan = queued.workspace.as_ref().unwrap();
         // A permission interval starts with a real presentation, even if
         // the desktop and any sharing indicator look exactly as before.
-        let prior = previous.filter(|p| {
+        // While composing ahead, the exchanged receipt is the predecessor
+        // for pixel repair only. Snapshots and policy still use `shown`.
+        let prior = workspace.rendering.as_ref().or(previous).filter(|p| {
             p.current
                 && p.mirror_epoch == next.mirror_epoch
                 && p.indicator.as_ref().map(|(frame, _)| *frame) == grant
@@ -331,6 +347,7 @@ impl Head {
         // A new commit may carry callbacks, feedback or input regions even
         // if it kept the old texture. It still needs a real presentation.
         if rect.is_none()
+            && self.queue.submitted().is_none()
             && !self.scanout_requested
             // Display-only transforms need a resolve, not a redraw of the
             // linear image. Compare the last *presented* transforms.
@@ -381,7 +398,7 @@ impl Head {
         } else {
             Err(crate::DirectReason::Geometry)
         };
-        let direct = if let Some(primary) = primary {
+        let direct = if let Some(primary) = display.primary {
             self.queue.try_direct(target, deadline, &mut feedback, || {
                 primary.controller.try_primary(target, || {
                     let (source, _) = source?;
@@ -430,13 +447,23 @@ impl Head {
             };
             let renderer = state.buffers.renderer();
             let frame = if let Ok((_, texture)) = source {
-                renderer.copy_xrgb(target, deadline, texture, plan.magnification)?
+                if let Some(out) = display.scanout.filter(|out| out.supports_xrgb_copy()) {
+                    renderer.copy_xrgb_scanout(
+                        target,
+                        deadline,
+                        texture,
+                        plan.magnification,
+                        out,
+                    )?
+                } else {
+                    renderer.copy_xrgb(target, deadline, texture, plan.magnification)?
+                }
             } else {
                 next.render(
                     renderer,
                     pass,
                     damage,
-                    Content::Display(&shell, plan.magnification),
+                    Content::Display(&shell, plan.magnification, display.scanout),
                 )?
             };
             next.history = frame.history();
@@ -489,12 +516,18 @@ impl Receipt {
     ) -> Result<Frame, Error> {
         let scene = &self.scene;
         let mut windows = Cow::Borrowed(self.windows.as_slice());
-        let (shell, denied, share, magnification) = match content {
-            Content::Display(shell, view) => (Some(shell), None, None, view),
-            Content::Capture(mask) => (None, Some(mask), None, Magnification::default()),
+        let (shell, denied, share, magnification, scanout) = match content {
+            Content::Display(shell, view, out) => (Some(shell), None, None, view, out),
+            Content::Capture(mask) => (None, Some(mask), None, Magnification::default(), None),
             Content::Shared(mask, share, groups) => {
                 windows = groups;
-                (None, Some(mask), Some(share), Magnification::default())
+                (
+                    None,
+                    Some(mask),
+                    Some(share),
+                    Magnification::default(),
+                    None,
+                )
             }
         };
         let count = shell.map_or(0, |s| s.samples.len());
@@ -626,6 +659,8 @@ impl Receipt {
         };
         if matches!(share, Some(Share::Mirror(_))) {
             renderer.mirror(plan, pass.destination, 0, scene)
+        } else if let Some(out) = scanout {
+            renderer.windows_scanout(plan, pass.destination, 0, scene, out)
         } else {
             renderer.windows(plan, pass.destination, 0, scene)
         }

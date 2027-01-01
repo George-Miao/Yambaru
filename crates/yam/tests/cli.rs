@@ -392,6 +392,7 @@ fn native_report() -> Report {
                 last_frame_us: Some(33_333),
                 timing: Some(yambaru_ipc::native::FrameTiming {
                     flip_intervals_us: vec![16_667, 33_333],
+                    gbm: false,
                     gpu_us: Some(3_700),
                     readback_us: Some(800),
                     scanout_copy_us: Some(1_250),
@@ -547,6 +548,7 @@ fn snapshot_exposes_the_current_native_sample_at_the_top_level() {
         outputs[0]["timing"],
         serde_json::json!({
             "flip_intervals_us": [16_667, 33_333],
+            "gbm": false,
             "gpu_us": 3700,
             "readback_us": 800,
             "scanout_copy_us": 1250
