@@ -4,7 +4,7 @@ Use the [delivery map](#delivery-map) to find a stage. Each checklist has expand
 
 See [AGENTS.md](../AGENTS.md) for ownership and review, and the README for the [target demo](../README.md#target-demo), [runtime contracts](../README.md#architecture) and [test fixtures](../README.md#test-pipeline).
 
-**Active: Framework follow-up (S10.1).** Repeat the [Framework trial](#s07) with two Tern windows and one Zen window at 170% scale. Compare confirmed presentation intervals, not the nominal refresh rate. Gate A needs physical pad and HDR evidence. Gate B needs the native demo. Gate C needs the [pointer confinement check](#s10) and deferred performance qualification. Gate D still needs physical device combinations.
+**Active: Framework trial recovery (S02.1, S07.2).** The guest can recover a stalled trial. Check native console shortcuts in the guest before any further physical trial. Defer the S10.1 comparison with two Tern windows and one Zen window at 170% scale. Gate A needs physical pad and HDR evidence. Gate B needs the native demo. Gate C needs the [pointer confinement check](#s10) and deferred performance qualification. Gate D still needs physical device combinations.
 
 ## Delivery map
 
@@ -347,6 +347,7 @@ The [window scene lab](../README.md#window-scene-lab) uses the last displayed fr
 
 - [x] **S07.1** Validate TOML and Nix settings, resolve includes and reload rules atomically with rollback.
 - [x] **S07.2** Package the session and CLI, status reporting, Waybar, portals, NixOS and Home Manager modules.
+- [ ] **S07.2** Recover the original login after a manual trial, including when Yambaru stops responding. Verify the physical return separately on the Framework.
 - [x] **S07.3** Provide panels, decorations, selection, restricted data control, output controls, idle handling and SDR screenshots.
 - [x] **S07.4** Authorize privileged protocols and keep all outputs covered through hotplug and locker failure.
 - [ ] **Exit** Exercise login, rollback, reload under grab, slow subscribers, lock and recovery, hotplug and resume. Run the native demo.
@@ -391,6 +392,10 @@ The desktop can reload [protected application IDs](../README.md#output-color-and
 **S07.2** The [manual trial](../README.md#manual-desktop-trial-linux) starts wpaperd and Waybar without a startup window. In the guest at 150%, removing each client independently changed VKMS scanout. Switching layout on the empty workspace updated the connector-specific `yam waybar` label and the displayed pixels, then **Super+Return** opened and focused `foot`.
 
 **S07.2** On the Framework Laptop 13 Pro (Linux 7.3.9, Intel `xe`), the unprivileged trial waited on tty10 while the original niri login stayed active on tty1. After manual selection, `yam snapshot` confirmed a completed frame on `eDP-1` at 2880x1920, 120 Hz, 170% scale and SDR. Waybar, `yam` and wpaperd were running in the trial login. The compositor reported 116 and 120 FPS in two samples. These count presentations, not distinct application images or input latency. Link depth was not measured. The compositor exited with status 0. The trial login closed and the same niri session was active again on tty1.
+
+**S07.2** A later trial on the same Framework, kernel and driver (requested scale 170%) left the operator unable to return from tty10. The operator restarted. The journal shows niri pausing and Yambaru processing keyboard and touchpad events 43 seconds later. It records neither a return to tty1 nor a kernel panic or GPU reset. Mode and link depth were not verified in that run. The cause of the apparent freeze is unresolved.
+
+**S07.2** `yambaru-native-trial` on VKMS returned to the same Wayland login after keyboard quit, a killed compositor, a stopped compositor, the active time limit and display unplug. The test driver no longer supplies the return on these paths. The stopped compositor took about ten seconds to recover, including cleanup. Selecting a third VT left it active. The waiting login still has no time limit. A physical return with the new safeguards is pending.
 
 **S07.2** `nix build -L .#checks.x86_64-linux.yambaru-desktop-vm` exercises the normal package on VKMS as a regular user. It checks that a startup terminal opens once across VT changes and hotplug, a rejected reload keeps the working shortcut, and a failed launch doesn't prevent the next one. It also exercises navigation, three-finger drag and clean exit with a live terminal.
 

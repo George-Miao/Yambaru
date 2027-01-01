@@ -72,13 +72,13 @@ def untouched(card):
         os.close(events)
 
 
-def waiting(unit, original, card):
+def waiting(unit, original, card, *options):
     service = Popen([
         "systemd-run", "--quiet", "--wait", f"--unit={unit}", "--collect", "--service-type=exec", "--uid=pilot",
         "-p", "PAMName=login", "--setenv=XDG_SESSION_TYPE=tty", "-p", "NoNewPrivileges=yes",
         "-p", "TTYPath=/dev/tty4", "-p", "TTYReset=yes", "-p", "StandardInput=tty",
         "-p", "StandardOutput=journal", "-p", "StandardError=journal", "-p", "TimeoutStartSec=10s",
-        "/run/current-system/sw/bin/yambaru-native-trial", "--vkms", "--scale", "1.5",
+        "/run/current-system/sw/bin/yambaru-native-trial", "--vkms", "--scale", "1.5", *options,
     ], stdin=DEVNULL, stdout=DEVNULL, stderr=DEVNULL)
 
     def launched():
@@ -116,18 +116,22 @@ def activate(session, vt):
     wait_for("manual switch", lambda: active_session() == session and ACTIVE_TTY.read_text().strip() == vt)
 
 
-def retired(original, card, service, leader, members, *, message=None):
-    assert service.wait(timeout=15) == 0, "trial process failed"
+def retired(original, card, service, leader, members, *, message=None, failed=False, away=False):
+    status = service.wait(timeout=25)
+    assert status == (1 if failed else 0), (status, journal(leader.name))
     home = original[0][0]
     if message:
         wait_for(message, lambda: message in journal(leader.name))
-        if ACTIVE_TTY.read_text().strip() != "tty7":
-            activate(home, "tty7")
     wait_for("trial login and scope closed", lambda: not leader.exists() and not members.exists()
-             and sessions() == [home] and active_session() == home and ACTIVE_TTY.read_text().strip() == "tty7")
+             and sessions() == [home])
     assert not list(RUNTIME.glob(PREFIX + "*"))
-    assert desktop() == original
     check_released(card)
+    if away:
+        # The operator chose neither login. Only the test driver may now
+        # select tty7, after proving the launcher did not override tty3.
+        assert ACTIVE_TTY.read_text().strip() == "tty3" and active_session() != home
+        activate(home, "tty7")
+    assert desktop() == original
 
 
 def send(process, sig):
@@ -166,7 +170,7 @@ def client(members, root, name):
         return process
 
 
-def exercise(members, keyboard, mouse, *, departure):
+def exercise(members, keyboard, mouse, leader, *, departure):
     root = wait_for("private trial sockets", private_runtime)
     connector = vkms_port().parent.name.split("-", 1)[1]
     user = pilot()
@@ -210,6 +214,15 @@ def exercise(members, keyboard, mouse, *, departure):
 
     wait_for("wpaperd selected the generated image", current_wallpaper)
     wait_for("initial confirmed desktop", view)
+    if departure in ("stalled", "crash", "timed", "away"):
+        wait_for("supervised desktop", lambda: "Trial desktop ready." in journal(leader.name))
+        if departure == "stalled":
+            send(server, signal.SIGSTOP)
+        elif departure == "crash":
+            send(server, signal.SIGKILL)
+        elif departure == "away":
+            run(["chvt", "3"], check=True, timeout=5)
+        return
     # Keep the cursor off the bar and stop moving it before comparing frames.
     motions = query("snapshot")["native"]["seat"]["motions"]
     mouse.write(e.EV_REL, e.REL_Y, 4000)
@@ -311,18 +324,27 @@ def main():
     print("PASS trial: cancellation kept tty7 active, VKMS and the other socket untouched.")
     departures = {
         "switch": None,
+        "away": None,
         "quit": "Trial desktop exited normally.",
+        "crash": "yambaru-native-trial: trial desktop exited -9",
+        "stalled": "yambaru-native-trial: trial timed out: no snapshot reply",
+        "timed": "Trial duration reached.",
         "unplug": "Trial display disconnected.",
     }
     with devices(keys=KEYS) as (keyboard, mouse):
         for departure, message in departures.items():
+            options = ("--duration", "6") if departure == "timed" else ()
             with untouched(card):
-                session, service, leader, members = waiting(f"trial-{departure}", original, card)
+                session, service, leader, members = waiting(f"trial-{departure}", original, card, *options)
+            selected = monotonic()
             activate(session, "tty4")
-            exercise(members, keyboard, mouse, departure=departure)
+            exercise(members, keyboard, mouse, leader, departure=departure)
             if departure == "switch":
                 activate(original[0][0], "tty7")
-            retired(original, card, service, leader, members, message=message)
+            retired(original, card, service, leader, members, message=message,
+                    failed=departure in ("crash", "stalled"), away=departure == "away")
+            if departure == "timed":
+                assert monotonic() - selected >= 6, "time spent waiting counted against the trial"
             print(f"PASS trial: {departure} preserved the original login and released VKMS.")
 
 

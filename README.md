@@ -1906,8 +1906,10 @@ nix build -L .#checks.x86_64-linux.yambaru-native-smoke
 
 The [manual trial](#manual-desktop-trial-linux) guest checks that waiting
 and cancellation leave the original login untouched. It selects the spare
-VT in the guest, checks the wallpaper and bar on VKMS, then exercises
-keyboard exit, switching away and unplugging the only display.
+VT in the guest and checks the wallpaper and bar on VKMS. It verifies
+return to the same login after keyboard exit, a crash, a stopped compositor,
+the active time limit and display unplug. Selecting a third VT must leave
+that VT active.
 The smoke guest exercises [ordinary, desktop and cadence trials](#optional-native-smoke-test-linux)
 with VKMS. A virtual touchpad covers input checks. It checks that `verify` returns to the
 same Wayland login after each trial. This does not qualify a physical
@@ -2547,7 +2549,7 @@ fi
     --setenv=XDG_SESSION_TYPE=tty -p NoNewPrivileges=yes \
     -p TTYPath=/dev/tty10 -p TTYReset=yes -p StandardInput=tty \
     -p StandardOutput=journal -p StandardError=journal -p TimeoutStartSec=10s \
-    "$out/bin/yambaru-native-trial" --scale 1.7
+    "$out/bin/yambaru-native-trial" --scale 1.7 --duration 120
 ```
 
 Check which login is waiting. The timeout bounds service startup only.
@@ -2562,11 +2564,23 @@ journalctl -b --no-pager -o cat "_PID=$pid"
 ```
 
 After `Waiting on tty10`, press **Ctrl+Alt+F10** when you want to enter.
-**To leave, press Super+Shift+Q first**, then select your original VT,
-for example **Ctrl+Alt+F1** for tty1. Console shortcuts may be unavailable
-while the compositor controls input. The launcher never requests a VT
-switch. Switching away or disconnecting the display ends the trial.
-To try again, start another login.
+**Super+Shift+Q** ends the trial. If you are still on the trial VT,
+the launcher asks logind to return to your original login. It checks both
+login identities and the foreground VT first. Switching away ends the trial
+without requesting a return. It never unlocks a desktop.
+
+Keep `--duration 120` for a first test. It ends the trial after two minutes
+of running Yambaru, even if the keyboard stops working. Use a positive
+number of seconds or omit the option for no time limit. Time spent waiting
+to enter does not count.
+
+The launcher also checks for a responsive `yam snapshot`, an active seat,
+a confirmed frame and a keyboard. It allows ten seconds at startup and
+six seconds after a good response. An idle desktop does not need to redraw.
+A timeout, crash or disconnected display ends the trial. Allow a few more
+seconds for cleanup and return. These safeguards need a working kernel
+and logind. Keep a second login available for recovery. To try again,
+start another trial.
 
 **Without sudo**, log in on a spare console yourself as the same user.
 Build there, then `exec "$out/bin/yambaru-native-trial" --scale 1.7`.
