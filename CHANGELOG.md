@@ -51,6 +51,7 @@ Changes by [delivery item](docs/TODO.md). Unreleased unless dated.
 - **S06.3** Added per-window keyboard layouts, configurable repeat, shortcut inhibition and device settings. Held keys survive reloads without firing shortcuts on unplug.
 - **S06.4** Added window styling, reduced motion and spring transitions. Workspace changes slide both pages together and fullscreen no longer compresses the incoming image.
 - **S06.4** Windows now enter from the edge and scroll out with their neighbors instead of appearing or disappearing at the destination.
+- **S06.4** Expanding a half-width tile no longer squeezes it to half height when the wider client buffer arrives early. Painting and pointer hits follow the same edges through the resize.
 
 ## [S05](docs/TODO.md#s05) - Workspaces and windows
 

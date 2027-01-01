@@ -292,7 +292,7 @@ impl Picture {
                 stretch: None,
             });
         }
-        let (to, _) = Pose::goal(lab, view, timing);
+        let (to, _) = Pose::goal(lab, view, timing.resize_ms() > 0);
         if timing.resize_ms() == 0
             || (saved.sample.slot == view.slot && saved.body == to && saved.sample.opacity == 1.)
         {
@@ -308,6 +308,8 @@ impl Picture {
                 from: saved.body,
                 to,
                 crop: saved.clip,
+                expansion: true,
+                start: 0.,
             }),
         })
     }

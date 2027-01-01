@@ -11,7 +11,7 @@ use crate::keyboard::Action;
 
 // Supply just the controller's permission to run ahead. The fixture clock
 // and the two independent KMS decisions remain under the test's control.
-fn arm(session: &mut Session) {
+pub(super) fn arm(session: &mut Session) {
     let gpu = session.gpu.as_mut().unwrap();
     gpu.heads[0]
         .arm(
@@ -24,7 +24,7 @@ fn arm(session: &mut Session) {
         .unwrap();
 }
 
-fn successor(session: &mut Session, accepted: Target) -> Target {
+pub(super) fn successor(session: &mut Session, accepted: Target) -> Target {
     session.dispatch().unwrap();
     let rendered = session
         .state

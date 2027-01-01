@@ -223,7 +223,7 @@ impl Visual {
             return self.fit;
         }
         let sizing = self.stretch.map_or(Sizing::Contain, |s| {
-            Sizing::Stretch(s.from.blend(s.to, self.sample.phase))
+            Sizing::Stretch(s.from.blend(s.to, s.progress(self.sample.phase)))
         });
         Fit::posed(
             self.commit.geometry,
@@ -242,11 +242,27 @@ impl Visual {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 struct Stretch {
     from: Body,
     to: Body,
     crop: Rect,
+    expansion: bool,
+    start: f64,
+}
+
+impl Stretch {
+    // A revised landing fit consumes only the part of the original curve
+    // after the last shown sample. Do not restart the layout clock.
+    fn progress(&self, phase: f64) -> f64 {
+        if self.start == 0. {
+            phase
+        } else if phase <= self.start {
+            0.
+        } else {
+            (phase - self.start) / (1. - self.start)
+        }
+    }
 }
 
 // The GPU compares actual sampled surfaces against the confirmed receipt.
@@ -293,8 +309,14 @@ impl Picture {
         self.has_departures() || self.visuals.iter().any(|v| v.sample.active)
     }
 
-    pub(super) fn stretching(&self) -> bool {
-        self.visuals.iter().any(|v| v.stretch.is_some())
+    pub(super) fn same_resizes(&self, shown: &Self) -> bool {
+        fn paths(picture: &Picture) -> impl Iterator<Item = (&Lifetime, &Motion, &Stretch)> {
+            picture
+                .visuals
+                .iter()
+                .filter_map(|v| Some((&v.lifetime, &v.motion, v.stretch.as_ref()?)))
+        }
+        paths(self).eq(paths(shown))
     }
 
     pub(super) fn has_departures(&self) -> bool {
@@ -361,8 +383,13 @@ impl Picture {
         }) {
             let mut motion = prev.motion;
             let was_fullscreen = shown.is_some_and(|d| d.targets.fullscreen == Some(target));
-            if fullscreen != was_fullscreen || prev.stretch.is_some() {
-                return Pose::expand(lab, view, prev, self.at, timing);
+            let expansion = fullscreen != was_fullscreen
+                || prev
+                    .stretch
+                    .is_some_and(|s| s.expansion && motion.destination() == view.slot);
+            let resizing = !prev.direct && motion.destination().size != view.slot.size;
+            if expansion || resizing || prev.stretch.is_some() {
+                return Pose::resize(lab, view, prev, self.at, timing, expansion);
             } else if prev.direct {
                 motion.settle(prev.sample, view.slot, self.at, timing);
             } else {
@@ -609,12 +636,12 @@ pub(super) struct Pose {
 }
 
 impl Pose {
-    fn goal(lab: &Workspaces, view: View, timing: Timing) -> (Body, bool) {
+    fn goal(lab: &Workspaces, view: View, await_resize: bool) -> (Body, bool) {
         let surface = lab.clients[&lab.members[&view.target.placement.window]]
             .surface()
             .expect("mapped window");
         let geometry = surface.committed().expect("visible commit").geometry;
-        let delayed = surface.awaiting_size(view.target) && timing.resize_ms() > 0;
+        let delayed = await_resize && surface.awaiting_size(view.target);
         let to = if delayed || geometry.size == view.slot.size {
             view.slot.into()
         } else {
@@ -626,24 +653,50 @@ impl Pose {
         (to, delayed)
     }
 
-    fn expand(lab: &Workspaces, view: View, prev: &Visual, at: Duration, timing: Timing) -> Self {
-        let (to, delayed) = Self::goal(lab, view, timing);
+    // Fit and maximize can deliver a wide buffer before the first frame.
+    // Move its edges from the last painted body, not a new aspect fit in
+    // the old slot, which would also shrink the unchanged axis.
+    fn resize(
+        lab: &Workspaces,
+        view: View,
+        prev: &Visual,
+        at: Duration,
+        timing: Timing,
+        expansion: bool,
+    ) -> Self {
         let mut motion = prev.motion;
-        let mut stretch = prev.stretch;
-        if stretch.is_none_or(|s| s.to != to) || motion.destination() != view.slot {
+        if !expansion {
+            motion.retarget(prev.sample, view.slot, at, timing);
+        }
+        let mut sample = motion.sample(at);
+        // A move can interrupt a resize while the original configure is
+        // unanswered. Its destination still has the client's real insets.
+        let resizing = expansion || sample.event == Event::Resize;
+        let (to, delayed) = Self::goal(lab, view, resizing && timing.resize_ms() > 0);
+        let mut stretch = prev.stretch.filter(|s| {
+            prev.motion.destination() == view.slot && s.expansion == expansion && s.to == to
+        });
+        if expansion && stretch.is_none() {
+            motion = Motion::expand(prev.sample, view.slot, at, timing);
+            sample = motion.sample(at);
+        }
+        if timing.resize_ms() == 0 || !(sample.active || expansion && delayed) {
+            motion = Motion::track(view.slot);
+            sample = motion.sample(at);
+            stretch = None;
+        } else if stretch.is_none() {
             let local = prev.local_fit();
             stretch = Some(Stretch {
                 from: local.body(),
                 to,
                 crop: local.viewport(),
+                expansion,
+                start: if motion == prev.motion {
+                    prev.sample.phase
+                } else {
+                    0.
+                },
             });
-            motion = Motion::expand(prev.sample, view.slot, at, timing);
-        }
-        let mut sample = motion.sample(at);
-        if !delayed && (!sample.active || timing.resize_ms() == 0) {
-            motion = Motion::track(view.slot);
-            sample = motion.sample(at);
-            stretch = None;
         }
         Self {
             motion,
@@ -661,9 +714,10 @@ impl Pose {
             view.clip
         };
         if let Some(stretch) = self.stretch {
+            let phase = stretch.progress(self.sample.phase);
             (
-                motion::blend(stretch.crop, clip, self.sample.phase),
-                Sizing::Stretch(stretch.from.blend(stretch.to, self.sample.phase)),
+                motion::blend(stretch.crop, clip, phase),
+                Sizing::Stretch(stretch.from.blend(stretch.to, phase)),
             )
         } else {
             (

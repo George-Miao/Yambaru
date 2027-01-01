@@ -85,6 +85,7 @@ Framework Laptop 13 Pro: Linux 7.3.9, Intel `xe`, `eDP-1` at 2880x1920, 120 Hz, 
 - [x] **S06.3** Handle keyboard layouts, repeat, inhibition, paired key releases, input settings and device switches. Exercise private IME focus.
 - [x] **S06.4** Match painted and interactive shapes. Support styling, reduced motion, niri spring timing, fullscreen without squeezing and interrupted workspace changes.
 - [x] **S06.4** Keep incoming and departing tiles aligned when scrolling in either direction, reversing a workspace switch or rejecting a frame.
+- [x] **S06.4** Preserve the displayed edges while a half-width tile grows to fit, maximize or fullscreen. Verified early and late replies, changed aspect, rejection, interruption and input bounds in isolation. Guest DRM passed delayed acquire and reversal. Repeat on the Framework.
 - [ ] **S06.4** Check motion, gesture landing and remapped navigation on the Framework.
 - [ ] **S06.5** Support a trusted input method in a normal login. Test composition and candidates across scales, revocation on lock and recovery after provider exit.
 - [ ] **S06.6** Bring blur and custom effects to the desktop. Preserve interruptible timing and reduced motion, reject invalid reloads and exclude private pixels from effects and exports.

@@ -135,6 +135,9 @@ in
           session::gpu::tests::workspace::fps::a_profile_reload_cannot_reclassify_an_in_flight_motion_frame \
           session::gpu::tests::workspace::flight::two_live_callback_prefixes_and_feedback_follow_their_own_flips \
           session::gpu::tests::workspace::flight::a_new_revision_cancels_only_the_successor_and_a_failed_flip_cancels_both \
+          session::gpu::tests::workspace::transitions::growing_to_the_work_area_keeps_both_horizontal_edges \
+          session::gpu::tests::workspace::transitions::a_late_square_reply_after_a_rejected_landing_uses_its_real_fit \
+          session::gpu::tests::workspace::transitions::interrupting_an_unanswered_resize_with_a_move_restores_the_letterbox \
           session::gpu::tests::workspace::transitions::fullscreen_never_squeezes_a_fixed_width_stripe \
           session::gpu::tests::workspace::transitions::adjacent_workspaces_slide_together_in_both_directions \
           session::gpu::tests::workspace::transitions::strip_reversal_keeps_the_last_presented_crop \

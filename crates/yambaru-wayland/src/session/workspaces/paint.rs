@@ -645,9 +645,9 @@ impl WorkspaceFrame {
         let Some(shown) = lab.displayed.get(&self.output) else {
             return false;
         };
-        // A resize reply can change the fitted body of an expansion even
-        // if neither its view nor the workspace geometry changed.
-        if self.picture.stretching() || shown.picture.stretching() {
+        // A resize reply can change the fitted body without changing the
+        // layout. Only sample ahead on the same confirmed edge trajectory.
+        if !self.picture.same_resizes(&shown.picture) {
             return false;
         }
         let accepted = self.targets.tiles.iter().map(|tile| tile.0);

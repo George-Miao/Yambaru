@@ -4,7 +4,9 @@ use std::time::Duration;
 
 use wayland_client::protocol::wl_shm::{Format, WlShm};
 use yambaru_color::Kind;
+use yambaru_core::geometry::{Point, Rect, Size};
 
+use super::flight::{arm, successor};
 use super::{Client, Session, Tile, plain_tiles, render_desktop, settle, sync, wait};
 use crate::keyboard::{Action, Profile};
 use crate::{SceneProfile, Style, TestInput, Timing};
@@ -252,6 +254,123 @@ async fn width(session: &mut Session, tile: &Tile, shade: u8) -> f64 {
     assert_eq!(lit, (r - 0.5).ceil() as usize, "{r} vs {solid}..{lit}");
     assert!(solid as f64 <= r + 0.02);
     r
+}
+
+#[test]
+#[ignore = "requires isolated Lavapipe"]
+fn growing_to_the_work_area_keeps_both_horizontal_edges() {
+    for action in [Action::ToggleFit, Action::ToggleMaximized] {
+        render_desktop(async |session| {
+            desktop(session);
+            let (mut tile, shm) = half_width(session, [73; 2]).await;
+            assert_eq!(width(session, &tile, 73).await, 320.);
+            animate(session).await;
+
+            session.state.shortcut(action.clone(), None);
+            tile.focus(session, true);
+            commit(&tile, &shm, 640, [185; 2], 0);
+            assert_eq!(width(session, &tile, 185).await, 320.);
+            session.workspace_time(PERIOD / 5).unwrap();
+            let first = wait(session, 0).await;
+            arm(session);
+            session.workspace_time(PERIOD / 3).unwrap();
+            let next = successor(session, first);
+            assert!(session.flip(first, session.state.started.elapsed(), first.frame));
+            assert_eq!(wait(session, 0).await, next);
+            let edge = width(session, &tile, 185).await;
+            assert!(320. < edge && edge < 640.);
+            let hit = |x: f64, y: f64| session.state.workspace_target_at((x, y).into());
+            assert_eq!(hit(edge - 1., 1.), Some(tile.owner));
+            assert_eq!(hit(edge - 1., 479.), Some(tile.owner));
+            assert_eq!(hit(edge, 240.), None);
+            session.workspace_time(PERIOD).unwrap();
+            assert_eq!(width(session, &tile, 185).await, 640.);
+
+            session.state.shortcut(action, None);
+            tile.focus(session, true);
+            commit(&tile, &shm, 320, [73; 2], 0);
+            assert_eq!(width(session, &tile, 73).await, 640.);
+            session.workspace_time(PERIOD + PERIOD / 3).unwrap();
+            let edge = width(session, &tile, 73).await;
+            assert!(320. < edge && edge < 640.);
+            session.workspace_time(PERIOD * 2).unwrap();
+            assert_eq!(width(session, &tile, 73).await, 320.);
+        });
+    }
+}
+
+#[test]
+#[ignore = "requires isolated Lavapipe"]
+fn a_late_square_reply_after_a_rejected_landing_uses_its_real_fit() {
+    render_desktop(async |session| {
+        desktop(session);
+        let (mut tile, shm) = half_width(session, [73; 2]).await;
+        assert_eq!(width(session, &tile, 73).await, 320.);
+        animate(session).await;
+        session.state.shortcut(Action::ToggleFit, None);
+        tile.focus(session, true);
+        settle(session).await;
+        session.workspace_time(PERIOD / 2).unwrap();
+        let edge = width(session, &tile, 73).await;
+        assert!(320. < edge && edge < 640.);
+        // An ack with the old aspect changes the landing fit, not the
+        // image edges at the already confirmed instant.
+        commit(&tile, &shm, 320, [165; 2], 0);
+        assert_eq!(width(session, &tile, 165).await, edge);
+        session.workspace_time(PERIOD).unwrap();
+        let rejected = wait(session, 0).await;
+        assert!(session.fail(rejected));
+        let hit = |s: &Session, x: f64| s.state.workspace_target_at((x, 240.).into());
+        assert_eq!(hit(session, 0.), Some(tile.owner));
+        assert_eq!(hit(session, edge), None);
+
+        commit(&tile, &shm, 480, [185; 2], 0);
+        let landing = wait(session, 0).await;
+        let pixels = session.resolved(0, Kind::Sdr).unwrap().1.as_chunks::<4>().0;
+        let edges = [(79, 0), (80, 185), (559, 185), (560, 0)];
+        for (x, shade) in edges {
+            check(pixels, x, 240, shade);
+        }
+        assert!(session.flip(landing, session.state.started.elapsed(), landing.frame));
+        assert_eq!(session.workspace_scene_active(0), Some(false));
+        for (x, shade) in edges {
+            assert_eq!(hit(session, x as f64), (shade != 0).then_some(tile.owner));
+        }
+    });
+}
+
+#[test]
+#[ignore = "requires isolated Lavapipe"]
+fn interrupting_an_unanswered_resize_with_a_move_restores_the_letterbox() {
+    render_desktop(async |session| {
+        desktop(session);
+        let tile = Tile::map(session, 73).await;
+        animate(session).await;
+        for (x, w) in [(0, 640), (100, 320)] {
+            let rect = Rect {
+                origin: Point { x, y: 0 },
+                size: Size::new(w, 480).unwrap(),
+            };
+            session
+                .workspace_float(tile.owner.placement, Some(rect))
+                .unwrap();
+            settle(session).await;
+        }
+        for at in [PERIOD / 2, PERIOD] {
+            session.workspace_time(at).unwrap();
+            let frame = wait(session, 0).await;
+            let pixels = session.resolved(0, Kind::Sdr).unwrap().1.as_chunks::<4>().0;
+            check(pixels, 200, 79, 0);
+            check(pixels, 200, 80, 73);
+            assert!(session.flip(frame, session.state.started.elapsed(), frame.frame));
+            assert_eq!(session.workspace_scene_active(0), Some(at < PERIOD));
+            assert_eq!(session.state.workspace_target_at((200., 79.).into()), None);
+            assert_eq!(
+                session.state.workspace_target_at((200., 80.).into()),
+                Some(tile.owner)
+            );
+        }
+    });
 }
 
 #[test]
