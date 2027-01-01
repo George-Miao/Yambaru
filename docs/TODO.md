@@ -4,7 +4,7 @@ Use the [delivery map](#delivery-map) to find a stage. Each checklist has expand
 
 See [AGENTS.md](../AGENTS.md) for ownership and review, and the README for the [target demo](../README.md#target-demo), [runtime contracts](../README.md#architecture) and [test fixtures](../README.md#test-pipeline).
 
-**Active: trace the first output change (S10.1).** The [Framework run](#s10) completed on all three compositors. Trace the gap between dispatch and the first changed frame when focusing left and returning to the two terminals. Keep setup delay separate from motion cadence. Gate A needs physical pad and HDR evidence. Gate B needs the native demo. Gate C needs the [pointer confinement check](#s10) and performance qualification. Gate D still needs physical device combinations.
+**Active: directional response and frame pacing (S10.1).** The [Framework run](#s10) and the Pixman guest both showed about 70 ms extra delay on left focus. Isolate layout waits from client redraw, GPU readiness and display time. Measure workspace travel separately. Gate A needs physical pad and HDR evidence. Gate B needs the native demo. Gate C needs the [pointer confinement check](#s10) and performance qualification. Gate D still needs physical device combinations.
 
 ## Delivery map
 
@@ -28,6 +28,18 @@ The gates group S00-S04 (input and graphics), S05-S07 (first usable desktop), S0
 Use [Wayland-Feature-Plan.md](references/Wayland-Feature-Plan.md) for the 155 inventory rows, [Wayland-Compositor-RFC.md](references/Wayland-Compositor-RFC.md) for ownership and color math, and [Smithay-Feature-Survey.md](references/Smithay-Feature-Survey.md) for design precedents.
 
 See the [inventory index](#feature-inventory-index) for row assignments and [deferred scope](#deferred-scope) for work outside the gates.
+
+### Daily-driver priorities
+
+Work in this order where prerequisites allow. These follow-ups do not change the original inventory counts or turn software checks into hardware qualification.
+
+1. [Responsiveness](#s10) - remove unnecessary waits before the first change and improve sustained pacing.
+2. [Scriptable desktop actions](#s07) - control the same actions as shortcuts from `yam`.
+3. [Window rules](#s07) - match titles and app IDs and apply rules to existing windows.
+4. [Live monitor configuration](#s07) - dock and reconfigure without logging out.
+5. [Defaults and onboarding](#s07) - usable first login, editable shortcuts and an optional guided tour.
+6. [Physical reliability](#s07) - qualify [touchpad gestures](#s02), lock, sleep, docking, recovery and [HDR](#s04).
+7. [Visual polish](#s06) - consistent transitions, blur and safe desktop effects.
 
 ## S00
 
@@ -285,6 +297,8 @@ Super+Shift+Space switches the focused window between floating and tiled. Its pl
 - [x] **S06.4** Show the committed fullscreen layout immediately, without compressing its contents. Verify keyboard and application requests, delayed commits, page reversals and failed flips.
 - [x] **S06.4** Match niri's window and workspace timing from rest, including interrupted switches and restore.
 - [ ] **S06.4** Check the feel of window motion and gesture landing on the Framework.
+- [ ] **S06.5** Support a trusted input method in a normal login, not just the lab. Exercise composition, candidate placement and focus changes across scales. Revoke access on lock and verify recovery after provider exit.
+- [ ] **S06.6** Bring backdrop blur and custom window effects to the desktop. Make transitions interruptible and configurable, preserve reduced motion, reject broken reloads and keep protected pixels out of effect inputs and exports.
 - [x] **Exit** The integrated navigation checks passed mixed-scale transfers, cancelled gestures, modal grabs, IME focus, held keys across reload and unplug. In `yambaru-navigation-vm`, the completed four-finger swipe switched workspaces once. The cancelled swipe and three-finger file drag did not switch. This software result does not replace the [physical pad checks](#s02) or [Gate A](#s04).
 
 <details>
@@ -361,6 +375,10 @@ The [window scene lab](../README.md#window-scene-lab) uses the last displayed fr
 - [x] **S07.4** Authorize privileged protocols and keep all outputs covered through hotplug and locker failure.
 - [ ] **S07.5** Ship sensible desktop defaults. A new user should be able to launch apps, manage windows and workspaces, and exit safely without writing a config.
 - [ ] **S07.6** Build a complete, opt-in onboarding wizard that introduces Yambaru through hands-on tasks using the user's actual bindings.
+- [ ] **S07.7** Expose desktop actions through `yam` and IPC. Reuse shortcut policy, starting with focus, column movement, workspace travel and fullscreen. Authorize control separately from observation, reject stale targets and distinguish acceptance from presentation. Never synthesize device input or bypass lock, grabs or physical consent.
+- [ ] **S07.8** Extend placement and appearance rules with title and app-ID patterns, including regular expressions. Define precedence, initial versus dynamic effects and interaction with manual moves. Verify late titles, remapping and atomic rollback on invalid rules.
+- [ ] **S07.9** Apply per-monitor fractional scale, mode, rotation and mirror changes live. Test the whole configuration before switching, keep input on confirmed geometry and recover the last usable arrangement on rejection, failed presentation or unplug.
+- [ ] **S07.10** Qualify a real Framework login through suspend and resume, docking and undocking with mixed scales, locker failure, VT return and reconnect. Verify keyboard, touchpad, display coverage and the original login after each transition. Keep guest-only recovery results separate.
 - [ ] **Exit** Exercise login, rollback, reload under grab, slow subscribers, lock and recovery, hotplug and resume. Run the native demo.
 
 <details>
@@ -485,6 +503,8 @@ The picker waits for its prompt to appear and keeps input away from apps until t
 - [x] **S08.1** Add strips, tabs, grids, monocle, recursive splits and height presets with stable restoration.
 - [x] **S08.2** Add simulated fullscreen, minimize, sticky and always-on-top states and scratchpads with failed-launch recovery.
 - [x] **S08.3** Add jump labels, scoped switching, hot corners, shortcut help, accessibility, modes, touch and pickers.
+- [ ] **S08.4** Add floating snap groups and configurable placement. Restore independent bounds on detach and retile. Exercise workspace rearrangement with live previews, detachable columns and keyboard swaps beyond existing column moves.
+- [ ] **S08.5** Support external layout engines without handing them focus or input authority. Validate returned geometry and fall back to the built-in layout on failure.
 - [x] **Exit** Software checks passed for layout changes under client churn, failed and repeated launches, rapid scratchpad reversals, keyboard navigation, AT-SPI delivery and privacy changes during transitions. This does not qualify the physical device or close [Gate B](#s07).
 
 <details>
@@ -573,6 +593,8 @@ The picker waits for its prompt to appear and keeps input away from apps until t
 - [x] **S09.1** Associate rootless X11 surfaces in either order and preserve menu stacking, focus, selection, drag and privacy policy.
 - [x] **S09.2** Bind SDR PipeWire streams to grants with bounded buffers, indicators, source switching and immediate revocation.
 - [x] **S09.3** Authorize virtual devices and shortcuts separately, restrict targets and release held inputs on loss of access.
+- [ ] **S09.4** Extend X11 interoperability beyond copy-only file URI drops. Verify other formats, negotiated moves, cancellation and text and pointer scaling across mixed-DPI displays.
+- [ ] **S09.5** Simplify portal setup and support concurrent screen-share receivers with independent grants and revocation. Test browser and OBS sharing together, including lock and source loss.
 - [x] **Exit** Test XWayland association, mixed scales and restart, then share, switch and revoke a tagged window through OBS or a browser.
 
 <details>
@@ -625,8 +647,10 @@ Changing which applications are protected cancels both pending prompts and activ
 - [ ] **S10.1** From S03, trace median and p99 input latency, CPU preparation, Vulkan recording and submission, GPU time and missed deadlines per output. Bound background frame rates. Repeat the scrolling, SDR capture and slow-subscriber workload on mixed-refresh HDR and SDR hardware. Trial a render thread only if traces justify it.
 - [x] **S10.1** [Compare animation and presentation paths](references/Compositor-Motion.md) with niri 26.04 and Hyprland 0.57.2. Check time to first movement separately from sustained cadence. Full-frame history, resolve and readback costs still need same-device measurements.
 - [x] **S10.1** [Automate a terminal and browser comparison](../README.md#compare-desktop-motion) on Yambaru, niri and Hyprland. Verify focus, column order, workspace travel and fullscreen on a physical 120 Hz panel.
+- [ ] **S10.1** Remove avoidable first-frame waits on left focus, column swaps and workspace return without releasing real resize barriers. Verify both directions with static clients and delayed replies, then repeat the 120 Hz Framework comparison. Check full-window GPU redraws and uneven small updates in the [native trial](../README.md#native-presentation-rate). Count new Tern images separately from repeated flips and measure physical pointer and typing latency.
 - [ ] **S10.1** Measure distinct visual changes and display completions across all three, not just primary framebuffer changes. Trace command dispatch, client configure and commit, GPU readiness and first confirmed flip for both directions and both target apps before changing the renderer.
 - [x] **S10.2** Qualify direct scanout against composition. Add opt-in VRR, temperature controls and escapable pointer confinement.
+- [ ] **S10.2** Broaden direct scanout beyond the current scale-1 SDR path where equivalent output can be proven. Check real fullscreen games, physical VRR, mixed refresh and immediate composition fallback during capture or overlays.
 - [ ] **Exit** Attach timing distributions and the thread decision. Verify independent refresh, equivalent output, immediate fallback and safe retirement on physical displays.
 
 <details>
@@ -804,16 +828,14 @@ Keep rendering on the session thread. The misses include software rendering and 
 
 ## Deferred scope
 
-**Later goal: [Framework performance (S10.1)](#s10).** Resume after the desktop and compatibility work. Use the recorded 120 Hz observations and the [native trial](../README.md#native-presentation-rate) to address full-window GPU redraws at 60 FPS and uneven small updates. Measure new Tern images separately from repeated flips. Verify physical pointer and typing latency, then mixed-refresh HDR with capture. The [touchpad checks](../README.md#physical-qualification-pending) remain independent.
-
-L01-L15 follow the row order in [later goals](references/Wayland-Feature-Plan.md#later-goals). Keep them deferred until the project owner selects one.
+L01-L15 follow the row order in [later goals](references/Wayland-Feature-Plan.md#later-goals). L01, L02, L04, L09 and L13 are now tracked in [S08](#s08). The remaining items stay deferred.
 
 | Area | Later goals |
 |---|---|
-| Rearrangement | L01 live layout previews, L02 keyboard swaps, L03 bookmark jumps while moving, L04 detachable columns, L05 temporary fullscreen workspaces |
-| Persistence and viewing | L06 parked applications, L10 live miniature views, L13 floating snap groups, L15 remote application reconnection |
+| Rearrangement | L03 bookmark jumps while moving, L05 temporary fullscreen workspaces |
+| Persistence and viewing | L06 parked applications, L10 live miniature views, L15 remote application reconnection |
 | Graphics and diagnostics | L07 per-app color grading, L08 hardware overlay planes, L11 relative app scaling, L12 frame inspector |
-| Extensibility and shell | L09 external Rust layout engines, L14 notification deferral while typing |
+| Shell | L14 notification deferral while typing |
 
 **Scope.** Use the overview and switcher for navigation, and the flake for packaging. The extra carousel and distribution-specific package are excluded.
 
