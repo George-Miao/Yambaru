@@ -77,6 +77,85 @@ fn a_virtual_desktop_keeps_the_visible_tile_until_the_next_workspace_frame() {
     );
 }
 
+#[cfg(feature = "test-input")]
+#[test]
+fn workspace_return_shows_the_committed_tile_on_the_first_frame() {
+    let mut f = super::desktop_at(128, 64);
+    f.session.workspace_time(Duration::ZERO).unwrap();
+    let start = f.session.state.started;
+    let mut keys = f.conn.new_event_queue();
+    f.client
+        .seat
+        .as_ref()
+        .unwrap()
+        .get_keyboard(&keys.handle(), ());
+    let mut focused = |f: &mut Fixture| {
+        assert_eq!(f.done(), []);
+        keys.dispatch_pending(&mut f.client).unwrap();
+        f.client.focused.as_ref() == Some(&f.surface)
+    };
+
+    // Answer the initial placement with a 64x64 tile. From here on, read
+    // only the keyboard queue so no further XDG configure is acknowledged.
+    assert!(focused(&mut f));
+    f.queue.dispatch_pending(&mut f.client).unwrap();
+    f.client
+        .attach_buffer(&f.queue.handle(), &f.surface, &buffer(73));
+    f.dispatch();
+    f.session.state.prepare_workspaces().unwrap();
+    f.session.dispatch_virtual(start).unwrap();
+    assert_eq!(f.session.workspace_pixel(HEAD, 32, 32), Some([73; 3]));
+
+    super::shortcut(&mut f.session, Action::NextWorkspace);
+    f.session.state.prepare_workspaces().unwrap();
+    f.session.dispatch_virtual(start + ms(8)).unwrap();
+    assert_ne!(f.session.workspace_pixel(HEAD, 32, 32), Some([73; 3]));
+    assert!(!focused(&mut f));
+
+    super::shortcut(&mut f.session, Action::PreviousWorkspace);
+    f.session.state.prepare_workspaces().unwrap();
+    assert!(!focused(&mut f));
+    f.session.dispatch_virtual(start + ms(16)).unwrap();
+    assert_eq!(f.session.workspace_pixel(HEAD, 32, 32), Some([73; 3]));
+    assert!(focused(&mut f));
+}
+
+#[cfg(feature = "test-input")]
+#[test]
+fn focus_and_swaps_reveal_static_columns_on_the_first_frame_in_both_directions() {
+    let mut f = super::desktop_at(128, 64);
+    f.session.workspace_time(Duration::ZERO).unwrap();
+    assert_eq!(f.done(), []);
+    f.queue.dispatch_pending(&mut f.client).unwrap();
+    f.client
+        .attach_buffer(&f.queue.handle(), &f.surface, &buffer(73));
+    f.dispatch();
+    let _middle = attach(&mut f.session, &buffer(145));
+    let _last = attach(&mut f.session, &buffer(220));
+    f.session.present_workspaces().unwrap();
+
+    // The leftmost tile is fully clipped. Leave all three clients idle:
+    // movement must not require another configure response from any of them.
+    let start = f.session.state.started;
+    let pixels = |f: &Fixture| [16, 64].map(|x| f.session.workspace_pixel(HEAD, x, 16).unwrap());
+    assert_eq!(pixels(&f), [[145; 3], [220; 3]]);
+    for (at, action, left, center) in [
+        (8, FocusLeft, 73, 145),
+        (16, FocusRight, 145, 220),
+        (24, Action::MoveColumnLeft, 73, 220),
+        (32, Action::MoveColumnRight, 145, 220),
+    ] {
+        super::shortcut(&mut f.session, action);
+        f.session.state.prepare_workspaces().unwrap();
+        f.session.dispatch_virtual(start + ms(at)).unwrap();
+        assert_eq!(pixels(&f), [[left; 3], [center; 3]], "at {at} ms");
+        assert_eq!(
+            f.session.state.workspace_target_at((64., 32.).into()),
+            f.session.state.focused_target()
+        );
+    }
+}
+
 #[test]
 fn deck_needs_a_replacement_flip_before_the_hidden_tab_can_receive_input() {
     let mut f = two_tiles();

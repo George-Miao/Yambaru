@@ -14,6 +14,7 @@ use std::time::Duration;
 
 use crate::control::{Control, Feedback, Lifetime, Role, Target, View};
 use crate::geometry::{PixelRect, Point, Rect, Scale, Size};
+use crate::layout::Expansion;
 use crate::{Desktop, OutputId, WindowId};
 
 /// A confirmed window body in logical space, before viewport clipping.
@@ -387,6 +388,7 @@ impl Fit {
 pub struct Request {
     pub serial: u32,
     pub feedback: Feedback,
+    pub expansion: Option<Expansion>,
     pub deadline: Duration,
 }
 
@@ -528,8 +530,7 @@ impl Configures {
             window,
             timeout,
             configures: self,
-            requested: None,
-            unanswered: false,
+            layout: Layout::None,
             ticket: 0,
             outputs: BTreeMap::new(),
         }
@@ -611,12 +612,39 @@ impl Configures {
 }
 
 #[derive(Debug)]
+enum Layout {
+    None,
+    // A replacement couldn't be sent. Preserve the bound, not the old serial.
+    Blocked { target: Target, deadline: Duration },
+    Waiting(Request),
+    Ready(Request),
+    // Only a placement answered before losing its controller can be reused.
+    Hidden(Request),
+}
+
+impl Layout {
+    fn last(&self) -> Option<&Request> {
+        match self {
+            Self::None | Self::Blocked { .. } => None,
+            Self::Waiting(r) | Self::Ready(r) | Self::Hidden(r) => Some(r),
+        }
+    }
+
+    fn pending(&self) -> Option<(Target, Duration)> {
+        match *self {
+            Self::Blocked { target, deadline } => Some((target, deadline)),
+            Self::Waiting(r) => Some((r.feedback.target, r.deadline)),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug)]
 pub struct Surface {
     window: WindowId,
     timeout: Duration,
     configures: Configures,
-    requested: Option<Request>,
-    unanswered: bool,
+    layout: Layout,
     ticket: u64,
     outputs: BTreeMap<OutputId, Output>,
 }
@@ -632,7 +660,10 @@ impl Surface {
     }
 
     pub fn requested(&self) -> Option<Request> {
-        self.requested
+        match self.layout {
+            Layout::Waiting(r) | Layout::Ready(r) => Some(r),
+            Layout::None | Layout::Blocked { .. } | Layout::Hidden(_) => None,
+        }
     }
 
     pub fn committed(&self) -> Option<Commit> {
@@ -649,8 +680,8 @@ impl Surface {
         self.configures.configure_with(now, send)
     }
 
-    /// Issue only changed owner feedback, not moves, clipping or preview
-    /// changes. The caller supplies successive wrapping serials less than
+    /// Issue only changed owner feedback for an unexpanded window, not moves,
+    /// clipping or preview changes. Supply wrapping serials less than
     /// half the serial space apart. Unused serials are not consumed.
     ///
     /// On backpressure, retry with the latest layout after an acknowledgment.
@@ -661,16 +692,17 @@ impl Surface {
         serial: u32,
         now: Duration,
     ) -> Result<Option<Request>, Error> {
-        self.sync_with(control, now, |_| serial)
+        self.sync_with(control, now, None, |_| serial)
     }
 
-    /// As [`Self::sync`], but send the configure and obtain its wire serial
-    /// only when changed owner feedback passes clock and queue admission.
+    /// Send only after clock and queue admission. A change to fullscreen or
+    /// maximized state requires a new response even at the same dimensions.
     /// Any simultaneous activation change belongs in that same configure.
     pub fn sync_with(
         &mut self,
         control: &Control,
         now: Duration,
+        expansion: Option<Expansion>,
         send: impl FnOnce(Feedback) -> u32,
     ) -> Result<Option<Request>, Error> {
         self.configures.advance(now)?;
@@ -685,44 +717,63 @@ impl Surface {
             output.planned.is_some() || !output.submitted.is_empty() || output.displayed.is_some()
         });
         let Some(feedback) = control.feedback(self.window) else {
-            self.requested = None;
-            self.unanswered = false;
+            // A late reply to a withdrawn resize may still supply pixels,
+            // but cannot satisfy the next placement.
+            self.layout = match self.layout {
+                Layout::Ready(r) | Layout::Hidden(r) if r.expansion == expansion => {
+                    Layout::Hidden(r)
+                }
+                _ => Layout::None,
+            };
             return Ok(None);
         };
-        if self.requested.is_some_and(|r| r.feedback == feedback) {
+        if self
+            .layout
+            .last()
+            .is_some_and(|r| r.feedback == feedback && r.expansion == expansion)
+        {
+            if let Layout::Hidden(r) = self.layout {
+                self.layout = Layout::Ready(r);
+            }
             return Ok(None);
         }
-        let serial = self.configures.issue(|| send(feedback))?;
         // Replacing a request in the same layout barrier must not restart
         // the clock. Once the barrier opens, the next one gets its own bound.
-        let deadline = match self.requested {
-            Some(request) if self.unanswered && now < request.deadline => request.deadline,
-            _ => now.saturating_add(self.timeout),
-        };
+        let bound = self.barrier(now);
+        let serial = self.configures.issue(|| send(feedback)).inspect_err(|_| {
+            // The old serial remains legal in Configures, not as an answer.
+            self.layout = match bound {
+                Some(deadline) => Layout::Blocked {
+                    target: feedback.target,
+                    deadline,
+                },
+                None => Layout::None,
+            };
+        })?;
         let request = Request {
             serial,
             feedback,
-            deadline,
+            expansion,
+            deadline: bound.unwrap_or_else(|| now.saturating_add(self.timeout)),
         };
-        self.requested = Some(request);
-        self.unanswered = true;
+        self.layout = Layout::Waiting(request);
         Ok(Some(request))
     }
 
     /// Observe the layout barrier, not a buffer readiness fence. A timeout
     /// permits presenting a fit of the previous commit; it never fakes an ack.
-    pub fn waiting(&mut self, now: Duration) -> bool {
+    pub fn barrier(&mut self, now: Duration) -> Option<Duration> {
         self.configures.now = self.configures.now.max(now);
-        self.unanswered
-            && self
-                .requested
-                .is_some_and(|r| self.configures.now < r.deadline)
+        let (_, deadline) = self.layout.pending()?;
+        (self.configures.now < deadline).then_some(deadline)
     }
 
     /// A timeout permits drawing the previous buffer but does not acknowledge
     /// the requested size. Only a commit covering that configure does.
     pub fn awaiting_size(&self, target: Target) -> bool {
-        self.unanswered && self.requested.is_some_and(|r| r.feedback.target == target)
+        self.layout
+            .pending()
+            .is_some_and(|(owner, _)| owner == target)
     }
 
     /// XDG consumes the referenced configure and all earlier ones in send
@@ -743,10 +794,10 @@ impl Surface {
         let commit = self.configures.commit(id, geometry)?;
         // A later activation ack covers the placement too. Conversely, an
         // outstanding activation cannot delay a committed placement response.
-        if self.unanswered {
-            self.unanswered = self
-                .requested
-                .is_some_and(|request| self.configures.unacked.contains(&request.serial));
+        if let Layout::Waiting(r) = self.layout
+            && !self.configures.unacked.contains(&r.serial)
+        {
+            self.layout = Layout::Ready(r);
         }
         Ok(commit)
     }
@@ -894,12 +945,12 @@ impl Surface {
     /// control with the new topology before planning more work.
     pub fn retire(&mut self, output: OutputId) {
         self.outputs.remove(&output);
-        if self
-            .requested
-            .is_some_and(|r| r.feedback.target.output == output)
-        {
-            self.requested = None;
-            self.unanswered = false;
+        let owner = match self.layout {
+            Layout::Blocked { target, .. } => Some(target),
+            _ => self.layout.last().map(|r| r.feedback.target),
+        };
+        if owner.is_some_and(|target| target.output == output) {
+            self.layout = Layout::None;
         }
     }
 

@@ -279,6 +279,45 @@ fn fullscreen_never_squeezes_a_fixed_width_stripe() {
 
 #[test]
 #[ignore = "requires isolated Lavapipe"]
+fn returning_from_a_hidden_windowed_commit_waits_for_fullscreen() {
+    render_desktop(async |session| {
+        desktop(session);
+        let (_first, _first_shm) = half_width(session, FIRST).await;
+        settle(session).await;
+        session.state.shortcut(Action::NextWorkspace, None);
+        settle(session).await;
+        let (mut tile, shm) = half_width(session, [73; 2]).await;
+        settle(session).await;
+        tile.app.toplevel.as_ref().unwrap().set_fullscreen(None);
+        tile.focus(session, true);
+        assert_eq!(tile.app.fullscreen, Some(true));
+        commit(&tile, &shm, 640, [73; 2], 0);
+        assert_eq!(width(session, &tile, 73).await, 640.);
+
+        session.state.shortcut(Action::PreviousWorkspace, None);
+        settle(session).await;
+        tile.focus(session, false);
+        assert_eq!(tile.app.fullscreen, Some(false));
+        commit(&tile, &shm, 320, [185; 2], 0);
+        settle(session).await;
+
+        session.state.shortcut(Action::NextWorkspace, None);
+        tile.focus(session, false);
+        assert_eq!(tile.app.fullscreen, Some(true));
+        let surface = session
+            .workspace_surface(tile.owner.placement.window)
+            .unwrap();
+        assert_eq!(surface.committed().unwrap().geometry.size.width(), 320);
+        assert!(surface.awaiting_size(tile.owner));
+        assert!(session.state.workspace_barrier_for(0).is_some());
+        commit(&tile, &shm, 640, [99; 2], 0);
+        assert_eq!(width(session, &tile, 99).await, 640.);
+        tile.focus(session, true);
+    });
+}
+
+#[test]
+#[ignore = "requires isolated Lavapipe"]
 fn fullscreen_reply_on_a_departing_page_survives_reversal() {
     render_desktop(async |session| {
         desktop(session);

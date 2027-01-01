@@ -1,7 +1,7 @@
 use super::expansion::{View, accept, steady};
 use super::{
     A, BLUE, Client, Event, GREEN, Key, Motion, RED, SHIFT, SPACE, SUPER, Server, Surface, desktop,
-    editor, keys, pair, pixel, reset, resize_pair, tap, window,
+    editor, keys, pair, pixel, reset, tap, window,
 };
 use crate::server::attach;
 
@@ -46,13 +46,15 @@ fn cycle(
     server: &Server,
     from: &mut Client,
     to: &mut Client,
-    color: [u8; 3],
+    resize: Option<[u8; 3]>,
     arrow: u32,
     time: u32,
 ) {
     server.input(Key(SUPER, true, time));
     tap(server, arrow, time + 1);
-    tile(to, 640, color);
+    if let Some(color) = resize {
+        tile(to, 640, color);
+    }
     from.expect(Event::KeyboardFocus(false));
     to.expect(Event::KeyboardFocus(true));
     to.expect(Event::EnterKey(SUPER));
@@ -92,9 +94,10 @@ fn arrows_wrap_and_space_restores_the_strip() {
             middle.sync();
 
             // Three columns distinguish wrapping from reversing direction.
-            cycle(server, &mut last, &mut first, RED, RIGHT, 8);
+            cycle(server, &mut last, &mut first, Some(RED), RIGHT, 8);
             assert_eq!(colors(), [RED; 3]);
-            cycle(server, &mut first, &mut last, BLUE, LEFT, 14);
+            // The returning tile already committed at monocle size.
+            cycle(server, &mut first, &mut last, None, LEFT, 14);
             assert_eq!(colors(), [BLUE; 3]);
             keys(&mut middle, &[]);
             assert!(!middle.pending.iter().any(|e| matches!(
@@ -104,8 +107,14 @@ fn arrows_wrap_and_space_restores_the_strip() {
 
             server.input(Key(SUPER, true, 20));
             tap(server, SPACE, 21);
-            resize_pair([(&mut middle, GREEN, 480), (&mut last, BLUE, 480)]);
+            tile(&mut last, 320, BLUE);
             middle.expect(Event::Frame(0));
+            assert!(
+                !middle
+                    .pending
+                    .iter()
+                    .any(|e| matches!(e, Event::Configure { .. }))
+            );
             server.input(Key(SUPER, false, 23));
             keys(&mut last, &[(SUPER, true, 20), (SUPER, false, 23)]);
             assert_eq!(colors(), strip);
@@ -128,7 +137,7 @@ fn a_late_first_buffer_cannot_cover_a_new_keyboard_choice() {
             let mut late = Client::configured(runtime, "Late", 640, 480);
             assert!(late.client.ack_configure());
             assert_eq!(server.call(|s| pixel(s, 0, 400, 120)), GREEN);
-            cycle(server, &mut previous, &mut first, RED, RIGHT, 7);
+            cycle(server, &mut previous, &mut first, Some(RED), RIGHT, 7);
             let frame = late.client.commit_acked(640, 480, BLUE).unwrap();
             late.sync();
             tap(server, A, 13);
@@ -137,7 +146,8 @@ fn a_late_first_buffer_cannot_cover_a_new_keyboard_choice() {
             assert!(!late.pending.contains(&Event::KeyboardFocus(true)));
             assert!(!late.pending.contains(&Event::Frame(frame)));
             assert_eq!(server.call(|s| pixel(s, 0, 400, 120)), RED);
-            cycle(server, &mut first, &mut late, BLUE, LEFT, 15);
+            cycle(server, &mut first, &mut late, None, LEFT, 15);
+            late.expect(Event::Frame(frame));
             assert_eq!(server.call(|s| pixel(s, 0, 400, 120)), BLUE);
         },
     );

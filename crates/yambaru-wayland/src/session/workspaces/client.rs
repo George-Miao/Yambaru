@@ -124,11 +124,16 @@ impl Client {
         }
     }
 
-    fn configure(&mut self, control: &Control, now: Duration) -> Result<(), Error> {
+    fn configure(
+        &mut self,
+        control: &Control,
+        now: Duration,
+        expansion: Option<Expansion>,
+    ) -> Result<(), Error> {
         let top = top(&self.window);
         if let Role::Member(_, surface) = &mut self.role
             && surface
-                .sync_with(control, now, |feedback| {
+                .sync_with(control, now, expansion, |feedback| {
                     top.with_pending_state(|state| {
                         state.size = Some(
                             (feedback.size.width() as i32, feedback.size.height() as i32).into(),
@@ -765,18 +770,18 @@ impl Workspaces {
                     });
                 });
             }
-            match client.configure(control, now) {
+            match client.configure(control, now, expansion) {
                 Ok(()) | Err(Error::Backpressure) => {}
                 Err(error) => return Err(io::Error::other(error)),
             }
             if let Role::Member(window, surface) = &mut client.role
                 && surface.committed().is_some()
-                && surface.waiting(now)
+                && let Some(bound) = surface.barrier(now)
             {
                 self.waiting.push(*window);
                 // The cap belongs to the pending multi-head frame. A later
                 // resize, even on another output, cannot renew its budget.
-                let deadline = started + surface.requested().expect("waiting for request").deadline;
+                let deadline = started + bound;
                 self.cap = Some(self.cap.map_or(deadline, |prior| prior.min(deadline)));
             }
         }

@@ -213,8 +213,8 @@ fn mixed_scale_control_survives_late_commits_and_unplug() -> Result<(), Error> {
     let second = surface.sync(&control, 3, ms(10)).unwrap().unwrap();
     assert_eq!(second.feedback, pair(&control, shared, home));
     surface.ack(browser, second.serial).unwrap();
-    assert!(surface.waiting(ms(59)));
-    assert!(!surface.waiting(ms(60)));
+    assert_eq!(surface.barrier(ms(59)), Some(ms(60)));
+    assert_eq!(surface.barrier(ms(60)), None);
     flip(&mut surface, &control, shared.target);
     assert_eq!(surface.displayed(dock).unwrap().commit(), original);
     local(
@@ -241,7 +241,7 @@ fn mixed_scale_control_survives_late_commits_and_unplug() -> Result<(), Error> {
     let late = surface.commit(browser, 2, tall).unwrap();
     assert_eq!(late.serial, second.serial);
     assert_eq!(surface.requested(), Some(third));
-    assert!(surface.waiting(ms(71)));
+    assert_eq!(surface.barrier(ms(71)), Some(third.deadline));
     assert!(surface.commit(browser, 1, small).is_err());
     assert_eq!(surface.committed(), Some(late));
     let next = surface.plan(&control, home.target).unwrap();
@@ -259,7 +259,7 @@ fn mixed_scale_control_survives_late_commits_and_unplug() -> Result<(), Error> {
     surface.ack(browser, third.serial).unwrap();
     let current = surface.commit(browser, 3, small).unwrap();
     assert_eq!(current.serial, third.serial);
-    assert!(!surface.waiting(ms(72)));
+    assert_eq!(surface.barrier(ms(72)), None);
     flip(&mut surface, &control, home.target);
     flip(&mut surface, &control, shared.target);
     local(surface.hit(&control, home.target, 34., 380.), 17., 351.);
@@ -330,7 +330,7 @@ fn mixed_scale_control_survives_late_commits_and_unplug() -> Result<(), Error> {
     assert_eq!(control.feedback(browser), None);
     assert!(control.outputs(browser).next().is_none());
     assert_eq!(surface.requested(), None);
-    assert!(!surface.waiting(ms(121)));
+    assert_eq!(surface.barrier(ms(121)), None);
     for (target, x, y) in [(home.target, 267., 379.5), (shared.target, 1700., 442.5)] {
         assert!(surface.displayed(target.output).is_none());
         assert!(surface.plan(&control, target).is_none());

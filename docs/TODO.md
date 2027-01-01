@@ -1,6 +1,6 @@
 # Yambaru TODO
 
-**Active: [S10.1](#s10).** Isolate the first-frame delay on left focus, swaps and workspace return. Keep real resize and presentation barriers intact.
+**Next: [S10.1](#s10).** Trace first presentation and repeat the Framework comparison when a foreground run is authorized.
 
 ## Delivery map
 
@@ -124,13 +124,16 @@ Framework Laptop 13 Pro: Linux 7.3.9, Intel `xe`, `eDP-1` at 2880x1920, 120 Hz, 
 ## S10
 
 - [x] **S10.1** [Compare rendering and motion](references/Compositor-Motion.md) and automate terminal and browser actions on Yambaru, niri and Hyprland.
-- [ ] **S10.1** Remove unnecessary waits on left focus, swaps and workspace return. Test both directions with static clients and delayed replies. Repeat the 120 Hz Framework comparison.
+- [x] **S10.1** Show unchanged tiles on the first frame after focus, swaps and workspace return. Verified both directions with idle clients, late replies and a full configure queue.
+- [ ] **S10.1** Repeat the 120 Hz Framework comparison against the baseline below. Keep guest and physical results separate.
 - [ ] **S10.1** Trace dispatch, configure, commit, GPU readiness and first confirmed flip. Separate distinct Tern images, small and full redraws and display completions. Measure physical pointer and typing latency.
 - [ ] **S10.1** Collect per-output median and p99 input, preparation, recording, submission and GPU times plus missed deadlines during scrolling, SDR capture and slow subscriptions on mixed-refresh HDR and SDR hardware. Bound background rates. Try a render thread only if justified.
 - [x] **S10.2** Verify scale-1 SDR direct scanout against composition in VKMS. Add opt-in VRR, temperature controls and escapable pointer constraints.
 - [ ] **S10.2** Resolve the WLCS confinement mismatch: a 300-pixel surface reports 299 + 255/256 instead of 299 on right and bottom edges. Also reproduced on `aea9f1b8`.
 - [ ] **S10.2** Extend direct scanout only with equivalent output. Test physical VRR, mixed refresh, real fullscreen games and immediate fallback for overlays and capture.
 - [ ] **Exit** Report distributions and the threading decision. Prove independent refresh, equivalent pixels and safe buffer retirement on physical displays.
+
+75 Hz Pixman guest, two Tern windows and Firefox 162: first primary framebuffer change after left focus, left swap or workspace return took 7.26 to 11.66 ms (5 samples, one round), previously 78.23 to 85.77 ms (15 samples, three rounds).
 
 Framework baseline at 170% with two Tern windows and Firefox: median first primary framebuffer change in ms. These are not distinct images or input-to-photon measurements.
 

@@ -525,9 +525,12 @@ fn delayed_response_after_return_cannot_change_feedback_or_displayed_pixels() {
     assert_eq!(to_b.feedback.scale.units(), 180);
     assert_eq!(to_b.feedback.color, b.color);
     surface.ack(window, to_b.serial).unwrap();
-    assert!(surface.waiting(START + WAIT - Duration::from_nanos(1)));
-    assert!(!surface.waiting(START + WAIT));
-    assert!(!surface.waiting(START));
+    assert_eq!(
+        surface.barrier(START + WAIT - Duration::from_nanos(1)),
+        Some(to_b.deadline)
+    );
+    assert_eq!(surface.barrier(START + WAIT), None);
+    assert_eq!(surface.barrier(START), None);
     let fitted = flip(&mut surface, &control, b.target);
     assert_eq!(fitted.commit(), first.commit());
     assert_eq!(
@@ -613,15 +616,15 @@ fn acknowledgments_consume_in_send_order_and_only_the_last_applies() {
     assert_eq!(surface.ack(window, to_b.serial), Err(Error::InvalidSerial));
     let late = surface.commit(window, 1, geometry).unwrap();
     assert_eq!(late.serial, to_b.serial);
-    assert!(surface.waiting(START + START));
+    assert!(surface.barrier(START + START).is_some());
     surface.ack(window, to_a.serial).unwrap();
-    assert!(surface.waiting(START + START));
+    assert!(surface.barrier(START + START).is_some());
     assert_eq!(surface.commit(stale, 2, geometry), Err(Error::WrongWindow));
     assert_eq!(surface.commit(window, 1, geometry), Err(Error::StaleCommit));
     assert_eq!(surface.committed(), Some(late));
-    assert!(surface.waiting(START + START));
+    assert!(surface.barrier(START + START).is_some());
     assert_eq!(surface.commit(window, 2, geometry).unwrap().serial, 0);
-    assert!(!surface.waiting(START + START));
+    assert_eq!(surface.barrier(START + START), None);
     assert_eq!(surface.commit(window, 3, geometry).unwrap().serial, 0);
     assert_eq!(surface.sync(&control, 1, START), Err(Error::TimeReversed));
     assert_eq!(control.keyboard(b.target), Transfer::Applied);
@@ -748,20 +751,26 @@ fn preview_changes_issue_nothing_and_backpressure_keeps_legal_serials() {
         assert_eq!(request.feedback.scale, a.scale);
     }
     let next = MAX_CONFIGURES as u32;
+    let deadline = surface.barrier(START).unwrap();
     assert_eq!(control.keyboard(b.target), Transfer::Applied);
     assert_eq!(
-        surface.sync_with(&control, START, |_| panic!("sent despite backpressure")),
+        surface.sync_with(&control, START, None, |_| panic!(
+            "sent despite backpressure"
+        )),
         Err(Error::Backpressure)
     );
+    assert_eq!(surface.barrier(START), Some(deadline));
+    assert_eq!(surface.requested(), None);
     assert_eq!(
         surface.configure_with(START, || panic!("activation bypassed backpressure")),
         Err(Error::Backpressure)
     );
     surface.ack(window, 0).unwrap();
     let latest = surface
-        .sync_with(&control, START, |_| next)
+        .sync_with(&control, START + START, None, |_| next)
         .unwrap()
         .unwrap();
+    assert_eq!(latest.deadline, deadline);
     assert_eq!(latest.feedback.scale, b.scale);
     assert_eq!(latest.feedback.color, b.color);
     surface.ack(window, next).unwrap();
@@ -769,26 +778,158 @@ fn preview_changes_issue_nothing_and_backpressure_keeps_legal_serials() {
 }
 
 #[test]
+fn backpressure_cannot_reinstate_a_withdrawn_owners_response() {
+    let (desktop, mut control, mut a, b, mut surface) = pair();
+    let window = a.target.placement.window;
+    a.slot.size = Size::new(500, 200).unwrap();
+    control.reconcile(&desktop, [a]);
+    let resize = surface.sync(&control, 1, START).unwrap().unwrap();
+    let full = MAX_CONFIGURES as u32;
+    for serial in 2..=full {
+        surface.configure_with(START, || serial).unwrap();
+    }
+    control.reconcile(&desktop, [b]);
+    assert_eq!(
+        surface.sync(&control, full + 1, START),
+        Err(Error::Backpressure)
+    );
+    surface.ack(window, resize.serial).unwrap();
+    surface.commit(window, 2, a.slot).unwrap();
+    assert_eq!(surface.barrier(START), Some(resize.deadline));
+    assert!(surface.awaiting_size(b.target));
+    assert!(!surface.awaiting_size(a.target));
+    control.reconcile(&desktop, []);
+    surface.sync(&control, full + 1, START).unwrap();
+    control.reconcile(&desktop, [a]);
+    let next = surface.sync(&control, full + 1, START).unwrap().unwrap();
+    assert_eq!(next.feedback.target, a.target);
+    assert!(surface.barrier(START).is_some());
+}
+
+#[test]
+fn same_size_expansion_changes_require_a_new_response() {
+    let (_, control, a, _, mut surface) = pair();
+    let window = a.target.placement.window;
+    for (serial, expansion) in [
+        (1, Some(Expansion::Maximized)),
+        (2, Some(Expansion::Fullscreen)),
+        (3, None),
+    ] {
+        let change = surface
+            .sync_with(&control, START, expansion, |_| serial)
+            .unwrap()
+            .unwrap();
+        assert_eq!(change.feedback.size, a.slot.size);
+        surface.ack(window, serial).unwrap();
+        assert!(surface.barrier(START).is_some());
+        surface
+            .commit(window, u64::from(serial) + 1, a.slot)
+            .unwrap();
+        assert_eq!(surface.barrier(START), None);
+    }
+}
+
+#[test]
+fn returning_to_a_committed_placement_does_not_request_another_frame() {
+    let (desktop, mut control, mut a, _, mut surface) = pair();
+    let original = surface.requested().unwrap();
+    control.reconcile(&desktop, []);
+    surface.sync(&control, 1, START).unwrap();
+    assert_eq!(surface.requested(), None);
+    assert_eq!(surface.barrier(START), None);
+
+    a.slot.origin.x = -100;
+    a.clip = rect(0, 20, 300, 200);
+    control.reconcile(&desktop, [a]);
+    assert_eq!(surface.sync(&control, 1, START), Ok(None));
+    assert_eq!(surface.requested(), Some(original));
+    assert!(!surface.awaiting_size(a.target));
+    assert_eq!(surface.barrier(START), None);
+    assert_eq!(flip(&mut surface, &control, a.target).commit().id, 1);
+}
+
+#[test]
+fn revealing_changed_feedback_still_waits_for_the_client() {
+    let (desktop, mut control, a, b, _) = pair();
+    let mut resized = a;
+    resized.slot.size = Size::new(500, 200).unwrap();
+    for changed in [
+        resized,
+        View {
+            scale: b.scale,
+            ..a
+        },
+        View {
+            color: b.color,
+            ..a
+        },
+        View {
+            target: b.target,
+            ..a
+        },
+    ] {
+        let mut surface = Surface::new(a.target.placement.window, WAIT);
+        let window = a.target.placement.window;
+        control.reconcile(&desktop, [a]);
+        surface.sync(&control, 1, START).unwrap();
+        surface.ack(window, 1).unwrap();
+        surface.commit(window, 1, a.slot).unwrap();
+        control.reconcile(&desktop, []);
+        surface.sync(&control, 2, START).unwrap();
+        control.reconcile(&desktop, [changed]);
+        let request = surface.sync(&control, 2, START).unwrap().unwrap();
+        assert_eq!(request.feedback.target, changed.target);
+        assert!(surface.awaiting_size(changed.target));
+        assert!(surface.barrier(START).is_some());
+    }
+}
+
+#[test]
+fn a_late_resize_response_cannot_settle_a_returning_placement() {
+    for late_commit in [false, true] {
+        let (desktop, mut control, mut a, _, mut surface) = pair();
+        let window = a.target.placement.window;
+        a.slot.size = Size::new(500, 200).unwrap();
+        control.reconcile(&desktop, [a]);
+        let resize = surface.sync(&control, 1, START).unwrap().unwrap();
+        assert_eq!(surface.barrier(resize.deadline), None);
+        control.reconcile(&desktop, []);
+        surface.sync(&control, 2, resize.deadline).unwrap();
+        assert!(!surface.awaiting_size(a.target));
+        surface.ack(window, resize.serial).unwrap();
+        if late_commit {
+            surface.commit(window, 2, a.slot).unwrap();
+        }
+        control.reconcile(&desktop, [a]);
+        let next = surface.sync(&control, 2, resize.deadline).unwrap().unwrap();
+        assert_eq!(surface.barrier(resize.deadline), Some(next.deadline));
+        surface.ack(window, next.serial).unwrap();
+        surface.commit(window, 3, a.slot).unwrap();
+        assert_eq!(surface.barrier(resize.deadline), None);
+    }
+}
+
+#[test]
 fn wire_send_requires_changed_owner_feedback_and_monotonic_time() {
     let (desktop, mut control, a, b, mut surface) = pair();
     let window = a.target.placement.window;
     assert_eq!(
-        surface.sync_with(&control, START, |_| panic!("unchanged")),
+        surface.sync_with(&control, START, None, |_| panic!("unchanged")),
         Ok(None)
     );
     control.reconcile(&desktop, []);
     assert_eq!(
-        surface.sync_with(&control, START, |_| panic!("hidden")),
+        surface.sync_with(&control, START, None, |_| panic!("hidden")),
         Ok(None)
     );
     control.reconcile(&desktop, [a, b]);
     assert_eq!(control.keyboard(b.target), Transfer::Applied);
     assert_eq!(
-        surface.sync_with(&control, Duration::ZERO, |_| panic!("clock reversed")),
+        surface.sync_with(&control, Duration::ZERO, None, |_| panic!("clock reversed")),
         Err(Error::TimeReversed)
     );
     let request = surface
-        .sync_with(&control, START, |feedback| {
+        .sync_with(&control, START, None, |feedback| {
             assert_eq!(feedback.target, b.target);
             assert_eq!(feedback.scale, b.scale);
             7
@@ -808,7 +949,7 @@ fn activation_acks_cover_only_preceding_placements_and_never_latch_content() {
     let old = surface.committed().unwrap();
     assert_eq!(control.keyboard(b.target), Transfer::Applied);
     let placement = surface
-        .sync_with(&control, START, |_| u32::MAX)
+        .sync_with(&control, START, None, |_| u32::MAX)
         .unwrap()
         .unwrap();
     let focus = surface.configure_with(START + START, || 0).unwrap();
@@ -820,22 +961,22 @@ fn activation_acks_cover_only_preceding_placements_and_never_latch_content() {
         Err(Error::InvalidSerial)
     );
     assert_eq!(surface.committed(), Some(old));
-    assert!(surface.waiting(START + START));
+    assert!(surface.barrier(START + START).is_some());
     let next = surface.configure_with(START + START, || 1).unwrap();
     assert_eq!(surface.commit(window, 2, b.slot).unwrap().serial, focus);
-    assert!(!surface.waiting(START + START));
+    assert_eq!(surface.barrier(START + START), None);
 
     assert_eq!(control.keyboard(a.target), Transfer::Applied);
     let returned = surface
-        .sync_with(&control, START + START, |_| 2)
+        .sync_with(&control, START + START, None, |_| 2)
         .unwrap()
         .unwrap();
     surface.ack(window, next).unwrap();
     assert_eq!(surface.commit(window, 3, b.slot).unwrap().serial, next);
-    assert!(surface.waiting(START + START));
+    assert!(surface.barrier(START + START).is_some());
     surface.ack(window, returned.serial).unwrap();
     surface.commit(window, 4, a.slot).unwrap();
-    assert!(!surface.waiting(START + START));
+    assert_eq!(surface.barrier(START + START), None);
 }
 
 #[test]
@@ -850,13 +991,16 @@ fn promotion_keeps_the_dialogs_ack_history_but_not_old_placement_pixels() {
     dialog.ack(second).unwrap();
     let delayed = dialog.configure_with(START, || 14).unwrap();
     let mut surface = dialog.into_surface(window, WAIT);
-    let owner = surface.sync_with(&control, START, |_| 15).unwrap().unwrap();
+    let owner = surface
+        .sync_with(&control, START, None, |_| 15)
+        .unwrap()
+        .unwrap();
     assert_eq!(surface.committed(), Some(buffer));
     assert_eq!(surface.ack(window, 13), Err(Error::InvalidSerial));
     assert_eq!(surface.ack(window, second), Err(Error::InvalidSerial));
     surface.ack(window, delayed).unwrap();
     assert_eq!(surface.commit(window, 2, a.slot).unwrap().serial, delayed);
-    assert!(surface.waiting(START));
+    assert!(surface.barrier(START).is_some());
     flip(&mut surface, &control, a.target);
     let pending = surface.plan(&control, a.target).unwrap();
     assert!(surface.submit(&control, &pending));
@@ -883,7 +1027,7 @@ fn desynchronized_child_reprojects_without_latching_a_parent_ack() {
     let old = displayed.commit();
     assert_eq!(control.keyboard(b.target), Transfer::Applied);
     let request = surface
-        .sync_with(&control, START, |_| u32::MAX)
+        .sync_with(&control, START, None, |_| u32::MAX)
         .unwrap()
         .unwrap();
     surface.ack(window, request.serial).unwrap();
@@ -897,7 +1041,7 @@ fn desynchronized_child_reprojects_without_latching_a_parent_ack() {
     );
     let changed = surface.update_geometry(window, geometry).unwrap().unwrap();
     assert_eq!(changed, Commit { geometry, ..old });
-    assert!(surface.waiting(START));
+    assert!(surface.barrier(START).is_some());
     assert_eq!(surface.displayed(b.target.output), Some(&displayed));
     assert!(surface.present(pending));
     assert_eq!(surface.hit(&control, b.target, 120., 50.), None);
@@ -913,7 +1057,7 @@ fn desynchronized_child_reprojects_without_latching_a_parent_ack() {
         surface.commit(window, 2, geometry).unwrap().serial,
         request.serial
     );
-    assert!(!surface.waiting(START));
+    assert_eq!(surface.barrier(START), None);
 }
 
 #[test]
@@ -966,20 +1110,20 @@ fn roundoff_at_distant_origins_cannot_address_the_exclusive_edge() {
 }
 
 #[test]
-fn expired_deadline_does_not_depend_on_polling_waiting() {
-    for poll in [false, true] {
+fn an_expired_deadline_is_not_inherited_even_when_unobserved() {
+    for observe in [false, true] {
         let (_, mut control, a, b, mut surface) = pair();
         assert_eq!(control.keyboard(b.target), Transfer::Applied);
         let request = surface.sync(&control, u32::MAX, START).unwrap().unwrap();
         let now = request.deadline + Duration::from_millis(1);
-        if poll {
-            assert!(!surface.waiting(now));
+        if observe {
+            assert_eq!(surface.barrier(now), None);
         }
         assert_eq!(control.keyboard(a.target), Transfer::Applied);
         let replacement = surface.sync(&control, 0, now).unwrap().unwrap();
         assert_eq!(replacement.deadline, now + WAIT);
-        assert!(surface.waiting(now));
-        assert!(!surface.waiting(now + WAIT));
+        assert_eq!(surface.barrier(now), Some(replacement.deadline));
+        assert_eq!(surface.barrier(now + WAIT), None);
     }
 }
 
