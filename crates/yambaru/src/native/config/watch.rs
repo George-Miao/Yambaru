@@ -115,7 +115,6 @@ mod tests {
 
     use compio::time::timeout;
     use nix::sys::signal::{SIGHUP, SigSet, raise};
-    use yambaru::Driver;
     use yambaru_ipc::{Client, Command, Failure, Outcome, Request, Server};
 
     use super::*;
@@ -143,7 +142,7 @@ mod tests {
         fs::write(&path, SETTINGS).unwrap();
         let mask = SigSet::thread_get_mask().unwrap();
         let source = Source::new(path.clone(), true).unwrap();
-        Driver::Polling.runtime().unwrap().block_on(async {
+        yambaru::runtime().unwrap().block_on(async {
             let socket = dir.path().join("ipc");
             let server = Server::bind_at(&socket).unwrap();
             let handle = server.handle();
@@ -250,7 +249,7 @@ mod tests {
             )
             .unwrap();
             let source = Source::new(path.clone(), true).unwrap();
-            Driver::Polling.runtime().unwrap().block_on(async {
+            yambaru::runtime().unwrap().block_on(async {
                 let login = source.load().await.unwrap();
                 let mut session = Session::bind_desktop_headless("reload-idle", || {}).unwrap();
                 session.set_idle_lock(login.idle_lock).unwrap();
@@ -340,7 +339,7 @@ mod tests {
         fs::write(&path, SETTINGS).unwrap();
         let mask = SigSet::thread_get_mask().unwrap();
         let source = Source::new(path.clone(), true).unwrap();
-        Driver::Polling.runtime().unwrap().block_on(async {
+        yambaru::runtime().unwrap().block_on(async {
             let mut active = source.load().await.unwrap();
             fs::write(
                 &path,

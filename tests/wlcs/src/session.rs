@@ -5,7 +5,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use async_channel::{Receiver, Sender};
-use yambaru::{Driver, next};
+use yambaru::next;
 use yambaru_wayland::{Session, Target, TestInput};
 
 const LIMIT: Duration = Duration::from_secs(5);
@@ -53,9 +53,7 @@ impl Headless {
             start: Instant::now(),
         };
         let worker = thread::spawn(move || {
-            let result = Driver::Auto
-                .runtime()
-                .and_then(|runtime| runtime.block_on(run(rx)));
+            let result = yambaru::runtime().and_then(|runtime| runtime.block_on(run(rx)));
             let _ = end.send(result);
         });
         Self {

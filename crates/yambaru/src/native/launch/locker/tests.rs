@@ -58,7 +58,7 @@ fn locker_shutdown() {
         std::thread::sleep(LIMIT * 2);
         return;
     }
-    yambaru::Driver::Polling.runtime().unwrap().block_on(async {
+    yambaru::runtime().unwrap().block_on(async {
         let mut leaked = Vec::new();
         for phase in [
             Phase::Starting,
@@ -171,7 +171,7 @@ fn private_locker() {
         }
         return;
     }
-    yambaru::Driver::Polling.runtime().unwrap().block_on(async {
+    yambaru::runtime().unwrap().block_on(async {
         timeout(LIMIT, exercise())
             .await
             .expect("supervisor stalled");

@@ -181,7 +181,7 @@ fn mode_arrays_replace_per_name_and_reload_with_the_whole_profile() {
     .unwrap();
     let mask = SigSet::thread_get_mask().unwrap();
     let source = Source::new(path.clone(), true).unwrap();
-    Driver::Polling.runtime().unwrap().block_on(async {
+    yambaru::runtime().unwrap().block_on(async {
         let mut active = source.load().await.unwrap();
         let signal = PollFd::new(source.signal).unwrap();
         let update = "version=1\ntouchpad.tap=true";

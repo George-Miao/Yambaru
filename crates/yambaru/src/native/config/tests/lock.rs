@@ -65,7 +65,7 @@ fn idle_timeout_and_bindings_apply_as_one_reload_without_replaying_autostart() {
     .unwrap();
     let mask = SigSet::thread_get_mask().unwrap();
     let source = Source::new(path.clone(), true).unwrap();
-    Driver::Polling.runtime().unwrap().block_on(async {
+    yambaru::runtime().unwrap().block_on(async {
         let mut active = source.load().await.unwrap();
         assert_eq!(active.idle_lock, Some(Duration::from_secs(86_400)));
         assert!(!active.autostart.is_empty());

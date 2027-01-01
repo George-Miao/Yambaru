@@ -2,8 +2,8 @@ use std::path::Path;
 use std::process::Command;
 
 use support::{BTN_LEFT, Client, Input, isolated, session};
+use yambaru::Backend;
 use yambaru::TestInput::{Button, Motion};
-use yambaru::{Backend, Driver};
 use yambaru_harness::ClientEvent as Event;
 
 mod support;
@@ -15,9 +15,7 @@ fn interactive_move() {
         "interactive_move",
         |_, exe| Command::new(exe),
         |runtime| {
-            session(runtime, Driver::Auto, Backend::Headless, |input| {
-                drag(runtime, input);
-            });
+            session(runtime, Backend::Headless, |input| drag(runtime, input));
         },
     );
 }

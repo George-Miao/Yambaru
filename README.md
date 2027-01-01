@@ -19,6 +19,10 @@ are not yet qualified. Displays start in SDR by default. You can
 [request HDR per display](#output-color-and-protected-windows) at login.
 Physical HDR signaling has not been verified.
 
+Yambaru sessions and `yam` require Linux `io_uring`. The kernel and any
+sandbox running the programs or their tests must allow `io_uring_setup`.
+There is no polling fallback.
+
 Launching programs from the desktop, including via autostart and keyboard
 shortcuts, requires Linux 5.11 or later or a kernel with `CLOSE_RANGE_CLOEXEC`
 support.
@@ -2225,9 +2229,8 @@ nix develop -c env WAYLAND_DISPLAY=yambaru-0 foot &
 ```
 
 Use `--headless` instead of `--nested` for virtual outputs with no parent.
-Both accept `--socket NAME` (default `yambaru-0`, letters, digits, `_` or `-`)
-and `--driver auto|io-uring|polling`. The startup line reports the selected
-driver. Auto can fall back to polling; a forced driver fails if unavailable.
+Both accept `--socket NAME` (default `yambaru-0`, letters, digits, `_` or `-`).
+The startup line reports `driver=io-uring` once both sockets are ready.
 Stop with Ctrl-C or SIGTERM. No synthetic input command is exposed.
 
 `yam` prints JSON. Subscribe starts with a snapshot, followed by ordered changes
@@ -2312,8 +2315,7 @@ sh -c 'echo $$ > "$XDG_RUNTIME_DIR/yambaru.pid"; exec ./result/bin/yambaru --nat
 ```
 
 Omit `--config` to use the default profile. The VKMS guest adds
-`--drm-driver vkms` instead of automatic DRM selection. The `--driver`
-options select the async runtime, not a DRM driver.
+`--drm-driver vkms` instead of automatic DRM selection.
 
 From the second terminal, check the live state and launch a Wayland client.
 The display can stay blank until a client connects.
@@ -3227,7 +3229,7 @@ The goal is precise trackpad control, mixed HDR and SDR, and custom effects in o
 | Layer | Stack |
 |---|---|
 | Session | `yambaru` · Rust, [Smithay](https://github.com/Smithay/smithay), Wayland, libseat, udev |
-| Runtime | [Compio](https://docs.rs/compio/latest/compio/runtime/struct.Runtime.html) on one thread · io_uring with polling fallback · optional `compio-calloop` |
+| Runtime | [Compio](https://docs.rs/compio/latest/compio/runtime/struct.Runtime.html) on one thread · io_uring only |
 | Trackpad | Unaccelerated libinput motion · Yambaru’s analytic MacBook curve in Rust · native three-finger drag with a local Nix override · four-finger navigation |
 | Graphics | Vulkan via ash · linear RGBA16F · WGSL via Naga · DMA-BUF · atomic DRM/KMS · HDR10 |
 | Desktop | `yam` CLI · Unix socket IPC · TOML · Waybar · XWayland · PipeWire and portals |

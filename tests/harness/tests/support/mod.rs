@@ -2,7 +2,7 @@ use std::path::Path;
 use std::sync::mpsc;
 use std::thread;
 
-use yambaru::{Backend, Driver, TestInput};
+use yambaru::{Backend, TestInput};
 use yambaru_harness::ClientEvent as Event;
 
 mod common;
@@ -16,26 +16,14 @@ impl Input {
     }
 }
 
-pub(super) fn session<T>(
-    runtime: &Path,
-    driver: Driver,
-    backend: Backend,
-    run: impl FnOnce(&Input) -> T,
-) -> T {
+pub(super) fn session<T>(runtime: &Path, backend: Backend, run: impl FnOnce(&Input) -> T) -> T {
     let (tx, rx) = async_channel::bounded(16);
     let (shutdown, stop) = async_channel::bounded::<()>(1);
     let (ready, started) = mpsc::channel();
     let server = thread::spawn(move || {
-        yambaru::run_test(
-            driver,
-            backend,
-            DISPLAY,
-            rx,
-            || ready.send(()).unwrap(),
-            async {
-                let _ = stop.recv().await;
-            },
-        )
+        yambaru::run_test(backend, DISPLAY, rx, || ready.send(()).unwrap(), async {
+            let _ = stop.recv().await;
+        })
     });
     match started.recv_timeout(TIMEOUT) {
         Ok(()) => (),
@@ -49,7 +37,6 @@ pub(super) fn session<T>(
     for name in [DISPLAY, "child.lock", IPC] {
         assert!(!runtime.join(name).exists(), "leaked {name} socket");
     }
-    eprintln!("{driver:?}: session completed and sockets retired");
     result
 }
 

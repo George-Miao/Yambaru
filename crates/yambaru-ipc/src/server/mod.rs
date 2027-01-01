@@ -349,8 +349,8 @@ impl Drop for Server {
     }
 }
 
-// Even when every operation is immediately ready on the polling driver,
-// return control to the session between batches of accepts and notifications.
+// Return control to the session between batches of accepts and notifications,
+// even when every operation is immediately ready.
 #[derive(Default)]
 struct Turn(Cell<usize>);
 

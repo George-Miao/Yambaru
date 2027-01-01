@@ -86,7 +86,7 @@ fn nested_groups_merge_by_connector_and_reload_as_one_profile() {
     .unwrap();
     let mask = SigSet::thread_get_mask().unwrap();
     let source = Source::new(path.clone(), true).unwrap();
-    Driver::Polling.runtime().unwrap().block_on(async {
+    yambaru::runtime().unwrap().block_on(async {
         let mut active = source.load().await.unwrap();
         let mut expected = WorkspaceGroups::default();
         for (connector, group) in [("DP-3", "Studio A"), ("DP-1", "desk"), ("DP-2", "Studio A")] {

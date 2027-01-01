@@ -130,7 +130,7 @@ fn layered_hangup_validates_the_merged_profile_before_replacing_live_settings() 
     symlink("base", &layer).unwrap();
     let mask = SigSet::thread_get_mask().unwrap();
     let source = Source::new(path.clone(), true).unwrap();
-    Driver::Polling.runtime().unwrap().block_on(async {
+    yambaru::runtime().unwrap().block_on(async {
         let mut active = source.load().await.unwrap();
         let head = active.graphics.outputs["DP-1"].clone();
         assert_eq!(head.mode, SignalPolicy::Hdr);

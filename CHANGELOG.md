@@ -177,6 +177,10 @@ Changes are grouped by [delivery stage](docs/TODO.md) and use the same item IDs 
 
 ## [S01](docs/TODO.md#s01) - Wayland and IPC on Compio
 
+### Unreleased
+
+- **S01.4** Yambaru sessions, `yam` and test fixtures now require Linux io_uring. Remove `--driver` from launch commands. Startup fails if io_uring is unavailable instead of switching to polling.
+
 ### 2026-12-25
 
 - **S01.1** Added headless and nested SDR sessions for XDG clients using shared memory. Clients can open popups, use subsurfaces and cursors, receive frame callbacks and get accelerated and raw relative motion while the pointer is locked. Fixed nested startup on niri when a legacy Wayland seat supplies a valid keyboard map without a trailing NUL.

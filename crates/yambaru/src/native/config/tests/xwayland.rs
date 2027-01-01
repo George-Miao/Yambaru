@@ -59,7 +59,7 @@ fn malformed_xwayland_reload_keeps_the_last_valid_settings() {
     .unwrap();
     let mask = SigSet::thread_get_mask().unwrap();
     let source = Source::new(path.clone(), true).unwrap();
-    Driver::Polling.runtime().unwrap().block_on(async {
+    yambaru::runtime().unwrap().block_on(async {
         let mut active = source.load().await.unwrap();
         let signal = PollFd::new(source.signal).unwrap();
         fs::write(

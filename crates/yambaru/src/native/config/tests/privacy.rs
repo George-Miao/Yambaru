@@ -33,7 +33,7 @@ fn layered_privacy_edits_are_validated_before_reload_and_can_be_cleared() {
     fs::write(&path, base).unwrap();
     let mask = SigSet::thread_get_mask().unwrap();
     let source = Source::new(path.clone(), true).unwrap();
-    Driver::Polling.runtime().unwrap().block_on(async {
+    yambaru::runtime().unwrap().block_on(async {
         let mut active = source.load().await.unwrap();
         assert_eq!(active.graphics.private_apps, ["chat", "notes"]);
         assert!(!active.pads.default.tap);

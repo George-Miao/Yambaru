@@ -996,7 +996,7 @@ fn only_login_publishes_autostart_and_invalid_reloads_preserve_live_state() {
     let mask = SigSet::thread_get_mask().unwrap();
     let source = Source::new(path.clone(), true).unwrap();
     let native = Source::new(path.clone(), false).unwrap();
-    Driver::Polling.runtime().unwrap().block_on(async {
+    yambaru::runtime().unwrap().block_on(async {
         let initial = "version=1\n[desktop]\nautostart=[['foot','', \
                        '$HOME'],['second']]\n[scene.window]\nring=4";
         std::fs::write(&path, initial).unwrap();

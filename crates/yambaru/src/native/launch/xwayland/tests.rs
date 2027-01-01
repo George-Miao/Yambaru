@@ -38,7 +38,7 @@ fn satellite_lifecycle() {
     if env::args_os().next().unwrap() == PROBE {
         return probe();
     }
-    yambaru::Driver::Polling.runtime().unwrap().block_on(async {
+    yambaru::runtime().unwrap().block_on(async {
         timeout(LIMIT, exercise())
             .await
             .expect("satellite supervision stalled");

@@ -43,25 +43,14 @@ fn command(dir: &Path) -> Command {
 }
 
 impl Session {
-    fn start(command: &mut Command, name: &str, driver: &str) -> Self {
-        let mut session = Self(
-            command
-                .args(["--socket", name, "--driver", driver])
-                .spawn()
-                .unwrap(),
-        );
+    fn start(command: &mut Command, name: &str) -> Self {
+        let mut session = Self(command.args(["--socket", name]).spawn().unwrap());
         session.wait_for(PollFlags::IN);
         let mut line = String::new();
         BufReader::new(session.0.stdout.as_mut().unwrap())
             .read_line(&mut line)
             .unwrap();
-        assert!(
-            line.starts_with(&format!("WAYLAND_DISPLAY={name} driver=")),
-            "{line}"
-        );
-        if driver != "auto" {
-            assert!(line.ends_with(&format!("={driver}\n")), "{line}");
-        }
+        assert_eq!(line, format!("WAYLAND_DISPLAY={name} driver=io-uring\n"));
         session
     }
 
@@ -90,9 +79,9 @@ impl Session {
 fn signals_bypass_occupied_ipc_and_only_release_owned_endpoints() {
     let runtime = runtime();
     let dir = runtime.path();
-    let first = Session::start(&mut command(dir), "first", "polling");
+    let first = Session::start(&mut command(dir), "first");
     let ipc = dir.join("second.sock");
-    let second = Session::start(command(dir).env("YAMBARU_SOCKET", &ipc), "second", "auto");
+    let second = Session::start(command(dir).env("YAMBARU_SOCKET", &ipc), "second");
     // A distinct IPC name still cannot claim the first display.
     let collision = dir.join("collision.sock");
     let mut duplicate = Session(

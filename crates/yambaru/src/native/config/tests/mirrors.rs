@@ -127,7 +127,7 @@ fn layered_mirror_errors_roll_back_color_privacy_and_input_together() {
     fs::write(&path, root).unwrap();
     let mask = SigSet::thread_get_mask().unwrap();
     let source = Source::new(path.clone(), true).unwrap();
-    Driver::Polling.runtime().unwrap().block_on(async {
+    yambaru::runtime().unwrap().block_on(async {
         let mut active = source.load().await.unwrap();
         let original = active.graphics.outputs["Projector"].clone();
         let signal = PollFd::new(source.signal).unwrap();

@@ -137,7 +137,7 @@ fn reload_replaces_or_clears_inherited_rules_and_rolls_back_collisions() {
     .unwrap();
     let mask = SigSet::thread_get_mask().unwrap();
     let source = Source::new(path.clone(), true).unwrap();
-    Driver::Polling.runtime().unwrap().block_on(async {
+    yambaru::runtime().unwrap().block_on(async {
         let mut active = source.load().await.unwrap();
         let signal = PollFd::new(source.signal).unwrap();
         let mut inherited = AppearanceRules::default();

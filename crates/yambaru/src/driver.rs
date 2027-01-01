@@ -3,42 +3,13 @@ use std::io;
 use std::pin::pin;
 use std::time::Instant;
 
-use compio::driver::{DriverType, ProactorBuilder};
 use compio::runtime::Runtime;
 use compio::time::sleep_until;
 use futures_lite::future::{or, poll_once, yield_now};
 
-/// Select the local completion driver. Only automatic selection permits
-/// fallback.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
-pub enum Driver {
-    #[default]
-    Auto,
-
-    #[value(name = "io-uring")]
-    IoUring,
-
-    Polling,
-}
-
-impl Driver {
-    /// Build on the thread that will own the session.
-    pub fn runtime(self) -> io::Result<Runtime> {
-        let mut proactor = ProactorBuilder::new();
-        match self {
-            Self::Auto => (),
-            Self::IoUring => {
-                proactor.driver_type(DriverType::IoUring);
-            }
-            Self::Polling => {
-                proactor.driver_type(DriverType::Poll);
-            }
-        }
-        Runtime::builder()
-            .with_proactor(proactor)
-            .event_interval(16)
-            .build()
-    }
+/// Build the io-uring runtime on the thread that will own the session.
+pub fn runtime() -> io::Result<Runtime> {
+    Runtime::builder().event_interval(16).build()
 }
 
 /// Wait for queued input, descriptor readiness or the next session deadline.
@@ -83,31 +54,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn polling() {
-        let runtime = Driver::Polling.runtime().unwrap();
-        assert!(runtime.driver_type().is_polling());
-        exercise(runtime);
-    }
-
-    #[test]
     fn io_uring() {
-        let runtime = match Driver::IoUring.runtime() {
-            Err(e)
-                if matches!(
-                    e.raw_os_error(),
-                    Some(libc::EPERM | libc::EACCES | libc::ENOSYS)
-                ) =>
-            {
-                eprintln!("io_uring unavailable: {e}");
-                return;
-            }
-            result => result.unwrap(),
-        };
+        let runtime = runtime().unwrap();
         assert!(runtime.driver_type().is_iouring());
-        exercise(runtime);
-    }
-
-    fn exercise(runtime: Runtime) {
         runtime.block_on(async {
             timeout(Duration::from_secs(2), async {
                 earlier_deadline().await;

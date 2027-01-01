@@ -26,7 +26,6 @@ pub async fn run(
 /// private displays require the production entry point.
 #[cfg(feature = "test-input")]
 pub fn run_test(
-    driver: crate::Driver,
     backend: Backend,
     socket: &str,
     inputs: async_channel::Receiver<TestInput>,
@@ -36,7 +35,7 @@ pub fn run_test(
     if matches!(backend, Backend::Private(output) if output.capture_enabled()) {
         return Err(io::ErrorKind::InvalidInput.into());
     }
-    driver.runtime()?.block_on(serve(
+    crate::runtime()?.block_on(serve(
         backend,
         socket,
         ready,
@@ -122,7 +121,6 @@ fn fixture_rejects_signal_capture_before_binding_sockets() {
     let output = yambaru_wayland::VirtualDisplay::new(640, 480, 60_000).unwrap();
     let (_, inputs) = async_channel::bounded(1);
     let result = run_test(
-        crate::Driver::Polling,
         Backend::Private(output.allow_capture()),
         "private",
         inputs,

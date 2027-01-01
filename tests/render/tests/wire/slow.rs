@@ -2,7 +2,6 @@ use std::path::{Path, PathBuf};
 
 use compio::runtime::Runtime;
 use compio::time::timeout;
-use yambaru::Driver;
 use yambaru_ipc::{Change, Client, Command, Outcome, Request, Snapshot, Source};
 
 use super::client::TIMEOUT;
@@ -31,7 +30,7 @@ pub(super) struct Report {
 
 pub(super) fn subscribe(display: &Path) -> Subscriber {
     let socket = display.with_file_name("yambaru.sock");
-    let runtime = Driver::Polling.runtime().unwrap();
+    let runtime = yambaru::runtime().unwrap();
     let mut report = Report::default();
     let (client, initial) = run(&runtime, async {
         let mut client = Client::send(&socket, Request::new(1, Command::Subscribe))

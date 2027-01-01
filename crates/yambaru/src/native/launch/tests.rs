@@ -48,7 +48,7 @@ fn expect_eof(mut socket: UnixStream, expected: &[u8]) {
 
 #[test]
 fn direct_launch_rejection_closes_peer_at_desktop_capacity() {
-    yambaru::Driver::Polling.runtime().unwrap().block_on(async {
+    yambaru::runtime().unwrap().block_on(async {
         // Fill admission without yielding to any exec worker.
         let launcher = Launcher::new("desk-1", None);
         let empty: Arc<[String]> = [].into();
@@ -76,7 +76,7 @@ fn cancelling_terminal_launch_wakes_idle_dispatch_and_disconnects_peer() {
         }
     }
 
-    yambaru::Driver::Polling.runtime().unwrap().block_on(async {
+    yambaru::runtime().unwrap().block_on(async {
         let launcher = Launcher::new("desk-1", None);
         let (guard, peer) = UnixStream::pair().unwrap();
         let held = peer.try_clone().unwrap();
@@ -169,7 +169,7 @@ fn compositor(dir: &Path) {
     );
     let mask = SigSet::thread_get_mask().unwrap();
     assert!(SIGNALS.into_iter().all(|signal| mask.contains(signal)));
-    yambaru::Driver::Polling.runtime().unwrap().block_on(async {
+    yambaru::runtime().unwrap().block_on(async {
         // Reserve only fixture listeners. Never start a server, connect to
         // any X display or inspect the contents of an authority file.
         let base = tempfile::Builder::new()

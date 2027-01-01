@@ -28,7 +28,7 @@ fn merged_profiles_follow_store_links_and_reload_changed_bytes_atomically() {
     fs::write(&path, &root).unwrap();
     let mask = SigSet::thread_get_mask().unwrap();
     let source = Source::new(path.clone(), true).unwrap();
-    Driver::Polling.runtime().unwrap().block_on(async {
+    yambaru::runtime().unwrap().block_on(async {
         let mut active = source.load().await.unwrap();
         let panel = &active.graphics.outputs["Panel"];
         assert_eq!(panel.mode, SignalPolicy::Hdr);

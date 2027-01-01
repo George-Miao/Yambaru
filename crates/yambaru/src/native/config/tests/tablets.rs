@@ -73,7 +73,7 @@ fn conflicting_include_preserves_live_profile_until_valid_reload() {
     .unwrap();
     let mask = SigSet::thread_get_mask().unwrap();
     let source = Source::new(path.clone(), true).unwrap();
-    Driver::Polling.runtime().unwrap().block_on(async {
+    yambaru::runtime().unwrap().block_on(async {
         let mut active = source.load().await.unwrap();
         let signal = PollFd::new(source.signal).unwrap();
         let update = "touchpad.tap=true\ntablets.Pen.target='focused-window'";

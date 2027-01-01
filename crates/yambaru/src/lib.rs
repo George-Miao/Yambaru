@@ -4,7 +4,7 @@ mod driver;
 mod export;
 mod session;
 
-pub use driver::{Driver, next};
+pub use driver::{next, runtime};
 pub use export::Exports;
 pub use session::run;
 #[cfg(feature = "test-input")]

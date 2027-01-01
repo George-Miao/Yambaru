@@ -21,7 +21,7 @@ members = [
 ash = { version = "0.38", default-features = false, features = ["linked", "std"] }
 async-channel = "2"
 clap = { version = "4", default-features = false, features = ["derive"] }
-compio = { version = "0.19.2", features = ["polling"] }
+compio = { version = "0.19.2", default-features = false, features = ["io-uring"] }
 drm = "0.15"
 drm-ffi = "0.9.1"
 futures-channel = "0.3"

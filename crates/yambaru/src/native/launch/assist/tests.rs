@@ -55,7 +55,7 @@ fn private_assistance() {
     if role == HELPER {
         probe();
     } else if role == HOST {
-        yambaru::Driver::Polling.runtime().unwrap().block_on(async {
+        yambaru::runtime().unwrap().block_on(async {
             timeout(LIMIT, exercise())
                 .await
                 .expect("assistance supervisor stalled");

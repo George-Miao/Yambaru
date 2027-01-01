@@ -3,7 +3,6 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::time::Duration;
 
-use compio::driver::{DriverType, ProactorBuilder};
 use compio::io::{AsyncReadExt, AsyncWriteExt};
 use compio::net::UnixStream;
 use compio::runtime::Runtime;
@@ -38,10 +37,7 @@ async fn malformed(path: &Path, body: Vec<u8>) {
 
 #[test]
 fn fragmented_and_invalid_frames_do_not_stall_other_connections_or_mutate_state() {
-    let mut proactor = ProactorBuilder::new();
-    proactor.driver_type(DriverType::Poll);
-    let runtime = Runtime::builder().with_proactor(proactor).build().unwrap();
-    runtime.block_on(async {
+    Runtime::new().unwrap().block_on(async {
         let dir = tempfile::Builder::new()
             .permissions(Permissions::from_mode(0o700))
             .tempdir()

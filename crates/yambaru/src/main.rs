@@ -14,7 +14,7 @@ use clap::{ArgGroup, Parser};
 use compio::runtime::fd::PollFd;
 use nix::sys::signal::{SIGINT, SIGTERM, SIGUSR1, SigSet};
 use nix::sys::signalfd::{SfdFlags, SignalFd};
-use yambaru::{Backend, Driver};
+use yambaru::Backend;
 use yambaru_wayland::VirtualDisplay;
 
 #[derive(Parser)]
@@ -25,7 +25,7 @@ struct Args {
     #[arg(
         long,
         value_name = "PATH",
-        conflicts_with_all = ["kms_stdin", "desktop", "drm_driver", "config", "export_sdr", "socket", "driver"]
+        conflicts_with_all = ["kms_stdin", "desktop", "drm_driver", "config", "export_sdr", "socket"]
     )]
     #[cfg_attr(feature = "test-input", arg(conflicts_with = "input_method_fd"))]
     check_config: Option<PathBuf>,
@@ -114,10 +114,6 @@ struct Args {
     /// Wayland socket name in XDG_RUNTIME_DIR.
     #[arg(long, default_value = "yambaru-0", conflicts_with = "probe")]
     socket: String,
-
-    /// Select the session completion driver.
-    #[arg(long, value_enum, default_value = "auto", conflicts_with = "probe")]
-    driver: Driver,
 }
 
 // wl_output reports integer millihertz. Parse the decimal as written so
@@ -209,13 +205,9 @@ fn start(args: Args) -> io::Result<()> {
         .config
         .map(|path| native::Source::new(path, args.desktop))
         .transpose()?;
-    let runtime = args.driver.runtime()?;
-    let driver = if runtime.driver_type().is_iouring() {
-        "io-uring"
-    } else {
-        "polling"
-    };
-    let ready = || println!("WAYLAND_DISPLAY={} driver={driver}", args.socket);
+    let runtime = yambaru::runtime()
+        .map_err(|err| io::Error::new(err.kind(), format!("starting io-uring runtime: {err}")))?;
+    let ready = || println!("WAYLAND_DISPLAY={} driver=io-uring", args.socket);
     let shutdown = async { PollFd::new(fd)?.read_ready().await };
     if let Some(target) = target {
         return runtime.block_on(native::run(
@@ -419,7 +411,6 @@ mod tests {
             "--input-method-fd=3",
             "--profile-fd=3",
             "--socket=yambaru-0",
-            "--driver=auto",
         ] {
             for args in [[option, check[0], check[1]], [check[0], check[1], option]] {
                 assert!(

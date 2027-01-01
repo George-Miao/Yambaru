@@ -40,7 +40,7 @@ fn reload_candidates_preserve_the_effective_startup_flag_for_comparison() {
     )
     .unwrap();
     fs::write(&path, include).unwrap();
-    Driver::Polling.runtime().unwrap().block_on(async {
+    yambaru::runtime().unwrap().block_on(async {
         assert!(!ProfileSet::desktop().await.unwrap().ipc_reload);
         let login = check(&path).unwrap();
         assert!(login.ipc_reload);
@@ -73,7 +73,7 @@ fn invalid_included_opt_in_rejects_the_entire_hangup() {
     .unwrap();
     let mask = SigSet::thread_get_mask().unwrap();
     let source = Source::new(path.clone(), true).unwrap();
-    Driver::Polling.runtime().unwrap().block_on(async {
+    yambaru::runtime().unwrap().block_on(async {
         let mut active = source.load().await.unwrap();
         let signal = PollFd::new(source.signal).unwrap();
         fs::write(

@@ -7,7 +7,7 @@ use std::sync::mpsc;
 use std::time::Duration;
 use std::{env, fs, io, thread};
 
-use yambaru::{Driver, next};
+use yambaru::next;
 use yambaru_color::Calibration;
 use yambaru_color_tests::monitor;
 use yambaru_render::Target;
@@ -325,7 +325,7 @@ pub(super) fn run(scenario: Scenario, test: impl FnOnce(&Path, &Host)) {
     let (results, replies) = mpsc::sync_channel(1);
     thread::scope(|scope| {
         let server = scope.spawn(move || {
-            Driver::Polling.runtime().unwrap().block_on(async move {
+            yambaru::runtime().unwrap().block_on(async move {
                 let mut session = match scenario {
                     Scenario::Heads => Session::bind_vkms(SOCKET, Config::default(), || {}),
                     Scenario::Mirror(Backend::Pixman) => {

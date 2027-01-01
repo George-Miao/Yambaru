@@ -44,7 +44,7 @@ fn included_opt_in_can_be_overridden_but_invalid_reload_changes_nothing() {
     fs::write(&path, format!("{root}\ntouchpad.tap=false")).unwrap();
     let mask = SigSet::thread_get_mask().unwrap();
     let source = Source::new(path.clone(), true).unwrap();
-    Driver::Polling.runtime().unwrap().block_on(async {
+    yambaru::runtime().unwrap().block_on(async {
         let mut active = source.load().await.unwrap();
         assert!(active.screen_reader);
         let signal = PollFd::new(source.signal).unwrap();

@@ -83,7 +83,7 @@ Physical drag and fast-start tests belong to S02. The VM confirmed device recogn
 - [x] **S01.1** Run headless and nested XDG/SHM sessions with seats, popups, subsurfaces, callbacks and relative motion, including pointer lock.
 - [x] **S01.2** Add `yam version`, `snapshot`, `subscribe` and `test-action` over authenticated, bounded Unix socket IPC.
 - [x] **S01.3** Order snapshots and deltas by revision, resync gaps and settle all admitted requests on failure or shutdown.
-- [x] **S01.4** Direct Compio readiness passed on io_uring and polling, including quiet timers, heavy traffic, shutdown and descriptor cleanup. No calloop adapter was needed.
+- [x] **S01.4** Require io_uring for Compio sessions, `yam` and fixtures. Verified ring use, rejection on denied setup, timer progress under load, shutdown and descriptor cleanup.
 - [x] **Exit** The headless checks mapped, resized and closed two headless clients and two nested `foot` clients. With 24 IPC clients, input and timers progressed and each accepted action yielded one matching event. Separate shutdown tests confirmed that all admitted requests settled.
 
 <details>
@@ -97,7 +97,7 @@ Physical drag and fast-start tests belong to S02. The VM confirmed device recogn
 
 **S01.3 - Ordering.** Send a snapshot at revision R and subsequent deltas in order. Resync on gaps. Use one reducer for IPC and bindings. Exercise failed tasks, one-slot queues and shutdown.
 
-**S01.4 - Optional shim.** Test io_uring and polling with quiet timers, queued input, nested idles, earlier deadlines, removal, heavy IPC and shutdown. Confirm timely wakes, idle sleep and descriptor cleanup.
+**S01.4 - Completion driver.** Use only io_uring. Test quiet timers, queued input, nested idles, earlier deadlines, removal, heavy IPC and shutdown. Confirm timely wakes, idle sleep and descriptor cleanup. If the kernel or sandbox denies ring creation, fail startup rather than switching backends.
 
 **Acceptance.** Two headless clients map, resize and close. Repeat with `foot` nested. Each accepted `yam` action yields one revision and one matching subscription event. Seat input and timers progress under load. Every admitted request settles on shutdown.
 

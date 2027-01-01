@@ -101,7 +101,7 @@ fn merged_sharing_policy_rejects_a_reload_that_removes_the_last_stop() {
     fs::write(&layer, format!("{protected}\ntouchpad.tap=false\n{STOP}")).unwrap();
     let mask = SigSet::thread_get_mask().unwrap();
     let source = Source::new(path.clone(), true).unwrap();
-    Driver::Polling.runtime().unwrap().block_on(async {
+    yambaru::runtime().unwrap().block_on(async {
         let mut active = source.load().await.unwrap();
         let signal = PollFd::new(source.signal).unwrap();
         fs::write(

@@ -110,7 +110,7 @@ fn shell_changes_validate_on_hangup_but_only_launch_at_next_login() {
     .unwrap();
     let mask = SigSet::thread_get_mask().unwrap();
     let source = Source::new(path.clone(), true).unwrap();
-    Driver::Polling.runtime().unwrap().block_on(async {
+    yambaru::runtime().unwrap().block_on(async {
         let mut active = source.load().await.unwrap();
         assert_eq!(&*active.shell[0], ["waybar"]);
         let signal = PollFd::new(source.signal).unwrap();

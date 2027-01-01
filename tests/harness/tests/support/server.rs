@@ -3,7 +3,7 @@ use std::path::Path;
 use std::sync::mpsc;
 use std::{io, thread};
 
-use yambaru::{Driver, TestInput, next};
+use yambaru::{TestInput, next};
 use yambaru_core::{OutputId, WorkspaceId};
 use yambaru_harness::ClientEvent as Event;
 use yambaru_wayland::Session;
@@ -168,7 +168,7 @@ pub(super) fn run_with(runtime: &Path, bind: Bind, exercise: impl FnOnce(&Server
     let (tx, rx) = async_channel::bounded(1);
     let (bound, ready) = mpsc::channel();
     thread::scope(|scope| {
-        let worker = scope.spawn(|| Driver::Polling.runtime()?.block_on(serve(rx, bound, bind)));
+        let worker = scope.spawn(|| yambaru::runtime()?.block_on(serve(rx, bound, bind)));
         let server = Server(tx);
         // A client may connect before issuing any command to the display
         // thread.

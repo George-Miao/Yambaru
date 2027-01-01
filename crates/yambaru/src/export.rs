@@ -463,7 +463,7 @@ mod tests {
         let mut blocked = SigSet::empty();
         blocked.add(SIGUSR1);
         blocked.thread_block().unwrap();
-        crate::Driver::Polling.runtime().unwrap().block_on(async {
+        crate::runtime().unwrap().block_on(async {
             nix::sys::signal::raise(SIGUSR1).unwrap();
             let trigger = Trigger::after_presentation(Some(Permission {
                 lock: 0,
@@ -485,7 +485,7 @@ mod tests {
         let mut blocked = SigSet::empty();
         blocked.add(SIGUSR1);
         blocked.thread_block().unwrap();
-        crate::Driver::Polling.runtime().unwrap().block_on(async {
+        crate::runtime().unwrap().block_on(async {
             let initial = Permission {
                 lock: 0,
                 privacy: 0,

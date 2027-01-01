@@ -120,7 +120,7 @@ fn portal_lifecycle() {
     if role == BROKER || role == FRONTEND || role == SHORTCUTS {
         probe(role == FRONTEND, role == SHORTCUTS);
     } else if role == SESSION {
-        yambaru::Driver::Polling.runtime().unwrap().block_on(async {
+        yambaru::runtime().unwrap().block_on(async {
             timeout(LIMIT, exercise()).await.expect("portal stalled");
         });
     } else {

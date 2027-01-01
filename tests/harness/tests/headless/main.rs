@@ -1,9 +1,8 @@
 use std::env;
 use std::process::{Child, Command};
 
-use rustix::io::Errno;
 use support::{DISPLAY, IPC, Input, TIMEOUT, isolated, session};
-use yambaru::{Backend, Driver};
+use yambaru::Backend;
 
 mod clients;
 mod foot;
@@ -19,29 +18,12 @@ fn two_clients() {
         "two_clients",
         |_, exe| Command::new(exe),
         |runtime| {
-            let run = |driver| {
-                session(runtime, driver, Backend::Headless, |input| {
-                    let subscription = ipc::exercise(input);
-                    clients::run(runtime, input, &subscription);
-                    subscription
-                })
-                .finish();
-            };
-            run(Driver::Polling);
-            match Driver::IoUring.runtime() {
-                Ok(driver) => assert!(driver.driver_type().is_iouring()),
-                Err(error)
-                    if matches!(
-                        Errno::from_io_error(&error),
-                        Some(Errno::PERM | Errno::ACCESS | Errno::NOSYS)
-                    ) =>
-                {
-                    eprintln!("io_uring unavailable: {error}");
-                    return;
-                }
-                Err(error) => panic!("io_uring startup failed: {error}"),
-            }
-            run(Driver::IoUring);
+            session(runtime, Backend::Headless, |input| {
+                let subscription = ipc::exercise(input);
+                clients::run(runtime, input, &subscription);
+                subscription
+            })
+            .finish();
         },
     );
 }
@@ -51,7 +33,7 @@ fn two_clients() {
 fn nested_foot() {
     isolated("nested_foot", foot::weston, |runtime| {
         assert_eq!(env::var("WAYLAND_DISPLAY").unwrap(), "parent");
-        session(runtime, Driver::Auto, Backend::Nested, foot::run);
+        session(runtime, Backend::Nested, foot::run);
     });
 }
 

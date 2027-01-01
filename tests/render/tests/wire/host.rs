@@ -9,7 +9,7 @@ use std::{env, io, thread};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::process::{Pid, PidfdFlags, pidfd_open};
 use rustix::time::{ClockId, clock_gettime};
-use yambaru::{Driver, next};
+use yambaru::next;
 use yambaru_color::{Kind, Target as Display};
 use yambaru_ipc::{Handle, Server, Stats};
 use yambaru_render::effects::Program;
@@ -65,8 +65,7 @@ fn launch(test: &str, fixture: Fixture, run: impl FnOnce(&Path, &mut Host)) {
             let (results, replies) = mpsc::channel();
             let sequence = matches!(fixture, Fixture::Display(_)).then_some(1 << 32);
             let server = scope.spawn(move || {
-                Driver::Polling
-                    .runtime()
+                yambaru::runtime()
                     .unwrap()
                     .block_on(serve(commands, results, runtime, fixture))
             });

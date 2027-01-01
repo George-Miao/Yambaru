@@ -1389,7 +1389,6 @@ mod tests {
     use compio::runtime::fd::PollFd;
     use compio::time::timeout;
     use nix::sys::signal::raise;
-    use yambaru::Driver;
 
     use super::watch::reload;
     use super::*;
@@ -1618,7 +1617,7 @@ mod tests {
         let path = dir.path().join("background.toml");
         let mask = SigSet::thread_get_mask().unwrap();
         let source = Source::new(path.clone(), false).unwrap();
-        Driver::Polling.runtime().unwrap().block_on(async {
+        yambaru::runtime().unwrap().block_on(async {
             let initial = concat!(
                 "version = 1\n[scene.window]\nopacity = 160\n",
                 "[scene.window.background_fps]\n\"org.example.Game\" = 5",
@@ -1662,7 +1661,7 @@ mod tests {
         let hook = dir.path().join("window.wgsl");
         let mask = SigSet::thread_get_mask().unwrap();
         let source = Source::new(path.clone(), false).unwrap();
-        Driver::Polling.runtime().unwrap().block_on(async {
+        yambaru::runtime().unwrap().block_on(async {
             std::fs::write(&hook, HOOK).unwrap();
             let profile = format!(
                 "version = 1\n[scene.window]\nring = 5\nhook = '{}'",
@@ -1717,7 +1716,7 @@ mod tests {
         let path = dir.path().join("outputs.toml");
         let mask = SigSet::thread_get_mask().unwrap();
         let source = Source::new(path.clone(), true).unwrap();
-        Driver::Polling.runtime().unwrap().block_on(async {
+        yambaru::runtime().unwrap().block_on(async {
             std::fs::write(
                 &path,
                 "version=1\noutputs.DP-1.direct_scanout=true\noutputs.DP-2={}\ntouchpad.tap=false",
@@ -1819,7 +1818,7 @@ mod tests {
         let temp = dir.path().join("next");
         let mask = SigSet::thread_get_mask().unwrap();
         let source = Source::new(path.clone(), false).unwrap();
-        Driver::Polling.runtime().unwrap().block_on(async {
+        yambaru::runtime().unwrap().block_on(async {
             std::fs::write(&path, "version = 1\n[touchpad]\ndrag = false").unwrap();
             let mut active = source.load().await.unwrap();
             let original = active.pads.clone();

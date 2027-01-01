@@ -59,7 +59,7 @@ fn overview_corners_merge_per_display_and_reload_as_one_profile() {
     .unwrap();
     let mask = SigSet::thread_get_mask().unwrap();
     let source = Source::new(path.clone(), true).unwrap();
-    Driver::Polling.runtime().unwrap().block_on(async {
+    yambaru::runtime().unwrap().block_on(async {
         let off = OverviewCorners::default();
         assert_eq!(ProfileSet::desktop().await.unwrap().overview_corners, off);
         let mut active = source.load().await.unwrap();

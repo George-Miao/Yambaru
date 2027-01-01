@@ -57,7 +57,7 @@ fn published_inventory() {
         assert!(dir.path().join("complete").exists());
         return;
     }
-    yambaru::Driver::Polling.runtime().unwrap().block_on(async {
+    yambaru::runtime().unwrap().block_on(async {
         let server = Server::bind().unwrap();
         let handle = server.handle();
         let mut session = Session::bind_workspaces("desk", || {}).unwrap();

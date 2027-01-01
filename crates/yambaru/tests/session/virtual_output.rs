@@ -211,12 +211,10 @@ fn only_the_armed_virtual_display_publishes_a_screenshot() {
             .args(["--virtual-output", "640x480@59.94", "--virtual-capture"])
             .stderr(Stdio::piped()),
         "private",
-        "polling",
     );
     let unarmed = Session::start(
         command(denied.path()).args(["--virtual-output", "320x240@10"]),
         "private",
-        "polling",
     );
     let _visible = window(allowed.path(), (640, 480, 59_940), COLOR);
     let mut other = window(denied.path(), (320, 240, 10_000), [255, 0, 0]);

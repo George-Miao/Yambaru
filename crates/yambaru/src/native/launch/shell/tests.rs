@@ -43,7 +43,7 @@ fn shell_shutdown() {
         std::thread::sleep(LIMIT * 2);
         return;
     }
-    yambaru::Driver::Polling.runtime().unwrap().block_on(async {
+    yambaru::runtime().unwrap().block_on(async {
         let mut leaked = Vec::new();
         for phase in [Phase::Starting, Phase::Ready, Phase::Rejected] {
             let dir = tempfile::tempdir().unwrap();
@@ -134,7 +134,7 @@ fn private_shell() {
     match role.as_str() {
         FIRST | SECOND | MANAGER | ORDINARY => return probe(&role),
         "compositor" => {
-            yambaru::Driver::Polling.runtime().unwrap().block_on(async {
+            yambaru::runtime().unwrap().block_on(async {
                 timeout(LIMIT, exercise())
                     .await
                     .expect("shell startup stalled");

@@ -28,7 +28,7 @@ fn screen_reader_requires_packaged_support() {
 
 #[test]
 fn private_packets_deduplicate_and_preserve_boundaries() {
-    yambaru::Driver::Polling.runtime().unwrap().block_on(async {
+    yambaru::runtime().unwrap().block_on(async {
         let mut channel = Channel::new();
         let peer = channel.open().unwrap();
         for value in [FIRST, FIRST, SECOND, SECOND, FIRST] {
@@ -45,7 +45,7 @@ fn private_packets_deduplicate_and_preserve_boundaries() {
 
 #[test]
 fn hidden_disconnects_even_with_an_outstanding_socket_reference() {
-    yambaru::Driver::Polling.runtime().unwrap().block_on(async {
+    yambaru::runtime().unwrap().block_on(async {
         let mut reader = Reader {
             program: Path::new("/synthetic/unused"),
             channel: Channel::new(),
@@ -109,7 +109,7 @@ fn reader_lifecycle() {
         }
         raise(SIGSTOP).unwrap();
     } else {
-        yambaru::Driver::Polling.runtime().unwrap().block_on(async {
+        yambaru::runtime().unwrap().block_on(async {
             timeout(LIMIT, exercise()).await.expect("reader stalled");
         });
     }
