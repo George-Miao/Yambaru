@@ -85,6 +85,14 @@ class ScanoutTest(TestCase):
         self.assertEqual(result["changed_fps"], 10)
         self.assertNotIn("0x00000061", json.dumps(result))
 
+    def test_witness_does_not_turn_queued_repeats_into_a_settled_image(self):
+        # Confirmation arrives with four old repeats still waiting. A slow
+        # final redraw follows the first drained boundary.
+        result = replay("bbbbbccccc", buffered=(6, 7, 8, 9), finish=1)
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(result["intervals_ms"], [250])
+        self.assertEqual(result["changed_frames"], 2)
+
     def test_one_visible_update_is_not_an_interval(self):
         result = replay("abbbbb")
         self.assertEqual(result["status"], "ok")

@@ -101,7 +101,7 @@ def summarize(samples):
     result = dict(action=action, refresh_mhz=refresh, runs=len(samples), ok=len(good),
                   statuses=dict(Counter(s["status"] for s in samples)),
                   interval_count=len(intervals), **cadence(intervals))
-    for key in ("changed_frames", "unchanged_refreshes", "duration_ms", "first_change_ms", "cpu_ms", "completions"):
+    for key in ("changed_frames", "unchanged_refreshes", "duration_ms", "first_change_ms", "cpu_ms"):
         values = [s[key] for s in good if s.get(key) is not None]
         result["median_" + key] = median(values) if values else None
     return result
@@ -162,8 +162,13 @@ class Scanout:
             if self.pending is not None:
                 if not self.pending.done():
                     continue
+                if select([data], [], [], 0)[0]:
+                    # Keep these observations, but they could all have been
+                    # queued before the trigger confirmed its result.
+                    continue
                 self.pending.result()
                 self.pending = None
+                continue
             after_trigger += 1
             if (motion.changes and min(motion.repeats, after_trigger) >= quiet
                     and not select([data], [], [], 0)[0]):
