@@ -4,7 +4,7 @@ Use the [delivery map](#delivery-map) to find a stage. Each checklist has expand
 
 See [AGENTS.md](../AGENTS.md) for ownership and review, and the README for the [target demo](../README.md#target-demo), [runtime contracts](../README.md#architecture) and [test fixtures](../README.md#test-pipeline).
 
-**Active: Framework trial recovery (S02.1, S07.2).** Guest recovery passed. Only with fresh operator approval, run a short [timed trial](../README.md#manual-desktop-trial-linux) and verify keyboard input and display recovery on the original Framework login. Defer the S10.1 comparison with two Tern windows and one Zen window at 170% scale. Gate A needs physical pad and HDR evidence. Gate B needs the native demo. Gate C needs the [pointer confinement check](#s10) and deferred performance qualification. Gate D still needs physical device combinations.
+**Active: fullscreen motion and comparison profiling (S06.4, S10.1).** Reproduce the reported shrink before fullscreen. Compare niri and Hyprland motion and rendering with Yambaru, then measure a common application workload before optimizing. Keep the [timed Framework recovery check](#s07) pending fresh approval. Gate A needs physical pad and HDR evidence. Gate B needs the native demo. Gate C needs the [pointer confinement check](#s10) and performance qualification. Gate D still needs physical device combinations.
 
 ## Delivery map
 
@@ -282,6 +282,7 @@ Super+Shift+Space switches the focused window between floating and tiled. Its pl
 - [x] **S06.2** Expose workspace, tag, control and attention state without overlaying windows. Focus or reveal a neighbor, respect popup and modal grabs, and move, share, resize or pan with drag guides, edge scrolling and cancellation.
 - [x] **S06.3** Remember XKB layouts globally or per window. Set repeat and shortcut cooldowns, respect shortcut inhibition and pair releases across reload and unplug. Apply typing suppression, natural scroll and handedness. Handle lid and tablet switches. Keep input method popups with the active editor.
 - [x] **S06.4** Use the displayed window shape for painting and pointer input. Draw rounded corners, focus rings, shadows and opacity. Set transition timings or use reduced motion. Keep the last working effect when a replacement fails.
+- [ ] **S06.4** Eliminate the reported shrink before fullscreen, including actual desktop shortcuts with asynchronous resize. Compare the motion curve and visible edges with niri.
 - [x] **Exit** The integrated navigation checks passed mixed-scale transfers, cancelled gestures, modal grabs, IME focus, held keys across reload and unplug. In `yambaru-navigation-vm`, the completed four-finger swipe switched workspaces once. The cancelled swipe and three-finger file drag did not switch. This software result does not replace the [physical pad checks](#s02) or [Gate A](#s04).
 
 <details>
@@ -303,7 +304,7 @@ Super+Shift+Space switches the focused window between floating and tiled. Its pl
 
 **S06.4** After unplug during a resize, the surviving display needs no extra animation frames. The headless check verifies that advancing animation time leaves only the withdrawn display's five-second Wayland cleanup timer, with its original deadline.
 
-**S06.4** Fullscreen now expands from the displayed window edges, including when a differently shaped buffer arrives early or late. Headless clients check vertical coverage, reversal, closing mid-resize, neighboring tiles and a half-pixel inset at 150% scale. The Vulkan check follows the moving edge and confirms that a rejected frame does not move the hit boundary.
+**S06.4** The original edge checks covered height, reversal, neighboring tiles and a half-pixel inset at 150%, but a solid window hid distortion inside it. On the [reference revision](references/Compositor-Motion.md), the first confirmed Vulkan frame after Super+F compressed an 80 px stripe to 40 px while the outer edges stayed 320 px apart. A client request did the same. Delaying the 640 px buffer until 33 ms put a 51 px stripe in a 405 px window. With no resize interpolation the stripe stayed 80 px.
 
 **S06.4** Workspace shortcuts and swipes move both pages along the same edge. Reversals and interrupted swipes start from the last displayed positions, including a partially resized window. Headless clients check both axes, a 150% output, modal focus, a layout change on release and a third workspace requested before a flip. Vulkan readback checks the moving contents on both sides, pointer ownership and omission of the departing page from capture.
 
@@ -608,6 +609,8 @@ Changing which applications are protected cancels both pending prompts and activ
 **Gate C: performance and gaming** | Profiling starts in S03. Final qualification needs S08 and S09. | Display, Graphics
 
 - [ ] **S10.1** From S03, trace median and p99 input latency, CPU preparation, Vulkan recording and submission, GPU time and missed deadlines per output. Bound background frame rates. Repeat the scrolling, SDR capture and slow-subscriber workload on mixed-refresh HDR and SDR hardware. Trial a render thread only if traces justify it.
+- [x] **S10.1** [Compare animation and presentation paths](references/Compositor-Motion.md) with niri 26.04 and Hyprland 0.57.2. Check time to first movement separately from sustained cadence. Full-frame history, resolve and readback costs still need same-device measurements.
+- [ ] **S10.1** Automate the same terminal and browser workload in Yambaru, niri and Hyprland. Measure distinct visual changes through focus, reordering, workspace travel and fullscreen, separately from the physical 120 Hz comparison.
 - [x] **S10.2** Qualify direct scanout against composition. Add opt-in VRR, temperature controls and escapable pointer confinement.
 - [ ] **Exit** Attach timing distributions and the thread decision. Verify independent refresh, equivalent output, immediate fallback and safe retirement on physical displays.
 
