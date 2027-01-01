@@ -9,6 +9,7 @@ use yambaru_color::{Calibration, Temperature};
 use yambaru_core::geometry::Magnification;
 
 use crate::device::{BYTES, Gpu, SYNC, WORKING};
+use crate::dmabuf::Write;
 use crate::effects::{Panel, Program, WindowProgram};
 use crate::image::{Backing, Image};
 use crate::lease::Commit;
@@ -16,7 +17,7 @@ use crate::passes::{Audience, Layer, Scene};
 use crate::pipeline::Installed;
 use crate::readback::Readback;
 use crate::scene::Destination;
-use crate::{Draw, DrmNode, Error, Format, Layout, Plan, Target, Texture, WindowScene};
+use crate::{Draw, DrmNode, Error, Format, Layout, Plan, Scanout, Target, Texture, WindowScene};
 
 const MAX_FRAMES: usize = 32;
 
@@ -31,14 +32,15 @@ pub struct Renderer {
     revision: u64,
 }
 
-/// A retained offscreen image and completion fence. Dropping this handle early
-/// never releases in-flight input textures; [`Renderer::retire`] owns that job.
+/// A retained image and completion fence. Dropping this handle early never
+/// releases in-flight inputs or outputs; [`Renderer::retire`] owns that job.
 #[must_use]
 pub struct Frame {
     pub target: Target,
     pub deadline: Instant,
     pub timings: Timings,
     slot: Rc<Slot>,
+    scanout: Option<Write>,
     sync_file: Option<OwnedFd>,
     repaint: [i32; 4],
 }
@@ -89,6 +91,7 @@ impl Texture {
 // output for much longer than the final GPU read of any client buffer.
 struct Flight {
     slot: Rc<Slot>,
+    scanout: Option<Write>,
     sources: Vec<Texture>,
     effect: Option<Rc<Installed>>,
     hook: Option<Rc<Installed>>,
@@ -97,23 +100,40 @@ struct Flight {
     reusable: bool,
 }
 
+// Only the attachments owned by a slot participate in reuse. A direct
+// resolve can switch output buffers or encoding without reallocating.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Pass {
+    Linear,
+    Resolve,
+    Copy,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Storage {
+    size: [u32; 2],
+    pass: Pass,
+    packed: Option<Format>,
+    readback: bool,
+    blur: bool,
+    audience: Audience,
+}
+
 pub(crate) struct Packed {
-    pub format: Format,
+    pub image: Image,
     pub readback: Readback<[u8; 4]>,
 }
 
 pub(crate) struct Slot {
-    // The first attachment is working light for composition, XR24 for a
-    // standalone copy. Only a color resolve needs a second attachment.
-    pub target: Image,
-    pub resolve: Option<Image>,
+    pub gpu: Rc<Gpu>,
+    storage: Storage,
+    working: Option<Image>,
     pub readback: Option<Readback<[f16; 4]>>,
     pub packed: Option<Packed>,
     pub blur: Option<[Image; 2]>,
     pub scratch: Option<Image>,
     pub backdrop: Option<Image>,
     identity: Option<Identity>,
-    audience: Audience,
     pub pool: vk::CommandPool,
     pub cmd: vk::CommandBuffer,
     pub queries: vk::QueryPool,
@@ -127,14 +147,18 @@ impl Renderer {
     /// requested and excluding CPU drivers in that case. `None` uses the first
     /// compatible device exposed by the loader, including software devices.
     pub fn new(node: Option<DrmNode>) -> Result<Self, Error> {
-        Ok(Self {
-            gpu: Rc::new(Gpu::new(node)?),
+        Ok(Self::from_gpu(Gpu::new(node, false)?))
+    }
+
+    pub(crate) fn from_gpu(gpu: Gpu) -> Self {
+        Self {
+            gpu: Rc::new(gpu),
             copies: Default::default(),
             flights: Vec::new(),
             effect: None,
             hook: None,
             revision: 0,
-        })
+        }
     }
 
     pub fn device_name(&self) -> &str {
@@ -197,6 +221,31 @@ impl Renderer {
         texture: &Texture,
         magnification: Magnification,
     ) -> Result<Frame, Error> {
+        self.copy_xrgb_into(target, deadline, texture, magnification, None)
+    }
+
+    /// As [`Self::copy_xrgb`], writing directly to an available XR24
+    /// attachment with [`Scanout::supports_xrgb_copy`]. No packed host copy
+    /// or working image is created.
+    pub fn copy_xrgb_scanout(
+        &mut self,
+        target: Target,
+        deadline: Instant,
+        texture: &Texture,
+        magnification: Magnification,
+        out: &Scanout,
+    ) -> Result<Frame, Error> {
+        self.copy_xrgb_into(target, deadline, texture, magnification, Some(out))
+    }
+
+    fn copy_xrgb_into(
+        &mut self,
+        target: Target,
+        deadline: Instant,
+        texture: &Texture,
+        magnification: Magnification,
+        out: Option<&Scanout>,
+    ) -> Result<Frame, Error> {
         if texture.0.format != Format::Xrgb8888 || !self.supports_xrgb_copy(texture.size()) {
             return Err(Error::UnsupportedFormat);
         }
@@ -208,14 +257,15 @@ impl Renderer {
             cursor: None,
             readback: false,
         };
-        self.submit_inner(Scene::windows(
+        let scene = Scene::windows(
             plan,
             Destination::CopyXrgb,
             WindowScene {
                 magnification,
                 ..Default::default()
             },
-        )?)
+        )?;
+        self.submit_to(scene, out)
     }
 
     /// Whether a 10-bit HDR10 resolve is available on this Vulkan device.
@@ -282,6 +332,21 @@ impl Renderer {
         )?)
     }
 
+    /// As [`Self::windows`], resolving directly into a display buffer instead
+    /// of a packed host readback. Captures are rejected. A requested linear
+    /// readback remains independent, as does the working image used for damage.
+    pub fn windows_scanout(
+        &mut self,
+        plan: Plan<'_>,
+        target: yambaru_color::Target,
+        seed: u32,
+        scene: WindowScene<'_>,
+        out: &Scanout,
+    ) -> Result<Frame, Error> {
+        let scene = Scene::windows(plan, Destination::Resolve { target, seed }, scene)?;
+        self.submit_to(scene, Some(out))
+    }
+
     /// Recompose a public workspace for an independent display. The caller
     /// omits shell and auxiliary roles. The explicit cursor is ignored, and
     /// private and closing inputs are redacted before sampling or effects.
@@ -317,12 +382,16 @@ impl Renderer {
     }
 
     fn submit_inner(&mut self, scene: Scene<'_>) -> Result<Frame, Error> {
+        self.submit_to(scene, None)
+    }
+
+    fn submit_to(&mut self, scene: Scene<'_>, out: Option<&Scanout>) -> Result<Frame, Error> {
         self.gpu.alive()?;
-        let result = self.enqueue(scene);
+        let result = self.enqueue(scene, out);
         self.gpu.track(result)
     }
 
-    fn enqueue(&mut self, mut scene: Scene<'_>) -> Result<Frame, Error> {
+    fn enqueue(&mut self, mut scene: Scene<'_>, out: Option<&Scanout>) -> Result<Frame, Error> {
         let start = Instant::now();
         let plan = scene.plan;
         self.gpu.check_size(plan.size)?;
@@ -338,6 +407,9 @@ impl Renderer {
             self.gpu.output.check(format, plan.size)?;
         }
         self.retire()?;
+        let scanout = out
+            .map(|buffer| buffer.reserve(&self.gpu, &scene))
+            .transpose()?;
         let color = scene.dest.color();
         let identity = color
             .filter(|_| scene.audience == Audience::Display)
@@ -360,8 +432,8 @@ impl Renderer {
                 .as_ref()
                 .zip(identity.as_ref())
                 .is_some_and(|(old, next)| old.linear == next.linear)
-                && slot.target.size == plan.size
-                && Rc::ptr_eq(&slot.target.gpu, &self.gpu)
+                && slot.storage.size == plan.size
+                && Rc::ptr_eq(&slot.gpu, &self.gpu)
         });
         scene.retain(compatible);
         // White point, view and profile changes invalidate the entire
@@ -375,15 +447,19 @@ impl Renderer {
             crate::window::edges(full)
         };
         // Prefer a compatible slot when outputs use different sizes or paths.
-        let matches = |f: &Flight| {
-            f.reusable
-                && f.slot.target.size == plan.size
-                && f.slot.resolve.is_some() == color.is_some()
-                && f.slot.readback.is_some() == plan.readback
-                && f.slot.packed.as_ref().map(|p| p.format) == format
-                && f.slot.blur.is_some() == scene.glass.is_some()
-                && f.slot.audience == scene.audience
+        let storage = Storage {
+            size: plan.size,
+            pass: match scene.dest {
+                Destination::Linear => Pass::Linear,
+                Destination::Resolve { .. } => Pass::Resolve,
+                Destination::CopyXrgb => Pass::Copy,
+            },
+            packed: format.filter(|_| scanout.is_none()),
+            readback: plan.readback,
+            blur: scene.glass.is_some(),
+            audience: scene.audience,
         };
+        let matches = |f: &Flight| f.reusable && f.slot.storage == storage;
         let mut idle = None;
         for (index, flight) in self.flights.iter().enumerate() {
             if !flight.pending && Rc::strong_count(&flight.slot) == 1 {
@@ -396,7 +472,7 @@ impl Renderer {
         let flight = if let Some(index) = idle {
             let f = &mut self.flights[index];
             if !matches(f) {
-                f.slot = Rc::new(Slot::new(&self.gpu, &scene)?);
+                f.slot = Rc::new(Slot::new(&self.gpu, storage)?);
                 f.reusable = true;
             }
             f
@@ -405,7 +481,8 @@ impl Renderer {
                 return Err(Error::Busy);
             }
             self.flights.push(Flight {
-                slot: Rc::new(Slot::new(&self.gpu, &scene)?),
+                slot: Rc::new(Slot::new(&self.gpu, storage)?),
+                scanout: None,
                 sources: Vec::new(),
                 effect: None,
                 hook: None,
@@ -422,6 +499,7 @@ impl Renderer {
             flight.hook.clone_from(&self.hook);
         }
         flight.previous = scene.damage.map(|d| d.previous.clone());
+        flight.scanout = scanout;
         let result = flight.submit(scene, start, identity, repaint);
         if !flight.pending {
             // Ordinary errors leave the queue unchanged. Device loss during
@@ -434,6 +512,7 @@ impl Renderer {
 
 impl Flight {
     fn release(&mut self) {
+        self.scanout = None;
         self.sources.clear();
         self.effect = None;
         self.hook = None;
@@ -456,7 +535,7 @@ impl Flight {
             slot.reserve(size, behind)?;
         }
         let mut wait = 0;
-        let gpu = &slot.target.gpu;
+        let gpu = &slot.gpu;
         for run in scene.runs(0..scene.len()) {
             let closing = run.window.is_some_and(crate::Window::closing);
             for layer in scene.layers(&run) {
@@ -494,7 +573,14 @@ impl Flight {
             .as_ref()
             .map_or(gpu.pipeline.panel, |effect| effect.handle);
         let hook = self.hook.as_ref().map_or(gpu.pipeline.window, |h| h.handle);
-        slot.record(&scene, panel, hook, behind, &self.sources)?;
+        slot.record(
+            &scene,
+            panel,
+            hook,
+            behind,
+            &self.sources,
+            self.scanout.as_ref(),
+        )?;
         let commands = [slot.cmd];
         // A FOREIGN_EXT release and the next acquire must be ordered even
         // on the same queue. Wait on the latest release among this frame's
@@ -552,12 +638,18 @@ impl Flight {
             match unsafe { export.get_semaphore_fd(&info) } {
                 // SAFETY: Vulkan transferred the new descriptor on success.
                 Ok(fd) if fd >= 0 => Some(unsafe { OwnedFd::from_raw_fd(fd) }),
+                // SYNC_FD permits -1 for a signaled semaphore. The fence
+                // can still trail that signal. The presentation queue always
+                // checks it before exposing a frame to the display.
                 Ok(_) => None,
-                Err(err @ vk::Result::ERROR_DEVICE_LOST) => return Err(err.into()),
-                Err(_) => {
+                Err(err) => {
                     // An unexported signal must never be signalled a second
-                    // time.
+                    // time. A failed handoff still pins the submitted image
+                    // until retirement, even though no frame is returned.
                     self.reusable = false;
+                    if self.scanout.is_some() || err == vk::Result::ERROR_DEVICE_LOST {
+                        return Err(err.into());
+                    }
                     None
                 }
             }
@@ -576,6 +668,7 @@ impl Flight {
                 submitted,
             },
             slot: Rc::clone(&self.slot),
+            scanout: self.scanout.clone(),
             sync_file,
             repaint,
         })
@@ -633,8 +726,12 @@ impl Drop for Renderer {
 }
 
 impl Slot {
+    pub fn working(&self) -> &Image {
+        self.working.as_ref().expect("composition pass")
+    }
+
     fn reserve(&mut self, size: [u32; 2], behind: bool) -> Result<(), Error> {
-        let gpu = &self.target.gpu;
+        let gpu = &self.gpu;
         for image in std::iter::once(&mut self.scratch).chain(behind.then_some(&mut self.backdrop))
         {
             if image
@@ -642,17 +739,17 @@ impl Slot {
                 .is_none_or(|i| i.size[0] < size[0] || i.size[1] < size[1])
             {
                 let capacity =
-                    std::array::from_fn(|k| size[k].next_multiple_of(64).min(self.target.size[k]));
+                    std::array::from_fn(|k| size[k].next_multiple_of(64).min(self.storage.size[k]));
                 *image = Some(Image::target(gpu, capacity, WORKING, true)?);
             }
         }
         Ok(())
     }
 
-    fn new(gpu: &Rc<Gpu>, scene: &Scene<'_>) -> Result<Self, Error> {
-        let plan = scene.plan;
-        let blur = if scene.glass.is_some() {
-            let size = plan.size.map(|n| n.div_ceil(2));
+    fn new(gpu: &Rc<Gpu>, storage: Storage) -> Result<Self, Error> {
+        let size = storage.size;
+        let blur = if storage.blur {
+            let size = size.map(|n| n.div_ceil(2));
             Some([
                 Image::target(gpu, size, WORKING, true)?,
                 Image::target(gpu, size, WORKING, true)?,
@@ -660,29 +757,34 @@ impl Slot {
         } else {
             None
         };
-        let target = match scene.dest {
-            Destination::CopyXrgb => Image::target(gpu, plan.size, BYTES, false)?,
-            Destination::Linear => Image::target(gpu, plan.size, WORKING, false)?,
-            Destination::Resolve { .. } => Image::target(gpu, plan.size, WORKING, true)?,
+        let working = match storage.pass {
+            Pass::Copy => None,
+            pass => Some(Image::target(gpu, size, WORKING, pass == Pass::Resolve)?),
         };
-        let readback = plan.readback.then(|| Readback::new(&target)).transpose()?;
-        let mut resolve = None;
-        let packed = if let Some(format) = scene.dest.format() {
-            if scene.dest.color().is_some() {
-                resolve = Some(Image::target(gpu, plan.size, format.vk(), false)?);
-            }
-            let readback = Readback::new(resolve.as_ref().unwrap_or(&target))?;
-            Some(Packed { format, readback })
+        let readback = if storage.readback {
+            Some(Readback::new(working.as_ref().expect("linear readback"))?)
+        } else {
+            None
+        };
+        let packed = if let Some(format) = storage.packed {
+            let format = if storage.pass == Pass::Copy {
+                BYTES
+            } else {
+                format.vk()
+            };
+            let image = Image::target(gpu, size, format, false)?;
+            let readback = Readback::new(&image)?;
+            Some(Packed { image, readback })
         } else {
             None
         };
         let mut slot = Self {
-            target,
-            resolve,
+            gpu: Rc::clone(gpu),
+            storage,
+            working,
             readback,
             packed,
             blur,
-            audience: scene.audience,
             identity: None,
             scratch: None,
             backdrop: None,
@@ -727,7 +829,7 @@ impl Slot {
     }
 
     fn ready(&self) -> Result<bool, Error> {
-        let gpu = &self.target.gpu;
+        let gpu = &self.gpu;
         gpu.alive()?;
         // SAFETY: The fence is pinned by this slot until completion.
         gpu.track(unsafe { gpu.raw.get_fence_status(self.fence) }.map_err(Error::from))
@@ -736,7 +838,7 @@ impl Slot {
 
 impl Drop for Slot {
     fn drop(&mut self) {
-        let raw = &self.target.gpu.raw;
+        let raw = &self.gpu.raw;
         // SAFETY: Only idle, failed or drained slots reach their last
         // reference.
         unsafe {
@@ -769,8 +871,15 @@ impl Frame {
         &self.slot.commits
     }
 
-    /// For readiness registration only. Always check the authoritative fence
-    /// after wakeup; a binary semaphore can signal slightly earlier.
+    /// The reserved display buffer, if this frame was composed directly
+    /// into one. This does not establish completion or presentation.
+    pub fn scanout(&self) -> Option<&Scanout> {
+        self.scanout.as_ref().map(|write| &write.output)
+    }
+
+    /// For readiness registration or a scanout acquire fence. Always check
+    /// the authoritative fence after wakeup; a binary semaphore can signal
+    /// slightly earlier. `None` provides no completion guarantee.
     pub fn sync_file(&self) -> Option<BorrowedFd<'_>> {
         self.sync_file.as_ref().map(AsFd::as_fd)
     }
@@ -780,14 +889,20 @@ impl Frame {
     }
 
     pub fn size(&self) -> [u32; 2] {
-        self.slot.target.size
+        self.slot.storage.size
     }
 
-    /// The pinned offscreen image, not a scanout framebuffer. Composition
-    /// uses RGBA16F. [`Renderer::copy_xrgb`] uses R8G8B8A8_UINT with channels
-    /// in B, G, R, X order so readback yields XRGB8888 bytes.
+    /// The pinned RGBA16F working image for composition, or the destination
+    /// image for a standalone byte copy. Copies use an R8G8B8A8_UINT view
+    /// with channels in B, G, R, X order. Not a KMS framebuffer handle.
     pub fn image(&self) -> vk::Image {
-        self.slot.target.handle
+        if let Some(working) = &self.slot.working {
+            working.handle
+        } else if let Some(packed) = &self.slot.packed {
+            packed.image.handle
+        } else {
+            self.scanout().expect("direct byte copy").image().handle
+        }
     }
 
     /// Row-major pixels once the GPU is done, if requested by the plan.
@@ -817,7 +932,12 @@ impl Frame {
     }
 
     fn bytes(&self, format: Format) -> Result<Option<&[u8]>, Error> {
-        let Some(packed) = self.slot.packed.as_ref().filter(|p| p.format == format) else {
+        let Some(packed) = self
+            .slot
+            .packed
+            .as_ref()
+            .filter(|_| self.slot.storage.packed == Some(format))
+        else {
             return Ok(None);
         };
         if !self.is_ready()? {
@@ -840,7 +960,7 @@ impl Frame {
     }
 
     fn copy(&self, format: Format, dst: &mut [u8], stride: u32) -> Result<bool, Error> {
-        if self.slot.packed.as_ref().map(|p| p.format) != Some(format) {
+        if self.slot.storage.packed != Some(format) {
             return Err(Error::InvalidLayout);
         }
         let layout = Layout {
@@ -874,7 +994,7 @@ impl Frame {
     /// second value excludes any linear readback and is absent when there
     /// was no packed transfer to host memory.
     pub fn gpu_times(&self) -> Result<Option<(Duration, Option<Duration>)>, Error> {
-        let gpu = &self.slot.target.gpu;
+        let gpu = &self.slot.gpu;
         if gpu.timestamp_bits == 0 || !self.is_ready()? {
             return Ok(None);
         }

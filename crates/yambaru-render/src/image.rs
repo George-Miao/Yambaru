@@ -150,6 +150,11 @@ impl Image {
         Ok(())
     }
 
+    pub fn area(&self) -> vk::Rect2D {
+        let [width, height] = self.size;
+        vk::Rect2D::default().extent(vk::Extent2D { width, height })
+    }
+
     pub fn barrier(&self) -> vk::ImageMemoryBarrier<'static> {
         vk::ImageMemoryBarrier::default()
             .image(self.handle)

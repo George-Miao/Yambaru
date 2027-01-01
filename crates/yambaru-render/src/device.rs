@@ -180,7 +180,7 @@ pub(crate) struct Gpu {
 }
 
 impl Gpu {
-    pub fn new(node: Option<DrmNode>) -> Result<Self, Error> {
+    pub fn new(node: Option<DrmNode>, allow_blocking_export: bool) -> Result<Self, Error> {
         let instance = Instance::new()?;
         let vk = &instance.0;
         // SAFETY: Physical device handles remain valid for this instance's
@@ -260,32 +260,33 @@ impl Gpu {
                 continue;
             };
             let mut names = Vec::new();
-            let import = if timeline.timeline_semaphore != 0
-                && dmabuf::EXTENSIONS.into_iter().all(supports)
-            {
-                dmabuf::probe(vk, physical)?
-            } else {
-                None
-            };
-            if import.is_some() {
-                names.extend(dmabuf::EXTENSIONS.map(CStr::as_ptr));
-            }
             let mut export = vk::ExternalSemaphoreProperties::default();
             let query = vk::PhysicalDeviceExternalSemaphoreInfo::default().handle_type(SYNC);
             // SAFETY: Core 1.1 query for the binary semaphore handle type.
             unsafe {
                 vk.get_physical_device_external_semaphore_properties(physical, &query, &mut export)
             };
-            // Lavapipe exports SYNC_FD by draining its device. Keep software
-            // drivers on nonblocking fence polling even if export is
-            // advertised.
-            let can_export = props.device_type != vk::PhysicalDeviceType::CPU
+            // Lavapipe drains its device to export a sync file. Only the
+            // isolated external-image test may opt into that blocking path.
+            let can_export = (props.device_type != vk::PhysicalDeviceType::CPU
+                || (cfg!(test) && allow_blocking_export))
                 && supports(khr::external_semaphore_fd::NAME)
+                && export.compatible_handle_types.contains(SYNC)
                 && export
                     .external_semaphore_features
                     .contains(vk::ExternalSemaphoreFeatureFlags::EXPORTABLE);
             if can_export {
                 names.push(khr::external_semaphore_fd::NAME.as_ptr());
+            }
+            let import = if timeline.timeline_semaphore != 0
+                && dmabuf::EXTENSIONS.into_iter().all(supports)
+            {
+                dmabuf::probe(vk, physical, can_export)?
+            } else {
+                None
+            };
+            if import.is_some() {
+                names.extend(dmabuf::EXTENSIONS.map(CStr::as_ptr));
             }
             let family = index as u32;
             let queues = [vk::DeviceQueueCreateInfo::default()

@@ -1,6 +1,7 @@
 use ash::vk::{self, AccessFlags as Access, ImageLayout as Layout, PipelineStageFlags as Stage};
 use yambaru_color::{Kind, Target};
 
+use crate::dmabuf::Write;
 use crate::frame::Slot;
 use crate::image::{Backing, Image, Source};
 use crate::passes::{Layer, Scene};
@@ -79,8 +80,9 @@ impl Slot {
         hook: vk::Pipeline,
         backdrop: bool,
         sources: &[Texture],
+        scanout: Option<&Write>,
     ) -> Result<(), Error> {
-        let gpu = &self.target.gpu;
+        let gpu = &self.gpu;
         let raw = &gpu.raw;
         let cmd = self.cmd;
         let start = vk::CommandBufferBeginInfo::default()
@@ -100,7 +102,7 @@ impl Slot {
         let pipeline = &gpu.pipeline;
         if matches!(scene.dest, Destination::CopyXrgb) {
             // The sole admitted texture is already in output code space.
-            let rect = self.begin(&self.target, vk::AttachmentLoadOp::DONT_CARE);
+            let rect = self.begin_output(scanout);
             self.bind(pipeline.copy);
             let [x, y] = scene.magnification.pan();
             self.push(72, [x, y, scene.magnification.shift()]);
@@ -113,13 +115,19 @@ impl Slot {
             texture.0.release(cmd);
         }
         if let Destination::Resolve { target, seed } = scene.dest {
-            self.pack(scene, target, seed);
+            self.pack(scene, target, seed, scanout);
+        }
+        if let Some(write) = scanout {
+            self.release_output(write);
         }
         if let Some(readback) = &self.readback {
-            readback.record(cmd, &self.target, self.resolve.is_some());
+            readback.record(
+                cmd,
+                self.working(),
+                matches!(scene.dest, Destination::Resolve { .. }),
+            );
         }
         if let Some(packed) = &self.packed {
-            let image = self.resolve.as_ref().unwrap_or(&self.target);
             // Keep packed readback last, separate from a requested linear copy.
             if gpu.timestamp_bits != 0 {
                 // SAFETY: Only packed slots have a middle query. The
@@ -138,7 +146,7 @@ impl Slot {
                     );
                 }
             }
-            packed.readback.record(cmd, image, false);
+            packed.readback.record(cmd, &packed.image, false);
         }
         // SAFETY: All queries were reset, and rendering and copies have ended.
         unsafe {
@@ -155,11 +163,10 @@ impl Slot {
         Ok(())
     }
 
-    fn pack(&self, scene: &Scene<'_>, target: Target, seed: u32) {
-        self.sample(&self.target);
-        let dst = self.resolve.as_ref().expect("resolve attachment");
-        let rect = self.begin(dst, vk::AttachmentLoadOp::DONT_CARE);
-        let pipeline = &self.target.gpu.pipeline;
+    fn pack(&self, scene: &Scene<'_>, target: Target, seed: u32, scanout: Option<&Write>) {
+        self.sample(self.working());
+        let rect = self.begin_output(scanout);
+        let pipeline = &self.gpu.pipeline;
         if let Some(calibration) = scene.calibration {
             self.bind(pipeline.calibrated);
             self.bind_image(1, &calibration.table.0.image);
@@ -189,7 +196,7 @@ impl Slot {
                 scene.magnification.shift(),
             ],
         );
-        self.draw(&self.target, rect);
+        self.draw(self.working(), rect);
         self.end();
     }
 
@@ -199,9 +206,10 @@ impl Slot {
             .color()
             .unwrap_or(yambaru_color::Target::SDR)
             .white();
-        let pipeline = &self.target.gpu.pipeline;
+        let pipeline = &self.gpu.pipeline;
+        let working = self.working();
         if let Some(damage) = scene.damage {
-            let full = self.begin(&self.target, vk::AttachmentLoadOp::DONT_CARE);
+            let full = self.begin(working, vk::AttachmentLoadOp::DONT_CARE);
             // A scroll can leave only a panel-sized strip unchanged. Copy
             // those pixels, not the history under the entire moving scene.
             let [_, _, width, height] = edges(full);
@@ -213,7 +221,7 @@ impl Slot {
                 [r, t, width, b],
             ];
             self.copy(
-                &damage.previous.slot.target,
+                damage.previous.slot.working(),
                 retained
                     .into_iter()
                     .filter_map(|rect| intersect(full, rect)),
@@ -223,7 +231,7 @@ impl Slot {
                 self.clear(scene.repaint, 0.);
             }
         } else {
-            let _ = self.begin(&self.target, vk::AttachmentLoadOp::CLEAR);
+            let _ = self.begin(working, vk::AttachmentLoadOp::CLEAR);
         }
         let paint = |span| {
             for run in scene.runs(span) {
@@ -249,12 +257,12 @@ impl Slot {
             first = glass.split;
             self.end();
 
-            self.filter(&self.target, a, pipeline.reduce);
+            self.filter(working, a, pipeline.reduce);
             self.filter(a, b, pipeline.horizontal);
             self.filter(b, a, pipeline.vertical);
             self.sample(a);
 
-            let _ = self.begin(&self.target, vk::AttachmentLoadOp::LOAD);
+            let _ = self.begin(working, vk::AttachmentLoadOp::LOAD);
             self.bind(panel);
             self.push(0, glass.constants.map(f32::to_bits));
             self.draw(a, glass.rect);
@@ -264,7 +272,7 @@ impl Slot {
     }
 
     fn copy(&self, src: &Image, rects: impl IntoIterator<Item = vk::Rect2D>, offset: vk::Offset2D) {
-        self.bind(self.target.gpu.pipeline.retain);
+        self.bind(self.gpu.pipeline.retain);
         self.push(
             0,
             [
@@ -290,7 +298,8 @@ impl Slot {
         backdrop: bool,
     ) {
         self.end();
-        self.sample(&self.target);
+        let working = self.working();
+        self.sample(working);
         let scratch = self.scratch.as_ref().expect("window attachment");
         let local = vk::Rect2D::default().extent(rect.extent);
         self.begin_area(scratch, vk::AttachmentLoadOp::CLEAR, local);
@@ -300,7 +309,7 @@ impl Slot {
         let behind = if backdrop {
             let image = self.backdrop.as_ref().expect("window backdrop");
             self.begin_area(image, vk::AttachmentLoadOp::DONT_CARE, local);
-            self.copy(&self.target, [local], rect.offset);
+            self.copy(working, [local], rect.offset);
             self.end();
             self.sample(image);
             image
@@ -308,7 +317,7 @@ impl Slot {
             // Keep the second descriptor valid without reading the target.
             scratch
         };
-        let _ = self.begin(&self.target, vk::AttachmentLoadOp::LOAD);
+        let _ = self.begin(working, vk::AttachmentLoadOp::LOAD);
         self.bind(hook);
         self.push(0, w.constants(rect.offset, white, backdrop));
         self.bind_image(1, behind);
@@ -345,15 +354,61 @@ impl Slot {
         }
     }
 
+    fn begin_output(&self, scanout: Option<&Write>) -> vk::Rect2D {
+        let load = vk::AttachmentLoadOp::DONT_CARE;
+        let Some(write) = scanout else {
+            return self.begin(
+                &self.packed.as_ref().expect("packed attachment").image,
+                load,
+            );
+        };
+        // KMS released this plane before admission. It is in foreign GENERAL
+        // layout, including on reuse after a previous complete overwrite.
+        let image = write.output.image();
+        let rect = image.area();
+        let barrier = image
+            .barrier()
+            .src_queue_family_index(vk::QUEUE_FAMILY_FOREIGN_EXT)
+            .dst_queue_family_index(self.gpu.family)
+            .old_layout(Layout::GENERAL)
+            .new_layout(Layout::COLOR_ATTACHMENT_OPTIMAL)
+            .dst_access_mask(Access::COLOR_ATTACHMENT_WRITE);
+        self.attach(write.view, load, rect, Stage::ALL_COMMANDS, barrier);
+        rect
+    }
+
+    fn release_output(&self, write: &Write) {
+        let barrier = write
+            .output
+            .image()
+            .barrier()
+            .src_queue_family_index(self.gpu.family)
+            .dst_queue_family_index(vk::QUEUE_FAMILY_FOREIGN_EXT)
+            .old_layout(Layout::COLOR_ATTACHMENT_OPTIMAL)
+            .new_layout(Layout::GENERAL)
+            .src_access_mask(Access::COLOR_ATTACHMENT_WRITE);
+        // SAFETY: All color stores precede this release. The queue signals
+        // the exported binary semaphore after the ownership transfer.
+        unsafe {
+            self.gpu.raw.cmd_pipeline_barrier(
+                self.cmd,
+                Stage::COLOR_ATTACHMENT_OUTPUT,
+                Stage::ALL_COMMANDS,
+                vk::DependencyFlags::empty(),
+                &[],
+                &[],
+                &[barrier],
+            );
+        }
+    }
+
     fn begin(&self, image: &Image, load: vk::AttachmentLoadOp) -> vk::Rect2D {
-        let [width, height] = image.size;
-        let rect = vk::Rect2D::default().extent(vk::Extent2D { width, height });
+        let rect = image.area();
         self.begin_area(image, load, rect);
         rect
     }
 
     fn begin_area(&self, image: &Image, load: vk::AttachmentLoadOp, rect: vk::Rect2D) {
-        let vk::Extent2D { width, height } = rect.extent;
         // Resume the backdrop after glass or a subtree. Include fragment
         // reads even when discarding the old scratch or reduction image.
         let old = if load == vk::AttachmentLoadOp::LOAD {
@@ -367,8 +422,26 @@ impl Slot {
             .new_layout(Layout::COLOR_ATTACHMENT_OPTIMAL)
             .src_access_mask(Access::SHADER_READ | Access::COLOR_ATTACHMENT_WRITE)
             .dst_access_mask(Access::COLOR_ATTACHMENT_READ | Access::COLOR_ATTACHMENT_WRITE);
+        self.attach(
+            image.view,
+            load,
+            rect,
+            Stage::FRAGMENT_SHADER | Stage::COLOR_ATTACHMENT_OUTPUT,
+            barrier,
+        );
+    }
+
+    fn attach(
+        &self,
+        view: vk::ImageView,
+        load: vk::AttachmentLoadOp,
+        rect: vk::Rect2D,
+        source: Stage,
+        barrier: vk::ImageMemoryBarrier<'_>,
+    ) {
+        let vk::Extent2D { width, height } = rect.extent;
         let attachment = [vk::RenderingAttachmentInfo::default()
-            .image_view(image.view)
+            .image_view(view)
             .image_layout(Layout::COLOR_ATTACHMENT_OPTIMAL)
             .load_op(load)
             .store_op(vk::AttachmentStoreOp::STORE)
@@ -383,13 +456,13 @@ impl Slot {
             .width(width as f32)
             .height(height as f32)
             .max_depth(1.0);
-        let raw = &image.gpu.raw;
-        // SAFETY: The slot owns all attachments. Each rendering area fits
-        // its single-sample image, outside any previous rendering scope.
+        let raw = &self.gpu.raw;
+        // SAFETY: The slot or reserved display buffer owns each attachment.
+        // The area fits the single-sample image; rendering has not begun.
         unsafe {
             raw.cmd_pipeline_barrier(
                 self.cmd,
-                Stage::FRAGMENT_SHADER | Stage::COLOR_ATTACHMENT_OUTPUT,
+                source,
                 Stage::COLOR_ATTACHMENT_OUTPUT,
                 vk::DependencyFlags::empty(),
                 &[],
@@ -403,22 +476,20 @@ impl Slot {
 
     fn end(&self) {
         // SAFETY: Matches the preceding begin on this command buffer.
-        unsafe { self.target.gpu.raw.cmd_end_rendering(self.cmd) };
+        unsafe { self.gpu.raw.cmd_end_rendering(self.cmd) };
     }
 
     fn bind(&self, pipeline: vk::Pipeline) {
         // SAFETY: The active color format matches this pass's pipeline.
         unsafe {
-            self.target.gpu.raw.cmd_bind_pipeline(
-                self.cmd,
-                vk::PipelineBindPoint::GRAPHICS,
-                pipeline,
-            );
+            self.gpu
+                .raw
+                .cmd_bind_pipeline(self.cmd, vk::PipelineBindPoint::GRAPHICS, pipeline);
         }
     }
 
     fn push<const N: usize>(&self, offset: u32, constants: [u32; N]) {
-        let gpu = &self.target.gpu;
+        let gpu = &self.gpu;
         // SAFETY: Each call passes the active fragment's WGSL members at
         // their aligned byte offset within the shared 128-byte push range.
         unsafe {
@@ -433,7 +504,7 @@ impl Slot {
     }
 
     fn bind_image(&self, set: u32, image: &Image) {
-        let gpu = &self.target.gpu;
+        let gpu = &self.gpu;
         // SAFETY: Both sets accept a sampled image in fragment-read layout.
         // The slot or flight pins it, distinct from the active attachment.
         unsafe {
@@ -454,7 +525,7 @@ impl Slot {
     }
 
     fn triangle(&self, rect: vk::Rect2D) {
-        let gpu = &self.target.gpu;
+        let gpu = &self.gpu;
         // SAFETY: The clipped triangle needs no vertex buffers.
         unsafe {
             gpu.raw.cmd_set_scissor(self.cmd, 0, &[rect]);
@@ -473,8 +544,7 @@ impl Slot {
         let area = vk::ClearRect::default().rect(rect).layer_count(1);
         // SAFETY: The region lies within the active single-layer attachment.
         unsafe {
-            self.target
-                .gpu
+            self.gpu
                 .raw
                 .cmd_clear_attachments(self.cmd, &[color], &[area])
         };
@@ -487,7 +557,7 @@ impl Slot {
         origin: vk::Offset2D,
     ) {
         let white = f32::from(white);
-        let gpu = &self.target.gpu;
+        let gpu = &self.gpu;
         self.bind(gpu.pipeline.compose);
         for layer in layers {
             let (draw, mut rect) = match layer {
