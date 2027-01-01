@@ -1,6 +1,28 @@
 use super::*;
 
 #[test]
+fn drm_lease_requires_explicit_desktop_opt_in() {
+    let enabled = b"version=1\n[desktop]\ndrm_lease=true";
+    let error = parse(enabled, Policy::Native).err().unwrap();
+    assert!(error.to_string().contains("requires --desktop"), "{error}");
+    for policy in [Policy::DesktopLogin, Policy::DesktopReload] {
+        assert!(parse(enabled, policy).unwrap().graphics.drm_lease);
+        for profile in [
+            "version=1",
+            "version=1\n[desktop]",
+            "version=1\ndesktop.drm_lease=false",
+        ] {
+            assert!(
+                !parse(profile.as_bytes(), policy)
+                    .unwrap()
+                    .graphics
+                    .drm_lease
+            );
+        }
+    }
+}
+
+#[test]
 fn render_node_is_a_desktop_only_preference() {
     let text = b"version=1\n[desktop]\nrender_node='/dev/dri/renderD129'";
     let error = parse(text, Policy::Native).err().unwrap();

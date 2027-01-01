@@ -14,7 +14,7 @@ use yambaru_kms::{RenderFile, RenderNode};
 use yambaru_wayland::DirectReason;
 
 use super::host::Presented;
-use super::{Client, Event, Host, Output, RED, View, Window, checkpoint, outputs};
+use super::{Client, Event, Flip, Host, Output, RED, View, Window, checkpoint, outputs};
 
 const WHITE: [u8; 4] = [255; 4];
 const BLACK: [u8; 4] = [0, 0, 0, 255];
@@ -59,8 +59,7 @@ fn presented(
     receipt
 }
 
-fn fullscreen(socket: &Path, host: &Host) -> (Client, Output, u32, [u32; 2]) {
-    let [first, _] = outputs(host);
+fn configure(socket: &Path, host: &Host, first: &Output) -> (Client, u32, [u32; 2]) {
     let mut client = Client::connect_app(socket, "primary", "plane-test");
     client.check_software_globals();
     let Event::Window(Window::EnteredOutput(global)) =
@@ -75,7 +74,23 @@ fn fullscreen(socket: &Path, host: &Host) -> (Client, Output, u32, [u32; 2]) {
     client.sync();
     assert!(client.window.fullscreen_configured());
     assert!(client.window.ack_configure());
-    let size = [first.width as u32, first.height as u32];
+    (client, global, [first.width as u32, first.height as u32])
+}
+
+pub(super) fn lease_desktop(socket: &Path, host: &Host, desktop: &Output) -> (View, Flip) {
+    let (client, global, size) = configure(socket, host, desktop);
+    let mut view = View {
+        buffer: client.shm_plane(1, size, RED),
+        client,
+        global,
+    };
+    let first = view.commit(host, desktop, 1, RED);
+    (view, first)
+}
+
+fn fullscreen(socket: &Path, host: &Host) -> (Client, Output, u32, [u32; 2]) {
+    let [first, _] = outputs(host);
+    let (mut client, global, size) = configure(socket, host, &first);
     // Confirm a full-size owner first. A fullscreen configure alone is
     // never enough evidence for the primary, even on the right output.
     let initial = client.shm_plane(9, size, RED);

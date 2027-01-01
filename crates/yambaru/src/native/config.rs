@@ -234,6 +234,9 @@ struct Desktop {
     #[serde(default)]
     workspace_groups: BTreeMap<String, String>,
 
+    #[serde(default)]
+    drm_lease: bool,
+
     render_node: Option<String>,
     idle_lock_seconds: Option<u64>,
     lock_display_off_seconds: Option<u64>,
@@ -1268,6 +1271,7 @@ fn resolve(
         window,
     } = file.scene;
     let mut graphics = GraphicsConfig {
+        drm_lease: settings.drm_lease,
         render_node,
         outputs: BTreeMap::new(),
         private_apps,

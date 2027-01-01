@@ -5,7 +5,7 @@ edition = "2024"
 publish = false
 
 [features]
-test-input = []
+test-input = ["yambaru-kms/test-input"]
 
 [dependencies]
 compio = { workspace = true, features = ["async-fd", "time"] }

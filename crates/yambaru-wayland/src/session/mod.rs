@@ -56,6 +56,7 @@ mod ime;
 mod input;
 pub mod keyboard;
 mod layer;
+mod lease;
 mod lock;
 mod mirror;
 mod native;
@@ -165,6 +166,7 @@ struct State {
     layer: layer::Layers,
     workspace_lists: workspaces::Lists,
     lock: lock::Lock,
+    leases: lease::Leases,
     mirrors: mirror::Mirrors,
     cast: cast::Cast,
     seats: SeatState<Self>,
@@ -581,6 +583,14 @@ impl Session {
         // Expiry, admission and retirement can all drop a final primary
         // read after buffer dispatch, including the last source of a wake.
         self.state.buffers.check_releases()?;
+        // Even an idle lock or a revoked flip late in this turn must win
+        // over any client asking for a new lease in the same batch.
+        if self.state.graphics.drm_lease
+            && let Some(native) = &mut self.native
+        {
+            native.sync_leases(&mut self.state)?;
+            native.suspend_if_revoked(&mut self.state, self.gpu.as_deref_mut());
+        }
         self.server.flush(&mut self.state)?;
         Ok(true)
     }
@@ -672,6 +682,7 @@ impl State {
             layer: layer::Layers::new(&display),
             workspace_lists: workspaces::Lists::new(&display),
             lock: lock::Lock::new(&display),
+            leases: lease::Leases::default(),
             mirrors: mirror::Mirrors::default(),
             cast: cast::Cast::default(),
             display,

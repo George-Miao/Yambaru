@@ -206,6 +206,11 @@ let
   ];
   argv = addCheck (types.nonEmptyListOf types.str) (args: nonBlank (builtins.head args));
   desktop = table {
+    drm_lease = optional types.bool ''
+      Allow Wayland clients to lease eligible non-desktop connectors, such
+      as VR headsets. Desktop outputs are never offered. Disabled by default.
+      Set false to override an included profile. Changes require a new login.
+    '';
     render_node =
       optional
         (addCheck types.str (

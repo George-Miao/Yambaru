@@ -161,6 +161,10 @@ impl Seat {
         })
     }
 
+    pub fn starting(&self) -> bool {
+        self.devices.0.phase.get() == Phase::Starting
+    }
+
     pub fn active(&self) -> bool {
         self.devices.0.phase.get() == Phase::Active
     }

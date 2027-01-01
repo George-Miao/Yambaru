@@ -38,6 +38,9 @@ pkgs.testers.runNixOSTest {
   nodes.machine = {
     imports = [ dual.module ];
     boot.kernelModules = [ "vgem" ];
+    # Leave the second CRTC idle instead of attaching a kernel console to it.
+    boot.kernelParams = [ "drm_client_lib.active=" ];
+    environment.systemPackages = [ pkgs.kbd ];
     services.udev.extraRules = ''
       KERNEL=="udmabuf", OWNER="renderer", MODE="0600"
       SUBSYSTEM=="drm", KERNEL=="renderD*", KERNELS=="vgem", OWNER="renderer", MODE="0600", SYMLINK+="yambaru-vgem"
@@ -150,9 +153,31 @@ pkgs.testers.runNixOSTest {
     machine.wait_for_file(f"{root}/session", timeout=limit)
     machine.succeed(f'test "$(loginctl show-seat seat0 -p ActiveSession --value)" = "$(cat {root}/session)"')
     machine.succeed("${dual.topology}")
+    # Without fbdev nothing has called fill_modes yet. Probe the configured
+    # connectors, without forcing either connection state or enabling a CRTC.
+    machine.succeed(f'for output in {heads}; do echo detect > "$output"; done; udevadm settle')
     expect_heads(2)
     machine.succeed("echo start > /run/start-render", timeout=limit)
     try:
+        # VKMS has no non-desktop property control. Only the test binary
+        # designates v2. The kernel grants and revokes an actual DRM lease.
+        for event, status, count in [("unplug", 2, 1), ("replug", 1, 2)]:
+            wait_for(f"lease-{event}")
+            machine.succeed(f"echo {status} > {connector}; udevadm settle")
+            expect_heads(count)
+            machine.succeed("echo 1 > /run/primary-observed", timeout=limit)
+        for event, tty in [("switch-away", 2), ("return", 1)]:
+            wait_for(f"lease-{event}")
+            machine.succeed(f"chvt {tty}", timeout=limit)
+            machine.wait_until_succeeds(
+                f'test "$(cat /sys/class/tty/tty0/active)" = tty{tty}', timeout=limit
+            )
+            if tty == 1:
+                machine.wait_until_succeeds(
+                    f'test "$(loginctl show-seat seat0 -p ActiveSession --value)" = "$(cat {root}/session)"',
+                    timeout=limit,
+                )
+            machine.succeed("echo 1 > /run/primary-observed", timeout=limit)
         wait_for("client-ready")
         machine.succeed(f"echo 2 > {connector}; udevadm settle")
         expect_heads(1)
@@ -203,6 +228,7 @@ pkgs.testers.runNixOSTest {
     preferred = machine.succeed("readlink -f /dev/yambaru-vgem").strip()
     assert f"Vulkan unavailable for {preferred}:" in output and "using display defaults" in output
     assert "VKMS copy: VGEM acquire, modifier refusal, Lavapipe copy and release verified" in output
+    assert "VKMS lease: destruction, disconnect, unplug, VT recovery and lock revoked scanout" in output
     assert "dual VKMS: two heads, survivor and replacement presented" in output
     assert "dual VKMS: HDR and auto fell back to SDR (Edid) through replug" in output
     assert "VKMS primary: acquire, replacement, capture, cursor, fit, color, privacy, disable and lock verified" in output

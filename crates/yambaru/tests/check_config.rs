@@ -64,6 +64,25 @@ fn check(dir: &Path, args: &[&str], expected: i32) -> String {
 }
 
 #[test]
+fn drm_lease_checks_a_boolean_without_requiring_a_device() {
+    let tmp = scratch();
+    let dir = tmp.path();
+    for (value, status) in [
+        ("true", 0),
+        ("false", 0),
+        ("1", 1),
+        ("'private-argument'", 1),
+    ] {
+        fs::write(
+            dir.join("desktop.toml"),
+            format!("version=1\n[desktop]\ndrm_lease={value}\n"),
+        )
+        .unwrap();
+        check(dir, &CHECK, status);
+    }
+}
+
+#[test]
 fn render_node_checks_exact_device_paths_without_requiring_a_device() {
     let tmp = scratch();
     let dir = tmp.path();

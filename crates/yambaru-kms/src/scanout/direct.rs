@@ -217,7 +217,10 @@ impl Scanout {
 // the primary and disables any inherited planes on its CRTC. A different
 // connector's flip, new seat lease or reused frame number proves nothing.
 #[derive(Default)]
-pub(crate) struct Retired(RefCell<Vec<Held>>);
+pub(crate) struct Retired {
+    direct: RefCell<Vec<Held>>,
+    pub(crate) leases: crate::lease::Retirements,
+}
 
 struct Held {
     node: Rc<Node>,
@@ -237,7 +240,7 @@ impl Retired {
         let front = flips.direct.take();
         let pending = flips.pending.take();
         if !disabled && (front.is_some() || pending.as_ref().is_some_and(|p| p.direct.is_some())) {
-            self.0.borrow_mut().push(Held {
+            self.direct.borrow_mut().push(Held {
                 node: node.clone(),
                 route,
                 front,
@@ -246,8 +249,8 @@ impl Retired {
         }
     }
 
-    fn admits(&self, node: &Node, route: Route) -> bool {
-        let held = self.0.borrow();
+    pub(crate) fn admits(&self, node: &Node, route: Route) -> bool {
+        let held = self.direct.borrow();
         // DRM routes are represented by a 32-bit possible_crtcs mask. Never
         // keep admitting new card generations after a card's worth of lost
         // reads, even when repeated removal prevents a matching re-enable.
@@ -255,14 +258,14 @@ impl Retired {
     }
 
     pub(crate) fn awaiting(&self, node: &Rc<Node>) -> bool {
-        self.0
+        self.direct
             .borrow()
             .iter()
             .any(|held| Rc::ptr_eq(&held.node, node) && held.pending.is_some())
     }
 
     pub(crate) fn completed(&self, node: &Rc<Node>, crtc: crtc::Handle, cookie: u64) {
-        let mut held = self.0.borrow_mut();
+        let mut held = self.direct.borrow_mut();
         let Some(index) = held.iter().position(|h| {
             Rc::ptr_eq(&h.node, node)
                 && h.route.crtc == crtc
@@ -278,7 +281,7 @@ impl Retired {
     }
 
     pub(crate) fn replaced(&self, node: &Node, route: Route) {
-        self.0
+        self.direct
             .borrow_mut()
             .retain(|held| !held.conflicts(node, route));
     }
@@ -286,7 +289,7 @@ impl Retired {
 
 impl Drop for Retired {
     fn drop(&mut self) {
-        for held in self.0.get_mut().drain(..) {
+        for held in self.direct.get_mut().drain(..) {
             for direct in held
                 .front
                 .into_iter()

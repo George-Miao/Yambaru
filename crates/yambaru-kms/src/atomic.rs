@@ -135,6 +135,10 @@ impl Request {
         checked(cookie, |flags, cookie| submit(&arrays, flags, cookie))
     }
 
+    pub fn contains<H: ResourceHandle>(&self, object: H) -> bool {
+        self.objects.contains(&object.into())
+    }
+
     pub fn verify<H: ResourceHandle>(&self, card: &Card, object: H) -> io::Result<()> {
         let actual = card.get_properties(object)?;
         let (properties, values) = actual.as_props_and_values();

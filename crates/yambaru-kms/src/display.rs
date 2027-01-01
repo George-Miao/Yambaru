@@ -12,6 +12,7 @@ use libseat::SeatEvent;
 use udev::{EventType, MonitorBuilder, MonitorSocket};
 
 use crate::heads::Heads;
+use crate::lease::{LeaseDevice, LeaseDeviceId, LeaseId, LeaseOfferId, Policy, discovery};
 use crate::scanout::{DirectFailure, DirectSource, PresentError, Retired, Scanout, denied};
 use crate::seat::{Devices, Seat};
 use crate::timing::Preferences;
@@ -98,6 +99,7 @@ pub enum Event {
 pub(super) enum Change {
     #[default]
     Unrelated,
+    Lease,
     Probe,
     Hotplug,
     Ambiguous,
@@ -196,6 +198,7 @@ pub struct Display {
     hotplug: Hotplug,
     seat: Seat,
     driver: Option<String>,
+    leasing: Policy,
     primary: Option<card::Primary>,
     probed_through: u64,
 }
@@ -215,6 +218,7 @@ impl Display {
             hotplug: Hotplug::default(),
             seat,
             driver: driver.map(str::to_owned),
+            leasing: Policy::default(),
             primary: None,
             probed_through: 0,
         })
@@ -222,6 +226,90 @@ impl Display {
 
     pub fn devices(&self) -> Devices {
         self.seat.devices.clone()
+    }
+
+    /// Opt in before the first dispatch. No additional cards are acquired.
+    pub fn enable_leasing(&mut self) {
+        if self.seat.starting() {
+            self.leasing.enabled = true;
+        }
+    }
+
+    /// Treat one virtual connector on an explicitly selected VKMS guest as
+    /// non-desktop. The designation is inert unless leasing is enabled.
+    #[cfg(feature = "test-input")]
+    pub fn designate_vkms_lease(&mut self, connector: &str) -> io::Result<()> {
+        if !self.seat.starting() {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        self.leasing.designate(self.driver.as_deref(), connector)
+    }
+
+    /// Inspect the current master and offers without probing DRM.
+    pub fn lease_device(&self) -> Option<&LeaseDevice> {
+        let heads = self.heads.as_ref()?;
+        if !self.seat.active()
+            || heads.sleeping()
+            || !heads.leases.discoverable
+            || heads.card.revoked()
+            || heads.active.is_empty()
+        {
+            return None;
+        }
+        heads.leases.device.as_ref()
+    }
+
+    /// Open an independent, unauthenticated discovery file for a live device.
+    pub fn lease_fd(&mut self, device: LeaseDeviceId) -> io::Result<OwnedFd> {
+        if self.lease_device().is_none_or(|d| d.id() != device) {
+            return Err(io::ErrorKind::NotFound.into());
+        }
+        let heads = self.heads.as_mut().ok_or(io::ErrorKind::NotConnected)?;
+        // A permissions change can leave the seat file usable but prevent
+        // a fresh discovery open. Withdraw instead of stranding a new bind.
+        discovery(&heads.card).inspect_err(|_| heads.leases.discoverable = false)
+    }
+
+    /// Grant exactly the current offers as one kernel lease. The caller
+    /// transfers the returned file to the client, never the seat's file.
+    /// On success, `finished` fires once on retirement, before route reuse.
+    pub fn create_lease(
+        &mut self,
+        device: LeaseDeviceId,
+        connectors: &[LeaseOfferId],
+        finished: impl FnOnce() + 'static,
+    ) -> io::Result<(LeaseId, OwnedFd)> {
+        if self.hotplug.more || self.lease_device().is_none() {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        let heads = self.heads.as_mut().ok_or(io::ErrorKind::NotConnected)?;
+        if heads.needs_probe() {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        heads
+            .leases
+            .create(&heads.card, &heads.active, device, connectors, finished)
+    }
+
+    /// Stale generations cannot revoke a later grant. Loss of master can
+    /// precede PauseDevice; never issue another ioctl on the revoked file.
+    pub fn revoke_lease(&mut self, id: LeaseId) -> io::Result<()> {
+        let Some(heads) = &mut self.heads else {
+            return Ok(());
+        };
+        if !self.seat.active() || heads.card.revoked() {
+            return Ok(());
+        }
+        match heads.leases.revoke(&heads.card, &heads.active, Some(id)) {
+            Err(error) if denied(&error) && !heads.card.lost(&error) => self.revoke(),
+            Err(error) if heads.card.lost(&error) => {
+                self.hotplug.pending = Change::Retire;
+                self.hotplug.more = true;
+                heads.card.revoke();
+            }
+            result => return result,
+        }
+        Ok(())
     }
 
     /// Restrict subsequent probes to this active output's primary node.
@@ -290,14 +378,26 @@ impl Display {
             None => {}
         }
         let changes = self.monitor.iter().map(|event| {
+            // A lessee closing its last file is not a connector hotplug.
+            // In particular, do not force-probe or reset any desktop head.
+            if event.property_value("LEASE") == Some(OsStr::new("1")) {
+                return match &self.heads {
+                    Some(heads)
+                        if event.syspath() == heads.card.path && heads.leases.device.is_some() =>
+                    {
+                        Change::Lease
+                    }
+                    _ => Change::Unrelated,
+                };
+            }
             let Some(heads) = &mut self.heads else {
                 return Change::Probe;
             };
+            let card = &heads.card.path;
+            let path = event.syspath();
             if event.sequence_number() <= self.probed_through {
                 return Change::Unrelated;
             }
-            let card = &heads.card.path;
-            let path = event.syspath();
             if path == card && matches!(event.event_type(), EventType::Remove | EventType::Unbind) {
                 return Change::Retire;
             }
@@ -307,6 +407,12 @@ impl Display {
                 return Change::Unrelated;
             }
             let mut change = if event.property_value("PROPERTY").is_none() {
+                if path != card
+                    || event.property_value("CONNECTOR").is_some()
+                    || event.property_value("HOTPLUG") == Some(OsStr::new("1"))
+                {
+                    heads.leases.invalidated = true;
+                }
                 heads.reconnect(|card, id, name| {
                     classify(
                         card,
@@ -404,6 +510,7 @@ impl Display {
             self.driver.as_deref(),
             self.primary.as_ref(),
             &self.retired,
+            self.leasing,
             timings,
             events,
         )?;
@@ -411,7 +518,7 @@ impl Display {
     }
 
     fn revoke(&mut self) {
-        if let Some(heads) = &self.heads {
+        if let Some(heads) = &mut self.heads {
             heads.card.revoke();
         }
         self.seat.revoke();
@@ -449,7 +556,10 @@ impl Display {
         if !self.seat.active() || self.hotplug.more || heads.sleeping() {
             return Err(io::ErrorKind::WouldBlock.into());
         }
-        let result = heads.standby();
+        let result = heads
+            .leases
+            .revoke(&heads.card, &heads.active, None)
+            .and_then(|()| heads.standby());
         if let Err(error) = &result
             && denied(error)
             && !heads.card.lost(error)

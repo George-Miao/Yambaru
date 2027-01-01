@@ -4,13 +4,17 @@ use drm::buffer::DrmFourcc;
 use drm::control::atomic::AtomicModeReq;
 use drm::control::{
     AtomicCommitFlags as Flags, Device, Mode, PlaneType, ResourceHandle, ResourceHandles,
-    connector, crtc, framebuffer, plane, property,
+    connector, crtc, encoder, framebuffer, plane, property,
 };
 
 use crate::atomic::{self, Request};
 use crate::card::{Card, Link, gone};
 use crate::scanout::denied;
 use crate::{DirectFailure, FlipMode, SignalFailure, signal};
+
+mod cleanup;
+
+pub(super) use cleanup::clear_lease;
 
 struct Properties<H> {
     object: H,
@@ -199,6 +203,8 @@ impl Colors {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Route {
+    // A candidate encoder, not proof of the driver's final encoder choice.
+    pub encoder: encoder::Handle,
     pub crtc: crtc::Handle,
     pub plane: plane::Handle,
     xr30: bool,
@@ -212,28 +218,53 @@ impl Route {
     pub fn available(
         card: &Card,
         resources: &ResourceHandles,
-        link: &Link,
+        connector: &connector::Info,
+        usage: Usage,
     ) -> io::Result<Vec<Self>> {
+        if usage == Usage::Lease
+            && Properties::read(card, connector.handle())?
+                .get("CRTC_ID")
+                .is_none_or(|(_, value)| *value != 0)
+        {
+            return Ok(Vec::new());
+        }
         let mut crtcs = Vec::new();
-        for &handle in link.connector.encoders() {
+        for &handle in connector.encoders() {
             let encoder = card.get_encoder(handle)?;
+            if usage == Usage::Lease && encoder.crtc().is_some() {
+                continue;
+            }
             for crtc in resources.filter_crtcs(encoder.possible_crtcs()) {
-                if !crtcs.contains(&crtc) {
-                    crtcs.push(crtc);
+                if usage == Usage::Lease || !crtcs.iter().any(|&(id, _)| id == crtc) {
+                    crtcs.push((crtc, handle));
                 }
             }
-            if link.connector.current_encoder() == Some(handle)
+            if connector.current_encoder() == Some(handle)
                 && let Some(crtc) = encoder.crtc()
-                && let Some(index) = crtcs.iter().position(|&id| id == crtc)
+                && let Some(index) = crtcs.iter().position(|&(id, _)| id == crtc)
             {
                 crtcs.swap(0, index);
             }
         }
+        if usage == Usage::Lease {
+            // A disabled but still configured CRTC is not idle (e.g. DPMS).
+            crtcs.retain(|&(crtc, _)| {
+                Properties::read(card, crtc).is_ok_and(|props| {
+                    ["ACTIVE", "MODE_ID"]
+                        .iter()
+                        .all(|name| props.get(name).is_some_and(|(_, value)| *value == 0))
+                })
+            });
+        }
         let mut routes = Vec::new();
         for handle in card.plane_handles()? {
             let plane = card.get_plane(handle)?;
-            if !plane.formats().contains(&(DrmFourcc::Xrgb8888 as u32)) {
-                continue;
+            match usage {
+                Usage::Desktop if !plane.formats().contains(&(DrmFourcc::Xrgb8888 as u32)) => {
+                    continue;
+                }
+                Usage::Lease if plane.crtc().is_some() || plane.framebuffer().is_some() => continue,
+                _ => {}
             }
             let possible = resources.filter_crtcs(plane.possible_crtcs());
             let props = Properties::read(card, handle)?;
@@ -243,9 +274,10 @@ impl Route {
             {
                 continue;
             }
-            for &crtc in &crtcs {
+            for &(crtc, encoder) in &crtcs {
                 if possible.contains(&crtc) && plane.crtc().is_none_or(|active| active == crtc) {
                     routes.push(Self {
+                        encoder,
                         crtc,
                         plane: handle,
                         xr30: plane.formats().contains(&(DrmFourcc::Xrgb2101010 as u32)),
@@ -253,9 +285,15 @@ impl Route {
                 }
             }
         }
-        routes.sort_by_key(|route| Some(&route.crtc) != crtcs.first());
+        routes.sort_by_key(|route| crtcs.first().is_some_and(|&(crtc, _)| route.crtc != crtc));
         Ok(routes)
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Usage {
+    Desktop,
+    Lease,
 }
 
 #[derive(Clone, Copy)]
@@ -662,6 +700,7 @@ pub(super) mod tests {
 
     pub(crate) fn panel(vrr_capable: bool) -> Modeset {
         let route = Route {
+            encoder: from_u32(14).unwrap(),
             crtc: from_u32(12).unwrap(),
             plane: from_u32(13).unwrap(),
             xr30: true,

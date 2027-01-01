@@ -232,8 +232,9 @@ def confirmed_reload(mouse):
         desktop(frame, focused=True, ready=lambda: pattern.search(trace.read_bytes(), offset))
         assert seat()["pointer"] == point
 
-    def base(rate, enabled="true", pick="false", color="false", node=191):
+    def base(rate, enabled="true", pick="false", color="false", node=191, lease="true"):
         return (f"version = 1\n[desktop]\nipc_reload = {enabled}\nipc_pick = {pick}\n"
+                f"drm_lease = {lease}\n"
                 f'render_node = "/dev/dri/renderD{node}"\n'
                 f"ipc_pick_color = {color}\n"
                 f"[keyboard]\nrepeat_rate_hz = {rate}\n")
@@ -260,10 +261,11 @@ def confirmed_reload(mouse):
         assert scaled_state(37) == active
 
     # Neither an independent HUP nor IPC may change startup eligibility.
-    hup_base(base(38, node=190), "output policy cannot change during a native session")
-    assert scaled_state(37) == active
-    request_reload("rejected")
-    assert scaled_state(37) == active
+    for profile in (base(38, node=190), base(38, lease="false")):
+        hup_base(profile, "output policy cannot change during a native session")
+        assert scaled_state(37) == active
+        request_reload("rejected")
+        assert scaled_state(37) == active
     for command, setting, profile in [
         ("pick-window", "ipc_pick", base(38, pick="true")),
         ("pick-color", "ipc_pick_color", base(38, color="true")),
@@ -792,6 +794,9 @@ def main():
         check_environment()
         head = idle_head(None, focused=True, ready=lambda: framed("from-settings"))
         print("session: generated profile presented foot", head["presented_frame"])
+        info = check_output(["wayland-info"], text=True, timeout=5, **pilot())
+        assert "interface: 'wl_output'" in info and "wp_drm_lease_device_v1" not in info
+        print("session: leasing enabled, only the desktop output advertised on VKMS")
         replace_terminal(keyboard, head)
         confirmed_reload(mouse)
         rollback(mouse)

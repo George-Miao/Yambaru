@@ -4,6 +4,9 @@ version = "0.1.0"
 edition = "2024"
 publish = false
 
+[features]
+test-input = []
+
 [dependencies]
 compio = { workspace = true, features = ["async-fd"] }
 drm.workspace = true

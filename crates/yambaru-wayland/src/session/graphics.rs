@@ -119,6 +119,8 @@ impl Default for OutputConfig {
 pub struct GraphicsConfig {
     /// Optional startup-only Vulkan preference, independent of the KMS card.
     pub render_node: Option<RenderNode>,
+    /// Offer eligible non-desktop connectors to ordinary Wayland clients.
+    pub drm_lease: bool,
     pub outputs: BTreeMap<String, OutputConfig>,
     pub private_apps: Vec<String>,
     pub effect: Option<Program>,
@@ -247,7 +249,8 @@ impl GraphicsConfig {
                 .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
         }
         if active.is_some_and(|current| {
-            self.render_node != current.render_node
+            self.drm_lease != current.drm_lease
+                || self.render_node != current.render_node
                 || self.fixed_outputs().ne(current.fixed_outputs())
         }) {
             return Err(io::Error::new(
@@ -333,6 +336,12 @@ impl Session {
         // The first output may arrive after configuration. Desktop policy
         // must be valid on either renderer and remain the same on reload.
         let desktop = self.state.desktop();
+        if config.drm_lease && (!desktop || self.native.is_none()) {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "DRM leasing requires the native desktop",
+            ));
+        }
         if desktop && (config.effect.is_some() || hook.is_some()) {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
@@ -457,6 +466,30 @@ mod tests {
             )]),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn lease_permission_cannot_be_changed_by_a_reload() {
+        let mut config = GraphicsConfig {
+            drm_lease: true,
+            ..Default::default()
+        };
+        config.prepare_outputs(true, None).unwrap();
+        let mut automatic = GraphicsConfig::default();
+        assert_eq!(
+            automatic
+                .prepare_outputs(true, Some(&config))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            config
+                .prepare_outputs(true, Some(&automatic))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
     }
 
     #[test]

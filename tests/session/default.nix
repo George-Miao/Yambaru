@@ -106,6 +106,7 @@ let
       builtins.deepSeq (configured settings).wayland.windowManager.yambaru.settings true
     )).success;
   base = file {
+    desktop.drm_lease = true;
     desktop.ipc_reload = true;
     desktop.render_node = "/dev/dri/renderD191";
     scene.window.rules = [
@@ -1633,6 +1634,8 @@ in
         { command = [ "foot" ]; }
       ];
     assert lib.all (binding: rejected { keyboard.modes.Arrange = [ binding ]; }) windowSwitches;
+    assert rejected { desktop.drm_lease = "true"; };
+    assert rejected { desktop.drm_lease = 1; };
     assert rejected { desktop.ipc_reload = "true"; };
     assert rejected { desktop.ipc_reload = 1; };
     assert rejected { desktop.ipc_pick = "true"; };
@@ -2127,6 +2130,8 @@ in
       assert base["scene"]["window"]["rules"] == [{"app_id": "from-settings", "radius": 200}]
       profile = tomllib.loads(Path("${profile}").read_text())
       assert profile["include"] == ["base.toml"]
+      assert base["desktop"]["drm_lease"] is True
+      assert "drm_lease" not in profile["desktop"]
       assert base["desktop"]["ipc_reload"] is True
       assert base["desktop"]["render_node"] == "/dev/dri/renderD191"
       assert "render_node" not in profile["desktop"]

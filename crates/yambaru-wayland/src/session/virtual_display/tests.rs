@@ -7,7 +7,7 @@ use wayland_server::ListeningSocket;
 
 use super::VirtualDisplay;
 use crate::session::tests::{attach, receive};
-use crate::session::{Session, Target, TestInput};
+use crate::session::{GraphicsConfig, Session, Target, TestInput};
 
 #[test]
 fn mode_bounds_include_the_full_image_budget() {
@@ -43,6 +43,19 @@ fn desktop() -> (tempfile::TempDir, Session) {
     let display = VirtualDisplay::new(96, 64, 59_940).unwrap();
     let session = Session::new(socket, Target::Private(display), || {}).unwrap();
     (dir, session)
+}
+
+#[test]
+fn private_desktop_rejects_drm_leasing_before_first_dispatch() {
+    let (_dir, mut session) = desktop();
+    let error = session
+        .configure_graphics(GraphicsConfig {
+            drm_lease: true,
+            ..Default::default()
+        })
+        .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Unsupported);
+    assert!(!session.state.graphics.drm_lease);
 }
 
 #[test]

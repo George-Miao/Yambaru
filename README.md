@@ -1070,6 +1070,33 @@ scanout disabled. Yambaru still keeps a separate copy for recovery and
 capture. A direct flip avoids the final desktop composition, not every
 copy or every source of latency.
 
+### DRM leasing
+
+For a VR headset on the same graphics card as the desktop, opt in before login:
+
+```toml
+[desktop]
+drm_lease = true
+```
+
+This is off by default. **Any ordinary Wayland client in this session can
+request a lease without another prompt.** A lease lets that client set the
+mode and present directly on the leased connector. The kernel must mark it
+as non-desktop, and it needs an unused display controller and primary plane.
+An ordinary monitor cannot be leased. One client at a time can lease one
+or more eligible connectors. Changing this setting requires a new login.
+
+The desktop uses `wp_drm_lease_device_v1` only after a confirmed desktop
+frame. If there is no eligible route, the application cannot obtain a lease.
+Disconnecting the app, unplugging the headset, locking the desktop or
+leaving the VT revokes its lease. Returning to the desktop does not restore
+an old lease. The app must request a new one from the current offers.
+
+**Leaving the VT is not a privacy cover for a headset.** Linux can remove
+mode-setting access before Yambaru can blank the display. The last image
+may stay visible until Yambaru regains control and clears it. No new lease
+can use that route until cleanup succeeds.
+
 ### Display timing
 
 By default Yambaru chooses the display's preferred usable mode. To try
@@ -2830,6 +2857,12 @@ not claim hardware timestamps, physical refresh timing or HDR support.
 The [mirror](#presentation-mirrors) scenarios use both Pixman and Lavapipe.
 They compare the two virtual CRTCs' checksums after verified flips, including
 changes to color, privacy, pointer position, source connection and lock.
+The [DRM leasing](#drm-leasing) scenario uses the second VKMS connector as a
+headset. Only the test build can supply that non-desktop classification.
+The kernel grants the lease and scans out the client's own framebuffer. The
+guest switches its own VTs and checks lease loss, cleanup and a new frame on
+the same desktop surface. It does not switch the host or qualify a physical
+headset.
 
 ## Color qualification
 

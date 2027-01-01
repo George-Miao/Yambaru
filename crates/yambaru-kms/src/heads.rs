@@ -12,7 +12,8 @@ use rustix::io::{Errno, read};
 use crate::atomic::Request;
 use crate::card::{self, Card, Node, Nodes};
 use crate::display::Change;
-use crate::modeset::Route;
+use crate::lease::{Leasing, Policy};
+use crate::modeset::{Route, Usage};
 use crate::scanout::{DirectFailure, DirectSource, PresentError, Retired, Scanout, denied};
 use crate::timing::Preferences;
 use crate::{Encoding, Event, FlipMode, FrameRefresh, OutputId};
@@ -23,6 +24,7 @@ pub(super) struct Heads {
     pub active: Vec<Scanout>,
     watch: PollFd<OwnedFd>,
     pub card: Rc<Card>,
+    pub leases: Leasing,
     driver: String,
     unsupported: Vec<connector::Handle>,
     recovery: Recovery,
@@ -127,6 +129,7 @@ impl Heads {
         card: Rc<Card>,
         driver: String,
         nodes: Nodes,
+        leasing: Policy,
         timings: Preferences<'_>,
         events: &mut Vec<Event>,
     ) -> io::Result<Option<Self>> {
@@ -135,6 +138,7 @@ impl Heads {
             unsupported: Vec::new(),
             recovery: Recovery::default(),
             watch: PollFd::new(card.as_fd().try_clone_to_owned()?)?,
+            leases: Leasing::new(leasing, &card),
             nodes,
             card,
             driver,
@@ -220,14 +224,28 @@ impl Heads {
         if self.card.detached()? {
             return Err(Errno::NODEV.into());
         }
+        if change == Change::Lease && !self.needs_probe() {
+            return self.leases.changed(&self.card, &self.active);
+        }
         let resources = self.card.resource_handles()?;
         let mut links = Vec::new();
+        let mut ports = Vec::new();
         let mut unsupported = Vec::new();
         let mut failure = None;
         for &handle in resources.connectors() {
-            match self.card.link(&self.driver, handle, timings) {
-                Ok(Some(link)) => links.push(link),
-                Ok(None) => {}
+            let link = match self.card.port(handle, true, self.leases.policy) {
+                Ok(Some(port)) if port.non_desktop => {
+                    if self.leases.policy.enabled {
+                        ports.push(port);
+                    }
+                    continue;
+                }
+                Ok(Some(port)) => self.card.link(&self.driver, port, timings),
+                Ok(None) => continue,
+                Err(error) => Err(error),
+            };
+            match link {
+                Ok(link) => links.push(link),
                 Err(e) if card::gone(&e) => {}
                 Err(e) if denied(&e) => return Err(e),
                 Err(e) => {
@@ -255,8 +273,10 @@ impl Heads {
             .iter()
             .filter(|link| !unsupported.contains(&link.id))
             .count();
+        let port_change = self.leases.observe(&ports);
         let ambiguous = self.recovery.reconcile(change, || {
-            same_parked
+            !port_change
+                && same_parked
                 && self.unsupported == unsupported
                 && self.active.len() + dormant == links.len()
                 && self.active.iter().all(unchanged)
@@ -287,6 +307,9 @@ impl Heads {
             return Err(Errno::ACCESS.into());
         }
         let retained = self.active.len();
+        let released = self
+            .leases
+            .prepare(&self.card, &ports, links.len() > retained)?;
         // Release superseded routes first. Constrained connectors get first
         // choice among the remaining compatible CRTC/primary-plane pairs.
         let mut candidates = Vec::new();
@@ -298,9 +321,10 @@ impl Heads {
             if self.recovery.waiting(id) {
                 continue;
             }
-            let mut routes = Route::available(&self.card, &resources, &link);
+            let mut routes =
+                Route::available(&self.card, &resources, &link.connector, Usage::Desktop);
             if let Ok(routes) = &mut routes {
-                self.exclude_active(routes);
+                self.exclude_active(id, routes);
             }
             candidates.push((link, routes));
         }
@@ -316,7 +340,7 @@ impl Heads {
                 .filter(|r| r.park_on_failure())
                 .map(|_| link.connector.to_string());
             let available = routes.and_then(|mut routes| {
-                self.exclude_active(&mut routes);
+                self.exclude_active(id, &mut routes);
                 if routes.is_empty() {
                     return Err(io::Error::new(
                         io::ErrorKind::Unsupported,
@@ -358,15 +382,25 @@ impl Heads {
         {
             return Err(e);
         }
+        if !self.active.is_empty() {
+            if released {
+                // The snapshot predates removal of the lessee's scanout.
+                self.leases.rescan(&self.card, &self.active);
+            } else {
+                self.leases
+                    .refresh(&self.card, &self.active, &resources, ports);
+            }
+        }
         Ok(())
     }
 
-    fn exclude_active(&self, routes: &mut Vec<Route>) {
+    fn exclude_active(&self, connector: connector::Handle, routes: &mut Vec<Route>) {
         routes.retain(|route| {
-            !self
-                .active
-                .iter()
-                .any(|head| head.route().conflicts(*route))
+            !self.leases.reserves(connector, *route)
+                && !self
+                    .active
+                    .iter()
+                    .any(|head| head.route().conflicts(*route))
         });
     }
 
@@ -463,6 +497,7 @@ impl Heads {
 
 impl Drop for Heads {
     fn drop(&mut self) {
+        self.leases.retire(&self.card);
         // Disable first. A refused disable can leave an already readable
         // replacement in the old file's queue, even after loss of master.
         self.active.clear();

@@ -18,6 +18,8 @@ yambaru-harness.workspace = true
 [dev-dependencies]
 async-channel.workspace = true
 compio = { workspace = true, features = ["time"] }
+drm.workspace = true
+drm-ffi.workspace = true
 rustix = { workspace = true, features = ["process", "time"] }
 tempfile.workspace = true
 yambaru-color-tests.workspace = true

@@ -1,6 +1,7 @@
 #[path = "../client/mod.rs"]
 pub mod client;
 mod host;
+mod lease;
 mod mirror;
 mod primary;
 
@@ -11,6 +12,7 @@ use std::time::Duration;
 
 use client::{Buffer, Client, Event};
 use host::{Host, Output, Scenario};
+use primary::lease_desktop;
 use yambaru_harness::ClientEvent as Window;
 use yambaru_render::Target;
 use yambaru_wayland::SignalPolicy;
@@ -24,6 +26,7 @@ const YELLOW: Color = [0, 255, 255, 255];
 #[test]
 #[ignore = "requires the dual-output VKMS guest"]
 fn dual_vkms() {
+    host::run(Scenario::Lease, lease::exercise);
     host::run(Scenario::Heads, exercise);
     println!("dual VKMS: two heads, survivor and replacement presented");
     println!("dual VKMS: HDR and auto fell back to SDR (Edid) through replug");
@@ -147,6 +150,10 @@ impl View {
 
     fn present(&mut self, host: &Host, output: &Output, commit: u32, color: Color) -> Flip {
         self.buffer.paint(color);
+        self.commit(host, output, commit, color)
+    }
+
+    fn commit(&mut self, host: &Host, output: &Output, commit: u32, color: Color) -> Flip {
         let client = &mut self.client;
         client.commit(&self.buffer, commit);
         let result = client.take(|e| matches!(e, Event::Displayed { .. } | Event::Discarded(_)));

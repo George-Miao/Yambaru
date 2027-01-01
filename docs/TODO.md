@@ -4,7 +4,7 @@ Use the [delivery map](#delivery-map) to find a stage. Each checklist has expand
 
 See [AGENTS.md](../AGENTS.md) for ownership and review, and the README for the [target demo](../README.md#target-demo), [runtime contracts](../README.md#architecture) and [test fixtures](../README.md#test-pipeline).
 
-**Active: DRM leasing (S11.4).** Restrict offers to eligible non-desktop connectors and exercise revocation, lock and real seat recovery inside VKMS. The Framework trial awaits fingerprint authorization. Gate A needs physical pad and HDR evidence, B needs the native demo and C needs the deferred performance work.
+**Active: Framework desktop trial (S07).** The trial is prepared, not running. The spare login needs fingerprint authorization. Gate A needs physical pad and HDR evidence. Gate B needs the native demo. Gate C needs the [pointer confinement check](#s10) and deferred performance qualification. Gate D still needs physical device combinations.
 
 ## Delivery map
 
@@ -699,7 +699,7 @@ Keep rendering on the session thread. The misses include software rendering and 
 - [x] **S11.1** Policy: restore focus, slots and layouts across deck mode, grouped outputs, tiled scratch space and terminal replacement.
 - [x] **S11.2** Session: verify magnification and tablet mappings across zoom, rotation, scaling and output removal.
 - [x] **S11.3** Graphics: validate ICC transforms, independent mirrors and private virtual displays per target.
-- [ ] **S11.4** Display: exercise multi-GPU import or copy, asynchronous flips, DRM leases, revocation and session recovery.
+- [x] **S11.4** Display: exercise multi-GPU import or copy, asynchronous flips, DRM leases, revocation and session recovery.
 - [ ] **Exit** Enable only tested device combinations, each with a verified fallback.
 
 <details>
@@ -738,9 +738,13 @@ Keep rendering on the session thread. The misses include software rendering and 
 
 **S11.3** [Private virtual displays](../README.md#private-virtual-displays) expose one output per headless session. Two simultaneous desktops reported 640x480 at 59.94 Hz and 320x240 at 10 Hz. Only the opted-in session saved a still. Both consecutive PNGs matched every pixel of the requesting session and omitted the pointer. The other session kept delivering frame callbacks without publishing any files. Tests also covered a late draw, activation before readiness, lock and policy changes, mode bounds and fixture isolation. These results do not measure panel refresh.
 
-**S11.4** [Asynchronous flips](../README.md#asynchronous-flips) require a per-output opt-in, fixed refresh and the exact committed client hint. The controller fixtures exercised both asynchronous ioctls, a refused test or real commit followed by synchronous scanout of the same buffer, authorization loss without a retry, and stale completion events. An asynchronous completion supplied an estimated timestamp without a retrace claim. Only that display lost its measured frame rate. Wire clients checked delayed and synchronized updates, object destruction and duplicate rejection. The installed profile rejected a conflicting reload. Dual VKMS preserved synchronized direct scanout and composition fallback. A physical asynchronous flip remains unverified. Multi-GPU routing and DRM leases remain open.
+**S11.4** [Asynchronous flips](../README.md#asynchronous-flips) require a per-output opt-in, fixed refresh and the exact committed client hint. The controller fixtures exercised both asynchronous ioctls, a refused test or real commit followed by synchronous scanout of the same buffer, authorization loss without a retry, and stale completion events. An asynchronous completion supplied an estimated timestamp without a retrace claim. Only that display lost its measured frame rate. Wire clients checked delayed and synchronized updates, object destruction and duplicate rejection. The installed profile rejected a conflicting reload. Dual VKMS preserved synchronized direct scanout and composition fallback. A physical asynchronous flip remains unverified.
 
-**S11.4** [Render on another GPU](../README.md#render-on-another-gpu) is a startup preference. A missing render node and an accessible VGEM node without a matching Vulkan device both produced the requested-node diagnostic and a working Pixman desktop. The dual VKMS fixture rejected an incompatible modifier. A real VGEM fence held the previous direct frame until acquisition; Lavapipe then composed a nonzero-offset source and the released storage was repainted before readout. Both CRTC checksums matched the expected images. Wire tests distinguish empty from synchronized child commits and import timelines through display-only loss. An accepted physical second GPU and its reconnect remain unverified. DRM leases remain open.
+**S11.4** [Render on another GPU](../README.md#render-on-another-gpu) is a startup preference. A missing render node and an accessible VGEM node without a matching Vulkan device both produced the requested-node diagnostic and a working Pixman desktop. The dual VKMS fixture rejected an incompatible modifier. A real VGEM fence held the previous direct frame until acquisition; Lavapipe then composed a nonzero-offset source and the released storage was repainted before readout. Both CRTC checksums matched the expected images. Wire tests distinguish empty from synchronized child commits and import timelines through display-only loss. An accepted physical second GPU and its reconnect remain unverified.
+
+**S11.4** [DRM leasing](../README.md#drm-leasing) is off by default. Opting in without an eligible connector published no lease device in the installed login. The `yambaru-multihead` guest supplied only the non-desktop classification that VKMS lacks. A client received its own unauthenticated discovery file and a real kernel lease with exactly one connector, CRTC and primary plane. It set a mode and scanned out its own framebuffer. The guest checked cancellation, all three protocol errors, stale requests across lock and replug, and refusal of a private locker even with the exact global name.
+
+**S11.4** Lease destruction, socket disconnect, closing only the lease file, unplug and lock stopped scanout. The guest VT switch exercised early loss of master: Linux denied a modeset while the old image was still attached. At the first reoffer the retained file had no leased objects and the CRTC had neither mode nor framebuffer. The same desktop surface presented new colors across replug, VT return, standby and unlock. Controller tests cover disjoint multi-connector requests, connector ID reuse, EDID changes and failed cleanup. Physical headset detection, multi-connector kernel leasing, a real second GPU and physical asynchronous flips remain unverified.
 
 ## Deferred scope
 

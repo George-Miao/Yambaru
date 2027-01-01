@@ -1,6 +1,7 @@
 //! Guest only: the client may inspect the controller, never complete a flip.
 
 use std::collections::{BTreeMap, VecDeque};
+use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::sync::mpsc;
 use std::time::Duration;
@@ -23,6 +24,7 @@ use super::mirror::{Backend, Change, Probe, Style};
 pub(super) enum Scenario {
     Heads,
     Primary,
+    Lease,
     Mirror(Backend),
 }
 
@@ -92,6 +94,7 @@ pub(super) struct Presented {
 }
 
 enum Request {
+    Inactive,
     Outputs,
     Presented(u64, Duration, u64),
     Motion(f64),
@@ -116,7 +119,8 @@ enum Request {
     },
     Capture(String),
     Mirror(Change),
-    Lock,
+    Lock(Option<UnixStream>),
+    Standby,
 }
 
 enum Reply {
@@ -247,8 +251,25 @@ impl Host {
         assert!(matches!(self.reply(), Reply::Ready));
     }
 
+    pub fn inactive(&self) {
+        self.requests.try_send(Request::Inactive).unwrap();
+        assert!(matches!(self.reply(), Reply::Ready));
+    }
+
     pub fn lock(&self) {
-        self.requests.try_send(Request::Lock).unwrap();
+        self.requests.try_send(Request::Lock(None)).unwrap();
+        assert!(matches!(self.reply(), Reply::Ready));
+    }
+
+    pub fn locker(&self) -> UnixStream {
+        let (server, client) = UnixStream::pair().unwrap();
+        self.requests.try_send(Request::Lock(Some(server))).unwrap();
+        assert!(matches!(self.reply(), Reply::Ready));
+        client
+    }
+
+    pub fn arm_standby(&self) {
+        self.requests.try_send(Request::Standby).unwrap();
         assert!(matches!(self.reply(), Reply::Ready));
     }
 
@@ -317,7 +338,7 @@ pub(super) fn run(scenario: Scenario, test: impl FnOnce(&Path, &Host)) {
                     Scenario::Mirror(Backend::Pixman) => {
                         Session::bind_desktop(SOCKET, Some("vkms"), Config::default(), || {})
                     }
-                    Scenario::Primary | Scenario::Mirror(Backend::Lavapipe) => {
+                    Scenario::Primary | Scenario::Lease | Scenario::Mirror(Backend::Lavapipe) => {
                         Session::bind_vkms_desktop(SOCKET, Config::default(), renderer(), || {})
                     }
                 }
@@ -345,11 +366,24 @@ pub(super) fn run(scenario: Scenario, test: impl FnOnce(&Path, &Host)) {
                     Scenario::Mirror(backend) => {
                         (Style::Public.config(backend), Some(Probe::new(backend)))
                     }
-                    Scenario::Primary => (display_config(true), None),
+                    Scenario::Primary | Scenario::Lease => (display_config(true), None),
                     Scenario::Heads => (display_config(false), None),
                 };
-                session.configure_graphics(config.unwrap()).unwrap();
-                let served = serve(&mut session, commands, results, probe).await;
+                let mut config = config.unwrap();
+                let heads = if matches!(scenario, Scenario::Lease) {
+                    let (connector, _) = config
+                        .outputs
+                        .iter()
+                        .find(|(_, out)| out.mode == SignalPolicy::Hdr)
+                        .unwrap();
+                    session.designate_vkms_lease(connector).unwrap();
+                    config.drm_lease = true;
+                    1
+                } else {
+                    2
+                };
+                session.configure_graphics(config).unwrap();
+                let served = serve(&mut session, commands, results, probe, heads).await;
                 let drained = session.drain().await;
                 served.and(drained).unwrap();
             });
@@ -370,7 +404,7 @@ struct Observations {
 }
 
 impl Observations {
-    fn observe(&mut self, session: &Session) -> bool {
+    fn observe(&mut self, session: &Session) -> usize {
         let status = session.native_status().unwrap();
         assert!(status.vulkan);
         self.pending
@@ -388,8 +422,13 @@ impl Observations {
             assert_eq!(signal.errno, None);
             if session.locked() {
                 // Lock withdraws the desktop receipt before replacing the
-                // pixels. The active link stays SDR throughout the cover.
-                assert_eq!(signal.presented, Some(Encoding::Sdr));
+                // pixels. Only waking for unlock needs a fresh signal.
+                if session.lock_interval().is_some() || signal.settled {
+                    assert_eq!(signal.presented, Some(Encoding::Sdr));
+                } else {
+                    assert_eq!(signal.presented, None);
+                    assert_eq!(out.presented_frame, None);
+                }
                 assert!(!out.direct_active);
                 assert_eq!(out.direct_reason, Some(DirectReason::Locked));
                 assert!(out.fps.is_none() && out.last_frame_us.is_none());
@@ -444,7 +483,7 @@ impl Observations {
                 self.pending.insert(id, sample);
             }
         }
-        active == 2
+        active
     }
 }
 
@@ -550,6 +589,7 @@ async fn serve(
     commands: async_channel::Receiver<Request>,
     replies: mpsc::SyncSender<Reply>,
     mut probe: Option<Probe>,
+    heads: usize,
 ) -> io::Result<()> {
     let mut observations = Observations::default();
     let mut ready = false;
@@ -561,7 +601,7 @@ async fn serve(
     while session.dispatch()? {
         let active = match &mut probe {
             Some(probe) => probe.confirmed(session),
-            None => observations.observe(session),
+            None => observations.observe(session) == heads,
         };
         // The driver has accepted a real atomic update. Pause only the
         // event loop, after flushing clients and before handling its flip.
@@ -694,9 +734,31 @@ async fn serve(
                 probe.as_mut().unwrap().begin(session, change)?;
                 continue;
             }
-            Some(Request::Lock) => {
-                assert!(session.request_lock());
+            Some(Request::Inactive) => {
+                let status = session.native_status().unwrap();
+                if !status.active && status.outputs().next().is_none() {
+                    Some(Reply::Ready)
+                } else {
+                    command = Some(Request::Inactive);
+                    None
+                }
+            }
+            Some(Request::Lock(locker)) => {
+                if let Some(stream) = locker {
+                    session.admit_locker(stream)?;
+                } else {
+                    assert!(session.request_lock());
+                }
                 covering = true;
+                continue;
+            }
+            Some(Request::Standby) => {
+                assert!(session.lock_covered());
+                session.set_lock_display_off(Some(Duration::from_secs(1)))?;
+                if replies.try_send(Reply::Ready).is_err() {
+                    break;
+                }
+                // Dispatch once to start the countdown under confirmed cover.
                 continue;
             }
             None if covering && session.lock_covered() => {

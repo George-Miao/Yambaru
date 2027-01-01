@@ -393,6 +393,20 @@ impl Session {
         Ok(session)
     }
 
+    /// Stock VKMS has no non-desktop property control. Only its isolated
+    /// Vulkan desktop may supply that classification for a guest connector.
+    #[cfg(feature = "test-input")]
+    pub fn designate_vkms_lease(&mut self, connector: &str) -> io::Result<()> {
+        let native = self
+            .native
+            .as_mut()
+            .filter(|native| {
+                matches!(native.route, Route::Lavapipe) && !native.started && self.state.desktop()
+            })
+            .ok_or(io::ErrorKind::Unsupported)?;
+        native.display.designate_vkms_lease(connector)
+    }
+
     /// Isolated Vulkan workspace fixture, with the same VKMS and ICD checks
     /// as the ordinary render fixture. No input-method provider is exposed.
     #[cfg(feature = "test-input")]
@@ -585,6 +599,20 @@ impl Native {
         }
     }
 
+    pub(super) fn sync_leases(&mut self, state: &mut State) -> io::Result<()> {
+        let allowed = self.seat == Activation::Ready
+            && !state.locked()
+            && !self.paused()
+            && self.display.disable_deadline().is_none()
+            && self.screens.iter().any(Screen::ready_for_input);
+        state.leases.sync(
+            &state.display,
+            &mut self.display,
+            allowed,
+            &mut state.retired,
+        )
+    }
+
     pub(super) fn started(&self) -> bool {
         self.started
     }
@@ -603,6 +631,9 @@ impl Native {
         state: &mut State,
         gpu: &mut Option<Box<Pipeline>>,
     ) -> io::Result<()> {
+        if !self.started && state.graphics.drm_lease {
+            self.display.enable_leasing();
+        }
         self.started = true;
         let mut topology = false;
         for event in self

@@ -9,6 +9,7 @@ mod atomic;
 mod card;
 mod display;
 mod heads;
+mod lease;
 mod modeset;
 mod render;
 mod scanout;
@@ -19,6 +20,7 @@ mod timing;
 mod vrr;
 
 pub use display::{Display, Event, Output, OutputId};
+pub use lease::{LeaseDevice, LeaseDeviceId, LeaseId, LeaseOffer, LeaseOfferId};
 pub use render::{RenderFile, RenderNode};
 pub use scanout::{DirectFailure, DirectSource, FlipMode};
 pub use seat::Devices;

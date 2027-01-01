@@ -2250,6 +2250,8 @@ version = "0.1.0"
 dependencies = [
  "async-channel",
  "compio",
+ "drm",
+ "drm-ffi",
  "libc",
  "rustix",
  "tempfile",

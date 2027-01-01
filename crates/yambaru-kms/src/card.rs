@@ -12,6 +12,7 @@ use rustix::fs::{Dev, FileType, Mode as FileMode, OFlags, fstat, major, minor, o
 use rustix::io::Errno;
 
 use crate::heads::Heads;
+use crate::lease::Policy;
 use crate::scanout::{Retired, denied};
 use crate::timing::{Preferences, Timings};
 use crate::{Devices, Event};
@@ -19,7 +20,7 @@ use crate::{Devices, Event};
 // An O_PATH reference pins the inode across lease revocation without keeping
 // a DRM file or master open. A device name or dev_t alone can be reused.
 pub(crate) struct Node {
-    _pin: OwnedFd,
+    pin: OwnedFd,
     fs: Dev,
     inode: u64,
 }
@@ -28,10 +29,14 @@ impl Node {
     pub(crate) fn pin(fd: OwnedFd) -> io::Result<Rc<Self>> {
         let stat = fstat(&fd)?;
         Ok(Rc::new(Self {
-            _pin: fd,
+            pin: fd,
             fs: stat.st_dev,
             inode: stat.st_ino,
         }))
+    }
+
+    pub(crate) fn detached(&self) -> bool {
+        fstat(&self.pin).is_ok_and(|stat| stat.st_nlink == 0)
     }
 
     pub(crate) fn same(&self, other: &Self) -> bool {
@@ -129,6 +134,7 @@ pub(super) fn connect(
     filter: Option<&str>,
     primary: Option<&Primary>,
     retired: &Rc<Retired>,
+    leasing: Policy,
     timings: Preferences<'_>,
     events: &mut Vec<Event>,
 ) -> io::Result<Option<Heads>> {
@@ -138,7 +144,7 @@ pub(super) fn connect(
             .filter(|device| {
                 primary.is_none_or(|pin| pin.matches(device.syspath(), device.devnum()))
             })
-            .map(|device| Card::probe(devices, filter, device, retired, timings, events)),
+            .map(|device| Card::probe(devices, filter, device, retired, leasing, timings, events)),
     )
 }
 
@@ -168,6 +174,7 @@ impl Card {
         filter: Option<&str>,
         device: &udev::Device,
         retired: &Rc<Retired>,
+        leasing: Policy,
         timings: Preferences<'_>,
         events: &mut Vec<Event>,
     ) -> io::Result<Option<Heads>> {
@@ -233,7 +240,7 @@ impl Card {
                 card.get_driver_capability(DriverCapability::AtomicASyncPageFlip),
             )?,
         };
-        Heads::probe(card, driver, nodes, timings, events)
+        Heads::probe(card, driver, nodes, leasing, timings, events)
     }
 
     pub fn revoke(&self) {
@@ -256,28 +263,44 @@ impl Card {
                 && matches!(self.detached(), Ok(true)))
     }
 
-    pub fn link(
+    pub fn port(
         &self,
-        driver: &str,
         handle: connector::Handle,
-        preferences: Preferences<'_>,
-    ) -> io::Result<Option<Link>> {
-        let connector = self.get_connector(handle, true)?;
+        force: bool,
+        policy: Policy,
+    ) -> io::Result<Option<Port>> {
+        let connector = self.get_connector(handle, force)?;
         if connector.state() != connector::State::Connected {
             return Ok(None);
         }
         let mut edid = None;
-        let mut vrr_capable = false;
+        let mut port = Port {
+            non_desktop: policy.designated(&connector),
+            connector,
+            edid: None,
+            vrr_capable: false,
+        };
         for (id, value) in self.get_properties(handle)? {
             if value != 0 {
                 match self.get_property(id)?.name().to_bytes() {
-                    b"non-desktop" => return Ok(None),
-                    b"EDID" => edid = Some(self.get_property_blob(value)?),
-                    b"vrr_capable" => vrr_capable = value == 1,
+                    b"non-desktop" if value > 1 => return Ok(None),
+                    b"non-desktop" => port.non_desktop = true,
+                    b"EDID" => edid = Some(value),
+                    b"vrr_capable" => port.vrr_capable = value == 1,
                     _ => {}
                 }
             }
         }
+        if !port.non_desktop || policy.enabled {
+            // Reprobes can reallocate the blob without changing its contents.
+            port.edid = edid.map(|id| self.get_property_blob(id)).transpose()?;
+        }
+        Ok(Some(port))
+    }
+
+    pub fn link(&self, driver: &str, port: Port, preferences: Preferences<'_>) -> io::Result<Link> {
+        let connector = port.connector;
+        let edid = port.edid;
         let request = preferences(&connector.to_string());
         let Some(timings) = Timings::select(driver, connector.modes(), request) else {
             return Err(io::Error::new(
@@ -285,14 +308,21 @@ impl Card {
                 format!("no usable SDR timing on {driver} {connector}"),
             ));
         };
-        Ok(Some(Link {
+        Ok(Link {
             driver: driver.to_owned(),
             connector,
             edid,
-            vrr_capable,
+            vrr_capable: port.vrr_capable,
             timings,
-        }))
+        })
     }
+}
+
+pub(super) struct Port {
+    pub connector: connector::Info,
+    pub non_desktop: bool,
+    pub edid: Option<Vec<u8>>,
+    vrr_capable: bool,
 }
 
 pub(super) struct Nodes {

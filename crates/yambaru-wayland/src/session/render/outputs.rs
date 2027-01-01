@@ -28,7 +28,12 @@ const LIMIT: usize = 256;
 pub(in crate::session) struct Retired(VecDeque<(Instant, GlobalId)>);
 
 impl Retired {
-    pub(super) fn withdraw(&mut self, display: &DisplayHandle, global: GlobalId, now: Instant) {
+    pub(in crate::session) fn withdraw(
+        &mut self,
+        display: &DisplayHandle,
+        global: GlobalId,
+        now: Instant,
+    ) {
         display.disable_global::<State>(global.clone());
         if self.0.len() == LIMIT {
             display.remove_global::<State>(self.0.pop_front().unwrap().1);
