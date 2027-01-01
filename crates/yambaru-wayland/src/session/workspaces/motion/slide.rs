@@ -8,8 +8,7 @@ use std::time::Duration;
 use yambaru_color::style::Role;
 use yambaru_core::control::{Lifetime, Target, View};
 use yambaru_core::geometry::{Point, Rect};
-use yambaru_core::layout::Expansion;
-use yambaru_core::layout::Mode;
+use yambaru_core::layout::{Expansion, Mode};
 use yambaru_core::motion::{Event, Motion, Sample, Timing, WorkspaceTiming};
 use yambaru_core::navigation::{Axis, Preview};
 use yambaru_core::presented::{Body, Fit, Sizing};
@@ -25,7 +24,7 @@ use crate::session::scene::Layer;
 #[derive(Clone)]
 pub(super) struct Pane {
     pub(super) member: Lifetime,
-    sample: Sample,
+    pub(super) sample: Sample,
     clip: Rect,
     body: Body,
     role: Role,
@@ -252,10 +251,11 @@ impl Picture {
             .iter()
             .filter(|v| v.sample.event != Event::Close && v.sample.opacity > 0.)
             .map(Pane::from)
+            .chain(self.strip.panes().cloned())
             .chain(self.backdrop().iter().cloned())
     }
 
-    fn saved_panes(&self, workspace: WorkspaceId) -> &[Pane] {
+    pub(super) fn saved_panes(&self, workspace: WorkspaceId) -> &[Pane] {
         self.slide
             .as_ref()
             .and_then(|s| s.pages.iter().find(|page| page.id == workspace))
@@ -276,6 +276,22 @@ impl Picture {
             .saved_panes(view.target.placement.workspace)
             .iter()
             .find(|p| p.member == lifetime)?;
+        // A partially scrolled page can return while its trailing tile is
+        // still exposed. Keep both sides on the move clock, not resize_ms.
+        if saved.sample.slot != view.slot
+            && saved.sample.slot.size == view.slot.size
+            && lab.scene.strip_viewport(view.target).is_some()
+        {
+            let mut motion = Motion::track(saved.sample.slot);
+            motion.retarget(saved.sample, view.slot, at, timing);
+            return Some(Pose {
+                motion,
+                lifetime,
+                direct: false,
+                sample: motion.sample(at),
+                stretch: None,
+            });
+        }
         let (to, _) = Pose::goal(lab, view, timing);
         if timing.resize_ms() == 0
             || (saved.sample.slot == view.slot && saved.body == to && saved.sample.opacity == 1.)
@@ -328,13 +344,17 @@ impl Picture {
         }
     }
 
+    pub(super) fn page_offset(&self) -> Point {
+        self.slide.as_ref().map_or(Point { x: 0, y: 0 }, |s| {
+            displacement(s.axis, s.offset).unwrap()
+        })
+    }
+
     // Frozen copies only contain the previously exposed crop. While a
     // workspace is moving, reveal the rest of each eligible neighbor from
     // its live tree, without adding layers to input, capture or feedback.
     pub(super) fn paint_cover(&self, lab: &Workspaces, area: Rect, departing: &mut Departing) {
-        let by = self.slide.as_ref().map_or(Point { x: 0, y: 0 }, |s| {
-            displacement(s.axis, s.offset).unwrap()
-        });
+        let by = self.page_offset();
         for pane in self.backdrop() {
             pane.collect(lab, area, by, departing);
         }
@@ -417,7 +437,12 @@ impl Picture {
         &self,
         target: Target,
     ) -> Option<Sample> {
-        if let Some(pane) = self.backdrop().iter().find(|p| p.member.target() == target) {
+        if let Some(pane) = self
+            .strip
+            .panes()
+            .chain(self.backdrop())
+            .find(|p| p.member.target() == target)
+        {
             return Some(pane.sample);
         }
         let slide = self.slide.as_ref()?;
@@ -436,7 +461,27 @@ impl Picture {
 }
 
 impl Pane {
-    fn collect(
+    pub(super) fn scroll(
+        lab: &Workspaces,
+        member: Lifetime,
+        sample: Sample,
+        area: Rect,
+        role: Role,
+    ) -> Option<Self> {
+        let window = member.target().placement.window;
+        let client = lab.clients.get(lab.members.get(&window)?)?;
+        let geometry = client.surface()?.committed()?.geometry;
+        let body = Fit::new(geometry, sample.slot, sample.slot)?.body();
+        Some(Self {
+            member,
+            sample,
+            clip: area,
+            body,
+            role,
+        })
+    }
+
+    pub(super) fn collect(
         &self,
         lab: &Workspaces,
         area: Rect,

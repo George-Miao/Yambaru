@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use yambaru_core::control::{Change, Click, ColorKey, Grab, Role, Target};
 use yambaru_core::geometry::{Point, Rect, Scale, Size};
-use yambaru_core::layout::{Center, Limits, Mode, Width};
+use yambaru_core::layout::{Center, ColumnEdit, Limits, Mode, Width};
 use yambaru_core::presented::{Hit, Surface};
 use yambaru_core::scene::{Client, Output, Scene};
 use yambaru_core::{OutputId, Placement, SavedOutput, Subscription, WindowId, WorkspaceId};
@@ -110,6 +110,9 @@ fn fitted_pixels_drive_membership_and_grab_loss_not_the_layout_clip() {
         output: dock,
     };
     assert_eq!(scene.control_mut().press(preview, 1), Click::Reject);
+    let hidden = scene.clipped_tiles(b).unwrap();
+    assert_eq!(hidden[0].0.target(), preview);
+    assert_eq!(hidden[0].1, rect(780, 400, 400));
     scene.layout_mut(b).unwrap().pan(195);
     assert_eq!(
         scene.solve(displays, clients).unwrap(),
@@ -226,6 +229,103 @@ fn the_last_reason_retires_a_layout_even_between_solves() {
         slots(&scene, head),
         [(local, rect(0, 400, 400)), (shared, rect(400, 400, 400))]
     );
+}
+
+#[test]
+fn a_crushed_row_cannot_reappear_as_a_departing_tile() {
+    let mut scene = Scene::new(1);
+    let (_, workspace) = connect(&mut scene, "panel");
+    let first = scene.desktop_mut().open(workspace).unwrap();
+    let second = scene.desktop_mut().open(workspace).unwrap();
+    scene.solve(output, mapped).unwrap();
+    let target = scene.control().owner(second).unwrap();
+    let from = scene.control().lifetime(target).unwrap();
+    assert!(scene.edit_column(from, ColumnEdit::StackLeft, |_| true));
+    scene.desktop_mut().open(workspace).unwrap();
+    scene.desktop_mut().open(workspace).unwrap();
+    scene.solve(output, mapped).unwrap();
+    // New columns can be inserted next to the focus. Pan all the way
+    // right, rather than centering the most recently opened one.
+    let layout = scene.layout_mut(workspace).unwrap();
+    layout.pan(i32::MAX);
+    layout.gaps.outer = 5;
+    layout.reserved.top = 20;
+    scene
+        .solve(
+            |id| Output {
+                area: rect(0, 810, 130),
+                ..output(id)
+            },
+            |id| Client {
+                limits: Limits::new(Size::new(1, 80).unwrap(), Size::new(800, 400).unwrap())
+                    .unwrap(),
+                ..mapped(id)
+            },
+        )
+        .unwrap();
+    for (window, y) in [(first, 25), (second, 75)] {
+        let crop = scene
+            .strip_viewport(Target {
+                placement: Placement { window, workspace },
+                ..target
+            })
+            .unwrap();
+        assert_eq!(crop.origin, Point { x: 5, y });
+        assert_eq!(crop.size, Size::new(800, 50).unwrap());
+    }
+    let layout = scene.layout_mut(workspace).unwrap();
+    layout.gaps.outer = 0;
+    layout.reserved.top = 0;
+    layout.pan(i32::MAX);
+    scene
+        .solve(
+            |id| Output {
+                area: rect(0, 800, 1),
+                ..output(id)
+            },
+            mapped,
+        )
+        .unwrap();
+
+    let hidden = scene.clipped_tiles(workspace).unwrap();
+    let stack = hidden.iter().filter(|(member, _)| {
+        let id = member.target().placement.window;
+        id == first || id == second
+    });
+    assert_eq!(
+        stack.count(),
+        1,
+        "only one row owns the single available pixel"
+    );
+}
+
+#[test]
+fn overflow_on_another_output_also_withdraws_offscreen_geometry() {
+    let mut scene = Scene::new(1);
+    let (first, a) = connect(&mut scene, "panel");
+    let (second, b) = connect(&mut scene, "dock");
+    for _ in 0..4 {
+        scene.desktop_mut().open(a).unwrap();
+        scene.desktop_mut().open(b).unwrap();
+    }
+    scene.solve(output, mapped).unwrap();
+    assert!(scene.clipped_tiles(a).is_some() && scene.clipped_tiles(b).is_some());
+    for failing in [first, second] {
+        scene
+            .solve(
+                |id| {
+                    let mut head = output(id);
+                    if id == failing {
+                        head.area = rect(i32::MAX, 200, 300);
+                    }
+                    head
+                },
+                mapped,
+            )
+            .unwrap_err();
+        assert!(scene.clipped_tiles(a).is_none() && scene.clipped_tiles(b).is_none());
+        scene.solve(output, mapped).unwrap();
+    }
 }
 
 #[test]

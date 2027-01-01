@@ -1,5 +1,6 @@
 mod columns;
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::ops::Range;
 
@@ -473,8 +474,25 @@ pub(crate) struct Projection {
     anchor: Option<(WindowId, i64)>,
     offset: i64,
     pub(super) view: Option<Rect>,
+    // Only populated if client minimums exceed the space for their rows.
+    // The crop spans the entire scroll axis, even for an offscreen cell.
+    pub(crate) row_clips: BTreeMap<WindowId, Option<Rect>>,
     pub(super) divider: Option<Divider>,
     pub(super) cut: Option<Cut>,
+}
+
+impl Projection {
+    // Rows that have no cell and unselected tabs are not travelling tiles,
+    // even if their constrained size would put them inside the viewport.
+    pub(crate) fn strip(&self) -> Option<(Rect, impl Iterator<Item = &Slot>)> {
+        let viewport = self.view.filter(|_| self.plan.mode.is_strip())?;
+        let tiles = self.plan.slots.iter().filter(|slot| {
+            slot.layer == Layer::Tile
+                && slot.tab != Some(Tab::Hidden)
+                && !matches!(self.row_clips.get(&slot.window), Some(None))
+        });
+        Some((viewport, tiles))
+    }
 }
 
 impl Layout {
@@ -584,6 +602,7 @@ impl Layout {
             anchor: None,
             offset: 0,
             view: None,
+            row_clips: BTreeMap::new(),
             divider: None,
             cut: None,
         };
@@ -682,8 +701,14 @@ impl Layout {
                     Edit::Masters { window, .. } => Some(window),
                     _ => self.deck.opening,
                 };
-                let active =
-                    plan.stack(members, Some(selected), request, column, view, &mut mapping);
+                let active = projection.plan.stack(
+                    members,
+                    Some(selected),
+                    request,
+                    column,
+                    view,
+                    &mut mapping,
+                );
                 if self.mode == Mode::Deck {
                     projection.deck = active;
                 }
@@ -692,11 +717,14 @@ impl Layout {
                     origin: point(x, i64::from(view.origin.y))?,
                     size: Size::new(band.width, view.size.height()).unwrap(),
                 };
-                plan.crushed_masters(rows, column, focus, &mut mapping)?;
+                projection
+                    .plan
+                    .crushed_masters(rows, column, focus, &mut mapping)?;
             } else {
-                plan.split(rows, x, band.width, view, self.gaps.inner, focus)?;
+                projection.split(rows, x, band.width, view, self.gaps.inner, focus)?;
             }
         }
+        let plan = &mut projection.plan;
         if width == 1
             && let Some(active) = projection.deck
         {
@@ -1066,7 +1094,9 @@ impl Plan {
         }
         Ok(())
     }
+}
 
+impl Projection {
     fn split(
         &mut self,
         rows: &[Row],
@@ -1093,12 +1123,24 @@ impl Plan {
             let clip = Size::new(width, cell)
                 .and_then(|size| rect.intersection(Rect { origin, size }))
                 .and_then(|bounds| bounds.intersection(view));
-            self.slots.push(Slot {
+            if self.plan.mode.is_strip() && cell < rect.size.height() {
+                let crop = Size::new(view.size.width(), cell).map(|size| {
+                    self.plan.mode.rect(Rect {
+                        origin: Point {
+                            x: view.origin.x,
+                            y: origin.y,
+                        },
+                        size,
+                    })
+                });
+                self.row_clips.insert(row.id, crop);
+            }
+            self.plan.slots.push(Slot {
                 window: row.id,
                 layer: Layer::Tile,
                 tab: None,
-                rect: self.mode.rect(rect),
-                clip: clip.map(|area| self.mode.rect(area)),
+                rect: self.plan.mode.rect(rect),
+                clip: clip.map(|area| self.plan.mode.rect(area)),
             });
             y += i64::from(cell) + i64::from(gap);
         }

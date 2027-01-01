@@ -1,6 +1,6 @@
 # Yambaru TODO
 
-**Next: [S10.1](#s10).** Trace first presentation and repeat the Framework comparison when a foreground run is authorized.
+**Active: [S10.1](#s10).** Investigate uneven workspace frame pacing on the Framework.
 
 ## Delivery map
 
@@ -84,6 +84,7 @@ Framework Laptop 13 Pro: Linux 7.3.9, Intel `xe`, `eDP-1` at 2880x1920, 120 Hz, 
 - [x] **S06.2** Navigate, move, share and resize windows while respecting popup and modal grabs. Keep status in IPC, not over windows.
 - [x] **S06.3** Handle keyboard layouts, repeat, inhibition, paired key releases, input settings and device switches. Exercise private IME focus.
 - [x] **S06.4** Match painted and interactive shapes. Support styling, reduced motion, niri spring timing, fullscreen without squeezing and interrupted workspace changes.
+- [x] **S06.4** Keep incoming and departing tiles aligned when scrolling in either direction, reversing a workspace switch or rejecting a frame.
 - [ ] **S06.4** Check motion, gesture landing and remapped navigation on the Framework.
 - [ ] **S06.5** Support a trusted input method in a normal login. Test composition and candidates across scales, revocation on lock and recovery after provider exit.
 - [ ] **S06.6** Bring blur and custom effects to the desktop. Preserve interruptible timing and reduced motion, reject invalid reloads and exclude private pixels from effects and exports.
@@ -125,7 +126,7 @@ Framework Laptop 13 Pro: Linux 7.3.9, Intel `xe`, `eDP-1` at 2880x1920, 120 Hz, 
 
 - [x] **S10.1** [Compare rendering and motion](references/Compositor-Motion.md) and automate terminal and browser actions on Yambaru, niri and Hyprland.
 - [x] **S10.1** Show unchanged tiles on the first frame after focus, swaps and workspace return. Verified both directions with idle clients, late replies and a full configure queue.
-- [ ] **S10.1** Repeat the 120 Hz Framework comparison against the baseline below. Keep guest and physical results separate.
+- [ ] **S10.1** Investigate the 40 to 60 FPS seen while scrolling and switching workspaces. Repeat the 120 Hz Framework comparison against the baseline below. Keep guest and physical results separate.
 - [ ] **S10.1** Trace dispatch, configure, commit, GPU readiness and first confirmed flip. Separate distinct Tern images, small and full redraws and display completions. Measure physical pointer and typing latency.
 - [ ] **S10.1** Collect per-output median and p99 input, preparation, recording, submission and GPU times plus missed deadlines during scrolling, SDR capture and slow subscriptions on mixed-refresh HDR and SDR hardware. Bound background rates. Try a render thread only if justified.
 - [x] **S10.2** Verify scale-1 SDR direct scanout against composition in VKMS. Add opt-in VRR, temperature controls and escapable pointer constraints.

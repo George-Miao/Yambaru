@@ -1,4 +1,5 @@
 mod focus;
+mod strip;
 mod swipe;
 
 use std::path::Path;

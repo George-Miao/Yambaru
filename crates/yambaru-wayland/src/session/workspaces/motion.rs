@@ -2,6 +2,7 @@
 //! transform is confirmed. Retargeting and damage always start at that receipt.
 
 mod slide;
+mod strip;
 
 use std::io;
 use std::rc::Rc;
@@ -260,6 +261,7 @@ pub(super) struct Picture {
     pub(super) snapshots: Vec<(Target, Snapshot)>,
     styled: bool,
     slide: Option<slide::Slide>,
+    strip: strip::Strip,
     swipe: Vec<slide::Pane>,
     // Only lifetimes actually hidden by fullscreen are restored without an
     // opening animation. Do not hold their textures after coverage completes.
@@ -284,7 +286,11 @@ impl Picture {
     }
 
     fn active(&self) -> bool {
-        self.sliding() || self.visuals.iter().any(|v| v.sample.active)
+        self.has_departures() || self.visuals.iter().any(|v| v.sample.active)
+    }
+
+    pub(super) fn has_departures(&self) -> bool {
+        self.sliding() || self.strip.active()
     }
 
     pub(super) fn sliding(&self) -> bool {
@@ -354,6 +360,14 @@ impl Picture {
             } else {
                 motion.retarget(prev.sample, view.slot, self.at, timing);
             }
+            motion
+        } else if let Some((mut motion, sample)) = shown.and_then(|d| {
+            let (motion, sample) = d.picture.strip.motion(lifetime, d.picture.at)?;
+            lab.scene.strip_viewport(target)?;
+            let layout = lab.scene.layout(target.placement.workspace)?;
+            (d.targets.layout == Some(layout.mode())).then_some((motion, sample))
+        }) {
+            motion.retarget(sample, view.slot, self.at, timing);
             motion
         } else if prior
             .and_then(|p| p.covered.as_deref())
@@ -540,7 +554,7 @@ impl Picture {
         // Even a full repaint must record the landed popups and children:
         // the next partial frame may need to erase them after dismissal.
         if invalidation == Invalidation::Window
-            && (self.sliding() || prior.is_some_and(Self::sliding))
+            && (self.has_departures() || prior.is_some_and(Self::has_departures))
         {
             self.damage.push(full);
             return;

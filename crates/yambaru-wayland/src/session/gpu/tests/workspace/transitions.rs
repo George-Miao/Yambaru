@@ -160,6 +160,62 @@ fn adjacent_workspaces_slide_together_in_both_directions() {
     });
 }
 
+#[test]
+#[ignore = "requires isolated Lavapipe"]
+fn strip_reversal_keeps_the_last_presented_crop() {
+    render_desktop(async |session| {
+        desktop(session);
+        let (first, _a) = half_width(session, [55; 2]).await;
+        settle(session).await;
+        let (_second, _b) = half_width(session, [95; 2]).await;
+        settle(session).await;
+        let (_third, _c) = half_width(session, [155; 2]).await;
+        settle(session).await;
+        let (last, _d) = half_width(session, [215; 2]).await;
+        settle(session).await;
+        session.state.shortcut(Action::FocusLeft, None);
+        settle(session).await;
+        animate(session).await;
+
+        let at = |s: &Session, x: usize| s.state.workspace_target_at((x as f64, 120.).into());
+        assert_eq!(at(session, 639), Some(last.owner));
+        session.state.shortcut(Action::FocusLeft, None);
+        settle(session).await;
+        session.workspace_time(PERIOD / 4).unwrap();
+        let frame = wait(session, 0).await;
+        let pixels = session.resolved(0, Kind::Sdr).unwrap().1.as_chunks::<4>().0;
+        let seam = (0..640).find(|&x| pixels[120 * 640 + x][0] > 180).unwrap();
+        assert!((481..640).contains(&seam));
+        check(pixels, seam - 1, 120, 155);
+        check(pixels, seam, 120, 215);
+        assert!(session.flip(frame, session.state.started.elapsed(), frame.frame));
+        settle(session).await;
+        assert_eq!(at(session, seam), None, "departing tile took input");
+        let public = super::super::cast::capture(session).await;
+        check(public.as_chunks::<4>().0, seam, 120, 0);
+
+        session.workspace_time(PERIOD * 3 / 4).unwrap();
+        let rejected = wait(session, 0).await;
+        let pixels = session.resolved(0, Kind::Sdr).unwrap().1.as_chunks::<4>().0;
+        check(pixels, 0, 120, 55);
+        check(pixels, 159, 120, 95);
+        assert_ne!(at(session, 0), Some(first.owner));
+        session.state.shortcut(Action::FocusRight, None);
+        assert!(session.fail(rejected));
+        let reversed = wait(session, 0).await;
+        let pixels = session.resolved(0, Kind::Sdr).unwrap().1.as_chunks::<4>().0;
+        check(pixels, seam - 1, 120, 155);
+        check(pixels, seam, 120, 215);
+        assert_eq!(at(session, seam), None);
+        assert!(session.flip(reversed, session.state.started.elapsed(), reversed.frame));
+        settle(session).await;
+        assert_eq!(at(session, seam), Some(last.owner));
+        session.workspace_time(PERIOD * 2).unwrap();
+        settle(session).await;
+        assert_eq!(session.workspace_scene_active(0), Some(false));
+    });
+}
+
 async fn width(session: &mut Session, tile: &Tile, shade: u8) -> f64 {
     let frame = wait(session, 0).await;
     let pixels = session.resolved(0, Kind::Sdr).unwrap().1.as_chunks::<4>().0;

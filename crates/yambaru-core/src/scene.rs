@@ -8,6 +8,7 @@ mod terminal;
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::rc::Rc;
 
 pub use focus::{Neighbor, Reveal, ScratchChange, valid_shortcut_name};
 pub use recent::{Choice, Visit, WindowScope};
@@ -62,6 +63,14 @@ struct WorkspaceLayout {
     admission: Option<WindowId>,
 }
 
+#[derive(Debug)]
+struct Strip {
+    workspace: WorkspaceId,
+    viewport: Rect,
+    row_clips: BTreeMap<WindowId, Option<Rect>>,
+    clipped: Option<Rc<[(Lifetime, Rect)]>>,
+}
+
 // A release and a client commit may arrive in the same dispatch. Resolve
 // the edit once against the limits and geometry about to be published.
 #[derive(Debug)]
@@ -80,6 +89,7 @@ pub struct Scene {
     control: Control,
     revealing: Option<Reveal>,
     order: Vec<Target>,
+    strips: Vec<Strip>,
 }
 
 impl Scene {
@@ -90,6 +100,7 @@ impl Scene {
             control: Control::default(),
             revealing: None,
             order: Vec::new(),
+            strips: Vec::new(),
         }
     }
 
@@ -187,6 +198,35 @@ impl Scene {
             .filter_map(|&target| self.control.view(target))
     }
 
+    /// The tile viewport includes neither panel reservations nor outer
+    /// gaps. A floating or expanded window does not follow this crop.
+    pub fn strip_viewport(&self, target: Target) -> Option<Rect> {
+        let placement = target.placement;
+        let strip = self
+            .strips
+            .iter()
+            .find(|s| s.workspace == placement.workspace)?;
+        if self.layout(placement.workspace)?.layer(placement.window) != Some(Layer::Tile) {
+            return None;
+        }
+        strip
+            .row_clips
+            .get(&placement.window)
+            .copied()
+            .unwrap_or(Some(strip.viewport))
+    }
+
+    /// Fully clipped mapped strip tiles, ordered by window. A frame
+    /// can keep their positions for motion without retaining any client
+    /// images or granting control, feedback or input to a hidden target.
+    pub fn clipped_tiles(&self, workspace: WorkspaceId) -> Option<Rc<[(Lifetime, Rect)]>> {
+        self.strips
+            .iter()
+            .find(|s| s.workspace == workspace)?
+            .clipped
+            .clone()
+    }
+
     /// Passive paint order for a workspace on this output generation. Call
     /// after `solve` has materialized membership. `None` rejects a stale host
     /// or unsynchronized join; an empty workspace returns `Some(Vec::new())`.
@@ -245,6 +285,7 @@ impl Scene {
         }
         let mut clients = BTreeMap::new();
         let mut views = Vec::new();
+        self.strips.clear();
         for (&workspace, state) in &mut self.layouts {
             state.sync_members(desktop, workspace);
             let edges = state.edges.drain(..);
@@ -287,6 +328,7 @@ impl Scene {
             let mut propose = |layout: &mut Layout, desktop: &Desktop| {
                 layout.propose(head.area).map_err(|source| {
                     self.order.clear();
+                    self.strips.clear();
                     self.revealing = None;
                     SolveError {
                         source,
@@ -326,6 +368,39 @@ impl Scene {
             // A fallback tab chosen for a clipped viewer must not displace
             // the terminal when its borrowed slot is returned.
             state.layout.accept(&projection);
+            let Some((viewport, tiles)) = projection.strip() else {
+                continue;
+            };
+            // Use the final fitted views, not just slot.clip: a narrow
+            // client can have nothing but its letterbox bars on screen.
+            let mut visible = views[start..].iter().peekable();
+            let mut clipped = Vec::new();
+            for slot in tiles {
+                if visible
+                    .next_if(|v| v.target.placement.window == slot.window)
+                    .is_some()
+                    || clients[&slot.window].geometry.is_none()
+                {
+                    continue;
+                }
+                let target = Target {
+                    placement: Placement {
+                        window: slot.window,
+                        workspace,
+                    },
+                    output: id,
+                };
+                if let Some(member) = Lifetime::eligible(desktop, target) {
+                    clipped.push((member, slot.rect));
+                }
+            }
+            clipped.sort_unstable_by_key(|(member, _)| member.target().placement.window);
+            self.strips.push(Strip {
+                workspace,
+                viewport,
+                row_clips: projection.row_clips,
+                clipped: (!clipped.is_empty()).then(|| clipped.into()),
+            });
         }
         self.order.clear();
         self.order.extend(

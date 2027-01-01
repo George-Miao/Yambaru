@@ -130,6 +130,7 @@ in
         set -- \
           session::gpu::tests::workspace::transitions::fullscreen_never_squeezes_a_fixed_width_stripe \
           session::gpu::tests::workspace::transitions::adjacent_workspaces_slide_together_in_both_directions \
+          session::gpu::tests::workspace::transitions::strip_reversal_keeps_the_last_presented_crop \
           session::gpu::tests::workspace::transitions::fullscreen_reply_on_a_departing_page_survives_reversal \
           session::gpu::tests::workspace::unanswered_resize_gates_only_the_affected_head \
           session::gpu::tests::workspace::passive_receipts_follow_only_visible_or_authority_changes \

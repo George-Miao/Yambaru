@@ -701,7 +701,8 @@ impl WorkspaceFrame {
         let old = &shown.targets;
         let new = &self.targets;
         !self.damage().is_empty()
-            || self.picture.sliding() || shown.picture.sliding()
+            || self.picture.has_departures() || shown.picture.has_departures()
+            || !self.picture.same_strip(&shown.picture)
             || shown.magnification != self.magnification
             || shown.workspace != self.workspace
             || shown.focus_revision != self.focus_revision
@@ -879,6 +880,14 @@ impl State {
                 profile.timing,
                 &mut plan.departing,
             );
+            plan.picture.scroll(
+                lab,
+                output,
+                spec.area,
+                plan.workspace,
+                profile.timing,
+                &mut plan.departing,
+            );
         }
         let control = lab.scene.control();
         let layout = lab.scene.layout(plan.workspace);
@@ -930,7 +939,8 @@ impl State {
             let mut offscreen = false;
             let frame = match (&pose, style) {
                 (Some(pose), Some(style)) => {
-                    let (clip, sizing) = pose.projection(view, spec.area);
+                    let area = lab.scene.strip_viewport(target).unwrap_or(spec.area);
+                    let (clip, sizing) = pose.projection(view, area);
                     viewport = clip;
                     let local = pose.sample.slot;
                     let projected = plan.picture.place(local, clip, sizing);
