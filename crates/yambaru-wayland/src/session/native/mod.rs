@@ -4,7 +4,6 @@
 
 use std::{
     io,
-    rc::Rc,
     task::{Context, Poll},
     time::Instant,
 };
@@ -18,7 +17,11 @@ use smithay::{
 };
 use yambaru_color::{Target as Destination, Temperature};
 use yambaru_kms::{Display, Encoding, Event, FlipMode, FrameRefresh, OutputId, SignalFailure, SignalState, TimingFallback, VrrState};
-use yambaru_render::{DrmNode, Frame, Renderer};
+use yambaru_render::Frame;
+#[cfg(feature = "test-input")]
+use yambaru_render::Renderer;
+
+use self::route::Route;
 
 #[cfg(all(test, feature = "test-input"))]
 pub(in crate::session) use rate::sample_fps;
@@ -36,6 +39,7 @@ mod power;
 mod present;
 mod primary;
 mod rate;
+pub(super) mod route;
 mod signal;
 pub use primary::DirectReason;
 pub(super) mod slot;
@@ -52,6 +56,11 @@ pub struct NativeOutput<'a> {
 
     /// DRM primary node (major, minor) for this output generation.
     pub drm_primary: (u32, u32),
+    /// A requested, verified render node. Absent on the default or fallback
+    /// route.
+    pub drm_render: Option<(u32, u32)>,
+    /// This renderer requires composition even for a fullscreen client.
+    pub cross_device: bool,
 
     pub connector: &'a str,
     /// A display-only sink has no workspace, even if its source is unplugged.
@@ -102,6 +111,7 @@ pub struct NativeStatus<'a> {
     /// The active composition pipeline is Vulkan rather than Pixman.
     pub vulkan: bool,
 
+    route: &'a Route,
     screens: &'a [Screen],
     display: &'a Display,
     state: &'a State,
@@ -141,6 +151,8 @@ impl NativeStatus<'_> {
                 generation: screen.mode.id.get(),
                 driver: &screen.mode.driver,
                 drm_primary: screen.mode.primary,
+                drm_render: self.route.render_device(),
+                cross_device: self.route.cross_device(),
                 connector: &screen.mode.connector,
                 mirror_of: config.and_then(|output| output.mirror_of.as_deref()),
                 mirrored_frame: self.mirrored_frame(screen),
@@ -216,10 +228,8 @@ pub(super) struct Native {
     standby: Option<power::Standby>,
     seat: Activation,
     screens: Vec<Screen>,
-    software: bool,
+    route: Route,
     started: bool,
-    #[cfg(feature = "test-input")]
-    vkms_fixture: bool,
     next_frame: u64,
     pending_config: Option<Config>,
 }
@@ -308,10 +318,8 @@ impl Session {
             standby: None,
             seat: Activation::Disabled,
             screens: Vec::new(),
-            software: false,
+            route: Route::Pending,
             started: false,
-            #[cfg(feature = "test-input")]
-            vkms_fixture: false,
             next_frame: 1,
             pending_config: Some(config),
         }));
@@ -319,7 +327,7 @@ impl Session {
     }
 
     /// Bind a native desktop with workspace navigation and XDG activation.
-    /// The first output selects the same renderer as [`Self::bind_native`].
+    /// Configure any preferred render node before the first dispatch.
     /// Install the configured keyboard profile before dispatching. F12 is a
     /// client key here, not a reserved callback.
     pub fn bind_desktop(
@@ -342,7 +350,7 @@ impl Session {
         binding: impl FnMut() + 'static,
     ) -> io::Result<Self> {
         let mut session = Self::bind_native(socket, Some("vkms"), config, binding)?;
-        session.native.as_mut().unwrap().software = true;
+        session.native.as_mut().unwrap().route = Route::Pixman;
         session.state.enable_workspaces()?;
         Ok(session)
     }
@@ -368,7 +376,7 @@ impl Session {
         }
         let mut session = Self::bind_native(socket, Some("vkms"), config, binding)?;
         session.gpu = Some(Pipeline::new(&mut session.state, renderer, None)?);
-        session.native.as_mut().unwrap().vkms_fixture = true;
+        session.native.as_mut().unwrap().route = Route::Lavapipe;
         Ok(session)
     }
 
@@ -426,6 +434,7 @@ impl Session {
         Some(NativeStatus {
             active: native.seat != Activation::Disabled,
             vulkan: self.gpu.is_some(),
+            route: &native.route,
             screens: &native.screens,
             display: &native.display,
             state,
@@ -811,7 +820,7 @@ impl Native {
                 let pointer = input.has_pointer();
                 // The isolated KMS renderer has a separate virtual pointer.
                 #[cfg(feature = "test-input")]
-                let pointer = pointer || self.vkms_fixture;
+                let pointer = pointer || matches!(self.route, Route::Lavapipe);
                 state.pointer_device(pointer);
             }
         }
@@ -1037,48 +1046,7 @@ impl Native {
         gpu: &mut Option<Box<Pipeline>>,
         mode: yambaru_kms::Output,
     ) -> io::Result<()> {
-        let (major, minor) = mode.primary;
-        let node = DrmNode { major, minor };
-        #[cfg(feature = "test-input")]
-        let software_fixture = self.vkms_fixture && mode.driver == "vkms";
-        #[cfg(not(feature = "test-input"))]
-        let software_fixture = false;
-        if gpu.is_some() && !software_fixture {
-            // UUIDs as well as device numbers must match after a reprobe.
-            // Never migrate live client resources to a different device.
-            if !state
-                .buffers
-                .renderer()
-                .matches_node(node)
-                .map_err(io::Error::other)?
-            {
-                return Err(io::Error::other(
-                    "DRM device changed; restart the graphics session",
-                ));
-            }
-            if self.screens.is_empty() {
-                let device = self.display.open_render(mode.id)?.map(Rc::new);
-                state.buffers.set_device(&state.display, device);
-            }
-        } else if gpu.is_none() && !self.software {
-            // A zero-output session may already own Smithay SHM attachments.
-            // Never mix buffer owners or change the backend underneath them.
-            if !state.committed && mode.driver != "vkms" {
-                match Renderer::new(Some(node)) {
-                    Ok(renderer) => {
-                        // Released client buffers will live on this renderer.
-                        // A connector outage must not select a different card.
-                        self.display.pin_primary(mode.id)?;
-                        let device = self.display.open_render(mode.id)?.map(Rc::new);
-                        *gpu = Some(Pipeline::new(state, renderer, device)?);
-                    }
-                    Err(error) => eprintln!(
-                        "Vulkan unavailable for DRM {major}:{minor}: {error}; using Pixman"
-                    ),
-                }
-            }
-            self.software = gpu.is_none();
-        }
+        self.connect_renderer(state, gpu, &mode)?;
         let config = state
             .graphics
             .outputs
@@ -1149,7 +1117,7 @@ impl Native {
                 gpu.remove(head);
             }
             if self.screens.is_empty() {
-                state.buffers.set_device(&state.display, None);
+                self.route.disconnected(state);
             }
         }
         if removed.mirror.is_some() {

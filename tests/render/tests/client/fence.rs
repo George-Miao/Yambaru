@@ -41,22 +41,25 @@ const DMA_BUF_EXPORT_SYNC_FILE: libc::c_ulong = libc::_IOWR::<Export>(b'b' as u3
 const VGEM_FENCE_WRITE: u32 = 1;
 const DMA_BUF_SYNC_READ: u32 = 1;
 
+pub(super) fn vgem() -> File {
+    assert_eq!(env::var("YAMBARU_RENDER_KVM").as_deref(), Ok("1"));
+    File::options()
+        .read(true)
+        .write(true)
+        .open(env::var_os("YAMBARU_RENDER_VGEM").expect("guest VGEM render node"))
+        .expect("open guest VGEM")
+}
+
 #[derive(Debug)]
-pub(super) struct Fence {
-    device: File,
+pub(super) struct Fence<D> {
+    device: D,
     id: u32,
     acquire: OwnedFd,
 }
 
-impl Fence {
-    pub(super) fn attach(dma: BorrowedFd<'_>) -> Self {
-        assert_eq!(env::var("YAMBARU_RENDER_KVM").as_deref(), Ok("1"));
-        let device = File::options()
-            .read(true)
-            .write(true)
-            .open(env::var_os("YAMBARU_RENDER_VGEM").expect("guest VGEM render node"))
-            .expect("open guest VGEM");
-        let fd = device.as_raw_fd();
+impl<D: AsFd> Fence<D> {
+    pub(super) fn attach(device: D, dma: BorrowedFd<'_>) -> Self {
+        let fd = device.as_fd().as_raw_fd();
         let mut prime = Prime {
             handle: 0,
             flags: 0,
@@ -111,7 +114,8 @@ impl Fence {
         };
         // SAFETY: the live VGEM file owns the fence and only reads this C
         // request.
-        let rc = unsafe { libc::ioctl(self.device.as_raw_fd(), VGEM_FENCE_SIGNAL, &signal) };
+        let rc =
+            unsafe { libc::ioctl(self.device.as_fd().as_raw_fd(), VGEM_FENCE_SIGNAL, &signal) };
         // VGEM expires abandoned writers after ten seconds. Expiration is not a
         // successful signal.
         assert_eq!(rc, 0, "signal VGEM writer: {}", io::Error::last_os_error());

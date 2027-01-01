@@ -465,7 +465,6 @@ impl CompositorHandler for State {
         subsurface::apply_offsets(surface);
         self.commit_icon(surface);
         self.tablets.commit_cursor(surface);
-        self.committed = true;
         if self.workspaces.is_some() && !buffer::prepare_projection(surface) {
             return;
         }

@@ -234,6 +234,7 @@ struct Desktop {
     #[serde(default)]
     workspace_groups: BTreeMap<String, String>,
 
+    render_node: Option<String>,
     idle_lock_seconds: Option<u64>,
     lock_display_off_seconds: Option<u64>,
     #[serde(default)]
@@ -1154,12 +1155,19 @@ fn resolve(
     profiles: &mut icc::Profiles,
     stage: &mut &'static str,
 ) -> io::Result<ProfileSet> {
-    *stage = "check desktop idle lock, autostart and shell commands";
+    *stage = "check desktop settings";
     let desktop = policy != Policy::Native;
     if !desktop && file.desktop.is_some() {
         return Err(invalid("[desktop] requires --desktop"));
     }
     let settings = file.desktop.unwrap_or_default();
+    *stage = "check desktop.render_node";
+    let render_node = settings
+        .render_node
+        .as_deref()
+        .map(str::parse)
+        .transpose()?;
+    *stage = "check desktop idle lock, autostart and shell commands";
     let idle_lock = desktop_delay("idle_lock_seconds", settings.idle_lock_seconds)?;
     let lock_display_off = desktop_delay(
         "lock_display_off_seconds",
@@ -1260,6 +1268,7 @@ fn resolve(
         window,
     } = file.scene;
     let mut graphics = GraphicsConfig {
+        render_node,
         outputs: BTreeMap::new(),
         private_apps,
         effect: None,

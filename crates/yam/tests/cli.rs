@@ -289,17 +289,13 @@ fn reload_rejects_operands_before_contacting_an_unsupported_session() {
     );
 }
 
-#[test]
-fn snapshot_exposes_the_current_native_sample_at_the_top_level() {
-    let dir = tempfile::Builder::new()
-        .permissions(Permissions::from_mode(0o700))
-        .tempdir()
-        .unwrap();
-    let socket = dir.path().join("yambaru.sock");
+fn native_report() -> Report {
     let direct = Output {
         generation: 3,
         driver: "vkms".into(),
         drm_primary: Some((226, 1)),
+        drm_render: None,
+        cross_device: false,
         connector: "Virtual-2".into(),
         width: 1920,
         height: 1080,
@@ -343,7 +339,7 @@ fn snapshot_exposes_the_current_native_sample_at_the_top_level() {
         backend: Some(Backend::Vulkan),
         workspace: None,
     };
-    let report = Report {
+    Report {
         active: true,
         lock: None,
         outputs: vec![
@@ -351,6 +347,8 @@ fn snapshot_exposes_the_current_native_sample_at_the_top_level() {
                 generation: 2,
                 driver: "vkms".into(),
                 drm_primary: Some((226, 1)),
+                drm_render: None,
+                cross_device: false,
                 connector: "Virtual-1".into(),
                 width: 1280,
                 height: 720,
@@ -464,7 +462,15 @@ fn snapshot_exposes_the_current_native_sample_at_the_top_level() {
             first_motion_after_press_us: Some(13_557),
             ..Seat::default()
         },
-    };
+    }
+}
+
+fn native_snapshot(report: Report) -> Value {
+    let dir = tempfile::Builder::new()
+        .permissions(Permissions::from_mode(0o700))
+        .tempdir()
+        .unwrap();
+    let socket = dir.path().join("yambaru.sock");
     let (stop, server) = start(&socket, Some(report), None);
     let output = Command::new(env!("CARGO_BIN_EXE_yam"))
         .arg("snapshot")
@@ -476,6 +482,47 @@ fn snapshot_exposes_the_current_native_sample_at_the_top_level() {
     assert!(output.status.success(), "{output:?}");
     let snapshot: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(snapshot["type"], "snapshot");
+    snapshot
+}
+
+#[test]
+fn snapshot_distinguishes_a_render_node_from_a_cross_device_copy() {
+    let mut report = native_report();
+    for head in &mut report.outputs {
+        head.drm_render = Some((226, 129));
+    }
+    let local = native_snapshot(report.clone());
+    let direct = &local["native"]["outputs"][1];
+    assert_eq!(direct["drm_render"], serde_json::json!([226, 129]));
+    assert_eq!(direct["cross_device"], false);
+    assert_eq!(direct["direct_scanout"]["async_active"], true);
+
+    for head in &mut report.outputs {
+        head.cross_device = true;
+        let direct = head.direct_scanout.as_mut().unwrap();
+        direct.active = false;
+        direct.async_active = false;
+        direct.reason = None;
+    }
+    let copied = native_snapshot(report);
+    let outputs = copied["native"]["outputs"].as_array().unwrap();
+    assert_eq!(outputs.len(), 2);
+    for head in outputs {
+        assert_eq!(head["drm_primary"], serde_json::json!([226, 1]));
+        assert_eq!(head["drm_render"], serde_json::json!([226, 129]));
+        assert_eq!(head["cross_device"], true);
+        // v1 decoders reject unknown enum tags. The route must be additive.
+        let v1: DirectScanout = serde_json::from_value(head["direct_scanout"].clone()).unwrap();
+        assert_eq!(v1.reason, None);
+        assert_eq!(head["direct_scanout"]["active"], false);
+        assert_eq!(head["direct_scanout"]["async_active"], false);
+    }
+    assert_eq!(outputs[1]["direct_scanout"]["allow_tearing"], true);
+}
+
+#[test]
+fn snapshot_exposes_the_current_native_sample_at_the_top_level() {
+    let snapshot = native_snapshot(native_report());
     let native = &snapshot["native"];
     assert!(native.get("lock").is_none());
     assert!(native.get("output").is_none());
@@ -484,6 +531,8 @@ fn snapshot_exposes_the_current_native_sample_at_the_top_level() {
     assert_eq!(outputs[0]["generation"], 2);
     assert_eq!(outputs[0]["presented_frame"], 9);
     assert_eq!(outputs[0]["drm_primary"], serde_json::json!([226, 1]));
+    assert!(outputs[0].get("drm_render").is_none());
+    assert_eq!(outputs[0]["cross_device"], false);
     assert_eq!(outputs[0]["fps"], 42);
     assert_eq!(outputs[0]["last_frame_us"], 33_333);
     assert_eq!(outputs[0]["backend"], "vulkan");

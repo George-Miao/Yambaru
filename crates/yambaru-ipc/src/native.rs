@@ -53,7 +53,9 @@ impl Report {
         self.keyboard = None;
         self.seat = Seat::default();
         for output in &mut self.outputs {
-            output.direct_scanout = output.direct_scanout.map(DirectScanout::redacted);
+            output.direct_scanout = output
+                .direct_scanout
+                .map(|state| state.blocked(Some(DirectReason::Locked)));
             output.presented_frame = None;
             output.mirrored_frame = None;
             output.fps = None;
@@ -88,6 +90,7 @@ impl Report {
                 output.driver.len() <= MAX_NAME
                     && output.connector.len() <= MAX_NAME
                     && output.scale.is_finite()
+                    && self.valid_renderer(output)
                     && self.valid_scanout(output)
                     && ((self.active && self.lock.is_none())
                         || (output.fps.is_none()
@@ -98,12 +101,33 @@ impl Report {
             && self.seat.pointer.iter().all(|v| v.is_finite())
     }
 
+    fn valid_renderer(&self, output: &Output) -> bool {
+        // One native session binds one renderer and one display card. A
+        // primary and a render node have distinct numbers even on one GPU.
+        let first = &self.outputs[0];
+        if output.drm_render != first.drm_render || output.cross_device != first.cross_device {
+            return false;
+        }
+        let Some(render) = output.drm_render else {
+            return !output.cross_device;
+        };
+        output.backend == Some(Backend::Vulkan)
+            && matches!(render, (226, 128..=191))
+            && output.drm_primary == first.drm_primary
+            && output
+                .drm_primary
+                .is_some_and(|primary| matches!(primary, (226, 0..=1_048_575)) && primary != render)
+    }
+
     fn valid_scanout(&self, output: &Output) -> bool {
         let Some(state) = output.direct_scanout else {
             return true;
         };
         if self.lock.is_some() {
-            return state == state.redacted();
+            return state == state.blocked(Some(DirectReason::Locked));
+        }
+        if output.cross_device {
+            return state == state.blocked(None);
         }
         // A reload can revoke permission before the next flip.
         !state.async_active
@@ -155,6 +179,15 @@ pub struct Output {
     /// Scanout DRM primary node (major, minor). Absent on older providers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub drm_primary: Option<(u32, u32)>,
+
+    /// DRM render node (major, minor) actually selected by an explicit
+    /// preference. Absent for automatic selection, fallback and older senders.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drm_render: Option<(u32, u32)>,
+
+    /// Rendering uses a different device from scanout, requiring a copy.
+    #[serde(default)]
+    pub cross_device: bool,
 
     pub connector: String,
 
@@ -248,17 +281,17 @@ pub struct DirectScanout {
 }
 
 impl DirectScanout {
-    fn redacted(self) -> Self {
+    fn blocked(self, reason: Option<DirectReason>) -> Self {
         Self {
             requested: self.requested,
             allow_tearing: self.allow_tearing,
             active: false,
             async_active: false,
-            reason: Some(if self.requested {
-                DirectReason::Locked
+            reason: if self.requested {
+                reason
             } else {
-                DirectReason::Disabled
-            }),
+                Some(DirectReason::Disabled)
+            },
         }
     }
 }

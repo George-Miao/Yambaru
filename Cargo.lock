@@ -2261,6 +2261,7 @@ dependencies = [
  "yambaru-core",
  "yambaru-harness",
  "yambaru-ipc",
+ "yambaru-kms",
  "yambaru-render",
  "yambaru-wayland",
 ]

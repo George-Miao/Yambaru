@@ -206,6 +206,22 @@ let
   ];
   argv = addCheck (types.nonEmptyListOf types.str) (args: nonBlank (builtins.head args));
   desktop = table {
+    render_node =
+      optional
+        (addCheck types.str (
+          path:
+          let
+            match = builtins.match "/dev/dri/renderD([1-9][0-9]{2})" path;
+            minor = lib.toInt (builtins.head match);
+          in
+          match != null && minor >= 128 && minor <= 191
+        ))
+        ''
+          Preferred Vulkan render node at login, for example /dev/dri/renderD129.
+          Use a decimal minor from 128 to 191 without leading zeros.
+          If unavailable, try the display card and then software rendering.
+          Changes require a new session.
+        '';
     overview_corners = named ruleSelector.check (types.nonEmptyListOf corner) ''
       Open the overview after dwelling for 300 ms in a configured corner.
       Set one to four distinct corners per exact connector name, up to 64

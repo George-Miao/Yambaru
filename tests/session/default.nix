@@ -107,6 +107,7 @@ let
     )).success;
   base = file {
     desktop.ipc_reload = true;
+    desktop.render_node = "/dev/dri/renderD191";
     scene.window.rules = [
       {
         app_id = "from-settings";
@@ -1638,6 +1639,16 @@ in
     assert rejected { desktop.ipc_pick_color = 1; };
     assert rejected { desktop.show_fps = "true"; };
     assert !(rejected { desktop.show_fps = true; });
+    assert !(rejected { desktop.render_node = "/dev/dri/renderD128"; });
+    assert lib.all (node: rejected { desktop.render_node = node; }) [
+      128
+      "/dev/dri/card0"
+      "/dev/dri/./renderD128"
+      "/dev/dri/renderD0128"
+      "/dev/dri/renderD127"
+      "/dev/dri/renderD192"
+      "/dev/dri/renderD128 "
+    ];
     assert rejected { desktop.xwayland = "true"; };
     assert rejected { desktop.screen_reader = "true"; };
     assert rejected { keyboard.bindings = [ zoomIn ]; };
@@ -2117,6 +2128,8 @@ in
       profile = tomllib.loads(Path("${profile}").read_text())
       assert profile["include"] == ["base.toml"]
       assert base["desktop"]["ipc_reload"] is True
+      assert base["desktop"]["render_node"] == "/dev/dri/renderD191"
+      assert "render_node" not in profile["desktop"]
       assert "ipc_reload" not in profile["desktop"]
       no_reload = tomllib.loads(Path("${disableReload}").read_text())
       assert no_reload["include"] == ["base.toml"] and no_reload["desktop"]["ipc_reload"] is False

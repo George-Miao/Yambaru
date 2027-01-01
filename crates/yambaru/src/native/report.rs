@@ -220,6 +220,8 @@ pub(super) fn sample(session: &Session) -> Report {
                 generation: out.generation,
                 driver: out.driver.to_owned(),
                 drm_primary: Some(out.drm_primary),
+                drm_render: out.drm_render,
+                cross_device: out.cross_device,
                 connector: out.connector.to_owned(),
                 mirror_of: out.mirror_of.map(str::to_owned),
                 width: out.width,
@@ -356,6 +358,8 @@ mod tests {
         NativeOutput {
             driver: "vkms",
             drm_primary: (226, 0),
+            drm_render: None,
+            cross_device: false,
             connector: "Virtual-1",
             mirror_of: None,
             generation: 1,

@@ -540,6 +540,96 @@ fn drawable_parent_owns_child_positions_order_and_membership() {
 }
 
 #[test]
+fn early_configures_do_not_bind_software_but_synchronized_attachments_do() {
+    let mut peer = Peer::new(false);
+    let root = peer.surface();
+    let child = peer.surface();
+    let _role =
+        peer.client
+            .sub
+            .as_ref()
+            .unwrap()
+            .get_subsurface(&child, &root, &peer.events.handle(), ());
+    root.commit();
+    child.commit();
+    peer.turn();
+    assert!(!peer.session.state.buffers.software_bound());
+    child.attach(Some(&peer.shm(1, 16)), 0, 0);
+    peer.turn();
+    assert!(!peer.session.state.buffers.software_bound());
+    child.commit();
+    peer.turn();
+    assert!(peer.session.state.buffers.software_bound());
+    assert!(peer.client.released.is_empty());
+    child.attach(None, 0, 0);
+    child.commit();
+    root.commit();
+    peer.turn();
+    assert!(peer.session.state.buffers.software_bound());
+}
+
+#[test]
+#[ignore = "requires the isolated KVM timeline device and /dev/udmabuf"]
+fn preferred_render_timeline_accepts_imports_across_display_loss() {
+    use drm_ffi::syncobj;
+    use yambaru_kms::RenderNode;
+
+    use crate::session::native::route::Route;
+
+    Runtime::new().unwrap().block_on(async {
+        let mut peer = Peer::new(true);
+        let client = open_timeline_device();
+        let path =
+            std::fs::canonicalize(std::env::var_os("YAMBARU_RENDER_TIMELINE").unwrap()).unwrap();
+        let node: RenderNode = path.to_str().unwrap().parse().unwrap();
+        let file = node.open().unwrap();
+        let display = peer.session.server.display.handle();
+        // As in timeline_device, use independent points, without claiming this
+        // kernel can identify two different exports of the same timeline.
+        let owner = file.timeline().unwrap().unwrap();
+        peer.session
+            .state
+            .buffers
+            .gpu_mut()
+            .timelines
+            .install(&display, Some(owner));
+        peer.turn();
+        let route = Route::Preferred {
+            file,
+            cross_device: true,
+        };
+        let manager = peer.client.explicit.clone().unwrap();
+        let qh = peer.events.handle();
+        for id in [1, 2] {
+            let (handle, export) = timeline(&client);
+            syncobj::timeline_signal(client.as_fd(), &[handle], &[1]).unwrap();
+            let points = manager.import_timeline(export.as_fd(), &qh, ());
+            if id == 1 {
+                // This request is already in flight when the last head goes
+                // away.
+                peer.conn.flush().unwrap();
+                route.disconnected(&mut peer.session.state);
+            }
+            let surface = peer.surface();
+            let ext = manager.get_surface(&surface, &qh, ());
+            ext.set_acquire_point(&points, 0, 1);
+            ext.set_release_point(&points, 0, 2);
+            attach(&surface, &peer.dma(id));
+            points.destroy();
+            let mut planes = Vec::new();
+            peer.dispatch(Some(&mut planes));
+            peer.wait_for_upload(&surface, &mut planes).await;
+            drop(planes);
+            let mut signaled = [0];
+            syncobj::query(client.as_fd(), &[handle], &mut signaled, false).unwrap();
+            assert_eq!(signaled, [2]);
+            assert_eq!(peer.client.explicit.as_ref(), Some(&manager));
+            syncobj::destroy(client.as_fd(), handle).unwrap();
+        }
+    });
+}
+
+#[test]
 fn pixman_has_no_dma_or_explicit_sync_global() {
     let peer = Peer::new(false);
     assert!(peer.client.shm.is_some());

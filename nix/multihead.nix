@@ -166,6 +166,7 @@ pkgs.testers.runNixOSTest {
         assert checksums("black-composed") == black
         changed, = (i for i, (a, b) in enumerate(zip(white, black)) if a != b)
         assert checksums("white-captured") == white
+        assert checksums("copy-before-acquire") == black
         assert checksums("offset-composed") == white
         gray = checksums("gray-composed")
         direct = checksums("gray-primary")
@@ -199,6 +200,9 @@ pkgs.testers.runNixOSTest {
     assert 'Inserted device layer "VK_LAYER_KHRONOS_validation"' in output
     for diagnostic in ("VUID-", "Validation Error", "SYNC-HAZARD", "ERROR: [Loader"):
         assert diagnostic not in output, diagnostic
+    preferred = machine.succeed("readlink -f /dev/yambaru-vgem").strip()
+    assert f"Vulkan unavailable for {preferred}:" in output and "using display defaults" in output
+    assert "VKMS copy: VGEM acquire, modifier refusal, Lavapipe copy and release verified" in output
     assert "dual VKMS: two heads, survivor and replacement presented" in output
     assert "dual VKMS: HDR and auto fell back to SDR (Edid) through replug" in output
     assert "VKMS primary: acquire, replacement, capture, cursor, fit, color, privacy, disable and lock verified" in output

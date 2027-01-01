@@ -37,8 +37,15 @@ pub(super) enum Style {
 }
 
 impl Style {
-    pub(super) fn config(self) -> io::Result<GraphicsConfig> {
+    pub(super) fn config(self, backend: Backend) -> io::Result<GraphicsConfig> {
         let mut config = display_config(false)?;
+        if backend == Backend::Pixman {
+            // A real, accessible render node is not necessarily a Vulkan GPU.
+            let path = std::fs::canonicalize(std::env::var_os("YAMBARU_RENDER_VGEM").unwrap())?;
+            let node: yambaru_kms::RenderNode = path.to_str().unwrap().parse()?;
+            node.open()?.verify()?;
+            config.render_node = Some(node);
+        }
         // The fixture assigns Auto to the first *numeric* connector. Name
         // order alone is unreliable across a boundary such as 9 to 10.
         let (source, output) = config
@@ -108,7 +115,7 @@ impl Probe {
             self.frame = self.latest_copy;
         }
         match change {
-            Change::Reload(style) => session.configure_graphics(style.config()?)?,
+            Change::Reload(style) => session.configure_graphics(style.config(self.backend)?)?,
             Change::Lock => assert!(session.request_lock()),
             // Removing the interactive connector does not require a second
             // flip on an already black, verified projector.
@@ -121,6 +128,11 @@ impl Probe {
     pub(super) fn confirmed(&mut self, session: &mut Session) -> bool {
         let status = session.native_status().unwrap();
         assert_eq!(status.vulkan, self.backend == Backend::Lavapipe);
+        assert!(
+            status
+                .outputs()
+                .all(|o| o.drm_render.is_none() && !o.cross_device)
+        );
         let Some(sink) = status.outputs().find(|o| o.mirror_of.is_some()) else {
             return false;
         };

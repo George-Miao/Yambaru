@@ -982,6 +982,32 @@ verified replacement. If disabling fails, `restore` can appear
 with `active = true` because the previous enable was the last verified
 state. Reconnect the display if its fixed-refresh restart fails.
 
+### Render on another GPU
+
+The desktop normally uses Vulkan on the GPU driving the monitors, or Pixman
+if it cannot use that device. To try another GPU at login, supply its Linux
+DRM render node (`renderD128` through `renderD191`), not a `cardN` device
+or a symlink. Linux can reuse higher numbers for primary devices.
+
+```toml
+[desktop]
+render_node = "/dev/dri/renderD129"
+```
+
+This does not move monitors between cards or change which GPU apps use.
+`--check-config` checks the path, not the hardware. If the node is missing,
+inaccessible or unsupported, startup continues with the normal selection.
+Changing or removing the preference requires a new login. On reconnect,
+the compositor verifies the renderer again rather than moving live buffers
+to another device.
+
+In `yam snapshot`, each `native.outputs[]` entry reports `drm_primary` for
+the display and `drm_render` only for an accepted preference. These numbers
+can differ on one GPU. `cross_device = true` means frames are composed and
+copied to the display after rendering completes. This costs bandwidth and
+rules out [direct scanout](#direct-scanout) and asynchronous flips. Check
+`cross_device` even when there is no failed scanout attempt to report.
+
 ### Direct scanout
 
 By default Yambaru composes every desktop frame. To let a fullscreen

@@ -64,6 +64,37 @@ fn check(dir: &Path, args: &[&str], expected: i32) -> String {
 }
 
 #[test]
+fn render_node_checks_exact_device_paths_without_requiring_a_device() {
+    let tmp = scratch();
+    let dir = tmp.path();
+    let profile = |path: &str| {
+        fs::write(
+            dir.join("desktop.toml"),
+            format!("version=1\n[desktop]\nrender_node='{path}'\n"),
+        )
+        .unwrap();
+    };
+    for path in ["/dev/dri/renderD128", "/dev/dri/renderD191"] {
+        profile(path);
+        check(dir, &CHECK, 0);
+    }
+    for path in [
+        "/dev/dri/card0",
+        "/dev/dri/../private-argument",
+        "renderD128",
+        "/dev/dri/by-path/renderD129",
+        "/dev/dri/renderD0128",
+        "/dev/dri/renderD+128",
+        "/dev/dri/renderD127",
+        "/dev/dri/renderD192",
+    ] {
+        profile(path);
+        let error = check(dir, &CHECK, 1);
+        assert!(error.contains("desktop.render_node"), "{error}");
+    }
+}
+
+#[test]
 fn screencast_requires_portal_support_even_with_a_valid_stop_binding() {
     let tmp = scratch();
     let dir = tmp.path();

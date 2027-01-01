@@ -75,6 +75,9 @@ impl Screen {
             Some(DirectReason::Locked)
         } else if !status.vulkan {
             Some(DirectReason::Software)
+        } else if status.route.cross_device() {
+            // This is a route constraint, not a failed scanout attempt.
+            None
         } else if !status.active || !self.ready() {
             Some(DirectReason::Unsettled)
         } else {
@@ -84,10 +87,14 @@ impl Screen {
 }
 
 impl Native {
+    // Both client-buffer retention and plane submission must take this gate.
+    // Cross-device presentation always uses the acquired, immutable copy.
+    fn can_scan_out(&self) -> bool {
+        self.seat == Activation::Ready && !self.paused() && !self.route.cross_device()
+    }
+
     pub(in crate::session) fn primary_enabled(&self) -> bool {
-        self.seat == Activation::Ready
-            && !self.paused()
-            && self.screens.iter().any(Screen::accepts_offers)
+        self.can_scan_out() && self.screens.iter().any(Screen::accepts_offers)
     }
 
     pub(in crate::session) fn accepts_offers(&self, id: usize) -> bool {
@@ -97,8 +104,7 @@ impl Native {
     }
 
     pub(in crate::session) fn wants_plane(&self, id: usize) -> bool {
-        self.seat == Activation::Ready
-            && !self.paused()
+        self.can_scan_out()
             && self
                 .screens
                 .iter()

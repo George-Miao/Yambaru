@@ -149,6 +149,8 @@ def scaled_state(rate, epoch=None):
     assert "output" not in state and isinstance(state["outputs"], list)
     head = single_head(state)
     check_signal(head)
+    assert head["backend"] == "pixman" and head.get("drm_render") is None, head
+    assert head["cross_device"] is False, head
     assert head["scale"] == 1.5 and (head["width"], head["height"]) == (1280, 720), head
     assert state["keyboard"]["repeat_rate_hz"] == rate
     assert state["keyboard"]["repeat_delay_ms"] == 325
@@ -230,8 +232,9 @@ def confirmed_reload(mouse):
         desktop(frame, focused=True, ready=lambda: pattern.search(trace.read_bytes(), offset))
         assert seat()["pointer"] == point
 
-    def base(rate, enabled="true", pick="false", color="false"):
+    def base(rate, enabled="true", pick="false", color="false", node=191):
         return (f"version = 1\n[desktop]\nipc_reload = {enabled}\nipc_pick = {pick}\n"
+                f'render_node = "/dev/dri/renderD{node}"\n'
                 f"ipc_pick_color = {color}\n"
                 f"[keyboard]\nrepeat_rate_hz = {rate}\n")
 
@@ -257,6 +260,10 @@ def confirmed_reload(mouse):
         assert scaled_state(37) == active
 
     # Neither an independent HUP nor IPC may change startup eligibility.
+    hup_base(base(38, node=190), "output policy cannot change during a native session")
+    assert scaled_state(37) == active
+    request_reload("rejected")
+    assert scaled_state(37) == active
     for command, setting, profile in [
         ("pick-window", "ipc_pick", base(38, pick="true")),
         ("pick-color", "ipc_pick_color", base(38, color="true")),
@@ -778,7 +785,9 @@ def main():
 
         # Reuse the login FIFO only after the first supervisor observed a clean
         # quit. The configured session must focus a terminal without a shortcut.
+        offset = LOG.stat().st_size
         start(export=False, scale=1.5, fallback="unavailable")
+        assert "using display defaults" in diagnostic(offset, "Vulkan unavailable for /dev/dri/renderD191:")
         print("session: timing at 60001 millihertz fell back to 60000 without rounding")
         check_environment()
         head = idle_head(None, focused=True, ready=lambda: framed("from-settings"))

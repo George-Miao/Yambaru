@@ -1,13 +1,16 @@
 //! The installed guest compares CRCs on the two actual VKMS CRTCs. The
 //! client can wait for that observation but cannot complete a flip itself.
 
-use std::env;
 use std::fs::File;
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::Path;
+use std::{env, fs};
 
+use rustix::fs::{fstat, major, minor};
 use wayland_protocols::wp::pointer_constraints::zv1::client::zwp_pointer_constraints_v1::Lifetime;
 use wayland_protocols::wp::presentation_time::client::wp_presentation_feedback::Kind;
 use wayland_protocols::wp::tearing_control::v1::client::wp_tearing_control_v1::PresentationHint;
+use yambaru_kms::{RenderFile, RenderNode};
 use yambaru_wayland::DirectReason;
 
 use super::host::Presented;
@@ -172,6 +175,59 @@ fn calibration(client: &mut Client, host: &Host, first: &Output, global: u32, si
     client.expect(Event::Release(13));
 }
 
+// Only the guest resolves the udev alias. VGEM supplies the sync_file, not
+// a Vulkan device; the compositor uses the pinned Lavapipe renderer.
+fn producer(output: &Output) -> RenderFile {
+    let alias = env::var_os("YAMBARU_RENDER_VGEM").expect("guest VGEM render node");
+    let metadata = fs::metadata(&alias).unwrap();
+    assert!(metadata.file_type().is_char_device());
+    let dev = metadata.rdev();
+    let path = fs::canonicalize(alias).unwrap();
+    let node: RenderNode = path.to_str().unwrap().parse().unwrap();
+    let file = node.open().unwrap();
+    assert_eq!(fstat(&file).unwrap().st_rdev, dev);
+    assert_eq!(file.device(), (major(dev), minor(dev)));
+    assert_ne!(file.device(), output.drm_primary);
+    file.verify().unwrap();
+    file
+}
+
+fn delayed_copy(client: &mut Client, host: &Host, first: &Output, global: u32, size: [u32; 2]) {
+    let black = client.plane(32, size, BLACK);
+    black.commit(client, 32);
+    let previous = presented(client, host, first, global, 32, true);
+    // Change only the modifier of a known scannable allocation. Failed
+    // creation must not expose a wl_buffer or disturb its live primary.
+    black.reject_modifier(client);
+
+    // This LINEAR suballocation is valid for composition, not scanout. Its
+    // implicit reservation stays readable throughout the explicit wait.
+    let shifted = client.linear(24, size, 4096);
+    shifted.image.paint(RED);
+    let signal = shifted.commit_explicit_on(client, 24, producer(first));
+    checkpoint("copy-before-acquire");
+    let [held, _] = outputs(host);
+    assert!(held.direct);
+    assert_eq!(held.presented_frame, Some(previous.target.frame));
+    assert_no_late_events(client);
+
+    shifted.image.paint(WHITE);
+    shifted.image.mark_corners();
+    signal();
+    client.expect(Event::Immediate(24));
+    // Reuse the released storage. Neither this red image nor the zeroed
+    // prefix may replace the acquired white image on the display.
+    shifted.image.paint(RED);
+    let composed = presented(client, host, first, global, 24, false);
+    assert!(composed.allow_tearing);
+    assert_eq!(composed.reason, Some(DirectReason::Layout));
+    assert_eq!(composed.sent, Some(WHITE));
+    client.expect(Event::Release(32));
+    assert_no_late_events(client);
+    checkpoint("offset-composed");
+    println!("VKMS copy: VGEM acquire, modifier refusal, Lavapipe copy and release verified");
+}
+
 pub(super) fn exercise(socket: &Path, host: &Host) {
     let (mut client, first, global, size) = fullscreen(socket, host);
     let away = f64::from(first.width) + 96.;
@@ -228,17 +284,8 @@ pub(super) fn exercise(socket: &Path, host: &Host) {
     client.expect(Event::Release(21));
     checkpoint("white-captured");
 
-    // A valid suballocation is usable for composition. A zero-origin
-    // plane would expose its blank prefix instead of the marked corners.
-    let shifted = client.linear(24, size, 4096);
-    shifted.image.paint(WHITE);
-    shifted.image.mark_corners();
     control.set_presentation_hint(PresentationHint::Async);
-    shifted.commit(&mut client, 24);
-    let composed = presented(&mut client, host, &first, global, 24, false);
-    assert!(composed.allow_tearing);
-    assert_eq!(composed.reason, Some(DirectReason::Layout));
-    checkpoint("offset-composed");
+    delayed_copy(&mut client, host, &first, global, size);
     control.destroy();
     host.allow_tearing(&first, false);
     println!(

@@ -24,6 +24,7 @@ yambaru-color-tests.workspace = true
 yambaru-color.workspace = true
 yambaru-core.workspace = true
 yambaru-ipc.workspace = true
+yambaru-kms.workspace = true
 yambaru-render.workspace = true
 yambaru-wayland = { workspace = true, features = ["test-input"] }
 yambaru.workspace = true

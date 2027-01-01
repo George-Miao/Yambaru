@@ -85,6 +85,8 @@ fn output(generation: u64) -> Output {
         generation,
         driver: "vkms".into(),
         drm_primary: None,
+        drm_render: None,
+        cross_device: false,
         connector: "Virtual-1".into(),
         mirror_of: None,
         width: 1280,
@@ -171,6 +173,7 @@ fn explicit_queries_sample_local_state_without_publishing_motion_revisions() {
             let mut legacy = serde_json::to_value(&before.native).unwrap();
             for key in [
                 "drm_primary",
+                "drm_render",
                 "mirror_of",
                 "mirrored_frame",
                 "timing_fallback",
@@ -184,9 +187,13 @@ fn explicit_queries_sample_local_state_without_publishing_motion_revisions() {
             ] {
                 assert!(legacy["outputs"][0].get(key).is_none());
             }
-            legacy["outputs"][0].as_object_mut().unwrap().remove("rotation");
+            let head = legacy["outputs"][0].as_object_mut().unwrap();
+            head.remove("rotation");
+            head.remove("cross_device");
             let original: Report = serde_json::from_value(legacy.clone()).unwrap();
             assert_eq!(original.outputs[0].drm_primary, None);
+            assert_eq!(original.outputs[0].drm_render, None);
+            assert!(!original.outputs[0].cross_device);
             assert_eq!(original.outputs[0].mirror_of, None);
             assert_eq!(original.outputs[0].mirrored_frame, None);
             assert_eq!(original.outputs[0].rotation, 0);
@@ -281,6 +288,8 @@ fn explicit_queries_sample_local_state_without_publishing_motion_revisions() {
             assert_eq!(before.result, during.result);
             let legacy = serde_json::to_value(&during.native).unwrap();
             assert_eq!(legacy["outputs"][0]["drm_primary"], serde_json::json!([226, 3]));
+            assert!(legacy["outputs"][0].get("drm_render").is_none());
+            assert_eq!(legacy["outputs"][0]["cross_device"], false);
             // The source advanced to frame 8 before the sink caught up.
             let sink = &legacy["outputs"][1];
             assert_eq!(sink["mirror_of"], "Virtual-1");
@@ -688,6 +697,145 @@ fn invalid_input_reports_are_rejected_without_truncating_the_next_sample() {
 }
 
 #[test]
+fn snapshots_require_consistent_render_devices_and_synchronized_copies() {
+    Runtime::new().unwrap().block_on(async {
+        let dir = tempfile::Builder::new()
+            .permissions(Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap();
+        let path = dir.path().join("session");
+        let server = Server::bind_at(&path).unwrap();
+        let blocked = DirectScanout {
+            requested: true,
+            allow_tearing: true,
+            active: false,
+            async_active: false,
+            reason: None,
+        };
+        let copied = Output {
+            drm_primary: Some((226, 1)),
+            drm_render: Some((226, 129)),
+            cross_device: true,
+            backend: Some(Backend::Vulkan),
+            direct_scanout: Some(blocked),
+            presented_frame: Some(7),
+            signal: PRESENTED_SDR,
+            ..output(1)
+        };
+        let state = RefCell::new(Report {
+            active: true,
+            lock: None,
+            outputs: vec![copied.clone()],
+            pads: Vec::new(),
+            seat: Seat::default(),
+            keyboard: None,
+            switches: None,
+            mice: None,
+        });
+        let (stop, shutdown) = oneshot::channel();
+        let run = server.run_native(async { shutdown.await.unwrap() }, || state.borrow().clone());
+        let rejected = || async {
+            let reply = query(&path, Command::Snapshot, 0).await;
+            assert_eq!(
+                reply.result,
+                Outcome::Error {
+                    error: Failure::Exhausted
+                }
+            );
+            assert!(reply.native.is_none());
+        };
+        let check = async {
+            for invalid in [
+                Output {
+                    drm_primary: None,
+                    ..copied.clone()
+                },
+                Output {
+                    drm_primary: copied.drm_render,
+                    ..copied.clone()
+                },
+                Output {
+                    drm_render: None,
+                    ..copied.clone()
+                },
+                Output {
+                    drm_render: Some((1, 129)),
+                    ..copied.clone()
+                },
+                Output {
+                    drm_render: Some((226, 127)),
+                    ..copied.clone()
+                },
+                Output {
+                    drm_render: Some((226, 192)),
+                    ..copied.clone()
+                },
+                Output {
+                    backend: Some(Backend::Pixman),
+                    ..copied.clone()
+                },
+            ] {
+                state.borrow_mut().outputs[0] = invalid;
+                rejected().await;
+            }
+            state.borrow_mut().outputs[0] = copied.clone();
+            for invalid in [
+                DirectScanout {
+                    active: true,
+                    ..blocked
+                },
+                DirectScanout {
+                    active: true,
+                    async_active: true,
+                    ..blocked
+                },
+                DirectScanout {
+                    requested: false,
+                    ..blocked
+                },
+                DirectScanout {
+                    reason: Some(DirectReason::NoBuffer),
+                    ..blocked
+                },
+            ] {
+                state.borrow_mut().outputs[0].direct_scanout = Some(invalid);
+                rejected().await;
+            }
+            state.borrow_mut().outputs[0] = copied.clone();
+            state.borrow_mut().outputs.push(Output {
+                generation: 2,
+                connector: "Virtual-2".into(),
+                drm_render: Some((226, 130)),
+                ..copied
+            });
+            rejected().await;
+            state.borrow_mut().outputs[1].drm_render = Some((226, 129));
+            let both = query(&path, Command::Snapshot, 0).await;
+            assert_eq!(both.native.as_deref(), Some(&*state.borrow()));
+
+            state.borrow_mut().lock = Some(Lock::Ready);
+            rejected().await;
+            state.borrow_mut().redact(Lock::Ready);
+            let locked = query(&path, Command::Snapshot, 0).await.native.unwrap();
+            for head in locked.outputs {
+                assert_eq!(head.drm_render, Some((226, 129)));
+                assert!(head.cross_device);
+                assert_eq!(head.presented_frame, None);
+                assert_eq!(
+                    head.direct_scanout.unwrap().reason,
+                    Some(DirectReason::Locked)
+                );
+            }
+            stop.send(()).unwrap();
+        };
+        let (result, ()) = timeout(Duration::from_secs(3), join(run, check))
+            .await
+            .unwrap();
+        result.unwrap();
+    });
+}
+
+#[test]
 fn full_native_report_with_direct_scanout_and_escaped_names_fits_one_frame() {
     Runtime::new().unwrap().block_on(async {
         let dir = tempfile::Builder::new()
@@ -710,7 +858,9 @@ fn full_native_report_with_direct_scanout_and_escaped_names_fits_one_frame() {
                 .map(|i| Output {
                     generation: u64::MAX - i as u64,
                     driver: name.clone(),
-                    drm_primary: Some((u32::MAX, u32::MAX)),
+                    drm_primary: Some((226, 1_048_575)),
+                    drm_render: Some((226, 191)),
+                    cross_device: false,
                     // Keep one unambiguous source and use equally expensive
                     // escaped bytes for the other connectors.
                     connector: if i == 0 {

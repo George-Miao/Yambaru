@@ -311,7 +311,7 @@ fn async_flip(capability: io::Result<u64>) -> io::Result<bool> {
     }
 }
 
-fn sysfs_device(dev: Dev) -> io::Result<PathBuf> {
+pub(super) fn sysfs_device(dev: Dev) -> io::Result<PathBuf> {
     std::fs::canonicalize(format!("/sys/dev/char/{}:{}", major(dev), minor(dev)))
 }
 
@@ -356,13 +356,17 @@ impl Nodes {
     }
 }
 
-// DRM dynamically allocates both primary and render minors above 191.
-// The sysfs name, not a bit range of the minor, identifies the node type.
 fn render_sibling(card: &Path, primary: Dev, path: &Path, sysfs: &Path, actual: Dev) -> bool {
     major(actual) == major(primary)
         && actual != primary
         && sysfs.parent() == card.parent()
-        && sysfs.file_name() == path.file_name()
+        && render_name(path, sysfs, actual)
+}
+
+// DRM dynamically allocates both primary and render minors above 191.
+// The sysfs name, not a bit range of the minor, identifies the node type.
+pub(super) fn render_name(path: &Path, sysfs: &Path, actual: Dev) -> bool {
+    sysfs.file_name() == path.file_name()
         && sysfs
             .file_name()
             .and_then(OsStr::to_str)
@@ -371,7 +375,7 @@ fn render_sibling(card: &Path, primary: Dev, path: &Path, sysfs: &Path, actual: 
             == Some(minor(actual))
 }
 
-fn timeline(fd: &impl AsFd) -> io::Result<bool> {
+pub(super) fn timeline(fd: &impl AsFd) -> io::Result<bool> {
     for capability in [DriverCapability::SyncObj, DriverCapability::TimelineSyncObj] {
         match drm_ffi::get_capability(fd.as_fd(), capability as u64) {
             Ok(cap) if cap.value != 0 => {}

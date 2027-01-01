@@ -71,6 +71,8 @@ pub(super) fn display_config(direct: bool) -> io::Result<GraphicsConfig> {
 #[derive(Debug)]
 pub(super) struct Output {
     pub id: u64,
+    pub drm_primary: (u32, u32),
+    pub presented_frame: Option<u64>,
     pub connector: String,
     pub policy: SignalPolicy,
     pub width: i32,
@@ -341,7 +343,7 @@ pub(super) fn run(scenario: Scenario, test: impl FnOnce(&Path, &Host)) {
                 }
                 let (config, probe) = match scenario {
                     Scenario::Mirror(backend) => {
-                        (Style::Public.config(), Some(Probe::new(backend)))
+                        (Style::Public.config(backend), Some(Probe::new(backend)))
                     }
                     Scenario::Primary => (display_config(true), None),
                     Scenario::Heads => (display_config(false), None),
@@ -370,6 +372,7 @@ struct Observations {
 impl Observations {
     fn observe(&mut self, session: &Session) -> bool {
         let status = session.native_status().unwrap();
+        assert!(status.vulkan);
         self.pending
             .retain(|id, _| status.outputs().any(|out| out.generation == *id));
         let mut active = 0;
@@ -739,6 +742,8 @@ async fn serve(
                     .outputs()
                     .map(|out| Output {
                         id: out.generation,
+                        drm_primary: out.drm_primary,
+                        presented_frame: out.presented_frame,
                         connector: out.connector.to_owned(),
                         policy: out.signal.policy,
                         width: out.width,

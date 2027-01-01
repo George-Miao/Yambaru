@@ -10,6 +10,7 @@ mod card;
 mod display;
 mod heads;
 mod modeset;
+mod render;
 mod scanout;
 mod seat;
 mod signal;
@@ -18,6 +19,7 @@ mod timing;
 mod vrr;
 
 pub use display::{Display, Event, Output, OutputId};
+pub use render::{RenderFile, RenderNode};
 pub use scanout::{DirectFailure, DirectSource, FlipMode};
 pub use seat::Devices;
 pub use signal::{Encoding, SignalFailure, SignalPolicy, SignalState};

@@ -18,7 +18,8 @@ use wayland_protocols::wp::{
     },
 };
 
-use super::{Buffer, Client, Event, Layout, SMALL, State, fence::Fence, storage};
+use super::fence::{Fence, vgem};
+use super::{Buffer, Client, Event, Layout, SMALL, State, storage};
 
 const XRGB8888: u32 = u32::from_le_bytes(*b"XR24");
 const ARGB8888: u32 = u32::from_le_bytes(*b"AR24");
@@ -94,8 +95,17 @@ impl DmaBuffer {
     /// Queue a commit with only an explicit dependency. A fence installed on
     /// the submitted DMA-BUF itself would also block implicit-sync readers.
     pub fn commit_explicit(&self, client: &mut Client, id: u32) -> impl FnOnce() + use<> {
+        self.commit_explicit_on(client, id, vgem())
+    }
+
+    pub fn commit_explicit_on<D: AsFd>(
+        &self,
+        client: &mut Client,
+        id: u32,
+        device: D,
+    ) -> impl FnOnce() + use<D> {
         let (_, scratch) = allocate(1);
-        let producer = Fence::attach(scratch.as_fd());
+        let producer = Fence::attach(device, scratch.as_fd());
         self.assert_readable();
         let sync = client.state.explicit.as_ref().unwrap().get_synchronization(
             client.window.surface(),
@@ -111,6 +121,28 @@ impl DmaBuffer {
         client.sync();
         self.assert_readable();
         move || producer.signal()
+    }
+
+    pub fn reject_modifier(&self, client: &mut Client) {
+        self.reject_import(client, 1, params::Flags::empty());
+    }
+
+    fn reject_import(&self, client: &mut Client, modifier: u32, flags: params::Flags) {
+        let qh = client.queue.handle();
+        let params = client.state.dma.as_ref().unwrap().create_params(&qh, ());
+        let layout = &self.image.layout;
+        params.add(
+            self.allocation.as_fd(),
+            0,
+            layout.offset,
+            layout.stride as u32,
+            0,
+            modifier,
+        );
+        params.create(layout.width, layout.height, XRGB8888, flags);
+        client.queue.flush().unwrap();
+        client.expect(Event::ImportFailed);
+        params.destroy();
     }
 
     fn assert_readable(&self) {
@@ -173,26 +205,12 @@ impl Client {
     }
 
     pub fn implicit_dma(&mut self, id: u32) -> (Buffer, impl FnOnce() + use<>) {
-        let DmaBuffer { image, allocation } = self.dmabuf(id);
-        let qh = self.queue.handle();
-
+        let dma = self.dmabuf(id);
         // The software import path only supports upright images. A declined
         // asynchronous request must leave the factory and the connection live.
-        let inverted = self.state.dma.as_ref().unwrap().create_params(&qh, ());
-        let layout = &image.layout;
-        inverted.add(allocation.as_fd(), 0, 0, layout.stride as u32, 0, 0);
-        inverted.create(
-            layout.width,
-            layout.height,
-            XRGB8888,
-            params::Flags::YInvert,
-        );
-        self.queue.flush().unwrap();
-        self.expect(Event::ImportFailed);
-        inverted.destroy();
-
-        let acquire = Fence::attach(allocation.as_fd());
-        (image, move || acquire.signal())
+        dma.reject_import(self, 0, params::Flags::YInvert);
+        let acquire = Fence::attach(vgem(), dma.allocation.as_fd());
+        (dma.image, move || acquire.signal())
     }
 }
 

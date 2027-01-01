@@ -208,7 +208,6 @@ struct State {
     window_hook: Option<yambaru_render::effects::WindowProgram>,
     #[cfg(feature = "test-input")]
     effect_time: Option<u32>,
-    committed: bool,
     dirty: bool,
     started: Instant,
 }
@@ -717,7 +716,6 @@ impl State {
             window_hook: None,
             #[cfg(feature = "test-input")]
             effect_time: None,
-            committed: false,
             dirty: true,
             started: Instant::now(),
         };

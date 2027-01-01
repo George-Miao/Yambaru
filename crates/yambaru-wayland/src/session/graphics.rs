@@ -4,7 +4,7 @@ use std::io;
 use smithay::utils::Transform;
 use yambaru_color::{Calibration, Target, Temperature};
 use yambaru_core::geometry::Scale;
-use yambaru_kms::{SignalPolicy, VideoMode};
+use yambaru_kms::{RenderNode, SignalPolicy, VideoMode};
 use yambaru_render::effects::{Program, WindowProgram};
 
 use super::workspaces::valid_selector;
@@ -117,6 +117,8 @@ impl Default for OutputConfig {
 
 #[derive(Debug, Default)]
 pub struct GraphicsConfig {
+    /// Optional startup-only Vulkan preference, independent of the KMS card.
+    pub render_node: Option<RenderNode>,
     pub outputs: BTreeMap<String, OutputConfig>,
     pub private_apps: Vec<String>,
     pub effect: Option<Program>,
@@ -191,6 +193,11 @@ impl GraphicsConfig {
     fn prepare_outputs(&mut self, desktop: bool, active: Option<&Self>) -> io::Result<()> {
         if desktop {
             self.prepare_desktop_outputs()?;
+        } else if self.render_node.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "render node selection requires the native desktop",
+            ));
         }
         for output in self.outputs.values() {
             OutputConfig::scale_120(output.scale.units())?;
@@ -239,7 +246,10 @@ impl GraphicsConfig {
             Target::capture(output.white_nits)
                 .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
         }
-        if active.is_some_and(|current| self.fixed_outputs().ne(current.fixed_outputs())) {
+        if active.is_some_and(|current| {
+            self.render_node != current.render_node
+                || self.fixed_outputs().ne(current.fixed_outputs())
+        }) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "output policy cannot change during a native session",
@@ -447,6 +457,27 @@ mod tests {
             )]),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn render_node_is_startup_only_even_with_no_connectors() {
+        let preferred = || GraphicsConfig {
+            render_node: Some("/dev/dri/renderD129".parse().unwrap()),
+            ..Default::default()
+        };
+        let automatic = GraphicsConfig::default();
+        let mut config = preferred();
+        assert_eq!(
+            config.prepare_outputs(false, None).unwrap_err().kind(),
+            io::ErrorKind::Unsupported
+        );
+        config.prepare_outputs(true, None).unwrap();
+        config.prepare_outputs(true, Some(&preferred())).unwrap();
+        assert!(config.prepare_outputs(true, Some(&automatic)).is_err());
+        config.render_node = Some("/dev/dri/renderD128".parse().unwrap());
+        assert!(config.prepare_outputs(true, Some(&preferred())).is_err());
+        config.render_node = None;
+        assert!(config.prepare_outputs(true, Some(&preferred())).is_err());
     }
 
     #[test]

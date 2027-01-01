@@ -49,7 +49,10 @@ use super::presentation::{Feedback, Wake};
 use super::{REFRESH, State, color, tearing};
 
 #[derive(Default)]
-pub(super) struct Buffers(Option<Box<Gpu>>);
+pub(super) struct Buffers {
+    gpu: Option<Box<Gpu>>,
+    software_bound: bool,
+}
 
 /// The original client plane, not the tightly packed texture snapshot.
 /// Keep the read until scanout has been replaced or disabled.
@@ -345,31 +348,36 @@ impl Buffers {
     ) -> Self {
         let global = dmabuf::register(display, &renderer);
         let fences = global.as_ref().map(|_| fence::register(display));
-        let mut buffers = Self(Some(Box::new(Gpu {
-            display: display.clone(),
-            renderer,
-            epoch,
-            generation: 0,
-            global,
-            colors: Some(color::register(display)),
-            information: Vec::new(),
-            fences,
-            timelines: syncobj::Timelines::default(),
-            releases: Rc::default(),
-            surfaces: BTreeMap::new(),
-            batches: BTreeMap::new(),
-            jobs: Vec::new(),
-        })));
+        let mut buffers = Self {
+            software_bound: false,
+            gpu: Some(Box::new(Gpu {
+                display: display.clone(),
+                renderer,
+                epoch,
+                generation: 0,
+                global,
+                colors: Some(color::register(display)),
+                information: Vec::new(),
+                fences,
+                timelines: syncobj::Timelines::default(),
+                releases: Rc::default(),
+                surfaces: BTreeMap::new(),
+                batches: BTreeMap::new(),
+                jobs: Vec::new(),
+            })),
+        };
         buffers.set_device(display, device);
         buffers
     }
 
     fn gpu_mut(&mut self) -> &mut Gpu {
-        self.0.as_deref_mut().expect("the Vulkan target is active")
+        self.gpu
+            .as_deref_mut()
+            .expect("the Vulkan target is active")
     }
 
     pub(super) fn check_releases(&self) -> io::Result<()> {
-        self.0.as_ref().map_or(Ok(()), |gpu| gpu.releases.check())
+        self.gpu.as_ref().map_or(Ok(()), |gpu| gpu.releases.check())
     }
 
     pub fn renderer(&mut self) -> &mut Renderer {
@@ -379,16 +387,35 @@ impl Buffers {
     /// Only a timeline-capable device matching the active renderer is provided.
     /// Existing points retain their own DRM handle through hotplug and VT loss.
     pub fn set_device(&mut self, display: &DisplayHandle, device: Option<Rc<OwnedFd>>) {
-        if let Some(gpu) = &mut self.0
+        if let Some(gpu) = &mut self.gpu
             && gpu.global.is_some()
         {
             gpu.timelines.set_device(display, device);
         }
     }
 
+    /// An early configure round trip needs no renderer. A committed SHM
+    /// attachment pins Smithay, even before a synchronized parent flush.
+    pub(super) fn software_bound(&self) -> bool {
+        self.software_bound
+    }
+
     /// Called exactly once for each explicit commit, never on tree flushes.
     pub fn stage(&mut self, surface: &WlSurface) -> bool {
-        let Some(gpu) = &mut self.0 else { return true };
+        let Some(gpu) = &mut self.gpu else {
+            if !self.software_bound {
+                self.software_bound = with_states(surface, |data| {
+                    matches!(
+                        data.cached_state
+                            .get::<SurfaceAttributes>()
+                            .pending()
+                            .buffer,
+                        Some(BufferAssignment::NewBuffer(_))
+                    )
+                });
+            }
+            return true;
+        };
         with_states(surface, |data| {
             let mut slot = data
                 .data_map
@@ -459,7 +486,7 @@ impl Buffers {
     /// None defers role handling until dispatch returns this root. A
     /// detach must take effect before the next client request.
     pub fn apply(&mut self, surface: &WlSurface) -> Option<Root> {
-        let Some(gpu) = &mut self.0 else {
+        let Some(gpu) = &mut self.gpu else {
             on_commit_buffer_handler::<State>(surface);
             return Some(Root::Applied);
         };
@@ -525,7 +552,7 @@ impl Buffers {
     }
 
     pub fn unparented(&self, surface: &WlSurface) {
-        if self.0.is_none() {
+        if self.gpu.is_none() {
             return;
         }
         // A synchronized commit waiting for its parent can no longer apply.
@@ -550,7 +577,7 @@ impl Buffers {
 
     pub fn destroyed(&mut self, surface: &WlSurface) {
         self.unparented(surface);
-        let Some(gpu) = &mut self.0 else { return };
+        let Some(gpu) = &mut self.gpu else { return };
         color::forget(surface);
         with_states(surface, |data| {
             if let Some(slot) = data.data_map.get::<Local>() {
@@ -561,7 +588,7 @@ impl Buffers {
     }
 
     pub fn deadline(&self) -> Option<Instant> {
-        let gpu = self.0.as_ref()?;
+        let gpu = self.gpu.as_ref()?;
         let mut next = None;
         for (&root, batch) in &gpu.batches {
             batch.visit(root, |content| {
@@ -574,7 +601,7 @@ impl Buffers {
     }
 
     pub fn poll_ready(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let Some(gpu) = &self.0 else {
+        let Some(gpu) = &self.gpu else {
             return Poll::Pending;
         };
         for job in &gpu.jobs {
@@ -609,7 +636,7 @@ impl Buffers {
         &mut self,
         mut planes: Option<&mut Vec<Plane>>,
     ) -> io::Result<Vec<(WlSurface, Root)>> {
-        let Some(gpu) = &mut self.0 else {
+        let Some(gpu) = &mut self.gpu else {
             return Ok(Vec::new());
         };
         let first = planes.as_ref().map_or(0, |planes| planes.len());
@@ -677,7 +704,7 @@ impl Buffers {
     /// Terminal shutdown: stop admissions, abandon unread commits, then join
     /// every issued copy. Cancelling this wait leaves all handles in place.
     pub async fn drain(&mut self) -> io::Result<()> {
-        let Some(gpu) = &mut self.0 else {
+        let Some(gpu) = &mut self.gpu else {
             return Ok(());
         };
         if let Some(global) = gpu.global.take() {

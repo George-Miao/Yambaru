@@ -4,7 +4,7 @@ Use the [delivery map](#delivery-map) to find a stage. Each checklist has expand
 
 See [AGENTS.md](../AGENTS.md) for ownership and review, and the README for the [target demo](../README.md#target-demo), [runtime contracts](../README.md#architecture) and [test fixtures](../README.md#test-pipeline).
 
-**Active: multi-GPU presentation (S11.4).** Select a render node independently of the display card, verify synchronized copies on the guest, and retain the normal renderer when selection is unavailable. The Framework trial awaits fingerprint authorization. Gate A needs physical pad and HDR evidence, B needs the native demo and C needs the deferred performance work.
+**Active: DRM leasing (S11.4).** Restrict offers to eligible non-desktop connectors and exercise revocation, lock and real seat recovery inside VKMS. The Framework trial awaits fingerprint authorization. Gate A needs physical pad and HDR evidence, B needs the native demo and C needs the deferred performance work.
 
 ## Delivery map
 
@@ -739,6 +739,8 @@ Keep rendering on the session thread. The misses include software rendering and 
 **S11.3** [Private virtual displays](../README.md#private-virtual-displays) expose one output per headless session. Two simultaneous desktops reported 640x480 at 59.94 Hz and 320x240 at 10 Hz. Only the opted-in session saved a still. Both consecutive PNGs matched every pixel of the requesting session and omitted the pointer. The other session kept delivering frame callbacks without publishing any files. Tests also covered a late draw, activation before readiness, lock and policy changes, mode bounds and fixture isolation. These results do not measure panel refresh.
 
 **S11.4** [Asynchronous flips](../README.md#asynchronous-flips) require a per-output opt-in, fixed refresh and the exact committed client hint. The controller fixtures exercised both asynchronous ioctls, a refused test or real commit followed by synchronous scanout of the same buffer, authorization loss without a retry, and stale completion events. An asynchronous completion supplied an estimated timestamp without a retrace claim. Only that display lost its measured frame rate. Wire clients checked delayed and synchronized updates, object destruction and duplicate rejection. The installed profile rejected a conflicting reload. Dual VKMS preserved synchronized direct scanout and composition fallback. A physical asynchronous flip remains unverified. Multi-GPU routing and DRM leases remain open.
+
+**S11.4** [Render on another GPU](../README.md#render-on-another-gpu) is a startup preference. A missing render node and an accessible VGEM node without a matching Vulkan device both produced the requested-node diagnostic and a working Pixman desktop. The dual VKMS fixture rejected an incompatible modifier. A real VGEM fence held the previous direct frame until acquisition; Lavapipe then composed a nonzero-offset source and the released storage was repainted before readout. Both CRTC checksums matched the expected images. Wire tests distinguish empty from synchronized child commits and import timelines through display-only loss. An accepted physical second GPU and its reconnect remain unverified. DRM leases remain open.
 
 ## Deferred scope
 

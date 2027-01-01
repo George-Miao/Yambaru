@@ -124,6 +124,8 @@ fn parked_or_unverified_scanout_cannot_reuse_a_previous_flip() {
         generation: 7,
         driver: "vkms",
         drm_primary: (226, 1),
+        drm_render: None,
+        cross_device: false,
         connector: "panel",
         mirror_of: None,
         mirrored_frame: None,

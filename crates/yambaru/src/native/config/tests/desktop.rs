@@ -1,6 +1,27 @@
 use super::*;
 
 #[test]
+fn render_node_is_a_desktop_only_preference() {
+    let text = b"version=1\n[desktop]\nrender_node='/dev/dri/renderD129'";
+    let error = parse(text, Policy::Native).err().unwrap();
+    assert!(error.to_string().contains("requires --desktop"), "{error}");
+    for policy in [Policy::DesktopLogin, Policy::DesktopReload] {
+        assert_eq!(
+            parse(text, policy).unwrap().graphics.render_node,
+            Some("/dev/dri/renderD129".parse().unwrap())
+        );
+        assert!(
+            parse(b"version=1", policy)
+                .unwrap()
+                .graphics
+                .render_node
+                .is_none()
+        );
+        assert!(parse(b"version=1\ndesktop.render_node=129", policy).is_err());
+    }
+}
+
+#[test]
 fn presentation_counter_is_opt_in_and_desktop_only() {
     let text = b"version=1\n[desktop]\nshow_fps=true";
     assert!(parse(text, Policy::DesktopLogin).unwrap().show_fps);
