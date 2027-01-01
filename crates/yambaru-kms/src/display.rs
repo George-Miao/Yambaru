@@ -1,6 +1,6 @@
 use std::ffi::OsStr;
 use std::io;
-use std::os::fd::OwnedFd;
+use std::os::fd::{BorrowedFd, OwnedFd};
 use std::path::Path;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -17,8 +17,8 @@ use crate::scanout::{DirectFailure, DirectSource, PresentError, Retired, Scanout
 use crate::seat::{Devices, Seat};
 use crate::timing::Preferences;
 use crate::{
-    Encoding, FlipMode, FlipStamp, FrameRefresh, SignalPolicy, SignalState, TimingFallback,
-    VideoMode, VrrState, card,
+    Encoding, FlipMode, FlipStamp, FrameRefresh, ScanoutBuffer, SignalPolicy, SignalState,
+    TimingFallback, VideoMode, VrrState, card,
 };
 
 /// One live modeset. Pair the generation with the session epoch outside the
@@ -725,6 +725,48 @@ impl Display {
         }
     }
 
+    /// Allocate one explicit LINEAR DMA-BUF on this generation's GPU. `None`
+    /// leaves the ordinary [`Self::present`] path available when the driver,
+    /// plane or current session cannot support fenced composition.
+    pub fn allocate_scanout(
+        &mut self,
+        id: OutputId,
+        encoding: Encoding,
+    ) -> io::Result<Option<ScanoutBuffer>> {
+        let heads = self.heads.as_mut().ok_or(io::ErrorKind::NotFound)?;
+        if !self.seat.active() || self.hotplug.more {
+            return Ok(None);
+        }
+        match heads.allocate_scanout(id, encoding) {
+            Err(error) if denied(&error) => {
+                self.revoke();
+                Ok(None)
+            }
+            other => other,
+        }
+    }
+
+    /// Queue a complete composed image with its producer's sync_file. The
+    /// kernel takes its own fence reference on success. Keep GPU use separate
+    /// from [`ScanoutBuffer::available`], even when a submission is declined.
+    /// Pass `None` only for an already-signaled producer.
+    ///
+    /// `false` does not consume the frame or reject the signal. Retry with
+    /// [`Self::present`] in the same encoding, invalidating both dumb slots'
+    /// damage history. Only a matching flip proves presentation.
+    pub fn present_buffer(
+        &mut self,
+        id: OutputId,
+        frame: u64,
+        buffer: &ScanoutBuffer,
+        fence: Option<BorrowedFd<'_>>,
+        refresh: FrameRefresh,
+    ) -> io::Result<bool> {
+        self.compose(id, |head, cookie| {
+            head.present_buffer(frame, cookie, buffer, fence, refresh)
+        })
+    }
+
     /// Render the idle buffer (pixels, width, height, byte stride) for the
     /// current encoding. The staged frame may veto an earlier VRR request.
     /// A busy or retiring output returns false without invoking `draw`.
@@ -737,11 +779,21 @@ impl Display {
         encoding: Encoding,
         draw: impl FnOnce(&mut [u8], i32, i32, usize) -> io::Result<FrameRefresh>,
     ) -> io::Result<bool> {
+        self.compose(id, |head, cookie| {
+            head.present(id, frame, encoding, cookie, draw)
+        })
+    }
+
+    fn compose(
+        &mut self,
+        id: OutputId,
+        submit: impl FnOnce(&mut Scanout, &mut u64) -> Result<bool, PresentError>,
+    ) -> io::Result<bool> {
         let heads = self.heads.as_mut().ok_or(io::ErrorKind::NotFound)?;
         if !self.seat.active() || self.hotplug.more {
             return Ok(false);
         }
-        match heads.present(id, frame, encoding, draw) {
+        match heads.present(id, submit) {
             Ok(accepted) => Ok(accepted),
             Err(PresentError::Retired) => Ok(false),
             Err(PresentError::Denied) => {

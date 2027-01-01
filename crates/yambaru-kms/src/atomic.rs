@@ -1,6 +1,7 @@
 use std::io;
+use std::os::fd::{AsRawFd, BorrowedFd};
 
-use drm::control::{AtomicCommitFlags as Flags, Device, ResourceHandle, property};
+use drm::control::{AtomicCommitFlags as Flags, Device, ResourceHandle, framebuffer, property};
 use drm_ffi::drm_mode_atomic as Atomic;
 use rustix::ioctl::{Opcode, Updater, ioctl, opcode};
 
@@ -54,28 +55,46 @@ impl Arrays<'_> {
 
 const FLIP: Flags = Flags::NONBLOCK.union(Flags::PAGE_FLIP_EVENT);
 
+#[derive(Clone, Copy)]
+pub(super) struct Image<'a> {
+    pub fb: framebuffer::Handle,
+    pub fence: Option<(property::Handle, BorrowedFd<'a>)>,
+}
+
+impl Image<'_> {
+    pub fn ready(fb: framebuffer::Handle) -> Self {
+        Self { fb, fence: None }
+    }
+}
+
 pub(super) fn flip(
     plane: u32,
     fb: property::Handle,
-    value: u32,
+    image: Image<'_>,
     vrr: Option<(u32, property::Handle, bool)>,
     cookie: u64,
     mut submit: impl FnMut(&Arrays<'_>, Flags, u64) -> io::Result<()>,
 ) -> Result<(), (SignalFailure, io::Error)> {
+    let value = u64::from(u32::from(image.fb));
+    let count = 1 + u32::from(image.fence.is_some());
+    let (fence, fd) = image
+        .fence
+        .map(|(id, fd)| (u32::from(id), fd.as_raw_fd() as u64))
+        .unwrap_or_default();
     if let Some((crtc, property, enabled)) = vrr {
         let arrays = Arrays {
             objects: &[crtc, plane],
-            counts: &[1, 1],
-            properties: &[property.into(), fb.into()],
-            values: &[enabled.into(), value.into()],
+            counts: &[1, count],
+            properties: &[property.into(), fb.into(), fence][..1 + count as usize],
+            values: &[enabled.into(), value, fd][..1 + count as usize],
         };
         return checked(Some(cookie), |flags, key| submit(&arrays, flags, key));
     }
     let arrays = Arrays {
         objects: &[plane],
-        counts: &[1],
-        properties: &[fb.into()],
-        values: &[value.into()],
+        counts: &[count],
+        properties: &[fb.into(), fence][..count as usize],
+        values: &[value, fd][..count as usize],
     };
     submit(&arrays, FLIP, cookie).map_err(|e| (SignalFailure::Commit, e))
 }
@@ -133,6 +152,26 @@ impl Request {
             values: &self.values,
         };
         checked(cookie, |flags, cookie| submit(&arrays, flags, cookie))
+    }
+
+    // keep_primary leaves the primary plane last. IN_FENCE_FD is a write-only
+    // input for this commit, not a property to verify or carry into a retry.
+    pub fn present(
+        &mut self,
+        image: Image<'_>,
+        cookie: u64,
+        submit: impl FnMut(&Arrays<'_>, Flags, u64) -> io::Result<()>,
+    ) -> Result<(), (SignalFailure, io::Error)> {
+        let Some((property, fd)) = image.fence else {
+            return self.commit(Some(cookie), submit);
+        };
+        let plane = *self.objects.last().expect("primary plane");
+        self.add(plane, property, fd.as_raw_fd() as u64);
+        let result = self.commit(Some(cookie), submit);
+        *self.counts.last_mut().unwrap() -= 1;
+        self.properties.pop();
+        self.values.pop();
+        result
     }
 
     pub fn contains<H: ResourceHandle>(&self, object: H) -> bool {

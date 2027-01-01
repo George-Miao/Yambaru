@@ -43,6 +43,7 @@ enum Phase {
     Retire,
 }
 
+#[derive(Clone)]
 pub(super) struct Vrr {
     capable: bool,
     desired: bool,

@@ -7,7 +7,7 @@ use drm::control::{
     connector, crtc, encoder, framebuffer, plane, property,
 };
 
-use crate::atomic::{self, Request};
+use crate::atomic::{self, Image, Request};
 use crate::card::{Card, Link, gone};
 use crate::scanout::denied;
 use crate::{DirectFailure, FlipMode, SignalFailure, signal};
@@ -331,6 +331,7 @@ pub(super) struct Modeset {
     active: property::Handle,
     vrr: Option<property::Handle>,
     pub vrr_capable: bool,
+    pub in_fence: Option<property::Handle>,
     fb: property::Handle,
     fb_index: usize,
     connector: connector::Handle,
@@ -454,6 +455,10 @@ impl Modeset {
                 active,
                 vrr,
                 vrr_capable,
+                in_fence: plane
+                    .lookup("IN_FENCE_FD")
+                    .filter(|field| field.mutable)
+                    .map(|field| field.id),
                 fb,
                 fb_index,
                 connector: connector.handle(),
@@ -475,18 +480,26 @@ impl Modeset {
     pub fn transition(
         &mut self,
         card: &Card,
-        fb: framebuffer::Handle,
+        image: Image<'_>,
         cookie: u64,
         peak: Option<u16>,
     ) -> Result<(), (SignalFailure, io::Error)> {
         self.transaction(
-            fb,
+            image,
             cookie,
             peak,
             |data| card.create_property_blob(data).map(u64::from),
-            |request, flags, key| request.submit(card, flags, key),
+            |request, flags, key| {
+                let result = request.submit(card, flags, key);
+                if result.as_ref().is_err_and(denied) {
+                    card.revoke();
+                }
+                result
+            },
             |blob| {
-                let _ = card.destroy_property_blob(blob);
+                if !card.revoked() {
+                    let _ = card.destroy_property_blob(blob);
+                }
             },
         )
     }
@@ -495,7 +508,7 @@ impl Modeset {
     // and the exact same property arrays live through both submissions.
     pub fn transaction(
         &mut self,
-        fb: framebuffer::Handle,
+        image: Image<'_>,
         cookie: u64,
         peak: Option<u16>,
         create: impl FnOnce(&[u8; 32]) -> io::Result<u64>,
@@ -506,9 +519,19 @@ impl Modeset {
             .map(|nits| create(&signal::metadata(nits)))
             .transpose()
             .map_err(|e| (SignalFailure::Allocation, e))?;
-        self.on.set(self.fb_index, u64::from(u32::from(fb)));
+        let previous = self.on.value(self.fb_index);
+        let metadata = self
+            .colors
+            .metadata
+            .map(|slot| self.on.value(slot))
+            .filter(|&id| id != 0);
+        self.on.set(self.fb_index, u64::from(u32::from(image.fb)));
         self.colors.apply(&mut self.on, blob);
-        let result = self.on.commit(Some(cookie), submit);
+        let result = self.on.present(image, cookie, submit);
+        if result.is_err() {
+            self.on.set(self.fb_index, previous);
+            self.colors.apply(&mut self.on, metadata);
+        }
         if let Some(blob) = blob {
             release(blob);
         }
@@ -594,7 +617,7 @@ impl Modeset {
 
     pub fn flip(
         &mut self,
-        fb: framebuffer::Handle,
+        image: Image<'_>,
         cookie: u64,
         change: Option<bool>,
         submit: impl FnMut(&atomic::Arrays<'_>, Flags, u64) -> io::Result<()>,
@@ -608,15 +631,8 @@ impl Modeset {
                 enabled,
             )
         });
-        atomic::flip(
-            self.route.plane.into(),
-            self.fb,
-            fb.into(),
-            vrr,
-            cookie,
-            submit,
-        )?;
-        self.on.set(self.fb_index, u64::from(u32::from(fb)));
+        atomic::flip(self.route.plane.into(), self.fb, image, vrr, cookie, submit)?;
+        self.on.set(self.fb_index, u64::from(u32::from(image.fb)));
         Ok(())
     }
 
@@ -635,7 +651,7 @@ impl Modeset {
                 FlipMode::Async => Flags::PAGE_FLIP_ASYNC,
             };
             let mut stage = DirectFailure::Test;
-            self.flip(fb, cookie, None, |arrays, flags, key| {
+            self.flip(Image::ready(fb), cookie, None, |arrays, flags, key| {
                 submit(arrays, Flags::TEST_ONLY | extra, key)?;
                 stage = DirectFailure::Commit;
                 submit(arrays, flags | extra, key)
@@ -732,8 +748,17 @@ pub(super) mod tests {
             route.plane,
             12,
             &[
-                "FB_ID", "CRTC_ID", "SRC_X", "SRC_Y", "SRC_W", "SRC_H", "CRTC_X", "CRTC_Y",
-                "CRTC_W", "CRTC_H",
+                "FB_ID",
+                "CRTC_ID",
+                "SRC_X",
+                "SRC_Y",
+                "SRC_W",
+                "SRC_H",
+                "CRTC_X",
+                "CRTC_Y",
+                "CRTC_W",
+                "CRTC_H",
+                "IN_FENCE_FD",
             ],
         );
         let (mut mode, slot) = Modeset::build(

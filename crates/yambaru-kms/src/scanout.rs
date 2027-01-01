@@ -8,7 +8,7 @@ use drm_ffi::drm_mode_create_dumb;
 use drm_ffi::mode::dumbbuffer;
 use memmap2::{MmapMut, MmapOptions};
 
-use crate::atomic::Request;
+use crate::atomic::{Image, Request};
 use crate::card::{Card, Link, Nodes};
 use crate::modeset::{Check, Modeset, Readback, Route};
 use crate::signal::{Recovery, Signal};
@@ -20,10 +20,12 @@ use crate::{
     TimingFallback, VrrState,
 };
 
+mod buffer;
 mod direct;
 #[cfg(test)]
 mod transaction;
 
+pub use buffer::ScanoutBuffer;
 use direct::Direct;
 pub(super) use direct::Retired;
 pub use direct::{DirectFailure, DirectSource, FlipMode};
@@ -158,22 +160,29 @@ impl<T> Buffers<T> {
     }
 }
 
+// Imported primaries share the same cookie, replacement and retirement
+// rules. Only a client read grants eligibility for asynchronous flips.
+enum Imported {
+    Direct(Direct),
+    Composed(Rc<buffer::Allocation>),
+}
+
 // Frame numbers belong to the caller and can repeat, even on the same
 // CRTC. Only the card-wide submission cookie identifies a kernel request.
 struct Pending {
     frame: u64,
     cookie: u64,
-    direct: Option<Direct>,
+    imported: Option<Imported>,
 }
 
 struct Flips {
     id: OutputId,
     crtc: crtc::Handle,
 
-    // The last composed slot. A direct flip never consumes a dumb buffer.
+    // Only a latched dumb buffer advances the shared SDR/PQ slot.
     front: usize,
 
-    direct: Option<Direct>,
+    imported: Option<Imported>,
     pending: Option<Pending>,
     counter: Counter,
 }
@@ -198,16 +207,16 @@ impl Flips {
     fn queue<E>(
         &mut self,
         frame: u64,
-        submit: impl FnOnce(usize) -> Result<(u64, Option<Direct>), E>,
+        submit: impl FnOnce(usize) -> Result<(u64, Option<Imported>), E>,
     ) -> Result<bool, E> {
         if self.pending.is_some() {
             return Ok(false);
         }
-        let (cookie, direct) = submit(1 - self.front)?;
+        let (cookie, imported) = submit(1 - self.front)?;
         self.pending = Some(Pending {
             frame,
             cookie,
-            direct,
+            imported,
         });
         Ok(true)
     }
@@ -254,16 +263,15 @@ impl Flips {
         if flip.crtc != self.crtc || self.pending.as_ref()?.cookie != cookie {
             return None;
         }
-        let Pending { frame, direct, .. } = self.pending.take()?;
+        let Pending {
+            frame, imported, ..
+        } = self.pending.take()?;
         // A discarded receipt still replaced the old primary in hardware.
-        self.direct = direct;
-        let mode = match self.direct_mode() {
-            Some(mode) => mode,
-            None => {
-                self.front = 1 - self.front;
-                FlipMode::Sync
-            }
-        };
+        self.imported = imported;
+        if self.imported.is_none() {
+            self.front = 1 - self.front;
+        }
+        let mode = self.direct_mode().unwrap_or(FlipMode::Sync);
         Some(Event::Flipped {
             id: self.id,
             frame,
@@ -368,7 +376,7 @@ impl Scanout {
             crtc: modeset.route.crtc,
             counter: Counter::new(&link.driver, link.connector.interface()),
             front: 0,
-            direct: None,
+            imported: None,
             pending: None,
         };
         Ok(Self {
@@ -528,23 +536,15 @@ impl Scanout {
             let cookie = next_cookie
                 .checked_add(1)
                 .expect("DRM flip cookie exhausted");
-            if self.signal.transition() {
-                self.modeset
-                    .transition(&self.card, surface.fb, cookie, self.signal.peak())
-                    .map_err(|(failure, error)| PresentError::Rejected(failure, error))?;
-            } else {
-                self.vrr.flip(
-                    self.signal.snapshot().settled,
-                    refresh,
-                    |change| {
-                        self.modeset
-                            .flip(surface.fb, cookie, change, |arrays, flags, key| {
-                                arrays.submit(&self.card, flags, key)
-                            })
-                    },
-                    |error| self.card.lost(error),
-                )?;
-            }
+            commit(
+                &self.card,
+                &mut self.modeset,
+                &self.signal,
+                &mut self.vrr,
+                Image::ready(surface.fb),
+                refresh,
+                cookie,
+            )?;
             *next_cookie = cookie;
             Ok(cookie)
         });
@@ -577,6 +577,32 @@ impl Scanout {
         }
         Ok(event)
     }
+}
+
+fn commit(
+    card: &Card,
+    modeset: &mut Modeset,
+    signal: &Signal,
+    vrr: &mut Vrr,
+    image: Image<'_>,
+    refresh: FrameRefresh,
+    cookie: u64,
+) -> Result<(), PresentError> {
+    if signal.transition() {
+        return modeset
+            .transition(card, image, cookie, signal.peak())
+            .map_err(|(failure, error)| PresentError::Rejected(failure, error));
+    }
+    vrr.flip(
+        signal.snapshot().settled,
+        refresh,
+        |change| {
+            modeset.flip(image, cookie, change, |arrays, flags, key| {
+                arrays.submit(card, flags, key)
+            })
+        },
+        |error| card.lost(error),
+    )
 }
 
 pub(super) fn denied(error: &io::Error) -> bool {
@@ -664,7 +690,7 @@ mod tests {
             crtc: from_u32(crtc).unwrap(),
             counter: Counter::new("vkms", Interface::Virtual),
             front: 0,
-            direct: None,
+            imported: None,
             pending: None,
         };
         let mut retired = queue(1);
@@ -703,7 +729,7 @@ mod tests {
             crtc,
             counter: Counter::new("vkms", Interface::Virtual),
             front: 0,
-            direct: None,
+            imported: None,
             pending: None,
         };
         let error = flips.submit(id, 11, |_| {

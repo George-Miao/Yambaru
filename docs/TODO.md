@@ -130,6 +130,7 @@ Framework Laptop 13 Pro: Linux 7.3.9, Intel `xe`, `eDP-1` at 2880x1920, 120 Hz, 
 - [ ] **S10.1** Check swipe release against the unchanged-size configure rule.
 - [x] **S10.1** Redraw the desktop in full at 99% damage or above. Keep control-only receipts and smaller patches.
 - [ ] **S10.1** Report scanout copy, packed readback and flip intervals per output.
+- [x] **S10.1** Keep display buffers pinned through pending, confirmed and discarded flips. Check SDR and PQ fences, rejected commits and dumb-buffer recovery in KMS tests.
 - [ ] **S10.1** Resolve into shared Vulkan and KMS buffers with explicit fences and a dumb-buffer fallback.
 - [ ] **S10.1** Render one frame ahead of a pending flip without publishing its state.
 - [ ] **S10.1** Import compatible client DMA-BUFs without a CPU copy and retire every acquired read safely.

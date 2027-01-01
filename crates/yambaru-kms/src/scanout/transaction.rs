@@ -94,6 +94,87 @@ fn initial_black_requires_both_a_valid_route_and_fixed_refresh() {
 }
 
 #[test]
+fn a_composed_fence_is_part_of_the_commit_but_not_readback_or_legacy_retries() {
+    use std::os::fd::AsRawFd;
+
+    use rustix::fs::{MemfdFlags, memfd_create};
+
+    let mut mode = crate::modeset::tests::panel(true);
+    let fence = memfd_create(c"producer", MemfdFlags::CLOEXEC).unwrap();
+    let fd = fence.as_raw_fd() as u64;
+    let image = Image {
+        fb: from_u32(62).unwrap(),
+        fence: Some((mode.in_fence.unwrap(), fence.as_fd())),
+    };
+    let mut fields = FIELDS.to_vec();
+    fields.push(22);
+    let mut pq = values(62, true).to_vec();
+    pq.push(fd);
+    let event = Flags::NONBLOCK | Flags::PAGE_FLIP_EVENT;
+    for reject in [true, false] {
+        let mut calls = Vec::new();
+        let result = mode.transaction(
+            image,
+            COOKIE,
+            Some(800),
+            |data| {
+                assert_eq!(*data, payload());
+                Ok(BLOB)
+            },
+            |request, flags, key| {
+                request.assert_layout(&[11, 12, 13], &[5, 6, 11], &fields, &pq);
+                calls.push((flags, key));
+                if reject && flags.contains(Flags::PAGE_FLIP_EVENT) {
+                    return Err(Errno::INVAL.into());
+                }
+                Ok(())
+            },
+            |blob| assert_eq!(blob, BLOB),
+        );
+        assert_eq!(
+            calls,
+            [
+                (Flags::TEST_ONLY | Flags::ALLOW_MODESET, 0),
+                (event | Flags::ALLOW_MODESET, COOKIE),
+            ]
+        );
+        if reject {
+            assert!(matches!(result, Err((SignalFailure::Commit, _))));
+            readback(&mode, Check::Signal(None), &values(40, false))
+                .initial()
+                .unwrap();
+        } else {
+            result.unwrap();
+            readback(&mode, Check::Signal(Some(800)), &values(62, true))
+                .initial()
+                .unwrap();
+        }
+    }
+    let next = Image {
+        fb: from_u32(63).unwrap(),
+        ..image
+    };
+    mode.flip(next, COOKIE + 1, None, |arrays, flags, key| {
+        arrays.assert_layout(&[13], &[2], &[12, 22], &[63, fd]);
+        assert_eq!((flags, key), (event, COOKIE + 1));
+        Ok(())
+    })
+    .unwrap();
+    mode.transaction(
+        Image::ready(from_u32(41).unwrap()),
+        COOKIE + 2,
+        None,
+        |_| unreachable!(),
+        |request, _, _| {
+            request.assert_layout(&[11, 12, 13], &[5, 6, 10], &FIELDS, &values(41, false));
+            Ok(())
+        },
+        |_| unreachable!(),
+    )
+    .unwrap();
+}
+
+#[test]
 fn standby_retains_the_route_and_wake_replaces_the_fb_before_reactivation() {
     for policy in [SignalPolicy::Sdr, SignalPolicy::Auto, SignalPolicy::Hdr] {
         let mut panel = Panel::new(policy, false);
@@ -430,7 +511,7 @@ fn only_failed_sdr_reenable_reacquires_black_and_a_sibling_can_finish_waking() {
         crtc: from_u32(17).unwrap(),
         counter: Counter::new("fixture", Interface::DisplayPort),
         front: 0,
-        direct: None,
+        imported: None,
         pending: None,
     };
     panel.cookie += 1;
@@ -847,7 +928,7 @@ impl Panel {
             crtc,
             counter: Counter::new("fixture", Interface::DisplayPort),
             front: 0,
-            direct: None,
+            imported: None,
             pending: None,
         };
         let mut signal = Signal::default();
@@ -963,8 +1044,11 @@ impl Panel {
                 self.signal.snapshot().settled,
                 refresh,
                 |target| {
-                    self.mode
-                        .flip(from_u32(fb).unwrap(), next, target, |arrays, flags, key| {
+                    self.mode.flip(
+                        Image::ready(from_u32(fb).unwrap()),
+                        next,
+                        target,
+                        |arrays, flags, key| {
                             let event = Flags::PAGE_FLIP_EVENT | Flags::NONBLOCK;
                             if flags == event {
                                 assert!(!ordinary);
@@ -998,7 +1082,8 @@ impl Panel {
                                 return Err(error.into());
                             }
                             Ok(())
-                        })
+                        },
+                    )
                 },
                 crate::card::gone,
             )?;
@@ -1096,7 +1181,7 @@ impl Panel {
                 }
             );
             mode.transaction(
-                from_u32(handle).unwrap(),
+                Image::ready(from_u32(handle).unwrap()),
                 next,
                 signal.peak(),
                 |data| {

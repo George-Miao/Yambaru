@@ -8,6 +8,7 @@
 mod atomic;
 mod card;
 mod display;
+mod gbm;
 mod heads;
 mod lease;
 mod modeset;
@@ -22,7 +23,7 @@ mod vrr;
 pub use display::{Display, Event, Output, OutputId};
 pub use lease::{LeaseDevice, LeaseDeviceId, LeaseId, LeaseOffer, LeaseOfferId};
 pub use render::{RenderFile, RenderNode};
-pub use scanout::{DirectFailure, DirectSource, FlipMode};
+pub use scanout::{DirectFailure, DirectSource, FlipMode, ScanoutBuffer};
 pub use seat::Devices;
 pub use signal::{Encoding, SignalFailure, SignalPolicy, SignalState};
 pub use stamp::FlipStamp;

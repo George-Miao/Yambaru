@@ -361,6 +361,14 @@ impl Nodes {
         if !self.timeline {
             return Ok(None);
         }
+        let Some(fd) = self.open_sibling(card)? else {
+            return Ok(None);
+        };
+        Ok(timeline(&fd)?.then_some(fd))
+    }
+
+    // GBM only needs a matching render file, not syncobj timelines.
+    pub fn open_sibling(&self, card: &Card) -> io::Result<Option<OwnedFd>> {
         let path = match node::dev_path(self.primary, NodeType::Render) {
             Ok(path) => path,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -382,7 +390,7 @@ impl Nodes {
         if !render_sibling(&card.path, self.primary, &path, &sysfs, actual) {
             return Err(io::ErrorKind::NotFound.into());
         }
-        Ok(timeline(&fd)?.then_some(fd))
+        Ok(Some(fd))
     }
 }
 

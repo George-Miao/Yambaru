@@ -7,7 +7,7 @@ use drm::buffer::DrmFourcc;
 use drm::control::{AtomicCommitFlags as Flags, Device, crtc, framebuffer, from_u32};
 use drm_ffi::{DRM_MODE_FB_MODIFIERS, gem, mode};
 
-use super::{Card, Flips, Modeset, Pending, Route, Scanout, denied};
+use super::{Card, Flips, Imported, Modeset, Pending, Route, Scanout, denied};
 use crate::atomic::Arrays;
 use crate::card::Node;
 use crate::{Encoding, SignalState, VrrState};
@@ -53,9 +53,10 @@ type Attempt<T> = Result<T, (DirectFailure, io::Error)>;
 // An unresolved read must not keep a revoked seat device open. On a live
 // file remove the FB before returning the buffer to its producer. Otherwise
 // the kernel owns file cleanup; never issue RMFB on a reopened device.
-struct Framebuffer {
-    card: Weak<Card>,
-    id: framebuffer::Handle,
+#[derive(Debug)]
+pub(super) struct Framebuffer {
+    pub(super) card: Weak<Card>,
+    pub(super) id: framebuffer::Handle,
 }
 
 impl Drop for Framebuffer {
@@ -74,13 +75,14 @@ pub(super) struct Direct {
     mode: FlipMode,
 }
 
-impl Direct {
-    fn import(
+impl Framebuffer {
+    pub(super) fn import(
         card: &Rc<Card>,
-        source: impl DirectSource,
+        source: impl AsFd,
         [width, height]: [u32; 2],
+        format: DrmFourcc,
         stride: u32,
-        mode: FlipMode,
+        offset: u32,
     ) -> Attempt<Self> {
         const LINEAR: u64 = 0;
         let fd = card.as_fd();
@@ -95,10 +97,10 @@ impl Direct {
             fd,
             width,
             height,
-            DrmFourcc::Xrgb8888 as u32,
+            format as u32,
             &[handle, 0, 0, 0],
             &[stride, 0, 0, 0],
-            &[0; 4],
+            &[offset, 0, 0, 0],
             &[LINEAR, 0, 0, 0],
             DRM_MODE_FB_MODIFIERS,
         );
@@ -109,6 +111,19 @@ impl Direct {
             id: from_u32(added.fb_id).expect("DRM returned a zero framebuffer ID"),
         };
         closed.map_err(|e| (DirectFailure::Import, e))?;
+        Ok(fb)
+    }
+}
+
+impl Direct {
+    fn import(
+        card: &Rc<Card>,
+        source: impl DirectSource,
+        size: [u32; 2],
+        stride: u32,
+        mode: FlipMode,
+    ) -> Attempt<Self> {
+        let fb = Framebuffer::import(card, &source, size, DrmFourcc::Xrgb8888, stride, 0)?;
         Ok(Self {
             fb,
             source: Box::new(source),
@@ -148,7 +163,10 @@ fn eligible(
 
 impl Flips {
     pub(super) fn direct_mode(&self) -> Option<FlipMode> {
-        self.direct.as_ref().map(|direct| direct.mode)
+        match &self.imported {
+            Some(Imported::Direct(direct)) => Some(direct.mode),
+            Some(Imported::Composed(_)) | None => None,
+        }
     }
 
     fn submit_direct(
@@ -165,7 +183,7 @@ impl Flips {
             let direct = submit(cookie)?;
             accepted = Some(direct.mode);
             *next_cookie = cookie;
-            Ok((cookie, Some(direct)))
+            Ok((cookie, Some(Imported::Direct(direct))))
         })?;
         Ok(accepted)
     }
@@ -218,14 +236,14 @@ impl Scanout {
 // connector's flip, new seat lease or reused frame number proves nothing.
 #[derive(Default)]
 pub(crate) struct Retired {
-    direct: RefCell<Vec<Held>>,
+    imports: RefCell<Vec<Held>>,
     pub(crate) leases: crate::lease::Retirements,
 }
 
 struct Held {
     node: Rc<Node>,
     route: Route,
-    front: Option<Direct>,
+    front: Option<Imported>,
     pending: Option<Pending>,
 }
 
@@ -237,10 +255,11 @@ impl Held {
 
 impl Retired {
     pub(super) fn retire(&self, node: &Rc<Node>, route: Route, flips: &mut Flips, disabled: bool) {
-        let front = flips.direct.take();
+        let front = flips.imported.take();
         let pending = flips.pending.take();
-        if !disabled && (front.is_some() || pending.as_ref().is_some_and(|p| p.direct.is_some())) {
-            self.direct.borrow_mut().push(Held {
+        if !disabled && (front.is_some() || pending.as_ref().is_some_and(|p| p.imported.is_some()))
+        {
+            self.imports.borrow_mut().push(Held {
                 node: node.clone(),
                 route,
                 front,
@@ -250,7 +269,7 @@ impl Retired {
     }
 
     pub(crate) fn admits(&self, node: &Node, route: Route) -> bool {
-        let held = self.direct.borrow();
+        let held = self.imports.borrow();
         // DRM routes are represented by a 32-bit possible_crtcs mask. Never
         // keep admitting new card generations after a card's worth of lost
         // reads, even when repeated removal prevents a matching re-enable.
@@ -258,14 +277,14 @@ impl Retired {
     }
 
     pub(crate) fn awaiting(&self, node: &Rc<Node>) -> bool {
-        self.direct
+        self.imports
             .borrow()
             .iter()
             .any(|held| Rc::ptr_eq(&held.node, node) && held.pending.is_some())
     }
 
     pub(crate) fn completed(&self, node: &Rc<Node>, crtc: crtc::Handle, cookie: u64) {
-        let mut held = self.direct.borrow_mut();
+        let mut held = self.imports.borrow_mut();
         let Some(index) = held.iter().position(|h| {
             Rc::ptr_eq(&h.node, node)
                 && h.route.crtc == crtc
@@ -274,14 +293,14 @@ impl Retired {
             return;
         };
         let item = &mut held[index];
-        item.front = item.pending.take().unwrap().direct;
+        item.front = item.pending.take().unwrap().imported;
         if item.front.is_none() {
             held.swap_remove(index);
         }
     }
 
     pub(crate) fn replaced(&self, node: &Node, route: Route) {
-        self.direct
+        self.imports
             .borrow_mut()
             .retain(|held| !held.conflicts(node, route));
     }
@@ -289,13 +308,16 @@ impl Retired {
 
 impl Drop for Retired {
     fn drop(&mut self) {
-        for held in self.direct.get_mut().drain(..) {
-            for direct in held
+        for held in self.imports.get_mut().drain(..) {
+            for imported in held
                 .front
                 .into_iter()
-                .chain(held.pending.and_then(|flip| flip.direct))
+                .chain(held.pending.and_then(|flip| flip.imported))
             {
-                direct.source.abandon();
+                match imported {
+                    Imported::Direct(direct) => direct.source.abandon(),
+                    Imported::Composed(buffer) => buffer.abandon(),
+                }
             }
         }
     }
@@ -387,7 +409,7 @@ mod tests {
             crtc: route.crtc,
             counter: Counter::new("fixture", Interface::DisplayPort),
             front: 0,
-            direct: None,
+            imported: None,
             pending: None,
         }
     }
@@ -466,7 +488,7 @@ mod tests {
             let buffer = Buffer::new();
             let mut mode = panel(false);
             let mut flips = queue(mode.route);
-            flips.direct = Some(buffer.primary(1, FlipMode::Async));
+            flips.imported = Some(Imported::Direct(buffer.primary(1, FlipMode::Async)));
             let mut cookie = 1 << 42;
             let next = cookie + 1;
             let mut calls = Vec::new();
@@ -514,7 +536,7 @@ mod tests {
                 let buffer = Buffer::new();
                 let mut mode = panel(false);
                 let mut flips = queue(mode.route);
-                flips.direct = Some(buffer.read(1));
+                flips.imported = Some(Imported::Direct(buffer.read(1)));
                 let mut cookie = 8;
                 let result = flips.submit_direct(3, &mut cookie, |key| {
                     buffer
@@ -566,7 +588,7 @@ mod tests {
                 Some(FlipMode::Sync)
             );
             assert_eq!(calls, [(Flags::TEST_ONLY, first), (event, first)]);
-            assert!(flips.direct.is_none());
+            assert!(flips.imported.is_none());
             assert!(flips.complete(first, flip(flips.crtc)).is_some());
 
             let mut tested = false;
@@ -605,14 +627,14 @@ mod tests {
                     })
                     .unwrap()
             );
-            assert!(flips.direct.is_some());
+            assert!(flips.imported.is_some());
             assert_eq!(flips.complete(first, flip(flips.crtc)), None);
             assert_eq!(*buffer.released.borrow(), [(2, false)]);
             assert!(matches!(
                 flips.complete(first + 1, flip(flips.crtc)),
                 Some(Event::Flipped { frame: 17, .. })
             ));
-            assert!(flips.direct.is_none());
+            assert!(flips.imported.is_none());
             assert_eq!(*buffer.released.borrow(), [(2, false), (1, false)]);
         }
     }
@@ -716,7 +738,14 @@ mod tests {
                     vrr.flip(
                         true,
                         FrameRefresh::Requested,
-                        |change| mode.flip(from_u32(41).unwrap(), 2, change, |_, _, _| Ok(())),
+                        |change| {
+                            mode.flip(
+                                crate::atomic::Image::ready(from_u32(41).unwrap()),
+                                2,
+                                change,
+                                |_, _, _| Ok(()),
+                            )
+                        },
                         crate::card::gone,
                     )?;
                     Ok(2)
@@ -728,7 +757,7 @@ mod tests {
             Readback::single(Err(io::ErrorKind::InvalidData.into()))
         });
         assert!(matches!(event, Some(Event::Discarded { frame: 2, .. })));
-        assert!(flips.direct.is_none());
+        assert!(flips.imported.is_none());
         assert_eq!(*buffer.released.borrow(), [(1, false)]);
     }
 

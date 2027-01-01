@@ -12,11 +12,12 @@ use rustix::io::{Errno, read};
 use crate::atomic::Request;
 use crate::card::{self, Card, Node, Nodes};
 use crate::display::Change;
+use crate::gbm::Allocator;
 use crate::lease::{Leasing, Policy};
 use crate::modeset::{Route, Usage};
 use crate::scanout::{DirectFailure, DirectSource, PresentError, Retired, Scanout, denied};
 use crate::timing::Preferences;
-use crate::{Encoding, Event, FlipMode, FrameRefresh, OutputId};
+use crate::{Encoding, Event, FlipMode, OutputId, ScanoutBuffer};
 
 /// One open file description, hence one kernel event queue, across all
 /// connectors. Drop scanouts before the watch and the seat's master fd.
@@ -29,6 +30,7 @@ pub(super) struct Heads {
     unsupported: Vec<connector::Handle>,
     recovery: Recovery,
     nodes: Nodes,
+    allocator: Option<Allocator>,
     cookie: u64,
     power: Power,
 }
@@ -140,6 +142,7 @@ impl Heads {
             watch: PollFd::new(card.as_fd().try_clone_to_owned()?)?,
             leases: Leasing::new(leasing, &card),
             nodes,
+            allocator: None,
             card,
             driver,
             cookie: 0,
@@ -431,22 +434,68 @@ impl Heads {
         }
     }
 
+    pub fn allocate_scanout(
+        &mut self,
+        id: OutputId,
+        encoding: Encoding,
+    ) -> io::Result<Option<ScanoutBuffer>> {
+        let head = self
+            .active
+            .iter_mut()
+            .find(|head| head.id() == id)
+            .ok_or(io::ErrorKind::NotFound)?;
+        if head.lost
+            || self.power != Power::On
+            || self.card.revoked()
+            || !head.supports_buffer(encoding)
+        {
+            return Ok(None);
+        }
+        if self.allocator.is_none() {
+            // Failure to open an unprivileged sibling is not loss of master.
+            let render = match self.nodes.open_sibling(&self.card) {
+                Ok(Some(fd)) => fd,
+                Ok(None) => return Ok(None),
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::NotFound
+                            | io::ErrorKind::Unsupported
+                            | io::ErrorKind::PermissionDenied
+                    ) =>
+                {
+                    return Ok(None);
+                }
+                Err(e) => return Err(e),
+            };
+            self.allocator = Allocator::new(render);
+        }
+        let Some(allocator) = &self.allocator else {
+            return Ok(None);
+        };
+        match head.allocate_scanout(allocator, encoding) {
+            Err(e) if self.card.lost(&e) => {
+                head.lost = true;
+                Ok(None)
+            }
+            other => other,
+        }
+    }
+
     pub fn present(
         &mut self,
         id: OutputId,
-        frame: u64,
-        encoding: Encoding,
-        draw: impl FnOnce(&mut [u8], i32, i32, usize) -> io::Result<FrameRefresh>,
+        submit: impl FnOnce(&mut Scanout, &mut u64) -> Result<bool, PresentError>,
     ) -> Result<bool, PresentError> {
         let head = self
             .active
             .iter_mut()
             .find(|head| head.id() == id)
             .ok_or_else(|| PresentError::Device(io::ErrorKind::NotFound.into()))?;
-        if head.lost || self.power != Power::On {
+        if head.lost || self.power != Power::On || self.card.revoked() {
             return Ok(false);
         }
-        match head.present(id, frame, encoding, &mut self.cookie, draw) {
+        match submit(head, &mut self.cookie) {
             Err(PresentError::Device(e)) if self.card.lost(&e) => {
                 head.lost = true;
                 Ok(false)
