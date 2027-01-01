@@ -217,7 +217,7 @@ async fn exercise() {
     portal.desktop = Process::frontend(reexec(command, FRONTEND));
     portal.wait().await;
     listener.accept_ready().await.unwrap();
-    let (mut proof, _) = listener.accept().unwrap();
+    let (mut proof, _) = UnixListener::accept(&listener).unwrap();
     let frontend = read_pid(&mut proof);
     assert_eq!(frontend, running(&portal.desktop));
 
@@ -353,7 +353,7 @@ async fn start_shortcuts(
     shortcuts(portal).start(reexec(command, SHORTCUTS));
     portal.wait().await;
     listener.accept_ready().await.unwrap();
-    let (mut proof, _) = listener.accept().unwrap();
+    let (mut proof, _) = UnixListener::accept(listener).unwrap();
     let pid = read_pid(&mut proof);
     assert_eq!(pid, running(&shortcuts(portal).process));
     drain_banner(shortcuts(portal));

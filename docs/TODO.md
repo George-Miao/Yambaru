@@ -83,7 +83,7 @@ Physical drag and fast-start tests belong to S02. The VM confirmed device recogn
 - [x] **S01.1** Run headless and nested XDG/SHM sessions with seats, popups, subsurfaces, callbacks and relative motion, including pointer lock.
 - [x] **S01.2** Add `yam version`, `snapshot`, `subscribe` and `test-action` over authenticated, bounded Unix socket IPC.
 - [x] **S01.3** Order snapshots and deltas by revision, resync gaps and settle all admitted requests on failure or shutdown.
-- [x] **S01.4** Require io_uring for Compio sessions, `yam` and fixtures. Verified ring use, rejection on denied setup, timer progress under load, shutdown and descriptor cleanup.
+- [x] **S01.4** Require Compio 0.20.0-beta.2 on `io_uring` for sessions, `yam` and fixtures. Verified ring use, rejection on denied setup, timer progress under load, shutdown and descriptor cleanup.
 - [x] **Exit** The headless checks mapped, resized and closed two headless clients and two nested `foot` clients. With 24 IPC clients, input and timers progressed and each accepted action yielded one matching event. Separate shutdown tests confirmed that all admitted requests settled.
 
 <details>

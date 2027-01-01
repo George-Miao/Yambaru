@@ -191,9 +191,7 @@ fn compositor(dir: &Path) {
 
 async fn exercise(dir: &Path, bridge: Option<&Xwayland>, argument: &str) {
     let release = dir.join("release");
-    let listener = UnixListener::bind(&release).unwrap();
-    listener.set_nonblocking(true).unwrap();
-    let listener = PollFd::new(listener).unwrap();
+    let listener = PollFd::new(UnixListener::bind(&release).unwrap()).unwrap();
     let launcher = Launcher::new("desk-1", bridge);
     let clients = launcher.clients.clone();
     let exits = launcher.exits.clone();
@@ -234,8 +232,7 @@ async fn exercise(dir: &Path, bridge: Option<&Xwayland>, argument: &str) {
         // Settlement must not wait on the live client. Only after it
         // completes do we release the client and await its own reaper.
         launcher.settle().await;
-        listener.read_ready().await.unwrap();
-        let barrier = listener.accept().unwrap();
+        let barrier = listener.accept().await.unwrap();
         if let Some((failure, socket)) = scratchpad {
             // The probe closed its Wayland connection before reaching the
             // barrier. Neither the worker nor the reaper may keep it alive.

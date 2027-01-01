@@ -64,11 +64,7 @@ fn shell_shutdown() {
             .unwrap()
             .unwrap();
             let guard = Cleanup::new(&peer.child);
-            timeout(LIMIT, listener.read_ready())
-                .await
-                .unwrap()
-                .unwrap();
-            let _barrier = listener.accept().unwrap();
+            let _barrier = timeout(LIMIT, listener.accept()).await.unwrap().unwrap();
 
             let mut shell = Shell::new("desktop-5", Vec::new(), None);
             shell.state = State::Starting(Role::Shell, spawn_blocking(move || Ok(peer)));

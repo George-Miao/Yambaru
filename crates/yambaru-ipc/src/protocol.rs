@@ -1,6 +1,6 @@
 use std::io;
 
-use compio::buf::{BufResult, IntoInner, IoBuf};
+use compio::buf::{BufResult, IntoInner, IoBufExt};
 use compio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use compio::net::UnixStream;
 use serde::{Deserialize, Serialize};

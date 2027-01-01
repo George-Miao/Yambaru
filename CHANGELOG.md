@@ -179,7 +179,7 @@ Changes are grouped by [delivery stage](docs/TODO.md) and use the same item IDs 
 
 ### Unreleased
 
-- **S01.4** Yambaru sessions, `yam` and test fixtures now require Linux io_uring. Remove `--driver` from launch commands. Startup fails if io_uring is unavailable instead of switching to polling.
+- **S01.4** Yambaru, `yam` and fixtures use Compio 0.20.0-beta.2 with Linux io_uring only. Remove `--driver` from launch commands. Startup fails if ring setup is denied.
 
 ### 2026-12-25
 

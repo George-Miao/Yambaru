@@ -202,7 +202,7 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
     use std::os::unix::net::UnixListener;
 
-    use compio::buf::{BufResult, IoBuf};
+    use compio::buf::{BufResult, IoBufExt};
     use compio::io::{AsyncReadExt, AsyncWriteExt};
     use serde_json::{Value, json};
     use yambaru_ipc::Server;
