@@ -90,7 +90,7 @@ impl Slot {
             raw.reset_command_pool(self.pool, vk::CommandPoolResetFlags::empty())?;
             raw.begin_command_buffer(cmd, &start)?;
             if gpu.timestamp_bits != 0 {
-                raw.cmd_reset_query_pool(cmd, self.queries, 0, 2);
+                raw.cmd_reset_query_pool(cmd, self.queries, 0, self.query_count());
                 raw.cmd_write_timestamp(cmd, Stage::TOP_OF_PIPE, self.queries, 0);
             }
         }
@@ -112,20 +112,43 @@ impl Slot {
         for texture in sources {
             texture.0.release(cmd);
         }
-        if let Some(packed) = &self.packed {
-            if let Destination::Resolve { target, seed } = scene.dest {
-                self.pack(scene, target, seed);
-            }
-            let image = self.resolve.as_ref().unwrap_or(&self.target);
-            packed.readback.record(cmd, image, false);
+        if let Destination::Resolve { target, seed } = scene.dest {
+            self.pack(scene, target, seed);
         }
         if let Some(readback) = &self.readback {
             readback.record(cmd, &self.target, self.resolve.is_some());
         }
-        // SAFETY: Both queries were reset, and rendering and copies have ended.
+        if let Some(packed) = &self.packed {
+            let image = self.resolve.as_ref().unwrap_or(&self.target);
+            // Keep packed readback last, separate from a requested linear copy.
+            if gpu.timestamp_bits != 0 {
+                // SAFETY: Only packed slots have a middle query. The
+                // execution dependency prevents the transfer starting before
+                // the timestamp, even if a linear readback is still in flight.
+                unsafe {
+                    raw.cmd_write_timestamp(cmd, Stage::BOTTOM_OF_PIPE, self.queries, 1);
+                    raw.cmd_pipeline_barrier(
+                        cmd,
+                        Stage::BOTTOM_OF_PIPE,
+                        Stage::TRANSFER,
+                        vk::DependencyFlags::empty(),
+                        &[],
+                        &[],
+                        &[],
+                    );
+                }
+            }
+            packed.readback.record(cmd, image, false);
+        }
+        // SAFETY: All queries were reset, and rendering and copies have ended.
         unsafe {
             if gpu.timestamp_bits != 0 {
-                raw.cmd_write_timestamp(cmd, Stage::BOTTOM_OF_PIPE, self.queries, 1);
+                raw.cmd_write_timestamp(
+                    cmd,
+                    Stage::BOTTOM_OF_PIPE,
+                    self.queries,
+                    self.query_count() - 1,
+                );
             }
             raw.end_command_buffer(cmd)?;
         }

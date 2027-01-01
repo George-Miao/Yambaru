@@ -848,6 +848,23 @@ fn report(label: &str, mut samples: Vec<Duration>) {
 
 #[test]
 #[ignore = "requires isolated Lavapipe"]
+fn gpu_times_distinguish_packed_transfer_from_linear_readback() {
+    let mut renderer = renderer();
+    let plan = plan([32, 16], &[]);
+    let linear = renderer.submit(plan).unwrap();
+    let packed = renderer.submit_sdr(plan).unwrap();
+    wait(&packed);
+    let (total, readback) = packed.gpu_times().unwrap().unwrap();
+    assert!(readback.unwrap() <= total);
+    assert_eq!(packed.gpu_time().unwrap(), Some(total));
+    assert_eq!(linear.gpu_times().unwrap().unwrap().1, None);
+    assert!(linear.pixels().unwrap().is_some());
+    assert!(packed.pixels().unwrap().is_some());
+    assert!(packed.xrgb8888().unwrap().is_some());
+}
+
+#[test]
+#[ignore = "requires isolated Lavapipe"]
 fn offscreen_baseline() {
     baseline(Renderer::submit);
 }

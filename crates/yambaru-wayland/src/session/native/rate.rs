@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use rustix::time::{ClockId, clock_gettime};
 use smithay::output::Output;
+use yambaru_render::Frame;
 
 const WINDOW: usize = 32;
 const IDLE: Duration = Duration::from_secs(1);
@@ -16,9 +17,49 @@ pub(super) struct Sample {
     pub last_frame_us: u32,
 }
 
+/// Latest confirmed Vulkan frame, in microseconds. A missing stage did not
+/// run or could not be measured. GPU time excludes the packed host transfer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FrameCost {
+    pub gpu_us: Option<u32>,
+    pub readback_us: Option<u32>,
+    pub scanout_copy_us: Option<u32>,
+}
+
+impl FrameCost {
+    pub(super) fn measured(frame: &Frame, copy: Option<Duration>) -> Self {
+        let micros = |d: Duration| d.as_micros().min(u128::from(u32::MAX)) as u32;
+        let mut cost = Self {
+            scanout_copy_us: copy.map(micros),
+            ..Default::default()
+        };
+        // Never reject an accepted KMS commit because timestamps failed.
+        if let Ok(Some((total, readback))) = frame.gpu_times() {
+            cost.gpu_us = Some(micros(total.saturating_sub(readback.unwrap_or_default())));
+            cost.readback_us = readback.map(micros);
+        }
+        cost
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FrameTiming {
+    pub cost: FrameCost,
+    intervals: [u32; WINDOW - 1],
+    count: usize,
+}
+
+impl FrameTiming {
+    /// Confirmed intervals in the FPS window, oldest first.
+    pub fn flip_intervals_us(&self) -> &[u32] {
+        &self.intervals[..self.count]
+    }
+}
+
 #[derive(Default)]
 struct History {
     stamps: [Duration; WINDOW],
+    cost: FrameCost,
     newest: usize,
     len: usize,
 
@@ -43,8 +84,33 @@ impl History {
         self.len = (self.len + 1).min(WINDOW);
     }
 
+    fn timing(&self) -> FrameTiming {
+        let mut timing = FrameTiming {
+            cost: self.cost,
+            count: self.len.saturating_sub(1),
+            ..Default::default()
+        };
+        for i in 0..timing.count {
+            let end = timing.count - i - 1;
+            timing.intervals[i] = (self.ago(end) - self.ago(end + 1)).subsec_micros();
+        }
+        timing
+    }
+
+    fn recent(&self, now: Duration) -> bool {
+        self.len > 0 && now.checked_sub(self.ago(0)).is_some_and(|age| age < IDLE)
+    }
+
+    fn now(&self) -> Duration {
+        #[cfg(all(test, feature = "test-input"))]
+        if let Some(now) = self.manual_now {
+            return now;
+        }
+        Duration::try_from(clock_gettime(ClockId::Monotonic)).expect("monotonic clock")
+    }
+
     fn sample(&self, now: Duration) -> Option<Sample> {
-        if self.len < 2 || now.checked_sub(self.ago(0))? >= IDLE {
+        if self.len < 2 || !self.recent(now) {
             return None;
         }
         // Count intervals, not timestamps. A missed vblank increases elapsed
@@ -59,16 +125,17 @@ impl History {
     }
 }
 
-pub(super) fn record(output: &Output, measured: Option<Duration>) {
+pub(super) fn record(output: &Output, measured: Option<Duration>, cost: FrameCost) {
     let Some(stamp) = measured else {
         // Never bridge an unmeasured flip with a later vblank interval.
         return reset_fps(output);
     };
-    output
+    let mut history = output
         .user_data()
         .get_or_insert(RefCell::<History>::default)
-        .borrow_mut()
-        .push(stamp);
+        .borrow_mut();
+    history.push(stamp);
+    history.cost = cost;
 }
 
 pub(in crate::session) fn reset_fps(output: &Output) {
@@ -77,24 +144,29 @@ pub(in crate::session) fn reset_fps(output: &Output) {
     }
 }
 
-pub(super) fn current(output: &Output) -> Option<Sample> {
-    let history = output.user_data().get::<RefCell<History>>()?.borrow();
-    #[cfg(all(test, feature = "test-input"))]
-    if let Some(now) = history.manual_now {
-        return history.sample(now);
-    }
-    let now = Duration::try_from(clock_gettime(ClockId::Monotonic)).expect("monotonic clock");
-    history.sample(now)
+// The first confirmed frame can have stage costs but no preceding interval.
+// Read the clock once so all fields expire together.
+pub(super) fn snapshot(output: &Output) -> (Option<Sample>, Option<FrameTiming>) {
+    let Some(history) = output.user_data().get::<RefCell<History>>() else {
+        return (None, None);
+    };
+    let history = history.borrow();
+    let now = history.now();
+    let sample = history.sample(now);
+    let timing = (sample.is_some() || history.cost != FrameCost::default() && history.recent(now))
+        .then(|| history.timing());
+    (sample, timing)
 }
 
 pub(in crate::session) fn fps(output: &Output) -> Option<u32> {
-    current(output).map(|sample| sample.fps)
+    let history = output.user_data().get::<RefCell<History>>()?.borrow();
+    history.sample(history.now()).map(|sample| sample.fps)
 }
 
 // Renderer fixtures supply a monotonic timeline with an arbitrary origin.
 #[cfg(all(test, feature = "test-input"))]
 pub(in crate::session) fn sample_fps(output: &Output, stamp: Duration) {
-    record(output, Some(stamp));
+    record(output, Some(stamp), FrameCost::default());
     let history = output.user_data().get::<RefCell<History>>().unwrap();
     history.borrow_mut().manual_now = Some(stamp);
 }
@@ -122,6 +194,10 @@ mod tests {
             history.push(ms(40 + i * 10));
         }
         assert_eq!(history.sample(ms(840)).unwrap().fps, 100);
+        history.push(ms(865));
+        let timing = history.timing();
+        assert_eq!(&timing.flip_intervals_us()[..30], &[10_000; 30]);
+        assert_eq!(timing.flip_intervals_us()[30..], [25_000]);
     }
 
     #[test]
@@ -164,10 +240,24 @@ mod tests {
         assert_eq!(fps(&slow), None);
         sample_fps(&slow, Duration::from_micros(33_333));
         assert_eq!(fps(&slow), Some(30));
-        record(&fast, None);
+        record(&fast, None, FrameCost::default());
         assert_eq!(fps(&fast), None);
-        sample_fps(&fast, Duration::from_micros(25_000));
-        assert_eq!(fps(&fast), None);
+        let stamp = Duration::from_micros(25_000);
+        let cost = FrameCost {
+            scanout_copy_us: Some(1024),
+            ..Default::default()
+        };
+        record(&fast, Some(stamp), cost);
+        fast.user_data()
+            .get::<RefCell<History>>()
+            .unwrap()
+            .borrow_mut()
+            .manual_now = Some(stamp);
+        let (sample, timing) = snapshot(&fast);
+        assert_eq!(sample, None);
+        let timing = timing.unwrap();
+        assert_eq!(timing.flip_intervals_us(), &[] as &[u32]);
+        assert_eq!(timing.cost, cost);
         sample_fps(&fast, Duration::from_micros(33_333));
         assert_eq!(fps(&fast), Some(120));
         assert_eq!(fps(&slow), Some(30));

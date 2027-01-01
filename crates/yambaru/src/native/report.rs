@@ -245,6 +245,15 @@ pub(super) fn sample(session: &Session) -> Report {
                     .map(|(generation, frame)| MirroredFrame { generation, frame }),
                 fps: out.fps,
                 last_frame_us: out.last_frame_us,
+                timing: out
+                    .timing
+                    .as_ref()
+                    .map(|t| yambaru_ipc::native::FrameTiming {
+                        flip_intervals_us: t.flip_intervals_us().to_vec(),
+                        gpu_us: t.cost.gpu_us,
+                        readback_us: t.cost.readback_us,
+                        scanout_copy_us: t.cost.scanout_copy_us,
+                    }),
                 backend: Some(backend),
                 workspace: out.workspace.map(workspace),
                 signal: signal(out.signal, out.white_nits),
@@ -389,6 +398,7 @@ mod tests {
             mirrored_frame: None,
             fps: None,
             last_frame_us: None,
+            timing: None,
             workspace: None,
         }
     }

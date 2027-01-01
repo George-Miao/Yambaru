@@ -98,6 +98,7 @@ async fn image(
             source_frame,
             size,
             pixels,
+            ..
         } = result
         else {
             panic!("mirror lost its public workspace");

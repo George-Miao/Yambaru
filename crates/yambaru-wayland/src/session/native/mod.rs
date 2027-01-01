@@ -26,6 +26,7 @@ use self::route::Route;
 #[cfg(all(test, feature = "test-input"))]
 pub(in crate::session) use rate::sample_fps;
 pub(in crate::session) use rate::{fps, reset_fps};
+pub use rate::{FrameCost, FrameTiming};
 
 use super::{
     GrabOwner, GraphicsConfig, OutputConfig, Session, State, VrrMode, WorkspaceStatus, gpu::Pipeline, keyboard,
@@ -99,6 +100,7 @@ pub struct NativeOutput<'a> {
 
     /// Microseconds between the two most recent flips in that sample.
     pub last_frame_us: Option<u32>,
+    pub timing: Option<FrameTiming>,
 
     /// Workspace shown by that flip when workspace policy is enabled.
     pub workspace: Option<WorkspaceStatus>,
@@ -133,10 +135,10 @@ impl NativeStatus<'_> {
     pub fn outputs(&self) -> impl Iterator<Item = NativeOutput<'_>> {
         let measure = self.active && !self.state.locked();
         self.screens.iter().map(move |screen| {
-            let sample = if measure && screen.ready() {
-                rate::current(&screen.head)
+            let (sample, timing) = if measure && screen.ready() {
+                rate::snapshot(&screen.head)
             } else {
-                None
+                (None, None)
             };
             let config = self.state.graphics.outputs.get(&screen.mode.connector);
             // The last confirmed plane outlives the policy that admitted it.
@@ -165,6 +167,7 @@ impl NativeStatus<'_> {
                 presented_frame: screen.receipt.frame(),
                 fps: sample.map(|s| s.fps),
                 last_frame_us: sample.map(|s| s.last_frame_us),
+                timing,
                 workspace: self.state.workspace_status(screen.mode.id.get() as usize),
                 signal: screen.reported_signal(),
                 white_nits: screen.requested_white(),
@@ -292,6 +295,7 @@ struct Screen {
     vrr_request: Option<bool>,
     filter: Option<temperature::Filter>,
     receipt: Receipt,
+    pending_cost: Option<(u64, FrameCost)>,
     mirror: Option<Box<mirror::Mirror>>,
     // Only a matching, confirmed flip lets the next alternating slot reuse
     // these pixels. The display never lends it before then.
@@ -690,6 +694,7 @@ impl Native {
                     // have a publishable receipt. Never reuse the old one.
                     reset_fps(&screen.head);
                     screen.damage = None;
+                    screen.pending_cost = None;
                     screen.receipt = if refresh_only {
                         Receipt::RecoveringRefresh
                     } else {
@@ -756,10 +761,17 @@ impl Native {
                     // A revoked desktop receipt can still have completed a
                     // KMS transition. Render the next cover for the actual
                     // signal without granting access on that stale flip.
+                    let cost = screen.pending_cost.take();
                     if confirmed {
                         screen.receipt = Receipt::Presented(frame);
                         if !state.locked() {
-                            rate::record(&screen.head, (!stamp.estimated).then_some(stamp.time));
+                            rate::record(
+                                &screen.head,
+                                (!stamp.estimated).then_some(stamp.time),
+                                cost.filter(|(pending, _)| *pending == frame)
+                                    .map(|(_, cost)| cost)
+                                    .unwrap_or_default(),
+                            );
                         }
                     } else {
                         reset_fps(&screen.head);
@@ -1003,21 +1015,26 @@ impl Native {
         let id = screen.mode.id;
         let encoding = screen.signal.target;
         let mut damage = None;
+        let mut copy = None;
         let accepted =
             self.display
                 .present(id, frame.target.frame, encoding, |dst, w, h, stride| {
                     // A rejected commit may already have overwritten the back
                     // buffer. Drop its history unless this draw is accepted.
-                    damage = slot::Slot::new(dst, w, h, stride)?.resolve(
+                    let slot = slot::Slot::new(dst, w, h, stride)?;
+                    let start = Instant::now();
+                    damage = slot.resolve(
                         frame,
                         encoding,
                         screen.head.current_transform(),
                         screen.damage.take(),
                     )?;
+                    copy = Some(start.elapsed());
                     Ok(screen.frame_refresh(state))
                 })?;
         if accepted {
             screen.damage = damage;
+            screen.pending_cost = Some((frame.target.frame, FrameCost::measured(frame, copy)));
             return Ok(Submission::Accepted);
         }
         screen.signal = self.display.signal(id)?;
@@ -1129,6 +1146,7 @@ impl Native {
                 None
             },
             receipt: Receipt::Absent,
+            pending_cost: None,
             mirror,
             damage: None,
             dirty: true,

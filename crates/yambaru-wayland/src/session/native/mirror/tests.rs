@@ -331,6 +331,23 @@ fn declining_before_or_after_drawing_keeps_the_confirmed_software_copy() {
     });
 }
 
+#[cfg(feature = "test-input")]
+#[test]
+fn entering_lock_retires_idle_sink_intervals_before_the_first_cover_flip() {
+    use std::time::Duration;
+
+    use super::super::rate::{sample_fps, snapshot};
+
+    paired(|session| {
+        let sink = session.state.mirrors.outputs().next().unwrap().1.clone();
+        sample_fps(&sink, Duration::ZERO);
+        sample_fps(&sink, Duration::from_millis(16));
+        assert_eq!(snapshot(&sink).1.unwrap().flip_intervals_us(), &[16_000]);
+        assert!(session.request_lock());
+        assert_eq!(snapshot(&sink), (None, None));
+    });
+}
+
 fn paired(test: impl FnOnce(&mut Session)) {
     let dir = tempfile::tempdir().unwrap();
     let listener = ListeningSocket::bind_absolute(dir.path().join("two-projectors")).unwrap();

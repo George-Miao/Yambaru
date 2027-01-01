@@ -9,10 +9,11 @@ mod trackpad;
 pub use session::FrameMetrics;
 pub use session::{
     Announcement, AppearanceRules, Background, DirectReason, Export, ExportPermit, Feedback,
-    GrabOwner, GraphicsConfig, InitialPlacement, NativeOutput, NativeStatus, OutputConfig,
-    OutputRotation, OverviewCorners, Picked, PlacementEffect, PlacementOutput, PlacementRules,
-    PlacementWorkspace, SceneProfile, Screenshot, Session, Target, TestInput, VirtualDisplay,
-    VrrMode, WindowConfig, WorkspaceGroups, WorkspaceMode, WorkspaceStatus, keyboard,
+    FrameCost, FrameTiming, GrabOwner, GraphicsConfig, InitialPlacement, NativeOutput,
+    NativeStatus, OutputConfig, OutputRotation, OverviewCorners, Picked, PlacementEffect,
+    PlacementOutput, PlacementRules, PlacementWorkspace, SceneProfile, Screenshot, Session, Target,
+    TestInput, VirtualDisplay, VrrMode, WindowConfig, WorkspaceGroups, WorkspaceMode,
+    WorkspaceStatus, keyboard,
 };
 pub use trackpad::{Trackpad, TrackpadError};
 pub use yambaru_color::style::Style;

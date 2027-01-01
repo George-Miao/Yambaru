@@ -715,11 +715,15 @@ impl Slot {
             if gpu.timestamp_bits != 0 {
                 let queries = vk::QueryPoolCreateInfo::default()
                     .query_type(vk::QueryType::TIMESTAMP)
-                    .query_count(2);
+                    .query_count(slot.query_count());
                 slot.queries = raw.create_query_pool(&queries, None)?;
             }
         }
         Ok(slot)
+    }
+
+    pub fn query_count(&self) -> u32 {
+        2 + u32::from(self.packed.is_some())
     }
 
     fn ready(&self) -> Result<bool, Error> {
@@ -860,29 +864,43 @@ impl Frame {
         Ok(true)
     }
 
-    /// Nonblocking timestamp pair for the complete command buffer, if
-    /// supported.
+    /// Nonblocking GPU time for the complete command buffer, if supported.
     pub fn gpu_time(&self) -> Result<Option<Duration>, Error> {
+        Ok(self.gpu_times()?.map(|(total, _)| total))
+    }
+
+    /// Inclusive GPU time and the packed readback portion in one nonblocking
+    /// query. `None` until completion or if timestamps are unsupported. The
+    /// second value excludes any linear readback and is absent when there
+    /// was no packed transfer to host memory.
+    pub fn gpu_times(&self) -> Result<Option<(Duration, Option<Duration>)>, Error> {
         let gpu = &self.slot.target.gpu;
         if gpu.timestamp_bits == 0 || !self.is_ready()? {
             return Ok(None);
         }
-        let mut ticks = [0_u64; 2];
-        // SAFETY: Both queries finished before this slot's fence and no reset
-        // can occur while this frame exists. No WAIT flag is used.
+        let mut ticks = [0_u64; 3];
+        let count = self.slot.query_count() as usize;
+        // SAFETY: All recorded queries finished before this slot's fence and
+        // no reset can occur while this frame exists. No WAIT flag is used.
         let result = unsafe {
             gpu.raw.get_query_pool_results(
                 self.slot.queries,
                 0,
-                &mut ticks,
+                &mut ticks[..count],
                 vk::QueryResultFlags::TYPE_64,
             )
         };
         gpu.track(result.map_err(Error::from))?;
         let mask = u64::MAX >> (64 - gpu.timestamp_bits);
-        let delta = ticks[1].wrapping_sub(ticks[0]) & mask;
-        Ok(Some(Duration::from_nanos(
-            (delta as f64 * f64::from(gpu.limits.timestamp_period)).round() as u64,
+        let elapsed = |start| {
+            let delta = ticks[count - 1].wrapping_sub(start) & mask;
+            Duration::from_nanos(
+                (delta as f64 * f64::from(gpu.limits.timestamp_period)).round() as u64,
+            )
+        };
+        Ok(Some((
+            elapsed(ticks[0]),
+            (count == 3).then(|| elapsed(ticks[1])),
         )))
     }
 }

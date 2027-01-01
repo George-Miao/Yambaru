@@ -104,6 +104,7 @@ fn output(generation: u64) -> Output {
         mirrored_frame: None,
         fps: None,
         last_frame_us: None,
+        timing: None,
         backend: None,
         workspace: None,
     }
@@ -183,6 +184,7 @@ fn explicit_queries_sample_local_state_without_publishing_motion_revisions() {
                 "direct_scanout",
                 "fps",
                 "last_frame_us",
+                "timing",
                 "backend",
             ] {
                 assert!(legacy["outputs"][0].get(key).is_none());
@@ -217,6 +219,12 @@ fn explicit_queries_sample_local_state_without_publishing_motion_revisions() {
                 current.outputs[0].presented_frame = Some(8);
                 current.outputs[0].fps = Some(48);
                 current.outputs[0].last_frame_us = Some(16_667);
+                current.outputs[0].timing = Some(yambaru_ipc::native::FrameTiming {
+                    flip_intervals_us: vec![25_000, 16_667],
+                    gpu_us: None,
+                    readback_us: None,
+                    scanout_copy_us: None,
+                });
                 current.outputs[0].backend = Some(Backend::Pixman);
                 current.outputs[0].rotation = 90;
                 current.outputs[0].temperature_kelvin = Some(3850);
@@ -384,6 +392,7 @@ fn explicit_queries_sample_local_state_without_publishing_motion_revisions() {
                 assert!(json["outputs"][0]["presented_frame"].is_null());
                 assert!(json["outputs"][0].get("fps").is_none());
                 assert!(json["outputs"][0].get("last_frame_us").is_none());
+                assert!(json["outputs"][0].get("timing").is_none());
                 assert_eq!(json["outputs"][0]["backend"], "pixman");
                 assert!(json["outputs"][0].get("workspace").is_none());
                 assert_eq!(json["outputs"][1]["mirror_of"], "Virtual-1");
@@ -617,6 +626,16 @@ fn invalid_input_reports_are_rejected_without_truncating_the_next_sample() {
             state.borrow_mut().active = true;
             let full = query(&path, Command::Snapshot, 0).await;
             assert_eq!(full.native.as_deref(), Some(&*state.borrow()));
+
+            for intervals in [vec![], vec![1], vec![16_667; 32]] {
+                state.borrow_mut().outputs[0].timing = Some(yambaru_ipc::native::FrameTiming {
+                    flip_intervals_us: intervals,
+                    gpu_us: None,
+                    readback_us: None,
+                    scanout_copy_us: None,
+                });
+                rejected().await;
+            }
 
             // An async flip requires an observable, completed direct frame.
             for (session_active, active, presented_frame) in [
@@ -927,6 +946,12 @@ fn full_native_report_with_direct_scanout_and_escaped_names_fits_one_frame() {
                     }),
                     fps: Some(u32::MAX),
                     last_frame_us: Some(u32::MAX),
+                    timing: Some(yambaru_ipc::native::FrameTiming {
+                        flip_intervals_us: vec![u32::MAX; 31],
+                        gpu_us: Some(u32::MAX),
+                        readback_us: Some(u32::MAX),
+                        scanout_copy_us: Some(u32::MAX),
+                    }),
                     backend: Some(Backend::Vulkan),
                     workspace: (i == 0).then_some(Workspace {
                         slot: u32::MAX,

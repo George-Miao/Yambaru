@@ -247,6 +247,7 @@ impl Screen {
         let sink = id.get() as usize;
         let encoding = self.signal.target;
         self.mirror.as_mut().unwrap().retry = None;
+        let mut rendered = None;
         let image = match (flip.requested.as_mut(), gpu.as_deref_mut()) {
             (Some(source), Some(pipeline)) => {
                 let target = self.destination()?.expect("live mirror");
@@ -268,9 +269,11 @@ impl Screen {
                     Ok(gpu::Mirror::Blank) => None,
                     Ok(gpu::Mirror::Image {
                         source_frame,
+                        frame,
                         size,
                         pixels,
                     }) => {
+                        rendered = Some(frame);
                         source.frame = source_frame;
                         Some((size, pixels))
                     }
@@ -297,12 +300,12 @@ impl Screen {
         if !flip.copied {
             proof.clear();
         }
+        let mut copy = None;
         let result = display.present(id, flip.frame, encoding, |bytes, w, h, stride| {
-            Slot::new(bytes, w, h, stride)?.mirror(
-                encoding,
-                self.head.current_transform(),
-                image,
-            )?;
+            let slot = Slot::new(bytes, w, h, stride)?;
+            let start = rendered.map(|_| Instant::now());
+            slot.mirror(encoding, self.head.current_transform(), image)?;
+            copy = start.map(|t| t.elapsed());
             if flip.copied
                 && let Some(filter) = &self.filter
             {
@@ -310,6 +313,10 @@ impl Screen {
             }
             Ok(self.frame_refresh(state))
         });
+        if matches!(result, Ok(true)) {
+            self.pending_cost =
+                rendered.map(|frame| (flip.frame, super::FrameCost::measured(frame, copy)));
+        }
         if let Some(gpu) = gpu {
             gpu.cancel_mirror(sink);
         }

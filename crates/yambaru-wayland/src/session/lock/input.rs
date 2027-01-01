@@ -73,6 +73,9 @@ impl State {
         for head in &self.heads {
             native::reset_fps(&head.output);
         }
+        for (_, output) in self.mirrors.outputs() {
+            native::reset_fps(output);
+        }
         // Revoke even a pending chooser before tearing down the desktop.
         self.stop_sharing();
         self.set_presenting(false);

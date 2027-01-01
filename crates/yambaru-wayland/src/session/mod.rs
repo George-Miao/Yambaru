@@ -10,7 +10,7 @@ pub use gpu::FrameMetrics;
 pub use gpu::{Export, ExportPermit};
 pub use graphics::{GraphicsConfig, OutputConfig, OutputRotation, VrrMode, WindowConfig};
 use host::Nested;
-pub use native::{DirectReason, NativeOutput, NativeStatus};
+pub use native::{DirectReason, FrameCost, FrameTiming, NativeOutput, NativeStatus};
 use render::{Head, VirtualOutput};
 use server::Server;
 use smithay::backend::renderer::pixman::PixmanRenderer;

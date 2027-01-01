@@ -154,6 +154,7 @@ fn parked_or_unverified_scanout_cannot_reuse_a_previous_flip() {
         presented_frame: Some(3),
         fps: None,
         last_frame_us: None,
+        timing: None,
         workspace: None,
     };
     assert!(lock.scanouts([head].into_iter()));

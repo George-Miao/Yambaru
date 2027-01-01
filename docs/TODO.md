@@ -129,7 +129,7 @@ Framework Laptop 13 Pro: Linux 7.3.9, Intel `xe`, `eDP-1` at 2880x1920, 120 Hz, 
 - [x] **S10.1** Copy only unchanged pixels from the previous Vulkan frame on partial redraws. Verify SDR and HDR edges against full redraws.
 - [x] **S10.1** Check both swipe directions with an idle client. Reuse matching geometry on release and wait on a concurrent resize.
 - [x] **S10.1** Redraw the desktop in full at 99% damage or above. Keep control-only receipts and smaller patches.
-- [ ] **S10.1** Report scanout copy, packed readback and flip intervals per output.
+- [x] **S10.1** Report scanout copy, packed readback and up to 31 confirmed flip intervals per output in `yam snapshot`. Cover idle, discontinuity, mirror and lock boundaries.
 - [x] **S10.1** Keep display buffers pinned through pending, confirmed and discarded flips. Check SDR and PQ fences, rejected commits and dumb-buffer recovery in KMS tests.
 - [ ] **S10.1** Resolve into shared Vulkan and KMS buffers with explicit fences and a dumb-buffer fallback.
 - [ ] **S10.1** Render one frame ahead of a pending flip without publishing its state.

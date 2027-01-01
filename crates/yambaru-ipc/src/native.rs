@@ -60,6 +60,7 @@ impl Report {
             output.mirrored_frame = None;
             output.fps = None;
             output.last_frame_us = None;
+            output.timing = None;
             output.workspace = None;
         }
     }
@@ -95,9 +96,14 @@ impl Report {
                     && output.scale.is_finite()
                     && self.valid_renderer(output)
                     && self.valid_scanout(output)
+                    && output.timing.as_ref().is_none_or(|t| {
+                        t.flip_intervals_us.len() <= 31
+                            && t.flip_intervals_us.last().copied() == output.last_frame_us
+                    })
                     && ((self.active && self.lock.is_none())
                         || (output.fps.is_none()
                             && output.last_frame_us.is_none()
+                            && output.timing.is_none()
                             && output.mirrored_frame.is_none()))
                     && self.valid_mirror(output)
             })
@@ -245,6 +251,9 @@ pub struct Output {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_frame_us: Option<u32>,
 
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timing: Option<FrameTiming>,
+
     /// Composition backend, independent of the kernel display driver.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backend: Option<Backend>,
@@ -252,6 +261,21 @@ pub struct Output {
     /// Present only when the completed frame displayed a workspace.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub workspace: Option<Workspace>,
+}
+
+/// Oldest to newest measured intervals in the FPS window, plus the latest
+/// confirmed frame's costs. Missing costs are unavailable, not zero.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct FrameTiming {
+    pub flip_intervals_us: Vec<u32>,
+    /// Command buffer time excluding the packed readback.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gpu_us: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub readback_us: Option<u32>,
+    /// CPU copy into a KMS dumb buffer, including rotation if required.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scanout_copy_us: Option<u32>,
 }
 
 /// The source output's generation and presented frame, not the mirror's.

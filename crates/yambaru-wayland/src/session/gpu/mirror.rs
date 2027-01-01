@@ -19,6 +19,7 @@ pub(in crate::session) enum Mirror<'a> {
 
     Image {
         source_frame: u64,
+        frame: &'a yambaru_render::Frame,
         size: [u32; 2],
         pixels: &'a [u8],
     },
@@ -180,6 +181,7 @@ impl Pipeline {
         evidence.record_mirror(head, proof);
         Ok(Mirror::Image {
             source_frame: sampled,
+            frame,
             size: frame.size(),
             pixels,
         })
