@@ -4,10 +4,11 @@
 
 use std::rc::Rc;
 
-use smithay::utils::Rectangle;
+use smithay::utils::{Physical, Rectangle};
 use yambaru_color::style::Role;
 use yambaru_core::WorkspaceId;
 use yambaru_core::geometry::{Point, Rect};
+use yambaru_render::lease::Commit;
 use yambaru_render::{Draw, Error, Plan, Renderer, Target, Texture, Window};
 
 use super::super::SampleKind;
@@ -20,9 +21,18 @@ const MAX_PIXELS: u64 = 16 * 1024 * 1024;
 
 #[derive(Clone, Copy, PartialEq)]
 struct Tile {
-    window: Window,
     pixels: Pixels,
     source: [f32; 4],
+}
+
+struct Grid<'a> {
+    view: View<'a>,
+    projection: Projection,
+    window: Window,
+    body: Rectangle<f64, Physical>,
+    slice: Slice,
+    phase: [f64; 2],
+    aligned: bool,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -40,6 +50,7 @@ struct Image {
 pub(super) struct Page {
     workspace: WorkspaceId,
     first: usize,
+    windows: Vec<Window>,
     tiles: Vec<Tile>,
     slice: Slice,
     phase: [f64; 2],
@@ -85,44 +96,28 @@ impl Slice {
         exposed.loc += self.dst.loc - self.src.loc;
         Some(exposed)
     }
-
-    fn aligned(self, tile: &Tile, bounds: [f32; 4], visible: Pixels) -> bool {
-        let shift = self.dst.loc - self.src.loc;
-        let delta = [shift.x, shift.y, shift.x, shift.y];
-        self.translated(tile.pixels) == Some(visible)
-            && tile
-                .window
-                .bounds
-                .iter()
-                .enumerate()
-                .all(|(i, edge)| *edge + delta[i] as f32 == bounds[i])
-    }
 }
 
-impl Tile {
+impl<'a> Grid<'a> {
     fn new(
         scene: &Scene,
-        mut view: View<'_>,
+        mut view: View<'a>,
         projection: Projection,
         mut window: Window,
-        part: Part,
-    ) -> Option<(Self, Slice, [f64; 2], bool)> {
-        let (area, by, viewport) = view.plan.page_layout(projection)?;
-        let sample = &scene.samples[part.index];
-        if window.opacity != 1. || !matches!(sample.kind, SampleKind::Live | SampleKind::Departing)
-        {
+        (area, by, viewport): (Rect, Point, Rect),
+    ) -> Option<Self> {
+        if window.opacity != 1. {
             return None;
         }
         let slice = Slice::new(scene.clip, view, area, by)?;
         let viewport = view.map(edges(viewport.intersection(area)?), None);
         let local = clip(scene.clip, viewport)?;
-        if clip(scene.clip, window.clip)? != slice.translated(local)? {
-            // A pane has its own moving hard clip. Never let a rigid page
-            // override that boundary, even for a single physical pixel.
-            return None;
-        }
+        // A panel inset may round differently from the moving page seam.
+        // Keep the image, but never draw across even one pixel of hard clip.
+        let clip_matches = clip(scene.clip, window.clip)? == slice.translated(local)?;
 
-        // Preserve the *first* physical sampling phase across receipts.
+        // Preserve the built image's physical phase across receipts. An
+        // unaligned candidate with no image has no phase to preserve.
         // At e.g. 170%, independently rounding the page displacement and
         // an inset can put the client's first row a pixel outside its hit
         // region. Keep the texture through other phases but draw them live.
@@ -130,10 +125,9 @@ impl Tile {
         let phase = view
             .previous
             .and_then(|receipt| {
-                receipt
-                    .pages
-                    .iter()
-                    .find(|page| page.workspace == projection.target.placement.workspace)
+                receipt.pages.iter().find(|page| {
+                    page.workspace == projection.target.placement.workspace && page.image.is_some()
+                })
             })
             .map_or_else(
                 || {
@@ -153,17 +147,12 @@ impl Tile {
             view.origin.y += f64::from(by.y);
         }
         let snap = |point| projected::pixel(point, view.origin, view.scale);
-        let a = projection.global(part.bounds, Default::default());
-        let b = projection.global(part.bounds, part.bounds.size.to_f64().to_point());
-        let full = Rectangle::from_extremities(snap(a), snap(b));
         let [x, y, r, b] = projection.fit.bounds();
-        let body = Rectangle::from_extremities(snap((x, y).into()), snap((r, b).into()));
-        let pixels = full
-            .intersection(body)?
-            .intersection(local.to_f64())?
-            .to_i32_round();
+        let body = Rectangle::from_extremities(snap((x, y).into()), snap((r, b).into()))
+            .intersection(local.to_f64())?;
         let live = window.bounds;
-        window.bounds = view.map(projection.fit.bounds(), None);
+        let bounds = view.physical(projection.fit.bounds(), None);
+        window.bounds = bounds.map(|edge| edge as f32);
         window.clip = viewport;
         // The arriving page can gain focus after its first flip. Role
         // matters only for the ring and gain; retain identical unshaded
@@ -173,17 +162,48 @@ impl Tile {
         {
             window.role = Role::Active;
         }
-        let tile = Self {
+        let delta = [shift.x, shift.y, shift.x, shift.y];
+        // Translate before quantizing to the renderer's f32. Rounding
+        // 163.2 first and then subtracting 221 can change the last bit
+        // even though the live edge is on precisely the same grid.
+        let aligned = clip_matches
+            && bounds
+                .iter()
+                .enumerate()
+                .all(|(i, edge)| (*edge + f64::from(delta[i])) as f32 == live[i]);
+        Some(Self {
+            view,
+            projection,
             window,
-            pixels,
-            source: crop_source(sample, part.source, full, pixels),
-        };
+            body,
+            slice,
+            phase,
+            aligned,
+        })
+    }
+
+    fn tile(&mut self, scene: &Scene, part: Part) -> Option<Tile> {
+        let sample = &scene.samples[part.index];
+        if !matches!(sample.kind, SampleKind::Live | SampleKind::Departing) {
+            return None;
+        }
+        let snap = |point| projected::pixel(point, self.view.origin, self.view.scale);
+        let a = self.projection.global(part.bounds, Default::default());
+        let b = self
+            .projection
+            .global(part.bounds, part.bounds.size.to_f64().to_point());
+        let full = Rectangle::from_extremities(snap(a), snap(b));
+        let pixels = full.intersection(self.body)?.to_i32_round();
         let visible = scene.image.surfaces[part.index].1;
-        let aligned = slice.aligned(&tile, live, visible) && {
+        let shift = self.slice.dst.loc - self.slice.src.loc;
+        self.aligned &= self.slice.translated(pixels) == Some(visible) && {
             let local = Pixels::new(visible.loc - shift, visible.size);
             crop_source(sample, part.source, full, local) == sample.source
         };
-        Some((tile, slice, phase, aligned))
+        Some(Tile {
+            pixels,
+            source: crop_source(sample, part.source, full, pixels),
+        })
     }
 }
 
@@ -198,6 +218,10 @@ impl Page {
 
     pub fn len(&self) -> usize {
         self.tiles.len()
+    }
+
+    pub fn groups(&self) -> usize {
+        self.windows.len()
     }
 
     pub fn starts_at(&self, index: usize) -> bool {
@@ -215,7 +239,8 @@ impl Page {
     }
 
     fn matches(&self, scene: &Scene, old: &Self, prior: &Scene) -> bool {
-        self.tiles == old.tiles
+        self.windows == old.windows
+            && self.tiles == old.tiles
             && scene.samples[self.first..self.end()]
                 .iter()
                 .zip(&prior.samples[old.first..old.end()])
@@ -237,7 +262,6 @@ impl Page {
         backdrop: bool,
     ) -> Result<Texture, Error> {
         let mut draws = Vec::with_capacity(self.tiles.len());
-        let mut windows = Vec::with_capacity(self.tiles.len());
         for (tile, sample) in self
             .tiles
             .iter()
@@ -251,7 +275,6 @@ impl Page {
                 transform: sample.transform,
                 ..Draw::new(&sample.texture, [px.loc.x, px.loc.y])
             });
-            windows.push(tile.window);
         }
         renderer.page(
             Plan {
@@ -263,9 +286,31 @@ impl Page {
                 readback: false,
             },
             pass.destination,
-            &windows,
+            &self.windows,
             backdrop,
         )
+    }
+}
+
+impl Scene {
+    fn repainted(&self, index: usize, old: &Self) -> bool {
+        let next = self.image.surfaces[index].0;
+        let same = |(prior, _): &(Commit, Pixels)| {
+            next.surface == prior.surface
+                && next.generation == prior.generation
+                && next.epoch == prior.epoch
+        };
+        let prior = &old.image.surfaces;
+        // The outgoing page is painted first. When its children leave the
+        // clip, the indices of all incoming surfaces shift together.
+        let previous = if prior.get(index).is_some_and(same) {
+            index
+        } else if let Some(i) = prior.iter().position(same) {
+            i
+        } else {
+            return false;
+        };
+        !Rc::ptr_eq(&self.samples[index].texture, &old.samples[previous].texture)
     }
 }
 
@@ -275,33 +320,96 @@ impl Receipt {
         view: View<'_>,
         projection: Projection,
         window: Window,
-        part: Part,
+        parts: &[Part],
+        layout: (Rect, Point, Rect),
     ) {
-        let Some((mut tile, slice, phase, aligned)) =
-            Tile::new(&self.scene, view, projection, window, part)
-        else {
+        // Keep a repainting tree out of its neighbors' image.
+        if let Some(old) = view.previous
+            && parts
+                .iter()
+                .any(|p| self.scene.repainted(p.index, &old.scene))
+        {
+            return;
+        }
+        let Some(mut grid) = Grid::new(&self.scene, view, projection, window, layout) else {
             return;
         };
         let workspace = projection.target.placement.workspace;
         if self
             .pages
             .last()
-            .is_none_or(|p| p.workspace != workspace || p.end() != part.index)
+            .is_none_or(|p| p.workspace != workspace || p.end() != window.first)
         {
             self.pages.push(Page {
                 workspace,
-                first: part.index,
-                tiles: Vec::new(),
-                slice,
-                phase,
-                aligned,
+                first: window.first,
+                windows: Vec::new(),
+                tiles: Vec::with_capacity(parts.len()),
+                slice: grid.slice,
+                phase: grid.phase,
+                aligned: true,
                 image: None,
             });
         }
         let page = self.pages.last_mut().unwrap();
-        page.aligned &= aligned && slice == page.slice && phase == page.phase;
-        tile.window.first = page.tiles.len();
-        page.tiles.push(tile);
+        // Collapse a whole renderer group or none of it. A missing child
+        // cannot move the window optics onto a neighboring draw.
+        let first = page.tiles.len();
+        for &part in parts {
+            let Some(tile) = grid.tile(&self.scene, part) else {
+                page.tiles.truncate(first);
+                if first == 0 {
+                    self.pages.pop();
+                }
+                return;
+            };
+            page.tiles.push(tile);
+        }
+        page.aligned &= grid.aligned && grid.slice == page.slice && grid.phase == page.phase;
+        grid.window.first = first;
+        page.windows.push(grid.window);
+    }
+
+    // An incomplete tree or popup can split a workspace into several
+    // independent runs. Keep one per side in paint order, preferring
+    // reusable images to new GPU work.
+    fn select_pages(&mut self, prior: Option<&Self>) {
+        let size = self.scene.clip.size;
+        let pixels = u64::from(size.w as u32) * u64::from(size.h as u32);
+        if pixels > MAX_PIXELS {
+            self.pages.clear();
+            return;
+        }
+        if self.pages.len() == 1 {
+            return;
+        }
+        let pair = pixels * 2 <= MAX_PIXELS;
+        if pair
+            && self.pages.len() == 2
+            && !self.pages[0].slice.dst.overlaps(self.pages[1].slice.dst)
+        {
+            return;
+        }
+        let rank = |page: &&Page| {
+            let cached = prior.is_some_and(|old| {
+                old.pages.iter().any(|p| {
+                    p.workspace == page.workspace
+                        && p.image.is_some()
+                        && page.matches(&self.scene, p, &old.scene)
+                })
+            });
+            (cached, page.aligned, page.groups(), page.len())
+        };
+        let best = self.pages.iter().max_by_key(rank).unwrap();
+        let other = self
+            .pages
+            .iter()
+            .filter(|p| pair && !p.slice.dst.overlaps(best.slice.dst))
+            .max_by_key(rank)
+            .map(|p| p.first);
+        let first = best.first;
+        self.pages
+            .retain(|p| p.first == first || Some(p.first) == other);
     }
 
     pub(super) fn prepare_pages(
@@ -314,36 +422,25 @@ impl Receipt {
         if self.pages.is_empty() {
             return Ok(());
         }
+        self.select_pages(prior);
         let size = self.scene.clip.size;
-        // No holes in the stack: popups, frozen trees, independent window
-        // motion, hooks and complex trees stay on the original draw path.
-        if self.pages.len() > 2
-            || self
-                .pages
-                .windows(2)
-                .any(|pair| pair[0].slice.dst.overlaps(pair[1].slice.dst))
-            || self.pages.iter().map(|p| p.tiles.len()).sum::<usize>() != self.scene.overlays
-            || u64::from(size.w as u32) * u64::from(size.h as u32) * self.pages.len() as u64
-                > MAX_PIXELS
-        {
-            self.pages.clear();
-            return Ok(());
-        }
-        // The wallpaper is stationary, so keep it out of the texture. A
-        // live underlay needs a page carrying residual transmittance.
-        let backdrop = self.below != 0 || !self.fills.is_empty();
+        // A stationary wallpaper or preceding live group can show through
+        // a run. Preserve transmitted light even when no panel is present.
+        let backdrop = self.below != 0
+            || !self.fills.is_empty()
+            || self.pages.iter().map(Page::len).sum::<usize>() != self.scene.overlays;
         let mut capacity = None;
         for page in &mut self.pages {
             if let Some(old) = prior
                 && let Some(previous) = old.pages.iter().find(|p| p.workspace == page.workspace)
+                && let Some(image) = &previous.image
             {
                 if !page.matches(&self.scene, previous, &old.scene) {
-                    // A changed client, new exposure, restack or appearance
-                    // change is live this frame. Rebuild only if it sticks.
+                    // New exposure, restacking and style changes invalidate
+                    // an existing image. Draw live on the transition frame.
                     continue;
                 }
-                if let Some(image) = &previous.image
-                    && (!backdrop || image.backdrop)
+                if (!backdrop || image.backdrop)
                     && old.scene.clip == self.scene.clip
                     && old.scene.scale == self.scene.scale
                     && old.resolve.destination.white() == pass.destination.white()

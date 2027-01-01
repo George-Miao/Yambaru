@@ -587,7 +587,7 @@ impl Receipt {
             if index < limit {
                 if let Some(page) = runs.next_if(|page| page.starts_at(index)) {
                     draws.push(page.draw());
-                    collapsed += page.len();
+                    collapsed += page.groups();
                     through = page.end();
                     continue;
                 }

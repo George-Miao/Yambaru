@@ -23,6 +23,7 @@ Changes by [delivery item](docs/TODO.md). Unreleased unless dated.
 - **S10.1** Foreground comparisons now save Yambaru's confirmed timing at focus and after each action settles. The [Framework rerun](docs/TODO.md#framework-comparison) confirmed shared display buffers and faster first workspace changes, but uneven returns to Tern and slower fullscreen entry.
 - **S10.1** Scrolling a window under a stationary pointer no longer discards the next rendered frame just to tell the client its new pointer coordinates. A new surface commit still supersedes the queued frame.
 - **S10.1** The FPS counter starts a new sample when motion reaches the display, so a pause before scrolling no longer lowers the reading. Stalls during motion still count, and output timings retain idle gaps.
+- **S10.1** Workspace slides can reuse unchanged windows even when a neighbor repaints or has a clipped child. At fractional scale the compositor draws live when a cached image would miss the panel edge by a pixel.
 - **S10.2** Added opt-in direct scanout for eligible fullscreen SDR buffers, variable refresh, color temperature controls and a shortcut to release pointer constraints.
 
 ## [S09](docs/TODO.md#s09) - Compatibility and sharing

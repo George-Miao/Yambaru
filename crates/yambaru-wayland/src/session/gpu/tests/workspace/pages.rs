@@ -3,6 +3,7 @@ use std::os::fd::AsFd;
 use std::time::Duration;
 
 use wayland_client::protocol::wl_shm::Format;
+use wayland_client::protocol::wl_subsurface::WlSubsurface;
 
 use super::{
     Client, Session, State, Tile, columns, gray, plain_tiles, render_desktop, run, settle, sync,
@@ -121,6 +122,153 @@ fn styled_slide_reuses_both_pages_until_a_live_commit_changes_one() {
         settle(session).await;
         assert_eq!(page(session, &left), None);
         assert_eq!(page(session, &other), None);
+    });
+}
+
+fn child(tile: &Tile, x: i32, y: i32) -> (WlSubsurface, impl Fn(u8) + '_) {
+    let qh = tile.queue.handle();
+    let surface = tile
+        .app
+        .compositor
+        .as_ref()
+        .unwrap()
+        .create_surface(&qh, ());
+    let role =
+        tile.app
+            .subcompositor
+            .as_ref()
+            .unwrap()
+            .get_subsurface(&surface, &tile.root, &qh, ());
+    role.set_position(x, y);
+    tile.app
+        .xdg
+        .as_ref()
+        .unwrap()
+        .set_window_geometry(0, 0, 64, 64);
+    (role, move |gray| {
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(&[gray; 16384]).unwrap();
+        tile.app.attach_buffer(&qh, &surface, &file);
+        tile.root.commit();
+        tile.conn.flush().unwrap();
+    })
+}
+
+#[test]
+#[ignore = "requires isolated Lavapipe"]
+fn styled_slide_reuses_static_tiles_beside_a_live_tree_under_an_exclusive_panel() {
+    run(0, State::enable_desktop, async |session| {
+        let output = session.state.output(0, (0, 0).into(), 1.7, (1088, 816));
+        session
+            .state
+            .connect_workspace(0, &output, &output.name())
+            .unwrap();
+        session.add_gpu_output(0, output).unwrap();
+        session.set_show_fps(true);
+        let mut wallpaper = super::super::layer::wallpaper(session);
+        wallpaper(session, 110);
+        let mut panel = super::super::layer::exclusive_panel(session);
+        panel(session, 215);
+        let [left, right] = columns(session).await;
+        // The upper child of the left tree moves entirely off screen.
+        // Its remaining surfaces must stay live in their own window.
+        let (_, paint) = child(&left, 0, 0);
+        paint(123);
+        let (upper, repaint) = child(&left, 0, -60);
+        repaint(91);
+        settle(session).await;
+        session.state.shortcut(Action::NextWorkspace, None);
+        settle(session).await;
+        let other = Tile::map(session, 45).await;
+        let (_, overlay) = child(&other, 32, 0);
+        overlay(91);
+        let timing = Timing::new(0, 200, 0, 0, 200).unwrap();
+        session
+            .set_workspace_scene(SceneProfile {
+                timing,
+                style: Style {
+                    radius: 10,
+                    shadow: 0,
+                    inactive_dim: 0,
+                    preview_dim: 0,
+                    ..Style::default()
+                },
+            })
+            .unwrap();
+        settle(session).await;
+        session.state.shortcut(Action::PreviousWorkspace, None);
+        settle(session).await;
+
+        let instant = |dy: i32| {
+            (0..=2000)
+                .map(|i| Duration::from_micros(i * 100))
+                .find(|&at| (480. * (1. - timing.workspace(false).phase(at))).round() as i32 == dy)
+                .unwrap()
+        };
+        let mut cached = None;
+        // Ten logical rows are exactly seventeen physical rows.
+        for dy in [180, 170, 160, 151, 150, 140, 131, 130] {
+            session.workspace_time(instant(dy)).unwrap();
+            if dy == 150 {
+                paint(147);
+                panel(session, 200);
+            } else if dy == 140 {
+                overlay(67);
+            }
+            let frame = wait(session, 0).await;
+            gray(session, 272, 25, if dy <= 150 { 200 } else { 215 });
+            gray(session, 272, 360, if dy <= 150 { 147 } else { 123 });
+            let bottom = (f64::from(416 - dy) * 1.7).round() as u32;
+            gray(session, 816, bottom - 5, 185);
+            gray(session, 816, bottom + 1, 110);
+            // Three collapsed draws represent two windows, not all three.
+            // The live window still has its colored ring.
+            let [b, _, r, _] = super::pixel(session, 0, 1, 360);
+            assert!(b > r);
+            gray(session, 145, 780, 45);
+            gray(session, 400, 780, if dy <= 140 { 67 } else { 91 });
+            gray(session, 816, 780, 110);
+            assert!(session.flip(frame, session.state.started.elapsed(), frame.frame));
+            if dy == 160 {
+                let arriving = page(session, &right).unwrap();
+                let leaving = page(session, &other).unwrap();
+                assert_eq!(arriving.1, 1);
+                assert_eq!(leaving.1, 2);
+                cached = Some((arriving, leaving));
+            } else if dy == 151 || dy == 131 {
+                // The panel inset starts one pixel later than the page crop.
+                // At 151 the image is warm, at 131 it has been invalidated.
+                assert_eq!(page(session, &other), None);
+            } else if let Some((arriving, leaving)) = cached {
+                assert_eq!(page(session, &right), Some(arriving));
+                match dy {
+                    140 => assert_eq!(page(session, &other), None),
+                    130 => {
+                        let rebuilt = page(session, &other).expect("cold cache realigns");
+                        assert_ne!(rebuilt, leaving);
+                        assert_eq!(rebuilt.1, 2);
+                    }
+                    _ => assert_eq!(page(session, &other), Some(leaving)),
+                }
+            }
+        }
+
+        // The departing samples disappear between 130 and 50, shifting
+        // every index. Both arriving children now stay visible, and one
+        // repaints on every flip. Its neighbor must keep its original image.
+        upper.set_position(32, 0);
+        let (arriving, _) = cached.unwrap();
+        for dy in [50, 40, 30, 20] {
+            session.workspace_time(instant(dy)).unwrap();
+            let shade = (100 + dy) as u8;
+            paint(shade);
+            let frame = wait(session, 0).await;
+            gray(session, 145, 360, shade);
+            gray(session, 400, 360, 91);
+            gray(session, 816, 360, 185);
+            assert!(session.flip(frame, session.state.started.elapsed(), frame.frame));
+            assert_eq!(page(session, &right), Some(arriving), "offset {dy}");
+        }
     });
 }
 

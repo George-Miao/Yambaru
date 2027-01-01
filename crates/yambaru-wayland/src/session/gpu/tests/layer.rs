@@ -167,6 +167,20 @@ pub(super) fn wallpaper(session: &mut Session) -> impl FnMut(&mut Session, u8) +
     }
 }
 
+pub(super) fn exclusive_panel(session: &mut Session) -> impl FnMut(&mut Session, u8) + use<> {
+    let mut shell = Peer::new(session);
+    let panel = shell.panel(Layer::Top, [640, 32]);
+    shell.sync(session);
+    panel
+        .role
+        .set_anchor(Anchor::Top | Anchor::Left | Anchor::Right);
+    panel.role.set_exclusive_zone(32);
+    move |session, gray| {
+        shell.paint(&panel, [gray, gray, gray, 255], None);
+        shell.sync(session);
+    }
+}
+
 pub(super) fn keyboard_panel(session: &mut Session) -> impl FnOnce(&mut Session) + use<> {
     use wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_surface_v1::KeyboardInteractivity;
     let mut shell = Peer::new(session);

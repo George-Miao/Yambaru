@@ -130,6 +130,7 @@ in
         set -- \
           session::gpu::tests::workspace::pages::styled_slide_reuses_both_pages_until_a_live_commit_changes_one \
           session::gpu::tests::workspace::pages::fractional_stripes_follow_the_letterbox_and_only_reuse_the_matching_phase \
+          session::gpu::tests::workspace::pages::styled_slide_reuses_static_tiles_beside_a_live_tree_under_an_exclusive_panel \
           session::gpu::tests::workspace::flight::a_moving_tile_remaps_the_stationary_pointer_without_replacing_its_successor \
           session::gpu::tests::workspace::flight::a_keyboard_move_arms_the_next_pose_without_an_unrelated_commit \
           session::gpu::tests::workspace::fps::a_profile_reload_cannot_reclassify_an_in_flight_motion_frame \

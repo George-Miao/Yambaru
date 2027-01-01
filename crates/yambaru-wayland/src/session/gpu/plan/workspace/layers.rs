@@ -60,7 +60,11 @@ pub(super) struct View<'a> {
 }
 
 impl View<'_> {
-    pub fn map(self, [x, y, r, b]: [f64; 4], outer: Option<&Fit>) -> [f32; 4] {
+    pub fn map(self, rect: [f64; 4], outer: Option<&Fit>) -> [f32; 4] {
+        self.physical(rect, outer).map(|v| v as f32)
+    }
+
+    pub(super) fn physical(self, [x, y, r, b]: [f64; 4], outer: Option<&Fit>) -> [f64; 4] {
         let (x, y) = outer.map_or((x, y), |fit| fit.map(x, y));
         let (r, b) = outer.map_or((r, b), |fit| fit.map(r, b));
         [
@@ -69,7 +73,7 @@ impl View<'_> {
             r - self.origin.x,
             b - self.origin.y,
         ]
-        .map(|v| (v * self.scale) as f32)
+        .map(|v| v * self.scale)
     }
 
     fn group(
@@ -289,20 +293,31 @@ impl Receipt {
         // Render the outgoing page locally, never in captures, mirrors,
         // membership, presentation feedback or the next closing snapshot.
         let members = self.scene.members.take();
-        let mut layers = page.layers.iter().rev().peekable();
+        let mut trees = page
+            .layers
+            .chunk_by(|a, b| projection(a).target == projection(b).target)
+            .rev()
+            .peekable();
+        let mut parts = Vec::new();
         for visual in page.visuals.iter().rev() {
+            let Some(tree) = trees.next_if(|tree| projection(&tree[0]).target == visual.target)
+            else {
+                continue;
+            };
             let first = self.scene.samples.len();
-            let mut body = None;
-            while let Some(layer) =
-                layers.next_if(|layer| projection(layer).target == visual.target)
-            {
+            let p = projection(&tree[0]);
+            let layout = if view.hook { None } else { plan.page_layout(p) };
+            parts.clear();
+            for layer in tree.iter().rev() {
                 if let Some(part) = self.project(view, layer, None, true) {
                     self.scene.samples[part.index].kind = SampleKind::Departing;
-                    body = Some((projection(layer), part));
+                    if layout.is_some() {
+                        parts.push(part);
+                    }
                 }
             }
-            if let Some((p, part)) = body {
-                let count = self.scene.samples.len() - first;
+            let count = self.scene.samples.len() - first;
+            if count > 0 {
                 let mut window = view.group(first, count, p, None, None, false);
                 window.role = visual.role;
                 window.opacity = visual.opacity;
@@ -311,8 +326,10 @@ impl Receipt {
                 {
                     window.animation = Some(animation(visual.fit, sample, window.scale));
                 }
-                if count == 1 && !view.hook {
-                    self.page_tile(view, p, window, part);
+                if count == tree.len()
+                    && let Some(layout) = layout
+                {
+                    self.page_tile(view, p, window, &parts, layout);
                 }
                 self.windows.push(window);
             }
@@ -330,9 +347,14 @@ impl Receipt {
         accepted: &mut Vec<bool>,
     ) {
         let first = self.scene.samples.len();
+        let body = projection(&tree[tree.len() - 1]);
+        let layout = if view.hook || body.style.is_none() {
+            None
+        } else {
+            view.plan.page_layout(body)
+        };
         let mut count = 0;
         let mut parts = Vec::new();
-        let mut tile = None;
         for layer in tree.iter().rev() {
             let p = projection(layer);
             let private = self.scene.members.is_none() || state.private_window(&layer.window);
@@ -351,10 +373,7 @@ impl Receipt {
                 && let Some(part) = part
             {
                 count += 1;
-                if tree.len() == 1 && !view.hook {
-                    tile = Some(part);
-                }
-                if visual.is_some() {
+                if visual.is_some() || layout.is_some() {
                     parts.push(part);
                 }
             }
@@ -362,11 +381,13 @@ impl Receipt {
         if count == 0 {
             return;
         }
-        let body = projection(&tree[tree.len() - 1]);
         if body.style.is_some() {
             let window = view.group(first, count, body, visual, outer, false);
-            if let Some(part) = tile {
-                self.page_tile(view, body, window, part);
+            // Popups and incomplete trees keep their live draw indices.
+            if count == tree.len()
+                && let Some(layout) = layout
+            {
+                self.page_tile(view, body, window, &parts, layout);
             }
             self.windows.push(window);
         }
