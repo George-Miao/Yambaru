@@ -43,11 +43,11 @@ impl Pipeline {
             if head.offer.is_none() && self.planes.is_empty() {
                 continue;
             }
-            let Some(commit) = controller
+            let Some((commit, _)) = controller
                 .filter(|n| {
                     !head.stopped && state.mirror_epoch(head.id) == 0 && n.accepts_offers(head.id)
                 })
-                .and_then(|_| state.fullscreen_commit(head.id))
+                .and_then(|_| state.fullscreen_primary(head.id))
             else {
                 head.offer = None;
                 continue;

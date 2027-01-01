@@ -8,6 +8,7 @@ use smithay::reexports::pixman::Region32;
 use wayland_server::protocol::wl_surface::WlSurface;
 use yambaru_color::{Calibration, Kind, Target as Destination};
 use yambaru_core::geometry::Magnification;
+use yambaru_kms::FlipMode;
 use yambaru_render::{
     Damage, DisplayCalibration, Draw, Error, Format, Frame, History, Layout, Plan, Renderer,
     Target, Texture, Window, WindowScene,
@@ -395,20 +396,22 @@ impl Head {
                     if primary.capture {
                         return Err(crate::DirectReason::Capture);
                     }
-                    if state.fullscreen_commit(self.id) != Some(source) {
-                        return Err(crate::DirectReason::NotFullscreen);
-                    }
-                    offer
+                    let (_, hint) = state
+                        .fullscreen_primary(self.id)
+                        .filter(|(commit, _)| *commit == source)
+                        .ok_or(crate::DirectReason::NotFullscreen)?;
+                    let plane = offer
                         .filter(|o| o.commit == source && o.expires > start)
                         .ok_or(crate::DirectReason::NoBuffer)?
                         .plane
-                        .ok_or(crate::DirectReason::Layout)
+                        .ok_or(crate::DirectReason::Layout)?;
+                    Ok((plane, hint))
                 })
             })?
         } else {
-            false
+            None
         };
-        if direct {
+        if direct.is_some() {
             // Only a KMS flip can complete this submission. Neither rendered
             // slot nor a retained damage history represents its pixels.
             next.direct = true;
@@ -445,7 +448,13 @@ impl Head {
             queued.rendering = Some(target);
         }
         next.shell = shell.image;
-        self.next = start + self.refresh;
+        // The queue still waits for completion. Only a controller-accepted
+        // async flip lets the next plan run without a refresh-period delay.
+        self.next = if direct == Some(FlipMode::Async) {
+            start
+        } else {
+            start + self.refresh
+        };
         if let Some(members) = next.scene.members.take() {
             self.members.queued = members;
         } else {

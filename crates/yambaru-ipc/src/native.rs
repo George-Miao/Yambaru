@@ -88,10 +88,7 @@ impl Report {
                 output.driver.len() <= MAX_NAME
                     && output.connector.len() <= MAX_NAME
                     && output.scale.is_finite()
-                    && (self.lock.is_none()
-                        || output
-                            .direct_scanout
-                            .is_none_or(|state| state == state.redacted()))
+                    && self.valid_scanout(output)
                     && ((self.active && self.lock.is_none())
                         || (output.fps.is_none()
                             && output.last_frame_us.is_none()
@@ -99,6 +96,20 @@ impl Report {
                     && self.valid_mirror(output)
             })
             && self.seat.pointer.iter().all(|v| v.is_finite())
+    }
+
+    fn valid_scanout(&self, output: &Output) -> bool {
+        let Some(state) = output.direct_scanout else {
+            return true;
+        };
+        if self.lock.is_some() {
+            return state == state.redacted();
+        }
+        // A reload can revoke permission before the next flip.
+        !state.async_active
+            || (self.active
+                && state.active
+                && output.presented_frame.is_some_and(|frame| frame != 0))
     }
 
     fn valid_mirror(&self, output: &Output) -> bool {
@@ -218,9 +229,18 @@ pub struct MirroredFrame {
 pub struct DirectScanout {
     pub requested: bool,
 
+    /// Configured permission for asynchronous direct flips, not a client hint.
+    #[serde(default)]
+    pub allow_tearing: bool,
+
     /// Last verified presentation, even after a policy change. Hidden as
     /// false while locked.
     pub active: bool,
+
+    /// The displayed direct buffer latched asynchronously. Like `active`,
+    /// this is independent of current policy and false while locked.
+    #[serde(default)]
+    pub async_active: bool,
 
     /// Obstacle to the next direct frame. A fallback may still be pending
     /// while the last direct frame is on screen.
@@ -231,7 +251,9 @@ impl DirectScanout {
     fn redacted(self) -> Self {
         Self {
             requested: self.requested,
+            allow_tearing: self.allow_tearing,
             active: false,
+            async_active: false,
             reason: Some(if self.requested {
                 DirectReason::Locked
             } else {

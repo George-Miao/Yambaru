@@ -47,6 +47,8 @@ pub struct OutputConfig {
     pub vrr: VrrMode,
     /// Allow an unchanged desktop buffer to replace the compositor's primary.
     pub direct_scanout: bool,
+    /// Allow eligible direct flips to use the client's committed async hint.
+    pub allow_tearing: bool,
     /// Exact advertised timing to try before the connector's normal mode.
     pub timing: Option<VideoMode>,
     pub rotation: OutputRotation,
@@ -100,6 +102,7 @@ impl Default for OutputConfig {
             mode: SignalPolicy::Sdr,
             vrr: VrrMode::Off,
             direct_scanout: false,
+            allow_tearing: false,
             timing: None,
             rotation: OutputRotation::default(),
             white_nits: Target::SDR.white(),
@@ -130,11 +133,17 @@ impl GraphicsConfig {
         })
     }
 
-    /// Validate mirror permissions on the complete desktop profile and
-    /// normalize exact, case-sensitive app IDs. Profiles do this off the
-    /// session thread; direct callers may supply unordered lists.
-    pub fn normalize_desktop_privacy(&mut self) -> io::Result<()> {
+    /// Validate presentation policies on the merged desktop profile and
+    /// normalize exact, case-sensitive app IDs. Direct callers can also
+    /// supply unordered lists at session startup or reload.
+    pub fn prepare_desktop_outputs(&mut self) -> io::Result<()> {
         for (sink, output) in &self.outputs {
+            if output.allow_tearing && (!output.direct_scanout || output.vrr != VrrMode::Off) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "allow_tearing requires direct_scanout enabled and VRR off",
+                ));
+            }
             let Some(source) = &output.mirror_of else {
                 if !output.mirror_private_apps.is_empty() {
                     return Err(io::Error::new(
@@ -181,7 +190,7 @@ impl GraphicsConfig {
 
     fn prepare_outputs(&mut self, desktop: bool, active: Option<&Self>) -> io::Result<()> {
         if desktop {
-            self.normalize_desktop_privacy()?;
+            self.prepare_desktop_outputs()?;
         }
         for output in self.outputs.values() {
             OutputConfig::scale_120(output.scale.units())?;
@@ -197,7 +206,7 @@ impl GraphicsConfig {
                     "display calibration requires the native desktop",
                 ));
             }
-            if !desktop && output.direct_scanout {
+            if !desktop && (output.direct_scanout || output.allow_tearing) {
                 return Err(io::Error::new(
                     io::ErrorKind::Unsupported,
                     "direct scanout requires the native desktop",
@@ -438,6 +447,34 @@ mod tests {
             )]),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn tearing_requires_fixed_refresh_and_an_eligible_desktop_policy() {
+        let mut config = GraphicsConfig::default();
+        let name = "DP-1";
+        config.outputs.entry(name.into()).or_default().allow_tearing = true;
+        assert_eq!(
+            config.prepare_outputs(false, None).unwrap_err().kind(),
+            io::ErrorKind::Unsupported
+        );
+        assert_eq!(
+            config.prepare_outputs(true, None).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        config.outputs.get_mut(name).unwrap().direct_scanout = true;
+        for mode in [VrrMode::Always, VrrMode::Fullscreen] {
+            config.outputs.get_mut(name).unwrap().vrr = mode;
+            assert_eq!(
+                config.prepare_outputs(true, None).unwrap_err().kind(),
+                io::ErrorKind::InvalidInput
+            );
+        }
+        config.outputs.get_mut(name).unwrap().vrr = VrrMode::Off;
+        config
+            .prepare_outputs(true, Some(&GraphicsConfig::default()))
+            .unwrap();
+        assert!(config.outputs[name].allow_tearing);
     }
 
     #[test]

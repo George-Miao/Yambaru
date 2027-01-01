@@ -1009,6 +1009,34 @@ still be active. `no-buffer` means there is no eligible client buffer for
 this frame. The next matching commit can try again. Set
 `direct_scanout = false` to return to normal composition.
 
+### Asynchronous flips
+
+To let a game trade tear-free presentation for a shorter wait between
+frames, opt in on its monitor and reload:
+
+```toml
+[outputs."DP-1"]
+direct_scanout = true
+allow_tearing = true
+vrr = "off"
+```
+
+`allow_tearing` defaults to `false`. Enabling it requires direct scanout
+and fixed refresh. A conflicting profile is rejected, including on reload.
+Only an eligible [direct scanout](#direct-scanout) buffer whose surface
+committed the `async` hint through `wp_tearing_control_v1` can use this
+path. The first direct flip is synchronized. The compositor can request
+an asynchronous replacement on a capable DRM device. A refusal falls
+back to synchronized direct scanout, then composition if necessary.
+Composited frames never request tearing.
+
+In `yam snapshot`, `native.outputs[].direct_scanout.allow_tearing` reports
+permission. `async_active` reports a latched asynchronous submission, not a
+pending request, observed tearing or a latency measurement. Async feedback
+uses an estimated completion time, not the previous vertical retrace. Only a
+matching flip releases the next frame. Revoking permission stops new asynchronous
+requests without rewriting the result for an image still on screen.
+
 A rejected buffer falls back to composition on the same frame. For an
 otherwise eligible fullscreen image, the Vulkan fallback preserves the
 original 8-bit RGB values, including bright whites, even with direct
@@ -1059,8 +1087,9 @@ screenshots or screen shares. Set `show_fps = false` to hide it again.
 `yam snapshot` reports the display card (`drm_primary` as its Linux
 `[major, minor]` device numbers), `backend` (`vulkan` or `pixman`), `fps`
 and the latest interval in microseconds (`last_frame_us`) in
-`native.outputs`, even when the counter is hidden. A one-second gap, a lock or an inactive session
-invalidates the timing. For a local trace, run this from a terminal in the
+`native.outputs`, even when the counter is hidden. A one-second gap, a lock,
+an inactive session or an asynchronous flip invalidates the timing. Two
+measured flips are needed to report a rate again. For a local trace, run this from a terminal in the
 session and stop with Ctrl+C. It records only output timing, not input or
 window details:
 

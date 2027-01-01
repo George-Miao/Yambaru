@@ -46,7 +46,7 @@ use yambaru_render::{Layout, Renderer};
 
 use super::input::Regions;
 use super::presentation::{Feedback, Wake};
-use super::{REFRESH, State, color};
+use super::{REFRESH, State, color, tearing};
 
 #[derive(Default)]
 pub(super) struct Buffers(Option<Box<Gpu>>);
@@ -80,6 +80,7 @@ struct Gpu {
 #[derive(Clone)]
 pub(super) struct Sample {
     pub commit: Commit,
+    tearing: bool,
     pub feedback: Option<Feedback>,
     pub content: Rc<Content>,
     pub color: Color,
@@ -109,6 +110,7 @@ impl Cacheable for Submitted {
 
 struct Update {
     commit: Commit,
+    tearing: bool,
     color: Color,
     damage: Vec<Damage>,
     content: Option<Rc<Content>>,
@@ -153,15 +155,11 @@ pub(super) fn regions(data: &SurfaceData) -> Regions {
     Regions::current(data)
 }
 
-pub(super) fn commit(data: &SurfaceData) -> Option<Commit> {
-    Some(
-        data.data_map
-            .get::<Local>()?
-            .borrow()
-            .current
-            .as_ref()?
-            .commit,
-    )
+/// A new commit can reuse the same content with a different hint.
+pub(super) fn primary(data: &SurfaceData) -> Option<(Commit, bool)> {
+    let slot = data.data_map.get::<Local>()?.borrow();
+    let sample = slot.current.as_ref()?;
+    Some((sample.commit, sample.tearing))
 }
 
 pub(super) fn sample(data: &SurfaceData) -> Option<Sample> {
@@ -445,6 +443,7 @@ impl Buffers {
             damage.append(&mut attrs.damage);
             slot.queued = Some(Update {
                 commit,
+                tearing: tearing::requested(data),
                 color,
                 damage,
                 content,

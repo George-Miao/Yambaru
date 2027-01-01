@@ -202,6 +202,7 @@ pkgs.testers.runNixOSTest {
     assert "dual VKMS: two heads, survivor and replacement presented" in output
     assert "dual VKMS: HDR and auto fell back to SDR (Edid) through replug" in output
     assert "VKMS primary: acquire, replacement, capture, cursor, fit, color, privacy, disable and lock verified" in output
+    assert "VKMS primary: async hint preserved synchronized direct scanout and composition fallback" in output
     assert "VKMS primary: unplug released the active plane and preserved its peer" in output
     assert "VKMS signal: pending primary retired before verified SDR fallback" in output
     for backend in ("Lavapipe", "Pixman"):

@@ -84,6 +84,7 @@ pub(super) struct Output {
 pub(super) struct Presented {
     pub target: Target,
     pub sent: Option<[u8; 4]>,
+    pub allow_tearing: bool,
     pub reason: Option<DirectReason>,
     pub flags: u32,
 }
@@ -97,6 +98,10 @@ enum Request {
     PauseAfterSubmit(usize),
     Resume,
     Retune,
+    Tearing {
+        connector: String,
+        enabled: bool,
+    },
     Calibrate {
         connector: String,
         enabled: bool,
@@ -144,6 +149,16 @@ impl Host {
                 enabled,
                 private,
                 temperature,
+            })
+            .unwrap();
+        assert!(matches!(self.reply(), Reply::Ready));
+    }
+
+    pub fn allow_tearing(&self, output: &Output, enabled: bool) {
+        self.requests
+            .try_send(Request::Tearing {
+                connector: output.connector.clone(),
+                enabled,
             })
             .unwrap();
         assert!(matches!(self.reply(), Reply::Ready));
@@ -360,6 +375,7 @@ impl Observations {
         let mut active = 0;
         for out in status.outputs() {
             assert_eq!(out.driver, "vkms");
+            assert!(!out.async_active, "VKMS reported an asynchronous flip");
             let signal = out.signal;
             assert_eq!(out.white_nits, 203);
             assert_eq!(signal.target, Encoding::Sdr);
@@ -404,6 +420,7 @@ impl Observations {
                             sent,
                             flags,
                             reason: out.direct_reason,
+                            allow_tearing: out.allow_tearing,
                         },
                     ));
                     eprintln!(
@@ -591,6 +608,15 @@ async fn serve(
                     config.private_apps.push("plane-test".into());
                 }
                 session.configure_graphics(config)?;
+                Some(Reply::Ready)
+            }
+            Some(Request::Tearing { connector, enabled }) => {
+                let mut config = display_config(true)?;
+                config.outputs.get_mut(&connector).unwrap().allow_tearing = enabled;
+                session.configure_graphics(config)?;
+                for out in session.native_status().unwrap().outputs() {
+                    assert_eq!(out.allow_tearing, enabled && out.connector == connector);
+                }
                 Some(Reply::Ready)
             }
             Some(Request::Calibrate {

@@ -4,10 +4,11 @@ use std::os::fd::AsFd;
 use std::rc::{Rc, Weak};
 
 use drm::buffer::DrmFourcc;
-use drm::control::{Device, crtc, framebuffer, from_u32};
+use drm::control::{AtomicCommitFlags as Flags, Device, crtc, framebuffer, from_u32};
 use drm_ffi::{DRM_MODE_FB_MODIFIERS, gem, mode};
 
-use super::{Card, Flips, Pending, Route, Scanout, denied};
+use super::{Card, Flips, Modeset, Pending, Route, Scanout, denied};
+use crate::atomic::Arrays;
 use crate::card::Node;
 use crate::{Encoding, SignalState, VrrState};
 
@@ -16,6 +17,24 @@ pub trait DirectSource: AsFd + 'static {
     /// Final shutdown without proof that scanout stopped. Close resources
     /// without ever notifying the producer that this buffer is reusable.
     fn abandon(self: Box<Self>);
+}
+
+/// Synchronization of a direct primary flip. `Async` permits tearing; it
+/// does not guarantee that the hardware switched between retraces.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FlipMode {
+    Sync,
+    Async,
+}
+
+impl FlipMode {
+    pub(crate) fn for_primary(self, capable: bool, front: Option<Self>, refresh: VrrState) -> Self {
+        if capable && front.is_some() && !refresh.active && !refresh.pending {
+            self
+        } else {
+            Self::Sync
+        }
+    }
 }
 
 /// Why the client buffer could not be submitted to the primary plane.
@@ -52,6 +71,7 @@ impl Drop for Framebuffer {
 pub(super) struct Direct {
     fb: Framebuffer,
     source: Box<dyn DirectSource>,
+    mode: FlipMode,
 }
 
 impl Direct {
@@ -60,6 +80,7 @@ impl Direct {
         source: impl DirectSource,
         [width, height]: [u32; 2],
         stride: u32,
+        mode: FlipMode,
     ) -> Attempt<Self> {
         const LINEAR: u64 = 0;
         let fd = card.as_fd();
@@ -91,7 +112,18 @@ impl Direct {
         Ok(Self {
             fb,
             source: Box::new(source),
+            mode,
         })
+    }
+
+    fn submit(
+        mut self,
+        modeset: &mut Modeset,
+        cookie: u64,
+        submit: impl FnMut(&Arrays<'_>, Flags, u64) -> io::Result<()>,
+    ) -> Attempt<Self> {
+        self.mode = modeset.direct(self.fb.id, cookie, self.mode, submit)?;
+        Ok(self)
     }
 }
 
@@ -115,26 +147,33 @@ fn eligible(
 }
 
 impl Flips {
+    pub(super) fn direct_mode(&self) -> Option<FlipMode> {
+        self.direct.as_ref().map(|direct| direct.mode)
+    }
+
     fn submit_direct(
         &mut self,
         frame: u64,
         next_cookie: &mut u64,
         submit: impl FnOnce(u64) -> Attempt<Direct>,
-    ) -> Attempt<bool> {
-        self.queue(frame, |_| {
+    ) -> Attempt<Option<FlipMode>> {
+        let mut accepted = None;
+        self.queue(frame, |_| -> Attempt<_> {
             let cookie = next_cookie
                 .checked_add(1)
                 .expect("DRM flip cookie exhausted");
             let direct = submit(cookie)?;
+            accepted = Some(direct.mode);
             *next_cookie = cookie;
             Ok((cookie, Some(direct)))
-        })
+        })?;
+        Ok(accepted)
     }
 }
 
 impl Scanout {
-    pub fn direct(&self) -> bool {
-        self.flips.direct.is_some()
+    pub fn direct_mode(&self) -> Option<FlipMode> {
+        self.flips.direct_mode()
     }
 
     pub fn present_direct(
@@ -144,7 +183,8 @@ impl Scanout {
         source: impl DirectSource,
         size: [u32; 2],
         stride: u32,
-    ) -> io::Result<Result<(), DirectFailure>> {
+        mode: FlipMode,
+    ) -> io::Result<Result<FlipMode, DirectFailure>> {
         if let Err(reason) = eligible(self.signal(), self.vrr(), self.mode.size(), size, stride) {
             return Ok(Err(reason));
         }
@@ -153,20 +193,17 @@ impl Scanout {
             return Ok(Err(DirectFailure::Unavailable));
         }
         let result = self.flips.submit_direct(frame, next_cookie, |cookie| {
-            let direct = Direct::import(card, source, size, stride)?;
-            self.modeset
-                .direct(direct.fb.id, cookie, |arrays, flags, key| {
-                    let result = arrays.submit(card, flags, key);
-                    if result.as_ref().is_err_and(denied) {
-                        card.revoke();
-                    }
-                    result
-                })?;
-            Ok(direct)
+            let direct = Direct::import(card, source, size, stride, mode)?;
+            direct.submit(&mut self.modeset, cookie, |arrays, flags, key| {
+                let result = arrays.submit(card, flags, key);
+                if result.as_ref().is_err_and(denied) {
+                    card.revoke();
+                }
+                result
+            })
         });
         match result {
-            Ok(true) => Ok(Ok(())),
-            Ok(false) => Ok(Err(DirectFailure::Unavailable)),
+            Ok(accepted) => Ok(accepted.ok_or(DirectFailure::Unavailable)),
             Err((_, error)) if denied(&error) => Err(error),
             Err((DirectFailure::Test | DirectFailure::Commit, error)) if card.lost(&error) => {
                 Err(error)
@@ -266,8 +303,8 @@ mod tests {
     use std::os::fd::{BorrowedFd, OwnedFd};
     use std::time::Duration;
 
+    use drm::control::PageFlipEvent;
     use drm::control::connector::Interface;
-    use drm::control::{AtomicCommitFlags as Flags, PageFlipEvent};
     use rustix::fs::{MemfdFlags, memfd_create};
     use rustix::io::Errno;
 
@@ -295,7 +332,12 @@ mod tests {
         }
 
         fn read(self: &Rc<Self>, id: u8) -> Direct {
+            self.primary(id, FlipMode::Sync)
+        }
+
+        fn primary(self: &Rc<Self>, id: u8, mode: FlipMode) -> Direct {
             Direct {
+                mode,
                 fb: Framebuffer {
                     card: Weak::new(),
                     id: from_u32(100 + u32::from(id)).unwrap(),
@@ -388,8 +430,119 @@ mod tests {
     }
 
     #[test]
+    fn async_requires_opt_in_support_and_a_fixed_direct_front() {
+        use FlipMode::{Async, Sync};
+
+        let fixed = VrrState::default();
+        let active = VrrState {
+            active: true,
+            capable: true,
+            ..fixed
+        };
+        let pending = VrrState {
+            pending: true,
+            capable: true,
+            ..fixed
+        };
+        assert_eq!(Async.for_primary(true, None, fixed), Sync);
+        for front in [Some(Sync), Some(Async)] {
+            assert_eq!(Sync.for_primary(true, front, fixed), Sync);
+            assert_eq!(Async.for_primary(false, front, fixed), Sync);
+            assert_eq!(Async.for_primary(true, front, active), Sync);
+            assert_eq!(Async.for_primary(true, front, pending), Sync);
+            assert_eq!(Async.for_primary(true, front, fixed), Async);
+        }
+    }
+
+    #[test]
+    fn async_refusal_retests_the_same_primary_and_latches_only_the_synchronous_retry() {
+        let test = Flags::TEST_ONLY;
+        let event = Flags::NONBLOCK | Flags::PAGE_FLIP_EVENT;
+        let tearing = Flags::PAGE_FLIP_ASYNC;
+        for reject in [test | tearing, event | tearing] {
+            let buffer = Buffer::new();
+            let mut mode = panel(false);
+            let mut flips = queue(mode.route);
+            flips.direct = Some(buffer.primary(1, FlipMode::Async));
+            let mut cookie = 1 << 42;
+            let next = cookie + 1;
+            let mut calls = Vec::new();
+            let accepted = flips.submit_direct(9, &mut cookie, |key| {
+                buffer
+                    .primary(2, FlipMode::Async)
+                    .submit(&mut mode, key, |arrays, flags, key| {
+                        arrays.assert_layout(&[13], &[1], &[12], &[102]);
+                        assert_eq!(key, next);
+                        calls.push(flags);
+                        if flags == reject {
+                            return Err(Errno::INVAL.into());
+                        }
+                        Ok(())
+                    })
+            });
+            assert_eq!(accepted.unwrap(), Some(FlipMode::Sync));
+            if reject == (test | tearing) {
+                assert_eq!(calls, [test | tearing, test, event]);
+            } else {
+                assert_eq!(calls, [test | tearing, event | tearing, test, event]);
+            }
+            assert_eq!(cookie, next);
+            assert_eq!(flips.direct_mode(), Some(FlipMode::Async));
+            assert!(buffer.released.borrow().is_empty());
+            assert!(matches!(
+                flips.complete(next, flip(flips.crtc)),
+                Some(Event::Flipped { frame: 9, .. })
+            ));
+            assert_eq!(flips.direct_mode(), Some(FlipMode::Sync));
+            assert_eq!(*buffer.released.borrow(), [(1, false)]);
+        }
+    }
+
+    #[test]
+    fn async_permission_or_device_loss_never_retries_or_consumes_the_cookie() {
+        for error in [
+            Errno::ACCESS,
+            Errno::PERM,
+            Errno::NODEV,
+            Errno::NOENT,
+            Errno::NXIO,
+        ] {
+            for stage in [DirectFailure::Test, DirectFailure::Commit] {
+                let buffer = Buffer::new();
+                let mut mode = panel(false);
+                let mut flips = queue(mode.route);
+                flips.direct = Some(buffer.read(1));
+                let mut cookie = 8;
+                let result = flips.submit_direct(3, &mut cookie, |key| {
+                    buffer
+                        .primary(2, FlipMode::Async)
+                        .submit(&mut mode, key, |_, flags, _| {
+                            assert!(flags.contains(Flags::PAGE_FLIP_ASYNC));
+                            if stage == DirectFailure::Commit && flags.contains(Flags::TEST_ONLY) {
+                                return Ok(());
+                            }
+                            Err(error.into())
+                        })
+                });
+                let (failure, cause) = result.unwrap_err();
+                assert_eq!(failure, stage);
+                assert_eq!(Errno::from_io_error(&cause), Some(error));
+                assert_eq!(cookie, 8);
+                assert!(flips.pending.is_none());
+                assert_eq!(flips.direct_mode(), Some(FlipMode::Sync));
+                assert_eq!(*buffer.released.borrow(), [(2, false)]);
+            }
+        }
+    }
+
+    #[test]
     fn rejected_direct_attempts_leave_the_same_frame_and_composed_slot_available() {
-        for reject in [DirectFailure::Test, DirectFailure::Commit] {
+        for (requested, reject) in [
+            (FlipMode::Sync, DirectFailure::Test),
+            (FlipMode::Sync, DirectFailure::Commit),
+            (FlipMode::Async, DirectFailure::Test),
+            (FlipMode::Async, DirectFailure::Commit),
+        ] {
             let buffer = Buffer::new();
             let mut mode = panel(false);
             let mut flips = queue(mode.route);
@@ -397,18 +550,17 @@ mod tests {
             let event = Flags::NONBLOCK | Flags::PAGE_FLIP_EVENT;
             let first = cookie + 1;
             let mut calls = Vec::new();
-            assert!(
+            assert_eq!(
                 flips
                     .submit_direct(16, &mut cookie, |key| {
-                        let read = buffer.read(1);
-                        mode.direct(read.fb.id, key, |arrays, flags, key| {
+                        buffer.read(1).submit(&mut mode, key, |arrays, flags, key| {
                             arrays.assert_layout(&[13], &[1], &[12], &[101]);
                             calls.push((flags, key));
                             Ok(())
-                        })?;
-                        Ok(read)
+                        })
                     })
-                    .unwrap()
+                    .unwrap(),
+                Some(FlipMode::Sync)
             );
             assert_eq!(calls, [(Flags::TEST_ONLY, first), (event, first)]);
             assert!(flips.direct.is_none());
@@ -416,24 +568,30 @@ mod tests {
 
             let mut tested = false;
             let result = flips.submit_direct(17, &mut cookie, |key| {
-                let read = buffer.read(2);
-                mode.direct(read.fb.id, key, |arrays, flags, key| {
-                    arrays.assert_layout(&[13], &[1], &[12], &[102]);
-                    assert_eq!(key, first + 1);
-                    if flags == Flags::TEST_ONLY {
-                        tested = true;
-                        if reject == DirectFailure::Commit {
-                            return Ok(());
+                buffer
+                    .primary(2, requested)
+                    .submit(&mut mode, key, |arrays, flags, key| {
+                        arrays.assert_layout(&[13], &[1], &[12], &[102]);
+                        assert_eq!(key, first + 1);
+                        if flags == (Flags::TEST_ONLY | Flags::PAGE_FLIP_ASYNC) {
+                            assert_eq!(requested, FlipMode::Async);
+                            return Err(Errno::INVAL.into());
                         }
-                    } else {
-                        assert!(tested);
-                        assert_eq!(flags, event);
-                    }
-                    Err(Errno::NOSPC.into())
-                })?;
-                Ok(read)
+                        if flags == Flags::TEST_ONLY {
+                            tested = true;
+                            if reject == DirectFailure::Commit {
+                                return Ok(());
+                            }
+                        } else {
+                            assert!(tested);
+                            assert_eq!(flags, event);
+                        }
+                        Err(Errno::NOSPC.into())
+                    })
             });
-            assert_eq!(result.unwrap_err().0, reject);
+            let (failure, cause) = result.unwrap_err();
+            assert_eq!(failure, reject);
+            assert_eq!(Errno::from_io_error(&cause), Some(Errno::NOSPC));
             assert_eq!(cookie, first);
             assert_eq!(*buffer.released.borrow(), [(2, false)]);
             assert!(
@@ -459,34 +617,76 @@ mod tests {
     #[test]
     fn repeated_direct_reads_survive_discarded_feedback_and_stale_completions() {
         let buffer = Buffer::new();
-        let mut flips = queue(panel(false).route);
+        let mut mode = panel(false);
+        let mut flips = queue(mode.route);
+        flips.counter = Counter::new("amdgpu", Interface::DisplayPort);
         let mut cookie = 0;
-        assert!(
+        assert_eq!(
             flips
                 .submit_direct(7, &mut cookie, |_| Ok(buffer.read(1)))
-                .unwrap()
+                .unwrap(),
+            Some(FlipMode::Sync)
         );
         // Discard the caller's receipt, not the hardware read.
         let _ = flips.complete(cookie, flip(flips.crtc));
-        assert!(
-            flips
-                .submit_direct(7, &mut cookie, |_| Ok(buffer.read(2)))
-                .unwrap()
+        let mut calls = Vec::new();
+        let accepted = flips.submit_direct(7, &mut cookie, |key| {
+            buffer
+                .primary(2, FlipMode::Async)
+                .submit(&mut mode, key, |arrays, flags, key| {
+                    arrays.assert_layout(&[13], &[1], &[12], &[102]);
+                    calls.push((flags, key));
+                    Ok(())
+                })
+        });
+        assert_eq!(accepted.unwrap(), Some(FlipMode::Async));
+        assert_eq!(
+            calls,
+            [
+                (Flags::TEST_ONLY | Flags::PAGE_FLIP_ASYNC, cookie),
+                (
+                    Flags::NONBLOCK | Flags::PAGE_FLIP_EVENT | Flags::PAGE_FLIP_ASYNC,
+                    cookie
+                ),
+            ]
         );
-        assert!(
-            !flips
+        assert_eq!(
+            flips
                 .submit_direct(7, &mut cookie, |_| panic!("busy"))
-                .unwrap()
+                .unwrap(),
+            None
         );
         assert_eq!(flips.complete(cookie - 1, flip(flips.crtc)), None);
         assert_eq!(flips.complete(cookie, flip(from_u32(44).unwrap())), None);
+        assert_eq!(flips.direct_mode(), Some(FlipMode::Sync));
         assert!(buffer.released.borrow().is_empty());
-        assert!(flips.complete(cookie, flip(flips.crtc)).is_some());
+        let mut event = flip(flips.crtc);
+        event.frame = 0;
+        event.duration = Duration::ZERO;
+        let now = || {
+            Duration::try_from(rustix::time::clock_gettime(
+                rustix::time::ClockId::Monotonic,
+            ))
+            .unwrap()
+        };
+        let committed = now();
+        let Some(Event::Flipped { stamp, .. }) = flips.complete(cookie, event) else {
+            panic!("missing asynchronous completion");
+        };
+        assert!(stamp.estimated && !stamp.vsync && !stamp.hardware_clock);
+        assert!((committed..=now()).contains(&stamp.time));
+        assert_eq!(stamp.sequence, 0);
         assert_eq!(*buffer.released.borrow(), [(1, false)]);
-        assert!(flips.direct.is_some());
         assert!(flips.submit(flips.id, 7, |_| Ok(cookie + 1)).unwrap());
+        assert_eq!(flips.direct_mode(), Some(FlipMode::Async));
         assert_eq!(*buffer.released.borrow(), [(1, false)]);
-        assert!(flips.complete(cookie + 1, flip(flips.crtc)).is_some());
+        let Some(Event::Flipped { stamp, .. }) = flips.complete(cookie + 1, flip(flips.crtc))
+        else {
+            panic!("missing synchronized replacement");
+        };
+        assert!(stamp.vsync && !stamp.estimated);
+        assert_eq!(stamp.sequence, 12);
+        assert_eq!(flips.direct_mode(), None);
         assert_eq!(*buffer.released.borrow(), [(1, false), (2, false)]);
     }
 
@@ -570,7 +770,9 @@ mod tests {
                 .unwrap();
             assert!(flips.complete(cookie, flip(route.crtc)).is_some());
             flips
-                .submit_direct(2, &mut cookie, |_| Ok(buffer.read(id + 1)))
+                .submit_direct(2, &mut cookie, |_| {
+                    Ok(buffer.primary(id + 1, FlipMode::Async))
+                })
                 .unwrap();
             retired.retire(&node, route, &mut flips, false);
             drop(flips);

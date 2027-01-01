@@ -55,6 +55,7 @@ pub(super) fn build(data: &SurfaceData, update: Update) -> Option<Sample> {
     };
     Some(Sample {
         commit: update.commit,
+        tearing: update.tearing,
         feedback: update.feedback,
         color: update.color,
         damage: Rc::new(update.damage),

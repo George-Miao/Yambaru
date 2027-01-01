@@ -122,6 +122,16 @@ fn mirror() -> Output {
 }
 
 #[test]
+fn older_direct_scanout_samples_do_not_imply_async_presentation() {
+    let state: DirectScanout = serde_json::from_value(serde_json::json!({
+        "requested": true, "active": true, "reason": null
+    }))
+    .unwrap();
+    assert!(state.requested && state.active);
+    assert!(!state.allow_tearing && !state.async_active);
+}
+
+#[test]
 fn explicit_queries_sample_local_state_without_publishing_motion_revisions() {
     Runtime::new().unwrap().block_on(async {
         let dir = tempfile::Builder::new()
@@ -213,7 +223,9 @@ fn explicit_queries_sample_local_state_without_publishing_motion_revisions() {
                 });
                 current.outputs[0].direct_scanout = Some(DirectScanout {
                     requested: true,
+                    allow_tearing: false,
                     active: false,
+                    async_active: false,
                     reason: Some(DirectReason::Software),
                 });
                 current.outputs[0].signal = PRESENTED_SDR;
@@ -286,7 +298,13 @@ fn explicit_queries_sample_local_state_without_publishing_motion_revisions() {
             assert_eq!(legacy["outputs"][0]["vrr"]["inactive_reason"], "no-fullscreen");
             assert_eq!(
                 legacy["outputs"][0]["direct_scanout"],
-                serde_json::json!({"requested": true, "active": false, "reason": "software"})
+                serde_json::json!({
+                    "requested": true,
+                    "allow_tearing": false,
+                    "active": false,
+                    "async_active": false,
+                    "reason": "software"
+                })
             );
             assert_eq!(legacy["seat"]["grab_owner"], "data_device");
             assert_eq!(
@@ -334,7 +352,9 @@ fn explicit_queries_sample_local_state_without_publishing_motion_revisions() {
                         presented_frame: Some(9),
                         direct_scanout: Some(DirectScanout {
                             requested,
+                            allow_tearing: requested,
                             active: true,
+                            async_active: true,
                             reason: Some(DirectReason::Private),
                         }),
                         ..output(generation)
@@ -360,14 +380,29 @@ fn explicit_queries_sample_local_state_without_publishing_motion_revisions() {
                 for index in [0, 2] {
                     assert_eq!(
                         json["outputs"][index]["direct_scanout"],
-                        serde_json::json!({"requested": true, "active": false, "reason": "locked"})
+                        serde_json::json!({
+                            "requested": true,
+                            "allow_tearing": index == 2,
+                            "active": false,
+                            "async_active": false,
+                            "reason": "locked"
+                        })
                     );
                 }
                 assert_eq!(
                     json["outputs"][3]["direct_scanout"],
-                    serde_json::json!({"requested": false, "active": false, "reason": "disabled"})
+                    serde_json::json!({
+                        "requested": false,
+                        "allow_tearing": false,
+                        "active": false,
+                        "async_active": false,
+                        "reason": "disabled"
+                    })
                 );
                 assert_eq!(reply.result, pending.result);
+                let subscription = query(&path, Command::Subscribe, 0).await;
+                assert_eq!(subscription.result, pending.result);
+                assert!(subscription.native.is_none());
             }
             state.replace(original);
             {
@@ -526,10 +561,16 @@ fn invalid_input_reports_are_rejected_without_truncating_the_next_sample() {
             state.borrow_mut().keyboard = Some(keyboard(3, &"日".repeat(85), 5000, 100));
             state.borrow_mut().lock = Some(Lock::Ready);
             state.borrow_mut().outputs.push(output(1));
-            for (active, reason) in [(true, DirectReason::Locked), (false, DirectReason::Private)] {
+            for (active, async_active, reason) in [
+                (true, false, DirectReason::Locked),
+                (false, true, DirectReason::Locked),
+                (false, false, DirectReason::Private),
+            ] {
                 state.borrow_mut().outputs[0].direct_scanout = Some(DirectScanout {
                     requested: true,
+                    allow_tearing: true,
                     active,
+                    async_active,
                     reason: Some(reason),
                 });
                 rejected().await;
@@ -546,6 +587,28 @@ fn invalid_input_reports_are_rejected_without_truncating_the_next_sample() {
             state.borrow_mut().active = true;
             let full = query(&path, Command::Snapshot, 0).await;
             assert_eq!(full.native.as_deref(), Some(&*state.borrow()));
+
+            // An async flip requires an observable, completed direct frame.
+            for (session_active, active, presented_frame) in [
+                (false, true, Some(7)),
+                (true, false, Some(7)),
+                (true, true, None),
+                (true, true, Some(0)),
+            ] {
+                state.borrow_mut().active = session_active;
+                state.borrow_mut().outputs[0] = Output {
+                    direct_scanout: Some(DirectScanout {
+                        requested: true,
+                        allow_tearing: true,
+                        active,
+                        async_active: true,
+                        reason: None,
+                    }),
+                    presented_frame,
+                    ..output(1)
+                };
+                rejected().await;
+            }
 
             // A disconnected or ambiguous controller can only drive a blank
             // sink. A newly attached generation cannot inherit its receipt.
@@ -594,7 +657,9 @@ fn invalid_input_reports_are_rejected_without_truncating_the_next_sample() {
                 Output {
                     direct_scanout: Some(DirectScanout {
                         requested: true,
+                        allow_tearing: false,
                         active: true,
+                        async_active: false,
                         reason: None,
                     }),
                     ..mirror()
@@ -671,7 +736,9 @@ fn full_native_report_with_direct_scanout_and_escaped_names_fits_one_frame() {
                     }),
                     direct_scanout: Some(DirectScanout {
                         requested: true,
+                        allow_tearing: false,
                         active: false,
+                        async_active: false,
                         reason: Some(DirectReason::NotFullscreen),
                     }),
                     signal: Signal {
@@ -797,7 +864,9 @@ fn snapshots_keep_independent_flip_histories_and_reject_partial_head_lists() {
                 signal: PRESENTED_SDR,
                 direct_scanout: Some(DirectScanout {
                     requested: true,
+                    allow_tearing: true,
                     active: true,
+                    async_active: true,
                     reason: None,
                 }),
                 presented_frame: Some(13),
@@ -848,7 +917,13 @@ fn snapshots_keep_independent_flip_histories_and_reject_partial_head_lists() {
             let outputs = serde_json::to_value(&both.outputs).unwrap();
             assert_eq!(
                 outputs[0]["direct_scanout"],
-                serde_json::json!({"requested": true, "active": true, "reason": null})
+                serde_json::json!({
+                    "requested": true,
+                    "allow_tearing": true,
+                    "active": true,
+                    "async_active": true,
+                    "reason": null
+                })
             );
             assert!(outputs[0].get("workspace").is_none());
             assert_eq!(
@@ -915,15 +990,35 @@ fn snapshots_keep_independent_flip_histories_and_reject_partial_head_lists() {
             // Reload does not retroactively change an already displayed frame.
             heads.borrow_mut()[0].direct_scanout = Some(DirectScanout {
                 requested: false,
+                allow_tearing: false,
                 active: true,
+                async_active: true,
                 reason: Some(DirectReason::Disabled),
             });
             let disabled = query(&path, Command::Snapshot, 0).await.native.unwrap();
             assert_eq!(disabled.outputs[0].presented_frame, Some(13));
             assert_eq!(
                 serde_json::to_value(disabled.outputs[0].direct_scanout).unwrap(),
-                serde_json::json!({"requested": false, "active": true, "reason": "disabled"})
+                serde_json::json!({
+                    "requested": false,
+                    "allow_tearing": false,
+                    "active": true,
+                    "async_active": true,
+                    "reason": "disabled"
+                })
             );
+            {
+                let mut current = heads.borrow_mut();
+                current[0].presented_frame = Some(14);
+                let direct = current[0].direct_scanout.as_mut().unwrap();
+                direct.active = false;
+                direct.async_active = false;
+            }
+            let composed = query(&path, Command::Snapshot, 0).await.native.unwrap();
+            assert_eq!(composed.outputs[0].presented_frame, Some(14));
+            let direct = composed.outputs[0].direct_scanout.unwrap();
+            assert!(!direct.active && !direct.async_active);
+            assert!(disabled.outputs[0].direct_scanout.unwrap().async_active);
             heads.borrow_mut().remove(0);
             let single = query(&path, Command::Snapshot, 0).await.native.unwrap();
             assert_eq!(single.outputs, [output(3)]);

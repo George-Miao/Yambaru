@@ -16,8 +16,8 @@ use crate::scanout::{DirectFailure, DirectSource, PresentError, Retired, Scanout
 use crate::seat::{Devices, Seat};
 use crate::timing::Preferences;
 use crate::{
-    Encoding, FlipStamp, FrameRefresh, SignalPolicy, SignalState, TimingFallback, VideoMode,
-    VrrState, card,
+    Encoding, FlipMode, FlipStamp, FrameRefresh, SignalPolicy, SignalState, TimingFallback,
+    VideoMode, VrrState, card,
 };
 
 /// One live modeset. Pair the generation with the session epoch outside the
@@ -565,19 +565,21 @@ impl Display {
         self.head_mut(id)?.reject_hdr()
     }
 
-    /// Whether the last latched primary is a client buffer. Submission
-    /// alone does not change this, nor does discarding presentation feedback.
-    pub fn direct(&self, id: OutputId) -> io::Result<bool> {
+    /// The last latched direct flip mode, or `None` for a composed primary.
+    /// Submission alone does not change this, nor does discarding feedback.
+    pub fn direct_mode(&self, id: OutputId) -> io::Result<Option<FlipMode>> {
         self.heads
             .as_ref()
             .and_then(|heads| heads.active.iter().find(|head| head.id() == id))
-            .map(Scanout::direct)
+            .map(Scanout::direct_mode)
             .ok_or(io::ErrorKind::NotFound.into())
     }
 
     /// Try an acquired, validated LINEAR XRGB8888 DMA-BUF at offset zero.
     /// The caller must guarantee full-output equivalence to composition.
     /// Ownership of the read follows actual scanout, not frame feedback.
+    /// `Async` permits tearing, but can fall back to `Sync`. The returned
+    /// mode is the accepted submission, not proof of presentation.
     ///
     /// An inner error declines the attempt without consuming the frame;
     /// retry with `present` on the same generation. As for `present`, an
@@ -589,12 +591,13 @@ impl Display {
         source: impl DirectSource,
         size: [u32; 2],
         stride: u32,
-    ) -> io::Result<Result<(), DirectFailure>> {
+        mode: FlipMode,
+    ) -> io::Result<Result<FlipMode, DirectFailure>> {
         let heads = self.heads.as_mut().ok_or(io::ErrorKind::NotFound)?;
         if !self.seat.active() || self.hotplug.more {
             return Ok(Err(DirectFailure::Unavailable));
         }
-        match heads.present_direct(id, frame, source, size, stride) {
+        match heads.present_direct(id, frame, source, size, stride, mode) {
             Err(error) if denied(&error) => {
                 self.revoke();
                 Ok(Err(DirectFailure::Unavailable))

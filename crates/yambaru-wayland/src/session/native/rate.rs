@@ -59,7 +59,11 @@ impl History {
     }
 }
 
-pub(super) fn record(output: &Output, stamp: Duration) {
+pub(super) fn record(output: &Output, measured: Option<Duration>) {
+    let Some(stamp) = measured else {
+        // Never bridge an unmeasured flip with a later vblank interval.
+        return reset_fps(output);
+    };
     output
         .user_data()
         .get_or_insert(RefCell::<History>::default)
@@ -90,7 +94,7 @@ pub(in crate::session) fn fps(output: &Output) -> Option<u32> {
 // Renderer fixtures supply a monotonic timeline with an arbitrary origin.
 #[cfg(all(test, feature = "test-input"))]
 pub(in crate::session) fn sample_fps(output: &Output, stamp: Duration) {
-    record(output, stamp);
+    record(output, Some(stamp));
     let history = output.user_data().get::<RefCell<History>>().unwrap();
     history.borrow_mut().manual_now = Some(stamp);
 }
@@ -159,6 +163,13 @@ mod tests {
         assert_eq!(fps(&fast), Some(120));
         assert_eq!(fps(&slow), None);
         sample_fps(&slow, Duration::from_micros(33_333));
+        assert_eq!(fps(&slow), Some(30));
+        record(&fast, None);
+        assert_eq!(fps(&fast), None);
+        sample_fps(&fast, Duration::from_micros(25_000));
+        assert_eq!(fps(&fast), None);
+        sample_fps(&fast, Duration::from_micros(33_333));
+        assert_eq!(fps(&fast), Some(120));
         assert_eq!(fps(&slow), Some(30));
         assert!(session.request_lock());
         assert_eq!(fps(&fast), None);

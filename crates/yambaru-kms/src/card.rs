@@ -12,7 +12,7 @@ use rustix::fs::{Dev, FileType, Mode as FileMode, OFlags, fstat, major, minor, o
 use rustix::io::Errno;
 
 use crate::heads::Heads;
-use crate::scanout::Retired;
+use crate::scanout::{Retired, denied};
 use crate::timing::{Preferences, Timings};
 use crate::{Devices, Event};
 
@@ -229,6 +229,9 @@ impl Card {
         let nodes = Nodes {
             primary: stat.st_rdev,
             timeline: timeline(&card)?,
+            async_flip: async_flip(
+                card.get_driver_capability(DriverCapability::AtomicASyncPageFlip),
+            )?,
         };
         Heads::probe(card, driver, nodes, timings, events)
     }
@@ -295,6 +298,17 @@ impl Card {
 pub(super) struct Nodes {
     primary: Dev,
     pub timeline: bool,
+    pub async_flip: bool,
+}
+
+// The legacy async capability does not cover atomic commits. An unknown
+// optional capability must not prevent ordinary scanout on older kernels.
+fn async_flip(capability: io::Result<u64>) -> io::Result<bool> {
+    match capability {
+        Ok(value) => Ok(value != 0),
+        Err(e) if gone(&e) || denied(&e) => Err(e),
+        Err(_) => Ok(false),
+    }
 }
 
 fn sysfs_device(dev: Dev) -> io::Result<PathBuf> {
@@ -393,6 +407,17 @@ impl Link {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn atomic_async_requires_positive_support_without_hiding_card_loss() {
+        assert!(async_flip(Ok(1)).unwrap());
+        assert!(!async_flip(Ok(0)).unwrap());
+        assert!(!async_flip(Err(Errno::INVAL.into())).unwrap());
+        for error in [Errno::ACCESS, Errno::PERM, Errno::NODEV] {
+            let failure = async_flip(Err(error.into())).unwrap_err();
+            assert_eq!(Errno::from_io_error(&failure), Some(error));
+        }
+    }
 
     #[test]
     fn primary_affinity_does_not_follow_a_reused_minor_or_a_renumbered_device() {

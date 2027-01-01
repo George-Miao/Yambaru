@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use compio::runtime::fd::PollFd;
 use smithay::output::Output;
 use wayland_protocols::wp::presentation_time::server::wp_presentation_feedback::Kind;
+use yambaru_kms::FlipMode;
 use yambaru_render::{Frame, Target, lease};
 
 mod feedback;
@@ -199,15 +200,15 @@ impl Queue {
         target: Target,
         deadline: Instant,
         feedback: &mut Vec<Feedback>,
-        submit: impl FnOnce() -> io::Result<bool>,
-    ) -> io::Result<bool> {
+        submit: impl FnOnce() -> io::Result<Option<FlipMode>>,
+    ) -> io::Result<Option<FlipMode>> {
         self.check_plan(target, deadline)?;
-        if !submit()? {
-            return Ok(false);
-        }
+        let Some(mode) = submit()? else {
+            return Ok(None);
+        };
         self.next = None;
         self.current = Some(Submission::Direct(target, std::mem::take(feedback)));
-        Ok(true)
+        Ok(Some(mode))
     }
 
     /// Bind feedback for precisely the content used by this frame. Include

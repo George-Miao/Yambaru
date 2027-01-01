@@ -268,10 +268,10 @@ impl State {
 
     // Select the current root commit of the confirmed owner, never a
     // surviving child, a thumbnail or another placement of this client.
-    pub(in crate::session) fn fullscreen_commit(
+    pub(in crate::session) fn fullscreen_primary(
         &self,
         id: usize,
-    ) -> Option<yambaru_render::lease::Commit> {
+    ) -> Option<(yambaru_render::lease::Commit, bool)> {
         if !self.fullscreen_presented(id) {
             return None;
         }
@@ -285,7 +285,7 @@ impl State {
         if self.private_window(&root.window) {
             return None;
         }
-        with_states(&root.surface, buffer::commit)
+        with_states(&root.surface, buffer::primary)
     }
 
     fn fullscreen_source(&self, id: usize, target: Target, area: Rect, layer: &Layer) -> bool {

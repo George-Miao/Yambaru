@@ -296,54 +296,106 @@ fn snapshot_exposes_the_current_native_sample_at_the_top_level() {
         .tempdir()
         .unwrap();
     let socket = dir.path().join("yambaru.sock");
+    let direct = Output {
+        generation: 3,
+        driver: "vkms".into(),
+        drm_primary: Some((226, 1)),
+        connector: "Virtual-2".into(),
+        width: 1920,
+        height: 1080,
+        refresh_mhz: 60_000,
+        timing_fallback: None,
+        rotation: 0,
+        temperature_kelvin: Some(6500),
+        icc_configured: Some(false),
+        mirror_of: None,
+        mirrored_frame: None,
+        vrr: Some(Vrr {
+            requested: VrrPolicy::Off,
+            capable: true,
+            active: false,
+            pending: false,
+            inactive_reason: Some(VrrReason::Disabled),
+        }),
+        direct_scanout: Some(DirectScanout {
+            requested: true,
+            allow_tearing: true,
+            active: true,
+            async_active: true,
+            reason: None,
+        }),
+        scale: 1.0,
+        signal: Signal {
+            requested: SignalPolicy::Sdr,
+            target: Encoding::Sdr,
+            presented: Some(Encoding::Sdr),
+            settled: Some(true),
+            format: Some(Format::Xr24),
+            sdr_white_nits: 203,
+            peak_nits: None,
+            link_bpc: None,
+            fallback_reason: None,
+            errno: None,
+        },
+        presented_frame: Some(21),
+        fps: None,
+        last_frame_us: None,
+        backend: Some(Backend::Vulkan),
+        workspace: None,
+    };
     let report = Report {
         active: true,
         lock: None,
-        outputs: vec![Output {
-            generation: 2,
-            driver: "vkms".into(),
-            drm_primary: Some((226, 1)),
-            connector: "Virtual-1".into(),
-            width: 1280,
-            height: 720,
-            refresh_mhz: 60_000,
-            timing_fallback: Some(TimingFallback::Presentation),
-            rotation: 270,
-            temperature_kelvin: Some(3200),
-            icc_configured: Some(true),
-            mirror_of: None,
-            mirrored_frame: None,
-            vrr: Some(Vrr {
-                requested: VrrPolicy::Always,
-                capable: true,
-                active: false,
-                pending: false,
-                inactive_reason: Some(VrrReason::Verification),
-            }),
-            direct_scanout: Some(DirectScanout {
-                requested: true,
-                active: false,
-                reason: Some(DirectReason::NoBuffer),
-            }),
-            scale: 1.0,
-            signal: Signal {
-                requested: SignalPolicy::Hdr,
-                target: Encoding::Sdr,
-                presented: Some(Encoding::Sdr),
-                settled: Some(true),
-                format: Some(Format::Xr24),
-                sdr_white_nits: 203,
-                peak_nits: None,
-                link_bpc: None,
-                fallback_reason: Some(SignalFailure::Test),
-                errno: Some(22),
+        outputs: vec![
+            Output {
+                generation: 2,
+                driver: "vkms".into(),
+                drm_primary: Some((226, 1)),
+                connector: "Virtual-1".into(),
+                width: 1280,
+                height: 720,
+                refresh_mhz: 60_000,
+                timing_fallback: Some(TimingFallback::Presentation),
+                rotation: 270,
+                temperature_kelvin: Some(3200),
+                icc_configured: Some(true),
+                mirror_of: None,
+                mirrored_frame: None,
+                vrr: Some(Vrr {
+                    requested: VrrPolicy::Always,
+                    capable: true,
+                    active: false,
+                    pending: false,
+                    inactive_reason: Some(VrrReason::Verification),
+                }),
+                direct_scanout: Some(DirectScanout {
+                    requested: true,
+                    allow_tearing: false,
+                    active: false,
+                    async_active: false,
+                    reason: Some(DirectReason::NoBuffer),
+                }),
+                scale: 1.0,
+                signal: Signal {
+                    requested: SignalPolicy::Hdr,
+                    target: Encoding::Sdr,
+                    presented: Some(Encoding::Sdr),
+                    settled: Some(true),
+                    format: Some(Format::Xr24),
+                    sdr_white_nits: 203,
+                    peak_nits: None,
+                    link_bpc: None,
+                    fallback_reason: Some(SignalFailure::Test),
+                    errno: Some(22),
+                },
+                presented_frame: Some(9),
+                fps: Some(42),
+                last_frame_us: Some(33_333),
+                backend: Some(Backend::Vulkan),
+                workspace: None,
             },
-            presented_frame: Some(9),
-            fps: Some(42),
-            last_frame_us: Some(33_333),
-            backend: Some(Backend::Vulkan),
-            workspace: None,
-        }],
+            direct,
+        ],
         pads: vec![Pad {
             id: 3,
             name: "Internal touchpad".into(),
@@ -428,7 +480,7 @@ fn snapshot_exposes_the_current_native_sample_at_the_top_level() {
     assert!(native.get("lock").is_none());
     assert!(native.get("output").is_none());
     let outputs = native["outputs"].as_array().unwrap();
-    assert_eq!(outputs.len(), 1);
+    assert_eq!(outputs.len(), 2);
     assert_eq!(outputs[0]["generation"], 2);
     assert_eq!(outputs[0]["presented_frame"], 9);
     assert_eq!(outputs[0]["drm_primary"], serde_json::json!([226, 1]));
@@ -443,7 +495,23 @@ fn snapshot_exposes_the_current_native_sample_at_the_top_level() {
     assert_eq!(outputs[0]["vrr"]["inactive_reason"], "verification");
     assert_eq!(
         outputs[0]["direct_scanout"],
-        serde_json::json!({"requested": true, "active": false, "reason": "no-buffer"})
+        serde_json::json!({
+            "requested": true,
+            "allow_tearing": false,
+            "active": false,
+            "async_active": false,
+            "reason": "no-buffer"
+        })
+    );
+    assert_eq!(
+        outputs[1]["direct_scanout"],
+        serde_json::json!({
+            "requested": true,
+            "allow_tearing": true,
+            "active": true,
+            "async_active": true,
+            "reason": null
+        })
     );
     assert!(outputs[0].get("workspace").is_none());
     assert_eq!(

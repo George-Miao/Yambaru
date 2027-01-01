@@ -15,7 +15,7 @@ use crate::display::Change;
 use crate::modeset::Route;
 use crate::scanout::{DirectFailure, DirectSource, PresentError, Retired, Scanout, denied};
 use crate::timing::Preferences;
-use crate::{Encoding, Event, FrameRefresh, OutputId};
+use crate::{Encoding, Event, FlipMode, FrameRefresh, OutputId};
 
 /// One open file description, hence one kernel event queue, across all
 /// connectors. Drop scanouts before the watch and the seat's master fd.
@@ -377,7 +377,8 @@ impl Heads {
         source: impl DirectSource,
         size: [u32; 2],
         stride: u32,
-    ) -> io::Result<Result<(), DirectFailure>> {
+        mode: FlipMode,
+    ) -> io::Result<Result<FlipMode, DirectFailure>> {
         let head = self
             .active
             .iter_mut()
@@ -386,7 +387,8 @@ impl Heads {
         if head.lost || self.power != Power::On {
             return Ok(Err(DirectFailure::Unavailable));
         }
-        match head.present_direct(frame, &mut self.cookie, source, size, stride) {
+        let mode = mode.for_primary(self.nodes.async_flip, head.direct_mode(), head.vrr());
+        match head.present_direct(frame, &mut self.cookie, source, size, stride, mode) {
             Err(e) if self.card.lost(&e) => {
                 head.lost = true;
                 Ok(Err(DirectFailure::Unavailable))

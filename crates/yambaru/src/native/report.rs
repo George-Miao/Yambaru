@@ -18,7 +18,9 @@ fn direct_scanout(output: &NativeOutput<'_>) -> DirectScanout {
 
     DirectScanout {
         requested: output.direct_scanout,
+        allow_tearing: output.allow_tearing,
         active: output.direct_active,
+        async_active: output.async_active,
         reason: output.direct_reason.map(|reason| match reason {
             Reason::Disabled => DirectReason::Disabled,
             Reason::Software => DirectReason::Software,
@@ -374,7 +376,9 @@ mod tests {
                 ..Default::default()
             },
             direct_scanout: false,
+            allow_tearing: false,
             direct_active: false,
+            async_active: false,
             direct_reason: Some(yambaru_wayland::DirectReason::Disabled),
             presented_frame: None,
             mirrored_frame: None,
@@ -382,6 +386,33 @@ mod tests {
             last_frame_us: None,
             workspace: None,
         }
+    }
+
+    #[test]
+    fn direct_scanout_reports_async_flips_independently_of_permission() {
+        let mut head = output();
+        head.signal.settled = true;
+        head.vrr_mode = VrrMode::Off;
+        head.direct_scanout = true;
+        head.allow_tearing = true;
+        head.direct_reason = None;
+        head.direct_active = true;
+        head.presented_frame = Some(96);
+        let synced = direct_scanout(&head);
+        assert!(synced.allow_tearing && synced.active && !synced.async_active);
+
+        head.presented_frame = Some(97);
+        head.async_active = true;
+        assert!(direct_scanout(&head).async_active);
+
+        head.allow_tearing = false;
+        let revoked = direct_scanout(&head);
+        assert!(!revoked.allow_tearing && revoked.active && revoked.async_active);
+
+        head.presented_frame = Some(98);
+        head.async_active = false;
+        let replaced = direct_scanout(&head);
+        assert!(replaced.active && !replaced.async_active);
     }
 
     #[test]

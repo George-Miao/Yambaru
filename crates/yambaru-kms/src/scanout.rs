@@ -26,7 +26,7 @@ mod transaction;
 
 use direct::Direct;
 pub(super) use direct::Retired;
-pub use direct::{DirectFailure, DirectSource};
+pub use direct::{DirectFailure, DirectSource, FlipMode};
 
 // A renderer can report the same errno as a disappearing DRM device. Only
 // failures at the device boundary should invalidate the output generation.
@@ -257,13 +257,17 @@ impl Flips {
         let Pending { frame, direct, .. } = self.pending.take()?;
         // A discarded receipt still replaced the old primary in hardware.
         self.direct = direct;
-        if self.direct.is_none() {
-            self.front = 1 - self.front;
-        }
+        let mode = match self.direct_mode() {
+            Some(mode) => mode,
+            None => {
+                self.front = 1 - self.front;
+                FlipMode::Sync
+            }
+        };
         Some(Event::Flipped {
             id: self.id,
             frame,
-            stamp: self.counter.stamp(flip.frame, flip.duration),
+            stamp: self.counter.stamp(flip.frame, flip.duration, mode),
         })
     }
 }
@@ -398,7 +402,7 @@ impl Scanout {
     }
 
     pub fn standby(&self, request: &mut Request) -> io::Result<()> {
-        if self.flips.pending.is_some() || self.direct() || !self.signal().settled {
+        if self.flips.pending.is_some() || self.direct_mode().is_some() || !self.signal().settled {
             return Err(io::ErrorKind::WouldBlock.into());
         }
         self.modeset.standby(request);
@@ -576,7 +580,7 @@ impl Scanout {
 }
 
 pub(super) fn denied(error: &io::Error) -> bool {
-    error.raw_os_error() == Some(rustix::io::Errno::ACCESS.raw_os_error())
+    error.kind() == io::ErrorKind::PermissionDenied
 }
 
 fn submitted(

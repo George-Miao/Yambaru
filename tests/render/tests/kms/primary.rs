@@ -7,6 +7,7 @@ use std::path::Path;
 
 use wayland_protocols::wp::pointer_constraints::zv1::client::zwp_pointer_constraints_v1::Lifetime;
 use wayland_protocols::wp::presentation_time::client::wp_presentation_feedback::Kind;
+use wayland_protocols::wp::tearing_control::v1::client::wp_tearing_control_v1::PresentationHint;
 use yambaru_wayland::DirectReason;
 
 use super::host::Presented;
@@ -121,7 +122,7 @@ fn calibration(client: &mut Client, host: &Host, first: &Output, global: u32, si
 
     let plane = client.plane(29, size, gray);
     plane.commit(client, 29);
-    presented(client, host, first, global, 29, true);
+    assert!(!presented(client, host, first, global, 29, true).allow_tearing);
     checkpoint("gray-primary");
 
     // No new attach or export. Pause after each replacement submission,
@@ -175,6 +176,7 @@ pub(super) fn exercise(socket: &Path, host: &Host) {
     let (mut client, first, global, size) = fullscreen(socket, host);
     let away = f64::from(first.width) + 96.;
     checkpoint("white-composed");
+    host.allow_tearing(&first, true);
 
     // An explicit producer dependency must protect both the fallback copy
     // and the original scanout plane, even with an idle compositor.
@@ -192,17 +194,20 @@ pub(super) fn exercise(socket: &Path, host: &Host) {
     delayed.image.paint(WHITE);
     delayed.image.mark_corners();
     signal();
-    presented(&mut client, host, &first, global, 11, true);
+    assert!(presented(&mut client, host, &first, global, 11, true).allow_tearing);
     checkpoint("white-primary");
 
+    // Replace a confirmed, unhinted primary. VKMS must keep direct scanout
+    // without treating the new hint as evidence of an asynchronous flip.
+    let control = client.tearing_control();
     let black = client.plane(12, size, BLACK);
     host.hold_primary(&first);
+    control.set_presentation_hint(PresentationHint::Async);
     black.commit(&mut client, 12);
     let pending = host.observe_primary(&first, || pending_flip(&mut client));
-    assert_eq!(
-        presented(&mut client, host, &first, global, 12, true).target,
-        pending
-    );
+    let flip = presented(&mut client, host, &first, global, 12, true);
+    assert_eq!(flip.target, pending);
+    assert!(flip.allow_tearing);
     client.expect(Event::Release(11));
     client.expect(Event::Immediate(11));
     checkpoint("black-primary");
@@ -214,8 +219,9 @@ pub(super) fn exercise(socket: &Path, host: &Host) {
 
     let bright = client.plane(21, size, WHITE);
     bright.image.mark_corners();
+    control.set_presentation_hint(PresentationHint::Vsync);
     bright.commit(&mut client, 21);
-    presented(&mut client, host, &first, global, 21, true);
+    assert!(presented(&mut client, host, &first, global, 21, true).allow_tearing);
     let pixels = host.capture(&first);
     let pixel = &pixels.as_chunks::<4>().0[first.width as usize * 100 + 88];
     assert!(pixel[..3].iter().all(|value| (244..=245).contains(value)) && pixel[3] == 255);
@@ -227,12 +233,17 @@ pub(super) fn exercise(socket: &Path, host: &Host) {
     let shifted = client.linear(24, size, 4096);
     shifted.image.paint(WHITE);
     shifted.image.mark_corners();
+    control.set_presentation_hint(PresentationHint::Async);
     shifted.commit(&mut client, 24);
-    assert_eq!(
-        presented(&mut client, host, &first, global, 24, false).reason,
-        Some(DirectReason::Layout)
-    );
+    let composed = presented(&mut client, host, &first, global, 24, false);
+    assert!(composed.allow_tearing);
+    assert_eq!(composed.reason, Some(DirectReason::Layout));
     checkpoint("offset-composed");
+    control.destroy();
+    host.allow_tearing(&first, false);
+    println!(
+        "VKMS primary: async hint preserved synchronized direct scanout and composition fallback"
+    );
     calibration(&mut client, host, &first, global, size);
 
     let fallback = |client: &mut Client, id, dimensions, reason| {

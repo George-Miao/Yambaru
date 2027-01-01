@@ -1,4 +1,5 @@
 mod metadata;
+mod tearing;
 
 use std::{
     ffi::c_void,
@@ -43,6 +44,7 @@ use wayland_protocols::{
             },
         },
         presentation_time::client::{wp_presentation, wp_presentation_feedback},
+        tearing_control::v1::client::wp_tearing_control_manager_v1::WpTearingControlManagerV1 as Tearing,
     },
     xdg::shell::client::{xdg_surface, xdg_wm_base},
 };
@@ -62,6 +64,7 @@ struct Client {
     shm: Option<wl_shm::WlShm>,
     dma: Option<dma::ZwpLinuxDmabufV1>,
     presentation: Option<wp_presentation::WpPresentation>,
+    tearing: Option<Tearing>,
     discarded: Vec<u32>,
     explicit: Option<Manager>,
     sync_global: Option<u32>,
@@ -105,6 +108,9 @@ impl Dispatch<wl_registry::WlRegistry, ()> for Client {
                     state.explicit = Some(registry.bind(name, 1, qh, ()))
                 }
                 "wp_presentation" => state.presentation = Some(registry.bind(name, 1, qh, ())),
+                "wp_tearing_control_manager_v1" => {
+                    state.tearing = Some(registry.bind(name, 1, qh, ()))
+                }
                 _ => state.colors.bind(registry, name, &interface, qh),
             }
         }
@@ -250,26 +256,33 @@ impl Peer {
         peer
     }
 
-    fn protocol_error(&mut self) -> Option<wayland_client::backend::protocol::ProtocolError> {
+    fn submit(&mut self) {
         self.conn.display().sync(&self.events.handle(), ());
         self.conn.flush().unwrap();
         self.session
             .server
             .dispatch(&mut self.session.state)
             .unwrap();
+    }
+
+    fn protocol_error(&mut self) -> Option<wayland_client::backend::protocol::ProtocolError> {
+        self.submit();
         self.session.server.display.flush_clients().unwrap();
         let _ = self.events.prepare_read().unwrap().read();
         self.conn.protocol_error()
     }
 
-    fn stacking(&self, root: &wl_surface::WlSurface) -> Vec<u32> {
-        let root: WlSurface = self
-            .peer
+    fn server_surface(&self, surface: &wl_surface::WlSurface) -> WlSurface {
+        self.peer
             .object_from_protocol_id(
                 &self.session.server.display.handle(),
-                root.id().protocol_id(),
+                surface.id().protocol_id(),
             )
-            .unwrap();
+            .unwrap()
+    }
+
+    fn stacking(&self, root: &wl_surface::WlSurface) -> Vec<u32> {
+        let root = self.server_surface(root);
         let mut order = Vec::new();
         with_tree(
             &root,
@@ -303,14 +316,7 @@ impl Peer {
     }
 
     fn current(&self, surface: &wl_surface::WlSurface) -> Option<Sample> {
-        let object: WlSurface = self
-            .peer
-            .object_from_protocol_id(
-                &self.session.server.display.handle(),
-                surface.id().protocol_id(),
-            )
-            .unwrap();
-        with_states(&object, sample)
+        with_states(&self.server_surface(surface), sample)
     }
 
     async fn wait_for_upload(
@@ -338,12 +344,7 @@ impl Peer {
     }
 
     fn dispatch(&mut self, planes: Option<&mut Vec<Plane>>) {
-        self.conn.display().sync(&self.events.handle(), ());
-        self.conn.flush().unwrap();
-        self.session
-            .server
-            .dispatch(&mut self.session.state)
-            .unwrap();
+        self.submit();
         self.session.state.buffers.dispatch(planes).unwrap();
         self.session.server.display.flush_clients().unwrap();
         self.events.prepare_read().unwrap().read().unwrap();

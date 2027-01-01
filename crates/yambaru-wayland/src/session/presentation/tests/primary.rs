@@ -3,6 +3,7 @@ use std::task::{Context, Waker};
 use std::time::Instant;
 
 use wayland_protocols::wp::presentation_time::client::wp_presentation_feedback::Kind;
+use yambaru_kms::FlipMode;
 
 use super::{
     Event, LEFT, PERIOD, Peer, Queue, Renderer, Runtime, Target, drive, materialize, stamp, target,
@@ -18,10 +19,11 @@ fn only_the_matching_direct_flip_presents_and_unblocks_the_next_plan() {
     let mut feedback = vec![peer.request(1)];
     let other = feedback[0].clone();
     queue.schedule(id, now).unwrap();
-    assert!(
+    assert_eq!(
         queue
-            .try_direct(id, now, &mut feedback, || Ok(true))
-            .unwrap()
+            .try_direct(id, now, &mut feedback, || Ok(Some(FlipMode::Sync)))
+            .unwrap(),
+        Some(FlipMode::Sync)
     );
     assert!(feedback.is_empty());
     assert_eq!(queue.submitted(), Some(id));
@@ -76,6 +78,34 @@ fn only_the_matching_direct_flip_presents_and_unblocks_the_next_plan() {
 }
 
 #[test]
+fn async_still_waits_for_its_flip_and_does_not_promise_retrace() {
+    let mut peer = Peer::new();
+    let head = peer.session.outputs[0].head.clone();
+    let mut queue = Queue::new(LEFT, PERIOD);
+    let now = Instant::now();
+    let first = target(LEFT, 1);
+    let second = target(LEFT, 2);
+    let mut feedback = vec![peer.request(1)];
+    queue.schedule(first, now).unwrap();
+    queue
+        .try_direct(first, now, &mut feedback, || Ok(Some(FlipMode::Async)))
+        .unwrap();
+    queue.schedule(second, now).unwrap();
+    assert!(queue.due(now).is_none());
+    assert!(peer.events().is_empty());
+    let mut flip = stamp();
+    flip.flags = super::Kind::HwCompletion;
+    flip.sequence = 0;
+    assert!(queue.flipped(first, &head, flip));
+    assert_eq!(queue.due(now), Some((second, now)));
+    assert_eq!(
+        peer.events(),
+        [Event::Presented(1, 1 << 33, 123, 16_000_000, 0)]
+    );
+    assert_eq!(peer.flags(), Kind::HwCompletion | Kind::ZeroCopy);
+}
+
+#[test]
 fn stale_and_rejected_submissions_leave_the_plan_and_requests_with_the_caller() {
     let mut peer = Peer::new();
     let mut queue = Queue::new(LEFT, PERIOD);
@@ -97,10 +127,11 @@ fn stale_and_rejected_submissions_leave_the_plan_and_requests_with_the_caller() 
         })
         .unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
-    assert!(
-        !queue
-            .try_direct(id, now, &mut feedback, || Ok(false))
-            .unwrap()
+    assert_eq!(
+        queue
+            .try_direct(id, now, &mut feedback, || Ok(None))
+            .unwrap(),
+        None
     );
     assert_eq!(queue.due(now), Some((id, now)));
     assert_eq!(queue.submitted(), None);
@@ -120,10 +151,11 @@ fn failure_and_disconnect_discard_direct_feedback_without_fence_retirement() {
     let last = target(LEFT, 3);
     let mut feedback = vec![peer.request(1)];
     queue.schedule(first, now).unwrap();
-    assert!(
+    assert_eq!(
         queue
-            .try_direct(first, now, &mut feedback, || Ok(true))
-            .unwrap()
+            .try_direct(first, now, &mut feedback, || Ok(Some(FlipMode::Async)))
+            .unwrap(),
+        Some(FlipMode::Async)
     );
     queue.schedule(second, now).unwrap();
     assert!(!queue.failed(last));
@@ -134,10 +166,11 @@ fn failure_and_disconnect_discard_direct_feedback_without_fence_retirement() {
     assert_eq!(queue.due(now), Some((second, now)));
 
     feedback.push(peer.request(2));
-    assert!(
+    assert_eq!(
         queue
-            .try_direct(second, now, &mut feedback, || Ok(true))
-            .unwrap()
+            .try_direct(second, now, &mut feedback, || Ok(Some(FlipMode::Sync)))
+            .unwrap(),
+        Some(FlipMode::Sync)
     );
     queue.schedule(last, now).unwrap();
     queue.disconnect();
@@ -166,10 +199,11 @@ fn refusal_composes_the_same_plan_without_zero_copy_feedback() {
         let id = target(LEFT, 1);
         let mut feedback = vec![peer.request(1)];
         queue.schedule(id, now).unwrap();
-        assert!(
-            !queue
-                .try_direct(id, now, &mut feedback, || Ok(false))
-                .unwrap()
+        assert_eq!(
+            queue
+                .try_direct(id, now, &mut feedback, || Ok(None))
+                .unwrap(),
+            None
         );
         materialize(&mut queue, &mut renderer, &[], feedback);
         drive(&mut queue, &mut renderer, || Ok(true)).await.unwrap();

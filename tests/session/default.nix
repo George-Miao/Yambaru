@@ -1351,6 +1351,30 @@ in
     assert rejected { outputs.DP-1.white_nits = 0; };
     assert rejected { outputs.DP-1.white_nits = 9091; };
     assert rejected { outputs.DP-1.direct_scanout = "true"; };
+    assert rejected { outputs.DP-1.allow_tearing = "true"; };
+    assert rejected { outputs.DP-1.allow_tearing = true; };
+    assert rejected {
+      include = [ "base.toml" ];
+      outputs.DP-1 = {
+        allow_tearing = true;
+        direct_scanout = false;
+      };
+    };
+    assert lib.all
+      (
+        vrr:
+        rejected {
+          outputs.DP-1 = {
+            inherit vrr;
+            allow_tearing = true;
+            direct_scanout = true;
+          };
+        }
+      )
+      [
+        "always"
+        "fullscreen"
+      ];
     assert rejected { outputs.DP-1.vrr = true; };
     assert rejected { outputs.DP-1.vrr = "auto"; };
     assert rejected { outputs.DP-1.mirror_of = 1; };
@@ -2200,6 +2224,17 @@ in
       assert missing.returncode == 1, missing.returncode
       config.with_name("base.toml").symlink_to("${base}")
       run([*check, config], env={}, timeout=10, check=True)
+      fixed = config.with_name("fixed.toml")
+      fixed.symlink_to("${file { outputs.DP-1.direct_scanout = true; }}")
+      tearing = config.with_name("tearing.toml")
+      tearing.symlink_to("${
+        file {
+          include = [ "fixed.toml" ];
+          outputs.DP-1.allow_tearing = true;
+        }
+      }")
+      assert tomllib.loads(tearing.read_text())["outputs"]["DP-1"] == {"allow_tearing": True}
+      run([*check, tearing], env={}, timeout=10, check=True)
       mirrors = config.with_name("mirrors.toml")
       mirrors.symlink_to("${mirrorProfile}")
       assert tomllib.loads(mirrors.read_text())["outputs"]["Projector"] == {

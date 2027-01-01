@@ -24,6 +24,10 @@ use wayland_protocols::{
         linux_dmabuf::zv1::client::zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1,
         linux_explicit_synchronization::zv1::client::zwp_linux_explicit_synchronization_v1::ZwpLinuxExplicitSynchronizationV1,
         presentation_time::client::{wp_presentation, wp_presentation_feedback},
+        tearing_control::v1::client::{
+            wp_tearing_control_manager_v1::WpTearingControlManagerV1,
+            wp_tearing_control_v1::WpTearingControlV1,
+        },
     },
     xdg::shell::client::{xdg_surface, xdg_toplevel},
 };
@@ -68,6 +72,7 @@ struct State {
     shm: Option<wl_shm::WlShm>,
     colors: color::Capabilities,
     presentation: Option<wp_presentation::WpPresentation>,
+    tearing: Option<WpTearingControlManagerV1>,
     clock: Option<u32>,
     dma: Option<ZwpLinuxDmabufV1>,
     explicit: Option<ZwpLinuxExplicitSynchronizationV1>,
@@ -280,6 +285,14 @@ impl Client {
 
     pub fn surface_id(&self) -> u32 {
         self.window.surface().id().protocol_id()
+    }
+
+    pub fn tearing_control(&self) -> WpTearingControlV1 {
+        self.state
+            .tearing
+            .as_ref()
+            .expect("missing wp_tearing_control_manager_v1")
+            .get_tearing_control(self.window.surface(), &self.queue.handle(), ())
     }
 
     pub fn set_app_id(&self, id: &str) {
@@ -535,6 +548,9 @@ impl Dispatch<wl_registry::WlRegistry, ()> for State {
                 "wp_presentation" => {
                     state.presentation = Some(registry.bind(name, version.min(2), qh, ()))
                 }
+                "wp_tearing_control_manager_v1" => {
+                    state.tearing = Some(registry.bind(name, 1, qh, ()))
+                }
                 "zwp_linux_dmabuf_v1" if version >= 3 => {
                     state.dma = Some(registry.bind(name, 3, qh, ()))
                 }
@@ -655,6 +671,8 @@ impl Dispatch<xdg_surface::XdgSurface, ()> for State {
     }
 }
 
+delegate_noop!(State: WpTearingControlManagerV1);
+delegate_noop!(State: WpTearingControlV1);
 delegate_noop!(State: ignore xdg_toplevel::XdgToplevel);
 delegate_noop!(State: wl_compositor::WlCompositor);
 delegate_noop!(State: wl_subcompositor::WlSubcompositor);

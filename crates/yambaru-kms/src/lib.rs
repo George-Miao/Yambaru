@@ -18,7 +18,7 @@ mod timing;
 mod vrr;
 
 pub use display::{Display, Event, Output, OutputId};
-pub use scanout::{DirectFailure, DirectSource};
+pub use scanout::{DirectFailure, DirectSource, FlipMode};
 pub use seat::Devices;
 pub use signal::{Encoding, SignalFailure, SignalPolicy, SignalState};
 pub use stamp::FlipStamp;

@@ -67,6 +67,7 @@ mod selection;
 mod server;
 mod shell;
 mod subsurface;
+mod tearing;
 mod transfer;
 mod virtual_display;
 mod workspaces;
@@ -654,6 +655,7 @@ impl State {
             .map_err(io::Error::other)?;
         let pointer = seat.add_pointer();
         pointer.set_location((32.0, 32.0).into());
+        tearing::install(&display);
         RelativePointerManagerState::new::<Self>(&display);
         let constraints = input::Constraints::new(&display);
         let tablets = input::Tablets::new(&display);

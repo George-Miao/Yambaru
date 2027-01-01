@@ -4,7 +4,7 @@
 use std::io;
 use std::os::fd::{AsFd, BorrowedFd};
 
-use yambaru_kms::{DirectFailure, DirectSource};
+use yambaru_kms::{DirectFailure, DirectSource, FlipMode};
 use yambaru_render::Target;
 
 use super::{Activation, Native, NativeStatus, Screen};
@@ -117,15 +117,15 @@ impl Native {
     pub(in crate::session) fn try_primary(
         &mut self,
         target: Target,
-        candidate: impl FnOnce() -> Result<Plane, DirectReason>,
-    ) -> io::Result<bool> {
+        candidate: impl FnOnce() -> Result<(Plane, bool), DirectReason>,
+    ) -> io::Result<Option<FlipMode>> {
         let screen = self
             .screens
             .iter_mut()
             .find(|s| s.mode.id.get() == target.output)
             .ok_or(io::ErrorKind::NotFound)?;
         if !screen.direct_scanout {
-            return Ok(false);
+            return Ok(None);
         }
         let id = screen.mode.id;
         let result = if !screen.ready() {
@@ -135,10 +135,15 @@ impl Native {
         } else {
             match candidate() {
                 Ok(_) if self.display.vrr(id)?.pending => Err(DirectReason::Unsettled),
-                Ok(plane) => {
+                Ok((plane, hint)) => {
                     let layout = plane.layout;
+                    let mode = if screen.allow_tearing && hint {
+                        FlipMode::Async
+                    } else {
+                        FlipMode::Sync
+                    };
                     self.display
-                        .present_direct(id, target.frame, plane, layout.size, layout.stride)?
+                        .present_direct(id, target.frame, plane, layout.size, layout.stride, mode)?
                         .map_err(DirectReason::from)
                 }
                 Err(reason) => Err(reason),
@@ -149,6 +154,6 @@ impl Native {
             // Neither composited slot describes this image any more.
             screen.damage = None;
         }
-        Ok(result.is_ok())
+        Ok(result.ok())
     }
 }

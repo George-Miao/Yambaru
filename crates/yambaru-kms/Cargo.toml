@@ -10,5 +10,5 @@ drm.workspace = true
 drm-ffi.workspace = true
 libseat = { version = "=0.2.4", default-features = false }
 memmap2.workspace = true
-rustix = { workspace = true, features = ["fs"] }
+rustix = { workspace = true, features = ["fs", "time"] }
 udev.workspace = true

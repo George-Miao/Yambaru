@@ -107,6 +107,10 @@ let
       Allow direct scanout of eligible fullscreen windows on this output.
       Defaults to false. Reload to apply. Software rendering keeps composing.
     '';
+    allow_tearing = optional types.bool ''
+      Allow asynchronous flips for eligible fullscreen clients requesting them.
+      Requires direct_scanout and VRR off. Defaults to false. Reload to apply.
+    '';
     white_nits = optional (between 1 9090) "SDR reference white in nits. Reload to apply.";
     temperature_kelvin = optional (between 2000 10000) ''
       Display temperature in kelvins. Defaults to 6500. Reload to apply;
@@ -669,11 +673,18 @@ let
       variants = keys.variants or [ ];
       inheritedLayouts = settings ? include && !(keys ? layouts);
       outputs = settings.outputs or { };
-      checkMirror =
+      checkOutput =
         name:
         let
           head = outputs.${name};
         in
+        # The combined TOML can inherit direct_scanout from an include.
+        assert lib.assertMsg (
+          !(head.allow_tearing or false)
+          || (
+            (head.direct_scanout or (settings ? include)) && (head.vrr or "off") == "off" && !(head ? mirror_of)
+          )
+        ) "Yambaru allow_tearing requires direct_scanout and VRR off.";
         if !(head ? mirror_of || head ? mirror_private_apps) then
           true
         else
@@ -696,7 +707,7 @@ let
       appearance = settings.scene.window.rules or [ ];
     in
     # Validate the combined settings, not individual module contributions.
-    assert lib.all checkMirror (builtins.attrNames outputs);
+    assert lib.all checkOutput (builtins.attrNames outputs);
     assert lib.assertMsg (lib.all (mapping: (mapping ? output) != (mapping ? target)) (
       builtins.attrValues (settings.tablets or { })
     )) "Each Yambaru tablet requires exactly one output or target.";

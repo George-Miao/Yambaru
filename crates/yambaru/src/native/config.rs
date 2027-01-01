@@ -497,6 +497,8 @@ struct Output {
 
     #[serde(default)]
     direct_scanout: bool,
+    #[serde(default)]
+    allow_tearing: bool,
 
     white_nits: Option<u16>,
     temperature_kelvin: Option<u16>,
@@ -556,8 +558,10 @@ impl Output {
             VrrPolicy::Fullscreen if desktop => VrrMode::Fullscreen,
             VrrPolicy::Fullscreen => return Err(invalid("fullscreen VRR requires --desktop")),
         };
-        if self.direct_scanout && !desktop {
-            return Err(invalid("direct_scanout requires --desktop"));
+        if !desktop && (self.direct_scanout || self.allow_tearing) {
+            return Err(invalid(
+                "direct_scanout or allow_tearing requires --desktop",
+            ));
         }
         let rotation = match self.rotation {
             None => default.rotation,
@@ -604,6 +608,7 @@ impl Output {
             mode,
             vrr,
             direct_scanout: self.direct_scanout,
+            allow_tearing: self.allow_tearing,
             timing,
             rotation,
             white_nits,
@@ -1277,15 +1282,15 @@ fn resolve(
         return Err(invalid("scene.window.hook is not supported with --desktop"));
     }
     for (connector, output) in file.outputs {
-        *stage = "check output names, mode, vrr, direct_scanout, scale, white_nits, \
-                  temperature_kelvin, mirror_of and mirror_private_apps";
+        *stage = "check output names, mode, vrr, direct_scanout, allow_tearing, scale, \
+                  white_nits, temperature_kelvin, mirror_of and mirror_private_apps";
         exact_connector(&connector)?;
         let settings = output.resolve(desktop, profiles, stage)?;
         graphics.outputs.insert(connector, settings);
     }
     if desktop {
-        *stage = "check private app IDs, mirror_of and mirror_private_apps";
-        graphics.normalize_desktop_privacy().map_err(invalid)?;
+        *stage = "check private app IDs, allow_tearing, mirror_of and mirror_private_apps";
+        graphics.prepare_desktop_outputs().map_err(invalid)?;
     }
     // Omitting [keyboard] restores defaults; omitting [scene.window]
     // clears the window profile.
@@ -1684,6 +1689,13 @@ mod tests {
         )
         .unwrap();
         assert!(!native.graphics.outputs["DP-1"].direct_scanout);
+        assert!(
+            parse(
+                b"version=1\noutputs.DP-1.allow_tearing=true",
+                Policy::Native
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -1702,9 +1714,16 @@ mod tests {
             let signal = PollFd::new(source.signal).unwrap();
             let original = &active.graphics.outputs;
             assert!(original["DP-1"].direct_scanout);
+            assert!(!original["DP-1"].allow_tearing);
             assert!(!original["DP-2"].direct_scanout);
             let replacement = "version=1\noutputs.DP-1={}\ntouchpad.tap=true\n[outputs.DP-2]";
-            for invalid in ["direct_scanout='true'", "direct_scanout=true\nwhite_nits=0"] {
+            for invalid in [
+                "direct_scanout='true'",
+                "direct_scanout=true\nwhite_nits=0",
+                "allow_tearing=true",
+                "direct_scanout=true\nallow_tearing=true\nvrr='fullscreen'",
+                "direct_scanout=true\nallow_tearing=true\nvrr='always'",
+            ] {
                 std::fs::write(&path, format!("{replacement}\n{invalid}")).unwrap();
                 hangup(&signal, &path, Policy::DesktopReload, &mut active).await;
                 assert!(active.graphics.outputs["DP-1"].direct_scanout);
@@ -1712,11 +1731,21 @@ mod tests {
                 assert!(!active.pads.default.tap);
             }
 
-            std::fs::write(&path, format!("{replacement}\ndirect_scanout=true")).unwrap();
+            std::fs::write(
+                &path,
+                format!("{replacement}\ndirect_scanout=true\nallow_tearing=true"),
+            )
+            .unwrap();
             hangup(&signal, &path, Policy::DesktopReload, &mut active).await;
             assert!(!active.graphics.outputs["DP-1"].direct_scanout);
             assert!(active.graphics.outputs["DP-2"].direct_scanout);
+            assert!(active.graphics.outputs["DP-2"].allow_tearing);
+            assert!(!active.graphics.outputs["DP-1"].allow_tearing);
             assert!(active.pads.default.tap);
+            std::fs::write(&path, format!("{replacement}\ndirect_scanout=true")).unwrap();
+            hangup(&signal, &path, Policy::DesktopReload, &mut active).await;
+            assert!(active.graphics.outputs["DP-2"].direct_scanout);
+            assert!(!active.graphics.outputs["DP-2"].allow_tearing);
         });
         mask.thread_set_mask().unwrap();
     }

@@ -8,8 +8,9 @@ use drm::control::{
 };
 
 use crate::atomic::{self, Request};
-use crate::card::{Card, Link};
-use crate::{DirectFailure, SignalFailure, signal};
+use crate::card::{Card, Link, gone};
+use crate::scanout::denied;
+use crate::{DirectFailure, FlipMode, SignalFailure, signal};
 
 struct Properties<H> {
     object: H,
@@ -587,15 +588,31 @@ impl Modeset {
         &mut self,
         fb: framebuffer::Handle,
         cookie: u64,
+        mode: FlipMode,
         mut submit: impl FnMut(&atomic::Arrays<'_>, Flags, u64) -> io::Result<()>,
-    ) -> Result<(), (DirectFailure, io::Error)> {
-        let mut stage = DirectFailure::Test;
-        self.flip(fb, cookie, None, |arrays, flags, key| {
-            submit(arrays, Flags::TEST_ONLY, key)?;
-            stage = DirectFailure::Commit;
-            submit(arrays, flags, key)
-        })
-        .map_err(|(_, error)| (stage, error))
+    ) -> Result<FlipMode, (DirectFailure, io::Error)> {
+        let mut attempt = |mode| {
+            let extra = match mode {
+                FlipMode::Sync => Flags::empty(),
+                FlipMode::Async => Flags::PAGE_FLIP_ASYNC,
+            };
+            let mut stage = DirectFailure::Test;
+            self.flip(fb, cookie, None, |arrays, flags, key| {
+                submit(arrays, Flags::TEST_ONLY | extra, key)?;
+                stage = DirectFailure::Commit;
+                submit(arrays, flags | extra, key)
+            })
+            .map(|()| mode)
+            .map_err(|(_, error)| (stage, error))
+        };
+        // A driver may reject async even after TEST_ONLY. No event was
+        // queued on failure: reuse the FB and cookie for one ordinary pair.
+        match attempt(mode) {
+            Err((_, ref e)) if mode == FlipMode::Async && !denied(e) && !gone(e) => {
+                attempt(FlipMode::Sync)
+            }
+            result => result,
+        }
     }
 
     /// Retain MODE_ID, the connector route and the covered front buffer.

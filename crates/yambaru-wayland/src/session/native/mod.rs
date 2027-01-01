@@ -17,7 +17,7 @@ use smithay::{
     wayland::pointer_gestures::PointerGesturesState,
 };
 use yambaru_color::{Target as Destination, Temperature};
-use yambaru_kms::{Display, Encoding, Event, FrameRefresh, OutputId, SignalFailure, SignalState, TimingFallback, VrrState};
+use yambaru_kms::{Display, Encoding, Event, FlipMode, FrameRefresh, OutputId, SignalFailure, SignalState, TimingFallback, VrrState};
 use yambaru_render::{DrmNode, Frame, Renderer};
 
 #[cfg(all(test, feature = "test-input"))]
@@ -77,7 +77,9 @@ pub struct NativeOutput<'a> {
     pub vrr: VrrState,
     /// Policy, verified primary and most recent obstacle are independent.
     pub direct_scanout: bool,
+    pub allow_tearing: bool,
     pub direct_active: bool,
+    pub async_active: bool,
     pub direct_reason: Option<DirectReason>,
 
     /// Last confirmed flip in this generation, never a submitted frame.
@@ -127,6 +129,14 @@ impl NativeStatus<'_> {
                 None
             };
             let config = self.state.graphics.outputs.get(&screen.mode.connector);
+            // The last confirmed plane outlives the policy that admitted it.
+            let primary = if measure && screen.receipt.frame().is_some() {
+                self.display
+                    .direct_mode(screen.mode.id)
+                    .expect("live display generation")
+            } else {
+                None
+            };
             NativeOutput {
                 generation: screen.mode.id.get(),
                 driver: &screen.mode.driver,
@@ -149,13 +159,9 @@ impl NativeStatus<'_> {
                 temperature_kelvin: screen.temperature.kelvin(),
                 icc_configured: config.is_some_and(|o| o.calibration.is_some()),
                 direct_scanout: screen.direct_scanout,
-                // Policy gates new submissions, not the last confirmed plane.
-                direct_active: measure
-                    && screen.receipt.frame().is_some()
-                    && self
-                        .display
-                        .direct(screen.mode.id)
-                        .expect("live display generation"),
+                allow_tearing: screen.allow_tearing,
+                direct_active: primary.is_some(),
+                async_active: primary == Some(FlipMode::Async),
                 direct_reason: screen.direct_reason(self),
                 vrr_mode: screen.vrr_mode,
                 vrr_eligible: screen.vrr_eligible(self.state),
@@ -264,6 +270,7 @@ struct Screen {
     temperature: Temperature,
     vrr_mode: VrrMode,
     direct_scanout: bool,
+    allow_tearing: bool,
     direct_reason: Option<DirectReason>,
     // None forces reconciliation after a flip even if policy did not change.
     vrr_request: Option<bool>,
@@ -523,8 +530,11 @@ impl Native {
                 }
             }
             screen.vrr_mode = output.vrr;
-            if screen.direct_scanout != output.direct_scanout {
+            if screen.direct_scanout != output.direct_scanout
+                || screen.allow_tearing != output.allow_tearing
+            {
                 screen.direct_scanout = output.direct_scanout;
+                screen.allow_tearing = output.allow_tearing;
                 screen.direct_reason = Some(DirectReason::NoBuffer);
                 if screen.mirror.is_none()
                     && let Some(gpu) = gpu.as_deref_mut()
@@ -703,7 +713,7 @@ impl Native {
                     if confirmed {
                         screen.receipt = Receipt::Presented(frame);
                         if !state.locked() {
-                            rate::record(&screen.head, stamp.time);
+                            rate::record(&screen.head, (!stamp.estimated).then_some(stamp.time));
                         }
                     } else {
                         reset_fps(&screen.head);
@@ -1099,6 +1109,7 @@ impl Native {
             temperature: config.temperature,
             vrr_mode: config.vrr,
             direct_scanout: config.direct_scanout,
+            allow_tearing: config.allow_tearing,
             direct_reason: Some(DirectReason::NoBuffer),
             vrr_request: Some(false),
             filter: if gpu.is_none() {

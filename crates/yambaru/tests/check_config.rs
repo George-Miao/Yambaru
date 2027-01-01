@@ -223,6 +223,7 @@ include=['layers/login.toml']
 outputs.Panel.mode='hdr'
 outputs.DP-1.mode='auto'
 outputs.DP-1.direct_scanout=true
+outputs.DP-1.allow_tearing=true
 ",
     )
     .unwrap();
@@ -277,6 +278,10 @@ fn rejects_bad_files_and_unsafe_desktop_settings_without_dumping_commands() {
         "outputs.Panel.vrr=true",
         "outputs.Panel.direct_scanout='private-argument'",
         "outputs.Panel.direct_scanout=1",
+        "outputs.Panel.allow_tearing=true",
+        "outputs.Panel.allow_tearing=1\noutputs.Panel.direct_scanout=true",
+        "outputs.Panel={direct_scanout=true,allow_tearing=true,vrr='always'}",
+        "outputs.Panel={direct_scanout=true,allow_tearing=true,vrr='fullscreen'}",
         "outputs.Panel.temperature_kelvin=1999",
         "outputs.Panel.temperature_kelvin=10001",
         "outputs.Panel.temperature_kelvin=3200.5",

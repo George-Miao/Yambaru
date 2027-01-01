@@ -298,7 +298,7 @@ def rollback(mouse):
 
 
 def rule_profile(rate, effect, connector, *, scale=1, refresh=60000, rotation=0,
-                 mode="sdr", white_nits=203, kelvin=6500, vrr="off", direct=False):
+                 mode="sdr", white_nits=203, kelvin=6500, vrr="off", direct=False, tearing=False):
     foot = ["foot", "--app-id=placed"]
     return f'''version = 1
 [outputs."{connector}"]
@@ -310,6 +310,7 @@ rotation = {rotation}
 temperature_kelvin = {kelvin}
 vrr = "{vrr}"
 direct_scanout = {str(direct).lower()}
+allow_tearing = {str(tearing).lower()}
 [keyboard]
 repeat_rate_hz = {rate}
 {startup(foot)}
@@ -440,7 +441,18 @@ def placement(keyboard):
     request_reload("unavailable")
     connector, _ = initial["head"]
     assert single_head(snapshot())["vrr"]["inactive_reason"] == "disabled"
-    assert single_head(snapshot())["direct_scanout"] == dict(requested=False, active=False, reason="disabled")
+    assert single_head(snapshot())["direct_scanout"] == dict(
+        requested=False, active=False, allow_tearing=False, async_active=False, reason="disabled")
+
+    # Software scanout never advertises an asynchronous flip. Rejecting
+    # a conflicting refresh policy must preserve the last valid permission.
+    permitted = rule_profile(32, 'workspace = "new"', connector, direct=True, tearing=True)
+    reload_rules(permitted, "accepted")
+    fallback = dict(requested=True, active=False, allow_tearing=True, async_active=False, reason="software")
+    assert single_head(snapshot())["direct_scanout"] == fallback
+    reload_rules(rule_profile(32, 'workspace = "new"', connector, direct=True, tearing=True, vrr="always"),
+                 "rejected:")
+    assert single_head(snapshot())["direct_scanout"] == fallback
 
     def running(mode, white_nits):
         return (rule_profile(32, 'workspace = "new"', connector, mode=mode, white_nits=white_nits,
@@ -452,7 +464,8 @@ def placement(keyboard):
     assert fixed["requested"] == "always" and fixed["inactive_reason"] == "unsupported"
     assert not (fixed["capable"] or fixed["active"] or fixed["pending"])
     software = single_head(snapshot())["direct_scanout"]
-    assert software == dict(requested=True, active=False, reason="software")
+    assert software == dict(requested=True, active=False, allow_tearing=False, async_active=False,
+                            reason="software")
     assert shown(first, 32, after_reload=True) == initial
     chord(keyboard, e.KEY_ENTER)
     second = shown(later, 32, initial)
