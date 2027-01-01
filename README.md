@@ -2629,6 +2629,85 @@ also works with Python 3.11+, `loginctl`, `yambaru`,
 - `--scale` defaults to 1 and accepts steps of 1/120 up to 3. Add
   `--show-fps` for the counter. `--vkms` is for the disposable guest only.
 
+### Compare desktop motion
+
+Use two isolated terminals and a local Firefox page. The procedure moves
+columns in both directions, checks the new neighbors, focuses each side,
+enters and leaves fullscreen, moves the browser to the next workspace, then
+switches back and forth. Each action must change the output, reach the expected
+focus and workspace, and settle. Fullscreen also requires an independent
+browser state and viewport change. These are native scrolling layouts,
+not identical pixel workloads. [Why these measurements](docs/references/Compositor-Motion.md).
+
+From this checkout on x86_64 Linux with KVM, run the pinned guests serially:
+
+```sh
+out=$(nix build --impure --no-link --print-out-paths -f tests/profile --arg rounds 3)
+column -ts $'\t' "$out/comparison.tsv"
+```
+
+This uses foot by default. For Tern, pass `--argstr tern /nix/store/...-tern-...`
+with a package containing `libexec/tern/tern`. The fixture runs that binary
+without an interactive installer. Guest boots have no external network.
+Each run writes versions and raw per-action JSON. `--impure` lets
+Nix include the local checkout, optional Tern store path and a fresh run ID.
+
+`virtio-primary` samples changes of the primary framebuffer ID on a virtual
+display. Yambaru uses Pixman there; niri and Hyprland use VirGL. The separate
+`vkms-crc` control runs Yambaru on Lavapipe and counts changes in scanout
+pixels. Do not compare those rates directly. The CPU column measures the
+compositor process including its worker threads, not apps or QEMU. Neither
+observation establishes hardware performance.
+
+#### Foreground measurement on Linux
+
+**This requires a VT switch.** First verify the [timed trial](#manual-desktop-trial-linux)
+returns to a working desktop. Save your work and have a second login for
+recovery. Use one physical display and a separate, unused text login on
+`seat0`. Do not reuse an armed smoke login. Use the original desktop's exact
+mode and scale. The foreground package runs all three sessions sequentially
+as your user with separate homes, without sending keys to the system. It
+never loads your regular browser or terminal profile. As with the trial,
+this is not a security sandbox or a locked login.
+
+```sh
+out=$(nix build --impure --no-link --print-out-paths -f tests/profile \
+  --arg foreground true --arg rounds 3)
+```
+
+Use the [manual trial launcher selection](#manual-desktop-trial-linux) to set
+`launcher` to the system copy of `systemd-run`. Check `tty8` is free or
+replace it with your chosen spare. Set the mode for your panel:
+
+```sh
+[ -x "$launcher" ] && [ -n "$out" ] && uid=$(id -u) && [ "$uid" -ne 0 ] &&
+  sudo -- "$launcher" --unit=yambaru-native-profile --collect \
+    --service-type=exec --uid="$uid" -p PAMName=login \
+    --setenv=XDG_SESSION_TYPE=tty -p NoNewPrivileges=yes -p PrivateNetwork=yes \
+    -p TTYPath=/dev/tty8 -p TTYReset=yes -p StandardInput=tty \
+    -p StandardOutput=journal -p StandardError=journal -p TimeoutStartSec=10s \
+    "$out/bin/yambaru-native-profile" --width 2880 --height 1920 --refresh-mhz 120000 --scale 1.7
+```
+
+After `Waiting on tty8`, press **Ctrl+Alt+F8** to begin. Starting the service
+alone never activates a VT. Once active, each compositor has an 85-second
+limit. Switching away ends the run. Otherwise the
+supervisor requests a return to the original login after completion or
+failure. Use `journalctl -b -u yambaru-native-profile` for the result directory
+in your runtime folder. If the session messages are not in the unit journal,
+look for `yambaru-profile-*` under `$XDG_RUNTIME_DIR`. Copy the reports before
+logout. Run `python3 -I tests/profile/report.py /path/to/results` for the
+same table as the guest run.
+
+`native-primary` records primary framebuffer **state changes**, not confirmed
+flips, distinct pixels or key-to-photon latency. Use the first observed change
+and the span between first and last change separately. Timings cover command
+delivery (including IPC on niri and Hyprland) and the CPU sample extends through
+the quiet tail. Observations use monotonic time. Gaps are retained in the raw
+trace. Affected intervals and unreliable spans are excluded. `first_n` and
+`span_n` give the usable sample counts for the corresponding medians.
+A single update has no rate. No test displays a diagnostic overlay.
+
 ### Optional native smoke test (Linux)
 
 Unlike the [NixOS guest check](#build-and-check), a trial on your host

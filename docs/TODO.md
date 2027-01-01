@@ -4,7 +4,7 @@ Use the [delivery map](#delivery-map) to find a stage. Each checklist has expand
 
 See [AGENTS.md](../AGENTS.md) for ownership and review, and the README for the [target demo](../README.md#target-demo), [runtime contracts](../README.md#architecture) and [test fixtures](../README.md#test-pipeline).
 
-**Active: Framework foreground profile (S07.2, S10.1).** [Timed return](#s07) passed, including operator input on tty1. Use a private login for the two-terminal and browser workload on Yambaru, niri and Hyprland. Separate VM timing, KMS state changes and confirmed frames before optimizing. Gate A needs physical pad and HDR evidence. Gate B needs the native demo. Gate C needs the [pointer confinement check](#s10) and performance qualification. Gate D still needs physical device combinations.
+**Active: trace the first output change (S10.1).** The [Framework run](#s10) completed on all three compositors. Trace the gap between dispatch and the first changed frame when focusing left and returning to the two terminals. Keep setup delay separate from motion cadence. Gate A needs physical pad and HDR evidence. Gate B needs the native demo. Gate C needs the [pointer confinement check](#s10) and performance qualification. Gate D still needs physical device combinations.
 
 ## Delivery map
 
@@ -624,7 +624,8 @@ Changing which applications are protected cancels both pending prompts and activ
 
 - [ ] **S10.1** From S03, trace median and p99 input latency, CPU preparation, Vulkan recording and submission, GPU time and missed deadlines per output. Bound background frame rates. Repeat the scrolling, SDR capture and slow-subscriber workload on mixed-refresh HDR and SDR hardware. Trial a render thread only if traces justify it.
 - [x] **S10.1** [Compare animation and presentation paths](references/Compositor-Motion.md) with niri 26.04 and Hyprland 0.57.2. Check time to first movement separately from sustained cadence. Full-frame history, resolve and readback costs still need same-device measurements.
-- [ ] **S10.1** Automate the same terminal and browser workload in Yambaru, niri and Hyprland. Measure distinct visual changes through focus, reordering, workspace travel and fullscreen, separately from the physical 120 Hz comparison.
+- [x] **S10.1** [Automate a terminal and browser comparison](../README.md#compare-desktop-motion) on Yambaru, niri and Hyprland. Verify focus, column order, workspace travel and fullscreen on a physical 120 Hz panel.
+- [ ] **S10.1** Measure distinct visual changes and display completions across all three, not just primary framebuffer changes. Trace command dispatch, client configure and commit, GPU readiness and first confirmed flip for both directions and both target apps before changing the renderer.
 - [x] **S10.2** Qualify direct scanout against composition. Add opt-in VRR, temperature controls and escapable pointer confinement.
 - [ ] **Exit** Attach timing distributions and the thread decision. Verify independent refresh, equivalent output, immediate fallback and safe retirement on physical displays.
 
@@ -691,6 +692,25 @@ Small GPU updates varied from 67.765 to 102.857 FPS. Full GPU redraws still miss
 After four warmups at 1440x960, changing only that memory choice cut the median CPU copy from 18.82 ms to 0.67 ms over 12 frames. GPU time stayed at 0.56 ms. The full render and copy missed an 8.33 ms budget on 12 of 12 frames before and none after. The fixed renderer at 2880x1920 took 3.19 ms median, 5.33 ms maximum, for 16 offscreen frames. Both cursor positions were checked. The destination was ordinary RAM, not a mapped scanout buffer. Confirm sustained desktop cadence separately on the panel, including the KMS copy and actual flip intervals.
 
 **Physical retest.** The Framework ran `763f2591` on a separate VT with a temporary home and an operator-specific test profile. Intel `xe` reported `eDP-1` at 2880x1920, 120 Hz and scale 1.7. The workspace presented a focused terminal. The touchpad reported tapping and native drag enabled at 24 counts/mm. Yambaru exited with status 0 and returned to the original niri login. This run did not record per-flip timing or independently measure signal depth.
+
+**S10.1 - Framework motion comparison.** The [foreground profile](../README.md#foreground-measurement-on-linux) ran Yambaru (Vulkan), niri 26.04 and Hyprland 0.57.2 in that order on a Framework Laptop 13 Pro (Intel Core Ultra Series 3, Linux 7.3.9, `xe`, `eDP-1`, 2880x1920 at 120 Hz, scale 1.7). Signal depth was not measured. Each used two private Tern 1.0.1 instances and a local Firefox 162.0 page. All 31 actions per compositor reached the expected focus and workspace. Firefox confirmed all three entries into fullscreen and three restores per compositor. The supervisor returned to the same niri login on tty1 with the original mode.
+
+Each cell is **median ms to first observed primary framebuffer change / subsequent changes per second**. Timing starts at command dispatch, including IPC on the reference desktops. The rate pools valid intervals across repetitions of the same action, without measuring between repetitions. The workload uses each compositor's own scrolling layout. State changes can be queued ahead of scanout and include redraws of identical pixels. These are not presented FPS or input-to-photon delays.
+
+| Action | Yambaru | niri | Hyprland |
+|---|---:|---:|---:|
+| Focus left | 81.65 / 90.57 | 13.62 / 119.06 | 15.59 / 116.11 |
+| Focus right | 8.84 / 89.99 | 13.67 / 119.66 | 15.26 / 116.01 |
+| Swap left | 80.80 / 111.36 | 10.48 / 105.87 | 14.76 / 119.83 |
+| Swap right | 9.82 / 95.89 | 14.03 / 120.21 | 11.54 / 118.17 |
+| Back to terminals | 80.73 / 61.40 | 9.07 / 121.02 | 16.16 / 97.94 |
+| Back to Firefox | 78.37 / 110.11 | 13.63 / 120.30 | 13.54 / 119.97 |
+| Enter fullscreen | 41.13 / 112.34 | 25.45 / 114.71 | 14.78 / 119.71 |
+| Restore | 77.72 / 114.12 | 23.91 / 118.14 | 15.21 / 120.14 |
+
+Both focus directions alternated between Tern and Firefox. Reliable first observations for left focus took 78-83 ms versus 8-10 ms for right focus. Returning to the terminals also had a long tail: 15.73 ms median and 125.13 ms p99 across 62 valid intervals. This does not isolate a cause. A slow observation invalidated five Yambaru first-change times (one focus left, one swap right, one return to the terminals, two restores) and 88 of 1,464 intervals. Only one restore onset remained. No reference samples needed those exclusions.
+
+**S10.1 - Isolated comparison.** Four separate KVM guests each completed the same 31 actions with two Tern windows and Firefox at 1280x720, scale 1. Yambaru (Pixman), niri and Hyprland used virtio at 74.998 Hz. A separate Yambaru Vulkan control used Lavapipe and 60 Hz VKMS. An earlier control lost three CRC records during restore and was rejected. With headroom for scanout and bounded software rendering threads, every action changed the VKMS image, with no motion records lost. Guest rates are not physical display results.
 
 **S10.1 baseline from S03.** KVM, validated Lavapipe, one session thread, four warm-up rounds, then 100 synthetic pointer samples and 100 client commits per output. Each output submitted 100 measured frames. Values are p50/p99 in microseconds. Input timestamps have millisecond resolution. GPU durations use Vulkan timestamp queries.
 
