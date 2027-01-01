@@ -4,7 +4,7 @@ Use the [delivery map](#delivery-map) to find a stage. Each checklist has expand
 
 See [AGENTS.md](../AGENTS.md) for ownership and review, and the README for the [target demo](../README.md#target-demo), [runtime contracts](../README.md#architecture) and [test fixtures](../README.md#test-pipeline).
 
-**Active: Framework desktop trial (S07).** The trial is prepared, not running. The spare login needs fingerprint authorization. Gate A needs physical pad and HDR evidence. Gate B needs the native demo. Gate C needs the [pointer confinement check](#s10) and deferred performance qualification. Gate D still needs physical device combinations.
+**Active: Framework desktop qualification (S07).** The [manual trial](#s07) presented on the internal panel at 170% scale after manual VT selection. Gate A needs physical pad and HDR evidence. Gate B needs the native demo. Gate C needs the [pointer confinement check](#s10) and deferred performance qualification. Gate D still needs physical device combinations.
 
 ## Delivery map
 
@@ -385,6 +385,8 @@ A desktop started with a profile can opt in to [`yam reload`](../README.md#reloa
 The desktop can reload [protected application IDs](../README.md#output-color-and-protected-windows) for windows that are already open. A rejected update keeps the old protection. The session guest checks that `yam snapshot` omits the focused window's initial placement while it is protected and shows it again after `private_apps = []`.
 
 **S07.2** The [manual trial](../README.md#manual-desktop-trial-linux) starts wpaperd and Waybar without a startup window. In the guest at 150%, removing each client independently changed VKMS scanout. Switching layout on the empty workspace updated the connector-specific `yam waybar` label and the displayed pixels, then **Super+Return** opened and focused `foot`.
+
+**S07.2** On the Framework Laptop 13 Pro (Linux 7.3.9, Intel `xe`), the unprivileged trial waited on tty10 while the original niri login stayed active on tty1. After manual selection, `yam snapshot` confirmed a completed frame on `eDP-1` at 2880x1920, 120 Hz, 170% scale and SDR. Waybar, `yam` and wpaperd were running in the trial login. The compositor reported 116 and 120 FPS in two samples. These count presentations, not distinct application images or input latency. Link depth was not measured. The compositor exited with status 0. The trial login closed and the same niri session was active again on tty1.
 
 **S07.2** `nix build -L .#checks.x86_64-linux.yambaru-desktop-vm` exercises the normal package on VKMS as a regular user. It checks that a startup terminal opens once across VT changes and hotplug, a rejected reload keeps the working shortcut, and a failed launch doesn't prevent the next one. It also exercises navigation, three-finger drag and clean exit with a live terminal.
 
