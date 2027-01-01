@@ -15,11 +15,11 @@ use yambaru_color::style::Role as Accent;
 use yambaru_core::control::{Role, Target, View};
 use yambaru_core::geometry::{Magnification, PixelRect, Point as Position, Rect, Size};
 use yambaru_core::layout::{Expansion, Mode};
-use yambaru_core::motion::Timing;
+use yambaru_core::motion::{Event, Timing};
 use yambaru_core::navigation::{Labels, Preview};
 use yambaru_core::presented::{Fit, Submission};
 use yambaru_core::scene::Scene;
-use yambaru_core::{OutputId, WindowId, WorkspaceId, drag};
+use yambaru_core::{OutputId, Placement, WindowId, WorkspaceId, drag};
 
 use super::super::ime::Popup;
 use super::super::layer::Band;
@@ -201,6 +201,35 @@ impl Targets {
             .and_then(|(_, _, tile)| tile.as_ref())
             .map_or(drag::Hit::Blocked, drag::Hit::Window)
     }
+}
+
+// A tile leaving fullscreen stays above its neighbors until it reaches its
+// slot. Real overlays keep their normal position above both projections.
+fn paint_order(
+    scene: &Scene,
+    output: OutputId,
+    returning: Option<Target>,
+) -> impl Iterator<Item = View> + '_ {
+    let overlay = |target: Target| {
+        let placement = target.placement;
+        scene.desktop().summoned() == Some(placement)
+            || scene
+                .layout(placement.workspace)
+                .is_some_and(|layout| layout.always_on_top(placement.window))
+    };
+    let returning = returning.filter(|&target| !overlay(target));
+    let mut raised = returning.and_then(|target| scene.control().view(target));
+    let mut views = scene
+        .views(output)
+        .rev()
+        .filter(move |v| Some(v.target) != returning)
+        .peekable();
+    std::iter::from_fn(move || {
+        if raised.is_some() && !views.peek().is_some_and(|view| overlay(view.target)) {
+            return raised.take();
+        }
+        views.next()
+    })
 }
 
 impl Workspaces {
@@ -611,15 +640,14 @@ impl WorkspaceFrame {
         &self.picture.damage
     }
 
-    /// Closing visuals only have pixels if the renderer retained a copy
-    /// for this exact lifetime. Unavailable exits cannot drive another wake.
-    pub(in crate::session) fn retain_exits(
+    /// Retire frozen visuals unless the renderer kept this exact lifetime.
+    pub(in crate::session) fn retain_copies(
         &mut self,
         mut keep: impl FnMut(yambaru_core::control::Lifetime) -> bool,
     ) {
         self.picture
             .visuals
-            .retain(|v| !v.closing || keep(v.lifetime));
+            .retain(|v| !v.frozen || keep(v.lifetime));
     }
 
     pub(in crate::session) fn ghost_layers(&self) -> &[Layer] {
@@ -831,28 +859,65 @@ impl State {
         let output = plan.output;
         let spec = lab.heads.values().find(|(id, _)| *id == output).unwrap().1;
         let control = lab.scene.control();
-        let expansion = lab
-            .scene
-            .layout(plan.workspace)
-            .and_then(|layout| layout.active_expansion());
-        for view in lab.scene.views(output).rev() {
+        let layout = lab.scene.layout(plan.workspace);
+        let fullscreen = layout
+            .and_then(|layout| layout.active_expansion())
+            .and_then(|(window, kind)| {
+                (kind == Expansion::Fullscreen).then_some(Target {
+                    output,
+                    placement: Placement {
+                        window,
+                        workspace: plan.workspace,
+                    },
+                })
+            });
+        let prior = lab
+            .displayed
+            .get(&output)
+            .filter(|shown| shown.workspace == plan.workspace);
+        let previous = prior.and_then(|shown| shown.targets.fullscreen);
+        let pose = |picture: &Picture, lab: &Workspaces, view: View| {
+            profile.map(|profile| {
+                let changed = (previous == Some(view.target)) != (fullscreen == Some(view.target));
+                picture.pose(lab, view, profile, changed)
+            })
+        };
+        // Decide the temporary raise from this submission, including a late
+        // reply that changes the landing shape after the old deadline.
+        let mut returning = if fullscreen.is_none() {
+            previous
+                .or_else(|| prior?.picture.returning)
+                .and_then(|target| control.view(target))
+                .and_then(|view| pose(&plan.picture, lab, view).map(|pose| (view.target, pose)))
+        } else {
+            None
+        };
+        plan.picture.returning = returning
+            .as_ref()
+            .filter(|(_, p)| p.sample.event == Event::Expand)
+            .map(|(t, _)| *t);
+        for view in paint_order(&lab.scene, output, plan.picture.returning) {
             let target = view.target;
             let id = target.placement.window;
             let member = lab.members[&id];
-            let pose = profile.map(|profile| plan.picture.pose(lab, view, profile));
+            let pose = returning
+                .take_if(|(t, _)| *t == target)
+                .map(|(_, pose)| pose)
+                .or_else(|| pose(&plan.picture, lab, view));
             let client = lab.clients.get_mut(&member).unwrap();
             let style = client.style.or(profile.map(|p| p.style));
             let surface = client.surface_mut().expect("independent toplevel");
             let frame = match (&pose, style) {
                 (Some(pose), Some(style)) => {
-                    let clip = if !pose.sample.active
-                        && view.slot.intersection(spec.area) != Some(view.clip)
-                    {
-                        view.clip
-                    } else {
-                        spec.area
-                    };
-                    surface.plan_at(control, target, pose.sample.slot, clip, style.radius.into())
+                    let (clip, sizing) = pose.projection(view, spec.area);
+                    surface.plan_at(
+                        control,
+                        target,
+                        pose.sample.slot,
+                        clip,
+                        style.radius.into(),
+                        sizing,
+                    )
                 }
                 _ => surface.plan(control, target),
             }
@@ -862,11 +927,7 @@ impl State {
             let transparent = pose.as_ref().is_some_and(|pose| pose.sample.opacity == 0.);
             // An expansion can outlive control. Only a mapped owner in
             // this ordinary frame can cover the output's stationary UI.
-            if owner
-                && !transparent
-                && target.placement.workspace == plan.workspace
-                && expansion == Some((id, Expansion::Fullscreen))
-            {
+            if owner && !transparent && fullscreen == Some(target) {
                 plan.targets.fullscreen = Some(target);
             }
             if let (Some(pose), Some(style)) = (pose, style) {
@@ -945,7 +1006,7 @@ impl State {
             }
             plan.work.push((id, frame.into()));
         }
-        plan.picture.exits(lab, output, spec);
+        plan.picture.retain(lab, output, plan.targets.fullscreen);
     }
 
     /// Stage one real GPU submission. Admission, failure and presentation

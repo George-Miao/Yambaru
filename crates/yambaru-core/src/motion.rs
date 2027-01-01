@@ -12,6 +12,7 @@ pub enum Event {
     Open,
     Move,
     Resize,
+    Expand,
     Settle,
     Close,
 }
@@ -86,7 +87,7 @@ impl Timing {
             Event::Stable => 0,
             Event::Open => self.open,
             Event::Move => self.movement,
-            Event::Resize => self.resize,
+            Event::Resize | Event::Expand => self.resize,
             Event::Settle => self.settle,
             Event::Close => self.close,
         };
@@ -156,6 +157,23 @@ impl Motion {
         self.target(shown, slot, now, timing, event);
     }
 
+    /// Animate entering or leaving fullscreen from the confirmed edges. The
+    /// application can acknowledge its new size at any point in this motion.
+    pub fn expand(shown: Sample, slot: Rect, now: Duration, timing: Timing) -> Self {
+        Self {
+            from: shown.slot,
+            to: slot,
+            opacity: shown.opacity,
+            event: Event::Expand,
+            start: now,
+            duration: timing.duration(Event::Expand),
+        }
+    }
+
+    pub fn destination(&self) -> Rect {
+        self.to
+    }
+
     /// Start from the confirmed direct pose on release, not the last pointer
     /// request, which may never have reached the screen.
     pub fn settle(&mut self, shown: Sample, slot: Rect, now: Duration, timing: Timing) {
@@ -218,14 +236,12 @@ impl Motion {
         }
 
         let t = elapsed.div_duration_f64(self.duration);
-        let (slot, phase) = if self.event == Event::Settle {
-            // Critically damped unit step from rest, normalized to reach the
-            // target at exactly eight time constants without a final jump.
-            let step = |x: f64| 1.0 - (1.0 + x) * (-x).exp();
-            let phase = step(8.0 * t) / step(8.0);
-            const UNIT: i128 = 1 << 53;
-            let weight = (phase * UNIT as f64).round() as i128;
-            (interpolate(self.from, self.to, weight, UNIT), phase)
+        let (slot, phase) = if matches!(self.event, Event::Settle | Event::Expand) {
+            let phase = match self.event {
+                Event::Settle => damped(t, 8.),
+                _ => glide(t),
+            };
+            (blend(self.from, self.to, phase), phase)
         } else if self.from == self.to {
             (self.to, t * t * (3.0 - 2.0 * t))
         } else {
@@ -246,6 +262,31 @@ impl Motion {
             active: true,
         }
     }
+}
+
+/// A quick initial response and a soft landing without overshoot. Sampling
+/// by elapsed fraction keeps the motion independent of the display rate.
+pub fn glide(progress: f64) -> f64 {
+    damped(progress.clamp(0., 1.), 6.)
+}
+
+fn damped(progress: f64, rate: f64) -> f64 {
+    let step = |x: f64| 1. - (1. + x) * (-x).exp();
+    step(rate * progress) / step(rate)
+}
+
+/// Move the viewport and its window on the same rounded logical edges.
+pub fn glide_clip(from: Rect, to: Rect, progress: f32) -> Rect {
+    if from == to {
+        return to;
+    }
+    blend(from, to, glide(progress.into()))
+}
+
+fn blend(from: Rect, to: Rect, phase: f64) -> Rect {
+    const UNIT: i128 = 1 << 53;
+    let weight = (phase * UNIT as f64).round() as i128;
+    interpolate(from, to, weight, UNIT)
 }
 
 fn interpolate(from: Rect, to: Rect, weight: i128, unit: i128) -> Rect {

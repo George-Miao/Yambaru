@@ -82,7 +82,9 @@ fn mixed_scale_input_and_popups_follow_confirmed_poses_only() {
     let previous = flip(&mut surface, &control, b.target);
     let head = rect(-20, -15, 270, 250);
     let slot = rect(61, 43, 200, 100);
-    let moving = surface.plan_at(&control, b.target, slot, head, 20).unwrap();
+    let moving = surface
+        .plan_at(&control, b.target, slot, head, 20, Sizing::Contain)
+        .unwrap();
     assert_eq!(
         moving.fit().scale() * f64::from(b.scale.units()) / 120.,
         0.75
@@ -91,7 +93,7 @@ fn mixed_scale_input_and_popups_follow_confirmed_poses_only() {
     assert_eq!(surface.hit(&control, b.target, 161., 60.), None);
     assert_eq!(surface.displayed(b.target.output), Some(&previous));
     let failed = surface
-        .plan_at(&control, b.target, b.slot, head, 20)
+        .plan_at(&control, b.target, b.slot, head, 20, Sizing::Contain)
         .unwrap();
     assert!(surface.submit(&control, &failed));
     assert!(surface.discard(failed));
@@ -120,7 +122,14 @@ fn mixed_scale_input_and_popups_follow_confirmed_poses_only() {
         Some((b.target, 47., 23.))
     );
     let queued = surface
-        .plan_at(&control, b.target, rect(10, 15, 200, 100), head, 12)
+        .plan_at(
+            &control,
+            b.target,
+            rect(10, 15, 200, 100),
+            head,
+            12,
+            Sizing::Contain,
+        )
         .unwrap();
     assert!(surface.submit(&control, &queued));
     let final_frame = flip(&mut surface, &control, b.target);
@@ -159,7 +168,9 @@ fn clipped_parent_retains_independent_menu_coordinates_and_a_real_cull_ticket() 
     let (desktop, control, a, _, mut surface) = pair();
     let head = rect(-400, 0, 400, 200);
     let slot = rect(10, 0, 200, 100);
-    let parent = surface.plan_at(&control, a.target, slot, head, 24).unwrap();
+    let parent = surface
+        .plan_at(&control, a.target, slot, head, 24, Sizing::Contain)
+        .unwrap();
     assert!(surface.submit(&control, &parent));
     assert!(surface.present(parent));
     let fit = parent.fit();
@@ -175,7 +186,9 @@ fn clipped_parent_retains_independent_menu_coordinates_and_a_real_cull_ticket() 
     assert_eq!(surface.hit(&control, a.target, 110., 50.), None);
     assert_eq!(surface.hit(&control, a.target, -20., 15.), None);
     assert!(Fit::rounded(parent.commit().geometry, slot, head, 24).is_none());
-    let next = surface.plan_at(&control, a.target, slot, head, 24).unwrap();
+    let next = surface
+        .plan_at(&control, a.target, slot, head, 24, Sizing::Contain)
+        .unwrap();
     let cull = surface.submit_culled(&control, &next).unwrap();
     assert_eq!(surface.displayed(a.target.output), Some(&parent));
     assert!(surface.present(cull));
@@ -188,7 +201,7 @@ fn rejoining_an_identical_target_does_not_restore_old_pose_authority() {
     let window = b.target.placement.window;
     flip(&mut surface, &control, b.target);
     let unsent = surface
-        .plan_at(&control, b.target, a.slot, a.clip, 9)
+        .plan_at(&control, b.target, a.slot, a.clip, 9, Sizing::Contain)
         .unwrap();
     desktop.unshare(window, "docs").unwrap();
     desktop.share(window, "docs").unwrap();
@@ -204,6 +217,116 @@ fn rejoining_an_identical_target_does_not_restore_old_pose_authority() {
         surface.hit(&control, b.target, 100., 100.),
         Some(Hit::Owner { .. })
     ));
+}
+
+#[test]
+fn fullscreen_commit_fills_the_moving_slot_only_on_presentation() {
+    let (desktop, mut control, mut a, b, mut surface) = pair();
+    let window = a.target.placement.window;
+    let head = rect(-300, 120, 640, 480);
+    a.slot = head;
+    a.clip = head;
+    control.reconcile(&desktop, [a, b]);
+    let request = surface.sync(&control, u32::MAX, START).unwrap().unwrap();
+    surface.ack(window, request.serial).unwrap();
+    let commit = surface.commit(window, 2, rect(7, -3, 640, 480)).unwrap();
+    let slot = rect(-340, 120, 320, 480);
+    let planned = surface
+        .plan_at(&control, a.target, slot, head, 140, Sizing::Contain)
+        .unwrap();
+    assert_eq!(planned.fit().bounds(), [-340., 240., -20., 480.]);
+    assert_eq!(planned.fit().radius(), 120.);
+    let moving = surface
+        .plan_at(
+            &control,
+            a.target,
+            slot,
+            head,
+            140,
+            Sizing::Stretch(slot.into()),
+        )
+        .unwrap();
+    assert_eq!(moving.commit(), commit);
+    let fit = moving.fit();
+    assert_eq!(fit.bounds(), [-340., 120., -20., 600.]);
+    assert_eq!(fit.clip(), [-300., 120., -20., 600.]);
+    assert_eq!(fit.radius(), 140.);
+    assert!(!fit.contains(-300., 121.));
+    assert!(fit.contains(-300., 260.));
+    assert!(!fit.contains(-20., 260.));
+    assert!(!fit.contains(-180., 600.));
+    assert_eq!(fit.map(327.5, 7.25), (-179.75, 130.25));
+    assert_eq!(fit.unmap(-179.75, 130.25), (327.5, 7.25));
+    assert_eq!(
+        fit.damage(head, Scale::new(180).unwrap(), Some(0)),
+        Some(PixelRect {
+            left: 0,
+            top: 0,
+            right: 420,
+            bottom: 720,
+        })
+    );
+    assert!(surface.submit(&control, &moving));
+    assert!(!surface.present(planned));
+    assert_eq!(surface.hit(&control, a.target, -179.75, 130.25), None);
+    assert!(surface.present(moving));
+    assert_eq!(
+        surface.hit(&control, a.target, -179.75, 130.25),
+        Some(Hit::Owner { x: 327.5, y: 7.25 })
+    );
+    let settled = flip(&mut surface, &control, a.target);
+    assert_eq!(settled.fit().bounds(), [-300., 120., 340., 600.]);
+}
+
+#[test]
+fn return_commit_stretches_across_the_still_wide_slot() {
+    let (desktop, mut control, mut a, b, mut surface) = pair();
+    let window = a.target.placement.window;
+    let head = rect(30, -50, 640, 480);
+    a.slot = head;
+    a.clip = head;
+    control.reconcile(&desktop, [a, b]);
+    let wide = surface.sync(&control, u32::MAX, START).unwrap().unwrap();
+    surface.ack(window, wide.serial).unwrap();
+    surface.commit(window, 2, rect(-7, 11, 640, 480)).unwrap();
+    flip(&mut surface, &control, a.target);
+
+    a.slot = rect(30, -50, 320, 480);
+    a.clip = a.slot;
+    control.reconcile(&desktop, [a, b]);
+    let request = surface.sync(&control, 0, START).unwrap().unwrap();
+    surface.ack(window, request.serial).unwrap();
+    let delayed = surface.plan(&control, a.target).unwrap();
+    assert_eq!(delayed.fit().bounds(), [30., 70., 350., 310.]);
+    surface.commit(window, 3, rect(-7, 11, 320, 480)).unwrap();
+    let slot = rect(50, -70, 480, 480);
+    let moving = surface
+        .plan_at(
+            &control,
+            a.target,
+            slot,
+            head,
+            0,
+            Sizing::Stretch(slot.into()),
+        )
+        .unwrap();
+    let fit = moving.fit();
+    assert_eq!(fit.bounds(), [50., -70., 530., 410.]);
+    assert_eq!(fit.clip(), [50., -50., 530., 410.]);
+    assert_eq!(fit.map(313., 491.), (530., 410.));
+    assert_eq!(fit.unmap(50., -50.), (-7., 31.));
+    assert!(surface.submit(&control, &moving));
+    assert!(surface.present(moving));
+    assert_eq!(
+        surface.hit(&control, a.target, 51.5, -50.),
+        Some(Hit::Owner { x: -6., y: 31. })
+    );
+    assert_eq!(surface.hit(&control, a.target, 530., 0.), None);
+    assert_eq!(surface.hit(&control, a.target, 50., 410.), None);
+    assert_eq!(
+        surface.popup(&control, Point { x: 330, y: 30 }),
+        Some((a.target, 545., -40.))
+    );
 }
 
 #[test]
@@ -319,7 +442,7 @@ fn live_and_passive_drag_proofs_use_the_drawn_slot_and_rounded_body() {
     surface.ack(window, 1).unwrap();
     surface.commit(window, 1, geometry).unwrap();
     let frame = surface
-        .plan_at(control, view.target, slot, head.area, 30)
+        .plan_at(control, view.target, slot, head.area, 30, Sizing::Contain)
         .unwrap();
     let tile = Tile::new(&scene, view, &frame).unwrap();
     assert!(surface.submit(control, &frame));

@@ -261,7 +261,7 @@ impl Head {
             repaint: [0; 4],
         };
         next.layers(state, origin, plan, &mut queued.layers, previous)?;
-        plan.retain_exits(|lifetime| next.bodies.iter().any(|body| body.lifetime == lifetime));
+        plan.retain_copies(|lifetime| next.bodies.iter().any(|body| body.lifetime == lifetime));
         plan.accepted(&queued.layers);
         if let Some(hud) = state.workspace_hud(self.id, &self.output, plan)? {
             next.hud = Some(match previous.and_then(|p| p.hud.as_ref()) {

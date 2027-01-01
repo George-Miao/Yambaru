@@ -694,7 +694,7 @@ impl State {
                     .picture
                     .visuals
                     .iter()
-                    .any(|v| !v.closing && lab.waiting.contains(&v.target.placement.window))
+                    .any(|v| !v.frozen && lab.waiting.contains(&v.target.placement.window))
             });
         blocked.then_some(cap)
     }

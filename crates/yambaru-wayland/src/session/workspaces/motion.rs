@@ -2,14 +2,15 @@
 //! transform is confirmed. Retargeting and damage always start at that receipt.
 
 use std::io;
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use yambaru_color::style::{Role, Style};
 use yambaru_core::OutputId;
 use yambaru_core::control::{Grab, Lifetime, Target, View};
 use yambaru_core::geometry::{PixelRect, Rect};
-use yambaru_core::motion::{Motion, Sample, Timing};
-use yambaru_core::presented::{Commit, Fit};
+use yambaru_core::motion::{self, Event, Motion, Sample, Timing};
+use yambaru_core::presented::{Body, Commit, Fit, Sizing};
 use yambaru_core::scene::Output;
 
 use super::super::projected::{self, Snapshot};
@@ -192,10 +193,28 @@ pub(in crate::session) struct Visual {
     pub role: Role,
     pub style: Style,
     pub sample: Sample,
-    pub closing: bool,
+    // Frozen pixels have neither client feedback nor input authority.
+    pub frozen: bool,
+    stretch: Option<Stretch>,
     motion: Motion,
     commit: Commit,
     direct: bool,
+}
+
+impl Visual {
+    fn freeze(&self) -> Self {
+        let mut still = *self;
+        still.frozen = true;
+        still.sample.active = false;
+        still
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Stretch {
+    from: Body,
+    to: Body,
+    crop: Rect,
 }
 
 // The GPU compares actual sampled surfaces against the confirmed receipt.
@@ -213,6 +232,12 @@ pub(super) struct Picture {
     pub(super) damage: Vec<PixelRect>,
     pub(super) snapshots: Vec<(Target, Snapshot)>,
     styled: bool,
+    // Only lifetimes actually hidden by fullscreen are restored without an
+    // opening animation. Do not hold their textures after coverage completes.
+    covered: Option<Rc<[Lifetime]>>,
+    // Once the return lands, a late buffer may adjust its aspect ratio
+    // but must not lift the tile over floating windows a second time.
+    pub(super) returning: Option<Target>,
     transient: Vec<PixelRect>,
     // Passive poses never confer input authority. They supply only the
     // starting position when a direct manipulation settles or rolls back.
@@ -238,7 +263,13 @@ impl Picture {
         }
     }
 
-    pub(super) fn pose(&self, lab: &Workspaces, view: View, profile: SceneProfile) -> Pose {
+    pub(super) fn pose(
+        &self,
+        lab: &Workspaces,
+        view: View,
+        profile: SceneProfile,
+        changed: bool,
+    ) -> Pose {
         let target = view.target;
         let lifetime = lab.scene.control().lifetime(target).expect("mapped view");
         let prior = lab.displayed.get(&target.output).map(|d| &d.picture);
@@ -259,29 +290,42 @@ impl Picture {
         } else if let Some(prev) = prior.and_then(|p| {
             p.visuals
                 .iter()
-                .find(|v| v.lifetime == lifetime && !v.closing)
+                .find(|v| v.lifetime == lifetime && !v.frozen)
         }) {
             let mut motion = prev.motion;
-            if prev.direct {
+            if changed || prev.stretch.is_some() {
+                return Pose::expand(lab, view, prev, self.at, timing);
+            } else if prev.direct {
                 motion.settle(prev.sample, view.slot, self.at, timing);
             } else {
                 motion.retarget(prev.sample, view.slot, self.at, timing);
             }
             motion
+        } else if prior
+            .and_then(|p| p.covered.as_deref())
+            .is_some_and(|covered| covered.contains(&lifetime))
+        {
+            Motion::track(view.slot)
         } else {
             Motion::open(view.slot, self.at, timing)
         };
         Pose {
             motion,
             lifetime,
+            stretch: None,
             direct,
             sample: motion.sample(self.at),
         }
     }
 
-    /// Only a vanished window can leave a picture. Hiding, switching,
-    /// scrolling out or transferring an existing placement is not a close.
-    pub(super) fn exits(&mut self, lab: &Workspaces, output: OutputId, head: Output) {
+    /// Keep the previous stack behind an expanding window. Only an actual
+    /// unmap starts a close, never leaving a layout or changing pages.
+    pub(super) fn retain(
+        &mut self,
+        lab: &Workspaces,
+        output: OutputId,
+        fullscreen: Option<Target>,
+    ) {
         let Some(profile) = lab.profile else {
             return;
         };
@@ -291,8 +335,43 @@ impl Picture {
         if profile.timing == Timing::REDUCED {
             return;
         }
+        if let Some(target) = fullscreen.filter(|t| t.placement.workspace == prior.workspace) {
+            self.covered = if prior.targets.fullscreen == Some(target) {
+                prior.picture.covered.clone()
+            } else {
+                let hidden = prior
+                    .picture
+                    .visuals
+                    .iter()
+                    .filter(|old| {
+                        old.target != target
+                            && !old.frozen
+                            && old.sample.opacity > 0.
+                            && lab.scene.control().view(old.target).is_none()
+                    })
+                    .map(|old| old.lifetime)
+                    .collect::<Vec<_>>();
+                (!hidden.is_empty()).then(|| Rc::from(hidden))
+            };
+        }
+        let covering = fullscreen.is_some_and(|target| {
+            self.visuals
+                .iter()
+                .any(|v| v.target == target && v.sample.event == Event::Expand)
+        });
         for (index, old) in prior.picture.visuals.iter().enumerate() {
-            if lab.members.contains_key(&old.target.placement.window) || old.sample.opacity == 0. {
+            if old.sample.opacity == 0. {
+                continue;
+            }
+            if lab.members.contains_key(&old.target.placement.window) {
+                if covering
+                    && old.target.placement.workspace == prior.workspace
+                    && old.lifetime.still_joined(lab.scene.desktop())
+                    && lab.scene.desktop().is_visible(old.target.placement)
+                    && !self.visuals.iter().any(|v| v.target == old.target)
+                {
+                    self.visuals.push(old.freeze());
+                }
                 continue;
             }
             let mut exit = *old;
@@ -301,16 +380,7 @@ impl Picture {
             if !exit.sample.active || exit.sample.opacity == 0. {
                 continue;
             }
-            let Some(fit) = Fit::rounded(
-                exit.commit.geometry,
-                exit.sample.slot,
-                head.area,
-                exit.style.radius.into(),
-            ) else {
-                continue;
-            };
-            exit.fit = fit;
-            exit.closing = true;
+            exit.frozen = true;
             self.visuals.insert(index.min(self.visuals.len()), exit);
         }
     }
@@ -321,7 +391,7 @@ impl Picture {
         let mut remaining = 32 * 1024 * 1024;
         let mut draws = Vec::with_capacity(self.visuals.len());
         self.visuals.retain(|v| {
-            let snapshot = if v.closing {
+            let snapshot = if v.frozen {
                 let Some((_, image)) = previous
                     .and_then(|p| p.snapshots.iter().find(|(target, _)| *target == v.target))
                 else {
@@ -429,7 +499,7 @@ impl Picture {
                         && v.fit == w.fit
                         && v.role == w.role
                         && v.sample.opacity == w.sample.opacity
-                        && v.closing == w.closing
+                        && v.frozen == w.frozen
                         && !v.sample.active
                         && !w.sample.active
                 });
@@ -446,12 +516,71 @@ impl Picture {
 
 pub(super) struct Pose {
     pub(super) sample: Sample,
+    stretch: Option<Stretch>,
     motion: Motion,
     lifetime: Lifetime,
     direct: bool,
 }
 
 impl Pose {
+    fn expand(lab: &Workspaces, view: View, prev: &Visual, at: Duration, timing: Timing) -> Self {
+        let surface = lab.clients[&lab.members[&view.target.placement.window]]
+            .surface()
+            .expect("mapped window");
+        let geometry = surface.committed().expect("visible commit").geometry;
+        let delayed = surface.awaiting_size(view.target) && timing.resize_ms() > 0;
+        let to = if delayed || geometry.size == view.slot.size {
+            view.slot.into()
+        } else {
+            // An application can choose a different aspect even after the
+            // configure. Animate that new fit instead of snapping on commit.
+            Fit::new(geometry, view.slot, view.slot)
+                .map_or_else(|| view.slot.into(), |fit| fit.body())
+        };
+        let mut motion = prev.motion;
+        let mut stretch = prev.stretch;
+        if stretch.is_none_or(|s| s.to != to) || motion.destination() != view.slot {
+            stretch = Some(Stretch {
+                from: prev.fit.body(),
+                to,
+                crop: prev.fit.viewport(),
+            });
+            motion = Motion::expand(prev.sample, view.slot, at, timing);
+        }
+        let mut sample = motion.sample(at);
+        if !delayed && (!sample.active || timing.resize_ms() == 0) {
+            motion = Motion::track(view.slot);
+            sample = motion.sample(at);
+            stretch = None;
+        }
+        Self {
+            motion,
+            sample,
+            stretch,
+            lifetime: prev.lifetime,
+            direct: false,
+        }
+    }
+
+    pub(super) fn projection(&self, view: View, area: Rect) -> (Rect, Sizing) {
+        let clip = if view.slot.intersection(area) == Some(view.clip) {
+            area
+        } else {
+            view.clip
+        };
+        if let Some(stretch) = self.stretch {
+            (
+                motion::glide_clip(stretch.crop, clip, self.sample.progress),
+                Sizing::Stretch(stretch.from.glide(stretch.to, self.sample.progress)),
+            )
+        } else {
+            (
+                if self.sample.active { area } else { clip },
+                Sizing::Contain,
+            )
+        }
+    }
+
     pub(super) fn visual(self, fit: Fit, commit: Commit, role: Role, style: Style) -> Visual {
         Visual {
             target: self.lifetime.target(),
@@ -460,7 +589,8 @@ impl Pose {
             role,
             style,
             sample: self.sample,
-            closing: false,
+            frozen: false,
+            stretch: self.stretch,
             motion: self.motion,
             commit,
             direct: self.direct,

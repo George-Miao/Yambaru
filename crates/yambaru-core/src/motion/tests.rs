@@ -225,3 +225,20 @@ fn signed_edges_stay_shared_and_one_unit_wide_across_the_entire_scene() {
     right.retarget(right.sample(ms(2000)), start, ms(2000), timing);
     assert_eq!(right.sample(ms(2000) + last).slot, start);
 }
+
+#[test]
+fn fullscreen_takes_over_an_unfinished_maximize_with_the_same_destination() {
+    let target = rect(0, 0, 640, 480);
+    let mut motion = Motion::track(rect(0, 0, 320, 480));
+    let timing = Timing::new(0, 200, 200, 0, 0).unwrap();
+    motion.retarget(motion.sample(ms(0)), target, ms(0), timing);
+    let shown = motion.sample(ms(50));
+    motion = Motion::expand(shown, target, ms(100), timing);
+    let first = motion.sample(ms(100));
+    assert_eq!(first.slot, shown.slot);
+    assert_eq!(first.event, Event::Expand);
+    motion.retarget(first, target, ms(190), timing);
+    assert!(motion.sample(ms(190)).slot.size.width() > shown.slot.size.width());
+    assert_eq!(motion.sample(ms(300)).slot, target);
+    assert!(!motion.sample(ms(300)).active);
+}

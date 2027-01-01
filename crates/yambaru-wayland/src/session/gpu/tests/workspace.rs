@@ -32,6 +32,7 @@ mod magnification;
 mod recent;
 mod scratch;
 mod terminal;
+mod transitions;
 
 pub(super) fn render(heads: usize, test: impl AsyncFnOnce(&mut Session)) {
     run(heads, State::enable_render_workspaces, test);

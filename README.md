@@ -2018,6 +2018,9 @@ follows the displayed window, not its destination, shadow or clipped corners.
 A closing image cannot take input.
 
 Durations are whole milliseconds from 0 to 2000. Zero skips that transition.
+Entering or leaving fullscreen moves all four window edges together over
+`resize_ms`. The window keeps its height when the new buffer is wider. Reversing
+partway starts from the last displayed size, not the abandoned destination.
 Direct drags track the pointer; `settle_ms` controls the return or landing.
 `reduced = true` skips all transitions but still checks the duration limits.
 

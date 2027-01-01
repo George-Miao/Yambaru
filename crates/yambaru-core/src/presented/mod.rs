@@ -16,13 +16,51 @@ use crate::control::{Control, Feedback, Lifetime, Role, Target, View};
 use crate::geometry::{PixelRect, Point, Rect, Scale, Size};
 use crate::{Desktop, OutputId, WindowId};
 
-/// Centered aspect fit. Clipping trims the result, never the slot used to
-/// compute the scale. The same projection paints current and delayed content.
+/// A confirmed window body in logical space, before viewport clipping.
+/// Letterboxing can leave a fractional edge even at integer output scale.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Body([f64; 4]);
+
+impl From<Rect> for Body {
+    fn from(slot: Rect) -> Self {
+        Self([
+            slot.origin.x.into(),
+            slot.origin.y.into(),
+            slot.right() as f64,
+            slot.bottom() as f64,
+        ])
+    }
+}
+
+impl Body {
+    pub fn glide(self, target: Self, progress: f32) -> Self {
+        if progress <= 0. {
+            return self;
+        }
+        if progress >= 1. {
+            return target;
+        }
+        let phase = crate::motion::glide(progress.into());
+        Self(std::array::from_fn(|i| {
+            (target.0[i] - self.0[i]).mul_add(phase, self.0[i])
+        }))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Sizing {
+    /// Center and contain a resting client, preserving its aspect ratio.
+    Contain,
+    /// Attach the four edges of a new buffer to the moving window.
+    Stretch(Body),
+}
+
+/// Clipping trims the result, never the slot used to compute the projection.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Fit {
     geometry: Rect,
-    projection: Projection,
-    size: Size,
+    projection: Option<Projection>,
+    slot: Rect,
     viewport: Rect,
     bounds: [f64; 4],
     radius: f64,
@@ -30,14 +68,27 @@ pub struct Fit {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Projection {
-    origin: Point,
     excess: i64,
-    numerator: i64,
-    denominator: i64,
+    numerator: u32,
+    denominator: u32,
 }
 
 impl Projection {
-    fn map(&self, dx: f64, dy: f64) -> (f64, f64) {
+    fn contained(size: Size, slot: Rect) -> Self {
+        let (w, h) = (size.width(), size.height());
+        let (sw, sh) = (slot.size.width(), slot.size.height());
+        // A flush edge stays exact even for nonbinary aspect ratios.
+        let excess = i64::from(sw) * i64::from(h) - i64::from(sh) * i64::from(w);
+        let (numerator, denominator) = if excess > 0 { (sh, h) } else { (sw, w) };
+        Self {
+            excess,
+            numerator,
+            denominator,
+        }
+    }
+
+    fn map(&self, origin: Point, dx: f64, dy: f64) -> (f64, f64) {
+        let denominator = i64::from(self.denominator);
         // Never scale the output origin: even a flush i32 edge can shift
         // when the product exceeds f64's exact integer range. The integer
         // displacement and half the excess together fit in a signed i64
@@ -45,32 +96,33 @@ impl Projection {
         // separately so endpoint, popup and fractional maps share one fit.
         let project = |origin: i32, delta: f64, excess: i64| {
             let whole = delta as i32;
-            let units = i64::from(whole) * self.numerator + excess / 2;
-            let position = i64::from(origin) + units / self.denominator;
-            let remainder = (units % self.denominator) as f64 + (excess % 2) as f64 * 0.5;
+            let units = i64::from(whole) * i64::from(self.numerator) + excess / 2;
+            let position = i64::from(origin) + units / denominator;
+            let remainder = (units % denominator) as f64 + (excess % 2) as f64 * 0.5;
             let fraction = (delta - f64::from(whole)).mul_add(self.numerator as f64, remainder);
             position as f64 + fraction / self.denominator as f64
         };
         (
-            project(self.origin.x, dx, self.excess.max(0)),
-            project(self.origin.y, dy, (-self.excess).max(0)),
+            project(origin.x, dx, self.excess.max(0)),
+            project(origin.y, dy, (-self.excess).max(0)),
         )
     }
 
-    fn inverse(&self, x: f64, y: f64) -> (f64, f64) {
+    fn inverse(&self, origin: Point, x: f64, y: f64) -> (f64, f64) {
+        let denominator = i64::from(self.denominator);
         let unproject = |origin: i32, position: f64, excess: i64| {
             // Subtract the whole inset in logical space before expanding.
             // A large letterbox can otherwise swallow the entire content
             // fraction when the pointer is near the output's zero axis.
-            let inset = excess / (2 * self.denominator);
-            let remainder = excess % (2 * self.denominator);
+            let inset = excess / (2 * denominator);
+            let remainder = excess % (2 * denominator);
             let displacement = position - (i64::from(origin) + inset) as f64;
             displacement.mul_add(self.denominator as f64, -(remainder as f64) / 2.)
                 / self.numerator as f64
         };
         (
-            unproject(self.origin.x, x, self.excess.max(0)),
-            unproject(self.origin.y, y, (-self.excess).max(0)),
+            unproject(origin.x, x, self.excess.max(0)),
+            unproject(origin.y, y, (-self.excess).max(0)),
         )
     }
 }
@@ -84,46 +136,44 @@ impl Fit {
     /// Shape passive content using the same logical radius and sampling
     /// transform as a live placement. The crop never re-centers a corner.
     pub fn rounded(geometry: Rect, slot: Rect, clip: Rect, radius: u32) -> Option<Self> {
-        let fit = Self::posed(geometry, slot, clip, radius);
+        let fit = Self::posed(geometry, slot, clip, radius, Sizing::Contain);
         let [left, top, right, bottom] = fit.clip();
         (left < right && top < bottom).then_some(fit)
     }
 
-    fn posed(geometry: Rect, slot: Rect, viewport: Rect, radius: u32) -> Self {
-        let w = i64::from(geometry.size.width());
-        let h = i64::from(geometry.size.height());
-        let sw = i64::from(slot.size.width());
-        let sh = i64::from(slot.size.height());
-        // Compute the excess before division so a flush edge stays exactly
-        // flush even for ratios that cannot be represented in binary.
-        let excess = sw * h - sh * w;
-        let (numerator, denominator) = if excess > 0 { (sh, h) } else { (sw, w) };
-        let projection = Projection {
-            origin: slot.origin,
-            excess,
-            numerator,
-            denominator,
+    fn posed(geometry: Rect, slot: Rect, viewport: Rect, radius: u32, sizing: Sizing) -> Self {
+        let (projection, bounds) = match sizing {
+            Sizing::Contain => {
+                let projection = Projection::contained(geometry.size, slot);
+                let (x, y) = projection.map(slot.origin, 0., 0.);
+                let (r, b) = projection.map(
+                    slot.origin,
+                    geometry.size.width().into(),
+                    geometry.size.height().into(),
+                );
+                (Some(projection), [x, y, r, b])
+            }
+            Sizing::Stretch(body) => (None, body.0),
         };
-        // Use the same projection for both half-open edges and mapped points.
-        let (x, y) = projection.map(0., 0.);
-        let (end_x, end_y) = projection.map(w as f64, h as f64);
+        let [x, y, r, b] = bounds;
         Self {
             geometry,
             projection,
-            size: slot.size,
+            slot,
             viewport,
-            bounds: [x, y, end_x, end_y],
-            radius: f64::from(radius).min((end_x - x).min(end_y - y) * 0.5),
+            bounds,
+            radius: f64::from(radius).min((r - x).min(b - y) * 0.5),
         }
+    }
+
+    pub fn body(&self) -> Body {
+        Body(self.bounds)
     }
 
     /// Logical placement at this animation sample, before fitting content.
     /// The target layout may already have moved to a different rectangle.
     pub fn slot(&self) -> Rect {
-        Rect {
-            origin: self.projection.origin,
-            size: self.size,
-        }
+        self.slot
     }
 
     /// Full fitted body before clipping, in global logical coordinates.
@@ -156,9 +206,15 @@ impl Fit {
         self.radius
     }
 
-    /// Logical lengths per surface-local unit, before output pixel scaling.
+    /// Uniform scale of a workspace projection. For a moving window use
+    /// `map` and `unmap`: this returns the smaller of its two scales.
     pub fn scale(&self) -> f64 {
-        self.projection.numerator as f64 / self.projection.denominator as f64
+        if let Some(p) = self.projection {
+            return p.numerator as f64 / p.denominator as f64;
+        }
+        let [l, t, r, b] = self.bounds;
+        ((r - l) / f64::from(self.geometry.size.width()))
+            .min((b - t) / f64::from(self.geometry.size.height()))
     }
 
     /// Signed logical distance to the unclipped rounded body (negative
@@ -202,17 +258,39 @@ impl Fit {
             return Some(full);
         };
         let crop = head.intersection(self.viewport)?;
-        let slot = self.slot();
+        let [left, top, right, bottom] = self.bounds;
+        // A moving body can have subpixel edges on both axes. Round only
+        // damage outwards; neither paint nor hits use that rounded box.
+        let (x, y, r, b, excess, divisor) = if let Some(p) = self.projection {
+            let slot = self.slot;
+            (
+                i64::from(slot.origin.x),
+                i64::from(slot.origin.y),
+                slot.right(),
+                slot.bottom(),
+                p.excess,
+                p.denominator,
+            )
+        } else {
+            (
+                left.floor() as i64,
+                top.floor() as i64,
+                right.ceil() as i64,
+                bottom.ceil() as i64,
+                0,
+                1,
+            )
+        };
         // Keep the letterbox inset rational until the outward pixel rounding.
         // At the largest logical origin and u32 scale, even f64 can round
         // inward by several pixels. Products below use fewer than 99 bits.
-        let denominator = 2 * i128::from(self.projection.denominator);
+        let denominator = 2 * i128::from(divisor);
         let pixel = denominator * 120;
         let axis =
-            |origin: i32, start: i32, end: i64, inset: i64, low: i32, high: i64, limit: i64| {
+            |origin: i32, start: i64, end: i64, inset: i64, low: i32, high: i64, limit: i64| {
                 let local = |edge: i64| (i128::from(edge) - i128::from(origin)) * denominator;
                 let pad = i128::from(extra) * denominator - i128::from(inset.max(0));
-                let a = (local(start.into()) - pad).max(local(low.into()));
+                let a = (local(start) - pad).max(local(low.into()));
                 let b = (local(end) + pad).min(local(high));
                 if a >= b {
                     return None;
@@ -224,18 +302,18 @@ impl Fit {
             };
         let (left, right) = axis(
             head.origin.x,
-            slot.origin.x,
-            slot.right(),
-            self.projection.excess,
+            x,
+            r,
+            excess,
             crop.origin.x,
             crop.right(),
             full.right,
         )?;
         let (top, bottom) = axis(
             head.origin.y,
-            slot.origin.y,
-            slot.bottom(),
-            -self.projection.excess,
+            y,
+            b,
+            -excess,
             crop.origin.y,
             crop.bottom(),
             full.bottom,
@@ -251,15 +329,30 @@ impl Fit {
     /// Map a surface-local point into output space without clipping it.
     pub fn map(&self, x: f64, y: f64) -> (f64, f64) {
         let origin = self.geometry.origin;
-        self.projection
-            .map(x - f64::from(origin.x), y - f64::from(origin.y))
+        let dx = x - f64::from(origin.x);
+        let dy = y - f64::from(origin.y);
+        if let Some(p) = self.projection {
+            return p.map(self.slot.origin, dx, dy);
+        }
+        let [l, t, r, b] = self.bounds;
+        let w = f64::from(self.geometry.size.width());
+        let h = f64::from(self.geometry.size.height());
+        ((dx / w).mul_add(r - l, l), (dy / h).mul_add(b - t, t))
     }
 
     /// Undo [`Self::map`] without clipping or clamping. Popup offsets and
     /// active grabs can extend outside the parent; use [`Surface::hit`] to
     /// admit a new pointer target against the displayed clip.
     pub fn unmap(&self, x: f64, y: f64) -> (f64, f64) {
-        let (dx, dy) = self.projection.inverse(x, y);
+        let (dx, dy) = if let Some(p) = self.projection {
+            p.inverse(self.slot.origin, x, y)
+        } else {
+            let [l, t, r, b] = self.bounds;
+            (
+                (x - l) * f64::from(self.geometry.size.width()) / (r - l),
+                (y - t) * f64::from(self.geometry.size.height()) / (b - t),
+            )
+        };
         let origin = self.geometry.origin;
         (f64::from(origin.x) + dx, f64::from(origin.y) + dy)
     }
@@ -429,7 +522,7 @@ impl Configures {
             timeout,
             configures: self,
             requested: None,
-            waiting: false,
+            unanswered: false,
             ticket: 0,
             outputs: BTreeMap::new(),
         }
@@ -516,7 +609,7 @@ pub struct Surface {
     timeout: Duration,
     configures: Configures,
     requested: Option<Request>,
-    waiting: bool,
+    unanswered: bool,
     ticket: u64,
     outputs: BTreeMap<OutputId, Output>,
 }
@@ -586,7 +679,7 @@ impl Surface {
         });
         let Some(feedback) = control.feedback(self.window) else {
             self.requested = None;
-            self.waiting = false;
+            self.unanswered = false;
             return Ok(None);
         };
         if self.requested.is_some_and(|r| r.feedback == feedback) {
@@ -596,7 +689,7 @@ impl Surface {
         // Replacing a request in the same layout barrier must not restart
         // the clock. Once the barrier opens, the next one gets its own bound.
         let deadline = match self.requested {
-            Some(request) if self.waiting && now < request.deadline => request.deadline,
+            Some(request) if self.unanswered && now < request.deadline => request.deadline,
             _ => now.saturating_add(self.timeout),
         };
         let request = Request {
@@ -605,7 +698,7 @@ impl Surface {
             deadline,
         };
         self.requested = Some(request);
-        self.waiting = true;
+        self.unanswered = true;
         Ok(Some(request))
     }
 
@@ -613,10 +706,16 @@ impl Surface {
     /// permits presenting a fit of the previous commit; it never fakes an ack.
     pub fn waiting(&mut self, now: Duration) -> bool {
         self.configures.now = self.configures.now.max(now);
-        self.waiting &= self
-            .requested
-            .is_some_and(|r| self.configures.now < r.deadline);
-        self.waiting
+        self.unanswered
+            && self
+                .requested
+                .is_some_and(|r| self.configures.now < r.deadline)
+    }
+
+    /// A timeout permits drawing the previous buffer but does not acknowledge
+    /// the requested size. Only a commit covering that configure does.
+    pub fn awaiting_size(&self, target: Target) -> bool {
+        self.unanswered && self.requested.is_some_and(|r| r.feedback.target == target)
     }
 
     /// XDG consumes the referenced configure and all earlier ones in send
@@ -637,8 +736,8 @@ impl Surface {
         let commit = self.configures.commit(id, geometry)?;
         // A later activation ack covers the placement too. Conversely, an
         // outstanding activation cannot delay a committed placement response.
-        if self.waiting {
-            self.waiting = self
+        if self.unanswered {
+            self.unanswered = self
                 .requested
                 .is_some_and(|request| self.configures.unacked.contains(&request.serial));
         }
@@ -682,15 +781,16 @@ impl Surface {
         slot: Rect,
         clip: Rect,
         radius: u32,
+        sizing: Sizing,
     ) -> Option<Frame> {
-        self.prepare(control, target, Some((slot, clip, radius)))
+        self.prepare(control, target, Some((slot, clip, radius, sizing)))
     }
 
     fn prepare(
         &mut self,
         control: &Control,
         target: Target,
-        pose: Option<(Rect, Rect, u32)>,
+        pose: Option<(Rect, Rect, u32, Sizing)>,
     ) -> Option<Frame> {
         if target.placement.window != self.window {
             return None;
@@ -700,7 +800,9 @@ impl Surface {
         let role = control.role(target)?;
         let lifetime = control.lifetime(target)?;
         let fit = match pose {
-            Some((slot, clip, radius)) => Fit::posed(commit.geometry, slot, clip, radius),
+            Some((slot, clip, radius, sizing)) => {
+                Fit::posed(commit.geometry, slot, clip, radius, sizing)
+            }
             None => Fit::new(commit.geometry, view.slot, view.clip)?,
         };
         self.ticket = self.ticket.checked_add(1)?;
@@ -790,7 +892,7 @@ impl Surface {
             .is_some_and(|r| r.feedback.target.output == output)
         {
             self.requested = None;
-            self.waiting = false;
+            self.unanswered = false;
         }
     }
 

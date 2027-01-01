@@ -9,6 +9,7 @@ use super::{Client, Event, Server, head};
 mod appearance;
 mod input;
 mod motion;
+mod transitions;
 
 fn scene(server: &Server, profile: SceneProfile) {
     server.call(move |s| {

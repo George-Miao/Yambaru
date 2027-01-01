@@ -117,7 +117,7 @@ fn animation(visual: &Visual, scale: f32) -> Animation {
     let sample = visual.sample;
     let event = match sample.event {
         motion::Event::Open => Event::Open,
-        motion::Event::Resize => Event::Resize,
+        motion::Event::Resize | motion::Event::Expand => Event::Resize,
         motion::Event::Close => Event::Close,
         motion::Event::Move | motion::Event::Settle | motion::Event::Stable => Event::Stable,
     };
@@ -238,9 +238,9 @@ impl Receipt {
             .rev()
             .peekable();
         for visual in plan.visuals().iter().rev() {
-            if visual.closing {
+            if visual.frozen {
                 if let Some(previous) = previous {
-                    self.exit(view, visual, previous, &mut remaining);
+                    self.frozen(view, visual, previous, &mut remaining);
                 }
                 continue;
             }
@@ -373,7 +373,7 @@ impl Receipt {
         })
     }
 
-    fn exit(&mut self, view: View, visual: &Visual, previous: &Self, remaining: &mut u64) {
+    fn frozen(&mut self, view: View, visual: &Visual, previous: &Self, remaining: &mut u64) {
         let Some(body) = previous
             .bodies
             .iter()
