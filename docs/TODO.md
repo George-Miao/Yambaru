@@ -4,7 +4,7 @@ Use the [delivery map](#delivery-map) to find a stage. Each checklist has expand
 
 See [AGENTS.md](../AGENTS.md) for ownership and review, and the README for the [target demo](../README.md#target-demo), [runtime contracts](../README.md#architecture) and [test fixtures](../README.md#test-pipeline).
 
-**Active: private virtual displays (S11.3).** Serve one isolated headless display with explicit dimensions, refresh and permission to take local screenshots. Verify two running displays independently. The manual Framework trial is prepared but still needs authorization. Gate A needs physical pad and HDR evidence, B needs the native demo and C needs the deferred performance work.
+**Active: opt-in asynchronous flips (S11.4).** Check the committed surface hint, output policy and DRM capability independently. Preserve synchronized presentation if any check fails. The Framework trial is prepared but still needs authorization. Gate A needs physical pad and HDR evidence, B needs the native demo and C needs the deferred performance work.
 
 ## Delivery map
 
@@ -690,13 +690,15 @@ Keep rendering on the session thread. The misses include software rendering and 
 
 **S10.2** Super+Escape releases a locked or confined pointer with or without shortcut inhibition. A real Wayland client saw relative deltas but no absolute movement while locked. Requesting a new constraint could not bypass release before a new pointer enter. Clipping followed the original movement through scaled tiles, input holes and rounded corners. A single surface commit changed both masks without consuming an inactive one-shot. The client checks also covered held clicks under popups, fractional child edges, an exclusive panel and the nested seat’s modifier masks.
 
+**Open regression check (S10.2).** The pinned WLCS `PointerConstraints.confined_pointer_movement_is_constrained` expects the last whole pixel (299) at the right and bottom edges of a 300-pixel surface. Yambaru reports the last in-bounds Wayland fixed-point coordinate (299 + 255/256). This also reproduces on `aea9f1b8`. The installed `yambaru-headless` check remains red on this case.
+
 ## S11
 
 **Gate D: specialist features** | Needs gate C | Qualify each item independently
 
 - [x] **S11.1** Policy: restore focus, slots and layouts across deck mode, grouped outputs, tiled scratch space and terminal replacement.
 - [x] **S11.2** Session: verify magnification and tablet mappings across zoom, rotation, scaling and output removal.
-- [ ] **S11.3** Graphics: validate ICC transforms, independent mirrors and private virtual displays per target.
+- [x] **S11.3** Graphics: validate ICC transforms, independent mirrors and private virtual displays per target.
 - [ ] **S11.4** Display: exercise multi-GPU import or copy, asynchronous flips, DRM leases, revocation and session recovery.
 - [ ] **Exit** Enable only tested device combinations, each with a verified fallback.
 
@@ -732,7 +734,9 @@ Keep rendering on the session thread. The misses include software rendering and 
 
 **S11.3** [Display ICC profiles](../README.md#display-icc-profiles) are opt-in for each SDR monitor. The CPU and Vulkan fixtures covered mixed primaries, dark steps, flat channel responses and calibrated SDR recovery after HDR. The optical reference adapts the source primaries to the ICC white independently. Hotplug restored the profile by connector. A rejected flip or reload kept the last displayed transform. Enabling and removing a profile left the screenshot and stream transforms alone. The VKMS guest compared scanout on both heads, including the first composed frame when an export displaced a direct primary. The installed session checked literal paths and rollback after a bad replacement. These results use synthetic profiles, not a measured Framework panel.
 
-**S11.3** [Presentation mirrors](../README.md#presentation-mirrors) show the owner’s public workspace, not another interactive desktop. The software and Vulkan checks isolated live captures, hid cursors and previews, and reloaded one projector’s exclusions while a second projector was behind. A late copy survived a public restack but lost permission after a lock, change of owner, protected app ID or overview. The software copy survived a declined submission. On dual VKMS, Pixman and Lavapipe exposed one output to clients. Scanout checksums isolated the two color transforms and confirmed black after unplug and during lock, including with only the projector connected. The PQ checks used a synthetic target. Private virtual displays remain open.
+**S11.3** [Presentation mirrors](../README.md#presentation-mirrors) show the owner’s public workspace, not another interactive desktop. The software and Vulkan checks isolated live captures, hid cursors and previews, and reloaded one projector’s exclusions while a second projector was behind. A late copy survived a public restack but lost permission after a lock, change of owner, protected app ID or overview. The software copy survived a declined submission. On dual VKMS, Pixman and Lavapipe exposed one output to clients. Scanout checksums isolated the two color transforms and confirmed black after unplug and during lock, including with only the projector connected. The PQ checks used a synthetic target.
+
+**S11.3** [Private virtual displays](../README.md#private-virtual-displays) expose one output per headless session. Two simultaneous desktops reported 640x480 at 59.94 Hz and 320x240 at 10 Hz. Only the opted-in session saved a still. Both consecutive PNGs matched every pixel of the requesting session and omitted the pointer. The other session kept delivering frame callbacks without publishing any files. Tests also covered a late draw, activation before readiness, lock and policy changes, mode bounds and fixture isolation. These results do not measure panel refresh.
 
 ## Deferred scope
 

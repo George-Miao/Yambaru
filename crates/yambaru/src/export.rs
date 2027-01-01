@@ -15,45 +15,84 @@ use yambaru_wayland::{Export, ExportPermit, Screenshot, Session};
 
 type Encoder = JoinHandle<io::Result<Image>>;
 
-/// Desktop input never arms the signal handler. Each destination owns at
-/// most one worker, and only the session thread can link a finished file.
-pub(super) struct Outputs {
-    signal: Option<Sink>,
+/// One publication point for local screenshots and opt-in SIGUSR1 exports.
+/// A native connector has its own GPU lease. A private display can request
+/// only the ordinary cursorless screenshot of its own confirmed workspace.
+pub struct Exports {
+    signal: Signal,
     screenshot: Option<(Screenshot, Encoder)>,
 }
 
-pub(super) enum Wake {
+enum Signal {
+    Off,
+    Native(Sink),
+    Virtual(Trigger),
+}
+
+/// A wake is consumed only after the display dispatches pending changes.
+pub struct Wake(Completion);
+
+enum Completion {
     Signal(Event),
     Screenshot(io::Result<Image>),
 }
 
-impl Outputs {
-    pub(super) fn new(connector: Option<String>, session: &Session) -> io::Result<Self> {
+impl Exports {
+    /// SIGUSR1 must already be blocked before runtime workers are started.
+    pub fn native(connector: Option<String>, session: &Session) -> io::Result<Self> {
+        let signal = match connector {
+            Some(name) => Signal::Native(Sink::open(name, Permission::current(session))?),
+            None => Signal::Off,
+        };
         Ok(Self {
-            signal: connector.map(|name| Sink::new(name, session)).transpose()?,
+            signal,
             screenshot: None,
         })
     }
 
-    pub(super) async fn wait(&mut self) -> io::Result<Wake> {
-        let signal = async { wait(&mut self.signal).await.map(Wake::Signal) };
+    pub(super) fn virtual_display(session: &Session) -> io::Result<Self> {
+        Ok(Self {
+            signal: Signal::Virtual(Trigger::after_presentation(Permission::current(session))?),
+            screenshot: None,
+        })
+    }
+
+    pub async fn wait(&mut self) -> io::Result<Wake> {
+        let signal = async {
+            let event = match &mut self.signal {
+                Signal::Off => pending().await,
+                Signal::Native(sink) => sink.wait().await?,
+                Signal::Virtual(trigger) => trigger.wait().await?,
+            };
+            Ok(Wake(Completion::Signal(event)))
+        };
         let image = async {
             let Some((_, task)) = &mut self.screenshot else {
                 return pending().await;
             };
-            Ok(Wake::Screenshot(encoded(task).await))
+            Ok(Wake(Completion::Screenshot(encoded(task).await)))
         };
-        or(signal, image).await
+        or(image, signal).await
     }
 
-    pub(super) fn dispatch(&mut self, session: &mut Session, event: Option<Wake>) {
-        let signal = match event {
+    pub fn dispatch(&mut self, session: &mut Session, event: Option<Wake>) {
+        let signal = match event.map(|wake| wake.0) {
             None => None,
-            Some(Wake::Signal(event)) => Some(event),
-            Some(Wake::Screenshot(image)) => {
+            Some(Completion::Signal(event)) => Some(event),
+            Some(Completion::Screenshot(image)) => {
                 let (receipt, _) = self.screenshot.take().expect("completed PNG worker");
-                if session.finish_screenshot(receipt) {
-                    match image.and_then(|image| image.publish()) {
+                let published = session
+                    .finish_screenshot(receipt)
+                    .then(|| image.and_then(|image| image.publish()));
+                // Drain signals from the entire busy interval, including
+                // publication, before the operator can act on the saved path.
+                if let Signal::Virtual(trigger) = &self.signal
+                    && let Err(error) = trigger.drain()
+                {
+                    eprintln!("yambaru: screenshot failed: {error}");
+                }
+                if let Some(result) = published {
+                    match result {
                         Ok(path) => eprintln!("yambaru: screenshot saved: {}", path.display()),
                         Err(error) => eprintln!("yambaru: screenshot failed: {error}"),
                     }
@@ -61,8 +100,17 @@ impl Outputs {
                 None
             }
         };
-        if let Some(sink) = &mut self.signal {
-            sink.dispatch(session, signal);
+        match &mut self.signal {
+            Signal::Off => (),
+            Signal::Native(sink) => sink.dispatch(session, signal),
+            Signal::Virtual(trigger) => {
+                if let Some(Event::Request) = trigger.ingress(Permission::current(session), signal)
+                    && self.screenshot.is_none()
+                    && let Err(error) = session.request_virtual_screenshot()
+                {
+                    eprintln!("yambaru: screenshot failed: {error}");
+                }
+            }
         }
         if self.screenshot.is_none()
             && let Some((receipt, frame)) = session.take_screenshot()
@@ -88,11 +136,15 @@ async fn encoded(task: &mut Encoder) -> io::Result<Image> {
 /// A single flight from signal receipt to publication. Never queue another
 /// generation's request behind a busy renderer or a slow filesystem.
 struct Sink {
-    signal: PollFd<SignalFd>,
+    trigger: Trigger,
     connector: String,
-    permission: Option<Permission>,
     permit: Option<ExportPermit>,
     state: State,
+}
+
+struct Trigger {
+    signal: PollFd<SignalFd>,
+    permission: Option<Permission>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -149,48 +201,48 @@ enum State {
     },
 }
 
-pub(super) enum Event {
+enum Event {
     Request,
     Encoded(io::Result<Image>),
 }
 
-async fn wait(sink: &mut Option<Sink>) -> io::Result<Event> {
-    let Some(sink) = sink else {
-        return pending().await;
-    };
-    let encode = async {
-        let State::Encoding { task, .. } = &mut sink.state else {
-            return pending().await;
-        };
-        Ok(Event::Encoded(encoded(task).await))
-    };
-    let signal = async {
-        loop {
-            sink.signal.read_ready().await?;
-            if sink.signal.read_signal()?.is_some() {
-                return Ok(Event::Request);
-            }
-        }
-    };
-    or(encode, signal).await
-}
-
-impl Sink {
-    fn new(connector: String, session: &Session) -> io::Result<Self> {
-        Self::open(connector, Permission::current(session))
-    }
-
-    fn open(connector: String, permission: Option<Permission>) -> io::Result<Self> {
+impl Trigger {
+    fn new(permission: Option<Permission>) -> io::Result<Self> {
         let mut mask = SigSet::empty();
         mask.add(SIGUSR1);
         let fd = SignalFd::with_flags(&mask, SfdFlags::SFD_NONBLOCK | SfdFlags::SFD_CLOEXEC)?;
         Ok(Self {
             signal: PollFd::new(fd)?,
-            connector,
             permission,
-            permit: None,
-            state: State::Idle,
         })
+    }
+
+    fn after_presentation(permission: Option<Permission>) -> io::Result<Self> {
+        let trigger = Self::new(permission)?;
+        // SIGUSR1 was blocked before the display existed. A coalesced
+        // startup signal cannot request a screenshot of its first frame.
+        trigger.signal.read_signal()?;
+        Ok(trigger)
+    }
+
+    async fn wait(&self) -> io::Result<Event> {
+        loop {
+            self.signal.read_ready().await?;
+            if self.signal.read_signal()?.is_some() {
+                return Ok(Event::Request);
+            }
+        }
+    }
+
+    // An encoder wake can win over a simultaneous signal. USR1 is a
+    // standard signal: one nonblocking read drains any coalesced request.
+    fn drain(&self) -> io::Result<()> {
+        if self.signal.read_signal()?.is_some() {
+            // Discard only the second request. Never replace the original
+            // permission error or a successful publication with Busy.
+            eprintln!("yambaru: SDR export failed: export in progress");
+        }
+        Ok(())
     }
 
     fn ingress(&mut self, permission: Option<Permission>, event: Option<Event>) -> Option<Event> {
@@ -207,6 +259,27 @@ impl Sink {
         }
         event.filter(|event| !matches!(event, Event::Request))
     }
+}
+
+impl Sink {
+    fn open(connector: String, permission: Option<Permission>) -> io::Result<Self> {
+        Ok(Self {
+            trigger: Trigger::new(permission)?,
+            connector,
+            permit: None,
+            state: State::Idle,
+        })
+    }
+
+    async fn wait(&mut self) -> io::Result<Event> {
+        let encode = async {
+            let State::Encoding { task, .. } = &mut self.state else {
+                return pending().await;
+            };
+            Ok(Event::Encoded(encoded(task).await))
+        };
+        or(encode, self.trigger.wait()).await
+    }
 
     fn sources_current(&self, session: &Session) -> bool {
         self.permit
@@ -215,7 +288,7 @@ impl Sink {
     }
 
     fn dispatch(&mut self, session: &mut Session, event: Option<Event>) {
-        let event = self.ingress(Permission::current(session), event);
+        let event = self.trigger.ingress(Permission::current(session), event);
         let result = match self.state {
             State::Encoding { .. } => self.encoding(
                 Lease::current(session, &self.connector),
@@ -294,21 +367,15 @@ impl Sink {
     }
 
     fn release(&mut self) -> io::Result<()> {
-        // An encoder wake can win over a simultaneous signal. USR1 is a
-        // standard signal: one nonblocking read drains any coalesced request.
-        let pending = self.signal.read_signal();
         self.permit = None;
         self.state = State::Idle;
-        if pending?.is_some() {
-            eprintln!("yambaru: SDR export failed: export in progress");
-        }
-        Ok(())
+        self.trigger.drain()
     }
 }
 
 /// The worker can only produce an unnamed inode. A completed PNG is linked
 /// exactly once by the session owner, after checking the live generation.
-pub(super) struct Image {
+struct Image {
     directory: File,
     file: File,
     path: PathBuf,
@@ -391,6 +458,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_first_private_frame_does_not_inherit_a_startup_request() {
+        let mask = SigSet::thread_get_mask().unwrap();
+        let mut blocked = SigSet::empty();
+        blocked.add(SIGUSR1);
+        blocked.thread_block().unwrap();
+        crate::Driver::Polling.runtime().unwrap().block_on(async {
+            nix::sys::signal::raise(SIGUSR1).unwrap();
+            let trigger = Trigger::after_presentation(Some(Permission {
+                lock: 0,
+                privacy: 0,
+            }))
+            .unwrap();
+            assert!(trigger.signal.read_signal().unwrap().is_none());
+            nix::sys::signal::raise(SIGUSR1).unwrap();
+            assert!(matches!(trigger.signal.read_signal(), Ok(Some(_))));
+        });
+        mask.thread_set_mask().unwrap();
+    }
+
+    #[test]
     fn completed_png_needs_uninterrupted_live_presentation() {
         let dir = tempfile::tempdir().unwrap();
         fs::set_permissions(dir.path(), Permissions::from_mode(0o700)).unwrap();
@@ -398,7 +485,7 @@ mod tests {
         let mut blocked = SigSet::empty();
         blocked.add(SIGUSR1);
         blocked.thread_block().unwrap();
-        yambaru::Driver::Polling.runtime().unwrap().block_on(async {
+        crate::Driver::Polling.runtime().unwrap().block_on(async {
             let initial = Permission {
                 lock: 0,
                 privacy: 0,
@@ -408,7 +495,7 @@ mod tests {
                 privacy: 2,
                 ..unlocked
             };
-            let mut sink = Some(Sink::open("Virtual-1".into(), Some(initial)).unwrap());
+            let mut sink = Sink::open("Virtual-1".into(), Some(initial)).unwrap();
             enum Loss {
                 Presentation,
                 Sources,
@@ -437,7 +524,7 @@ mod tests {
             ] {
                 let lease = Lease {
                     generation: 7,
-                    permission: sink.as_ref().unwrap().permission.unwrap(),
+                    permission: sink.trigger.permission.unwrap(),
                 };
                 let path = dir.path().to_owned();
                 let task = spawn_blocking(move || {
@@ -450,13 +537,12 @@ mod tests {
                         },
                     )
                 });
-                sink.as_mut().unwrap().state = State::Encoding {
+                sink.state = State::Encoding {
                     lease,
                     revoked: None,
                     task,
                 };
-                let event = wait(&mut sink).await.unwrap();
-                let sink = sink.as_mut().unwrap();
+                let event = sink.wait().await.unwrap();
                 if let Some(loss) = loss {
                     // The PNG is complete but unlinked. Recovery before
                     // processing the completion cannot restore permission.
@@ -467,7 +553,7 @@ mod tests {
                     sink.encoding(live, sources, None).unwrap();
                 }
                 nix::sys::signal::raise(SIGUSR1).unwrap();
-                let event = sink.ingress(Some(permission), Some(event));
+                let event = sink.trigger.ingress(Some(permission), Some(event));
                 let result = sink.encoding(
                     Ok(Lease {
                         permission,
@@ -477,7 +563,7 @@ mod tests {
                     event,
                 );
                 assert!(matches!(sink.state, State::Idle));
-                assert!(sink.signal.read_signal().unwrap().is_none());
+                assert!(sink.trigger.signal.read_signal().unwrap().is_none());
                 if let Some(failure) = failure {
                     assert_eq!(result.unwrap_err().kind(), failure);
                     assert!(fs::read_dir(dir.path()).unwrap().next().is_none());
@@ -501,15 +587,15 @@ mod tests {
                 ..restored
             });
             nix::sys::signal::raise(SIGUSR1).unwrap();
-            let request = wait(&mut sink).await.unwrap();
+            let request = sink.wait().await.unwrap();
             nix::sys::signal::raise(SIGUSR1).unwrap();
-            let active = sink.as_mut().unwrap();
+            let active = &mut sink.trigger;
             assert!(active.ingress(next, Some(request)).is_none());
             assert!(active.signal.read_signal().unwrap().is_none());
             nix::sys::signal::raise(SIGUSR1).unwrap();
-            let request = wait(&mut sink).await.unwrap();
+            let request = sink.wait().await.unwrap();
             assert!(matches!(
-                sink.as_mut().unwrap().ingress(next, Some(request)),
+                sink.trigger.ingress(next, Some(request)),
                 Some(Event::Request)
             ));
         });

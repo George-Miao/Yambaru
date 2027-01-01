@@ -1550,6 +1550,9 @@ impl Session {
     /// RGB from the actual headless image at physical pixel coordinates.
     #[cfg(feature = "test-input")]
     pub fn workspace_pixel(&self, head: usize, x: usize, y: usize) -> Option<[u8; 3]> {
+        if self.state.virtual_display.is_some() {
+            return None;
+        }
         self.workspace_output(head)?;
         let image = &self.outputs.iter().find(|output| output.id == head)?.image;
         if x >= image.width() || y >= image.height() {

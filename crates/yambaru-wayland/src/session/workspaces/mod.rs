@@ -592,6 +592,9 @@ impl Session {
     }
 
     pub fn workspace_replug(&mut self, head: usize) -> io::Result<OutputId> {
+        if self.state.virtual_display.is_some() {
+            return Err(invalid("a private desktop has one fixed output"));
+        }
         if self.native.is_some() {
             return Err(invalid("native heads are managed by the display"));
         }
@@ -624,7 +627,7 @@ impl State {
         self.start_workspaces(Policy::Lab)
     }
 
-    // Native desktop policy is independent of the renderer and never grants
+    // Desktop policy is independent of the renderer and never grants
     // the lab's input-method admission, even in builds with fixture support.
     pub(super) fn enable_desktop(&mut self) -> io::Result<()> {
         self.start_workspaces(Policy::Desktop)?;

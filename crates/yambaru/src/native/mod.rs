@@ -1,5 +1,4 @@
 mod config;
-mod export;
 mod launch;
 mod report;
 
@@ -13,7 +12,7 @@ use std::time::Instant;
 
 pub(super) use config::Source;
 use futures_lite::future::{or, zip};
-use yambaru::next;
+use yambaru::{Exports, next};
 use yambaru_ipc::{Handle, Pick, PickKind, Server};
 use yambaru_wayland::keyboard::Request;
 use yambaru_wayland::{Session, WindowConfig};
@@ -258,7 +257,7 @@ pub(super) async fn run(
     let handle = server.handle();
     let fixed_apps = (!desktop && source.is_some()).then(|| config.graphics.private_apps.clone());
     let mut session = bind(socket, target, config, move || handle.binding())?;
-    let mut export = export::Outputs::new(connector, &session)?;
+    let mut export = Exports::native(connector, &session)?;
     if desktop {
         session.install_placement_rules(rules);
         session.install_overview_corners(overview_corners);

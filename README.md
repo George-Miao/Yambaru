@@ -2123,6 +2123,41 @@ different Wayland name and export `YAMBARU_SOCKET` as a separate absolute path
 in a private directory for both Yambaru and its `yam` clients. Existing endpoints
 are not replaced.
 
+### Private virtual displays
+
+For one workspace with no physical or parent display, pass
+`--headless --virtual-output WIDTHxHEIGHT@HZ`. Plain `--headless` still
+creates the two fixture outputs. Each private session advertises one
+`Yambaru-0` at scale 1 and paces client frames at the requested refresh.
+Use 64 to 8192 pixels per side, up to 16,777,216 pixels total, and 1 to
+240 Hz with up to three decimal places.
+
+Use a separate mode 0700 runtime for each instance. In one terminal:
+
+```sh
+runtime=$(mktemp -d)
+printf 'Private runtime: %s\n' "$runtime"
+XDG_RUNTIME_DIR="$runtime" env -u YAMBARU_SOCKET \
+  ./result/bin/yambaru --headless --virtual-output 1600x900@59.94 \
+  --virtual-capture &
+display_pid=$!
+```
+
+After `WAYLAND_DISPLAY=yambaru-0` appears, run a Wayland client with
+`XDG_RUNTIME_DIR="$runtime" WAYLAND_DISPLAY=yambaru-0` and without an
+inherited `WAYLAND_SOCKET`. No input is taken from the current seat.
+
+**Capture is off by default.** The example opts in with `--virtual-capture`.
+Once the client has painted, `kill -USR1 "$display_pid"` requests one
+cursorless PNG of that workspace. Yambaru prints the saved path on stderr.
+The file is private to your user in the instance's runtime directory.
+Anyone allowed to signal this process can request a still. This does not
+expose stream or screenshot protocols to Wayland clients. A private runtime
+separates endpoints, not processes running as the same user.
+
+Stop the instance with `kill -TERM "$display_pid"` and `wait "$display_pid"`.
+Keep any wanted PNGs before removing the temporary directory.
+
 ## Native input and display
 
 The instructions below use the basic `--native` session, not the

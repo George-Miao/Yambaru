@@ -46,6 +46,10 @@ use super::{Session, State, server};
 const PERIOD: Duration = Duration::from_nanos(1_000_000_000_u64.div_ceil(15));
 const TIMEOUT: Duration = Duration::from_secs(5);
 
+pub(super) fn valid_size(width: i32, height: i32) -> bool {
+    Size::new(width, height).is_some()
+}
+
 #[derive(Default)]
 pub(super) struct Cast {
     peer: Option<display::Peer>,
@@ -325,7 +329,8 @@ impl Session {
 
 impl State {
     fn portal_ready(&self) -> bool {
-        self.keyboard_active
+        self.virtual_display.is_none()
+            && self.keyboard_active
             && !self.locked()
             && !self.heads.is_empty()
             && self.heads.iter().all(|head| {

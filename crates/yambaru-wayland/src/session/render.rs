@@ -113,6 +113,13 @@ pub(super) struct VirtualOutput {
     pub image: Image<'static, 'static>,
 }
 
+fn default_mode(size: (i32, i32)) -> Mode {
+    Mode {
+        size: size.into(),
+        refresh: 60_000,
+    }
+}
+
 impl State {
     pub(super) fn head(&mut self, id: usize) -> &mut Head {
         self.heads
@@ -140,6 +147,17 @@ impl State {
         w: i32,
         h: i32,
     ) -> io::Result<VirtualOutput> {
+        self.virtual_output_mode(id, x, scale, default_mode((w, h)))
+    }
+
+    pub(super) fn virtual_output_mode(
+        &mut self,
+        id: usize,
+        x: i32,
+        scale: f64,
+        mode: Mode,
+    ) -> io::Result<VirtualOutput> {
+        let (w, h) = (mode.size.w, mode.size.h);
         if w <= 0 || h <= 0 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -148,7 +166,7 @@ impl State {
         }
         let image = Image::new(FormatCode::X8R8G8B8, w as usize, h as usize, true)
             .map_err(io::Error::other)?;
-        let head = self.output(id, (x, 0).into(), scale, (w, h));
+        let head = self.output_mode(id, (x, 0).into(), scale, mode);
         Ok(VirtualOutput { id, head, image })
     }
 
@@ -159,11 +177,7 @@ impl State {
         scale: f64,
         size: (i32, i32),
     ) -> Output {
-        let mode = Mode {
-            size: size.into(),
-            refresh: 60_000,
-        };
-        self.output_mode(id, origin, scale, mode)
+        self.output_mode(id, origin, scale, default_mode(size))
     }
 
     pub(super) fn output_mode(

@@ -51,8 +51,8 @@ impl Session {
     /// KMS.
     #[cfg(feature = "test-input")]
     pub fn workspace_time(&mut self, at: Duration) -> io::Result<()> {
-        if self.native.is_some() {
-            return Err(invalid("manual motion requires a virtual display"));
+        if self.native.is_some() || self.state.virtual_display.is_some() {
+            return Err(invalid("manual motion requires a fixture display"));
         }
         let lab = self
             .state

@@ -2141,6 +2141,7 @@ dependencies = [
  "wayland-client",
  "yambaru-color-tests",
  "yambaru-core",
+ "yambaru-harness",
  "yambaru-ipc",
  "yambaru-kms",
  "yambaru-render",

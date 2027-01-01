@@ -1,19 +1,19 @@
 //! One filtered still, either for the private picker or for a file. Only
 //! file captures retain the selection through PNG encoding.
 
-use std::mem;
 use std::time::Instant;
+use std::{io, mem};
 
-use smithay::utils::{Physical, Point, Rectangle};
+use smithay::utils::{Physical, Point, Rectangle, Transform};
 use wayland_server::protocol::wl_surface::WlSurface;
 use yambaru_core::control::{Lifetime, Target};
 use yambaru_core::{OutputId, WorkspaceId};
 
 use super::{Frame, Recipient, Session, Source, State, TIMEOUT, Ticket, paint};
-use crate::session::Export;
 use crate::session::projected::pixel;
 use crate::session::render::crosshair;
 use crate::session::scene::{Layer, mapped_under};
+use crate::session::{Export, VirtualDisplay};
 
 type Pixel = Point<i32, Physical>;
 type Pixels = Rectangle<i32, Physical>;
@@ -29,6 +29,7 @@ pub(in crate::session) enum Selection {
 pub struct Screenshot(Frame, WorkspaceId);
 
 pub(super) struct Shot {
+    authority: Authority,
     source: Source,
     page: (WorkspaceId, u64),
     window: Option<Lifetime>,
@@ -36,6 +37,28 @@ pub(super) struct Shot {
     visible: Vec<(WlSurface, Lifetime)>,
     expires: Instant,
     phase: Phase,
+}
+
+// The seat and the operator are independent authorities, including while
+// the encoder holds the image. Neither can renew the other's request.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Authority {
+    Seat,
+    Operator,
+}
+
+impl Authority {
+    fn permits(self, state: &State) -> bool {
+        if !state.desktop() || state.locked() {
+            return false;
+        }
+        match self {
+            Self::Seat => state.virtual_display.is_none() && state.keyboard_active,
+            Self::Operator => state
+                .virtual_display
+                .is_some_and(VirtualDisplay::capture_enabled),
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -123,8 +146,7 @@ impl Shot {
         let now = Instant::now();
         now < self.expires
             && (!self.sampling() || state.cast.picker.as_ref().is_some_and(|p| now < p.expires))
-            && state.keyboard_active
-            && !state.locked()
+            && self.authority.permits(state)
             && self.source.current(state)
             && state
                 .workspaces
@@ -235,12 +257,7 @@ impl State {
     }
 
     fn shot_source(&self, output: OutputId) -> Option<Source> {
-        if !self.desktop()
-            || !self.keyboard_active
-            || self.locked()
-            || self.cast.grant.is_some()
-            || self.cast.shot.is_some()
-        {
+        if !Authority::Seat.permits(self) || self.cast.grant.is_some() || self.cast.shot.is_some() {
             return None;
         }
         self.capture_source(output)
@@ -279,7 +296,13 @@ impl State {
         };
         let cursor =
             (cursor && self.pointer_output() == Some(output)).then(|| source.pointer(self));
-        self.start_shot(source, window, area, Destination::File { cursor });
+        self.start_shot(
+            Authority::Seat,
+            source,
+            window,
+            area,
+            Destination::File { cursor },
+        );
     }
 
     pub(in crate::session::cast) fn start_sample(
@@ -297,11 +320,12 @@ impl State {
             return false;
         }
         let area = Pixels::new(point, (1, 1).into());
-        self.start_shot(source, None, area, Destination::Sample)
+        self.start_shot(Authority::Seat, source, None, area, Destination::Sample)
     }
 
     fn start_shot(
         &mut self,
+        authority: Authority,
         source: Source,
         window: Option<Lifetime>,
         area: Pixels,
@@ -315,6 +339,7 @@ impl State {
         self.cast.revision = source.frame.revision;
         self.cast.sampled.clear();
         self.cast.shot = Some(Box::new(Shot {
+            authority,
             source,
             page,
             window,
@@ -347,13 +372,53 @@ impl State {
 }
 
 impl Session {
+    /// Request one cursorless still of the confirmed private output. Only
+    /// the operator's explicit capture opt-in permits this request. A busy
+    /// or unconfirmed display cannot queue a request for a later scene.
+    pub fn request_virtual_screenshot(&mut self) -> io::Result<()> {
+        if !Authority::Operator.permits(&self.state) || self.idle_lock_due() {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        let state = &mut self.state;
+        if state.cast.shot.is_some() || state.cast.grant.is_some() || state.picking() {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        let [head] = state.heads.as_slice() else {
+            return Err(io::ErrorKind::NotFound.into());
+        };
+        let source = Source::new(state, head)
+            .filter(|source| {
+                head.id == 0
+                    && source.transform == Transform::Normal
+                    && source.scale == 1.
+                    && state
+                        .virtual_display
+                        .is_some_and(|d| d.mode() == source.mode)
+            })
+            .ok_or(io::ErrorKind::WouldBlock)?;
+        let area = Pixels::from_size(source.mode.size);
+        if !state.start_shot(
+            Authority::Operator,
+            source,
+            None,
+            area,
+            Destination::File { cursor: None },
+        ) {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        Ok(())
+    }
+
+    fn idle_lock_due(&self) -> bool {
+        self.idle_lock_deadline()
+            .is_some_and(|due| due <= Instant::now())
+    }
+
     pub(in crate::session) fn sync_screenshot(&mut self) {
         if let Some(shot) = &self.state.cast.shot
-            && (!self.portal_ready()
+            && ((shot.authority == Authority::Seat && !self.portal_ready())
                 || !shot.current(&self.state)
-                || self
-                    .idle_lock_deadline()
-                    .is_some_and(|due| due <= Instant::now()))
+                || self.idle_lock_due())
         {
             self.state.cancel_screenshot();
         }

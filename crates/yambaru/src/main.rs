@@ -15,6 +15,7 @@ use compio::runtime::fd::PollFd;
 use nix::sys::signal::{SIGINT, SIGTERM, SIGUSR1, SigSet};
 use nix::sys::signalfd::{SfdFlags, SignalFd};
 use yambaru::{Backend, Driver};
+use yambaru_wayland::VirtualDisplay;
 
 #[derive(Parser)]
 #[command(group(ArgGroup::new("mode").required(true).args(["probe", "headless", "nested", "native", "check_config"])))]
@@ -40,6 +41,21 @@ struct Args {
     /// Serve clients on virtual outputs.
     #[arg(long)]
     headless: bool,
+
+    /// Serve one private display instead of the headless pair (e.g.
+    /// 1600x900@59.94).
+    #[arg(
+        long,
+        requires = "headless",
+        conflicts_with_all = ["probe", "nested", "native", "check_config"],
+        value_name = "WIDTHxHEIGHT@HZ",
+        value_parser = virtual_output
+    )]
+    virtual_output: Option<VirtualDisplay>,
+
+    /// Allow one private PNG screenshot per SIGUSR1 on this virtual display.
+    #[arg(long, requires = "virtual_output", conflicts_with_all = ["probe", "nested", "native", "check_config"])]
+    virtual_capture: bool,
 
     /// Present in a window on the parent Wayland display.
     #[arg(long)]
@@ -91,6 +107,41 @@ struct Args {
     /// Select the session completion driver.
     #[arg(long, value_enum, default_value = "auto", conflicts_with = "probe")]
     driver: Driver,
+}
+
+// wl_output reports integer millihertz. Parse the decimal as written so
+// the advertised mode and its clock never disagree by a rounding step.
+fn virtual_output(value: &str) -> io::Result<VirtualDisplay> {
+    fn invalid() -> io::Error {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "expected WIDTHxHEIGHT@HZ, e.g. 1600x900@59.94",
+        )
+    }
+    fn number(part: &str) -> io::Result<u32> {
+        if !part.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(invalid());
+        }
+        part.parse().map_err(|_| invalid())
+    }
+    let (size, rate) = value.split_once('@').ok_or_else(invalid)?;
+    let (width, height) = size.split_once('x').ok_or_else(invalid)?;
+    let (hz, fraction) = match rate.split_once('.') {
+        None => (rate, 0),
+        Some((hz, digits)) if (1..=3).contains(&digits.len()) => {
+            (hz, number(digits)? * 10u32.pow(3 - digits.len() as u32))
+        }
+        _ => return Err(invalid()),
+    };
+    let refresh = number(hz)?
+        .checked_mul(1000)
+        .and_then(|mhz| mhz.checked_add(fraction))
+        .ok_or_else(invalid)?;
+    VirtualDisplay::new(
+        number(width)?.try_into().map_err(|_| invalid())?,
+        number(height)?.try_into().map_err(|_| invalid())?,
+        refresh,
+    )
 }
 
 fn main() -> ExitCode {
@@ -159,7 +210,13 @@ fn start(args: Args) -> io::Result<()> {
             shutdown,
         ));
     }
-    let backend = if args.nested {
+    let backend = if let Some(display) = args.virtual_output {
+        Backend::Private(if args.virtual_capture {
+            display.allow_capture()
+        } else {
+            display
+        })
+    } else if args.nested {
         Backend::Nested
     } else {
         Backend::Headless
@@ -351,6 +408,82 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn a_private_mode_needs_precise_dimensions_and_an_explicit_refresh() {
+        for (mode, mhz) in [
+            ("1280x720@60", 60_000),
+            ("1280x720@60.0", 60_000),
+            ("1280x720@59.94", 59_940),
+            ("1280x720@59.940", 59_940),
+            ("1280x720@59.999", 59_999),
+        ] {
+            let args =
+                Args::try_parse_from(["yambaru", "--headless", "--virtual-output", mode]).unwrap();
+            assert_eq!(
+                args.virtual_output,
+                Some(VirtualDisplay::new(1280, 720, mhz).unwrap())
+            );
+        }
+        for mode in [
+            "640x480",
+            "640@60",
+            "@60",
+            "640x480@",
+            "640x480@60.",
+            "640x480@.1",
+            "640x480@60.0001",
+            "640x480@6e1",
+            "640x480@+60",
+            "640x480@NaN",
+            "640x480@0",
+            "640x480@4294968",
+            "4294967360x64@60",
+            "8192x8192@60",
+            "640x480@60@120",
+        ] {
+            assert!(
+                Args::try_parse_from(["yambaru", "--headless", "--virtual-output", mode]).is_err(),
+                "{mode}"
+            );
+        }
+    }
+
+    #[test]
+    fn private_capture_cannot_arm_a_fixture_or_a_native_display() {
+        let mode = "--virtual-output=640x480@60";
+        for invalid in [
+            "--probe",
+            "--nested",
+            "--native",
+            "--check-config=desktop.toml",
+        ] {
+            for flags in [
+                [invalid, mode],
+                [mode, invalid],
+                [invalid, "--virtual-capture"],
+            ] {
+                assert!(
+                    Args::try_parse_from(["yambaru"].into_iter().chain(flags)).is_err(),
+                    "{flags:?}"
+                );
+            }
+        }
+        for flags in [
+            ["--headless", "--virtual-capture"],
+            [mode, "--virtual-capture"],
+            [mode, "--export-sdr=Yambaru-0"],
+        ] {
+            assert!(
+                Args::try_parse_from(["yambaru"].into_iter().chain(flags)).is_err(),
+                "{flags:?}"
+            );
+        }
+        assert!(
+            Args::try_parse_from(["yambaru", "--headless", mode, "--export-sdr=Yambaru-0"])
+                .is_err()
+        );
     }
 
     #[test]

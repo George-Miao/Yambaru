@@ -9,6 +9,10 @@ use std::time::Duration;
 use nix::sys::signal::{SIGINT, SIGTERM, Signal, kill};
 use nix::unistd::Pid;
 use rustix::event::{PollFd, PollFlags, poll};
+use tempfile::TempDir;
+
+#[path = "session/virtual_output.rs"]
+mod virtual_output;
 
 struct Session(Child);
 
@@ -17,6 +21,13 @@ impl Drop for Session {
         let _ = self.0.kill();
         let _ = self.0.wait();
     }
+}
+
+fn runtime() -> TempDir {
+    tempfile::Builder::new()
+        .permissions(Permissions::from_mode(0o700))
+        .tempdir()
+        .unwrap()
 }
 
 fn command(dir: &Path) -> Command {
@@ -64,8 +75,12 @@ impl Session {
         );
     }
 
-    fn stop(mut self, signal: Signal) {
+    fn signal(&self, signal: Signal) {
         kill(Pid::from_raw(self.0.id() as i32), signal).unwrap();
+    }
+
+    fn stop(mut self, signal: Signal) {
+        self.signal(signal);
         self.wait_for(PollFlags::HUP);
         assert!(self.0.wait().unwrap().success());
     }
@@ -73,9 +88,8 @@ impl Session {
 
 #[test]
 fn signals_bypass_occupied_ipc_and_only_release_owned_endpoints() {
-    let runtime = tempfile::tempdir().unwrap();
+    let runtime = runtime();
     let dir = runtime.path();
-    fs::set_permissions(dir, Permissions::from_mode(0o700)).unwrap();
     let first = Session::start(&mut command(dir), "first", "polling");
     let ipc = dir.join("second.sock");
     let second = Session::start(command(dir).env("YAMBARU_SOCKET", &ipc), "second", "auto");

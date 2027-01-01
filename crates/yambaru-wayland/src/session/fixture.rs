@@ -111,6 +111,9 @@ impl Session {
     }
 
     pub fn mirror(&mut self, id: usize, display: Display) -> io::Result<()> {
+        if self.gpu.is_none() {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
         let head = self.state.output(id, (0, 0).into(), 1., (640, 480));
         self.add_gpu_output(id, head)?;
         self.fixture_target(id, display)

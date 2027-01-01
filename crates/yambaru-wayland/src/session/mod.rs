@@ -31,6 +31,7 @@ use smithay::wayland::shell::xdg::decoration::XdgDecorationState;
 use smithay::wayland::shm::ShmState;
 use smithay::wayland::viewporter::ViewporterState;
 pub use transfer::GrabOwner;
+pub use virtual_display::VirtualDisplay;
 pub use workspaces::{
     Announcement, AppearanceRules, Background, Feedback, InitialPlacement, OverviewCorners,
     PlacementEffect, PlacementOutput, PlacementRules, PlacementWorkspace, SceneProfile,
@@ -67,6 +68,7 @@ mod server;
 mod shell;
 mod subsurface;
 mod transfer;
+mod virtual_display;
 mod workspaces;
 
 #[cfg(test)]
@@ -95,6 +97,9 @@ pub enum Target {
 
     /// One SDR window paced by the parent compositor.
     Nested,
+
+    /// A single isolated desktop paced at its advertised refresh rate.
+    Private(VirtualDisplay),
 
     /// Unscaled fixture output without vsync. Each dirty dispatch presents
     /// synchronously, so subsequent fixture input observes that exact frame.
@@ -185,6 +190,7 @@ struct State {
     trigger: Option<input::Trigger>,
     transfer: transfer::Transfer,
     native: bool,
+    virtual_display: Option<VirtualDisplay>,
     popup_grab: Option<PopupGrab<Self>>,
     space: Space<Window>,
     windows: Vec<(Window, Point<i32, Logical>)>,
@@ -227,6 +233,13 @@ impl Session {
                 Vec::new()
             }
             Target::Headless => vec![state.headless_output(0)?, state.headless_output(1)?],
+            Target::Private(display) => {
+                state.virtual_display = Some(display);
+                state.enable_desktop()?;
+                let output = state.virtual_output_mode(0, 0, 1.0, display.mode())?;
+                state.connect_workspace(0, &output.head, &output.head.name())?;
+                vec![output]
+            }
             Target::Virtual { width, height } => {
                 let output = state.virtual_output(0, 0, 1.0, width, height)?;
                 state
@@ -375,6 +388,13 @@ impl Session {
                     .filter_map(|head| self.state.virtual_deadline(head.id)),
             )
             .min()
+            .map(|due| {
+                if self.state.virtual_display.is_some() {
+                    due.max(self.next_frame)
+                } else {
+                    due
+                }
+            })
     }
 
     fn layout_deadline(&self) -> Option<Instant> {
@@ -438,9 +458,11 @@ impl Session {
                 self.state.dirty = !nested.present(&mut self.state, &mut self.renderer)?;
             }
         }
-        let deadline = self.paint_deadline();
-        let now = Instant::now();
-        let due = deadline.is_some_and(|time| time <= now);
+        self.dispatch_virtual(Instant::now())
+    }
+
+    fn dispatch_virtual(&mut self, now: Instant) -> io::Result<bool> {
+        let due = self.paint_deadline().is_some_and(|time| time <= now);
         if self.state.workspaces.is_some() {
             // A virtual desktop waiting for configure acknowledgements
             // must keep its last presented tiles. Publishing ordinary
@@ -452,9 +474,15 @@ impl Session {
                 let all = self.layout_deadline().is_some_and(|at| at <= now);
                 if all {
                     self.state.dirty = false;
-                    self.next_frame = now + REFRESH;
                 }
                 self.present_workspace_heads(all, now)?;
+                // A late draw must not make the next callback immediately
+                // eligible. Both layout and animation consume the same slot.
+                if let Some(display) = self.state.virtual_display {
+                    self.next_frame = Instant::now().max(now) + display.interval();
+                } else if all {
+                    self.next_frame = now + REFRESH;
+                }
             }
             return self.finish_dispatch();
         }
@@ -587,6 +615,9 @@ impl Session {
             TestInput::Resize(w, h) => state.resize(w, h),
             TestInput::Close => state.close(),
             TestInput::RemoveOutput(id) => {
+                if state.virtual_display.is_some() {
+                    return;
+                }
                 #[cfg(feature = "test-input")]
                 if self.native.is_none()
                     && let Some(gpu) = &mut self.gpu
@@ -667,6 +698,7 @@ impl State {
             trigger: None,
             transfer: transfer::Transfer::default(),
             native: false,
+            virtual_display: None,
             popup_grab: None,
             space: Space::default(),
             windows: Vec::new(),

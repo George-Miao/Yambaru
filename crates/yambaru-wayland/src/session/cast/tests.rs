@@ -2,6 +2,7 @@
 //! without sleeps. The renderer tests share this private socketpair client.
 
 mod mirror;
+mod private;
 
 use std::fs::File;
 use std::io::ErrorKind;
