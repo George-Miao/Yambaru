@@ -7,7 +7,7 @@ use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::utils::Transform;
 use smithay::wayland::compositor::{send_surface_state, with_states};
 use smithay::wayland::fractional_scale::with_fractional_scale;
-use smithay::wayland::shell::xdg::{SurfaceCachedState, ToplevelSurface};
+use smithay::wayland::shell::xdg::{SurfaceCachedState, ToplevelSurface, XdgToplevelSurfaceData};
 use wayland_protocols::xdg::shell::server::xdg_toplevel::State as XdgState;
 use yambaru_color::style::Style;
 use yambaru_core::control::{Control, Target};
@@ -47,6 +47,9 @@ pub(super) struct Client {
     pub(super) initial: Option<Initial>,
     // Resolved on identity or policy change, never in a frame's paint loop.
     pub(super) style: Option<Style>,
+    // Configured fullscreen area for the published content. The client's
+    // geometry may be smaller (letterbox) or a simulated tile on another page.
+    pub(super) fullscreen: Option<Size>,
     role: Role,
     respond: bool,
 }
@@ -202,6 +205,7 @@ impl Workspaces {
             urgent: false,
             role: Role::Attached(None, Configures::default()),
             respond: false,
+            fullscreen: None,
         });
     }
 
@@ -492,6 +496,22 @@ impl Workspaces {
             }
         };
         committed.expect("attach requires an acknowledged configure");
+        // Read the applied role only when this root's buffers are published.
+        // A newer configure can already be pending after a page reversal;
+        // its ack, and even a fenced commit, do not change drawable pixels.
+        client.fullscreen = with_states(top(window).wl_surface(), |data| {
+            let role = data
+                .data_map
+                .get::<XdgToplevelSurfaceData>()
+                .unwrap()
+                .lock()
+                .unwrap();
+            let state = &role.current;
+            let size = state
+                .size
+                .filter(|_| state.states.contains(XdgState::Fullscreen))?;
+            Size::new(size.w as u32, size.h as u32)
+        });
         if app_changed {
             client.style = self.appearance.matched(window);
         }

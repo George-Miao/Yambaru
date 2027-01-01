@@ -302,7 +302,7 @@ impl Picture {
         lab: &Workspaces,
         view: View,
         profile: SceneProfile,
-        changed: bool,
+        fullscreen: bool,
     ) -> Pose {
         let target = view.target;
         let lifetime = lab.scene.control().lifetime(target).expect("mapped view");
@@ -320,7 +320,13 @@ impl Picture {
             (d.workspace != target.placement.workspace && d.preview.is_none())
                 || matches!(d.preview, Some(Preview::Switch { .. }))
         });
-        let motion = if direct || timing == Timing::REDUCED {
+        // Only the old image can grow into fullscreen. Projecting the new
+        // layout into the previous tile compresses its contents for a frame
+        // or more. This also applies when the reply races a page reversal.
+        let ready = fullscreen
+            && lab.clients[&lab.members[&target.placement.window]].fullscreen
+                == Some(view.slot.size);
+        let motion = if direct || ready || timing == Timing::REDUCED {
             Motion::track(view.slot)
         } else if arriving {
             if let Some(saved) = prior.and_then(|p| p.resume(lab, view, lifetime, self.at, timing))
@@ -340,7 +346,8 @@ impl Picture {
                 .find(|v| v.lifetime == lifetime && !v.frozen)
         }) {
             let mut motion = prev.motion;
-            if changed || prev.stretch.is_some() {
+            let was_fullscreen = shown.is_some_and(|d| d.targets.fullscreen == Some(target));
+            if fullscreen != was_fullscreen || prev.stretch.is_some() {
                 return Pose::expand(lab, view, prev, self.at, timing);
             } else if prev.direct {
                 motion.settle(prev.sample, view.slot, self.at, timing);

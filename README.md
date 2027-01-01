@@ -2035,9 +2035,11 @@ follows the displayed window, not its destination, shadow or clipped corners.
 A closing image cannot take input.
 
 Durations are whole milliseconds from 0 to 2000. Zero skips that transition.
-Entering or leaving fullscreen moves all four window edges together over
-`resize_ms`. The window keeps its height when the new buffer is wider. Reversing
-partway starts from the last displayed size, not the abandoned destination.
+`Super+F` and an application's fullscreen request show the new layout at its
+full size on the first frame that carries it. If the app is slow to resize,
+only the old image grows while you wait. A different aspect ratio is centered
+without stretching the new image. Restore animates from the last displayed
+edges over `resize_ms`.
 Workspace shortcuts slide both pages together over `move_ms`. The next page
 enters from below, or from the right in a vertical layout. Reverse a switch
 and both pages continue from the last displayed position. Direct drags and

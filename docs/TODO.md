@@ -4,7 +4,7 @@ Use the [delivery map](#delivery-map) to find a stage. Each checklist has expand
 
 See [AGENTS.md](../AGENTS.md) for ownership and review, and the README for the [target demo](../README.md#target-demo), [runtime contracts](../README.md#architecture) and [test fixtures](../README.md#test-pipeline).
 
-**Active: fullscreen motion and comparison profiling (S06.4, S10.1).** Reproduce the reported shrink before fullscreen. Compare niri and Hyprland motion and rendering with Yambaru, then measure a common application workload before optimizing. Keep the [timed Framework recovery check](#s07) pending fresh approval. Gate A needs physical pad and HDR evidence. Gate B needs the native demo. Gate C needs the [pointer confinement check](#s10) and performance qualification. Gate D still needs physical device combinations.
+**Active: fullscreen motion and comparison profiling (S06.4, S10.1).** Fullscreen pixel checks passed. Match niri timing and measure the common application workload before optimizing. Keep the [timed Framework recovery check](#s07) pending fresh approval. Gate A needs physical pad and HDR evidence. Gate B needs the native demo. Gate C needs the [pointer confinement check](#s10) and performance qualification. Gate D still needs physical device combinations.
 
 ## Delivery map
 
@@ -282,7 +282,8 @@ Super+Shift+Space switches the focused window between floating and tiled. Its pl
 - [x] **S06.2** Expose workspace, tag, control and attention state without overlaying windows. Focus or reveal a neighbor, respect popup and modal grabs, and move, share, resize or pan with drag guides, edge scrolling and cancellation.
 - [x] **S06.3** Remember XKB layouts globally or per window. Set repeat and shortcut cooldowns, respect shortcut inhibition and pair releases across reload and unplug. Apply typing suppression, natural scroll and handedness. Handle lid and tablet switches. Keep input method popups with the active editor.
 - [x] **S06.4** Use the displayed window shape for painting and pointer input. Draw rounded corners, focus rings, shadows and opacity. Set transition timings or use reduced motion. Keep the last working effect when a replacement fails.
-- [ ] **S06.4** Eliminate the reported shrink before fullscreen, including actual desktop shortcuts with asynchronous resize. Compare the motion curve and visible edges with niri.
+- [x] **S06.4** Show the committed fullscreen layout immediately, without compressing its contents. Verify keyboard and application requests, delayed commits, page reversals and failed flips.
+- [ ] **S06.4** Finish the desktop animation timing comparison with niri, including interrupted switches and restore. Check the feel on the Framework after recovery is cleared.
 - [x] **Exit** The integrated navigation checks passed mixed-scale transfers, cancelled gestures, modal grabs, IME focus, held keys across reload and unplug. In `yambaru-navigation-vm`, the completed four-finger swipe switched workspaces once. The cancelled swipe and three-finger file drag did not switch. This software result does not replace the [physical pad checks](#s02) or [Gate A](#s04).
 
 <details>
@@ -305,6 +306,8 @@ Super+Shift+Space switches the focused window between floating and tiled. Its pl
 **S06.4** After unplug during a resize, the surviving display needs no extra animation frames. The headless check verifies that advancing animation time leaves only the withdrawn display's five-second Wayland cleanup timer, with its original deadline.
 
 **S06.4** The original edge checks covered height, reversal, neighboring tiles and a half-pixel inset at 150%, but a solid window hid distortion inside it. On the [reference revision](references/Compositor-Motion.md), the first confirmed Vulkan frame after Super+F compressed an 80 px stripe to 40 px while the outer edges stayed 320 px apart. A client request did the same. Delaying the 640 px buffer until 33 ms put a 51 px stripe in a 405 px window. With no resize interpolation the stripe stayed 80 px.
+
+**S06.4** A fullscreen response now gets its resting fit immediately. The same 80 px landmark stays 80 px across Super+F, a rejected presentation and the successful retry. A failed flip keeps the previous input boundary. A reply to the first fullscreen configure, latched on the departing workspace, keeps its width and regains full input on reversal even with another resize pending. Headless clients also verify a delayed reply during a workspace slide, a square letterbox, a half-pixel inset at 150% and a restore interrupted by closing or switching pages. An isolated DRM timeline held a synchronized child past the layout deadline. The last visible tile and its input stayed at the left edge until the fence signaled; the next frame showed the full 640 px layout.
 
 **S06.4** Workspace shortcuts and swipes move both pages along the same edge. Reversals and interrupted swipes start from the last displayed positions, including a partially resized window. Headless clients check both axes, a 150% output, modal focus, a layout change on release and a third workspace requested before a flip. Vulkan readback checks the moving contents on both sides, pointer ownership and omission of the departing page from capture.
 

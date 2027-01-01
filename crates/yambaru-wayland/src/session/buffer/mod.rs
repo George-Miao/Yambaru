@@ -34,6 +34,8 @@ use smithay::wayland::compositor::{
     TraversalAction, with_states, with_surface_tree_downward,
 };
 pub(super) use stack::with_tree;
+#[cfg(test)]
+pub(super) use tests::hold_acquire;
 use upload::{Content, Job, Releases};
 use wayland_protocols::wp::color_management::v1::server::wp_image_description_info_v1::WpImageDescriptionInfoV1;
 use wayland_server::backend::GlobalId;

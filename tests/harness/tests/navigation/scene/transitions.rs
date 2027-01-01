@@ -32,6 +32,18 @@ fn motion(server: &Server) {
     );
 }
 
+fn idle_until(server: &Server, ms: u64) {
+    let before = server.call(move |s| {
+        assert_eq!(s.workspace_scene_active(0), Some(false));
+        assert_eq!(s.workspace_scene_active(1), Some(false));
+        let before = s.workspace_frame().unwrap();
+        s.workspace_time(std::time::Duration::from_millis(ms))
+            .unwrap();
+        before
+    });
+    server.call(move |s| assert_eq!(s.workspace_frame(), Some(before)));
+}
+
 fn enable(server: &Server) {
     server.refresh(|s| {
         s.set_workspace_scene(SceneProfile {
@@ -63,26 +75,20 @@ fn grow(runtime: &Path, server: &Server) {
             BLUE,
             "new buffer shrank inside the old slot"
         );
-        assert_ne!(pixel(s, 0, 520, 240), BLUE, "jumped to fullscreen");
+        assert_eq!(pixel(s, 0, 639, 479), BLUE);
+        assert_eq!(s.workspace_scene_active(0), Some(false));
     });
-    advance(server, 60);
-    server.call(|s| {
-        assert_eq!(pixel(s, 0, 160, 468), BLUE);
-        assert_eq!(pixel(s, 0, 352, 240), BLUE);
-    });
-    let edge = server.call(|s| (320..640).find(|&x| pixel(s, 0, x, 240) != BLUE).unwrap());
-    assert!((450..635).contains(&edge));
+    idle_until(server, 60);
     reset(&mut app);
     app.client.fullscreen(None).unwrap();
     accept(&mut app, 320, 480, GREEN);
-    server.call(move |s| {
-        assert_eq!(pixel(s, 0, edge - 1, 240), GREEN);
-        assert_ne!(pixel(s, 0, edge, 240), GREEN);
+    server.call(|s| {
+        assert_eq!(pixel(s, 0, 639, 479), GREEN);
         assert_eq!(pixel(s, 0, 160, 12), GREEN);
     });
     advance(server, 135);
-    server.call(move |s| {
-        assert_ne!(pixel(s, 0, edge - 1, 240), GREEN);
+    server.call(|s| {
+        assert_ne!(pixel(s, 0, 639, 240), GREEN);
         assert_eq!(pixel(s, 0, 325, 240), GREEN);
     });
     advance(server, 260);
@@ -106,12 +112,12 @@ fn fullscreen_reveals_the_neighbor_without_a_second_open() {
             enable(server);
             app.client.shell().1.set_fullscreen(None);
             accept(&mut app, 640, 480, BLUE);
-            advance(server, 50);
+            idle_until(server, 50);
             server.call(|s| {
                 assert_eq!(pixel(s, 0, 370, 240), BLUE);
-                assert_eq!(pixel(s, 0, 610, 240), GREEN);
+                assert_eq!(pixel(s, 0, 610, 240), BLUE);
             });
-            advance(server, 200);
+            idle_until(server, 200);
             server.call(|s| assert_eq!(pixel(s, 0, 610, 240), BLUE));
             reset(&mut app);
             app.client.fullscreen(None).unwrap();
@@ -133,9 +139,9 @@ fn fullscreen_reveals_the_neighbor_without_a_second_open() {
 
 #[test]
 #[ignore = "requires the opt-in headless workspace session"]
-fn late_fullscreen_reply_keeps_the_displayed_body_through_landing() {
+fn late_fullscreen_reply_lands_with_its_committed_aspect() {
     run(
-        "scene::transitions::late_fullscreen_reply_keeps_the_displayed_body_through_landing",
+        "scene::transitions::late_fullscreen_reply_lands_with_its_committed_aspect",
         |runtime, server| {
             motion(server);
             let mut app = window(runtime, server, 0, "Letterbox", RED);
@@ -161,18 +167,18 @@ fn late_fullscreen_reply_keeps_the_displayed_body_through_landing() {
                 assert_eq!(pixel(s, 0, 630, 24), RED);
                 assert_eq!(s.workspace_scene_active(0), Some(false));
             });
-            // A late client that kept its square aspect should ease to the
-            // centered 480x480 body, never pop back into a smaller rectangle.
+            // A late square response gets its real centered 480x480 fit on
+            // the first receipt, not a distorted frame at the old aspect.
             assert!(app.client.ack_configure());
             let id = app.client.commit_acked(480, 480, BLUE).unwrap();
             app.expect(Event::Frame(id));
-            server.call(|s| assert_eq!(pixel(s, 0, 630, 24), BLUE));
-            advance(server, 255);
             server.call(|s| {
-                assert_ne!(pixel(s, 0, 635, 240), BLUE);
-                assert_eq!(pixel(s, 0, 580, 240), BLUE);
+                assert_ne!(pixel(s, 0, 79, 24), BLUE);
+                assert_eq!(pixel(s, 0, 80, 24), BLUE);
+                assert_eq!(pixel(s, 0, 559, 455), BLUE);
+                assert_ne!(pixel(s, 0, 560, 455), BLUE);
             });
-            advance(server, 400);
+            idle_until(server, 400);
             server.call(|s| {
                 assert_eq!(pixel(s, 0, 80, 240), BLUE);
                 assert_eq!(pixel(s, 0, 559, 240), BLUE);
@@ -185,15 +191,18 @@ fn late_fullscreen_reply_keeps_the_displayed_body_through_landing() {
 
 #[test]
 #[ignore = "requires the opt-in headless workspace session"]
-fn closing_mid_expansion_preserves_the_displayed_fit() {
+fn closing_mid_restore_preserves_the_displayed_fit() {
     run(
-        "scene::transitions::closing_mid_expansion_preserves_the_displayed_fit",
+        "scene::transitions::closing_mid_restore_preserves_the_displayed_fit",
         |runtime, server| {
             motion(server);
             let mut app = window(runtime, server, 0, "Fading", RED);
             enable(server);
             app.client.shell().1.set_fullscreen(None);
-            accept(&mut app, 640, 480, BLUE);
+            accept(&mut app, 640, 480, GREEN);
+            reset(&mut app);
+            app.client.fullscreen(None).unwrap();
+            accept(&mut app, 320, 480, BLUE);
             advance(server, 40);
             server.call(|s| assert_eq!(pixel(s, 0, 160, 8), BLUE));
             app.client.close().unwrap();
@@ -209,9 +218,9 @@ fn closing_mid_expansion_preserves_the_displayed_fit() {
 
 #[test]
 #[ignore = "requires the opt-in headless workspace session"]
-fn fractional_letterbox_keeps_the_same_edge_on_fullscreen_entry() {
+fn fractional_letterbox_clears_on_the_first_fullscreen_frame() {
     run(
-        "scene::transitions::fractional_letterbox_keeps_the_same_edge_on_fullscreen_entry",
+        "scene::transitions::fractional_letterbox_clears_on_the_first_fullscreen_frame",
         |runtime, server| {
             motion(server);
             let mut app = window(runtime, server, 1, "Odd height", RED);
@@ -239,10 +248,19 @@ fn fractional_letterbox_keeps_the_same_edge_on_fullscreen_entry() {
             assert_eq!(edge[1], RED);
             app.client.shell().1.set_fullscreen(None);
             accept(&mut app, 640, 480, BLUE);
-            let entered = top();
-            assert_eq!(entered[0], edge[0]);
-            assert_eq!(entered[1], BLUE);
-            advance(server, 200);
+            server.call(|s| {
+                let (output, _) = crate::head(s, 1);
+                let fit = s
+                    .workspace_surface(super::owner(s, 1).window)
+                    .unwrap()
+                    .displayed(output)
+                    .unwrap()
+                    .fit();
+                assert!(fit.contains(800., 0.25));
+                assert_eq!(pixel(s, 1, 230, 0), BLUE);
+                assert_eq!(pixel(s, 1, 959, 719), BLUE);
+            });
+            idle_until(server, 200);
             server.call(|s| assert_eq!(pixel(s, 1, 230, 0), BLUE));
         },
     );
@@ -432,7 +450,11 @@ fn fullscreen_and_page_motion_share_the_same_visible_edges() {
             pages.green.client.shell().1.set_fullscreen(None);
             accept(&mut pages.green, 640, 480, BLUE);
             let edge = || row().into_iter().take_while(|&p| p == BLUE).count();
-            assert_eq!(edge(), 320);
+            assert_eq!(edge(), 640);
+            reset(&mut pages.green);
+            pages.green.client.fullscreen(None).unwrap();
+            accept(&mut pages.green, 320, 480, BLUE);
+            assert_eq!(edge(), 640);
             advance(server, 95);
             let halfway = edge();
             assert!((321..640).contains(&halfway));
@@ -445,7 +467,7 @@ fn fullscreen_and_page_motion_share_the_same_visible_edges() {
             server.refresh(move |s| s.workspace_activate(second).unwrap());
             assert_eq!(edge(), halfway, "reversal discarded the displayed stretch");
             advance(server, 295);
-            assert_eq!(edge(), 640);
+            assert_eq!(edge(), 320);
         },
     );
 }
@@ -523,7 +545,10 @@ fn fullscreen_retains_the_moving_neighbor_until_covered() {
             advance(server, 60);
             reset(&mut pages.green);
             pages.green.client.shell().1.set_fullscreen(None);
-            accept(&mut pages.green, 640, 480, GREEN);
+            // Keep the old image in flight while the page continues to
+            // move. Wait for the real configure barrier to release it.
+            pages.green.configure(640, 480);
+            server.refresh(|s| s.input(Motion(612., 400., 1)));
             server.call(|s| {
                 assert_eq!(pixel(s, 0, 610, 460), BLUE);
                 assert_ne!(pixel(s, 0, 610, 140), BLUE);
@@ -533,6 +558,10 @@ fn fullscreen_retains_the_moving_neighbor_until_covered() {
                 assert_eq!(pixel(s, 0, 610, 140), BLUE);
                 assert_eq!(pixel(s, 0, 610, 460), BLUE);
             });
+            assert!(pages.green.client.ack_configure());
+            let full = pages.green.client.commit_acked(640, 480, GREEN).unwrap();
+            pages.green.expect(Event::Frame(full));
+            server.call(|s| assert_eq!(pixel(s, 0, 610, 460), GREEN));
             advance(server, 260);
             server.call(|s| assert_eq!(pixel(s, 0, 610, 460), GREEN));
             reset(&mut pages.green);

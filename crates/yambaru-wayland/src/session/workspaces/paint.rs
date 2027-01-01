@@ -899,10 +899,7 @@ impl State {
             .filter(|shown| shown.workspace == plan.workspace);
         let previous = prior.and_then(|shown| shown.targets.fullscreen);
         let pose = |picture: &Picture, lab: &Workspaces, view: View| {
-            profile.map(|profile| {
-                let changed = (previous == Some(view.target)) != (fullscreen == Some(view.target));
-                picture.pose(lab, view, profile, changed)
-            })
+            profile.map(|profile| picture.pose(lab, view, profile, fullscreen == Some(view.target)))
         };
         // Decide the temporary raise from this submission, including a late
         // reply that changes the landing shape after the old deadline.

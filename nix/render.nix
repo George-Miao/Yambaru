@@ -61,7 +61,9 @@ let
     grep -Fq 'test result: ok. 1 passed;' "$XDG_RUNTIME_DIR/feedback"
 
     ${validation}
-    validated ${tests}/yambaru_wayland session::buffer::tests:: --include-ignored
+    validated ${tests}/yambaru_wayland session::buffer::tests:: \
+      session::gpu::tests::workspace::transitions::fullscreen_waits_for_the_acquire_fence_after_the_layout_deadline --include-ignored
+    grep -Fq 'session::gpu::tests::workspace::transitions::fullscreen_waits_for_the_acquire_fence_after_the_layout_deadline ... ok' results
     grep -Fq 'explicit_points_cross_independent_drm_handles' results
     grep -Fq 'abandoned_planes_never_signal_a_listener_buffer_or_timeline' results
     grep -Fq 'newer_release_never_signals_through_a_held_or_abandoned_plane' results
@@ -126,6 +128,9 @@ in
         grep -Fq 'workspace scene: displayed motion and input verified' results
         # Keep --exact from silently skipping a renamed or mistyped case.
         set -- \
+          session::gpu::tests::workspace::transitions::fullscreen_never_squeezes_a_fixed_width_stripe \
+          session::gpu::tests::workspace::transitions::adjacent_workspaces_slide_together_in_both_directions \
+          session::gpu::tests::workspace::transitions::fullscreen_reply_on_a_departing_page_survives_reversal \
           session::gpu::tests::workspace::unanswered_resize_gates_only_the_affected_head \
           session::gpu::tests::workspace::passive_receipts_follow_only_visible_or_authority_changes \
           session::gpu::tests::workspace::damage::a_refresh_transition_can_flip_without_redrawing_an_idle_workspace \

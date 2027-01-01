@@ -8,7 +8,7 @@ use std::time::Duration;
 use yambaru_color::style::Role;
 use yambaru_core::control::{Lifetime, Target, View};
 use yambaru_core::geometry::{Point, Rect};
-use yambaru_core::layout::Mode;
+use yambaru_core::layout::{Expansion, Mode};
 use yambaru_core::motion::{Event, Motion, Sample, Timing, glide};
 use yambaru_core::navigation::{Axis, Preview};
 use yambaru_core::presented::{Body, Fit, Sizing};
@@ -459,16 +459,28 @@ impl Pane {
             .clients
             .get(lab.members.get(&target.placement.window)?)?;
         let geometry = client.surface()?.committed()?.geometry;
-        let slot = shift(self.sample.slot, by)?;
-        let clip = shift(self.clip, by)?.intersection(area)?;
+        // A departing page samples live client trees. A reply that arrived
+        // after departure must have the same fit as a newly active page,
+        // translated and cropped by the slide, without acquiring input.
+        let fullscreen = lab
+            .scene
+            .layout(target.placement.workspace)?
+            .active_expansion()
+            == Some((target.placement.window, Expansion::Fullscreen))
+            && client.fullscreen == Some(area.size);
+        let (slot, clip, sizing) = if fullscreen {
+            (area, area, Sizing::Contain)
+        } else {
+            (
+                self.sample.slot,
+                self.clip,
+                Sizing::Stretch(self.body.translated(by)),
+            )
+        };
+        let slot = shift(slot, by)?;
+        let clip = shift(clip, by)?.intersection(area)?;
         let style = client.style.or(lab.profile.map(|p| p.style))?;
-        let fit = Fit::posed(
-            geometry,
-            slot,
-            clip,
-            style.radius.into(),
-            Sizing::Stretch(self.body.translated(by)),
-        );
+        let fit = Fit::posed(geometry, slot, clip, style.radius.into(), sizing);
         let [l, t, r, b] = fit.clip();
         if l >= r || t >= b {
             return None;

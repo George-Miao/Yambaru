@@ -36,13 +36,17 @@ async fn animate(session: &mut Session) {
     settle(session).await;
 }
 
-fn commit(tile: &Tile, shm: &WlShm, width: i32, bands: [u8; 2]) {
+fn commit(tile: &Tile, shm: &WlShm, width: i32, bands: [u8; 2], stripe: usize) {
     let mut file = tempfile::tempfile().unwrap();
     let stride = width * 4;
     for shade in bands {
-        let block = [shade; 640 * 4 * 8];
+        let mut block = [shade; 640 * 4 * 8];
+        let block = &mut block[..stride as usize * 8];
+        for row in block.chunks_exact_mut(stride as usize) {
+            row[..stripe * 4].fill(224);
+        }
         for _ in 0..30 {
-            file.write_all(&block[..stride as usize * 8]).unwrap();
+            file.write_all(block).unwrap();
         }
     }
     let qh = tile.queue.handle();
@@ -62,7 +66,7 @@ async fn half_width(session: &mut Session, bands: [u8; 2]) -> (Tile, WlShm) {
     sync(session, &tile.conn, &mut queue, &mut client);
     tile.queue.dispatch_pending(&mut tile.app).unwrap();
     let shm = client.shm.unwrap();
-    commit(&tile, &shm, 320, bands);
+    commit(&tile, &shm, 320, bands, 0);
     (tile, shm)
 }
 
@@ -187,48 +191,179 @@ async fn width(session: &mut Session, tile: &Tile, shade: u8) -> f64 {
         .fit();
     let [x, y, r, b] = fit.bounds();
     assert_eq!([x, y, b], [0., 0., 480.]);
-    assert!(
-        r >= solid as f64 - 0.02 && r <= lit as f64 + 0.02,
-        "{r} vs {solid}..{lit}"
-    );
+    // The source quad ends at r. A partially covered last column can
+    // contribute only if its center is inside the half-open source.
+    assert_eq!(lit, (r - 0.5).ceil() as usize, "{r} vs {solid}..{lit}");
+    assert!(solid as f64 <= r + 0.02);
     r
 }
 
 #[test]
 #[ignore = "requires isolated Lavapipe"]
-fn fullscreen_ack_expands_the_tile_without_losing_height() {
+fn fullscreen_never_squeezes_a_fixed_width_stripe() {
     render_desktop(async |session| {
         desktop(session);
         let (mut tile, shm) = half_width(session, [73; 2]).await;
         assert_eq!(width(session, &tile, 73).await, 320.);
+        // A fixed-width landmark stands in for terminal columns. Solid
+        // fills alone miss a full buffer squeezed into a half-width tile.
+        let check_stripe = |s: &Session, width: usize| {
+            let pixels = s.resolved(0, Kind::Sdr).unwrap().1.as_chunks::<4>().0;
+            for y in [0, 240, 479] {
+                for x in 0..640 {
+                    let shade = if x < 80 {
+                        224
+                    } else if x < width {
+                        73
+                    } else {
+                        0
+                    };
+                    check(pixels, x, y, shade);
+                }
+            }
+        };
+        commit(&tile, &shm, 320, [73; 2], 80);
+        let frame = wait(session, 0).await;
+        check_stripe(session, 320);
+        assert!(session.flip(frame, session.state.started.elapsed(), frame.frame));
+        settle(session).await;
         animate(session).await;
-
-        tile.app.toplevel.as_ref().unwrap().set_fullscreen(None);
+        for (code, pressed, t) in [
+            (125, true, 2),
+            (33, true, 3),
+            (33, false, 4),
+            (125, false, 5),
+        ] {
+            session.input(TestInput::Key(code, pressed, t));
+        }
         tile.focus(session, true);
         assert_eq!(tile.app.fullscreen, Some(true));
-        commit(&tile, &shm, 640, [185; 2]);
-        assert_eq!(width(session, &tile, 185).await, 320.);
+        commit(&tile, &shm, 640, [73; 2], 80);
+        let rejected = wait(session, 0).await;
+        check_stripe(session, 640);
+        assert!(session.fail(rejected));
+        assert_eq!(
+            session.state.workspace_target_at((319., 8.).into()),
+            Some(tile.owner)
+        );
+        assert_eq!(session.state.workspace_target_at((320., 8.).into()), None);
+        let frame = wait(session, 0).await;
+        check_stripe(session, 640);
+        assert!(session.flip(frame, session.state.started.elapsed(), frame.frame));
+        settle(session).await;
+        assert_eq!(
+            session.state.workspace_target_at((639., 8.).into()),
+            Some(tile.owner)
+        );
+        assert_eq!(session.workspace_scene_active(0), Some(false));
 
-        let mut edge = 320.;
+        tile.app.toplevel.as_ref().unwrap().unset_fullscreen();
+        tile.focus(session, true);
+        assert_eq!(tile.app.fullscreen, Some(false));
+        commit(&tile, &shm, 320, [185; 2], 0);
+        assert_eq!(width(session, &tile, 185).await, 640.);
+        let mut edge = 640.;
         for at in [PERIOD / 5, PERIOD / 2] {
             session.workspace_time(at).unwrap();
-            if at == PERIOD / 5 {
-                let rejected = wait(session, 0).await;
-                assert!(session.fail(rejected));
-                assert_eq!(
-                    session.state.workspace_target_at((319., 8.).into()),
-                    Some(tile.owner)
-                );
-                assert_eq!(session.state.workspace_target_at((320., 8.).into()), None);
-            }
             let next = width(session, &tile, 185).await;
-            assert!(edge < next && next < 640., "{at:?}: {edge} -> {next}");
+            assert!(320. < next && next < edge, "{at:?}: {edge} -> {next}");
             edge = next;
             let hit = |x: f64| session.state.workspace_target_at((x, 8.).into());
             assert_eq!(hit(edge - 0.01), Some(tile.owner));
             assert_eq!(hit(edge), None);
         }
         session.workspace_time(PERIOD).unwrap();
-        assert_eq!(width(session, &tile, 185).await, 640.);
+        assert_eq!(width(session, &tile, 185).await, 320.);
+    });
+}
+
+#[test]
+#[ignore = "requires isolated Lavapipe"]
+fn fullscreen_reply_on_a_departing_page_survives_reversal() {
+    render_desktop(async |session| {
+        desktop(session);
+        let (_first, _first_shm) = half_width(session, FIRST).await;
+        settle(session).await;
+        session.state.shortcut(Action::NextWorkspace, None);
+        settle(session).await;
+        let (mut tile, shm) = half_width(session, [73; 2]).await;
+        settle(session).await;
+        animate(session).await;
+        // Ack the original request, but don't attach its buffer yet. The
+        // next workspace change withdraws size feedback for this window.
+        tile.app.toplevel.as_ref().unwrap().set_fullscreen(None);
+        tile.focus(session, true);
+        assert_eq!(tile.app.fullscreen, Some(true));
+        session.state.shortcut(Action::PreviousWorkspace, None);
+        settle(session).await;
+        // Do not dispatch the client queue for the replacement configure.
+        commit(&tile, &shm, 640, [73; 2], 80);
+        session.workspace_time(PERIOD / 5).unwrap();
+        for returning in [false, true] {
+            if returning {
+                session.state.shortcut(Action::NextWorkspace, None);
+            }
+            let frame = wait(session, 0).await;
+            let surface = session
+                .workspace_surface(tile.owner.placement.window)
+                .unwrap();
+            assert_eq!(surface.committed().unwrap().geometry.size.width(), 640);
+            assert_eq!(surface.awaiting_size(tile.owner), returning);
+            let pixels = session.resolved(0, Kind::Sdr).unwrap().1.as_chunks::<4>().0;
+            check(pixels, 160, 0, FIRST[1]);
+            for (x, shade) in [(0, 224), (79, 224), (80, 73), (639, 73)] {
+                check(pixels, x, 460, shade);
+            }
+            assert!(session.flip(frame, session.state.started.elapsed(), frame.frame));
+            settle(session).await;
+            assert_eq!(
+                session.state.workspace_target_at((639., 460.).into()),
+                returning.then_some(tile.owner)
+            );
+        }
+    });
+}
+
+#[test]
+#[ignore = "requires isolated Lavapipe, KVM timeline device and /dev/udmabuf"]
+fn fullscreen_waits_for_the_acquire_fence_after_the_layout_deadline() {
+    render_desktop(async |session| {
+        desktop(session);
+        let (mut tile, shm) = half_width(session, [73; 2]).await;
+        assert_eq!(width(session, &tile, 73).await, 320.);
+        animate(session).await;
+        let release = crate::session::buffer::hold_acquire(session, &tile.conn, &tile.root);
+        tile.app.toplevel.as_ref().unwrap().set_fullscreen(None);
+        tile.focus(session, true);
+        assert_eq!(tile.app.fullscreen, Some(true));
+        commit(&tile, &shm, 640, [73; 2], 80);
+        // The layout deadline can release the old frame, but the pending
+        // reply cannot recenter its image or move the input region.
+        let old = wait(session, 0).await;
+        let surface = session
+            .workspace_surface(tile.owner.placement.window)
+            .unwrap();
+        assert!(surface.awaiting_size(tile.owner));
+        assert_eq!(surface.committed().unwrap().geometry.size.width(), 320);
+        let pixels = session.resolved(0, Kind::Sdr).unwrap().1.as_chunks::<4>().0;
+        check(pixels, 0, 240, 73);
+        check(pixels, 320, 240, 0);
+        assert!(session.flip(old, session.state.started.elapsed(), old.frame));
+        assert_eq!(
+            session.state.workspace_target_at((0., 240.).into()),
+            Some(tile.owner)
+        );
+        assert_eq!(session.state.workspace_target_at((320., 240.).into()), None);
+        release();
+        let frame = wait(session, 0).await;
+        let pixels = session.resolved(0, Kind::Sdr).unwrap().1.as_chunks::<4>().0;
+        check(pixels, 79, 240, 224);
+        check(pixels, 80, 240, 73);
+        check(pixels, 639, 240, 73);
+        assert!(session.flip(frame, session.state.started.elapsed(), frame.frame));
+        assert_eq!(
+            session.state.workspace_target_at((639., 240.).into()),
+            Some(tile.owner)
+        );
     });
 }

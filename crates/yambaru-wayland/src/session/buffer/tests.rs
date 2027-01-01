@@ -371,11 +371,16 @@ impl Peer {
     }
 
     fn dma(&self, id: u32) -> wl_buffer::WlBuffer {
-        let qh = self.events.handle();
-        let params = self.client.dma.as_ref().unwrap().create_params(&qh, ());
+        self.client.dma(&self.events.handle(), id)
+    }
+}
+
+impl Client {
+    fn dma(&self, qh: &QueueHandle<Self>, id: u32) -> wl_buffer::WlBuffer {
+        let params = self.dma.as_ref().unwrap().create_params(qh, ());
         let plane = plane();
         params.add(plane.as_fd(), 0, 4, 128, 0, 0);
-        let buffer = params.create_immed(24, 16, XR24, params::Flags::empty(), &qh, id);
+        let buffer = params.create_immed(24, 16, XR24, params::Flags::empty(), qh, id);
         params.destroy();
         buffer
     }
@@ -1140,6 +1145,50 @@ fn open_timeline_device() -> File {
     assert_eq!(std::env::var("YAMBARU_RENDER_KVM").as_deref(), Ok("1"));
     let path = std::env::var("YAMBARU_RENDER_TIMELINE").unwrap();
     File::options().read(true).write(true).open(path).unwrap()
+}
+
+/// Delay an otherwise valid root transaction on a synchronized child. Its
+/// XDG state has already changed, but none of its pixels may be sampled yet.
+pub(in crate::session) fn hold_acquire(
+    session: &mut Session,
+    conn: &Connection,
+    root: &wl_surface::WlSurface,
+) -> impl FnOnce() + use<> {
+    let display = session.server.display.handle();
+    session
+        .state
+        .buffers
+        .gpu_mut()
+        .timelines
+        .install(&display, Some(Rc::new(open_timeline_device().into())));
+    let mut queue = conn.new_event_queue();
+    let qh = queue.handle();
+    let mut client = Client::default();
+    conn.display().get_registry(&qh, ());
+    conn.display().sync(&qh, ());
+    conn.flush().unwrap();
+    session.dispatch().unwrap();
+    queue.prepare_read().unwrap().read().unwrap();
+    queue.dispatch_pending(&mut client).unwrap();
+    let child = client.compositor.as_ref().unwrap().create_surface(&qh, ());
+    client
+        .sub
+        .as_ref()
+        .unwrap()
+        .get_subsurface(&child, root, &qh, ());
+    let device = open_timeline_device();
+    let (producer, first) = timeline(&device);
+    let (_, second) = timeline(&device);
+    let manager = client.explicit.as_ref().unwrap();
+    let sync = manager.get_surface(&child, &qh, ());
+    let acquire = manager.import_timeline(first.as_fd(), &qh, ());
+    let release = manager.import_timeline(second.as_fd(), &qh, ());
+    sync.set_acquire_point(&acquire, 0, 7);
+    sync.set_release_point(&release, 0, 8);
+    attach(&child, &client.dma(&qh, 1));
+    move || {
+        drm_ffi::syncobj::timeline_signal(device.as_fd(), &[producer], &[7]).unwrap();
+    }
 }
 
 fn timeline_device(peer: &mut Peer) -> File {
