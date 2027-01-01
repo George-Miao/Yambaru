@@ -1,5 +1,6 @@
 mod calibration;
 mod magnification;
+mod page;
 
 use std::fs::{self, File};
 use std::io::Write;

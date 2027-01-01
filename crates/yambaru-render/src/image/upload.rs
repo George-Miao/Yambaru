@@ -278,7 +278,7 @@ mod tests {
     }
 
     fn allocation(texture: &Texture) -> vk::DeviceMemory {
-        let Some(Memory::Upload(map)) = &texture.0.image.memory else {
+        let Some(Memory::Upload(map)) = &texture.0.image().memory else {
             panic!("expected a mapped upload")
         };
         map.memory

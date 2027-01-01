@@ -36,6 +36,10 @@ pub(crate) enum Audience {
     Display,
     Capture,
     Mirror,
+
+    // Local working light at the display's SDR diffuse white, before
+    // calibration, temperature, tone mapping or spatial dithering.
+    Page { white: u16, backdrop: bool },
 }
 
 pub(crate) struct Scene<'a> {
@@ -144,6 +148,9 @@ impl<'a> Scene<'a> {
         for (index, draw) in plan.draws.iter().chain(plan.cursor.as_ref()).enumerate() {
             if denied.get(index) != Some(&true) {
                 draw.validate()?;
+                if !public && let crate::image::Source::Page(slot) = &*draw.texture.0 {
+                    crate::page::validate(plan, windows, index, slot.transmittance())?;
+                }
             }
         }
         let glass = if let Some(panel) = panel {

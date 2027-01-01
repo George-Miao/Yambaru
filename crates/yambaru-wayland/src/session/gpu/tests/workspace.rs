@@ -30,6 +30,7 @@ mod groups;
 mod help;
 mod jumps;
 mod magnification;
+mod pages;
 mod recent;
 mod scratch;
 mod terminal;

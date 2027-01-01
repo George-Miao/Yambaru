@@ -24,6 +24,7 @@ use crate::session::workspaces::Hud;
 
 mod damage;
 mod layers;
+mod pages;
 mod primary;
 mod privacy;
 
@@ -101,6 +102,7 @@ impl Workspace {
         {
             receipt.current = false;
             receipt.history = None;
+            receipt.pages.clear();
         }
     }
 
@@ -159,6 +161,7 @@ struct Receipt {
     shell: Image,
     below: usize,
     windows: Vec<Window>,
+    pages: Vec<pages::Page>,
     bodies: Vec<Body>,
     fills: Vec<Fill>,
     hud: Option<Rc<Upload>>,
@@ -258,6 +261,7 @@ impl Head {
             shell: Image::default(),
             below: 0,
             windows: Vec::new(),
+            pages: Vec::new(),
             bodies: Vec::new(),
             fills: Vec::new(),
             hud: None,
@@ -445,6 +449,7 @@ impl Head {
                 cursor,
                 calibration,
             };
+            let cache = state.desktop() && !state.locked();
             let renderer = state.buffers.renderer();
             let frame = if let Ok((_, texture)) = source {
                 if let Some(out) = display.scanout.filter(|out| out.supports_xrgb_copy()) {
@@ -459,6 +464,10 @@ impl Head {
                     renderer.copy_xrgb(target, deadline, texture, plan.magnification)?
                 }
             } else {
+                if cache {
+                    next.prepare_pages(renderer, &pass, prior, display.scanout.is_some())?;
+                }
+                let damage = damage.and_then(|damage| next.page_damage(prior?, damage));
                 next.render(
                     renderer,
                     pass,
@@ -551,7 +560,17 @@ impl Receipt {
         };
         let offset = draws.len();
         let mut omitted = false;
+        let pages = self
+            .pages
+            .iter()
+            .filter(|page| shell.is_some() && page.active());
+        let mut runs = pages.clone().peekable();
+        let mut collapsed = 0;
+        let mut through = 0;
         for index in 0..=limit {
+            if index < through {
+                continue;
+            }
             if index == self.foreground
                 && let Some(shell) = shell
             {
@@ -566,6 +585,12 @@ impl Receipt {
                 }
             }
             if index < limit {
+                if let Some(page) = runs.next_if(|page| page.starts_at(index)) {
+                    draws.push(page.draw());
+                    collapsed += page.len();
+                    through = page.end();
+                    continue;
+                }
                 if denied.is_some() && scene.samples[index].kind.omitted(share) {
                     omitted = true;
                     continue;
@@ -634,10 +659,21 @@ impl Receipt {
             readback: false,
         };
         // Evidence and masks use receipt indices. Only the renderer sees
-        // the shell/fill prefix and the removal of whole snapshot groups.
-        if offset != 0 || omitted {
+        // the prefix, omitted snapshot groups and collapsed page runs.
+        if collapsed != 0 && collapsed == self.windows.len() {
+            windows = Cow::Borrowed(&[]);
+        } else if offset != 0 || omitted || collapsed != 0 {
             let mut removed = 0;
+            let mut runs = pages.peekable();
+            let mut end = 0;
             windows.to_mut().retain_mut(|window| {
+                if let Some(page) = runs.next_if(|page| page.starts_at(window.first)) {
+                    removed += page.len() - 1;
+                    end = page.end();
+                }
+                if window.first < end {
+                    return false;
+                }
                 if omitted && scene.samples[window.first].kind.omitted(share) {
                     removed += window.count;
                     false

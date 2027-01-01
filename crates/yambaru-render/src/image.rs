@@ -10,6 +10,7 @@ use yambaru_color::Calibration;
 
 use crate::device::{Gpu, Mapped};
 use crate::dmabuf::Allocation;
+use crate::frame::Slot;
 use crate::lease::Read;
 use crate::{Error, Format};
 
@@ -236,10 +237,39 @@ impl fmt::Debug for Texture {
     }
 }
 
-pub(crate) struct Source {
-    pub image: Image,
-    pub format: Format,
-    pub backing: Backing,
+pub(crate) enum Source {
+    Encoded {
+        image: Image,
+        format: Format,
+        backing: Backing,
+    },
+
+    // Keep the slot pinned through the last consuming flight. Its working
+    // image is already sampled and has no client format or ownership lease.
+    Page(Rc<Slot>),
+}
+
+impl Source {
+    pub fn image(&self) -> &Image {
+        match self {
+            Self::Encoded { image, .. } => image,
+            Self::Page(slot) => slot.working(),
+        }
+    }
+
+    pub fn format(&self) -> Option<Format> {
+        match self {
+            Self::Encoded { format, .. } => Some(*format),
+            Self::Page(_) => None,
+        }
+    }
+
+    pub fn backing(&self) -> Option<&Backing> {
+        match self {
+            Self::Encoded { backing, .. } => Some(backing),
+            Self::Page(_) => None,
+        }
+    }
 }
 
 pub(crate) enum Backing {
@@ -258,12 +288,12 @@ pub(crate) enum Backing {
 
 impl Texture {
     pub fn size(&self) -> [u32; 2] {
-        self.0.image.size
+        self.0.image().size
     }
 
     pub(crate) fn new(mut image: Image, format: Format, backing: Backing) -> Result<Self, Error> {
         image.bind_sampled()?;
-        Ok(Self(Rc::new(Source {
+        Ok(Self(Rc::new(Source::Encoded {
             image,
             format,
             backing,
@@ -273,15 +303,21 @@ impl Texture {
 
 impl Drop for Source {
     fn drop(&mut self) {
-        let gpu = &self.image.gpu;
-        if let Backing::DmaBuf { allocation, .. } = self.backing {
+        if let Self::Encoded {
+            image,
+            backing: Backing::DmaBuf { allocation, .. },
+            ..
+        } = self
+        {
             // No live texture or submission remains. Remove before dropping
             // the read, whose release callback may immediately reuse the
             // buffer.
-            gpu.imports
+            image
+                .gpu
+                .imports
                 .as_ref()
                 .expect("imported image")
-                .remove(allocation);
+                .remove(*allocation);
         }
     }
 }

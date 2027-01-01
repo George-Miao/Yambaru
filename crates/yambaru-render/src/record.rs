@@ -4,20 +4,23 @@ use yambaru_color::{Kind, Target};
 use crate::dmabuf::Write;
 use crate::frame::Slot;
 use crate::image::{Backing, Image, Source};
-use crate::passes::{Layer, Scene};
+use crate::passes::{Audience, Layer, Scene};
 use crate::scene::Destination;
 use crate::window::{edges, intersect};
 use crate::{Error, Texture, Window};
 
 impl Source {
     fn acquire(&self, cmd: vk::CommandBuffer) {
-        let gpu = &self.image.gpu;
-        let barrier = self
-            .image
+        let Some(backing) = self.backing() else {
+            return;
+        };
+        let image = self.image();
+        let gpu = &image.gpu;
+        let barrier = image
             .barrier()
             .new_layout(Layout::SHADER_READ_ONLY_OPTIMAL)
             .dst_access_mask(Access::SHADER_READ);
-        let barrier = match &self.backing {
+        let barrier = match backing {
             Backing::DmaBuf { .. } => barrier
                 .old_layout(Layout::GENERAL)
                 .src_queue_family_index(vk::QUEUE_FAMILY_FOREIGN_EXT)
@@ -37,7 +40,7 @@ impl Source {
         unsafe {
             gpu.raw.cmd_pipeline_barrier(
                 cmd,
-                if matches!(self.backing, Backing::Shm { .. }) {
+                if matches!(backing, Backing::Shm { .. }) {
                     Stage::HOST
                 } else {
                     Stage::ALL_COMMANDS
@@ -52,12 +55,12 @@ impl Source {
     }
 
     fn release(&self, cmd: vk::CommandBuffer) {
-        if !matches!(self.backing, Backing::DmaBuf { .. }) {
+        if !matches!(self.backing(), Some(Backing::DmaBuf { .. })) {
             return;
         }
-        let gpu = &self.image.gpu;
-        let barrier = self
-            .image
+        let image = self.image();
+        let gpu = &image.gpu;
+        let barrier = image
             .barrier()
             .old_layout(Layout::SHADER_READ_ONLY_OPTIMAL)
             .new_layout(Layout::GENERAL)
@@ -113,10 +116,15 @@ impl Slot {
             self.bind(pipeline.copy);
             let [x, y] = scene.magnification.pan();
             self.push(72, [x, y, scene.magnification.shift()]);
-            self.draw(&sources[0].0.image, rect);
+            self.draw(sources[0].0.image(), rect);
             self.end();
         } else {
             self.linear(scene, panel, hook, backdrop);
+            if matches!(scene.audience, Audience::Page { .. }) {
+                // Same queue, including the first display submission which
+                // can be recorded before the page fence has signalled.
+                self.sample(self.working());
+            }
         }
         for texture in sources {
             texture.0.release(cmd);
@@ -176,7 +184,7 @@ impl Slot {
         let pipeline = &self.gpu.pipeline;
         if let Some(calibration) = scene.calibration {
             self.bind(pipeline.calibrated);
-            self.bind_image(1, &calibration.table.0.image);
+            self.bind_image(1, calibration.table.0.image());
             // Nine row-major scalars immediately follow shift at byte 84.
             let m = calibration.profile().matrix();
             self.push::<9>(84, std::array::from_fn(|i| m[i / 3][i % 3].to_bits()));
@@ -208,11 +216,10 @@ impl Slot {
     }
 
     fn linear(&self, scene: &Scene<'_>, panel: vk::Pipeline, hook: vk::Pipeline, backdrop: bool) {
-        let white = scene
-            .dest
-            .color()
-            .unwrap_or(yambaru_color::Target::SDR)
-            .white();
+        let white = match scene.audience {
+            Audience::Page { white, .. } => white,
+            _ => scene.dest.color().unwrap_or(Target::SDR).white(),
+        };
         let pipeline = &self.gpu.pipeline;
         let working = self.working();
         if let Some(damage) = scene.damage {
@@ -237,6 +244,9 @@ impl Slot {
             if l < r && t < b {
                 self.clear(scene.repaint, 0.);
             }
+        } else if self.transmittance() {
+            let full = self.begin(working, vk::AttachmentLoadOp::DONT_CARE);
+            self.clear(full, 1.);
         } else {
             let _ = self.begin(working, vk::AttachmentLoadOp::CLEAR);
         }
@@ -253,7 +263,7 @@ impl Slot {
                         hook,
                         backdrop && w.animation.is_some(),
                     ),
-                    _ => self.compose(draws, white, vk::Offset2D::default()),
+                    _ => self.compose(draws, white, None),
                 }
             }
         };
@@ -310,7 +320,7 @@ impl Slot {
         let scratch = self.scratch.as_ref().expect("window attachment");
         let local = vk::Rect2D::default().extent(rect.extent);
         self.begin_area(scratch, vk::AttachmentLoadOp::CLEAR, local);
-        self.compose(draws, white, rect.offset);
+        self.compose(draws, white, Some(rect.offset));
         self.end();
         self.sample(scratch);
         let behind = if backdrop {
@@ -561,11 +571,16 @@ impl Slot {
         &self,
         layers: impl Iterator<Item = Layer<'a>>,
         white: u16,
-        origin: vk::Offset2D,
+        scratch: Option<vk::Offset2D>,
     ) {
         let white = f32::from(white);
-        let gpu = &self.gpu;
-        self.bind(gpu.pipeline.compose);
+        let origin = scratch.unwrap_or_default();
+        let pipeline = &self.gpu.pipeline;
+        self.bind(if scratch.is_none() && self.transmittance() {
+            pipeline.page
+        } else {
+            pipeline.compose
+        });
         for layer in layers {
             let (draw, mut rect) = match layer {
                 Layer::Sample(draw, rect) => (draw, rect),
@@ -592,11 +607,14 @@ impl Slot {
                     sh.to_bits(),
                     draw.transform as u32,
                     draw.opacity.to_bits(),
-                    draw.color.selector(),
+                    match &*draw.texture.0 {
+                        Source::Page(slot) => 8 | u32::from(slot.transmittance()),
+                        Source::Encoded { .. } => draw.color.selector(),
+                    },
                     white.to_bits(),
                 ],
             );
-            self.draw(&draw.texture.0.image, rect);
+            self.draw(draw.texture.0.image(), rect);
         }
     }
 }

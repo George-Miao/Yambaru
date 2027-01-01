@@ -19,6 +19,8 @@ pub(crate) struct Pipeline {
     pub pool: vk::DescriptorPool,
     pub layout: vk::PipelineLayout,
     pub compose: vk::Pipeline,
+    pub page: vk::Pipeline,
+    pub page_window: vk::Pipeline,
     pub sdr: vk::Pipeline,
     pub calibrated: vk::Pipeline,
     pub copy: vk::Pipeline,
@@ -72,33 +74,41 @@ impl Pipeline {
             self.shader = device
                 .create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None)?;
         }
-        self.compose = self.create(device, self.shader, WORKING, c"fragment")?;
-        self.sdr = self.create(device, self.shader, RGB, c"resolve")?;
-        self.calibrated = self.create(device, self.shader, RGB, c"calibrated")?;
+        self.compose = self.create(device, self.shader, WORKING, c"fragment", false)?;
+        self.page = self.create(device, self.shader, WORKING, c"fragment", true)?;
+        self.sdr = self.create(device, self.shader, RGB, c"resolve", false)?;
+        self.calibrated = self.create(device, self.shader, RGB, c"calibrated", false)?;
         if output.bytes.is_some() {
-            self.copy = self.create(device, self.shader, BYTES, c"copy_xrgb")?;
+            self.copy = self.create(device, self.shader, BYTES, c"copy_xrgb", false)?;
         }
         if output.rgb10.is_some() {
-            self.hdr = self.create(device, self.shader, RGB10, c"resolve")?;
+            self.hdr = self.create(device, self.shader, RGB10, c"resolve", false)?;
         }
-        self.reduce = self.create(device, self.shader, WORKING, c"reduce")?;
-        self.horizontal = self.create(device, self.shader, WORKING, c"horizontal")?;
-        self.vertical = self.create(device, self.shader, WORKING, c"vertical")?;
-        self.panel = self.compile(device, Program::bundled()?.words(), c"panel")?;
-        self.retain = self.create(device, self.shader, WORKING, c"retain")?;
+        self.reduce = self.create(device, self.shader, WORKING, c"reduce", false)?;
+        self.horizontal = self.create(device, self.shader, WORKING, c"horizontal", false)?;
+        self.vertical = self.create(device, self.shader, WORKING, c"vertical", false)?;
+        self.panel = self.compile(device, Program::bundled()?.words(), c"panel", false)?;
+        self.retain = self.create(device, self.shader, WORKING, c"retain", false)?;
         let words = ash::util::read_spv(&mut Cursor::new(include_bytes!(concat!(
             env!("OUT_DIR"),
             "/window.spv"
         ))))?;
-        self.window = self.compile(device, &words, c"window_fragment")?;
+        self.window = self.compile(device, &words, c"window_fragment", false)?;
+        self.page_window = self.compile(device, &words, c"window_fragment", true)?;
         Ok(())
     }
 
-    fn compile(&self, device: &Device, words: &[u32], entry: &CStr) -> Result<vk::Pipeline, Error> {
+    fn compile(
+        &self,
+        device: &Device,
+        words: &[u32],
+        entry: &CStr,
+        transmittance: bool,
+    ) -> Result<vk::Pipeline, Error> {
         let info = vk::ShaderModuleCreateInfo::default().code(words);
         // SAFETY: Only validated fragments with the shared layout reach here.
         let shader = unsafe { device.create_shader_module(&info, None)? };
-        let result = self.create(device, shader, WORKING, entry);
+        let result = self.create(device, shader, WORKING, entry, transmittance);
         // SAFETY: Pipeline creation consumes the shader synchronously.
         unsafe { device.destroy_shader_module(shader, None) };
         result
@@ -110,6 +120,7 @@ impl Pipeline {
         module: vk::ShaderModule,
         format: vk::Format,
         fragment: &CStr,
+        transmittance: bool,
     ) -> Result<vk::Pipeline, Error> {
         let stages = [
             vk::PipelineShaderStageCreateInfo::default()
@@ -134,7 +145,13 @@ impl Pipeline {
             .blend_enable(fragment == c"fragment" || fragment == c"window_fragment")
             .src_color_blend_factor(vk::BlendFactor::ONE)
             .dst_color_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
-            .src_alpha_blend_factor(vk::BlendFactor::ONE)
+            // Page layers over a wallpaper accumulate the fraction of
+            // background still visible, T' = T * (1 - source alpha).
+            .src_alpha_blend_factor(if transmittance {
+                vk::BlendFactor::ZERO
+            } else {
+                vk::BlendFactor::ONE
+            })
             .dst_alpha_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
             .color_write_mask(vk::ColorComponentFlags::RGBA)];
         let blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(&attachments);
@@ -176,6 +193,8 @@ impl Pipeline {
         // use.
         unsafe {
             device.destroy_pipeline(self.compose, None);
+            device.destroy_pipeline(self.page, None);
+            device.destroy_pipeline(self.page_window, None);
             device.destroy_pipeline(self.sdr, None);
             device.destroy_pipeline(self.calibrated, None);
             device.destroy_pipeline(self.copy, None);
@@ -213,7 +232,7 @@ impl Installed {
 
     fn compile(gpu: &Rc<Gpu>, words: &[u32], entry: &CStr, backdrop: bool) -> Result<Self, Error> {
         gpu.alive()?;
-        let handle = gpu.track(gpu.pipeline.compile(&gpu.raw, words, entry))?;
+        let handle = gpu.track(gpu.pipeline.compile(&gpu.raw, words, entry, false))?;
         Ok(Self {
             gpu: Rc::clone(gpu),
             handle,

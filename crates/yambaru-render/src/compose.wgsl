@@ -45,6 +45,16 @@ fn fragment(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
     let uv = (position.xy - draw.destination.xy) / draw.destination.zw;
     let texel = vec2<u32>(draw.crop.xy + draw.crop.zw * buffer_uv(uv));
     let pixel = textureLoad(source, min(texel, textureDimensions(source) - 1u), 0);
+    // Only the renderer's own premultiplied linear pages use bit 3.
+    // Source alpha and signed or extended light are already in working space.
+    if draw.selector == 8u {
+        return pixel * draw.opacity;
+    }
+    if draw.selector == 9u {
+        // With a live wallpaper the page carries residual transmittance.
+        // Convert back at FP32 precision only when blending the page.
+        return vec4f(pixel.rgb, 1.0 - pixel.a) * draw.opacity;
+    }
     return color_decode(pixel, draw.selector, draw.white) * draw.opacity;
 }
 

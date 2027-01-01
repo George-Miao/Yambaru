@@ -709,6 +709,26 @@ impl WorkspaceFrame {
         self.targets.numbered = true;
     }
 
+    pub(in crate::session) fn page_layout(
+        &self,
+        projection: Projection,
+    ) -> Option<(Rect, Position, Rect)> {
+        if matches!(self.preview, Some(Preview::Switch { .. })) {
+            let (_, fit) = self
+                .pass
+                .fits
+                .iter()
+                .find(|(id, _)| *id == projection.target.placement.workspace)?;
+            let area = fit.viewport();
+            let offset = Position {
+                x: fit.slot().origin.x - area.origin.x,
+                y: fit.slot().origin.y - area.origin.y,
+            };
+            return Some((area, offset, projection.fit.viewport()));
+        }
+        self.picture.page_layout(projection.target)
+    }
+
     pub(in crate::session) fn preview_fits(&self) -> &[(WorkspaceId, Fit)] {
         &self.pass.fits
     }

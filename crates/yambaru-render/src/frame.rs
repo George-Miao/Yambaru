@@ -11,7 +11,7 @@ use yambaru_core::geometry::Magnification;
 use crate::device::{BYTES, Gpu, SYNC, WORKING};
 use crate::dmabuf::Write;
 use crate::effects::{Panel, Program, WindowProgram};
-use crate::image::{Backing, Image};
+use crate::image::{Backing, Image, Source};
 use crate::lease::Commit;
 use crate::passes::{Audience, Layer, Scene};
 use crate::pipeline::Installed;
@@ -39,7 +39,7 @@ pub struct Frame {
     pub target: Target,
     pub deadline: Instant,
     pub timings: Timings,
-    slot: Rc<Slot>,
+    pub(crate) slot: Rc<Slot>,
     scanout: Option<Write>,
     sync_file: Option<OwnedFd>,
     repaint: [i32; 4],
@@ -84,8 +84,8 @@ impl Texture {
     /// Only detached uploads may outlive the mapped client in a close.
     pub fn is_owned(&self) -> bool {
         matches!(
-            self.0.backing,
-            Backing::Shm { .. } | Backing::Detached { .. }
+            self.0.backing(),
+            Some(Backing::Shm { .. } | Backing::Detached { .. })
         )
     }
 }
@@ -190,6 +190,63 @@ impl Renderer {
         Ok(completed)
     }
 
+    /// Protect a complete live display path before spending any resources
+    /// on optional page images. Only admit new pages with a compatible idle
+    /// display slot, including space for every group that could stay live.
+    /// Submit only page builds between this check and the display resolve.
+    pub fn reserve_page_display(
+        &mut self,
+        size: [u32; 2],
+        target: yambaru_color::Target,
+        scanout: bool,
+        panel: bool,
+        windows: &[crate::Window],
+    ) -> Result<bool, Error> {
+        self.retire()?;
+        let dest = Destination::Resolve { target, seed: 0 };
+        let storage = Storage {
+            size,
+            pass: Pass::Resolve,
+            packed: dest.format().filter(|_| !scanout),
+            readback: false,
+            blur: panel,
+            audience: Audience::Display,
+        };
+        let Some(index) = self.flights.iter().position(|f| {
+            f.reusable && !f.pending && f.slot.storage == storage && Rc::strong_count(&f.slot) == 1
+        }) else {
+            return Ok(false);
+        };
+        let slot = Rc::get_mut(&mut self.flights[index].slot).expect("idle display");
+        let [width, height] = size;
+        let full = vk::Rect2D::default().extent(vk::Extent2D { width, height });
+        let mut extent = [0; 2];
+        for &w in windows {
+            if w.animation.is_some() {
+                return Ok(false);
+            }
+            if !w.direct()
+                && let Some(r) = w.area(full, false)
+            {
+                extent[0] = extent[0].max(r.extent.width);
+                extent[1] = extent[1].max(r.extent.height);
+            }
+        }
+        if extent[0] != 0
+            && let Err(error) = slot.reserve(extent, false)
+        {
+            // Partial live damage can still fit the original scratch.
+            return match crate::page::admission(error) {
+                Error::Busy => Ok(false),
+                error => self.gpu.track(Err(error)),
+            };
+        }
+        // Enqueue selects the first compatible slot. Even if another flip
+        // retires while caching, it cannot displace the reserved one.
+        self.flights.swap(0, index);
+        Ok(true)
+    }
+
     /// Record and submit without waiting. When all 32 slots are pending or
     /// pinned by live frame handles, returns [`Error::Busy`] before recording.
     pub fn submit(&mut self, plan: Plan<'_>) -> Result<Frame, Error> {
@@ -249,7 +306,8 @@ impl Renderer {
         magnification: Magnification,
         out: Option<&Scanout>,
     ) -> Result<Frame, Error> {
-        if texture.0.format != Format::Xrgb8888 || !self.supports_xrgb_copy(texture.size()) {
+        if texture.0.format() != Some(Format::Xrgb8888) || !self.supports_xrgb_copy(texture.size())
+        {
             return Err(Error::UnsupportedFormat);
         }
         let plan = Plan {
@@ -384,7 +442,7 @@ impl Renderer {
         )?)
     }
 
-    fn submit_inner(&mut self, scene: Scene<'_>) -> Result<Frame, Error> {
+    pub(crate) fn submit_inner(&mut self, scene: Scene<'_>) -> Result<Frame, Error> {
         self.submit_to(scene, None)
     }
 
@@ -399,7 +457,7 @@ impl Renderer {
         let plan = scene.plan;
         self.gpu.check_size(plan.size)?;
         if let Some(calibration) = scene.calibration
-            && !Rc::ptr_eq(&self.gpu, &calibration.table.0.image.gpu)
+            && !Rc::ptr_eq(&self.gpu, &calibration.table.0.image().gpu)
         {
             return Err(Error::ForeignTexture);
         }
@@ -413,6 +471,20 @@ impl Renderer {
         let scanout = out
             .map(|buffer| buffer.reserve(&self.gpu, &scene))
             .transpose()?;
+        // An optional page must not consume the last slot needed to
+        // compose its display, even when captures pin most other slots.
+        let page = matches!(scene.audience, Audience::Page { .. });
+        if page
+            && self.flights.len() >= MAX_FRAMES - 1
+            && self
+                .flights
+                .iter()
+                .filter(|f| f.pending || Rc::strong_count(&f.slot) > 1)
+                .count()
+                >= MAX_FRAMES - 1
+        {
+            return Err(Error::Busy);
+        }
         let color = scene.dest.color();
         let identity = color
             .filter(|_| scene.audience == Audience::Display)
@@ -465,6 +537,11 @@ impl Renderer {
         let matches = |f: &Flight| f.reusable && f.slot.storage == storage;
         let mut idle = None;
         for (index, flight) in self.flights.iter().enumerate() {
+            // Don't evict an idle display before page scratch allocation:
+            // it may be the only way to render live under memory pressure.
+            if page && !matches!(flight.slot.storage.audience, Audience::Page { .. }) {
+                continue;
+            }
             if !flight.pending && Rc::strong_count(&flight.slot) == 1 {
                 idle = Some(index);
                 if matches(flight) {
@@ -472,13 +549,13 @@ impl Renderer {
                 }
             }
         }
-        let flight = if let Some(index) = idle {
+        let index = if let Some(index) = idle {
             let f = &mut self.flights[index];
             if !matches(f) {
                 f.slot = Rc::new(Slot::new(&self.gpu, storage)?);
                 f.reusable = true;
             }
-            f
+            index
         } else {
             if self.flights.len() == MAX_FRAMES {
                 return Err(Error::Busy);
@@ -493,8 +570,9 @@ impl Renderer {
                 pending: false,
                 reusable: true,
             });
-            self.flights.last_mut().expect("just inserted a frame slot")
+            self.flights.len() - 1
         };
+        let flight = &mut self.flights[index];
         if scene.glass.is_some() {
             flight.effect.clone_from(&self.effect);
         }
@@ -508,6 +586,11 @@ impl Renderer {
             // Ordinary errors leave the queue unchanged. Device loss during
             // submission is different: the driver may already own the work.
             flight.release();
+            if page {
+                // A failed scratch or descriptor allocation must not pin
+                // the remaining resources needed by the live display.
+                self.flights.swap_remove(index);
+            }
         }
         result
     }
@@ -549,11 +632,20 @@ impl Flight {
                     return Err(Error::InvalidLayout);
                 }
                 let texture = draw.texture;
-                if !Rc::ptr_eq(gpu, &texture.0.image.gpu) {
+                if !Rc::ptr_eq(gpu, &texture.0.image().gpu) {
                     return Err(Error::ForeignTexture);
                 }
                 if !self.sources.iter().any(|t| Rc::ptr_eq(&t.0, &texture.0)) {
-                    if let Backing::DmaBuf { read, released, .. } = &texture.0.backing {
+                    if let Source::Page(page) = &*texture.0
+                        && (scene.audience != Audience::Display
+                            || scene
+                                .dest
+                                .color()
+                                .is_none_or(|t| !matches!(page.storage.audience, Audience::Page { white, .. } if white == t.white())))
+                    {
+                        return Err(Error::InvalidLayout);
+                    }
+                    if let Some(Backing::DmaBuf { read, released, .. }) = texture.0.backing() {
                         wait = wait.max(released.get());
                         let commit = read.commit();
                         if commit.epoch != plan.target.epoch {
@@ -575,7 +667,12 @@ impl Flight {
             .effect
             .as_ref()
             .map_or(gpu.pipeline.panel, |effect| effect.handle);
-        let hook = self.hook.as_ref().map_or(gpu.pipeline.window, |h| h.handle);
+        let hook = if slot.transmittance() {
+            // Pages never invoke a user-supplied window effect.
+            gpu.pipeline.page_window
+        } else {
+            self.hook.as_ref().map_or(gpu.pipeline.window, |h| h.handle)
+        };
         slot.record(
             &scene,
             panel,
@@ -592,7 +689,11 @@ impl Flight {
         let next = gpu.released.get() + 1;
         let signals = [gpu.ownership, slot.signal];
         let values = [next, 0];
-        let range = usize::from(!foreign)..1 + usize::from(gpu.export.is_some());
+        let export = gpu
+            .export
+            .as_ref()
+            .filter(|_| slot.signal != vk::Semaphore::null());
+        let range = usize::from(!foreign)..1 + usize::from(export.is_some());
         let mut info = vk::SubmitInfo::default()
             .command_buffers(&commands)
             .signal_semaphores(&signals[range.clone()]);
@@ -623,16 +724,17 @@ impl Flight {
             gpu.released.set(next);
         }
         for texture in &self.sources {
-            match &texture.0.backing {
-                Backing::Detached { acquired } => acquired.set(true),
-                Backing::Shm { uploaded } => uploaded.set(true),
-                Backing::DmaBuf { released, .. } => released.set(next),
+            match texture.0.backing() {
+                Some(Backing::Detached { acquired }) => acquired.set(true),
+                Some(Backing::Shm { uploaded }) => uploaded.set(true),
+                Some(Backing::DmaBuf { released, .. }) => released.set(next),
+                None => {}
             }
         }
         // Export a separate binary signal: exporting the actual completion
         // fence as SYNC_FD would reset it. Keep the fence even on export
         // failure.
-        let sync_file = if let Some(export) = &gpu.export {
+        let sync_file = if let Some(export) = export {
             let info = vk::SemaphoreGetFdInfoKHR::default()
                 .handle_type(SYNC)
                 .semaphore(slot.signal);
@@ -730,6 +832,10 @@ impl Drop for Renderer {
 }
 
 impl Slot {
+    pub fn transmittance(&self) -> bool {
+        matches!(self.storage.audience, Audience::Page { backdrop: true, .. })
+    }
+
     pub fn working(&self) -> &Image {
         self.working.as_ref().expect("composition pass")
     }
@@ -763,7 +869,12 @@ impl Slot {
         };
         let working = match storage.pass {
             Pass::Copy => None,
-            pass => Some(Image::target(gpu, size, WORKING, pass == Pass::Resolve)?),
+            pass => Some(Image::target(
+                gpu,
+                size,
+                WORKING,
+                pass == Pass::Resolve || matches!(storage.audience, Audience::Page { .. }),
+            )?),
         };
         let readback = if storage.readback {
             Some(Readback::new(working.as_ref().expect("linear readback"))?)
@@ -811,7 +922,7 @@ impl Slot {
                 .command_buffer_count(1);
             slot.cmd = raw.allocate_command_buffers(&allocation)?[0];
             slot.fence = raw.create_fence(&vk::FenceCreateInfo::default(), None)?;
-            if gpu.export.is_some() {
+            if gpu.export.is_some() && !matches!(storage.audience, Audience::Page { .. }) {
                 let mut export = vk::ExportSemaphoreCreateInfo::default().handle_types(SYNC);
                 slot.signal = raw.create_semaphore(
                     &vk::SemaphoreCreateInfo::default().push_next(&mut export),

@@ -406,6 +406,27 @@ impl Picture {
         self.slide = Some(slide);
     }
 
+    // The installed fit has already lost the off-screen portion of its
+    // viewport. A reusable page needs the stationary area, displacement
+    // and original pane clip, not the visible sliver of this frame.
+    pub(in crate::session::workspaces) fn page_layout(
+        &self,
+        target: Target,
+    ) -> Option<(Rect, Point, Rect)> {
+        let slide = self.slide.as_ref()?;
+        if let Some(v) = self.visuals.iter().find(|v| v.target == target) {
+            return (!v.frozen && !v.sample.active)
+                .then(|| (slide.area, self.page_offset(), v.clip));
+        }
+        let page = slide
+            .pages
+            .iter()
+            .find(|page| page.id == target.placement.workspace)?;
+        let pane = page.panes.iter().find(|p| p.member.target() == target)?;
+        let by = displacement(slide.axis, slide.position(page))?;
+        Some((slide.area, by, pane.clip))
+    }
+
     pub(in crate::session::workspaces) fn page(&self) -> Option<Rect> {
         let slide = self.slide.as_ref()?;
         let by = displacement(slide.axis, slide.offset)?;

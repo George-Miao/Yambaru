@@ -28,10 +28,11 @@ pub(super) struct Body {
     parts: Vec<Part>,
 }
 
-struct Part {
-    index: usize,
-    bounds: Bounds,
-    source: [f32; 4],
+#[derive(Clone, Copy)]
+pub(super) struct Part {
+    pub index: usize,
+    pub bounds: Bounds,
+    pub source: [f32; 4],
 }
 
 pub(super) struct Fill {
@@ -50,14 +51,16 @@ impl Fill {
 }
 
 #[derive(Clone, Copy)]
-struct View {
-    origin: Location,
-    scale: f64,
+pub(super) struct View<'a> {
+    pub origin: Location,
+    pub scale: f64,
+    pub plan: &'a WorkspaceFrame,
+    pub previous: Option<&'a Receipt>,
     hook: bool,
 }
 
-impl View {
-    fn map(self, [x, y, r, b]: [f64; 4], outer: Option<&Fit>) -> [f32; 4] {
+impl View<'_> {
+    pub fn map(self, [x, y, r, b]: [f64; 4], outer: Option<&Fit>) -> [f32; 4] {
         let (x, y) = outer.map_or((x, y), |fit| fit.map(x, y));
         let (r, b) = outer.map_or((r, b), |fit| fit.map(r, b));
         [
@@ -104,7 +107,7 @@ impl View {
     }
 }
 
-fn edges(rect: Rect) -> [f64; 4] {
+pub(super) fn edges(rect: Rect) -> [f64; 4] {
     [
         rect.origin.x.into(),
         rect.origin.y.into(),
@@ -190,6 +193,8 @@ impl Receipt {
     ) -> Result<(), Error> {
         let view = View {
             origin,
+            plan,
+            previous,
             scale: self.scene.scale,
             hook: state.window_hook.is_some(),
         };
@@ -227,7 +232,7 @@ impl Receipt {
             });
         }
 
-        self.departing(view, plan);
+        self.departing(view);
         // Stage and receipt order is front-to-back; Vulkan consumes the
         // opposite order. A disappearing body occupies its old stack slot,
         // never the place of a new occupant of a recycled window id.
@@ -275,7 +280,8 @@ impl Receipt {
         Ok(())
     }
 
-    fn departing(&mut self, view: View, plan: &WorkspaceFrame) {
+    fn departing(&mut self, view: View<'_>) {
+        let plan = view.plan;
         let page = plan.departing();
         if page.layers.is_empty() {
             return;
@@ -292,10 +298,10 @@ impl Receipt {
             {
                 if let Some(part) = self.project(view, layer, None, true) {
                     self.scene.samples[part.index].kind = SampleKind::Departing;
-                    body = Some(projection(layer));
+                    body = Some((projection(layer), part));
                 }
             }
-            if let Some(p) = body {
+            if let Some((p, part)) = body {
                 let count = self.scene.samples.len() - first;
                 let mut window = view.group(first, count, p, None, None, false);
                 window.role = visual.role;
@@ -304,6 +310,9 @@ impl Receipt {
                     && let Some(sample) = plan.departing_sample(visual.target)
                 {
                     window.animation = Some(animation(visual.fit, sample, window.scale));
+                }
+                if count == 1 && !view.hook {
+                    self.page_tile(view, p, window, part);
                 }
                 self.windows.push(window);
             }
@@ -314,7 +323,7 @@ impl Receipt {
     fn live(
         &mut self,
         state: &State,
-        view: View,
+        view: View<'_>,
         tree: &[Layer],
         visual: Option<&Visual>,
         outer: Option<&Fit>,
@@ -323,6 +332,7 @@ impl Receipt {
         let first = self.scene.samples.len();
         let mut count = 0;
         let mut parts = Vec::new();
+        let mut tile = None;
         for layer in tree.iter().rev() {
             let p = projection(layer);
             let private = self.scene.members.is_none() || state.private_window(&layer.window);
@@ -341,6 +351,9 @@ impl Receipt {
                 && let Some(part) = part
             {
                 count += 1;
+                if tree.len() == 1 && !view.hook {
+                    tile = Some(part);
+                }
                 if visual.is_some() {
                     parts.push(part);
                 }
@@ -351,8 +364,11 @@ impl Receipt {
         }
         let body = projection(&tree[tree.len() - 1]);
         if body.style.is_some() {
-            self.windows
-                .push(view.group(first, count, body, visual, outer, false));
+            let window = view.group(first, count, body, visual, outer, false);
+            if let Some(part) = tile {
+                self.page_tile(view, body, window, part);
+            }
+            self.windows.push(window);
         }
         if let Some(visual) = visual {
             self.bodies.push(Body {
@@ -364,7 +380,7 @@ impl Receipt {
 
     fn project(
         &mut self,
-        view: View,
+        view: View<'_>,
         layer: &Layer,
         outer: Option<&Fit>,
         private: bool,
@@ -409,7 +425,7 @@ impl Receipt {
         })
     }
 
-    fn frozen(&mut self, view: View, visual: &Visual, previous: &Self, remaining: &mut u64) {
+    fn frozen(&mut self, view: View<'_>, visual: &Visual, previous: &Self, remaining: &mut u64) {
         let Some(body) = previous
             .bodies
             .iter()
@@ -485,6 +501,21 @@ fn crop(sample: &mut Sample, full: Rectangle<f64, Physical>, visible: Pixels) {
     if full == visible.to_f64() {
         return;
     }
+    sample.source = crop_source(sample, sample.source, full, visible);
+    if matches!(sample.opaque, Opacity::Region(..)) {
+        sample.opaque = Opacity::Unknown;
+    }
+}
+
+pub(super) fn crop_source(
+    sample: &Sample,
+    source: [f32; 4],
+    full: Rectangle<f64, Physical>,
+    visible: Pixels,
+) -> [f32; 4] {
+    if full == visible.to_f64() {
+        return source;
+    }
     let rect = visible.to_f64();
     let delta = rect.loc - full.loc;
     let x = [delta.x / full.size.w, (delta.x + rect.size.w) / full.size.w];
@@ -500,7 +531,7 @@ fn crop(sample: &mut Sample, full: Rectangle<f64, Physical>, visible: Pixels) {
         Rotation::Flipped180 => (x, flip(y)),
         Rotation::Flipped270 => (flip(y), flip(x)),
     };
-    let [x, y, w, h] = sample.source;
+    let [x, y, w, h] = source;
     let edge = |start: f32, length: f32, [a, b]: [f64; 2]| {
         let min = (f64::from(start) + a * f64::from(length)) as f32;
         (
@@ -511,8 +542,5 @@ fn crop(sample: &mut Sample, full: Rectangle<f64, Physical>, visible: Pixels) {
     let (x, w) = edge(x, w, u);
     let (y, h) = edge(y, h, v);
     let [width, height] = sample.texture.size();
-    sample.source = [x, y, w.min(width as f32 - x), h.min(height as f32 - y)];
-    if matches!(sample.opaque, Opacity::Region(..)) {
-        sample.opaque = Opacity::Unknown;
-    }
+    [x, y, w.min(width as f32 - x), h.min(height as f32 - y)]
 }

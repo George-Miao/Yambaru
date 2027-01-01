@@ -157,6 +157,16 @@ async fn capture(session: &mut Session) -> Vec<u8> {
 const BLUE: [u8; 4] = [255, 0, 0, 255];
 const RED: [u8; 4] = [0, 0, 255, 255];
 
+pub(super) fn wallpaper(session: &mut Session) -> impl FnMut(&mut Session, u8) + use<> {
+    let mut shell = Peer::new(session);
+    let panel = shell.panel(Layer::Background, [640, 480]);
+    shell.sync(session);
+    move |session, gray| {
+        shell.paint(&panel, [gray, gray, gray, 255], None);
+        shell.sync(session);
+    }
+}
+
 pub(super) fn keyboard_panel(session: &mut Session) -> impl FnOnce(&mut Session) + use<> {
     use wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_surface_v1::KeyboardInteractivity;
     let mut shell = Peer::new(session);

@@ -8,6 +8,7 @@ pub mod effects;
 mod frame;
 mod image;
 pub mod lease;
+mod page;
 mod passes;
 mod pipeline;
 mod readback;

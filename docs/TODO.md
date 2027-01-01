@@ -1,6 +1,6 @@
 # Yambaru TODO
 
-**Active: [S10.1](#s10).** Reduce work between workspace frames and measure native presentation. Physical gates remain open.
+**Active: [S10.1](#s10).** Repeat the 120 Hz Framework comparison and verify which display and client buffer paths are active. Physical gates remain open.
 
 ## Delivery map
 
@@ -138,8 +138,8 @@ Framework Laptop 13 Pro: Linux 7.3.9, Intel `xe`, `eDP-1` at 2880x1920, 120 Hz, 
 - [x] **S10.1** Detach verified same-device linear client buffers on a private Vulkan queue. Guest checks covered rewrite after release, denied submission, cancellation, copier loss, delayed fences and independent scanout reads.
 - [ ] **S10.1** Verify which Tern and browser buffers qualify on physical Xe. The guest proves the GPU copy, not native exporter identification.
 - [x] **S10.1** Reuse layout while a gesture only translates windows. Check reversal, clamping, cropping and updates during a swipe.
-- [ ] **S10.1** Reuse composed workspace pages during translation. Invalidate them on content and geometry changes.
-- [ ] **S10.1** Repeat the 120 Hz Framework comparison after the motion and redraw fixes. Investigate the reported 40 to 60 FPS by timing the full-frame readback and display buffer copy separately from GPU rendering.
+- [x] **S10.1** Reuse styled workspace pages while their sampling grid matches. Isolated Vulkan tests cover moving stripes at 170%, focus rings, rejected updates, live wallpaper, cursor, capture privacy and weak HDR light through translucent windows.
+- [ ] **S10.1** Repeat Tern and browser scrolling, workspace switches and fullscreen transitions at 120 Hz on the Framework, niri and Hyprland. Compare confirmed flip intervals, GPU work, readback and display copies against the reported 40 to 60 FPS.
 - [ ] **S10.1** Trace dispatch, configure, commit, GPU readiness and first confirmed flip. Separate distinct Tern images, small and full redraws and display completions. Measure physical pointer and typing latency.
 - [ ] **S10.1** Collect per-output median and p99 input, preparation, recording, submission and GPU times plus missed deadlines during scrolling, SDR capture and slow subscriptions on mixed-refresh HDR and SDR hardware. Bound background rates. Try a render thread only if justified.
 - [x] **S10.2** Verify scale-1 SDR direct scanout against composition in VKMS. Add opt-in VRR, temperature controls and escapable pointer constraints.

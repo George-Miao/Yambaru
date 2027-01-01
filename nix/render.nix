@@ -128,6 +128,11 @@ in
         grep -Fq 'workspace scene: displayed motion and input verified' results
         # Keep --exact from silently skipping a renamed or mistyped case.
         set -- \
+          session::gpu::tests::workspace::pages::styled_slide_reuses_both_pages_until_a_live_commit_changes_one \
+          session::gpu::tests::workspace::pages::fractional_stripes_follow_the_letterbox_and_only_reuse_the_matching_phase \
+          session::gpu::tests::workspace::flight::a_keyboard_move_arms_the_next_pose_without_an_unrelated_commit \
+          session::gpu::tests::workspace::flight::two_live_callback_prefixes_and_feedback_follow_their_own_flips \
+          session::gpu::tests::workspace::flight::a_new_revision_cancels_only_the_successor_and_a_failed_flip_cancels_both \
           session::gpu::tests::workspace::transitions::fullscreen_never_squeezes_a_fixed_width_stripe \
           session::gpu::tests::workspace::transitions::adjacent_workspaces_slide_together_in_both_directions \
           session::gpu::tests::workspace::transitions::strip_reversal_keeps_the_last_presented_crop \
