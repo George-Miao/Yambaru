@@ -183,10 +183,50 @@ fn scanout_preserves_display_codes_and_releases_independently_of_history() {
             Err(Error::InvalidLayout)
         ));
         assert!(out.available());
-        let first = renderer
+        // A host consumer still needs the Vulkan completion check even
+        // when the same submission also resolves to a display attachment.
+        let mut readback = renderer
+            .windows_scanout(
+                Plan {
+                    readback: true,
+                    ..plan
+                },
+                target,
+                0,
+                plain,
+                &out,
+            )
+            .unwrap();
+        assert!(readback.take_scanout_fence().is_none());
+        wait(&readback);
+        assert!(readback.pixels().unwrap().is_some());
+        drop(readback);
+        renderer.retire().unwrap();
+
+        // Lose the export after queue_submit, then lose the display before
+        // repaint. The returned frame drives retirement without another draw.
+        renderer.gpu.fail_export.set(true);
+        let mut orphan = renderer
+            .windows_scanout(plan, target, 0, plain, &out)
+            .unwrap();
+        assert!(!renderer.gpu.fail_export.get());
+        assert!(orphan.take_scanout_fence().is_none());
+        assert!(!out.available());
+        wait(&orphan);
+        drop(orphan);
+        assert!(!out.available());
+        assert_eq!(renderer.retire().unwrap(), 1);
+        assert!(out.available());
+
+        let mut first = renderer
             .windows_scanout(plan, target, 0, plain, &out)
             .unwrap();
         assert!(first.scanout().unwrap().same(&out));
+        if first.sync_file().is_some() {
+            let producer = first.take_scanout_fence().unwrap();
+            assert!(first.sync_file().is_none());
+            drop(producer);
+        }
         wait(&first);
         renderer.retire().unwrap();
         assert!(!out.available());

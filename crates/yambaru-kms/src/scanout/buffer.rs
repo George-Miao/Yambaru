@@ -13,6 +13,16 @@ use crate::signal::Signal;
 use crate::vrr::Vrr;
 use crate::{Encoding, FrameRefresh, OutputId};
 
+/// Result of offering a composed image. Only a matching flip can confirm it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Admission {
+    Accepted,
+    /// Keep this image and its producer fence for a later retry.
+    Busy,
+    /// Recompose with the ordinary buffers instead of retrying this image.
+    Rejected,
+}
+
 /// One reusable, single-plane LINEAR DMA-BUF for a single output generation.
 /// Import the borrowed file for rendering only; never hand it to clients.
 /// Dropping this handle cannot remove a pending or displayed framebuffer.
@@ -126,13 +136,13 @@ impl Scanout {
         buffer: &ScanoutBuffer,
         fence: Option<BorrowedFd<'_>>,
         refresh: FrameRefresh,
-    ) -> Result<bool, PresentError> {
+    ) -> Result<Admission, PresentError> {
         let Some(property) = self.modeset.in_fence else {
-            return Ok(false);
+            return Ok(Admission::Rejected);
         };
         let card = &self.card;
         if !card.retired.admits(&card.node, self.route()) {
-            return Ok(false);
+            return Ok(Admission::Rejected);
         }
         self.flips.submit_buffer(
             frame,
@@ -173,13 +183,13 @@ impl Flips {
         vrr: &mut Vrr,
         submit: impl FnOnce(&mut Vrr) -> Result<u64, PresentError>,
         lost: impl FnOnce(&io::Error) -> bool,
-    ) -> Result<bool, PresentError> {
+    ) -> Result<Admission, PresentError> {
         if buffer.output != self.id
             || !buffer.available()
             || !signal.accepts(buffer.encoding)
             || vrr.retiring()
         {
-            return Ok(false);
+            return Ok(Admission::Rejected);
         }
         let result = self.queue(frame, |_| {
             // A refusal can be specific to the DMA-BUF or fence, even on a
@@ -193,8 +203,13 @@ impl Flips {
         match result {
             Err(PresentError::Rejected(_, e)) if lost(&e) => Err(PresentError::Device(e)),
             Err(PresentError::Rejected(_, e)) if denied(&e) => Err(PresentError::Denied),
-            Err(PresentError::Rejected(..) | PresentError::Retired) => Ok(false),
-            other => other,
+            Err(PresentError::Rejected(_, e)) if e.kind() == io::ErrorKind::ResourceBusy => {
+                Ok(Admission::Busy)
+            }
+            Err(PresentError::Rejected(..) | PresentError::Retired) => Ok(Admission::Rejected),
+            Ok(true) => Ok(Admission::Accepted),
+            Ok(false) => Ok(Admission::Busy),
+            Err(error) => Err(error),
         }
     }
 }
@@ -270,8 +285,8 @@ mod tests {
         let mut pq = buffer(flips.id, 63);
         pq.encoding = Encoding::Pq;
         for invalid in [&stale, &pq] {
-            assert!(
-                !flips
+            assert_eq!(
+                flips
                     .submit_buffer(
                         7,
                         invalid,
@@ -280,19 +295,22 @@ mod tests {
                         |_| panic!("wrong generation or encoding"),
                         gone
                     )
-                    .unwrap()
+                    .unwrap(),
+                Admission::Rejected
             );
         }
-        assert!(
+        assert_eq!(
             flips
                 .submit_buffer(7, &first, &signal, &mut vrr, |_| Ok(1), gone)
-                .unwrap()
+                .unwrap(),
+            Admission::Accepted
         );
         assert!(!first.available());
-        assert!(
-            !flips
+        assert_eq!(
+            flips
                 .submit_buffer(8, &next, &signal, &mut vrr, |_| panic!("busy"), gone)
-                .unwrap()
+                .unwrap(),
+            Admission::Busy
         );
         assert!(next.available());
         assert!(
@@ -303,13 +321,14 @@ mod tests {
                 .is_some()
         );
         assert_eq!(flips.direct_mode(), None);
-        assert!(
-            !flips
+        assert_eq!(
+            flips
                 .submit_buffer(8, &first, &signal, &mut vrr, |_| panic!("front"), gone)
-                .unwrap()
+                .unwrap(),
+            Admission::Rejected
         );
         assert!(vrr.request(true, true));
-        assert!(
+        assert_eq!(
             flips
                 .submit_buffer(
                     8,
@@ -322,7 +341,8 @@ mod tests {
                     },
                     gone
                 )
-                .unwrap()
+                .unwrap(),
+            Admission::Accepted
         );
         assert_eq!(flips.complete(1, flip(crtc)), None);
         assert_eq!(flips.complete(2, flip(from_u32(33).unwrap())), None);
@@ -409,7 +429,8 @@ mod tests {
                 gone,
             )
             .unwrap();
-        assert!(!accepted && next.available());
+        assert_eq!(accepted, Admission::Rejected);
+        assert!(next.available());
         assert_eq!(
             calls,
             [
@@ -449,6 +470,92 @@ mod tests {
     }
 
     #[test]
+    fn busy_atomic_flip_retries_the_same_fenced_buffer_and_refresh_change() {
+        let mut mode = panel(true);
+        let (mut flips, mut signal, mut vrr) = queue(mode.route.crtc);
+        assert!(signal.flipped(|| Ok(())));
+        let next = buffer(flips.id, 62);
+        let fence = memfd_create(c"producer", MemfdFlags::CLOEXEC).unwrap();
+        let image = Image {
+            fb: next.allocation.fb.id,
+            fence: Some((mode.in_fence.unwrap(), fence.as_fd())),
+        };
+        for (cookie, change) in [(1, None), (2, Some(true)), (3, Some(false))] {
+            if let Some(enable) = change {
+                assert!(vrr.request(enable, true));
+            }
+            let before = vrr.snapshot();
+            for expected in [Admission::Busy, Admission::Accepted] {
+                let result = flips.submit_buffer(
+                    cookie,
+                    &next,
+                    &signal,
+                    &mut vrr,
+                    |staged| {
+                        staged.flip(
+                            true,
+                            FrameRefresh::Requested,
+                            |update| {
+                                assert_eq!(update, change);
+                                mode.flip(image, cookie, update, |arrays, flags, key| {
+                                    if let Some(enable) = change {
+                                        arrays.assert_layout(
+                                            &[12, 13],
+                                            &[1, 2],
+                                            &[11, 12, 22],
+                                            &[u64::from(enable), 62, fence.as_raw_fd() as u64],
+                                        );
+                                    } else {
+                                        arrays.assert_layout(
+                                            &[13],
+                                            &[2],
+                                            &[12, 22],
+                                            &[62, fence.as_raw_fd() as u64],
+                                        );
+                                    }
+                                    if flags.contains(Flags::TEST_ONLY) {
+                                        return Ok(());
+                                    }
+                                    assert_eq!(key, cookie);
+                                    if expected == Admission::Busy {
+                                        return Err(Errno::BUSY.into());
+                                    }
+                                    Ok(())
+                                })
+                            },
+                            gone,
+                        )?;
+                        Ok(cookie)
+                    },
+                    gone,
+                );
+                assert_eq!(result.unwrap(), expected);
+                if expected == Admission::Busy {
+                    assert_eq!(vrr.snapshot(), before);
+                    assert_eq!(flips.complete(cookie, flip(flips.crtc)), None);
+                    assert!(next.available());
+                }
+            }
+            assert!(!next.available());
+            assert!(
+                flips
+                    .verified(&mut signal, &mut vrr, cookie, flip(flips.crtc), |_| {
+                        Readback::single(Ok(()))
+                    })
+                    .is_some()
+            );
+            // The following ordinary flip releases this shared front buffer.
+            assert!(
+                flips
+                    .submit(flips.id, cookie + 10, |_| Ok(cookie + 10))
+                    .unwrap()
+            );
+            assert!(flips.complete(cookie + 10, flip(flips.crtc)).is_some());
+            assert!(next.available());
+        }
+    }
+
+    #[test]
     fn a_failed_composed_commit_distinguishes_fallback_from_master_or_device_loss() {
         let (mut flips, signal, mut vrr) = queue(panel(false).route.crtc);
         let next = buffer(flips.id, 62);
@@ -462,7 +569,7 @@ mod tests {
                 gone,
             );
             match errno {
-                Errno::INVAL => assert!(!result.unwrap()),
+                Errno::INVAL => assert_eq!(result.unwrap(), Admission::Rejected),
                 Errno::ACCESS => assert!(matches!(result, Err(PresentError::Denied))),
                 _ => assert!(matches!(result, Err(PresentError::Device(e)) if gone(&e))),
             }
@@ -480,16 +587,18 @@ mod tests {
             let next = buffer(flips.id, 62);
             let node = Node::pin(first.as_fd().try_clone_to_owned().unwrap()).unwrap();
             let retired = Retired::default();
-            assert!(
+            assert_eq!(
                 flips
                     .submit_buffer(7, &first, &signal, &mut vrr, |_| Ok(1), gone)
-                    .unwrap()
+                    .unwrap(),
+                Admission::Accepted
             );
             assert!(flips.complete(1, flip(route.crtc)).is_some());
-            assert!(
+            assert_eq!(
                 flips
                     .submit_buffer(8, &next, &signal, &mut vrr, |_| Ok(2), gone)
-                    .unwrap()
+                    .unwrap(),
+                Admission::Accepted
             );
             retired.retire(&node, route, &mut flips, disabled);
             assert_eq!(first.available(), disabled);

@@ -741,7 +741,16 @@ impl Flight {
             // SAFETY: A signal operation on this exportable semaphore is
             // pending or complete. A successful nonnegative fd transfers
             // ownership to us.
-            match unsafe { export.get_semaphore_fd(&info) } {
+            let export_fd = || unsafe { export.get_semaphore_fd(&info) };
+            #[cfg(test)]
+            let export_fd = || {
+                if gpu.fail_export.replace(false) {
+                    Err(vk::Result::ERROR_TOO_MANY_OBJECTS)
+                } else {
+                    export_fd()
+                }
+            };
+            match export_fd() {
                 // SAFETY: Vulkan transferred the new descriptor on success.
                 Ok(fd) if fd >= 0 => Some(unsafe { OwnedFd::from_raw_fd(fd) }),
                 // SYNC_FD permits -1 for a signaled semaphore. The fence
@@ -750,10 +759,10 @@ impl Flight {
                 Ok(_) => None,
                 Err(err) => {
                     // An unexported signal must never be signalled a second
-                    // time. A failed handoff still pins the submitted image
-                    // until retirement, even though no frame is returned.
+                    // time. Return the submitted frame without a sync_file
+                    // so its owner still drives retirement after disconnect.
                     self.reusable = false;
-                    if self.scanout.is_some() || err == vk::Result::ERROR_DEVICE_LOST {
+                    if err == vk::Result::ERROR_DEVICE_LOST {
                         return Err(err.into());
                     }
                     None
@@ -1055,6 +1064,17 @@ impl Frame {
     /// slightly earlier. `None` provides no completion guarantee.
     pub fn sync_file(&self) -> Option<BorrowedFd<'_>> {
         self.sync_file.as_ref().map(AsFd::as_fd)
+    }
+
+    /// Transfer the producer fence only for a display image with no host
+    /// readback. The display may consume it as an acquire fence before the
+    /// Vulkan fence signals. Retain it across refusals and keep checking
+    /// [`Self::is_ready`] for GPU retirement independently of presentation.
+    pub fn take_scanout_fence(&mut self) -> Option<OwnedFd> {
+        if self.scanout.is_none() || self.slot.readback.is_some() {
+            return None;
+        }
+        self.sync_file.take()
     }
 
     pub fn is_ready(&self) -> Result<bool, Error> {

@@ -17,8 +17,8 @@ use crate::scanout::{DirectFailure, DirectSource, PresentError, Retired, Scanout
 use crate::seat::{Devices, Seat};
 use crate::timing::Preferences;
 use crate::{
-    Encoding, FlipMode, FlipStamp, FrameRefresh, ScanoutBuffer, SignalPolicy, SignalState,
-    TimingFallback, VideoMode, VrrState, card,
+    Admission, Encoding, FlipMode, FlipStamp, FrameRefresh, ScanoutBuffer, SignalPolicy,
+    SignalState, TimingFallback, VideoMode, VrrState, card,
 };
 
 /// One live modeset. Pair the generation with the session epoch outside the
@@ -757,9 +757,9 @@ impl Display {
     /// from [`ScanoutBuffer::available`], even when a submission is declined.
     /// Pass `None` only for an already-signaled producer.
     ///
-    /// `false` does not consume the frame or reject the signal. Retry with
-    /// [`Self::present`] in the same encoding, invalidating both dumb slots'
-    /// damage history. Only a matching flip proves presentation.
+    /// Retry [`Admission::Busy`] with the same producer. On
+    /// [`Admission::Rejected`], use [`Self::present`] in the same encoding,
+    /// invalidating both dumb slots' damage history.
     pub fn present_buffer(
         &mut self,
         id: OutputId,
@@ -767,7 +767,7 @@ impl Display {
         buffer: &ScanoutBuffer,
         fence: Option<BorrowedFd<'_>>,
         refresh: FrameRefresh,
-    ) -> io::Result<bool> {
+    ) -> io::Result<Admission> {
         self.compose(id, |head, cookie| {
             head.present_buffer(frame, cookie, buffer, fence, refresh)
         })
@@ -785,26 +785,31 @@ impl Display {
         encoding: Encoding,
         draw: impl FnOnce(&mut [u8], i32, i32, usize) -> io::Result<FrameRefresh>,
     ) -> io::Result<bool> {
-        self.compose(id, |head, cookie| {
-            head.present(id, frame, encoding, cookie, draw)
-        })
+        let admission = self.compose(id, |head, cookie| {
+            Ok(if head.present(id, frame, encoding, cookie, draw)? {
+                Admission::Accepted
+            } else {
+                Admission::Rejected
+            })
+        })?;
+        Ok(admission == Admission::Accepted)
     }
 
     fn compose(
         &mut self,
         id: OutputId,
-        submit: impl FnOnce(&mut Scanout, &mut u64) -> Result<bool, PresentError>,
-    ) -> io::Result<bool> {
+        submit: impl FnOnce(&mut Scanout, &mut u64) -> Result<Admission, PresentError>,
+    ) -> io::Result<Admission> {
         if self.submissions_blocked() {
-            return Ok(false);
+            return Ok(Admission::Busy);
         }
         let heads = self.heads.as_mut().ok_or(io::ErrorKind::NotFound)?;
         match heads.present(id, submit) {
-            Ok(accepted) => Ok(accepted),
-            Err(PresentError::Retired) => Ok(false),
+            Ok(admission) => Ok(admission),
+            Err(PresentError::Retired) => Ok(Admission::Rejected),
             Err(PresentError::Denied) => {
                 self.revoke();
-                Ok(false)
+                Ok(Admission::Busy)
             }
             Err(PresentError::Device(e) | PresentError::Draw(e) | PresentError::Rejected(_, e)) => {
                 Err(e)

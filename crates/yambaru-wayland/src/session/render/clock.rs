@@ -28,6 +28,10 @@ impl Clock {
         }
     }
 
+    pub fn period(&self) -> Duration {
+        self.period
+    }
+
     pub fn reset(&mut self) {
         self.last = None;
     }

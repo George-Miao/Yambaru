@@ -2,13 +2,14 @@
 //! front and pending framebuffer until a replacement flip or retirement.
 
 use std::io;
-use std::os::fd::AsFd;
+use std::os::fd::{AsFd, BorrowedFd};
+use std::time::Duration;
 
 use smithay::utils::Transform;
-use yambaru_kms::{Display, Encoding, OutputId, ScanoutBuffer};
-use yambaru_render::{Format, Frame, Layout, Renderer, Scanout};
+use yambaru_kms::{Admission, Display, Encoding, OutputId, ScanoutBuffer};
+use yambaru_render::{Format, Frame, Layout, Renderer, Scanout, Target};
 
-use super::{FrameCost, Native, Route, Screen, State, Submission};
+use super::{FrameCost, Native, Route, Screen, State, Submission, rate};
 
 struct Slot {
     buffer: ScanoutBuffer,
@@ -123,6 +124,25 @@ impl Native {
         )
     }
 
+    // A producer wake may arrive on either side of the matching flip. Never
+    // charge a late timestamp to a newer receipt or a replacement screen.
+    pub(in crate::session) fn scanout_time(&mut self, target: Target, duration: Duration) {
+        let Some(screen) = self
+            .screens
+            .iter_mut()
+            .find(|s| s.mode.id.get() == target.output)
+        else {
+            return;
+        };
+        rate::complete(
+            &screen.head,
+            &mut screen.pending_cost,
+            screen.receipt.frame(),
+            target.frame,
+            duration,
+        );
+    }
+
     pub(in crate::session) fn disable_scanout_buffers(&mut self, head: usize) {
         if let Some(screen) = self
             .screens
@@ -141,26 +161,33 @@ impl Screen {
         state: &State,
         frame: &Frame,
         out: &Scanout,
+        fence: Option<BorrowedFd<'_>>,
     ) -> io::Result<Submission> {
         // Neither old dumb slot is the previous scanout image anymore.
         self.damage = None;
         let id = self.mode.id;
         let number = frame.target.frame;
-        if let Some(slot) = self.pool.slots.iter().find(|s| s.image.same(out))
-            && display.present_buffer(
+        if let Some(slot) = self.pool.slots.iter().find(|s| s.image.same(out)) {
+            match display.present_buffer(
                 id,
                 number,
                 &slot.buffer,
-                frame.sync_file(),
+                fence,
                 self.frame_refresh(state),
-            )?
-        {
-            let at = crate::session::render::clock::now();
-            self.pending_cost = Some((number, FrameCost::measured(frame, None)));
-            return Ok(Submission::Accepted(at));
-        }
-        if display.submissions_blocked() {
-            return Ok(Submission::Busy);
+            )? {
+                Admission::Accepted => {
+                    let at = crate::session::render::clock::now();
+                    let cost = if fence.is_some() {
+                        FrameCost::scanout(None)
+                    } else {
+                        FrameCost::measured(frame, None)
+                    };
+                    self.pending_cost = Some((number, cost));
+                    return Ok(Submission::Accepted(at));
+                }
+                Admission::Busy => return Ok(Submission::Busy),
+                Admission::Rejected => {}
+            }
         }
         // This frame has no host copy. Discard its receipt and recompose
         // instead of resubmitting an unsupported plane or downgrading HDR.

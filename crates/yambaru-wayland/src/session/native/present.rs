@@ -1,8 +1,22 @@
 use std::io;
+use std::time::Instant;
 
 use super::State;
 
 impl State {
+    // Refused software frames have neither a GPU queue nor a flip to
+    // wake them. Other activity must not make the atomic retry run early.
+    pub(super) fn software_wake(&self, id: usize) -> Instant {
+        let retry = self
+            .heads
+            .iter()
+            .find(|head| head.id == id)
+            .and_then(|head| head.software_retry)
+            .unwrap_or(self.started);
+        self.workspace_barrier_for(id)
+            .map_or(retry, |at| at.max(retry))
+    }
+
     pub(super) fn submitted(
         &mut self,
         id: usize,
@@ -14,7 +28,9 @@ impl State {
             if self.head(id).queued.workspace.is_some() {
                 self.submit_workspace(id);
             }
-            self.head(id).queued.key = Some((generation, frame));
+            let head = self.head(id);
+            head.software_retry = None;
+            head.queued.key = Some((generation, frame));
         } else {
             // The display may decline even after drawing into the back buffer.
             // Keep the last presented geometry and all outstanding callbacks.
@@ -23,7 +39,11 @@ impl State {
             if let Some(lab) = &mut self.workspaces {
                 lab.discard_canvas(id);
             }
-            self.head(id).queued.discard();
+            let head = self.head(id);
+            head.queued.discard();
+            if result.is_ok() {
+                head.software_retry = Some(Instant::now() + head.clock.period());
+            }
         }
         result
     }

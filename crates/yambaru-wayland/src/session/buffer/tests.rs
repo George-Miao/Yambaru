@@ -1534,7 +1534,7 @@ unsafe impl Ioctl for Create {
     }
 }
 
-fn plane() -> OwnedFd {
+pub(in crate::session) fn plane() -> OwnedFd {
     let device = File::open("/dev/udmabuf").unwrap();
     let memory = File::from(
         memfd_create("client", MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING).unwrap(),

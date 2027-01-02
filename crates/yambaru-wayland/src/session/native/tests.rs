@@ -176,6 +176,28 @@ impl Fixture {
 }
 
 #[test]
+fn refused_software_frame_waits_one_refresh_without_blocking_its_peer() {
+    let mut f = Fixture::new();
+    f.commit(1, 48);
+    f.draw();
+    let state = &mut f.session.state;
+    state.output(1, (96, 0).into(), 1.0, (96, 64));
+    let start = std::time::Instant::now();
+    assert!(!state.submitted(HEAD, 1, 1, Ok(false)).unwrap());
+    let retry = state.software_wake(HEAD);
+    assert!(retry >= start + std::time::Duration::from_nanos(1_000_000_000 / 60));
+    assert!(state.software_wake(1) <= start);
+    assert!(state.submitted(1, 2, 1, Ok(true)).unwrap());
+    assert!(state.flipped(2, 1, ms(1)));
+    assert_eq!(state.software_wake(HEAD), retry);
+    assert_eq!(f.done(), []);
+    f.submit(1, 1);
+    assert!(f.session.state.flipped(1, 1, ms(2)));
+    assert!(f.session.state.software_wake(HEAD) <= start);
+    assert_eq!(f.done(), [1]);
+}
+
+#[test]
 fn failed_submission_and_late_commit_preserve_the_presented_scene() {
     let mut f = Fixture::new();
     f.commit(1, 48);

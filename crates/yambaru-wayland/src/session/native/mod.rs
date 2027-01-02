@@ -4,6 +4,7 @@
 
 use std::{
     io,
+    os::fd::BorrowedFd,
     task::{Context, Poll},
     time::{Duration, Instant},
 };
@@ -929,9 +930,7 @@ impl Native {
                 }
                 let id = screen.mode.id.get() as usize;
                 if screen.dirty {
-                    // A rejected modeset has no flip to wake Pixman, even
-                    // in a basic session with no workspaces or layout timer.
-                    Some(state.workspace_barrier_for(id).unwrap_or(state.started))
+                    Some(state.software_wake(id))
                 } else if state.covering() || state.workspaces.is_none() {
                     None
                 } else {
@@ -972,9 +971,7 @@ impl Native {
                 continue;
             }
             let ready = if screen.dirty {
-                state
-                    .workspace_barrier_for(index)
-                    .is_none_or(|cap| cap <= now)
+                state.software_wake(index) <= now
             } else {
                 !state.covering() && state.scene_due(index, now)
             };
@@ -1038,14 +1035,19 @@ impl Native {
                 .any(|screen| screen.mode.id.get() as usize == head && screen.ready_for_input())
     }
 
-    pub(super) fn present(&mut self, state: &State, frame: &Frame) -> io::Result<Submission> {
+    pub(super) fn present(
+        &mut self,
+        state: &State,
+        frame: &Frame,
+        fence: Option<BorrowedFd<'_>>,
+    ) -> io::Result<Submission> {
         let screen = self
             .screens
             .iter_mut()
             .find(|s| s.mode.id.get() == frame.target.output)
             .ok_or(io::ErrorKind::NotFound)?;
         if let Some(out) = frame.scanout() {
-            return screen.present_scanout(&mut self.display, state, frame, out);
+            return screen.present_scanout(&mut self.display, state, frame, out, fence);
         }
         let id = screen.mode.id;
         let encoding = screen.signal.target;

@@ -25,7 +25,7 @@ mod direct;
 #[cfg(test)]
 mod transaction;
 
-pub use buffer::ScanoutBuffer;
+pub use buffer::{Admission, ScanoutBuffer};
 use direct::Direct;
 pub(super) use direct::Retired;
 pub use direct::{DirectFailure, DirectSource, FlipMode};
@@ -625,8 +625,13 @@ fn submitted(
     }
     // Losing DRM master invalidates the entire lease. It says nothing
     // about a trial mode or the connector's ability to display PQ.
-    if matches!(failure, SignalFailure::Test | SignalFailure::Commit) && denied(&error) {
-        return Err(PresentError::Denied);
+    if matches!(failure, SignalFailure::Test | SignalFailure::Commit) {
+        if denied(&error) {
+            return Err(PresentError::Denied);
+        }
+        if error.kind() == io::ErrorKind::ResourceBusy {
+            return Ok(false);
+        }
     }
     if !trial && signal.accepts(Encoding::Sdr) && !signal.transition() {
         return Err(PresentError::Device(error));

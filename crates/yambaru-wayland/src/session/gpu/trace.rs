@@ -69,19 +69,23 @@ impl Trace {
         self.start = Some(start);
     }
 
-    pub fn submitted(&mut self, frame: &Frame) -> io::Result<()> {
+    pub fn submitted(&mut self, frame: &Frame, deferred: bool) -> io::Result<()> {
         let times = frame.timings;
         assert_eq!(times.thread, std::thread::current().id());
         self.prepare
             .add(times.submitted - self.start.take().unwrap() - times.record - times.submit);
         self.record.add(times.record);
         self.submit.add(times.submit);
-        if let Some(duration) = frame.gpu_time().map_err(io::Error::other)? {
-            self.gpu.add(duration);
+        if !deferred && let Some(duration) = frame.gpu_time().map_err(io::Error::other)? {
+            self.completed(duration);
         }
         self.deadline = Some(frame.deadline);
         self.samples += 1;
         Ok(())
+    }
+
+    pub fn completed(&mut self, duration: Duration) {
+        self.gpu.add(duration);
     }
 
     // A direct presentation is a real frame, not a GPU timing sample.

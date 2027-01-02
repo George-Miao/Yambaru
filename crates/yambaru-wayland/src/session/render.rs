@@ -104,6 +104,7 @@ pub(super) struct Head {
     pub id: usize,
     pub output: Output,
     pub clock: clock::Clock,
+    pub software_retry: Option<Instant>,
     pub queued: super::scene::Queued,
 
     // Only the native GPU can render a successor behind an accepted flip.
@@ -232,6 +233,7 @@ impl State {
             id,
             output: output.clone(),
             clock: clock::Clock::new(mode.refresh),
+            software_retry: None,
             queued: super::scene::Queued::default(),
             following: super::scene::Queued::default(),
             shell: Vec::new(),

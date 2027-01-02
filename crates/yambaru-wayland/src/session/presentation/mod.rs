@@ -4,7 +4,7 @@
 
 use std::cell::Cell;
 use std::io;
-use std::os::fd::{BorrowedFd, OwnedFd};
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
@@ -29,8 +29,12 @@ pub(super) struct Wake {
 
 impl Wake {
     pub fn new(fd: BorrowedFd<'_>) -> io::Result<Self> {
+        Self::owned(fd.try_clone_to_owned()?)
+    }
+
+    fn owned(fd: OwnedFd) -> io::Result<Self> {
         Ok(Self {
-            source: PollFd::new(fd.try_clone_to_owned()?)?,
+            source: PollFd::new(fd)?,
             signaled: Cell::new(false),
         })
     }
@@ -52,13 +56,16 @@ pub(super) struct Queue {
     rendering: Option<Rendering>,
     current: Option<Submission>,
     connected: bool,
+
+    // A flip or its revocation can precede the Vulkan completion fence.
+    finishing: Vec<Image>,
 }
 
 // Only KMS acceptance creates a submission. An ordinary composed desktop
 // may lend its successor one render slot, never another KMS submission.
 enum Submission {
     Composed {
-        frame: Frame,
+        image: Image,
         feedback: Vec<Feedback>,
         overlap: bool,
     },
@@ -68,46 +75,114 @@ enum Submission {
 impl Submission {
     fn target(&self) -> Target {
         match self {
-            Self::Composed { frame, .. } => frame.target,
+            Self::Composed { image, .. } => image.frame.target,
             Self::Direct(target, _) => *target,
+        }
+    }
+
+    fn image(&self) -> Option<&Image> {
+        match self {
+            Self::Composed { image, .. } => Some(image),
+            Self::Direct(..) => None,
         }
     }
 }
 
 struct Rendering {
-    frame: Frame,
+    image: Image,
     feedback: Option<Vec<Feedback>>,
-    state: State,
     speculative: bool,
+
+    // Backpressure changes the next admission time, not GPU readiness.
+    retry: Option<Instant>,
 }
 
-impl Rendering {
-    fn dispatchable(&self, now: Instant) -> bool {
-        match &self.state {
-            State::First(at) | State::Check(at) | State::Retry(at) => now >= *at,
-            State::Fence(wake) => wake.signaled.get(),
+struct Image {
+    frame: Frame,
+    state: State,
+}
+
+enum State {
+    First(Instant, Option<OwnedFd>),
+
+    // Keep monitoring the same producer descriptor while KMS is busy.
+    // Unlike an ordinary wake, it can be lent again at the retry deadline.
+    Producer(Wake),
+
+    // Timed fallback for a missing or early FD. Never re-arm a stale wake.
+    Check(Instant),
+
+    Fence(Wake),
+    Ready,
+}
+
+impl Image {
+    fn deadline(&self) -> Option<Instant> {
+        match self.state {
+            State::First(at, _) | State::Check(at) => Some(at),
+            State::Producer(_) | State::Fence(_) | State::Ready => None,
         }
     }
 
-    fn wait(&mut self, now: Instant, refresh: Duration) -> io::Result<()> {
+    fn due(&self, now: Instant) -> bool {
+        match &self.state {
+            State::First(at, _) | State::Check(at) => now >= *at,
+            State::Producer(wake) | State::Fence(wake) => wake.signaled.get(),
+            State::Ready => false,
+        }
+    }
+
+    fn poll_ready(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match &self.state {
+            State::Producer(wake) | State::Fence(wake) => wake.poll_ready(cx),
+            _ => Poll::Pending,
+        }
+    }
+
+    fn producer(&self) -> Option<BorrowedFd<'_>> {
+        match &self.state {
+            State::First(_, Some(fd)) => Some(fd.as_fd()),
+            State::Producer(wake) => Some(wake.source.as_fd()),
+            _ => None,
+        }
+    }
+
+    fn watch(&mut self, now: Instant, refresh: Duration) -> bool {
+        let State::First(_, fence) = &mut self.state else {
+            return false;
+        };
+        let Some(fd) = fence.take() else {
+            return false;
+        };
+        // Failure to register a wake cannot undo an atomic commit. Fall
+        // back to the same bounded fence checks as an early semaphore.
+        self.state = match Wake::owned(fd) {
+            Ok(wake) => State::Producer(wake),
+            Err(_) => State::Check(recheck(now, self.frame.timings.submitted, refresh)),
+        };
+        true
+    }
+
+    fn check(&mut self, now: Instant, refresh: Duration) -> io::Result<bool> {
+        if matches!(self.state, State::Ready) {
+            return Ok(true);
+        }
+        if self.watch(now, refresh) {
+            return Ok(false);
+        }
+        if self.frame.is_ready().map_err(io::Error::other)? {
+            self.state = State::Ready;
+            return Ok(true);
+        }
         // A binary semaphore can signal just before the authoritative
         // fence. Do not re-arm an already readable semaphore in a loop.
-        let first = matches!(self.state, State::First(_));
+        let first = matches!(self.state, State::First(..));
         self.state = State::Check(recheck(now, self.frame.timings.submitted, refresh));
         if first && let Some(fd) = self.frame.sync_file() {
             self.state = State::Fence(Wake::new(fd)?);
         }
-        Ok(())
+        Ok(false)
     }
-}
-
-enum State {
-    First(Instant),
-    // Timed fallback for a missing or early FD. Never re-arm a stale wake.
-    Check(Instant),
-    Fence(Wake),
-    // No second GPU submission if KMS temporarily declines the ready image.
-    Retry(Instant),
 }
 
 // Waiting a full refresh after submission already misses the next flip. Give
@@ -133,6 +208,7 @@ impl Queue {
             rendering: None,
             current: None,
             connected: true,
+            finishing: Vec::new(),
         }
     }
 
@@ -184,7 +260,7 @@ impl Queue {
 
     pub fn speculative(&self) -> Option<Target> {
         let slot = self.rendering.as_ref()?;
-        (slot.speculative && slot.feedback.is_some()).then_some(slot.frame.target)
+        (slot.speculative && slot.feedback.is_some()).then_some(slot.image.frame.target)
     }
 
     pub fn allows_overlap(&self) -> bool {
@@ -211,25 +287,42 @@ impl Queue {
             .filter(|slot| self.current.is_none() || slot.feedback.is_none())
     }
 
-    /// The session races the earliest deadline across all heads against
-    /// `poll_ready`, input and protocol traffic. Never wake on a blocked plan.
-    pub fn deadline(&self) -> Option<Instant> {
+    fn accepted(&self) -> impl Iterator<Item = &Image> {
+        self.finishing
+            .iter()
+            .chain(self.current.as_ref().and_then(Submission::image))
+    }
+
+    // A configure barrier or a busy renderer may postpone a plan, but not
+    // the completion of a previously accepted image on the same head.
+    pub fn retirement_deadline(&self) -> Option<Instant> {
+        self.accepted().filter_map(Image::deadline).min()
+    }
+
+    pub fn admission_deadline(&self) -> Option<Instant> {
         if self.can_render() {
             return self.next.map(|(_, deadline)| deadline);
         }
-        match &self.draining()?.state {
-            State::First(at) | State::Check(at) | State::Retry(at) => Some(*at),
-            State::Fence(_) => None,
-        }
+        let slot = self.draining()?;
+        slot.retry.into_iter().chain(slot.image.deadline()).min()
+    }
+
+    /// The session races the earliest deadline across all heads against
+    /// `poll_ready`, input and protocol traffic. Never wake on a blocked plan.
+    pub fn deadline(&self) -> Option<Instant> {
+        self.admission_deadline()
+            .into_iter()
+            .chain(self.retirement_deadline())
+            .min()
     }
 
     pub fn poll_ready(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        if let Some(slot) = self.draining()
-            && let State::Fence(wake) = &slot.state
-        {
-            return wake.poll_ready(cx);
-        }
-        Poll::Pending
+        let rendering = self.draining().map(|slot| &slot.image);
+        super::any_ready(
+            self.accepted()
+                .chain(rendering)
+                .map(|image| image.poll_ready(cx)),
+        )
     }
 
     fn check_plan(&self, target: Target, deadline: Instant) -> io::Result<()> {
@@ -268,15 +361,26 @@ impl Queue {
 
     /// Bind feedback for precisely the content used by this frame. Include
     /// SHM/CPU copies too; `Frame::commits` describes only imported textures.
-    pub fn submit(&mut self, frame: Frame, feedback: Vec<Feedback>) -> io::Result<()> {
+    pub fn submit(&mut self, mut frame: Frame, feedback: Vec<Feedback>) -> io::Result<()> {
+        let fence = frame.take_scanout_fence();
+        self.enqueue(frame, fence, feedback)
+    }
+
+    fn enqueue(
+        &mut self,
+        frame: Frame,
+        fence: Option<OwnedFd>,
+        feedback: Vec<Feedback>,
+    ) -> io::Result<()> {
         self.check_plan(frame.target, frame.deadline)?;
         self.next = None;
         self.hold();
+        let state = State::First(frame.timings.submitted, fence);
         self.rendering = Some(Rendering {
-            state: State::First(frame.timings.submitted),
-            frame,
+            image: Image { frame, state },
             feedback: Some(feedback),
             speculative: self.current.is_some(),
+            retry: None,
         });
         Ok(())
     }
@@ -290,43 +394,112 @@ impl Queue {
         now: Instant,
         present: impl FnOnce(&Frame) -> io::Result<bool>,
     ) -> io::Result<Option<Target>> {
-        // Taking the slot makes every terminal error discard exactly once.
-        if !self.draining().is_some_and(|slot| slot.dispatchable(now)) {
-            return Ok(None);
-        }
-        let mut slot = self.rendering.take().unwrap();
-        if !matches!(slot.state, State::Retry(_))
-            && !slot.frame.is_ready().map_err(io::Error::other)?
+        self.dispatch_to(now, false, |frame, _| present(frame))
+    }
+
+    /// Only a native display can wait on a producer fence. A blocked
+    /// successor, cancelled image or CPU consumer never gets this shortcut.
+    pub fn dispatch_to(
+        &mut self,
+        now: Instant,
+        native: bool,
+        present: impl FnOnce(&Frame, Option<BorrowedFd<'_>>) -> io::Result<bool>,
+    ) -> io::Result<Option<Target>> {
+        if !self
+            .draining()
+            .is_some_and(|slot| slot.retry.is_some_and(|at| now >= at) || slot.image.due(now))
         {
-            // Even an FD registration error must leave a retirement deadline.
-            let result = slot.wait(now, self.refresh);
-            self.rendering = Some(slot);
-            result?;
             return Ok(None);
         }
-        let Some(feedback) = slot.feedback else {
-            return Ok(None);
+        let slot = self.rendering.as_mut().unwrap();
+        // Release GPU readers promptly without resubmitting before the
+        // display deadline, even if the producer wakes immediately.
+        slot.retry.take_if(|at| *at <= now);
+        let waiting = slot.retry.is_some();
+        let result = if !waiting
+            && native
+            && slot.feedback.is_some()
+            && let Some(fd) = slot.image.producer()
+        {
+            let result = present(&slot.image.frame, Some(fd));
+            slot.image.watch(now, self.refresh);
+            result
+        } else {
+            match slot.image.check(now, self.refresh) {
+                Ok(true) => {}
+                Ok(false) => return Ok(None),
+                Err(error) => {
+                    slot.retry = None;
+                    slot.feedback = None;
+                    return Err(error);
+                }
+            }
+            if waiting {
+                return Ok(None);
+            }
+            if slot.feedback.is_none() {
+                self.rendering = None;
+                return Ok(None);
+            }
+            present(&slot.image.frame, None)
         };
-        if !present(&slot.frame)? {
-            slot.feedback = Some(feedback);
-            slot.state = State::Retry(now + self.refresh);
-            self.rendering = Some(slot);
-            return Ok(None);
+        let target = slot.image.frame.target;
+        match result {
+            Ok(false) => {
+                slot.retry = Some(now + self.refresh);
+                Ok(None)
+            }
+            Err(error) => {
+                self.failed(target);
+                Err(error)
+            }
+            Ok(true) => {
+                let slot = self.rendering.take().unwrap();
+                self.current = Some(Submission::Composed {
+                    image: slot.image,
+                    feedback: slot.feedback.unwrap(),
+                    overlap: false,
+                });
+                Ok(Some(target))
+            }
         }
-        let target = slot.frame.target;
-        self.current = Some(Submission::Composed {
-            frame: slot.frame,
-            feedback,
-            overlap: false,
-        });
-        Ok(Some(target))
+    }
+
+    /// Observe GPU completion once, even if a flip or revocation has already
+    /// consumed its receipt. The renderer owns the actual texture reads.
+    pub fn retire(&mut self, now: Instant, mut completed: impl FnMut(&Frame)) -> io::Result<()> {
+        let current = match &mut self.current {
+            Some(Submission::Composed { image, .. }) => Some(image),
+            _ => None,
+        };
+        for image in self.finishing.iter_mut().chain(current) {
+            if image.due(now) && image.check(now, self.refresh)? {
+                completed(&image.frame);
+            }
+        }
+        self.finishing
+            .retain(|image| !matches!(image.state, State::Ready));
+        Ok(())
+    }
+
+    fn release(&mut self) {
+        if let Some(Submission::Composed { image, .. }) = self.current.take()
+            && !matches!(image.state, State::Ready)
+        {
+            self.finishing.push(image);
+        }
     }
 
     pub fn submitted_frame(&self) -> Option<&Frame> {
-        match self.current.as_ref()? {
-            Submission::Composed { frame, .. } => Some(frame),
-            _ => None,
-        }
+        Some(&self.current.as_ref()?.image()?.frame)
+    }
+
+    #[cfg(feature = "test-input")]
+    pub fn awaiting_gpu(&self) -> bool {
+        self.current
+            .as_ref()
+            .and_then(Submission::image)
+            .is_some_and(|image| !matches!(image.state, State::Ready))
     }
 
     pub fn submitted(&self) -> Option<Target> {
@@ -339,15 +512,15 @@ impl Queue {
         let (feedback, direct) = match &mut self.current {
             Some(Submission::Direct(id, feedback)) if *id == target => (feedback, true),
             Some(Submission::Composed {
-                frame, feedback, ..
-            }) if frame.target == target => (feedback, false),
+                image, feedback, ..
+            }) if image.frame.target == target => (feedback, false),
             _ => return false,
         };
         stamp.flags.set(Kind::ZeroCopy, direct);
         for token in feedback.drain(..) {
             token.presented(head, stamp, self.refresh);
         }
-        self.current = None;
+        self.release();
         true
     }
 
@@ -359,9 +532,10 @@ impl Queue {
             return true;
         }
         if let Some(slot) = &mut self.rendering
-            && slot.frame.target == target
+            && slot.image.frame.target == target
         {
-            if matches!(slot.state, State::Retry(_)) {
+            slot.retry = None;
+            if matches!(slot.image.state, State::Ready) {
                 self.rendering = None;
                 return true;
             }
@@ -375,7 +549,7 @@ impl Queue {
         if let Some(next) = self.speculative() {
             self.failed(next);
         }
-        self.current = None;
+        self.release();
         true
     }
 
@@ -383,13 +557,16 @@ impl Queue {
     pub fn disconnect(&mut self) {
         self.connected = false;
         self.next = None;
-        self.current = None;
+        self.release();
         if let Some(slot) = &self.rendering {
-            self.failed(slot.frame.target);
+            self.failed(slot.image.frame.target);
         }
     }
 
     pub fn is_idle(&self) -> bool {
-        self.next.is_none() && self.rendering.is_none() && self.current.is_none()
+        self.next.is_none()
+            && self.rendering.is_none()
+            && self.current.is_none()
+            && self.finishing.is_empty()
     }
 }

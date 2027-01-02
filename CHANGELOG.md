@@ -28,6 +28,7 @@ Changes by [delivery item](docs/TODO.md). Unreleased unless dated.
 - **S10.1** A browser that requests a frame before attaching its pixels can now repaint just the changed area. Skipped buffer updates still force a repair.
 - **S10.1** A browser can request its next animation frame separately from sending pixels without wasting a refresh. New pixels queue behind an already rendered view when the child surface and input regions are unchanged. Input and layout changes can still replace that view.
 - **S10.1** Window and workspace animations on fixed-refresh displays now use the expected display time, including when a frame is prepared ahead. Frame callbacks and input still follow confirmed flips.
+- **S10.1** On supported displays, KMS can queue shared Vulkan frames before the GPU finishes. The display waits on the producer fence. CPU copies, captures and unfenced frames still wait for completion. A busy display retries at its own refresh interval.
 - **S10.2** Added opt-in direct scanout for eligible fullscreen SDR buffers, variable refresh, color temperature controls and a shortcut to release pointer constraints.
 - **S10.2** The dual-display test waits for direct scanout to finish re-enabling before starting the next buffer's display deadline.
 

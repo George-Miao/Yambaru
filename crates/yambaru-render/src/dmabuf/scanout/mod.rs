@@ -66,8 +66,9 @@ impl Renderer {
     /// # Safety
     /// `fd` must be a trusted, exclusively owned, single-plane allocation from
     /// this GPU with exactly `layout`, not a layout asserted by a client. No
-    /// external access may overlap rendering. Only submit a completed frame
-    /// to KMS and exclude queued and current buffers from reuse until KMS has
+    /// external access may overlap rendering. Submit to KMS only after GPU
+    /// completion or with this frame's producer sync_file as an acquire
+    /// fence. Exclude queued and current buffers from reuse until KMS has
     /// released them. These rules cover all clones and outstanding GPU work,
     /// including work abandoned before [`Self::retire`].
     pub unsafe fn import_scanout(

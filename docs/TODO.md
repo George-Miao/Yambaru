@@ -141,7 +141,7 @@ Software checks do not close physical gates. See the [changelog](../CHANGELOG.md
 - [ ] **S10.1** Match each active display's refresh cadence in both workspace directions. Separate missed refreshes during motion from the delay before the final stable frame.
 - [ ] **S10.1** Keep horizontal motion smooth with a full-width, continuously repainting browser. Compare small and large tiles and separate client animation cadence from display refresh.
 - [x] **S10.1** Pace independent browser content on the next matching flip. Verified newly exposed children, input changes, parent moves, presentation feedback and rejected frames.
-- [ ] **S10.1** Submit shared display buffers with an unsignaled Vulkan fence when KMS can wait on it. Test rejection, retry, teardown and the unfenced fallback.
+- [x] **S10.1** Submit eligible shared buffers with a producer fence before GPU completion. Check delayed producers, busy retries, lost exports, teardown and the unfenced fallback. Physical driver timing remains open.
 - [ ] **S10.1** Snap both sides of a workspace slide to the same physical seam at fractional scale. Check live pixels, cached pixels and hit testing with panel insets.
 - [ ] **S10.1** Redraw only affected outputs for surface damage and pointer motion. Test stationary peers, output crossings and superseding layout changes.
 - [x] **S10.1** Sample motion at the predicted flip on fixed-refresh outputs. Check independent refresh rates, early submission, missed slots, idle expiry and clock resets. Only confirmed flips change input or complete callbacks.

@@ -132,7 +132,7 @@ impl Head {
     }
 
     fn deadline(&self) -> Option<Instant> {
-        let queued = self.retry.or_else(|| self.queue.deadline());
+        let queued = self.retry.or_else(|| self.queue.admission_deadline());
         let next = match &self.workspace {
             Some(workspace) => {
                 // Only a plan deadline can be deferred by a configure. A
@@ -143,6 +143,7 @@ impl Head {
             None => queued,
         };
         next.into_iter()
+            .chain(self.queue.retirement_deadline())
             .chain(self.offer.as_ref().map(|offer| offer.expires))
             .min()
     }
@@ -565,26 +566,30 @@ impl Pipeline {
                 }
             }
             let mut repaint = None;
-            let result = head.queue.dispatch(Instant::now(), |frame| {
-                use super::native::Submission;
-                match native.as_deref_mut() {
-                    Some(native) => match native.present(state, frame)? {
-                        Submission::Accepted(at) => {
-                            state.head(head.id).clock.reserve(at);
-                            Ok(true)
+            let result =
+                head.queue
+                    .dispatch_to(Instant::now(), native.is_some(), |frame, fence| {
+                        use super::native::Submission;
+                        match native.as_deref_mut() {
+                            Some(native) => match native.present(state, frame, fence)? {
+                                Submission::Accepted(at) => {
+                                    state.head(head.id).clock.reserve(at);
+                                    Ok(true)
+                                }
+                                Submission::Busy => Ok(false),
+                                Submission::Repaint(next) => {
+                                    repaint = Some((frame.target, next));
+                                    Ok(false)
+                                }
+                            },
+                            // Fixtures hold the completed image until flip or
+                            // fail.
+                            #[cfg(feature = "test-input")]
+                            None => Ok(true),
+                            #[cfg(not(feature = "test-input"))]
+                            None => unreachable!("GPU output without display controller"),
                         }
-                        Submission::Busy => Ok(false),
-                        Submission::Repaint(next) => {
-                            repaint = Some((frame.target, next));
-                            Ok(false)
-                        }
-                    },
-                    #[cfg(feature = "test-input")]
-                    None => Ok(true), // fixture holds the completed frame until flip or fail
-                    #[cfg(not(feature = "test-input"))]
-                    None => unreachable!("GPU output without display controller"),
-                }
-            });
+                    });
             state
                 .buffers
                 .renderer()
@@ -606,8 +611,10 @@ impl Pipeline {
                 queued.rendering = None;
                 queued.key = Some((target.generation, target.frame));
                 #[cfg(feature = "test-input")]
-                head.trace
-                    .submitted(head.queue.submitted_frame().unwrap())?;
+                head.trace.submitted(
+                    head.queue.submitted_frame().unwrap(),
+                    head.queue.awaiting_gpu(),
+                )?;
                 if !transition
                     && !state.scene_manual()
                     && native.as_ref().is_some_and(|n| n.can_overlap(head.id))
@@ -622,6 +629,36 @@ impl Pipeline {
                 }
             }
         }
+        // Observe the producer independently of admission, including on a
+        // busy, parked or already flipped head.
+        let now = Instant::now();
+        let mut retired = false;
+        for head in &mut self.heads {
+            head.queue.retire(now, |frame| {
+                retired = true;
+                match frame.gpu_time() {
+                    Ok(Some(duration)) => {
+                        if let Some(native) = native.as_deref_mut() {
+                            native.scanout_time(frame.target, duration);
+                        }
+                        #[cfg(feature = "test-input")]
+                        head.trace.completed(duration);
+                    }
+                    Ok(None) => {}
+                    // A timestamp query cannot undo a display acceptance.
+                    Err(error) => {
+                        eprintln!("Could not measure scanout {:?}: {error}", frame.target)
+                    }
+                }
+            })?;
+        }
+        if retired {
+            state
+                .buffers
+                .renderer()
+                .retire()
+                .map_err(io::Error::other)?;
+        }
         if workspace
             && self
                 .heads
@@ -635,7 +672,9 @@ impl Pipeline {
 
     fn retire(&mut self, renderer: &mut Renderer) -> io::Result<()> {
         for queue in &mut self.retiring {
-            let result = queue.dispatch(Instant::now(), |_| unreachable!("disconnected display"));
+            let now = Instant::now();
+            let result = queue.dispatch(now, |_| unreachable!("disconnected display"));
+            queue.retire(now, |_| {})?;
             renderer.retire().map_err(io::Error::other)?;
             result?;
         }

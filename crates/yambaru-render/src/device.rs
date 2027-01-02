@@ -191,6 +191,8 @@ pub(crate) struct Gpu {
     pub imports: Option<dmabuf::Imports>,
     pub copier: Option<Copier>,
     pub export: Option<khr::external_semaphore_fd::Device>,
+    #[cfg(test)]
+    pub fail_export: Cell<bool>,
     pub ownership: vk::Semaphore,
     pub released: Cell<u64>,
     lost: Cell<bool>,
@@ -371,6 +373,8 @@ impl Gpu {
                 output,
                 imports,
                 export,
+                #[cfg(test)]
+                fail_export: Cell::new(false),
                 ownership: vk::Semaphore::null(),
                 released: Cell::new(0),
                 lost: Cell::new(false),

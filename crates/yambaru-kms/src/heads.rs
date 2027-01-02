@@ -17,7 +17,7 @@ use crate::lease::{Leasing, Policy};
 use crate::modeset::{Route, Usage};
 use crate::scanout::{DirectFailure, DirectSource, PresentError, Retired, Scanout, denied};
 use crate::timing::Preferences;
-use crate::{Encoding, Event, FlipMode, OutputId, ScanoutBuffer};
+use crate::{Admission, Encoding, Event, FlipMode, OutputId, ScanoutBuffer};
 
 /// One open file description, hence one kernel event queue, across all
 /// connectors. Drop scanouts before the watch and the seat's master fd.
@@ -488,20 +488,20 @@ impl Heads {
     pub fn present(
         &mut self,
         id: OutputId,
-        submit: impl FnOnce(&mut Scanout, &mut u64) -> Result<bool, PresentError>,
-    ) -> Result<bool, PresentError> {
+        submit: impl FnOnce(&mut Scanout, &mut u64) -> Result<Admission, PresentError>,
+    ) -> Result<Admission, PresentError> {
         let head = self
             .active
             .iter_mut()
             .find(|head| head.id() == id)
             .ok_or_else(|| PresentError::Device(io::ErrorKind::NotFound.into()))?;
         if head.lost || self.power != Power::On || self.card.revoked() {
-            return Ok(false);
+            return Ok(Admission::Busy);
         }
         match submit(head, &mut self.cookie) {
             Err(PresentError::Device(e)) if self.card.lost(&e) => {
                 head.lost = true;
-                Ok(false)
+                Ok(Admission::Busy)
             }
             other => other,
         }

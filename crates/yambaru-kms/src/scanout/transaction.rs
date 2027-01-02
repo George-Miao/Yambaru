@@ -209,6 +209,9 @@ fn master_loss_never_parks_a_timing_or_turns_draw_errors_into_vt_switches() {
                 Err(PresentError::Denied)
             ));
             assert_eq!(signal.snapshot(), initial);
+            let busy = Err(PresentError::Rejected(failure, Errno::BUSY.into()));
+            assert!(!submitted(&mut signal, busy, trial, |_| false).unwrap());
+            assert_eq!(signal.snapshot(), initial);
         }
         assert!(matches!(
             submitted(&mut signal, denied(), true, |_| true),

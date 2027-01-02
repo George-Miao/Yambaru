@@ -21,9 +21,20 @@ pub struct FrameCost {
     pub scanout_copy_us: Option<u32>,
 }
 
+fn micros(duration: Duration) -> u32 {
+    duration.as_micros().min(u128::from(u32::MAX)) as u32
+}
+
 impl FrameCost {
+    pub(super) fn scanout(gpu: Option<Duration>) -> Self {
+        Self {
+            gbm: true,
+            gpu_us: gpu.map(micros),
+            ..Default::default()
+        }
+    }
+
     pub(super) fn measured(frame: &Frame, copy: Option<Duration>) -> Self {
-        let micros = |d: Duration| d.as_micros().min(u128::from(u32::MAX)) as u32;
         let mut cost = Self {
             gbm: frame.scanout().is_some(),
             scanout_copy_us: copy.map(micros),
@@ -142,6 +153,28 @@ pub(super) fn record(output: &Output, measured: Option<Duration>, cost: FrameCos
     history.cost = cost;
 }
 
+pub(super) fn complete(
+    output: &Output,
+    pending: &mut Option<(u64, FrameCost)>,
+    shown: Option<u64>,
+    frame: u64,
+    duration: Duration,
+) {
+    let cost = FrameCost::scanout(Some(duration));
+    if let Some((id, next)) = pending
+        && *id == frame
+    {
+        *next = cost;
+    } else if shown == Some(frame)
+        && let Some(history) = output.user_data().get::<RefCell<History>>()
+    {
+        let mut history = history.borrow_mut();
+        if history.len > 0 {
+            history.cost = cost;
+        }
+    }
+}
+
 pub(in crate::session) fn reset_fps(output: &Output) {
     if let Some(history) = output.user_data().get::<RefCell<History>>() {
         history.borrow_mut().len = 0;
@@ -178,6 +211,46 @@ pub(in crate::session) fn sample_fps(output: &Output, stamp: Duration) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn late_scanout_cost_only_amends_the_matching_receipt() {
+        use smithay::output::{PhysicalProperties, Subpixel};
+
+        let output = Output::new(
+            "display".to_owned(),
+            PhysicalProperties {
+                size: (0, 0).into(),
+                subpixel: Subpixel::Unknown,
+                make: "test".to_owned(),
+                model: "test".to_owned(),
+            },
+        );
+        let ms = Duration::from_millis;
+        let first = FrameCost::scanout(None);
+        record(&output, Some(ms(10)), first, false);
+        let mut pending = Some((2, first));
+        let timing = || {
+            output
+                .user_data()
+                .get::<RefCell<History>>()
+                .unwrap()
+                .borrow()
+                .timing()
+        };
+        complete(&output, &mut pending, Some(1), 1, ms(3));
+        assert_eq!(timing().cost.gpu_us, Some(3000));
+        assert_eq!(pending, Some((2, first)));
+        complete(&output, &mut pending, Some(1), 2, ms(4));
+        assert_eq!(timing().cost.gpu_us, Some(3000));
+        record(&output, Some(ms(18)), pending.take().unwrap().1, false);
+        complete(&output, &mut pending, Some(2), 1, ms(5));
+        let sample = timing();
+        assert_eq!(sample.cost.gpu_us, Some(4000));
+        assert_eq!(sample.flip_intervals_us(), &[8000]);
+        reset_fps(&output);
+        complete(&output, &mut pending, Some(2), 2, ms(6));
+        assert_eq!(snapshot(&output), (None, None));
+    }
 
     #[test]
     fn a_stall_counts_once_and_leaves_the_rolling_window() {

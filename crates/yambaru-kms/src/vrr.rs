@@ -146,6 +146,9 @@ impl Vrr {
                 }
                 Err((_, error)) if lost(&error) => return Err(PresentError::Device(error)),
                 Err((_, error)) if denied(&error) => return Err(PresentError::Denied),
+                Err((stage, error)) if error.kind() == io::ErrorKind::ResourceBusy => {
+                    return Err(PresentError::Rejected(stage, error));
+                }
                 Err(_) if !enable => {
                     self.phase = Phase::Retire;
                     return Err(PresentError::Retired);

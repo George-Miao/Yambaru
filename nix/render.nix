@@ -61,6 +61,8 @@ let
     grep -Fq 'test result: ok. 1 passed;' "$XDG_RUNTIME_DIR/feedback"
 
     ${validation}
+    validated ${tests}/yambaru_wayland session::presentation::tests::fenced:: --ignored
+    grep -Fq 'test result: ok. 5 passed; 0 failed; 0 ignored;' results
     validated ${tests}/yambaru_wayland session::buffer::tests:: \
       session::gpu::tests::workspace::transitions::fullscreen_waits_for_the_acquire_fence_after_the_layout_deadline --include-ignored
     grep -Fq 'session::gpu::tests::workspace::transitions::fullscreen_waits_for_the_acquire_fence_after_the_layout_deadline ... ok' results
