@@ -522,15 +522,17 @@ mod tests {
 
     #[test]
     fn fractional_switch_crops_opposite_ends_at_one_physical_seam() {
-        let screen = Pixels::from_size((2880, 1920).into());
+        const HEIGHT: i32 = 1209;
+        const PANEL: i32 = 17;
+        let screen = Pixels::from_size((1024, 2056).into());
         let viewport = |dy: i32| {
-            let rows = [17, 1129].map(|y| ((y + dy) as f64 * 1.7) as f32);
-            clip(screen, [0., rows[0], 2880., rows[1]]).unwrap()
+            let rows = [PANEL, HEIGHT].map(|y| ((y + dy) as f64 * 1.7) as f32);
+            clip(screen, [0., rows[0], 1024., rows[1]]).unwrap()
         };
         let area = viewport(0);
-        for y in 1..1112 {
-            let top =
-                Slice::between(area, viewport(y - 1112), Point { x: 0, y: y - 1112 }).unwrap();
+        for y in 1..HEIGHT - PANEL {
+            let offset = y - (HEIGHT - PANEL);
+            let top = Slice::between(area, viewport(offset), Point { x: 0, y: offset }).unwrap();
             let bottom = Slice::between(area, viewport(y), Point { x: 0, y }).unwrap();
             assert_eq!(top.dst.loc, area.loc);
             assert_eq!(top.dst.loc.y + top.dst.size.h, bottom.dst.loc.y);

@@ -271,7 +271,7 @@ mod tests {
     fn repaint_keeps_a_panel_but_drops_a_one_percent_sliver() {
         let repaint = |areas: &[[i32; 4]]| {
             let mut bounds = Bounds {
-                width: 2880,
+                width: 2000,
                 height: 2000,
                 area: None,
             };
@@ -280,13 +280,13 @@ mod tests {
             }
             bounds.repaint()
         };
-        assert_eq!(repaint(&[[0, -20, 2880, 0]]), None);
-        let panel = [0, 21, 2880, 2000];
+        assert_eq!(repaint(&[[0, -20, 2000, 0]]), None);
+        let panel = [0, 21, 2000, 2000];
         assert_eq!(repaint(&[panel]), Some(panel));
         // Separate moving windows combine into one repair rectangle.
         assert_eq!(
-            repaint(&[[-40, 20, 1200, 2000], [1600, 20, 2900, 2000]]),
-            Some([0, 0, 2880, 2000])
+            repaint(&[[-40, 20, 1200, 2000], [1600, 20, 2100, 2000]]),
+            Some([0, 0, 2000, 2000])
         );
     }
 

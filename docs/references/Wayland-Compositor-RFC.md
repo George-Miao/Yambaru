@@ -141,6 +141,6 @@ The compositor should be able to explain its decisions. The input inspector repo
 
 **Test strategy.** Use generated event sequences for tag membership, focus, delayed commits, client destruction and hotplug. Assert unique ownership, one placement per pair, one active target per window at most, a reachable focus and exactly one release of each outstanding buffer-use obligation. Compare GPU test patches to a CPU reference. Check sRGB white at 203 nits, a 1,000-nit PQ patch, zero alpha and a 50% white-over-black blend at 101.5 nits before output mapping. Keep HDR metadata, actual panel behavior and screenshot pixel checks as distinct tests.
 
-Use the Framework touchpad for the input matrix and the Radeon desktop with a verified HDR display for the color matrix. Record driver, display, mode, effective format, fallback reason and observed results. Record the laptop panel’s reported capability before running HDR tests.
+Use a physical touchpad for input tests and a verified HDR display for color tests. Check the display's reported capabilities before requesting HDR. Keep device details, effective format, fallback reasons and measurements in a private report outside the repository.
 
 Keep native pointer behavior and mixed HDR composition independently testable. The [delivery map](../TODO.md#delivery-map) records prerequisites and remaining work.

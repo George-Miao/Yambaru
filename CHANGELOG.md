@@ -18,9 +18,9 @@ Changes by [delivery item](docs/TODO.md). Unreleased unless dated.
 - **S10.1** `yam snapshot` now reports confirmed flip intervals and separates GPU rendering, packed readback and CPU display copies under each output's `timing`. Costs are in microseconds. Missing stages are omitted.
 - **S10.1** Vulkan can write SDR and HDR display codes directly to dedicated linear display buffers, without reading the packed image back to the CPU.
 - **S10.1** Eligible displays can now render the next desktop frame while a flip is pending. Input and client feedback still follow confirmed flips. `timing.gbm` identifies shared display buffers; unsupported paths keep the CPU copy.
-- **S10.1** Compatible linear DMA-BUFs from the same Xe GPU can be copied into private textures without passing pixels through the CPU. Other clients keep the existing upload path.
+- **S10.1** On supported drivers, compatible linear DMA-BUFs from the same GPU can be copied into private textures without passing pixels through the CPU. Other clients keep the existing upload path.
 - **S10.1** Workspace slides reuse unchanged window groups while wallpaper, overlays and the cursor stay live. Fractional crops, changing content and overlapping layers that could lose HDR detail render live instead.
-- **S10.1** Foreground comparisons now save Yambaru's confirmed timing at focus and after each action settles. The [Framework rerun](docs/TODO.md#framework-comparison) confirmed shared display buffers and faster first workspace changes, but uneven returns to Tern and slower fullscreen entry.
+- **S10.1** Foreground comparisons save confirmed timing at focus and after each action settles. Frame pacing is evaluated against each display's refresh interval. Machine-specific results stay outside the repository.
 - **S10.1** Scrolling a window under a stationary pointer no longer discards the next rendered frame just to tell the client its new pointer coordinates.
 - **S10.1** The FPS counter starts a new sample when motion reaches the display, so a pause before scrolling no longer lowers the reading. Stalls during motion still count, and output timings retain idle gaps.
 - **S10.1** Workspace slides can reuse unchanged windows even when a neighbor repaints or has a clipped child. At fractional scale the compositor draws live when a cached image would miss the panel edge by a pixel.
