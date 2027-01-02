@@ -73,6 +73,17 @@ impl Workspace {
         matches!(self.request, Request::Pixels)
     }
 
+    // An accepted flip or its prepared successor can already include the
+    // erase. Do not keep replacing that successor because the cursor is
+    // still visible in the older, confirmed picture.
+    pub fn has_cursor(&self) -> bool {
+        self.rendering
+            .as_ref()
+            .or(self.pending.as_ref())
+            .or(self.shown.as_ref())
+            .is_some_and(Receipt::has_cursor)
+    }
+
     pub fn mirror_changed(&self, epoch: u64) -> bool {
         self.pending
             .as_ref()
@@ -531,6 +542,10 @@ impl Head {
 }
 
 impl Receipt {
+    fn has_cursor(&self) -> bool {
+        self.scene.image.cross.is_some() || self.cursor != self.scene.samples.len()
+    }
+
     fn cast_limit(&self) -> usize {
         if self.passive { 0 } else { self.scene.overlays }
     }

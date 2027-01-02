@@ -211,8 +211,7 @@ struct State {
     #[cfg(feature = "test-input")]
     effect_time: Option<u32>,
     dirty: bool,
-    // New pixels at unchanged geometry cannot supersede a prepared pose.
-    repaint: bool,
+    cursor_dirty: bool,
     started: Instant,
 }
 
@@ -326,7 +325,7 @@ impl Session {
         if let Some(gpu) = &self.gpu {
             // KMS rejection can require an SDR repaint after this turn's
             // schedules were built, without leaving an outstanding flip.
-            if gpu.export_ready() || (self.state.dirty && !self.state.heads.is_empty()) {
+            if gpu.export_ready() || (!self.state.heads.is_empty() && self.state.redraw_pending()) {
                 return Some(Instant::now());
             }
             return gpu
@@ -730,7 +729,7 @@ impl State {
             #[cfg(feature = "test-input")]
             effect_time: None,
             dirty: true,
-            repaint: false,
+            cursor_dirty: false,
             started: Instant::now(),
         };
         state.init_keyboard();

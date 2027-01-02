@@ -164,7 +164,7 @@ impl Receipt {
         if self.indicator.is_some() || self.picker.is_some() {
             return Err(Capture);
         }
-        if self.scene.image.cross.is_some() || self.cursor != self.scene.samples.len() {
+        if self.has_cursor() {
             return Err(Cursor);
         }
         if !queued.shell.is_empty()

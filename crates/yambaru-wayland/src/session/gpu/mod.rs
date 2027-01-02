@@ -404,8 +404,9 @@ impl Pipeline {
         // the drain. Wake or cancellation always requests a complete repaint.
         let dirty = std::mem::take(&mut state.dirty);
         let motion = state.take_workspace_motion();
-        let repaint = std::mem::take(&mut state.repaint);
-        if (dirty || (workspace && (motion || repaint)))
+        let cursor = std::mem::take(&mut state.cursor_dirty);
+        let pixels = state.heads.iter().any(|head| head.repaint);
+        if (dirty || (workspace && (motion.is_some() || pixels || cursor)))
             && !native.as_ref().is_some_and(|n| n.paused())
         {
             if dirty {
@@ -419,15 +420,31 @@ impl Pipeline {
             let now = Instant::now();
             for head in self.heads.iter_mut().filter(|head| !head.stopped) {
                 if workspace {
+                    let scene_changed = dirty
+                        || motion == Some(head.id)
+                        || cursor
+                            && (head
+                                .workspace
+                                .as_ref()
+                                .is_some_and(|scene| scene.has_cursor())
+                                || head.cursor_visible(state));
+                    if !scene_changed && !head.output(state).repaint {
+                        continue;
+                    }
                     let scene = head.workspace.get_or_insert_with(Box::default);
                     let barrier = state.workspace_barrier_for(head.id);
-                    if dirty || motion {
+                    if scene_changed {
                         scene.request(barrier);
                     } else {
                         scene.request_pixels(barrier);
                     }
                 }
                 head.schedule(self.epoch, self.revision, now)?;
+            }
+        }
+        if pixels {
+            for head in &mut state.heads {
+                head.repaint = false;
             }
         }
         // One admission instant for the cohort. Recording an eligible sibling
@@ -785,6 +802,7 @@ impl Pipeline {
         let published = state.flipped(target.generation, target.frame, stamp.time);
         if published {
             let following = head.queue.speculative().is_some();
+            let animating = !following && !missed && !current.covering() && state.animating();
             if let Some(scene) = &mut head.workspace {
                 // A pending successor already owns the next animation sample.
                 // Manual clocks still catch up once, without a wall timer.
@@ -792,6 +810,12 @@ impl Pipeline {
                     None
                 } else if missed {
                     native_flip.map(|(now, _)| now)
+                } else if animating {
+                    Some(
+                        state
+                            .workspace_barrier_for(head.id)
+                            .unwrap_or(state.started),
+                    )
                 } else {
                     state.virtual_deadline(head.id)
                 };
@@ -800,9 +824,8 @@ impl Pipeline {
             membership::flipped(&mut self.heads, index);
             if following {
                 self.heads[index].exchange(state);
-            } else if !missed && !current.covering() && state.animating() {
-                // Rearm this head at its own refresh cadence. A sibling's
-                // flip cannot drive an unchanged frame on this head.
+            } else if animating && self.heads[index].workspace.is_none() {
+                // The non-workspace renderer has no per-head animation timer.
                 self.heads[index].image = None;
                 state.dirty = true;
             }

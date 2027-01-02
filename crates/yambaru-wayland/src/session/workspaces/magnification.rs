@@ -10,6 +10,12 @@ use super::State;
 use crate::session::render::upright_mode;
 
 impl State {
+    pub(in crate::session) fn magnifying(&self) -> bool {
+        self.workspaces
+            .as_ref()
+            .is_some_and(|lab| lab.zoom != Zoom::default())
+    }
+
     // A seat has a logical pointer even on a keyboard-only machine. Native
     // activation also marks that synthetic position as inside the desktop.
     pub(in crate::session) fn pointer_device(&mut self, present: bool) {

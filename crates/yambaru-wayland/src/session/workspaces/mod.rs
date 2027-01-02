@@ -139,7 +139,7 @@ pub(super) struct Workspaces {
     follow: Option<Target>,
     navigation: Navigation,
     swipe: preview::Swipe,
-    motion_pending: bool,
+    pub(super) motion_pending: Option<OutputId>,
     dialog: Option<dialog::Dialog>,
     dialog_serial: u64,
     parked: BTreeSet<OutputId>,
@@ -272,7 +272,7 @@ impl Workspaces {
             scene: Scene::new(NEXT_EPOCH.fetch_add(1, Ordering::Relaxed)),
             navigation: Navigation::default(),
             swipe: preview::Swipe::default(),
-            motion_pending: false,
+            motion_pending: None,
             dialog: None,
             dialog_serial: 0,
             parked: BTreeSet::new(),
@@ -1133,10 +1133,12 @@ impl State {
 
     // Offset changes can race a client commit or a release in the same
     // dispatch. Never let a motion request consume the ordinary dirty bit.
-    pub(super) fn take_workspace_motion(&mut self) -> bool {
-        self.workspaces
-            .as_mut()
-            .is_some_and(|lab| std::mem::take(&mut lab.motion_pending))
+    pub(super) fn take_workspace_motion(&mut self) -> Option<usize> {
+        let lab = self.workspaces.as_mut()?;
+        let output = lab.motion_pending.take()?;
+        lab.heads
+            .iter()
+            .find_map(|(&head, (id, _))| (*id == output).then_some(head))
     }
 
     pub(super) fn prepare_workspaces(&mut self) -> io::Result<()> {
@@ -1150,7 +1152,7 @@ impl State {
             if self.dirty {
                 self.update_workspaces()?;
             } else {
-                self.dirty = motion;
+                self.dirty = motion.is_some();
             }
         }
         Ok(())

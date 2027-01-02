@@ -292,13 +292,22 @@ pub(super) enum Root {
     Retained,
 }
 
-// Only a single, already mapped desynchronized leaf can change without
-// publishing parent state, synchronized children or a different stack.
+// Only one already mapped surface with no child stack may skip layout.
+// A root still has role state to publish before the shell can decide.
 pub(super) enum Publication {
     Role(Root),
     Pixels,
     /// A callback for exactly the preceding surface serial.
     Frame(u64),
+}
+
+impl Publication {
+    pub(super) fn root(&self) -> Root {
+        match self {
+            Self::Role(root) => *root,
+            Self::Pixels | Self::Frame(_) => Root::Applied,
+        }
+    }
 }
 
 fn same_region(a: &Option<RegionAttributes>, b: &Option<RegionAttributes>) -> bool {
@@ -388,7 +397,6 @@ impl Batch {
                 } else {
                     if single
                         && slot.generation == root
-                        && super::subsurface::role(data).is_some()
                         && let Some(leaf) = pending.leaf(&slot)
                     {
                         change = leaf;
@@ -455,6 +463,10 @@ impl Buffers {
         };
         buffers.set_device(display, device);
         buffers
+    }
+
+    pub(super) fn accelerated(&self) -> bool {
+        self.gpu.is_some()
     }
 
     fn gpu_mut(&mut self) -> &mut Gpu {

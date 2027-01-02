@@ -140,6 +140,14 @@ in
           session::gpu::tests::workspace::flight::a_keyboard_move_arms_the_next_pose_without_an_unrelated_commit \
           session::gpu::tests::workspace::flight::a_late_native_flip_replaces_only_the_elapsed_motion_sample \
           session::gpu::tests::workspace::fps::a_profile_reload_cannot_reclassify_an_in_flight_motion_frame \
+          session::gpu::tests::workspace::routing::moving_away_preserves_the_prepared_cursor_erase_on_the_old_output \
+          session::gpu::tests::workspace::routing::a_cursor_child_can_enter_and_leave_a_peer_without_its_hotspot \
+          session::gpu::tests::workspace::routing::local_root_and_child_updates_preserve_poses_but_new_size_limits_replace_them \
+          session::gpu::tests::workspace::routing::repeated_swipe_offsets_leave_a_slow_peer_asleep \
+          session::gpu::tests::workspace::routing::a_live_effect_tick_is_not_an_idle_measurement_boundary \
+          session::gpu::tests::workspace::routing::a_bufferless_size_limit_updates_the_provisional_configure \
+          session::gpu::tests::workspace::routing::a_stationary_share_ghost_tracks_new_pixels_on_its_destination \
+          session::gpu::tests::workspace::routing::an_accepted_child_can_pace_a_frame_while_the_other_display_swipes \
           session::gpu::tests::workspace::flight::streaming_child_paces_on_its_own_image_without_starving_the_next_flip \
           session::gpu::tests::workspace::flight::scrolling_preserves_a_newly_visible_child_until_its_input_changes \
           session::gpu::tests::workspace::flight::two_live_callback_prefixes_and_feedback_follow_their_own_flips \

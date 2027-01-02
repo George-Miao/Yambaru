@@ -32,6 +32,7 @@ mod jumps;
 mod magnification;
 mod pages;
 mod recent;
+mod routing;
 mod scratch;
 mod terminal;
 mod transitions;

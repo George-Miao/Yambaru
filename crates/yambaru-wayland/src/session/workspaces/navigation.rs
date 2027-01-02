@@ -209,7 +209,7 @@ impl State {
         // the pending touch, even if the next card has the same number.
         let lab = self.workspaces.as_mut().unwrap();
         lab.input.touch = None;
-        lab.motion_pending = false;
+        lab.motion_pending = None;
         lab.swipe = Default::default();
         self.sync_absolute();
         self.suppress_shortcuts();
@@ -349,13 +349,17 @@ impl State {
                     // Within this sequence the output, origin and axis are
                     // fixed. Crossing the origin can change the second page.
                     match (before, preview) {
-                        (Some(Preview::Pan { .. }), Some(Preview::Pan { .. })) => {
-                            lab.motion_pending = true;
+                        (Some(Preview::Pan { .. }), Some(Preview::Pan { output, .. })) => {
+                            lab.motion_pending = Some(output);
                         }
                         (
                             Some(Preview::Switch { destination: a, .. }),
-                            Some(Preview::Switch { destination: b, .. }),
-                        ) if a == b => lab.motion_pending = true,
+                            Some(Preview::Switch {
+                                destination: b,
+                                output,
+                                ..
+                            }),
+                        ) if a == b => lab.motion_pending = Some(output),
                         _ => self.navigation_changed(),
                     }
                 }

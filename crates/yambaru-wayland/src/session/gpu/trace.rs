@@ -197,7 +197,7 @@ impl Session {
     /// A cohort can start or finish only after all scheduled display work
     /// drains and the controller consumes any outstanding capture.
     pub fn metrics_ready(&self) -> bool {
-        !self.state.dirty
+        !self.state.redraw_pending()
             && self.gpu.as_ref().is_some_and(|gpu| {
                 !gpu.heads.is_empty()
                     && gpu.retiring.is_empty()
@@ -205,6 +205,7 @@ impl Session {
                     && gpu.feed.is_none()
                     && gpu.mirrors.is_empty()
                     && gpu.outputs_idle()
+                    && gpu.deadline().is_none()
             })
     }
 

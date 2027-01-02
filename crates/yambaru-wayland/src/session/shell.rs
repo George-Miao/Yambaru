@@ -290,7 +290,7 @@ impl State {
         origin
     }
 
-    fn commit_window(&mut self, window: &Window, origin: Point<i32, Logical>, first: bool) {
+    fn commit_window(&mut self, window: &Window, origin: Point<i32, Logical>, first: bool) -> bool {
         let top = top(window);
         let visible = self.space.element_location(window).is_some();
         if mapped(top.wl_surface()) {
@@ -302,36 +302,37 @@ impl State {
                 }
             }
             identity(window).listable.set(true);
-            if let Some(lab) = &mut self.workspaces {
-                lab.commit(window, app_changed);
+            let stable = self
+                .workspaces
+                .as_mut()
+                .is_some_and(|lab| lab.commit(window, app_changed));
+            if visible {
+                return stable && !first;
             }
-            if !visible {
-                if self.workspaces.is_none() {
-                    self.dismiss_popup();
+            if self.workspaces.is_none() {
+                self.dismiss_popup();
+            }
+            self.space.map_element(window.clone(), origin, false);
+            let mut focus = !self.locked()
+                && !self.layer_focused()
+                && (self.workspaces.is_none() || self.may_focus_map(window));
+            if first && self.desktop() {
+                focus = self.place_initial(window, focus);
+            }
+            if focus {
+                if let Some(lab) = &mut self.workspaces {
+                    lab.reveal_map(window);
                 }
-                self.space.map_element(window.clone(), origin, false);
-                let mut focus = !self.locked()
-                    && !self.layer_focused()
-                    && (self.workspaces.is_none() || self.may_focus_map(window));
-                if first && self.desktop() {
-                    focus = self.place_initial(window, focus);
-                }
-                if focus {
-                    if let Some(lab) = &mut self.workspaces {
-                        lab.reveal_map(window);
-                    }
-                    self.focus(Some(window));
-                }
+                self.focus(Some(window));
             }
         } else if visible {
             self.unmap(window);
             top.reset_initial_configure_sent();
             configure::set_acknowledged(top.wl_surface(), false);
+        } else if let Some(lab) = &mut self.workspaces {
+            // A configured but unmapped root can still commit size limits.
+            lab.register(window);
         } else if !top.is_initial_configure_sent() {
-            if let Some(lab) = &mut self.workspaces {
-                lab.register(window);
-                return;
-            }
             if let Some(output) = self.space.output_under(origin.to_f64()).next() {
                 let scale = output.current_scale();
                 with_states(top.wl_surface(), |data| {
@@ -350,6 +351,7 @@ impl State {
             }
             top.send_configure();
         }
+        false
     }
 
     pub(super) fn dismiss_blocked_popup(&mut self, hit: Option<&WlSurface>) -> bool {
@@ -488,45 +490,72 @@ impl CompositorHandler for State {
 }
 
 impl State {
-    fn projected_leaf(&self, surface: &WlSurface) -> bool {
-        let inflight = self.heads.iter().flat_map(|head| {
-            [&head.queued, &head.following]
+    fn repaint_projected(&mut self, surface: &WlSurface, previous: Option<u64>) -> bool {
+        if !self.desktop() || self.locked() {
+            return false;
+        }
+        // A passive preview or drag ghost can draw on a head without
+        // entering its layers. Still allow an exact existing receipt to
+        // pace a stationary client before falling back to a full solve.
+        let indirect = self.navigation_blocked() || self.drag_active();
+        if indirect && previous.is_none() {
+            return false;
+        }
+        let mut found = false;
+        for index in 0..self.heads.len() {
+            let head = &self.heads[index];
+            let shown = self
+                .layers
+                .iter()
+                .filter(|layer| layer.output == Some(head.id));
+            let pending = [&head.queued, &head.following]
                 .into_iter()
                 .filter(|receipt| !receipt.withdrawn)
-                .flat_map(|receipt| &receipt.layers)
-        });
-        self.layers.iter().chain(inflight).any(|layer| {
-            layer.surface == *surface
-                && layer.projection.is_some()
-                && layer.current(self)
-                && super::scene::mapped_under(surface, top(&layer.window).wl_surface())
-        })
+                .flat_map(|receipt| &receipt.layers);
+            if !shown.chain(pending).any(|layer| {
+                layer.surface == *surface
+                    && layer.projection.is_some()
+                    && layer.current(self)
+                    && super::scene::mapped_under(surface, top(&layer.window).wl_surface())
+            }) {
+                continue;
+            }
+            if !found && let Some(previous) = previous {
+                let mut paced = false;
+                for head in &mut self.heads {
+                    paced |= head.queued.extend_frame(surface, previous);
+                    paced |= head.following.extend_frame(surface, previous);
+                }
+                if paced {
+                    return true;
+                }
+            }
+            if indirect {
+                return false;
+            }
+            self.heads[index].repaint = true;
+            found = true;
+        }
+        found
     }
 
     // A commit waiting on an acquire fence must not change shell state.
     pub(super) fn published(&mut self, surface: &WlSurface, change: buffer::Publication) {
         use buffer::Publication;
 
-        let root = match change {
-            Publication::Role(root) => root,
-            _ if self.desktop() && !self.locked() && self.projected_leaf(surface) => {
-                if let Publication::Frame(previous) = change {
-                    let mut paced = false;
-                    for head in &mut self.heads {
-                        paced |= head.queued.extend_frame(surface, previous);
-                        paced |= head.following.extend_frame(surface, previous);
-                    }
-                    if paced {
-                        return;
-                    }
-                }
-                self.repaint = true;
+        // Desynchronized children have no new root role to publish. A
+        // toplevel must still latch its XDG ack, identity and size limits.
+        if !matches!(change, Publication::Role(_)) && get_parent(surface).is_some() {
+            let previous = match change {
+                Publication::Frame(previous) => Some(previous),
+                _ => None,
+            };
+            if self.repaint_projected(surface, previous) {
                 return;
             }
-            _ => buffer::Root::Applied,
-        };
+        }
         self.check_press_mapping();
-        self.dirty = true;
+        let root = change.root();
         match root {
             buffer::Root::Applied => self.popups.commit(surface),
             buffer::Root::Retained => app::discard(surface),
@@ -538,13 +567,13 @@ impl State {
             if !mapped(surface) && !popup.is_initial_configure_sent() {
                 let _ = popup.send_configure();
             }
+            self.dirty = true;
             return;
         }
-        self.surface_changed(surface, root);
+        self.surface_changed(surface, change);
     }
 
-    pub(super) fn surface_changed(&mut self, surface: &WlSurface, change: buffer::Root) {
-        self.dirty = true;
+    pub(super) fn surface_changed(&mut self, surface: &WlSurface, change: buffer::Publication) {
         let mut root = surface.clone();
         while let Some(parent) = get_parent(&root) {
             root = parent;
@@ -554,6 +583,12 @@ impl State {
             .iter()
             .position(|(window, _)| top(window).wl_surface() == &root)
         else {
+            if matches!(self.visible_cursor(), CursorImageStatus::Surface(cursor) if *cursor == root)
+            {
+                self.cursor_changed();
+            } else {
+                self.dirty = true;
+            }
             return;
         };
         let (window, origin) = self.windows[index].clone();
@@ -571,7 +606,7 @@ impl State {
         };
         // Destroying a direct subsurface also updates the root's bounding
         // box. It cannot apply root metadata still waiting on a fence.
-        let root_commit = change == buffer::Root::Applied && &root == surface;
+        let root_commit = change.root() == buffer::Root::Applied && &root == surface;
         let mapping = root_commit && mapped(&root);
         let first = mapping && !identity(&window).placed.replace(true);
         if mapping {
@@ -583,18 +618,26 @@ impl State {
             }
             self.windows[index].1 += location - old;
         }
-        if self
+        let moved = self
             .space
             .element_location(&window)
-            .is_some_and(|old| old != location)
-        {
+            .is_some_and(|old| old != location);
+        if moved {
             self.space.map_element(window.clone(), location, false);
         }
         if root_commit {
-            self.commit_window(&window, location, first);
+            let stable = self.commit_window(&window, location, first);
+            if stable
+                && !moved
+                && !matches!(change, buffer::Publication::Role(_))
+                && self.repaint_projected(surface, None)
+            {
+                return;
+            }
         } else if let Some(lab) = &mut self.workspaces {
             lab.subsurface_changed(&window);
         }
+        self.dirty = true;
     }
 }
 

@@ -143,7 +143,7 @@ Software checks do not close physical gates. See the [changelog](../CHANGELOG.md
 - [x] **S10.1** Pace independent browser content on the next matching flip. Verified newly exposed children, input changes, parent moves, presentation feedback and rejected frames.
 - [x] **S10.1** Submit eligible shared buffers with a producer fence before GPU completion. Check delayed producers, busy retries, lost exports, teardown and the unfenced fallback. Physical driver timing remains open.
 - [x] **S10.1** Snap both sides of a workspace slide to the same physical seam at fractional scale. Live and cached pixels, panel insets, popups and input checked headless; reversal and delayed buffers checked in a guest.
-- [ ] **S10.1** Redraw only affected outputs for surface damage and pointer motion. Test stationary peers, output crossings and superseding layout changes.
+- [x] **S10.1** Limit desktop redraws to affected outputs for pixel updates, pointer motion and repeated swipe offsets. Headless and VGEM tests cover stationary peers, cursor crossings and layout changes that replace prepared frames. Dual VKMS verified independent presentation and unplug.
 - [x] **S10.1** Sample motion at the predicted flip on fixed-refresh outputs. Check independent refresh rates, early submission, missed slots, idle expiry and clock resets. Only confirmed flips change input or complete callbacks.
 - [x] **S10.1** Preserve small damage patches across intervening frame requests. Guest comparisons against a full repaint covered skipped transforms, failed uploads and rejected frames.
 - [ ] **S10.1** Reduce full-width shared-memory upload costs for small damage patches without racing pool resize, fault recovery or client release.

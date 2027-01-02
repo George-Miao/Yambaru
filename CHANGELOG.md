@@ -24,6 +24,7 @@ Changes by [delivery item](docs/TODO.md). Unreleased unless dated.
 - **S10.1** Scrolling a window under a stationary pointer no longer discards the next rendered frame just to tell the client its new pointer coordinates.
 - **S10.1** The FPS counter starts a new sample when motion reaches the display, so a pause before scrolling no longer lowers the reading. Stalls during motion still count, and output timings retain idle gaps.
 - **S10.1** At fractional scale, workspace swipes and animations now move both pages by whole display pixels. Cached windows, live windows, menus and pointer hits share one edge, including beside a panel.
+- **S10.1** Cursor movement, repeated swipe updates and new pixels in an unchanged window no longer wake unrelated displays. A window that changes its layout still replaces an outdated frame.
 - **S10.1** Growing a window reuses larger Vulkan images instead of replacing them every 64 pixels. Under memory pressure the renderer can fall back to the size needed for the current frame.
 - **S10.1** A browser that requests a frame before attaching its pixels can now repaint just the changed area. Skipped buffer updates still force a repair.
 - **S10.1** A browser can request its next animation frame separately from sending pixels without wasting a refresh. New pixels queue behind an already rendered view when the child surface and input regions are unchanged. Input and layout changes can still replace that view.

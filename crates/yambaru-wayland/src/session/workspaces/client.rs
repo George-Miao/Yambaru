@@ -50,6 +50,7 @@ pub(super) struct Client {
     // Configured fullscreen area for the published content. The client's
     // geometry may be smaller (letterbox) or a simulated tile on another page.
     pub(super) fullscreen: Option<Size>,
+    limits: Limits,
     role: Role,
     respond: bool,
 }
@@ -98,8 +99,8 @@ impl Client {
         }
     }
 
-    pub fn state(&self) -> scene::Client {
-        let limits = with_states(top(&self.window).wl_surface(), |data| {
+    fn read_limits(window: &Window) -> Limits {
+        with_states(top(window).wl_surface(), |data| {
             let mut cached = data.cached_state.get::<SurfaceCachedState>();
             let state = cached.current();
             let min = state.min_size;
@@ -114,13 +115,16 @@ impl Client {
             let min = Size::new(min.w.max(1) as u32, min.h.max(1) as u32).unwrap();
             let max = Size::new(upper(max.w), upper(max.h)).unwrap();
             Limits::new(min, max).unwrap_or_default()
-        });
+        })
+    }
+
+    pub fn state(&self) -> scene::Client {
         scene::Client {
             geometry: self
                 .surface()
                 .and_then(Surface::committed)
                 .map(|commit| commit.geometry),
-            limits,
+            limits: self.limits,
         }
     }
 
@@ -200,18 +204,23 @@ impl Workspaces {
         } else {
             None
         };
-        self.clients.entry(key(window)).or_insert_with(|| Client {
-            window: window.clone(),
-            registered: self.focus_revision,
-            last_focus: 0,
-            origin,
-            initial: None,
-            style: self.appearance.matched(window),
-            urgent: false,
-            role: Role::Attached(None, Configures::default()),
-            respond: false,
-            fullscreen: None,
-        });
+        let limits = Client::read_limits(window);
+        self.clients
+            .entry(key(window))
+            .and_modify(|client| client.limits = limits)
+            .or_insert_with(|| Client {
+                window: window.clone(),
+                registered: self.focus_revision,
+                last_focus: 0,
+                origin,
+                initial: None,
+                style: self.appearance.matched(window),
+                urgent: false,
+                limits,
+                role: Role::Attached(None, Configures::default()),
+                respond: false,
+                fullscreen: None,
+            });
     }
 
     pub(in crate::session) fn closing_viewer(&self, root: &Window, focused: &Window) -> bool {
@@ -487,9 +496,15 @@ impl Workspaces {
         }
     }
 
-    pub(in crate::session) fn commit(&mut self, window: &Window, app_changed: bool) {
+    // Publish every root commit, even a frame-only request. Equal buffer
+    // dimensions alone cannot prove that this is the same layout.
+    pub(in crate::session) fn commit(&mut self, window: &Window, app_changed: bool) -> bool {
         let geometry = rect(buffer::projected_geometry(window));
         let client = self.clients.get_mut(&key(window)).expect("configured role");
+        let previous = client.surface().and_then(Surface::committed);
+        let fullscreen = client.fullscreen;
+        let limits = client.limits;
+        client.limits = Client::read_limits(window);
         let committed = match &mut client.role {
             Role::Attached(_, history) => {
                 let next = history.committed().map_or(1, |commit| commit.id + 1);
@@ -500,7 +515,7 @@ impl Workspaces {
                 surface.commit(*id, next, geometry)
             }
         };
-        committed.expect("attach requires an acknowledged configure");
+        let committed = committed.expect("attach requires an acknowledged configure");
         // Read the applied role only when this root's buffers are published.
         // A newer configure can already be pending after a page reversal;
         // its ack, and even a fenced commit, do not change drawable pixels.
@@ -521,6 +536,14 @@ impl Workspaces {
             client.style = self.appearance.matched(window);
         }
         self.background.watch(window);
+        !app_changed
+            && !client.respond
+            && limits == client.limits
+            && fullscreen == client.fullscreen
+            && previous.is_some_and(|old| {
+                old.geometry == committed.geometry && old.serial == committed.serial
+            })
+            && !top(window).has_pending_changes()
     }
 
     pub(in crate::session) fn subsurface_changed(&mut self, window: &Window) {

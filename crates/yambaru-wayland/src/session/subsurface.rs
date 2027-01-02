@@ -21,7 +21,7 @@ use smithay::wayland::presentation::PresentationFeedbackCachedState;
 use smithay::wayland::viewporter::ViewportCachedState;
 
 use super::State;
-use super::buffer::Root;
+use super::buffer::{Publication, Root};
 
 struct Restack {
     role: Weak<WlSubsurface>,
@@ -365,7 +365,7 @@ impl Dispatch<WlSubsurface, SubsurfaceUserData> for State {
             state.retire_tree(data.surface());
             state.layer_tree_changed();
             state.refocus();
-            state.surface_changed(&parent, Root::Retained);
+            state.surface_changed(&parent, Publication::Role(Root::Retained));
         }
     }
 }

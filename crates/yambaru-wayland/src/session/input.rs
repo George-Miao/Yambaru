@@ -384,9 +384,13 @@ impl State {
             // Send its new local coordinates without invalidating the next
             // image. Grabs can move content; constraints and cursor changes
             // request their own repaint during delivery.
-            let repaint = changed || self.pointer.is_grabbed();
+            let grabbed = self.pointer.is_grabbed();
             self.send_pointer(location, hit, self.time());
-            self.dirty |= repaint;
+            if grabbed {
+                self.dirty = true;
+            } else if changed {
+                self.cursor_changed();
+            }
         }
     }
 
@@ -457,9 +461,31 @@ impl State {
         }) == Some(true)
     }
 
+    pub(super) fn cursor_changed(&mut self) {
+        // Smithay can reset the image while it holds the pointer mutex.
+        // Inspect grab ownership in move_pointer, never in this callback.
+        if self.desktop()
+            && self.buffers.accelerated()
+            && !self.locked()
+            && !self.drag_active()
+            && self.drag_icon().is_none()
+            && !self.picking()
+            && !self.magnifying()
+        {
+            self.cursor_dirty = true;
+        } else {
+            self.dirty = true;
+        }
+    }
+
     fn move_pointer(&mut self, location: Position, hit: Option<Hit>, time: u32) {
+        let grabbed = self.grabbed();
         self.send_pointer(location, hit, time);
-        self.dirty = true;
+        if grabbed {
+            self.dirty = true;
+        } else {
+            self.cursor_changed();
+        }
     }
 
     fn send_pointer(&mut self, location: Position, hit: Option<Hit>, time: u32) {
@@ -580,7 +606,7 @@ impl SeatHandler for State {
 
     fn cursor_image(&mut self, _: &Seat<Self>, image: CursorImageStatus) {
         self.cursor = image;
-        self.dirty = true;
+        self.cursor_changed();
     }
 }
 

@@ -18,7 +18,7 @@ use yambaru_render::{
 
 use super::super::presentation::Feedback;
 use super::super::projected::{occluded, union_rect};
-use super::super::render::crosshair;
+use super::super::render::{crosshair, upright_mode};
 use super::super::scene::Queued;
 use super::super::{State, buffer, cast, shell, subsurface};
 use super::Head;
@@ -196,13 +196,51 @@ impl Head {
         Ok((frame, scene.sources(&sources, clock.is_some())))
     }
 
+    fn clip(&self) -> Pixels {
+        Rectangle::from_size(upright_mode(&self.output).unwrap().size)
+    }
+
+    pub(super) fn cursor_visible(&self, state: &State) -> bool {
+        let placement = state.output_cursor(&self.output, Default::default());
+        let clip = self.clip();
+        if let Some(hot) = placement.marker {
+            return crosshair(hot).iter().any(|rect| rect.overlaps(clip));
+        }
+        if let Some(location) = placement.surface
+            && let CursorImageStatus::Surface(surface) = state.visible_cursor()
+        {
+            // A cursor tree can straddle the display without any of its
+            // surfaces touching it. Use the same corners as Scene::sample.
+            let scale = self.output.current_scale().fractional_scale();
+            let mut visible = false;
+            buffer::with_tree(
+                surface,
+                location,
+                |_, data, origin| {
+                    let Some(view) = buffer::view(data).filter(|_| subsurface::visible(data))
+                    else {
+                        return TraversalAction::SkipChildren;
+                    };
+                    let origin = *origin + view.offset.to_f64();
+                    if destination(origin, view.dst, scale).overlaps(clip) {
+                        visible = true;
+                        TraversalAction::Break
+                    } else {
+                        TraversalAction::DoChildren(origin)
+                    }
+                },
+                |_, _, _| {},
+                |_, _, _| true,
+            );
+            return visible;
+        }
+        false
+    }
+
     fn scene(&mut self, capture: bool) -> Scene {
-        let size = crate::session::render::upright_mode(&self.output)
-            .unwrap()
-            .size;
         Scene {
             scale: self.output.current_scale().fractional_scale(),
-            clip: Rectangle::from_size(size),
+            clip: self.clip(),
             image: Image::default(),
             samples: Vec::new(),
             members: (!capture).then(|| self.members.stage()),
@@ -302,6 +340,14 @@ impl Head {
         }
         cursor
     }
+}
+
+fn destination(location: Point<f64, Logical>, size: Size<i32, Logical>, scale: f64) -> Pixels {
+    let start = location.to_physical(scale).to_i32_round();
+    let end = (location + size.to_point().to_f64())
+        .to_physical(scale)
+        .to_i32_round();
+    Rectangle::new(start, (end - start).to_size())
 }
 
 impl Scene {
@@ -575,11 +621,7 @@ impl Scene {
         let Some(sample) = buffer::sample(data) else {
             return false;
         };
-        let start = location.to_physical(self.scale).to_i32_round();
-        let end = (location + sample.view.dst.to_point().to_f64())
-            .to_physical(self.scale)
-            .to_i32_round();
-        let destination = Rectangle::new(start, (end - start).to_size());
+        let destination = destination(location, sample.view.dst, self.scale);
         if !destination.overlaps(self.clip) {
             return false;
         }

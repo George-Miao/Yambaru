@@ -105,6 +105,8 @@ pub(super) struct Head {
     pub output: Output,
     pub clock: clock::Clock,
     pub software_retry: Option<Instant>,
+    // New pixels at unchanged geometry do not supersede a prepared pose.
+    pub repaint: bool,
     pub queued: super::scene::Queued,
 
     // Only the native GPU can render a successor behind an accepted flip.
@@ -129,6 +131,16 @@ fn default_mode(size: (i32, i32)) -> Mode {
 }
 
 impl State {
+    pub(super) fn redraw_pending(&self) -> bool {
+        self.dirty
+            || self.cursor_dirty
+            || self
+                .workspaces
+                .as_ref()
+                .is_some_and(|lab| lab.motion_pending.is_some())
+            || self.heads.iter().any(|head| head.repaint)
+    }
+
     pub(super) fn head(&mut self, id: usize) -> &mut Head {
         self.heads
             .iter_mut()
@@ -234,6 +246,7 @@ impl State {
             output: output.clone(),
             clock: clock::Clock::new(mode.refresh),
             software_retry: None,
+            repaint: false,
             queued: super::scene::Queued::default(),
             following: super::scene::Queued::default(),
             shell: Vec::new(),
