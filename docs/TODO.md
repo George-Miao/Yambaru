@@ -158,6 +158,7 @@ Framework Laptop 13 Pro: Linux 7.3.9, Intel `xe`, `eDP-1` at 2880x1920, 120 Hz, 
 - [ ] **S10.1** Trace dispatch, configure, commit, GPU readiness and first confirmed flip. Separate distinct Tern images, small and full redraws and display completions. Measure physical pointer and typing latency.
 - [ ] **S10.1** Collect per-output median and p99 input, preparation, recording, submission and GPU times plus missed deadlines during scrolling, SDR capture and slow subscriptions on mixed-refresh HDR and SDR hardware. Bound background rates. Try a render thread only if justified.
 - [x] **S10.2** Verify scale-1 SDR direct scanout against composition in VKMS. Add opt-in VRR, temperature controls and escapable pointer constraints.
+- [x] **S10.2** In dual VKMS, finish the re-enable refresh before offering the next fullscreen buffer. Confirm the pending direct flip and its composited replacement independently.
 - [ ] **S10.2** Resolve the WLCS confinement mismatch: a 300-pixel surface reports 299 + 255/256 instead of 299 on right and bottom edges. Also reproduced on `aea9f1b8`.
 - [ ] **S10.2** Extend direct scanout only with equivalent output. Test physical VRR, mixed refresh, real fullscreen games and immediate fallback for overlays and capture.
 - [ ] **Exit** Report distributions and the threading decision. Prove independent refresh, equivalent pixels and safe buffer retirement on physical displays.

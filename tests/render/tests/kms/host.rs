@@ -719,8 +719,16 @@ async fn serve(
             }
             Some(Request::PauseAfterSubmit(id)) => {
                 assert!(hold.is_none() && session.pending_primary(id).is_none());
-                hold = Some(id);
-                Some(Reply::Ready)
+                // Re-enabling direct scanout requests a composed refresh.
+                // Let it flip before the client starts its two-refresh plane
+                // offer. Only the subsequent direct submission is held.
+                if session.metrics_ready() {
+                    hold = Some(id);
+                    Some(Reply::Ready)
+                } else {
+                    command = Some(Request::PauseAfterSubmit(id));
+                    None
+                }
             }
             Some(Request::Resume | Request::Retune) => unreachable!("no paused primary"),
             Some(Request::Mirror(change)) => {
