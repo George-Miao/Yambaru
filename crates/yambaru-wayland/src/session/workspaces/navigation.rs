@@ -313,6 +313,7 @@ impl State {
             Phase::Begin => unreachable!(),
             Phase::Update { delta, scale, .. } => {
                 let before = lab.navigation.preview();
+                let offset = lab.navigation.switch_offset();
                 match kind {
                     Kind::Swipe => {
                         lab.navigation.swipe(desktop, seq, delta.0, delta.1);
@@ -341,7 +342,10 @@ impl State {
                 }
                 if !lab.navigation.active() {
                     self.navigation_changed();
-                } else if before != preview {
+                } else if before != preview
+                    || (matches!(preview, Some(Preview::Switch { .. }))
+                        && offset != lab.navigation.switch_offset())
+                {
                     // Within this sequence the output, origin and axis are
                     // fixed. Crossing the origin can change the second page.
                     match (before, preview) {

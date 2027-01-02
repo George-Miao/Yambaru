@@ -64,7 +64,7 @@ impl View<'_> {
         self.physical(rect, outer).map(|v| v as f32)
     }
 
-    pub(super) fn physical(self, [x, y, r, b]: [f64; 4], outer: Option<&Fit>) -> [f64; 4] {
+    fn physical(self, [x, y, r, b]: [f64; 4], outer: Option<&Fit>) -> [f64; 4] {
         let (x, y) = outer.map_or((x, y), |fit| fit.map(x, y));
         let (r, b) = outer.map_or((r, b), |fit| fit.map(r, b));
         [
@@ -86,7 +86,10 @@ impl View<'_> {
         ghost: bool,
     ) -> Window {
         let fit = projection.fit;
-        let bounds = self.map(fit.bounds(), outer);
+        let bounds = match outer {
+            Some(_) => self.map(fit.bounds(), outer),
+            None => projected::body(fit, self.origin, self.scale).map(|v| v as f32),
+        };
         let clip = projected::viewport(fit, self.origin, self.scale, outer);
         let scale = (self.scale * outer.map_or(1., Fit::scale)) as f32;
         let mut window = Window::plain(first, count, clip);
@@ -111,7 +114,7 @@ impl View<'_> {
     }
 }
 
-pub(super) fn edges(rect: Rect) -> [f64; 4] {
+fn edges(rect: Rect) -> [f64; 4] {
     [
         rect.origin.x.into(),
         rect.origin.y.into(),
@@ -306,12 +309,12 @@ impl Receipt {
             };
             let first = self.scene.samples.len();
             let p = projection(&tree[0]);
-            let layout = if view.hook { None } else { plan.page_layout(p) };
+            let cacheable = !view.hook && plan.cacheable(p);
             parts.clear();
             for layer in tree.iter().rev() {
                 if let Some(part) = self.project(view, layer, None, true) {
                     self.scene.samples[part.index].kind = SampleKind::Departing;
-                    if layout.is_some() {
+                    if cacheable {
                         parts.push(part);
                     }
                 }
@@ -326,10 +329,8 @@ impl Receipt {
                 {
                     window.animation = Some(animation(visual.fit, sample, window.scale));
                 }
-                if count == tree.len()
-                    && let Some(layout) = layout
-                {
-                    self.page_tile(view, p, window, &parts, layout);
+                if count == tree.len() && cacheable {
+                    self.page_tile(view, p, window, &parts);
                 }
                 self.windows.push(window);
             }
@@ -348,11 +349,7 @@ impl Receipt {
     ) {
         let first = self.scene.samples.len();
         let body = projection(&tree[tree.len() - 1]);
-        let layout = if view.hook || body.style.is_none() {
-            None
-        } else {
-            view.plan.page_layout(body)
-        };
+        let cacheable = !view.hook && body.style.is_some() && view.plan.cacheable(body);
         let mut count = 0;
         let mut parts = Vec::new();
         for layer in tree.iter().rev() {
@@ -373,7 +370,7 @@ impl Receipt {
                 && let Some(part) = part
             {
                 count += 1;
-                if visual.is_some() || layout.is_some() {
+                if visual.is_some() || cacheable {
                     parts.push(part);
                 }
             }
@@ -384,10 +381,8 @@ impl Receipt {
         if body.style.is_some() {
             let window = view.group(first, count, body, visual, outer, false);
             // Popups and incomplete trees keep their live draw indices.
-            if count == tree.len()
-                && let Some(layout) = layout
-            {
-                self.page_tile(view, body, window, &parts, layout);
+            if count == tree.len() && cacheable {
+                self.page_tile(view, body, window, &parts);
             }
             self.windows.push(window);
         }
@@ -406,8 +401,25 @@ impl Receipt {
         outer: Option<&Fit>,
         private: bool,
     ) -> Option<Part> {
-        let p = projection(layer);
-        let raster = if p.style.is_some() || self.scene.members.is_none() {
+        let mut p = projection(layer);
+        // A slide cuts coverage, not the sampling transform. Crop once in
+        // stationary space, then move the entire draw behind the scissor.
+        // Recomputing a clipped f32 source can select a different texel on
+        // a magnified viewport, even with an integer displacement.
+        let page = if !p.popup
+            && outer.is_none()
+            && let Some(mut by) = p.fit.translation()
+        {
+            let delta = Point::<i32, Physical>::from((by.pixels.x, by.pixels.y));
+            let extent =
+                Pixels::from_size((by.size.width() as i32, by.size.height() as i32).into());
+            by.pixels = Default::default();
+            p.fit = p.fit.translated(by);
+            Some((delta, extent))
+        } else {
+            None
+        };
+        let mut raster = if p.style.is_some() || self.scene.members.is_none() {
             p.grouped(
                 layer.bounds,
                 view.origin,
@@ -424,6 +436,17 @@ impl Receipt {
                 outer,
             )
         }?;
+        let mut destination = raster.visible;
+        if let Some((delta, extent)) = page {
+            destination.loc += delta;
+            raster.full.loc += delta.to_f64();
+            raster.visible = destination.intersection(extent)?;
+            // The upright mode may include a final pixel beyond the page.
+            // Never extend the scissor into that strip.
+            if destination.intersection(self.scene.clip) != Some(raster.visible) {
+                destination = raster.visible;
+            }
+        }
         let index = self.scene.samples.len();
         let patch = with_states(&layer.surface, |data| {
             let sample = buffer::sample(data)?;
@@ -431,13 +454,13 @@ impl Receipt {
                 .damage_base
                 .and_then(|base| damage::project(&sample, &raster).map(|rect| (base, rect)));
             self.scene
-                .push(&layer.surface, data, sample, raster.visible, private)
+                .push(&layer.surface, data, sample, destination, private)
                 .then_some(patch)
         })?;
         let sample = &mut self.scene.samples[index];
         sample.patch = patch;
         let source = sample.source;
-        crop(sample, raster.full, raster.visible);
+        crop(sample, raster.full, destination);
         if self.scene.members.is_none() {
             sample.feedback = None;
         }
@@ -530,7 +553,7 @@ fn crop(sample: &mut Sample, full: Rectangle<f64, Physical>, visible: Pixels) {
     }
 }
 
-pub(super) fn crop_source(
+fn crop_source(
     sample: &Sample,
     source: [f32; 4],
     full: Rectangle<f64, Physical>,

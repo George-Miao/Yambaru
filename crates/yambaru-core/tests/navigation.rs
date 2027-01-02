@@ -131,7 +131,7 @@ fn catching_a_slide_counts_only_the_part_beyond_the_origin_for_another_switch() 
         let mut nav = Navigation::default();
         let seq = start(&mut nav, &d, output);
         nav.swipe(&d, seq, 0., travel);
-        nav.catch_slide(seq, Axis::Vertical, previous, 300);
+        nav.catch_slide(seq, Axis::Vertical, previous, 300.);
         assert_eq!(
             nav.preview(),
             Some(Preview::Switch {

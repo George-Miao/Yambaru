@@ -4,15 +4,15 @@
 
 use std::rc::Rc;
 
-use smithay::utils::{Physical, Rectangle};
+use smithay::utils::Physical;
 use yambaru_color::style::Role;
 use yambaru_core::WorkspaceId;
-use yambaru_core::geometry::{Point, Rect};
+use yambaru_core::geometry::Point;
 use yambaru_render::lease::Commit;
 use yambaru_render::{Draw, Error, Plan, Renderer, Target, Texture, Window};
 
 use super::super::SampleKind;
-use super::layers::{Part, View, crop_source, edges};
+use super::layers::{Part, View};
 use super::{Damage, Pass, Pixels, Receipt, Scene};
 use crate::session::projected::{self, Projection};
 
@@ -25,13 +25,9 @@ struct Tile {
     source: [f32; 4],
 }
 
-struct Grid<'a> {
-    view: View<'a>,
-    projection: Projection,
+struct Grid {
     window: Window,
-    body: Rectangle<f64, Physical>,
     slice: Slice,
-    phase: [f64; 2],
     aligned: bool,
 }
 
@@ -53,7 +49,6 @@ pub(super) struct Page {
     windows: Vec<Window>,
     tiles: Vec<Tile>,
     slice: Slice,
-    phase: [f64; 2],
     aligned: bool,
     image: Option<Rc<Image>>,
 }
@@ -66,28 +61,12 @@ fn clip(screen: Pixels, bounds: [f32; 4]) -> Option<Pixels> {
 }
 
 impl Slice {
-    // Round the shared seam once in output coordinates, just like the hard
-    // window viewport. Anchor each source to the opposite *stationary* edge
-    // instead of independently scaling two logical offsets. At 170% those
-    // two offsets need not sum to the physical height of the output.
-    fn new(screen: Pixels, view: View<'_>, area: Rect, by: Point) -> Option<Self> {
-        let local = edges(area);
-        let moved = [by.x, by.y, by.x, by.y];
-        let translated = std::array::from_fn(|i| local[i] + f64::from(moved[i]));
-        let area = clip(screen, view.map(local, None))?;
-        let moved = clip(screen, view.map(translated, None))?;
-        Self::between(area, moved, by)
-    }
-
-    fn between(area: Pixels, moved: Pixels, by: Point) -> Option<Self> {
-        let dst = moved.intersection(area)?;
-        let mut src = Pixels::new(area.loc, dst.size);
-        if by.x < 0 {
-            src.loc.x += area.size.w - dst.size.w;
-        }
-        if by.y < 0 {
-            src.loc.y += area.size.h - dst.size.h;
-        }
+    // Both the viewport and the displacement are already on the output
+    // grid. Crop destination and source with the same translation.
+    fn new(area: Pixels, by: Point) -> Option<Self> {
+        let delta = smithay::utils::Point::<i32, Physical>::from((by.x, by.y));
+        let dst = Pixels::new(area.loc + delta, area.size).intersection(area)?;
+        let src = Pixels::new(dst.loc - delta, dst.size);
         Some(Self { src, dst })
     }
 
@@ -98,60 +77,29 @@ impl Slice {
     }
 }
 
-impl<'a> Grid<'a> {
+impl Grid {
     fn new(
         scene: &Scene,
-        mut view: View<'a>,
+        view: View<'_>,
         projection: Projection,
         mut window: Window,
-        (area, by, viewport): (Rect, Point, Rect),
     ) -> Option<Self> {
         if window.opacity != 1. {
             return None;
         }
-        let slice = Slice::new(scene.clip, view, area, by)?;
-        let viewport = view.map(edges(viewport.intersection(area)?), None);
-        let local = clip(scene.clip, viewport)?;
-        // A panel inset may round differently from the moving page seam.
-        // Keep the image, but never draw across even one pixel of hard clip.
-        let clip_matches = clip(scene.clip, window.clip)? == slice.translated(local)?;
-
-        // Preserve the built image's physical phase across receipts. An
-        // unaligned candidate with no image has no phase to preserve.
-        // At e.g. 170%, independently rounding the page displacement and
-        // an inset can put the client's first row a pixel outside its hit
-        // region. Keep the texture through other phases but draw them live.
+        let mut by = projection.fit.translation()?;
+        let area = Pixels::from_size((by.size.width() as i32, by.size.height() as i32).into());
+        let slice = Slice::new(area, by.pixels)?;
         let shift = slice.dst.loc - slice.src.loc;
-        let phase = view
-            .previous
-            .and_then(|receipt| {
-                receipt.pages.iter().find(|page| {
-                    page.workspace == projection.target.placement.workspace && page.image.is_some()
-                })
-            })
-            .map_or_else(
-                || {
-                    [
-                        f64::from(by.x) - f64::from(shift.x) / view.scale,
-                        f64::from(by.y) - f64::from(shift.y) / view.scale,
-                    ]
-                },
-                |page| page.phase,
-            );
-        view.origin.x -= phase[0];
-        view.origin.y -= phase[1];
-        // A swipe applies its translation in the outer fit; the settling
-        // slide has already placed its windows in the translated slots.
-        if !view.plan.passive() {
-            view.origin.x += f64::from(by.x);
-            view.origin.y += f64::from(by.y);
-        }
-        let snap = |point| projected::pixel(point, view.origin, view.scale);
-        let [x, y, r, b] = projection.fit.bounds();
-        let body = Rectangle::from_extremities(snap((x, y).into()), snap((r, b).into()))
-            .intersection(local.to_f64())?;
+        // Reconstruct the stationary hard clip without ever subtracting
+        // rounded logical insets from a clipped viewport.
+        by.pixels = Point::default();
+        let viewport =
+            projected::viewport(projection.fit.translated(by), view.origin, view.scale, None);
+        let local = clip(scene.clip, viewport)?;
+        let clip_matches = clip(scene.clip, window.clip)? == slice.translated(local)?;
         let live = window.bounds;
-        let bounds = view.physical(projection.fit.bounds(), None);
+        let bounds = projected::body(projection.fit.translated(by), view.origin, view.scale);
         window.bounds = bounds.map(|edge| edge as f32);
         window.clip = viewport;
         // The arriving page can gain focus after its first flip. Role
@@ -172,12 +120,8 @@ impl<'a> Grid<'a> {
                 .enumerate()
                 .all(|(i, edge)| (*edge + f64::from(delta[i])) as f32 == live[i]);
         Some(Self {
-            view,
-            projection,
             window,
-            body,
             slice,
-            phase,
             aligned,
         })
     }
@@ -187,22 +131,16 @@ impl<'a> Grid<'a> {
         if !matches!(sample.kind, SampleKind::Live | SampleKind::Departing) {
             return None;
         }
-        let snap = |point| projected::pixel(point, self.view.origin, self.view.scale);
-        let a = self.projection.global(part.bounds, Default::default());
-        let b = self
-            .projection
-            .global(part.bounds, part.bounds.size.to_f64().to_point());
-        let full = Rectangle::from_extremities(snap(a), snap(b));
-        let pixels = full.intersection(self.body)?.to_i32_round();
-        let visible = scene.image.surfaces[part.index].1;
+        // Reuse the live draw's exact destination size and raw texel crop.
+        // Only the origin changes. Vulkan applies the screen scissor in the
+        // live pass and the matching page slice on a cache hit.
+        let draw = scene.image.surfaces[part.index].1;
         let shift = self.slice.dst.loc - self.slice.src.loc;
-        self.aligned &= self.slice.translated(pixels) == Some(visible) && {
-            let local = Pixels::new(visible.loc - shift, visible.size);
-            crop_source(sample, part.source, full, local) == sample.source
-        };
+        let pixels = Pixels::new(draw.loc - shift, draw.size);
+        self.aligned &= self.slice.translated(pixels) == draw.intersection(scene.clip);
         Some(Tile {
             pixels,
-            source: crop_source(sample, part.source, full, pixels),
+            source: sample.source,
         })
     }
 }
@@ -321,7 +259,6 @@ impl Receipt {
         projection: Projection,
         window: Window,
         parts: &[Part],
-        layout: (Rect, Point, Rect),
     ) {
         // Keep a repainting tree out of its neighbors' image.
         if let Some(old) = view.previous
@@ -331,7 +268,7 @@ impl Receipt {
         {
             return;
         }
-        let Some(mut grid) = Grid::new(&self.scene, view, projection, window, layout) else {
+        let Some(mut grid) = Grid::new(&self.scene, view, projection, window) else {
             return;
         };
         let workspace = projection.target.placement.workspace;
@@ -346,7 +283,6 @@ impl Receipt {
                 windows: Vec::new(),
                 tiles: Vec::with_capacity(parts.len()),
                 slice: grid.slice,
-                phase: grid.phase,
                 aligned: true,
                 image: None,
             });
@@ -365,7 +301,7 @@ impl Receipt {
             };
             page.tiles.push(tile);
         }
-        page.aligned &= grid.aligned && grid.slice == page.slice && grid.phase == page.phase;
+        page.aligned &= grid.aligned && grid.slice == page.slice;
         grid.window.first = first;
         page.windows.push(grid.window);
     }
@@ -522,18 +458,17 @@ mod tests {
 
     #[test]
     fn fractional_switch_crops_opposite_ends_at_one_physical_seam() {
-        const HEIGHT: i32 = 1209;
-        const PANEL: i32 = 17;
-        let screen = Pixels::from_size((1024, 2056).into());
-        let viewport = |dy: i32| {
-            let rows = [PANEL, HEIGHT].map(|y| ((y + dy) as f64 * 1.7) as f32);
-            clip(screen, [0., rows[0], 1024., rows[1]]).unwrap()
-        };
-        let area = viewport(0);
-        for y in 1..HEIGHT - PANEL {
-            let offset = y - (HEIGHT - PANEL);
-            let top = Slice::between(area, viewport(offset), Point { x: 0, y: offset }).unwrap();
-            let bottom = Slice::between(area, viewport(y), Point { x: 0, y }).unwrap();
+        let area = Pixels::from_extremities((0, 29), (1024, 2055));
+        for y in 1..area.size.h {
+            let top = Slice::new(
+                area,
+                Point {
+                    x: 0,
+                    y: y - area.size.h,
+                },
+            )
+            .unwrap();
+            let bottom = Slice::new(area, Point { x: 0, y }).unwrap();
             assert_eq!(top.dst.loc, area.loc);
             assert_eq!(top.dst.loc.y + top.dst.size.h, bottom.dst.loc.y);
             assert_eq!(

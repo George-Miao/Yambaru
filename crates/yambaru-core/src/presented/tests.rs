@@ -140,6 +140,47 @@ fn mixed_scale_input_and_popups_follow_confirmed_poses_only() {
 }
 
 #[test]
+fn translated_receipt_moves_the_stationary_crop_and_input_together() {
+    let (_, control, view, _, mut surface) = pair();
+    let area = rect(-640, 10, 640, 480);
+    let by = Translation {
+        area,
+        scale: Scale::new(204).unwrap(),
+        size: Size::new(1088, 816).unwrap(),
+        pixels: Point { x: 0, y: 257 },
+    };
+    let pose = Fit::new(
+        rect(7, -3, 400, 200),
+        rect(-600, 10, 400, 200),
+        rect(-600, 27, 400, 183),
+    )
+    .unwrap();
+    let frame = surface
+        .plan_with(&control, view.target, |_, _| Some(pose.translated(by)))
+        .unwrap();
+    assert!(surface.submit(&control, &frame));
+    let y = |pixel: f64| 10. + pixel / 1.7;
+    assert_eq!(surface.hit(&control, view.target, -500., y(286.5)), None);
+    assert!(surface.present(frame));
+    assert_eq!(surface.hit(&control, view.target, -500., y(285.5)), None);
+    let Some(Hit::Owner { x, y: local }) = surface.hit(&control, view.target, -500., y(286.5))
+    else {
+        panic!("first visible row missed");
+    };
+    assert_eq!(x, 107.);
+    assert!((local - (29.5 / 1.7 - 3.)).abs() < 1e-10);
+    let bounds = frame.fit().damage(area, by.scale, Some(0)).unwrap();
+    assert_eq!((bounds.top, bounds.bottom), (285, 597));
+    let reversed = frame.fit().translated(Translation {
+        pixels: Point { x: 0, y: -257 },
+        ..by
+    });
+    assert_eq!(reversed.untranslated(), pose);
+    assert_eq!(reversed.clip()[1], 10.);
+    assert!((reversed.clip()[3] - y(83.)).abs() < 1e-10);
+}
+
+#[test]
 fn transferred_controller_requires_its_own_successful_receipt() {
     let (desktop, mut control, a, b, mut surface) = pair();
     flip(&mut surface, &control, a.target);

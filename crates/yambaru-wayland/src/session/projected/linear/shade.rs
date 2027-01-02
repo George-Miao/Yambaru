@@ -51,13 +51,7 @@ impl View {
     }
 
     pub fn bounds(self, fit: Fit) -> [f64; 4] {
-        let [x, y, right, bottom] = fit.bounds();
-        [
-            (x - self.origin.x) * self.scale,
-            (y - self.origin.y) * self.scale,
-            (right - self.origin.x) * self.scale,
-            (bottom - self.origin.y) * self.scale,
-        ]
+        super::super::body(fit, self.origin, self.scale)
     }
 
     pub fn paint(

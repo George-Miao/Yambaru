@@ -365,7 +365,8 @@ impl Pen {
             state.suppress_shortcuts();
             state.trigger = None;
         }
-        if !tool.held.active() {
+        let captured = tool.held.active();
+        if !captured {
             // A physical stroke started over a blank / unbound surface also
             // owns its subsequent edges. It cannot begin halfway across.
             let activate = press && tool.mapping.root().is_none();
@@ -391,7 +392,11 @@ impl Pen {
         let Some(view) = focus.target.view(state, head) else {
             return false;
         };
-        let local = view.local(position);
+        let local = if captured {
+            view.local(position)
+        } else {
+            view.entered(position)
+        };
         if input.is_none() && focus.local == Some(local) {
             return true;
         }

@@ -8,7 +8,7 @@ use wayland_protocols::wp::viewporter::client::{wp_viewport, wp_viewporter};
 use wayland_server::ListeningSocket;
 use yambaru_core::control::{ColorKey, Content, Control, Target, View};
 use yambaru_core::geometry::{Point, Rect, Scale, Size};
-use yambaru_core::presented::{Fit, Hit};
+use yambaru_core::presented::{Fit, Hit, Translation};
 use yambaru_core::{Desktop, Placement, SavedOutput, Subscription};
 
 use super::{Bounds, Location, Projection, draw};
@@ -22,7 +22,7 @@ fn rect(x: i32, y: i32, w: u32, h: u32) -> Rect {
     }
 }
 
-fn pair() -> (Control, Projection, Target) {
+pub(in crate::session) fn pair() -> (Control, Projection, Target) {
     let mut desktop = Desktop::new(3);
     let a = desktop.connect(SavedOutput::new("a", None)).unwrap();
     let b = desktop.connect(SavedOutput::new("b", None)).unwrap();
@@ -178,6 +178,63 @@ fn grouped_workspace_clips_at_centers_without_resnapping_the_source_or_menu() {
         raster(popup, None).unwrap().visible,
         Rectangle::from_size((24, 24).into())
     );
+}
+
+#[test]
+fn fractional_pages_share_the_same_seam_for_bodies_popups_and_hits() {
+    let (control, p, _) = pair();
+    let area = rect(-394, 0, 394, 209);
+    let origin = (-394., 0.).into();
+    let screen = Rectangle::from_size((670, 356).into());
+    let fit = Fit::new(rect(0, 0, 394, 209), area, area).unwrap();
+    let bounds = Bounds::from_size((394, 209).into());
+    let page = |x| Projection {
+        fit: fit.translated(Translation {
+            area,
+            scale: Scale::new(204).unwrap(),
+            size: Size::new(670, 355).unwrap(),
+            pixels: Point { x, y: 0 },
+        }),
+        page: Some(area),
+        ..p
+    };
+    for seam in [1, 51, 334, 335, 340, 621, 669] {
+        let left = page(seam - 670);
+        let right = page(seam);
+        let first = left.grouped(bounds, origin, 1.7, screen, None).unwrap();
+        let second = right.raster(bounds, origin, 1.7, screen, None).unwrap();
+        assert_eq!(
+            first.visible,
+            Rectangle::from_extremities((0, 0), (seam, 355))
+        );
+        assert_eq!(
+            second.visible,
+            Rectangle::from_extremities((seam, 0), (670, 355))
+        );
+        assert_eq!(first.full.loc.x, f64::from(seam - 670));
+        assert_eq!(second.full.loc.x, f64::from(seam));
+        let popup = Projection {
+            popup: true,
+            ..right
+        };
+        let menu = Bounds::new((-8, 0).into(), (16, 8).into());
+        let raster = popup.raster(menu, origin, 1.7, screen, None).unwrap();
+        assert_eq!(raster.visible.loc.x, seam);
+        assert_eq!(raster.full.loc.x, f64::from(seam - 14));
+        let point = |dx: f64| (-394. + (f64::from(seam) + dx) / 1.7, 2.).into();
+        assert!(
+            matches!(left.hit(bounds, point(-0.1), &control), Some(Hit::Owner { x, .. }) if x == 394. - 1. / 256.)
+        );
+        assert_eq!(left.hit(bounds, point(0.), &control), None);
+        assert!(left.local(bounds, point(-0.1)).x > 394.);
+        for (tree, rect) in [(right, bounds), (popup, menu)] {
+            assert_eq!(tree.hit(rect, point(-0.5), &control), None);
+            assert!(matches!(
+                tree.hit(rect, point(0.5), &control),
+                Some(Hit::Owner { .. })
+            ));
+        }
+    }
 }
 
 #[test]

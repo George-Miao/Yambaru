@@ -106,16 +106,7 @@ impl Layer {
     // Overview rearrangement follows the sampled body. A client may choose
     // a smaller input region, but that cannot expose another window's tile.
     pub(super) fn body(&self, point: Point<f64, Logical>) -> Option<Point<f64, Logical>> {
-        let projection = self.projection?;
-        if !projection.contains(point) {
-            return None;
-        }
-        let local = self.local(point);
-        (local.x >= 0.
-            && local.y >= 0.
-            && local.x < f64::from(self.bounds.size.w)
-            && local.y < f64::from(self.bounds.size.h))
-        .then_some(local)
+        self.projection?.body_hit(self.bounds, point)
     }
 
     // Passive drag layers still honor the input region, without granting

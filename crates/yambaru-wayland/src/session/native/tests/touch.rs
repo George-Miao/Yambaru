@@ -1,4 +1,4 @@
-use wayland_client::protocol::wl_touch;
+use wayland_client::protocol::{wl_pointer, wl_touch};
 use wayland_client::{Connection, Dispatch, EventQueue, QueueHandle};
 use yambaru_core::geometry::{Point, Rect, Size};
 
@@ -136,6 +136,107 @@ fn contacts_follow_only_presented_geometry_and_original_resources() {
         reports(&mut f, &mut queue),
         [(3, Down(24., 32.)), (3, Frame), (3, Cancel)]
     );
+}
+
+#[test]
+fn the_last_fractional_cell_stays_inside_on_enter_but_not_during_a_grab() {
+    use yambaru_core::geometry::Scale;
+    use yambaru_core::presented::{Fit, Translation};
+
+    use super::TestInput;
+
+    #[derive(Default)]
+    struct Pointer(Option<f64>);
+
+    impl Dispatch<wl_pointer::WlPointer, ()> for Pointer {
+        fn event(
+            pointer: &mut Self,
+            _: &wl_pointer::WlPointer,
+            event: wl_pointer::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            if let wl_pointer::Event::Enter { surface_y, .. } = event {
+                pointer.0 = Some(surface_y);
+            }
+        }
+    }
+
+    let mut f = density::panel(0);
+    f.session.state.update_workspaces().unwrap();
+    f.session.present_workspaces().unwrap();
+    f.session.state.enter_scanout();
+    let mut touch = f.conn.new_event_queue();
+    let mut mouse = f.conn.new_event_queue();
+    f.client
+        .seat
+        .as_ref()
+        .unwrap()
+        .get_pointer(&mouse.handle(), ());
+    bind(&mut f, &touch, 1);
+
+    // A 34-row page covers 57.8 pixels, so the last 0.2 pixel belongs
+    // to the client even though the inverse passes row 64.
+    let state = &mut f.session.state;
+    let output = state.heads[0].output.clone();
+    let origin = (0, -640).into();
+    output.change_current_state(
+        None,
+        None,
+        Some(smithay::output::Scale::Fractional(1.7)),
+        Some(origin),
+    );
+    state.space.map_output(&output, origin);
+    let layer = &mut state.layers[0];
+    let area = Rect {
+        origin: Point { x: 0, y: -640 },
+        size: Size::new(34, 34).unwrap(),
+    };
+    let source = Rect {
+        origin: Point::default(),
+        size: Size::new(64, 64).unwrap(),
+    };
+    let view = layer.projection.as_mut().unwrap();
+    view.fit = Fit::new(source, area, area)
+        .unwrap()
+        .translated(Translation {
+            area,
+            scale: Scale::new(204).unwrap(),
+            size: Size::new(58, 58).unwrap(),
+            pixels: Point { x: 0, y: -24 },
+        });
+    view.page = Some(area);
+    f.session.input(TestInput::Motion(55., -615., 1));
+    f.session.input(TestInput::Motion(17., -620.0625, 2));
+    // Keep x inside the same fixed-point cell, not on its rounding tie.
+    let position = (28.901 / 95., 33.89375 / 63.);
+    send(
+        &mut f,
+        Touch::Down {
+            slot: 0,
+            position,
+            time: 3,
+        },
+    );
+    let last = 64. - 1. / 256.;
+    assert_eq!(
+        reports(&mut f, &mut touch),
+        [(1, Report::Down(32., last)), (1, Report::Frame)]
+    );
+    let mut pointer = Pointer::default();
+    mouse.dispatch_pending(&mut pointer).unwrap();
+    assert_eq!(pointer.0, Some(last));
+    send(
+        &mut f,
+        Touch::Motion {
+            slot: 0,
+            position,
+            time: 4,
+        },
+    );
+    assert!(matches!(reports(&mut f, &mut touch).as_slice(),
+        [(1, Report::Motion(_, y)), (1, Report::Frame)] if *y > 64.));
 }
 
 #[test]

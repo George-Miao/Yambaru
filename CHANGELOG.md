@@ -19,11 +19,11 @@ Changes by [delivery item](docs/TODO.md). Unreleased unless dated.
 - **S10.1** Vulkan can write SDR and HDR display codes directly to dedicated linear display buffers, without reading the packed image back to the CPU.
 - **S10.1** Eligible displays can now render the next desktop frame while a flip is pending. Input and client feedback still follow confirmed flips. `timing.gbm` identifies shared display buffers; unsupported paths keep the CPU copy.
 - **S10.1** On supported drivers, compatible linear DMA-BUFs from the same GPU can be copied into private textures without passing pixels through the CPU. Other clients keep the existing upload path.
-- **S10.1** Workspace slides reuse unchanged window groups while wallpaper, overlays and the cursor stay live. Fractional crops, changing content and overlapping layers that could lose HDR detail render live instead.
+- **S10.1** Workspace slides reuse unchanged window groups while wallpaper, overlays and the cursor stay live. Changing content and overlapping layers that could lose HDR detail render live instead.
 - **S10.1** Foreground comparisons save confirmed timing at focus and after each action settles. Frame pacing is evaluated against each display's refresh interval. Machine-specific results stay outside the repository.
 - **S10.1** Scrolling a window under a stationary pointer no longer discards the next rendered frame just to tell the client its new pointer coordinates.
 - **S10.1** The FPS counter starts a new sample when motion reaches the display, so a pause before scrolling no longer lowers the reading. Stalls during motion still count, and output timings retain idle gaps.
-- **S10.1** Workspace slides can reuse unchanged windows even when a neighbor repaints or has a clipped child. At fractional scale the compositor draws live when a cached image would miss the panel edge by a pixel.
+- **S10.1** At fractional scale, workspace swipes and animations now move both pages by whole display pixels. Cached windows, live windows, menus and pointer hits share one edge, including beside a panel.
 - **S10.1** Growing a window reuses larger Vulkan images instead of replacing them every 64 pixels. Under memory pressure the renderer can fall back to the size needed for the current frame.
 - **S10.1** A browser that requests a frame before attaching its pixels can now repaint just the changed area. Skipped buffer updates still force a repair.
 - **S10.1** A browser can request its next animation frame separately from sending pixels without wasting a refresh. New pixels queue behind an already rendered view when the child surface and input regions are unchanged. Input and layout changes can still replace that view.

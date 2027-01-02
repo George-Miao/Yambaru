@@ -62,6 +62,59 @@ fn repaint(
 }
 
 #[test]
+fn a_flush_page_edge_does_not_blend_the_last_column_with_the_backdrop() {
+    use std::rc::Rc;
+
+    use yambaru_core::geometry::{Point, Rect, Scale, Size};
+    use yambaru_core::presented::Translation;
+
+    use super::{Fit, Plane, Role, Snapshot, Style, View, Visual};
+    use crate::session::projected::tests::pair;
+
+    let area = Rect {
+        origin: Point::default(),
+        size: Size::new(394, 209).unwrap(),
+    };
+    let fit = Fit::new(area, area, area).unwrap().translated(Translation {
+        area,
+        scale: Scale::new(204).unwrap(),
+        size: Size::new(670, 355).unwrap(),
+        pixels: Point { x: -330, y: 0 },
+    });
+    let view = View {
+        origin: Default::default(),
+        scale: 1.7,
+    };
+    let visual = Visual {
+        target: pair().1.target,
+        fit,
+        role: Role::Active,
+        style: Style {
+            radius: 0,
+            ring: 0,
+            shadow: 0,
+            ..Style::default()
+        },
+        opacity: 1.,
+        snapshot: None,
+    };
+    let area = Pixels::new((339, 10).into(), (2, 1).into());
+    let red = [1., 0., 0., 1.];
+    let blue = [0., 0., 1., 1.];
+    let body = Snapshot {
+        body: Rc::new(Plane::new(area, red).unwrap()),
+        bounds: view.bounds(fit),
+    };
+    let mut pixels = [blue; 2];
+    let mut dst = Plane {
+        area,
+        pixels: &mut pixels[..],
+    };
+    view.paint(&mut dst, &visual, &body, [0., 0., 340., 355.]);
+    assert_eq!(pixels, [red, blue]);
+}
+
+#[test]
 fn stationary_backdrop_skips_linear_resolve_and_retires_only_its_footprint() {
     let dir = tempfile::tempdir().unwrap();
     let listener = ListeningSocket::bind_absolute(dir.path().join("display")).unwrap();

@@ -34,13 +34,6 @@ impl From<Rect> for Body {
 }
 
 impl Body {
-    /// Translate the painted edges without rounding fractional insets.
-    pub fn translated(self, delta: Point) -> Self {
-        let [l, t, r, b] = self.0;
-        let (x, y) = (f64::from(delta.x), f64::from(delta.y));
-        Self([l + x, t + y, r + x, b + y])
-    }
-
     pub fn blend(self, target: Self, phase: f64) -> Self {
         if phase <= 0. {
             return self;
@@ -62,11 +55,110 @@ pub enum Sizing {
     Stretch(Body),
 }
 
+/// A rigid displacement on the output's sampling grid. Keep it separate
+/// from the local fit: moving a snapped texel is not the same as snapping
+/// a translated logical edge, particularly at half-pixel ties.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Translation {
+    pub area: Rect,
+    pub scale: Scale,
+
+    /// Physical extent of the stationary viewport, clipped to the framebuffer.
+    pub size: Size,
+
+    pub pixels: Point,
+}
+
+impl Translation {
+    pub fn logical(self) -> (f64, f64) {
+        let scale = f64::from(self.scale.units()) / 120.;
+        (
+            f64::from(self.pixels.x) / scale,
+            f64::from(self.pixels.y) / scale,
+        )
+    }
+
+    /// A page may end between physical pixels. Its flush body edges meet
+    /// the actual seam; interior contours and the sampling transform do not
+    /// stretch to absorb the rounding error.
+    pub fn contour(self, [l, t, r, b]: [f64; 4]) -> [f64; 4] {
+        let (dx, dy) = self.logical();
+        let scale = f64::from(self.scale.units()) / 120.;
+        let right = if r == self.area.right() as f64 {
+            f64::from(self.area.origin.x)
+                + (f64::from(self.size.width()) + f64::from(self.pixels.x)) / scale
+        } else {
+            r + dx
+        };
+        let bottom = if b == self.area.bottom() as f64 {
+            f64::from(self.area.origin.y)
+                + (f64::from(self.size.height()) + f64::from(self.pixels.y)) / scale
+        } else {
+            b + dy
+        };
+        [l + dx, t + dy, right, bottom]
+    }
+
+    /// Logical layout evidence is integral. Never rasterize this estimate.
+    fn placement(self, mut rect: Rect) -> Rect {
+        let (x, y) = self.logical();
+        rect.origin.x = rect.origin.x.saturating_add(x.round() as i32);
+        rect.origin.y = rect.origin.y.saturating_add(y.round() as i32);
+        rect
+    }
+
+    /// Apply the hard clip at pixel centers before moving it. An edge
+    /// halfway through a pixel includes that pixel on the leading side.
+    pub fn crop(self, rect: Rect) -> PixelRect {
+        let edge = |p: i64, origin: i32, span: u32, extent: u32, delta: i32| {
+            // Clipping locally first bounds the product by i32::MAX * u32::MAX.
+            let local = (p - i64::from(origin)).clamp(0, i64::from(span));
+            let pixel = (local * i64::from(self.scale.units()) + 59) / 120;
+            let limit = i64::from(extent);
+            (pixel.min(limit) + i64::from(delta)).clamp(0, limit)
+        };
+        let x = |p| {
+            edge(
+                p,
+                self.area.origin.x,
+                self.area.size.width(),
+                self.size.width(),
+                self.pixels.x,
+            )
+        };
+        let y = |p| {
+            edge(
+                p,
+                self.area.origin.y,
+                self.area.size.height(),
+                self.size.height(),
+                self.pixels.y,
+            )
+        };
+        PixelRect {
+            left: x(rect.origin.x.into()),
+            top: y(rect.origin.y.into()),
+            right: x(rect.right()),
+            bottom: y(rect.bottom()),
+        }
+    }
+
+    /// The same half-open crop for input, expressed in global logical units.
+    pub fn clip(self, rect: Rect) -> [f64; 4] {
+        let crop = self.crop(rect);
+        let scale = f64::from(self.scale.units()) / 120.;
+        let x = |p: i64| f64::from(self.area.origin.x) + p as f64 / scale;
+        let y = |p: i64| f64::from(self.area.origin.y) + p as f64 / scale;
+        [x(crop.left), y(crop.top), x(crop.right), y(crop.bottom)]
+    }
+}
+
 /// Clipping trims the result, never the slot used to compute the projection.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Fit {
     geometry: Rect,
     projection: Option<Projection>,
+    translation: Option<Translation>,
     slot: Rect,
     viewport: Rect,
     bounds: [f64; 4],
@@ -167,6 +259,7 @@ impl Fit {
         Self {
             geometry,
             projection,
+            translation: None,
             slot,
             viewport,
             bounds,
@@ -174,35 +267,59 @@ impl Fit {
         }
     }
 
+    /// Apply an absolute offset, never accumulate a previous frame's rounding.
+    pub fn translated(mut self, by: Translation) -> Self {
+        self.translation = Some(by);
+        self
+    }
+
+    pub fn translation(&self) -> Option<Translation> {
+        self.translation
+    }
+
+    pub fn untranslated(mut self) -> Self {
+        self.translation = None;
+        self
+    }
+
     pub fn body(&self) -> Body {
-        Body(self.bounds)
+        Body(self.bounds())
     }
 
     /// Logical placement at this animation sample, before fitting content.
     /// The target layout may already have moved to a different rectangle.
     pub fn slot(&self) -> Rect {
-        self.slot
+        self.translation
+            .map_or(self.slot, |by| by.placement(self.slot))
     }
 
     /// Full fitted body before clipping, in global logical coordinates.
     pub fn bounds(&self) -> [f64; 4] {
-        self.bounds
+        self.translation
+            .map_or(self.bounds, |by| by.contour(self.bounds))
     }
 
     /// Logical crop before intersection with the body, including any room
     /// available for effects outside its silhouette.
     pub fn viewport(&self) -> Rect {
-        self.viewport
+        self.translation.map_or(self.viewport, |by| {
+            let moved = by.placement(self.viewport);
+            moved.intersection(by.area).unwrap_or(moved)
+        })
     }
 
     /// Visible half-open logical bounds: left, top, right, bottom. A posed
     /// frame can have an empty body even if its popup is still on screen.
     pub fn clip(&self) -> [f64; 4] {
-        let [x, y, end_x, end_y] = self.bounds;
-        let left = x.max(f64::from(self.viewport.origin.x));
-        let top = y.max(f64::from(self.viewport.origin.y));
-        let right = end_x.min(self.viewport.right() as f64);
-        let bottom = end_y.min(self.viewport.bottom() as f64);
+        let [x, y, end_x, end_y] = self.bounds();
+        let [l, t, r, b] = match self.translation {
+            Some(by) => by.clip(self.viewport),
+            None => Body::from(self.viewport).0,
+        };
+        let left = x.max(l);
+        let top = y.max(t);
+        let right = end_x.min(r);
+        let bottom = end_y.min(b);
         if left < right && top < bottom {
             [left, top, right, bottom]
         } else {
@@ -228,7 +345,7 @@ impl Fit {
     /// Signed logical distance to the unclipped rounded body (negative
     /// inside). Sampling uses this for antialiasing, rings and falloff.
     pub fn distance(&self, x: f64, y: f64) -> f64 {
-        let [left, top, right, bottom] = self.bounds;
+        let [left, top, right, bottom] = self.bounds();
         let dx = (left - x).max(x - right);
         let dy = (top - y).max(y - bottom);
         if dx <= -self.radius || dy <= -self.radius {
@@ -265,6 +382,24 @@ impl Fit {
         let Some(extra) = extra else {
             return Some(full);
         };
+        if let Some(by) = self.translation {
+            if head != by.area || scale != by.scale {
+                return Some(full);
+            }
+            let local = self.untranslated().damage(head, scale, Some(extra))?;
+            let x = i64::from(by.pixels.x);
+            let y = i64::from(by.pixels.y);
+            let left = (local.left + x).max(0);
+            let top = (local.top + y).max(0);
+            let right = (local.right + x).min(full.right);
+            let bottom = (local.bottom + y).min(full.bottom);
+            return (left < right && top < bottom).then_some(PixelRect {
+                left,
+                top,
+                right,
+                bottom,
+            });
+        }
         let crop = head.intersection(self.viewport)?;
         let [left, top, right, bottom] = self.bounds;
         // A moving body can have subpixel edges on both axes. Round only
@@ -339,19 +474,31 @@ impl Fit {
         let origin = self.geometry.origin;
         let dx = x - f64::from(origin.x);
         let dy = y - f64::from(origin.y);
-        if let Some(p) = self.projection {
-            return p.map(self.slot.origin, dx, dy);
-        }
-        let [l, t, r, b] = self.bounds;
-        let w = f64::from(self.geometry.size.width());
-        let h = f64::from(self.geometry.size.height());
-        ((dx / w).mul_add(r - l, l), (dy / h).mul_add(b - t, t))
+        let (x, y) = if let Some(p) = self.projection {
+            p.map(self.slot.origin, dx, dy)
+        } else {
+            let [l, t, r, b] = self.bounds;
+            let w = f64::from(self.geometry.size.width());
+            let h = f64::from(self.geometry.size.height());
+            ((dx / w).mul_add(r - l, l), (dy / h).mul_add(b - t, t))
+        };
+        self.translation.map_or((x, y), |by| {
+            let (dx, dy) = by.logical();
+            (x + dx, y + dy)
+        })
     }
 
     /// Undo [`Self::map`] without clipping or clamping. Popup offsets and
     /// active grabs can extend outside the parent; use [`Surface::hit`] to
     /// admit a new pointer target against the displayed clip.
     pub fn unmap(&self, x: f64, y: f64) -> (f64, f64) {
+        let (x, y) = match self.translation {
+            Some(by) => {
+                let (dx, dy) = by.logical();
+                (x - dx, y - dy)
+            }
+            None => (x, y),
+        };
         let (dx, dy) = if let Some(p) = self.projection {
             p.inverse(self.slot.origin, x, y)
         } else {
@@ -825,7 +972,9 @@ impl Surface {
     /// Prepare the latest committed content for this output. The layout
     /// scheduler may hold a transaction via `waiting` or reuse content now.
     pub fn plan(&mut self, control: &Control, target: Target) -> Option<Frame> {
-        self.prepare(control, target, None)
+        self.plan_with(control, target, |geometry, view| {
+            Fit::new(geometry, view.slot, view.clip)
+        })
     }
 
     /// Sample an intermediate logical pose without changing control, client
@@ -841,14 +990,18 @@ impl Surface {
         radius: u32,
         sizing: Sizing,
     ) -> Option<Frame> {
-        self.prepare(control, target, Some((slot, clip, radius, sizing)))
+        self.plan_with(control, target, |geometry, _| {
+            Some(Fit::posed(geometry, slot, clip, radius, sizing))
+        })
     }
 
-    fn prepare(
+    /// Bind a sampled transform to this commit and placement before issuing
+    /// its ticket. A queued or displayed frame can no longer be repositioned.
+    pub fn plan_with(
         &mut self,
         control: &Control,
         target: Target,
-        pose: Option<(Rect, Rect, u32, Sizing)>,
+        project: impl FnOnce(Rect, View) -> Option<Fit>,
     ) -> Option<Frame> {
         if target.placement.window != self.window {
             return None;
@@ -857,12 +1010,10 @@ impl Surface {
         let view = control.view(target)?;
         let role = control.role(target)?;
         let lifetime = control.lifetime(target)?;
-        let fit = match pose {
-            Some((slot, clip, radius, sizing)) => {
-                Fit::posed(commit.geometry, slot, clip, radius, sizing)
-            }
-            None => Fit::new(commit.geometry, view.slot, view.clip)?,
-        };
+        let fit = project(commit.geometry, view)?;
+        if fit.geometry != commit.geometry {
+            return None;
+        }
         self.ticket = self.ticket.checked_add(1)?;
         self.outputs.entry(target.output).or_default().planned = Some(Plan {
             ticket: self.ticket,

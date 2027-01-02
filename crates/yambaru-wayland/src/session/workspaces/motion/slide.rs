@@ -5,13 +5,14 @@
 use std::rc::Rc;
 use std::time::Duration;
 
+use smithay::utils::{Physical, Size as Extent};
 use yambaru_color::style::Role;
 use yambaru_core::control::{Lifetime, Target, View};
-use yambaru_core::geometry::{Point, Rect};
+use yambaru_core::geometry::{Point, Rect, Scale, Size};
 use yambaru_core::layout::{Expansion, Mode};
 use yambaru_core::motion::{Event, Motion, Sample, Timing, WorkspaceTiming};
 use yambaru_core::navigation::{Axis, Preview};
-use yambaru_core::presented::{Body, Fit, Sizing};
+use yambaru_core::presented::{Body, Fit, Sizing, Translation};
 use yambaru_core::{OutputId, WorkspaceId};
 
 use super::super::{Displayed, State, Workspaces};
@@ -39,7 +40,7 @@ struct Page {
 
 #[derive(Clone)]
 pub(super) struct Slide {
-    area: Rect,
+    grid: Grid,
     axis: Axis,
     start: Duration,
     timing: WorkspaceTiming,
@@ -56,38 +57,77 @@ impl From<&super::Visual> for Pane {
             member: v.lifetime,
             sample: v.sample,
             clip: v.clip,
-            body: v.local_fit().body(),
+            body: v.fit.untranslated().body(),
             role: v.role,
         }
     }
 }
 
-fn extent(axis: Axis, area: Rect) -> i64 {
-    match axis {
-        Axis::Horizontal => area.size.width(),
-        Axis::Vertical => area.size.height(),
+// A page spans the stationary viewport, clipped to the actual framebuffer.
+// The logical mode can project to one more or fewer pixels. Use pixel
+// centers for the hard crop, not the texture's nearest-edge tie rule.
+#[derive(Clone, Copy, PartialEq)]
+pub(in crate::session::workspaces) struct Grid {
+    area: Rect,
+    scale: Scale,
+    size: Size,
+}
+
+impl Grid {
+    pub(in crate::session::workspaces) fn new(
+        area: Rect,
+        scale: Scale,
+        screen: Extent<i32, Physical>,
+    ) -> Option<Self> {
+        let stationary = Translation {
+            area,
+            scale,
+            size: Size::new(screen.w as u32, screen.h as u32)?,
+            pixels: Point::default(),
+        };
+        let crop = stationary.crop(area);
+        let size = Size::new(crop.right as u32, crop.bottom as u32)?;
+        Some(Self { area, scale, size })
     }
-    .into()
-}
 
-fn displacement(axis: Axis, offset: i64) -> Option<Point> {
-    let offset = offset.try_into().ok()?;
-    Some(match axis {
-        Axis::Horizontal => Point { x: offset, y: 0 },
-        Axis::Vertical => Point { x: 0, y: offset },
-    })
-}
+    pub(in crate::session::workspaces) fn extent(self, axis: Axis) -> i64 {
+        match axis {
+            Axis::Horizontal => self.size.width(),
+            Axis::Vertical => self.size.height(),
+        }
+        .into()
+    }
 
-fn shift(mut rect: Rect, by: Point) -> Option<Rect> {
-    rect.origin.x = rect.origin.x.checked_add(by.x)?;
-    rect.origin.y = rect.origin.y.checked_add(by.y)?;
-    Some(rect)
+    pub(in crate::session::workspaces) fn swipe(self, axis: Axis, delta: f64) -> i64 {
+        let distance = self.extent(axis);
+        (delta * f64::from(self.scale.units()) / 120.)
+            .round()
+            .clamp(-(distance as f64), distance as f64) as i64
+    }
+
+    pub(in crate::session::workspaces) fn translation(
+        self,
+        axis: Axis,
+        offset: i64,
+    ) -> Translation {
+        let offset = i32::try_from(offset).expect("visible page");
+        let pixels = match axis {
+            Axis::Horizontal => Point { x: offset, y: 0 },
+            Axis::Vertical => Point { x: 0, y: offset },
+        };
+        Translation {
+            area: self.area,
+            scale: self.scale,
+            size: self.size,
+            pixels,
+        }
+    }
 }
 
 impl Slide {
-    fn sample(&self, at: Duration, area: Rect, timing: Timing) -> Option<Self> {
+    fn sample(&self, at: Duration, grid: Grid, timing: Timing) -> Option<Self> {
         let elapsed = at.saturating_sub(self.start);
-        if self.area != area || timing.workspace(self.gesture).disabled() {
+        if self.grid != grid || timing.workspace(self.gesture).disabled() {
             return None;
         }
         let phase = self.timing.phase(elapsed);
@@ -105,14 +145,14 @@ impl Slide {
     fn next(
         lab: &Workspaces,
         output: OutputId,
-        area: Rect,
+        grid: Grid,
         target: WorkspaceId,
         at: Duration,
         timing: Timing,
     ) -> Option<Self> {
         let shown = lab.displayed.get(&output)?;
         if shown.workspace == target && shown.preview.is_none() {
-            return shown.picture.slide.as_ref()?.sample(at, area, timing);
+            return shown.picture.slide.as_ref()?.sample(at, grid, timing);
         }
         let gesture = shown.preview.is_some();
         let timing = timing.workspace(gesture);
@@ -120,9 +160,9 @@ impl Slide {
             return None;
         }
         let (axis, from, pages) =
-            Self::stack(shown, area, target, lab.scene.desktop().list(output)?)?;
+            Self::stack(shown, grid, target, lab.scene.desktop().list(output)?)?;
         (from != 0).then_some(Self {
-            area,
+            grid,
             axis,
             start: at,
             timing,
@@ -135,7 +175,7 @@ impl Slide {
 
     fn stack(
         shown: &Displayed,
-        area: Rect,
+        grid: Grid,
         target: WorkspaceId,
         order: &[WorkspaceId],
     ) -> Option<(Axis, i64, Rc<[Page]>)> {
@@ -145,15 +185,17 @@ impl Slide {
             Some(Preview::Switch {
                 origin,
                 destination,
-                delta,
                 axis,
                 ..
             }) => {
                 // The final gesture update may arrive and release before it
                 // flips. Even if it selects a third workspace, the two pages
                 // actually on screen are the starting stack for that move.
-                let distance = extent(axis, area);
-                let delta = i64::from(delta).clamp(-distance, distance);
+                let distance = grid.extent(axis);
+                let (prior, delta) = shown.picture.swipe_origin?;
+                if prior != grid {
+                    return None;
+                }
                 let next = delta - delta.signum() * distance;
                 for (id, from) in [(origin, delta), (destination, next)] {
                     if delta == 0 && id == destination {
@@ -176,7 +218,7 @@ impl Slide {
             }
             Some(_) => return None,
             None => {
-                let prior = shown.picture.slide.as_ref().filter(|s| s.area == area);
+                let prior = shown.picture.slide.as_ref().filter(|s| s.grid == grid);
                 let axis = prior.map_or_else(
                     || {
                         if shown.targets.layout == Some(Mode::Vertical) {
@@ -187,7 +229,7 @@ impl Slide {
                     },
                     |s| s.axis,
                 );
-                let distance = extent(axis, area);
+                let distance = grid.extent(axis);
                 let offset = prior.map_or(0, |s| s.offset);
                 if offset.abs() < distance {
                     pages.push(Page {
@@ -217,7 +259,7 @@ impl Slide {
         };
         let index = |id| order.iter().position(|&p| p == id);
         let forward = index(target)? > index(shown.workspace)?;
-        let distance = extent(axis, area);
+        let distance = grid.extent(axis);
         // A reversal uses the displayed position. A third page joins beyond
         // the furthest visible edge in the direction of travel.
         let from = returning.unwrap_or_else(|| {
@@ -233,9 +275,9 @@ impl Picture {
     /// sample. The gesture owner fixes this origin for the entire sequence.
     pub(in crate::session::workspaces) fn interrupted_slide(
         &self,
-    ) -> Option<(Axis, WorkspaceId, i32)> {
+    ) -> Option<(Axis, WorkspaceId, f64)> {
         let slide = self.slide.as_ref()?;
-        let distance = extent(slide.axis, slide.area);
+        let distance = slide.grid.extent(slide.axis);
         if slide.offset.abs() >= distance {
             return None;
         }
@@ -243,7 +285,8 @@ impl Picture {
             .pages
             .iter()
             .find(|p| slide.position(p).abs() < distance)?;
-        Some((slide.axis, other.id, slide.offset as i32))
+        let scale = f64::from(slide.grid.scale.units()) / 120.;
+        Some((slide.axis, other.id, slide.offset as f64 / scale))
     }
 
     fn visible_panes(&self) -> impl Iterator<Item = Pane> + '_ {
@@ -346,10 +389,14 @@ impl Picture {
         }
     }
 
-    pub(super) fn page_offset(&self) -> Point {
-        self.slide.as_ref().map_or(Point { x: 0, y: 0 }, |s| {
-            displacement(s.axis, s.offset).unwrap()
-        })
+    pub(super) fn page_offset(&self) -> Option<Translation> {
+        let slide = self.slide.as_ref()?;
+        let distance = slide.grid.extent(slide.axis);
+        Some(
+            slide
+                .grid
+                .translation(slide.axis, slide.offset.clamp(-distance, distance)),
+        )
     }
 
     // Frozen copies only contain the previously exposed crop. While a
@@ -372,11 +419,12 @@ impl Picture {
         {
             let p = group[0].projection.expect("passive workspace layer");
             if let Some(member) = Lifetime::eligible(lab.scene.desktop(), p.target) {
+                let fit = p.fit.untranslated();
                 self.swipe.push(Pane {
                     member,
-                    sample: Motion::track(p.fit.slot()).sample(Duration::ZERO),
-                    clip: p.fit.viewport(),
-                    body: p.fit.body(),
+                    sample: Motion::track(fit.slot()).sample(Duration::ZERO),
+                    clip: fit.viewport(),
+                    body: fit.body(),
                     role: Role::Preview,
                 });
             }
@@ -387,73 +435,49 @@ impl Picture {
         &mut self,
         lab: &Workspaces,
         output: OutputId,
-        area: Rect,
+        grid: Grid,
         target: WorkspaceId,
         timing: Timing,
         departing: &mut Departing,
     ) {
-        let Some(slide) = Slide::next(lab, output, area, target, self.at, timing) else {
+        let Some(slide) = Slide::next(lab, output, grid, target, self.at, timing) else {
             return;
         };
         for page in slide.pages.iter() {
             let offset = slide.position(page);
-            if offset.abs() >= extent(slide.axis, area) {
+            if offset.abs() >= grid.extent(slide.axis) {
                 continue;
             }
-            let by = displacement(slide.axis, offset).unwrap();
+            let by = grid.translation(slide.axis, offset);
             for pane in page.panes.iter() {
-                pane.collect(lab, area, by, departing);
+                pane.collect(lab, grid.area, Some(by), departing);
             }
         }
         self.slide = Some(slide);
     }
 
-    // The installed fit has already lost the off-screen portion of its
-    // viewport. A reusable page needs the stationary area, displacement
-    // and original pane clip, not the visible sliver of this frame.
-    pub(in crate::session::workspaces) fn page_layout(
-        &self,
-        target: Target,
-    ) -> Option<(Rect, Point, Rect)> {
-        let slide = self.slide.as_ref()?;
+    pub(in crate::session::workspaces) fn cacheable(&self, target: Target) -> bool {
         if let Some(v) = self.visuals.iter().find(|v| v.target == target) {
-            return (!v.frozen && !v.sample.active)
-                .then(|| (slide.area, self.page_offset(), v.clip));
+            return !v.frozen && !v.sample.active;
         }
-        let page = slide
-            .pages
-            .iter()
-            .find(|page| page.id == target.placement.workspace)?;
-        let pane = page.panes.iter().find(|p| p.member.target() == target)?;
-        let by = displacement(slide.axis, slide.position(page))?;
-        Some((slide.area, by, pane.clip))
+        self.slide.as_ref().is_some_and(|slide| {
+            slide.pages.iter().any(|page| {
+                page.id == target.placement.workspace
+                    && page.panes.iter().any(|p| p.member.target() == target)
+            })
+        })
     }
 
-    pub(in crate::session::workspaces) fn page(&self) -> Option<Rect> {
-        let slide = self.slide.as_ref()?;
-        let by = displacement(slide.axis, slide.offset)?;
-        shift(slide.area, by)?.intersection(slide.area)
-    }
-
-    pub(in crate::session::workspaces) fn place(
-        &self,
-        slot: Rect,
-        clip: Rect,
-        sizing: Sizing,
-    ) -> Option<(Rect, Rect, Sizing)> {
+    pub(in crate::session::workspaces) fn place(&self, fit: Fit) -> Option<Fit> {
         let Some(slide) = &self.slide else {
-            return Some((slot, clip, sizing));
+            return Some(fit);
         };
-        let by = displacement(slide.axis, slide.offset)?;
-        let sizing = match sizing {
-            Sizing::Contain => Sizing::Contain,
-            Sizing::Stretch(body) => Sizing::Stretch(body.translated(by)),
-        };
-        Some((
-            shift(slot, by)?,
-            shift(clip, by)?.intersection(slide.area)?,
-            sizing,
-        ))
+        if slide.offset.abs() >= slide.grid.extent(slide.axis) {
+            return None;
+        }
+        let by = slide.grid.translation(slide.axis, slide.offset);
+        let [l, t, r, b] = by.clip(fit.viewport());
+        (l < r && t < b).then(|| fit.translated(by))
     }
 
     pub(in crate::session::workspaces) fn departing_sample(
@@ -508,7 +532,7 @@ impl Pane {
         &self,
         lab: &Workspaces,
         area: Rect,
-        by: Point,
+        by: Option<Translation>,
         departing: &mut Departing,
     ) -> Option<()> {
         let target = self.member.target();
@@ -531,16 +555,12 @@ impl Pane {
         let (slot, clip, sizing) = if fullscreen {
             (area, area, Sizing::Contain)
         } else {
-            (
-                self.sample.slot,
-                self.clip,
-                Sizing::Stretch(self.body.translated(by)),
-            )
+            (self.sample.slot, self.clip, Sizing::Stretch(self.body))
         };
-        let slot = shift(slot, by)?;
-        let clip = shift(clip, by)?.intersection(area)?;
+        let clip = clip.intersection(area)?;
         let style = client.style.or(lab.profile.map(|p| p.style))?;
         let fit = Fit::posed(geometry, slot, clip, style.radius.into(), sizing);
+        let fit = by.map_or(fit, |by| fit.translated(by));
         let [l, t, r, b] = fit.clip();
         if l >= r || t >= b {
             return None;

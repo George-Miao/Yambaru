@@ -4,7 +4,8 @@
 use wayland_server::protocol::wl_surface::WlSurface;
 use yambaru_core::geometry::Magnification;
 
-use super::super::absolute::{Panel, Target, View};
+use super::super::absolute::{Panel, Target};
+use super::super::plane::Plane;
 use super::{Position, State};
 use crate::native::TabletTarget;
 use crate::session::Head;
@@ -63,7 +64,7 @@ impl Mapping {
         let window = match &self.destination {
             Destination::Display => None,
             Destination::Window(root) => {
-                let View::Window(layer) = root.view(state, head)? else {
+                let Plane::Window(layer) = root.view(state, head)? else {
                     return None;
                 };
                 if state.keyboard_display() != Some(self.head)

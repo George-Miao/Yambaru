@@ -118,7 +118,7 @@ struct Motion {
     axis: Option<Axis>,
     // The workspace already visible beside the origin when the fingers
     // took over an unfinished switch, and the origin's offset at that time.
-    caught: Option<(WorkspaceId, i32)>,
+    caught: Option<(WorkspaceId, f64)>,
 }
 
 impl Motion {
@@ -129,12 +129,15 @@ impl Motion {
         }
     }
 
+    fn offset(self, axis: Axis) -> f64 {
+        self.distance(axis) + self.caught.map_or(0., |(_, offset)| offset)
+    }
+
     fn crosses(self, axis: Axis) -> bool {
         let travel = self.distance(axis);
-        let offset = self.caught.map_or(0, |(_, offset)| offset);
         // Completing a previous slide is not a second workspace switch.
         // Require a deliberate stroke *and* enough of the requested page.
-        travel.abs() >= SWITCH && (travel + f64::from(offset)) * travel.signum() >= SWITCH
+        travel.abs() >= SWITCH && self.offset(axis) * travel.signum() >= SWITCH
     }
 
     fn update(&mut self, dx: f64, dy: f64) {
@@ -292,21 +295,27 @@ impl Session {
             }),
             Mode::Swipe(_, pan, motion) => {
                 let axis = motion.axis?;
-                let delta = motion.distance(axis).round() as i32;
-                if delta == 0 && motion.caught.is_none() {
-                    return None;
-                }
                 if axis == pan {
+                    let delta = motion.distance(axis).round() as i32;
+                    if delta == 0 {
+                        return None;
+                    }
                     Some(Preview::Pan {
                         output,
                         workspace: origin,
                         delta: -delta,
                     })
                 } else {
-                    let delta = delta.saturating_add(motion.caught.map_or(0, |(_, offset)| offset));
+                    let distance = motion.offset(axis);
+                    let delta = distance.round() as i32;
                     let destination = match motion.caught {
-                        Some((id, offset)) if delta == 0 || offset.signum() == delta.signum() => id,
-                        _ if delta < 0 => self.origin.next?,
+                        Some((id, offset))
+                            if distance == 0. || offset.signum() == distance.signum() =>
+                        {
+                            id
+                        }
+                        None if distance == 0. => return None,
+                        _ if distance < 0. => self.origin.next?,
                         _ => self.origin.previous?,
                     };
                     Some(Preview::Switch {
@@ -345,6 +354,16 @@ impl Navigation {
 
     pub fn preview(&self) -> Option<Preview> {
         self.session.as_ref()?.preview()
+    }
+
+    /// Continuous logical travel, including the exact confirmed position
+    /// of a caught slide. Only the output knows where to snap the seam.
+    pub fn switch_offset(&self) -> Option<f64> {
+        let Mode::Swipe(_, pan, motion) = self.session.as_ref()?.mode else {
+            return None;
+        };
+        let axis = motion.axis?;
+        (axis != pan).then(|| motion.offset(axis))
     }
 
     pub fn swipe_origin(&self) -> Option<WorkspaceId> {
@@ -409,7 +428,7 @@ impl Navigation {
     /// Take over a confirmed switch on the first axis-locked swipe update.
     /// Subsequent updates are relative to this same frame, not the previous
     /// preview. A pan or an update from another sequence cannot acquire it.
-    pub fn catch_slide(&mut self, seq: Sequence, axis: Axis, neighbor: WorkspaceId, offset: i32) {
+    pub fn catch_slide(&mut self, seq: Sequence, axis: Axis, neighbor: WorkspaceId, offset: f64) {
         if let Some(Session {
             mode: Mode::Swipe(owner, pan, motion),
             ..
@@ -417,7 +436,8 @@ impl Navigation {
             && *owner == seq
             && *pan != axis
             && motion.axis == Some(axis)
-            && offset != 0
+            && offset.is_finite()
+            && offset != 0.
             && motion.caught.is_none()
         {
             motion.caught = Some((neighbor, offset));

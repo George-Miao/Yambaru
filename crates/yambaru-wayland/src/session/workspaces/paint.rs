@@ -30,7 +30,7 @@ use super::super::{Session, State, buffer};
 use super::dialog::{Kind as DialogKind, Mark};
 use super::indicators::Shelf;
 use super::interaction::Interaction;
-use super::motion::{Invalidation, Picture};
+use super::motion::{Grid, Invalidation, Picture};
 use super::preview::{Overview, Pass};
 use super::{Displayed, Visual, Workspaces, magnification};
 
@@ -320,9 +320,12 @@ impl State {
         // A popup may outlive its root, and an animating tile may not yet
         // fill the output. Neither establishes a fullscreen source.
         layer.output == Some(id)
-            && layer
-                .projection
-                .is_some_and(|p| !p.popup && p.target == target && p.fit.slot() == area)
+            && layer.projection.is_some_and(|p| {
+                !p.popup
+                    && p.target == target
+                    && p.fit.translation().is_none()
+                    && p.fit.slot() == area
+            })
             && layer.current(self)
             && scene::mapped_under(&layer.surface, top(&layer.window).wl_surface())
     }
@@ -710,24 +713,10 @@ impl WorkspaceFrame {
         self.targets.numbered = true;
     }
 
-    pub(in crate::session) fn page_layout(
-        &self,
-        projection: Projection,
-    ) -> Option<(Rect, Position, Rect)> {
-        if matches!(self.preview, Some(Preview::Switch { .. })) {
-            let (_, fit) = self
-                .pass
-                .fits
-                .iter()
-                .find(|(id, _)| *id == projection.target.placement.workspace)?;
-            let area = fit.viewport();
-            let offset = Position {
-                x: fit.slot().origin.x - area.origin.x,
-                y: fit.slot().origin.y - area.origin.y,
-            };
-            return Some((area, offset, projection.fit.viewport()));
-        }
-        self.picture.page_layout(projection.target)
+    pub(in crate::session) fn cacheable(&self, projection: Projection) -> bool {
+        projection.fit.translation().is_some()
+            && (matches!(self.preview, Some(Preview::Switch { .. }))
+                || self.picture.cacheable(projection.target))
     }
 
     pub(in crate::session) fn preview_fits(&self) -> &[(WorkspaceId, Fit)] {
@@ -906,7 +895,12 @@ impl State {
         ))
     }
 
-    fn plan_workspace(&mut self, queued: &mut Queued, plan: &mut WorkspaceFrame) {
+    fn plan_workspace(
+        &mut self,
+        queued: &mut Queued,
+        plan: &mut WorkspaceFrame,
+        grid: Option<Grid>,
+    ) {
         let grabbed = self.popup_owner().map(key);
         let focused = self.focused_target();
         let restoring = self.locked();
@@ -920,14 +914,16 @@ impl State {
         let output = plan.output;
         let spec = lab.heads.values().find(|(id, _)| *id == output).unwrap().1;
         if let Some(profile) = profile {
-            plan.picture.switch(
-                lab,
-                output,
-                spec.area,
-                plan.workspace,
-                profile.timing,
-                &mut plan.departing,
-            );
+            if let Some(grid) = grid {
+                plan.picture.switch(
+                    lab,
+                    output,
+                    grid,
+                    plan.workspace,
+                    profile.timing,
+                    &mut plan.departing,
+                );
+            }
             plan.picture.scroll(
                 lab,
                 output,
@@ -990,11 +986,18 @@ impl State {
                     let area = lab.scene.strip_viewport(target).unwrap_or(spec.area);
                     let (clip, sizing) = pose.projection(view, area);
                     viewport = clip;
-                    let local = pose.sample.slot;
-                    let projected = plan.picture.place(local, clip, sizing);
-                    offscreen = projected.is_none();
-                    let (slot, clip, sizing) = projected.unwrap_or((local, clip, sizing));
-                    surface.plan_at(control, target, slot, clip, style.radius.into(), sizing)
+                    surface.plan_with(control, target, |geometry, _| {
+                        let local = Fit::posed(
+                            geometry,
+                            pose.sample.slot,
+                            clip,
+                            style.radius.into(),
+                            sizing,
+                        );
+                        let projected = plan.picture.place(local);
+                        offscreen = projected.is_none();
+                        Some(projected.unwrap_or(local))
+                    })
                 }
                 _ => surface.plan(control, target),
             }
@@ -1032,7 +1035,7 @@ impl State {
             let projection = Projection {
                 target,
                 fit,
-                page: plan.picture.page(),
+                page: fit.translation().map(|by| by.area),
                 style,
                 popup: false,
             };
@@ -1156,8 +1159,27 @@ impl State {
             work: Vec::new(),
             methods: Vec::new(),
         });
+        let switching = matches!(preview, Some(Preview::Switch { .. }))
+            || (lab.profile.is_some()
+                && lab.displayed.get(&output).is_some_and(|shown| {
+                    shown.workspace != workspace
+                        || shown.picture.sliding()
+                        || shown.picture.swipe_origin.is_some()
+                }));
+        let grid = if switching {
+            let spec = lab.heads[&id].1;
+            let head = self
+                .heads
+                .iter()
+                .find(|h| h.id == id)
+                .expect("connected output");
+            super::super::render::upright_mode(&head.output)
+                .and_then(|mode| Grid::new(spec.area, spec.scale, mode.size))
+        } else {
+            None
+        };
         let passive = preview
-            .and_then(|preview| lab.preview_pass(id, preview))
+            .and_then(|preview| lab.preview_pass(id, preview, grid, &mut plan.picture))
             .or_else(|| {
                 plan.preview = None;
                 self.drag_pass(id)
@@ -1181,7 +1203,7 @@ impl State {
             }
             plan.pass = pass;
         } else {
-            self.plan_workspace(queued, &mut plan);
+            self.plan_workspace(queued, &mut plan, grid);
         }
         plan
     }

@@ -8,6 +8,7 @@ use std::io;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
+pub(super) use slide::Grid;
 use yambaru_color::style::{Role, Style};
 use yambaru_core::OutputId;
 use yambaru_core::control::{Grab, Lifetime, Target, View};
@@ -218,22 +219,6 @@ pub(in crate::session) struct Visual {
 }
 
 impl Visual {
-    fn local_fit(&self) -> Fit {
-        if self.fit.slot() == self.sample.slot && self.fit.viewport() == self.clip {
-            return self.fit;
-        }
-        let sizing = self.stretch.map_or(Sizing::Contain, |s| {
-            Sizing::Stretch(s.from.blend(s.to, s.progress(self.sample.phase)))
-        });
-        Fit::posed(
-            self.commit.geometry,
-            self.sample.slot,
-            self.clip,
-            self.style.radius.into(),
-            sizing,
-        )
-    }
-
     fn freeze(&self) -> Self {
         let mut still = *self;
         still.frozen = true;
@@ -283,6 +268,7 @@ pub(super) struct Picture {
     slide: Option<slide::Slide>,
     strip: strip::Strip,
     swipe: Vec<slide::Pane>,
+    pub(super) swipe_origin: Option<(Grid, i64)>,
     // Only lifetimes actually hidden by fullscreen are restored without an
     // opening animation. Do not hold their textures after coverage completes.
     covered: Option<Rc<[slide::Pane]>>,
@@ -685,7 +671,7 @@ impl Pose {
             sample = motion.sample(at);
             stretch = None;
         } else if stretch.is_none() {
-            let local = prev.local_fit();
+            let local = prev.fit.untranslated();
             stretch = Some(Stretch {
                 from: local.body(),
                 to,

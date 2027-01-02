@@ -9,8 +9,8 @@ use smithay::utils::{Logical, Point};
 use yambaru_core::control::{Target, View};
 use yambaru_core::geometry::{Point as Origin, Rect, Size};
 use yambaru_core::layout::Mode;
-use yambaru_core::navigation::{Axis, Labels, Preview, Thumbnail};
-use yambaru_core::presented::Fit;
+use yambaru_core::navigation::{Labels, Preview, Thumbnail};
+use yambaru_core::presented::{Fit, Translation};
 use yambaru_core::{OutputId, WorkspaceId, drag, scene};
 
 use super::super::State;
@@ -18,7 +18,7 @@ use super::super::projected::Projection;
 use super::super::scene::{Layer, mapped_under};
 use super::super::shell::top;
 use super::Workspaces;
-use super::motion::Picture;
+use super::motion::{Grid, Picture};
 
 #[cfg(all(test, feature = "test-input"))]
 mod tests;
@@ -263,7 +263,13 @@ impl Workspaces {
         })
     }
 
-    pub(super) fn preview_pass(&self, head: usize, preview: Preview) -> Option<Pass> {
+    pub(super) fn preview_pass(
+        &self,
+        head: usize,
+        preview: Preview,
+        grid: Option<Grid>,
+        picture: &mut Picture,
+    ) -> Option<Pass> {
         let &(output, spec) = self.heads.get(&head)?;
         let area = spec.area;
         let mut pass = Pass::default();
@@ -280,7 +286,7 @@ impl Workspaces {
                         .get_or_init(|| self.scene.preview_pan(output, spec, delta))
                 {
                     pass.views.extend(pan.views(delta));
-                    self.collect_views(&mut pass.layers, &pass.views)?;
+                    self.collect_views(&mut pass.layers, &pass.views, None)?;
                 } else {
                     self.collect_preview(&mut pass, output, spec, workspace, Some(delta))?;
                 }
@@ -290,13 +296,11 @@ impl Workspaces {
                 origin,
                 destination,
                 axis,
-                delta,
+                ..
             } if id == output => {
-                let extent = match axis {
-                    Axis::Horizontal => area.size.width(),
-                    Axis::Vertical => area.size.height(),
-                } as i32;
-                let delta = delta.clamp(-extent, extent);
+                let grid = grid?;
+                let extent = grid.extent(axis);
+                let delta = grid.swipe(axis, self.navigation.switch_offset()?);
                 let adjacent = delta - delta.signum() * extent;
                 for (page, (workspace, offset)) in self
                     .swipe
@@ -307,18 +311,13 @@ impl Workspaces {
                     if offset.abs() == extent || delta == 0 && workspace == destination {
                         continue;
                     }
-                    let mut slot = area;
-                    let coordinate = match axis {
-                        Axis::Horizontal => &mut slot.origin.x,
-                        Axis::Vertical => &mut slot.origin.y,
-                    };
-                    *coordinate = coordinate.checked_add(offset)?;
-                    pass.fits.push((workspace, Fit::new(area, slot, area)?));
+                    let by = grid.translation(axis, offset);
                     let views = page
                         .get_or_init(|| self.preview_views(output, spec, workspace, None))
                         .as_ref()?;
-                    self.collect_views(&mut pass.layers, views)?;
+                    self.collect_views(&mut pass.layers, views, Some(by))?;
                 }
+                picture.swipe_origin = Some((grid, delta));
             }
             Preview::Overview {
                 output: id,
@@ -389,14 +388,19 @@ impl Workspaces {
         pan: Option<i32>,
     ) -> Option<()> {
         let views = self.preview_views(output, spec, workspace, pan)?;
-        self.collect_views(&mut pass.layers, &views)?;
+        self.collect_views(&mut pass.layers, &views, None)?;
         pass.views.extend(views);
         Some(())
     }
 
-    fn collect_views(&self, layers: &mut Vec<Layer>, views: &[View]) -> Option<()> {
+    fn collect_views(
+        &self,
+        layers: &mut Vec<Layer>,
+        views: &[View],
+        by: Option<Translation>,
+    ) -> Option<()> {
         for view in views.iter().rev() {
-            self.collect_passive(layers, view.target, view.slot, view.clip)?;
+            self.project_passive(layers, view.target, view.slot, view.clip, by)?;
         }
         Some(())
     }
@@ -408,12 +412,24 @@ impl Workspaces {
         slot: Rect,
         clip: Rect,
     ) -> Option<()> {
+        self.project_passive(layers, target, slot, clip, None)
+    }
+
+    fn project_passive(
+        &self,
+        layers: &mut Vec<Layer>,
+        target: Target,
+        slot: Rect,
+        clip: Rect,
+        by: Option<Translation>,
+    ) -> Option<()> {
         let client = self
             .clients
             .get(self.members.get(&target.placement.window)?)?;
         let geometry = client.surface()?.committed()?.geometry;
         let style = client.style.or(self.profile.map(|p| p.style));
         let fit = Fit::rounded(geometry, slot, clip, style.map_or(0, |s| s.radius.into()))?;
+        let fit = by.map_or(fit, |by| fit.translated(by));
         State::collect_window(
             layers,
             &client.window,
@@ -495,7 +511,7 @@ fn cropped_commit_survives_passive_switch_and_overview_without_output_bleed() {
 
     use wayland_client::protocol::wl_output::Transform;
     use wayland_server::ListeningSocket;
-    use yambaru_core::navigation::Kind;
+    use yambaru_core::navigation::{Axis, Kind};
 
     use crate::session::projected::tests::bind_viewporter;
     use crate::session::tests::attach;

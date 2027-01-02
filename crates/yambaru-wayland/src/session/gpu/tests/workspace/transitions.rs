@@ -7,8 +7,10 @@ use yambaru_color::Kind;
 use yambaru_core::geometry::{Point, Rect, Size};
 
 use super::flight::{arm, successor};
-use super::{Client, Session, Tile, plain_tiles, render_desktop, settle, sync, wait};
+use super::pages::page;
+use super::{Client, Session, State, Tile, plain_tiles, render_desktop, run, settle, sync, wait};
 use crate::keyboard::{Action, Profile};
+use crate::native::{Gesture, Phase};
 use crate::{SceneProfile, Style, TestInput, Timing};
 
 const PERIOD: Duration = Duration::from_millis(200);
@@ -159,6 +161,247 @@ fn adjacent_workspaces_slide_together_in_both_directions() {
         assert!((1..before).contains(&pages(session, turn + PERIOD / 2).await));
         assert_eq!(pages(session, PERIOD * 4).await, 0);
         assert_eq!(session.workspace_scene_active(0), Some(false));
+    });
+}
+
+#[test]
+#[ignore = "requires isolated Lavapipe"]
+fn a_flush_contour_reaches_the_rounded_page_edge() {
+    use crate::session::projected::tests::bind_viewporter;
+
+    run(0, State::enable_desktop, async |session| {
+        // Smithay rounds the 670-row mode up to 395 logical rows. The
+        // fitted body has to stop at the framebuffer, not at row 671.5.
+        let output = session.state.output(0, (0, 0).into(), 1.7, (1088, 670));
+        session
+            .state
+            .connect_workspace(0, &output, &output.name())
+            .unwrap();
+        session.add_gpu_output(0, output).unwrap();
+        desktop(session);
+        let fill = async |session: &mut Session, shade| {
+            let tile = Tile::map(session, shade).await;
+            let (viewport, ..) = bind_viewporter(session, &tile.conn, &tile.root);
+            viewport.set_destination(320, 395);
+            tile.root.commit();
+            tile.conn.flush().unwrap();
+            settle(session).await;
+            (tile, viewport)
+        };
+        let (first, _a) = fill(session, 210).await;
+        session.state.shortcut(Action::NextWorkspace, None);
+        settle(session).await;
+        let (_second, _b) = fill(session, 70).await;
+        animate(session).await;
+        session
+            .state
+            .navigation_gesture(1, Gesture::Swipe, Phase::Begin);
+        session.state.navigation_gesture(
+            1,
+            Gesture::Swipe,
+            Phase::Update {
+                delta: (0., 200.),
+                scale: 1.,
+                rotation: 0.,
+            },
+        );
+        let shown = wait(session, 0).await;
+        super::gray(session, 272, 339, 210);
+        super::gray(session, 272, 340, 70);
+        assert!(session.flip(shown, session.state.started.elapsed(), shown.frame));
+        assert!(page(session, &first).is_some());
+        session
+            .state
+            .navigation_gesture(1, Gesture::Swipe, Phase::End { cancelled: false });
+        let release = wait(session, 0).await;
+        super::gray(session, 272, 339, 210);
+        assert!(session.flip(release, session.state.started.elapsed(), release.frame));
+        let hit = |y| session.state.workspace_target_at((160., y / 1.7).into());
+        assert_eq!(hit(339.9), Some(first.owner));
+        assert_eq!(hit(340.), None);
+    });
+}
+
+#[test]
+#[ignore = "requires isolated Lavapipe"]
+fn a_magnified_texel_keeps_its_phase_when_a_sliding_page_repaints() {
+    use wayland_client::protocol::wl_output::Transform;
+
+    use crate::session::projected::tests::bind_viewporter;
+
+    run(0, State::enable_desktop, async |session| {
+        let output = session.state.output(0, (0, 0).into(), 1.7, (1088, 816));
+        session
+            .state
+            .connect_workspace(0, &output, &output.name())
+            .unwrap();
+        session.add_gpu_output(0, output).unwrap();
+        desktop(session);
+        let first = Tile::map(session, 73).await;
+        let handle = first.queue.handle();
+        let child = first
+            .app
+            .compositor
+            .as_ref()
+            .unwrap()
+            .create_surface(&handle, ());
+        let role = first.app.subcompositor.as_ref().unwrap().get_subsurface(
+            &child,
+            &first.root,
+            &handle,
+            (),
+        );
+        role.set_position(160, 0);
+        let (root_view, shm, qh) = bind_viewporter(session, &first.conn, &first.root);
+        let (child_view, ..) = bind_viewporter(session, &first.conn, &child);
+        for viewport in [&root_view, &child_view] {
+            viewport.set_source(0., 3072. - 1. / 256., 1., 2. / 256.);
+        }
+        root_view.set_destination(320, 480);
+        child_view.set_destination(160, 480);
+        child.set_buffer_transform(Transform::_90);
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(&[32; 3072 * 4]).unwrap();
+        file.write_all(&[219; 1024 * 4]).unwrap();
+        let pool = shm.create_pool(file.as_fd(), 4096 * 4, &qh, ());
+        let repaint = || {
+            for (surface, width, height) in [(&child, 4096, 1), (&first.root, 1, 4096)] {
+                let buffer =
+                    pool.create_buffer(0, width, height, width * 4, Format::Xrgb8888, &qh, ());
+                surface.attach(Some(&buffer), 0, 0);
+                surface.damage_buffer(0, 0, width, height);
+                surface.commit();
+            }
+            first.conn.flush().unwrap();
+        };
+        repaint();
+        settle(session).await;
+        session.state.shortcut(Action::NextWorkspace, None);
+        settle(session).await;
+        let _second = Tile::map(session, 145).await;
+        animate(session).await;
+        session
+            .state
+            .navigation_gesture(1, Gesture::Swipe, Phase::Begin);
+        session.state.navigation_gesture(
+            1,
+            Gesture::Swipe,
+            Phase::Update {
+                delta: (0., 804. / 1.7),
+                scale: 1.,
+                rotation: 0.,
+            },
+        );
+        // The page is clipped by twelve rows. A re-based f32 source can
+        // select the neighboring texel even well inside the visible area.
+        let stripes = |s: &Session| {
+            let pixels = s.resolved(0, Kind::Sdr).unwrap().1.as_chunks::<4>().0;
+            std::array::from_fn::<_, 804, _>(|y| {
+                [pixels[y * 1088 + 136][0], pixels[y * 1088 + 408][0]]
+            })
+        };
+        let cached = wait(session, 0).await;
+        let before = stripes(session);
+        for column in 0..2 {
+            assert!(before[0][column].abs_diff(32) <= 1);
+            assert!(before[803][column].abs_diff(219) <= 1);
+        }
+        assert!(session.flip(cached, session.state.started.elapsed(), cached.frame));
+        assert_eq!(page(session, &first).unwrap().1, 2);
+        repaint();
+        let live = wait(session, 0).await;
+        for (y, (a, b)) in before.into_iter().zip(stripes(session)).enumerate() {
+            assert!(
+                a[0].abs_diff(b[0]) <= 1 && a[1].abs_diff(b[1]) <= 1,
+                "row {y}: {a:?} vs {b:?}"
+            );
+        }
+        assert!(session.flip(live, session.state.started.elapsed(), live.frame));
+        assert_eq!(page(session, &first), None);
+    });
+}
+
+#[test]
+#[ignore = "requires isolated Lavapipe"]
+fn fractional_swipe_and_release_share_the_confirmed_seam() {
+    run(0, State::enable_desktop, async |session| {
+        let output = session.state.output(0, (0, 0).into(), 1.7, (1088, 816));
+        session
+            .state
+            .connect_workspace(0, &output, &output.name())
+            .unwrap();
+        session.add_gpu_output(0, output).unwrap();
+        desktop(session);
+        let (first, _a) = half_width(session, FIRST).await;
+        settle(session).await;
+        session.state.shortcut(Action::NextWorkspace, None);
+        settle(session).await;
+        let (second, _b) = half_width(session, SECOND).await;
+        settle(session).await;
+        animate(session).await;
+
+        let swipe = |session: &mut Session, phase| {
+            session.state.navigation_gesture(1, Gesture::Swipe, phase)
+        };
+        let bands = |session: &Session, seam: usize| {
+            let pixels = session.resolved(0, Kind::Sdr).unwrap().1.as_chunks::<4>().0;
+            for y in 0..816 {
+                let (colors, row) = if y < seam {
+                    (FIRST, 816 - seam + y)
+                } else {
+                    (SECOND, y - seam)
+                };
+                let [b, g, r, a] = pixels[y * 1088 + 272];
+                assert_eq!([g, r, a], [b, b, 255]);
+                assert!(
+                    b.abs_diff(colors[row / 408]) <= 1,
+                    "seam {seam}, row {y}: {b}"
+                );
+            }
+        };
+        // Travel by a fraction of a logical unit while keeping both peers
+        // exposed. The first two updates have the same rounded intent.
+        swipe(session, Phase::Begin);
+        let mut images = None;
+        for (delta, seam) in [(142., 241), (0.4, 242), (123., 451), (-123., 242)] {
+            swipe(
+                session,
+                Phase::Update {
+                    delta: (0., delta),
+                    scale: 1.,
+                    rotation: 0.,
+                },
+            );
+            let frame = wait(session, 0).await;
+            bands(session, seam);
+            assert!(session.flip(frame, session.state.started.elapsed(), frame.frame));
+            let pair = (
+                page(session, &first).unwrap(),
+                page(session, &second).unwrap(),
+            );
+            assert_eq!(pair, *images.get_or_insert(pair));
+        }
+        swipe(session, Phase::End { cancelled: false });
+        let release = wait(session, 0).await;
+        bands(session, 242);
+        assert!(session.flip(release, session.state.started.elapsed(), release.frame));
+        let at = |session: &Session, row: usize| {
+            session
+                .state
+                .workspace_target_at((160., (row as f64 + 0.5) / 1.7).into())
+        };
+        assert_eq!(at(session, 241), Some(first.owner));
+        assert_eq!(at(session, 242), None);
+        session.workspace_time(PERIOD / 5).unwrap();
+        let rejected = wait(session, 0).await;
+        assert_eq!(at(session, 242), None);
+        session.state.shortcut(Action::NextWorkspace, None);
+        assert!(session.fail(rejected));
+        let reversed = wait(session, 0).await;
+        bands(session, 242);
+        assert!(session.flip(reversed, session.state.started.elapsed(), reversed.frame));
+        assert_eq!(at(session, 241), None);
+        assert_eq!(at(session, 242), Some(second.owner));
     });
 }
 

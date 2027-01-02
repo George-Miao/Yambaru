@@ -9,7 +9,7 @@ use wayland_server::Resource;
 use wayland_server::backend::ObjectId;
 use wayland_server::protocol::wl_touch::WlTouch;
 
-use super::{Head, Position, State, Target, Touch, Trigger, View};
+use super::{Head, Plane, Position, State, Target, Touch, Trigger};
 
 #[derive(Clone)]
 pub(super) struct Finger {
@@ -25,7 +25,7 @@ impl Finger {
         self.device == device && self.slot == slot
     }
 
-    fn view<'a>(&self, state: &'a State) -> Option<(&'a Head, View<'a>)> {
+    fn view<'a>(&self, state: &'a State) -> Option<(&'a Head, Plane<'a>)> {
         let head = state.heads.iter().find(|head| head.id == self.head)?;
         Some((head, self.target.view(state, head)?))
     }
@@ -263,7 +263,7 @@ impl Contacts {
                     press: SERIAL_COUNTER.next_serial(),
                 };
                 if let Some((_, view)) = finger.view(state) {
-                    let local = view.local(location);
+                    let local = view.entered(location);
                     self.down(state, finger, local, time);
                 }
             }

@@ -59,11 +59,20 @@ impl Projection {
         self.fit.map(point.x, point.y).into()
     }
 
-    fn edges(self, bounds: Bounds) -> (Location, Location) {
-        (
-            self.global(bounds, Location::default()),
-            self.global(bounds, bounds.size.to_f64().to_point()),
-        )
+    pub(super) fn edges(self, bounds: Bounds) -> (Location, Location) {
+        let mut local = self;
+        local.fit = self.fit.untranslated();
+        let a = local.global(bounds, Location::default());
+        let b = local.global(bounds, bounds.size.to_f64().to_point());
+        let Some(by) = self.fit.translation() else {
+            return (a, b);
+        };
+        if self.popup {
+            let shift = Location::from(by.logical());
+            return (a + shift, b + shift);
+        }
+        let [x, y, r, b] = by.contour([a.x, a.y, b.x, b.y]);
+        ((x, y).into(), (r, b).into())
     }
 
     // Grabs and confinement need the inverse even outside the displayed clip.
@@ -72,9 +81,17 @@ impl Projection {
         Location::from(root) - bounds.loc.to_f64()
     }
 
+    fn page_clip(self) -> Option<[f64; 4]> {
+        let page = self.page?;
+        Some(match self.fit.translation() {
+            Some(by) => by.clip(page),
+            None => rect_edges(page),
+        })
+    }
+
     pub(super) fn visible_bounds(self, bounds: Bounds) -> (Location, Location) {
         let clip = if self.popup {
-            self.page.map(rect_edges)
+            self.page_clip()
         } else {
             Some(self.fit.clip())
         };
@@ -85,15 +102,12 @@ impl Projection {
         if !self.popup {
             return self.fit.contains(location.x, location.y);
         }
-        self.page.is_none_or(|page| {
-            let [x, y, right, bottom] = rect_edges(page);
+        self.page_clip().is_none_or(|[x, y, right, bottom]| {
             x <= location.x && location.x < right && y <= location.y && location.y < bottom
         })
     }
 
-    // The caller already selected the output. A popup can extend beyond its
-    // parent but must not become a transfer target after ownership changes.
-    pub fn hit(self, bounds: Bounds, location: Location, control: &Control) -> Option<Hit> {
+    pub(super) fn body_hit(self, bounds: Bounds, location: Location) -> Option<Location> {
         if !self.contains(location) {
             return None;
         }
@@ -101,16 +115,31 @@ impl Projection {
         if !(a.x <= location.x && location.x < b.x && a.y <= location.y && location.y < b.y) {
             return None;
         }
+        // The flush display edge may cover a fraction more than the
+        // nominal surface. Keep the last hit inside even after subtracting
+        // Smithay's focus origin and converting to Wayland's 24.8 fixed.
+        let last = |end| f64::from(end) - 1. / 256.;
+        let point = self.local(bounds, location);
+        Some(
+            (
+                point.x.clamp(0., last(bounds.size.w)),
+                point.y.clamp(0., last(bounds.size.h)),
+            )
+                .into(),
+        )
+    }
+
+    // The caller already selected the output. A popup can extend beyond its
+    // parent but must not become a transfer target after ownership changes.
+    pub fn hit(self, bounds: Bounds, location: Location, control: &Control) -> Option<Hit> {
+        let point = self.body_hit(bounds, location)?;
         match control.role(self.target)? {
             Role::Preview if self.popup => None,
             Role::Preview => Some(Hit::Preview),
-            Role::Owner => {
-                let point = self.local(bounds, location);
-                Some(Hit::Owner {
-                    x: point.x.clamp(0., f64::from(bounds.size.w).next_down()),
-                    y: point.y.clamp(0., f64::from(bounds.size.h).next_down()),
-                })
-            }
+            Role::Owner => Some(Hit::Owner {
+                x: point.x,
+                y: point.y,
+            }),
         }
     }
 
@@ -137,10 +166,15 @@ impl Projection {
     ) -> Option<Raster> {
         let (output, clip) = if self.popup {
             let crop = match self.page {
-                Some(page) => hard_clip(rect_viewport(page, origin, scale, workspace), output)?,
+                Some(page) => hard_clip(
+                    rect_viewport(page, self.fit, origin, scale, workspace),
+                    output,
+                )?,
                 None => output,
             };
             (crop, None)
+        } else if self.fit.translation().is_some() {
+            return self.grouped(bounds, origin, scale, output, workspace);
         } else {
             (output, Some(self.fit.clip()))
         };
@@ -167,7 +201,7 @@ impl Projection {
             scale,
             crop,
             workspace,
-            Some(self.fit.bounds()),
+            Some(self.fit.untranslated().bounds()),
         )
     }
 
@@ -182,14 +216,19 @@ impl Projection {
     ) -> Option<Raster> {
         // Round both ends in output space. Half ties go toward the positive
         // axis, including for surfaces beginning left of a scrolled clip.
+        let shift = displacement(self.fit);
         let edge = |point: Location| {
             let point = match workspace {
                 Some(fit) => Location::from(fit.map(point.x, point.y)),
                 None => point,
             };
-            pixel(point, origin, scale)
+            pixel(point, origin, scale) + shift
         };
-        let ends = self.edges(bounds);
+        let local = Self {
+            fit: self.fit.untranslated(),
+            ..self
+        };
+        let ends = local.edges(bounds);
         let (a, b) = Self::visible(ends, clip);
         // Clip before constructing an integer rectangle. A surface spanning
         // both ends of the output may be wider than i32::MAX in pixels.
@@ -208,6 +247,32 @@ impl Projection {
     }
 }
 
+fn displacement(fit: Fit) -> Point<f64, Physical> {
+    fit.translation().map_or_else(Point::default, |by| {
+        (f64::from(by.pixels.x), f64::from(by.pixels.y)).into()
+    })
+}
+
+// Snap the texel grid and evaluate the body contour in stationary space.
+// Move both by the same integer before quantizing renderer coordinates.
+pub(super) fn body(fit: Fit, origin: Location, scale: f64) -> [f64; 4] {
+    let delta = displacement(fit);
+    let stationary = match fit.translation() {
+        Some(mut by) => {
+            by.pixels = Default::default();
+            fit.translated(by)
+        }
+        None => fit,
+    };
+    let [x, y, r, b] = stationary.bounds();
+    [
+        (x - origin.x) * scale + delta.x,
+        (y - origin.y) * scale + delta.y,
+        (r - origin.x) * scale + delta.x,
+        (b - origin.y) * scale + delta.y,
+    ]
+}
+
 // Keep the exact same f32 viewport at command admission, rasterization and
 // resolve. Neither the owner silhouette nor its effects can escape this crop.
 pub(super) fn viewport(
@@ -216,7 +281,7 @@ pub(super) fn viewport(
     scale: f64,
     workspace: Option<&Fit>,
 ) -> [f32; 4] {
-    rect_viewport(fit.viewport(), origin, scale, workspace)
+    rect_viewport(fit.untranslated().viewport(), fit, origin, scale, workspace)
 }
 
 fn rect_edges(rect: Rect) -> [f64; 4] {
@@ -228,7 +293,17 @@ fn rect_edges(rect: Rect) -> [f64; 4] {
     ]
 }
 
-fn rect_viewport(crop: Rect, origin: Location, scale: f64, workspace: Option<&Fit>) -> [f32; 4] {
+fn rect_viewport(
+    crop: Rect,
+    fit: Fit,
+    origin: Location,
+    scale: f64,
+    workspace: Option<&Fit>,
+) -> [f32; 4] {
+    if let Some(by) = fit.translation() {
+        let rect = by.crop(crop);
+        return [rect.left, rect.top, rect.right, rect.bottom].map(|v| v as f32);
+    }
     let [x, y, right, bottom] = rect_edges(crop);
     let mut a = (x, y);
     let mut b = (right, bottom);

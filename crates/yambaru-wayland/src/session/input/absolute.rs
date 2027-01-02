@@ -9,28 +9,14 @@ use wayland_server::protocol::wl_surface::WlSurface;
 use yambaru_core::control::{Lifetime, Role, Transfer};
 use yambaru_core::geometry::Magnification;
 
+use super::plane::Plane;
 use super::{Band, Position, State, Surface};
 use crate::session::Head;
-use crate::session::scene::Layer;
 
 #[derive(Clone)]
 pub(super) enum Target {
     Window(WlSurface, Option<Lifetime>),
     Panel(Rc<Surface>),
-}
-
-pub(super) enum View<'a> {
-    Window(&'a Layer),
-    Panel(&'a Surface),
-}
-
-impl View<'_> {
-    pub(super) fn local(&self, position: Position) -> Position {
-        match self {
-            Self::Window(layer) => layer.local(position),
-            Self::Panel(item) => item.local(position),
-        }
-    }
 }
 
 impl Target {
@@ -41,7 +27,7 @@ impl Target {
         }
     }
 
-    pub(super) fn view<'a>(&self, state: &'a State, head: &'a Head) -> Option<View<'a>> {
+    pub(super) fn view<'a>(&self, state: &'a State, head: &'a Head) -> Option<Plane<'a>> {
         if !self.surface().is_alive() || !state.absolute_allowed(self.surface()) {
             return None;
         }
@@ -60,7 +46,7 @@ impl Target {
                 {
                     return None;
                 }
-                Some(View::Window(layer))
+                Some(Plane::Window(layer))
             }
             Self::Panel(original) => {
                 if !original.current(state) {
@@ -70,7 +56,7 @@ impl Target {
                     .shell
                     .iter()
                     .find(|item| item.surface == original.surface)?;
-                Some(View::Panel(item))
+                Some(Plane::Panel(item))
             }
         }
     }

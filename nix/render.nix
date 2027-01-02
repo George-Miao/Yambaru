@@ -131,7 +131,10 @@ in
         # Keep --exact from silently skipping a renamed or mistyped case.
         set -- \
           session::gpu::tests::workspace::pages::styled_slide_reuses_both_pages_until_a_live_commit_changes_one \
-          session::gpu::tests::workspace::pages::fractional_stripes_follow_the_letterbox_and_only_reuse_the_matching_phase \
+          session::gpu::tests::workspace::pages::fractional_stripes_keep_their_grid_through_every_slide_phase \
+          session::gpu::tests::workspace::transitions::a_flush_contour_reaches_the_rounded_page_edge \
+          session::gpu::tests::workspace::transitions::a_magnified_texel_keeps_its_phase_when_a_sliding_page_repaints \
+          session::gpu::tests::workspace::transitions::fractional_swipe_and_release_share_the_confirmed_seam \
           session::gpu::tests::workspace::pages::styled_slide_reuses_static_tiles_beside_a_live_tree_under_an_exclusive_panel \
           session::gpu::tests::workspace::flight::a_moving_tile_remaps_the_stationary_pointer_without_replacing_its_successor \
           session::gpu::tests::workspace::flight::a_keyboard_move_arms_the_next_pose_without_an_unrelated_commit \

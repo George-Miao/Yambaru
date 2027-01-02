@@ -12,7 +12,7 @@ use super::{
 use crate::keyboard::{Action, Profile};
 use crate::{SceneProfile, Style, TestInput, Timing};
 
-fn page(session: &Session, tile: &Tile) -> Option<(u64, usize)> {
+pub(super) fn page(session: &Session, tile: &Tile) -> Option<(u64, usize)> {
     session.gpu.as_ref().unwrap().heads[0]
         .workspace
         .as_ref()
@@ -154,6 +154,13 @@ fn child(tile: &Tile, x: i32, y: i32) -> (WlSubsurface, impl Fn(u8) + '_) {
     })
 }
 
+fn instant(timing: Timing, pixels: i32) -> Duration {
+    (0..=2000)
+        .map(|i| Duration::from_micros(i * 100))
+        .find(|&at| (816. * (1. - timing.workspace(false).phase(at))).round() as i32 == pixels)
+        .unwrap()
+}
+
 #[test]
 #[ignore = "requires isolated Lavapipe"]
 fn styled_slide_reuses_static_tiles_beside_a_live_tree_under_an_exclusive_panel() {
@@ -199,16 +206,11 @@ fn styled_slide_reuses_static_tiles_beside_a_live_tree_under_an_exclusive_panel(
         session.state.shortcut(Action::PreviousWorkspace, None);
         settle(session).await;
 
-        let instant = |dy: i32| {
-            (0..=2000)
-                .map(|i| Duration::from_micros(i * 100))
-                .find(|&at| (480. * (1. - timing.workspace(false).phase(at))).round() as i32 == dy)
-                .unwrap()
-        };
         let mut cached = None;
-        // Ten logical rows are exactly seventeen physical rows.
+        let mut replacement = None;
         for dy in [180, 170, 160, 151, 150, 140, 131, 130] {
-            session.workspace_time(instant(dy)).unwrap();
+            let pixels = (f64::from(dy) * 1.7).round() as i32;
+            session.workspace_time(instant(timing, pixels)).unwrap();
             if dy == 150 {
                 paint(147);
                 panel(session, 200);
@@ -218,7 +220,7 @@ fn styled_slide_reuses_static_tiles_beside_a_live_tree_under_an_exclusive_panel(
             let frame = wait(session, 0).await;
             gray(session, 272, 25, if dy <= 150 { 200 } else { 215 });
             gray(session, 272, 360, if dy <= 150 { 147 } else { 123 });
-            let bottom = (f64::from(416 - dy) * 1.7).round() as u32;
+            let bottom = 707 - pixels as u32;
             gray(session, 816, bottom - 5, 185);
             gray(session, 816, bottom + 1, 110);
             // Three collapsed draws represent two windows, not all three.
@@ -235,19 +237,18 @@ fn styled_slide_reuses_static_tiles_beside_a_live_tree_under_an_exclusive_panel(
                 assert_eq!(arriving.1, 1);
                 assert_eq!(leaving.1, 2);
                 cached = Some((arriving, leaving));
-            } else if dy == 151 || dy == 131 {
-                // The panel inset starts one pixel later than the page crop.
-                // At 151 the image is warm, at 131 it has been invalidated.
-                assert_eq!(page(session, &other), None);
             } else if let Some((arriving, leaving)) = cached {
                 assert_eq!(page(session, &right), Some(arriving));
                 match dy {
                     140 => assert_eq!(page(session, &other), None),
-                    130 => {
-                        let rebuilt = page(session, &other).expect("cold cache realigns");
+                    131 => {
+                        let rebuilt =
+                            page(session, &other).expect("new content cached immediately");
                         assert_ne!(rebuilt, leaving);
                         assert_eq!(rebuilt.1, 2);
+                        replacement = Some(rebuilt);
                     }
+                    130 => assert_eq!(page(session, &other), replacement),
                     _ => assert_eq!(page(session, &other), Some(leaving)),
                 }
             }
@@ -259,7 +260,9 @@ fn styled_slide_reuses_static_tiles_beside_a_live_tree_under_an_exclusive_panel(
         upper.set_position(32, 0);
         let (arriving, _) = cached.unwrap();
         for dy in [50, 40, 30, 20] {
-            session.workspace_time(instant(dy)).unwrap();
+            session
+                .workspace_time(instant(timing, dy * 17 / 10))
+                .unwrap();
             let shade = (100 + dy) as u8;
             paint(shade);
             let frame = wait(session, 0).await;
@@ -274,7 +277,7 @@ fn styled_slide_reuses_static_tiles_beside_a_live_tree_under_an_exclusive_panel(
 
 #[test]
 #[ignore = "requires isolated Lavapipe"]
-fn fractional_stripes_follow_the_letterbox_and_only_reuse_the_matching_phase() {
+fn fractional_stripes_keep_their_grid_through_every_slide_phase() {
     run(0, State::enable_desktop, async |session| {
         let output = session.state.output(0, (0, 0).into(), 1.7, (1088, 816));
         session
@@ -294,8 +297,8 @@ fn fractional_stripes_follow_the_letterbox_and_only_reuse_the_matching_phase() {
         tile.conn.display().get_registry(&queue.handle(), ());
         sync(session, &tile.conn, &mut queue, &mut client);
 
-        // 320x476 contained in a half-width 320x480 tile leaves two rows above
-        // the client. Moving two more rows at 170% starts at row 7, not 6.
+        // Two logical rows of letterbox become three physical rows.
+        // The inset stays three even on a one-pixel step.
         let mut file = tempfile::tempfile().unwrap();
         for y in 0..476 {
             let shade = if y / 8 % 2 == 0 { 224 } else { 72 };
@@ -333,14 +336,10 @@ fn fractional_stripes_follow_the_letterbox_and_only_reuse_the_matching_phase() {
         settle(session).await;
 
         let mut cached = None;
-        for dy in [20, 12, 10, 2] {
-            let at = (0..=2000)
-                .map(|i| Duration::from_micros(i * 100))
-                .find(|&at| (480. * (1. - timing.workspace(false).phase(at))).round() as i32 == dy)
-                .unwrap();
-            session.workspace_time(at).unwrap();
+        for dy in [34, 29, 21, 20, 19, 18, 17, 13, 8, 4, 3, 1] {
+            session.workspace_time(instant(timing, dy)).unwrap();
             let frame = wait(session, 0).await;
-            let row = (f64::from(dy + 2) * 1.7).round() as u32;
+            let row = dy as u32 + 3;
             gray(session, 272, row - 1, 0);
             gray(session, 272, row + 2, 224);
             gray(session, 272, row + 20, 72);
@@ -352,10 +351,10 @@ fn fractional_stripes_follow_the_letterbox_and_only_reuse_the_matching_phase() {
             };
             assert_eq!(owner(row - 1), None);
             assert_eq!(owner(row), Some(tile.owner));
-            match dy {
-                20 => cached = Some(page(session, &tile).unwrap()),
-                10 => assert_eq!(page(session, &tile), cached),
-                _ => assert_eq!(page(session, &tile), None),
+            if let Some(image) = cached {
+                assert_eq!(page(session, &tile), Some(image), "offset {dy}");
+            } else {
+                cached = Some(page(session, &tile).unwrap());
             }
         }
     });

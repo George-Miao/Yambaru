@@ -42,31 +42,10 @@ impl<'a> Plane<'a> {
     // fit. Use that same local cell for a real enter and for a clip start.
     // A captured button can still legitimately be outside the surface.
     pub(super) fn entered(self, point: Position) -> Position {
-        let mut local = self.local(point);
-        if let Self::Window(w) = self
-            && w.projection.is_some()
-        {
-            let end = w.bounds.size.to_f64().to_point();
-            if local.x < 0. || local.y < 0. {
-                let first = w.global(Position::default());
-                if point.x >= first.x {
-                    local.x = local.x.max(0.);
-                }
-                if point.y >= first.y {
-                    local.y = local.y.max(0.);
-                }
-            }
-            if local.x >= end.x || local.y >= end.y {
-                let limit = w.global(end);
-                if point.x < limit.x {
-                    local.x = local.x.min(end.x.next_down());
-                }
-                if point.y < limit.y {
-                    local.y = local.y.min(end.y.next_down());
-                }
-            }
+        match self {
+            Self::Window(w) => w.body(point).unwrap_or_else(|| w.local(point)),
+            Self::Panel(p) => p.local(point),
         }
-        local
     }
 
     pub(super) fn inside_contour(self, local: Position) -> bool {
@@ -118,12 +97,12 @@ impl<'a> Plane<'a> {
     ) -> Option<Rectangle<f64, Logical>> {
         let bounds = match self {
             Self::Window(w) => {
-                if let Some(view) = w.projection
-                    && !view.popup
-                {
-                    let [x, y, x2, y2] = view.fit.clip();
-                    visible =
-                        visible.intersection(Rectangle::from_extremities((x, y), (x2, y2)))?;
+                if let Some(view) = w.projection {
+                    let (start, end) = view.visible_bounds(w.bounds);
+                    if start.x >= end.x || start.y >= end.y {
+                        return None;
+                    }
+                    visible = visible.intersection(Rectangle::from_extremities(start, end))?;
                 }
                 w.bounds
             }
@@ -137,6 +116,67 @@ impl<'a> Plane<'a> {
             self.local(visible.loc + visible.size.to_point()),
         ))
     }
+}
+
+#[test]
+fn confined_popup_motion_stops_at_its_presented_page_not_the_unclipped_menu() {
+    use wayland_server::ListeningSocket;
+    use yambaru_core::geometry::{Point, Rect, Scale, Size};
+    use yambaru_core::presented::{Fit, Translation};
+
+    use crate::session::projected::tests::pair;
+    use crate::session::tests::attach;
+    use crate::session::{Session, Target};
+
+    let dir = tempfile::tempdir().unwrap();
+    let listener = ListeningSocket::bind_absolute(dir.path().join("popup")).unwrap();
+    let mut session = Session::new(listener, Target::Headless, || {}).unwrap();
+    let file = tempfile::tempfile().unwrap();
+    file.set_len(64 * 64 * 4).unwrap();
+    let _client = attach(&mut session, &file);
+    let layer = &mut session.state.layers[0];
+    let (control, mut view, _) = pair();
+    let area = Rect {
+        origin: Point::default(),
+        size: Size::new(640, 480).unwrap(),
+    };
+    let slot = Rect {
+        origin: Point::default(),
+        size: Size::new(64, 64).unwrap(),
+    };
+    view.fit = Fit::new(slot, slot, area).unwrap().translated(Translation {
+        area,
+        scale: Scale::new(204).unwrap(),
+        size: Size::new(1088, 816).unwrap(),
+        pixels: Point { x: 340, y: 0 },
+    });
+    view.page = Some(area);
+    view.popup = true;
+    layer.bounds.loc = (-16, 0).into();
+    layer.projection = Some(view);
+    let plane = Plane::Window(layer);
+    let bounds = plane
+        .bounds(Rectangle::from_size((640., 480.).into()))
+        .unwrap();
+    let start = (207., 12.).into();
+    let outside = (193., 12.).into();
+    assert_eq!(
+        plane.local(outside).x,
+        9.,
+        "a grab keeps unbounded coordinates"
+    );
+    let stopped = super::confine::clip(
+        plane.entered(start),
+        plane.local(outside),
+        bounds,
+        None,
+        None,
+        |p| plane.inside_contour(p),
+    )
+    .unwrap();
+    let global = plane.global(stopped);
+    assert!((200. ..200.01).contains(&global.x));
+    assert!(view.hit(layer.bounds, global, &control).is_some());
 }
 
 impl State {
