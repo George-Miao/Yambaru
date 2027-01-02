@@ -5,7 +5,7 @@
 use std::{
     io,
     task::{Context, Poll},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use smithay::{
@@ -675,6 +675,9 @@ impl Native {
                         .find(|s| s.mode.id == id)
                         .expect("retained native display");
                     reset_fps(&screen.head);
+                    if screen.mirror.is_none() {
+                        state.head(id.get() as usize).clock.reset();
+                    }
                     screen.damage = None;
                     screen.signal = self.display.signal(id)?;
                     screen.receipt = Receipt::Absent;
@@ -713,6 +716,7 @@ impl Native {
                         screen.request_scanout(state, gpu.as_deref_mut());
                         continue;
                     }
+                    state.head(head).clock.reset();
                     state.discard_capture(head, refresh_only);
                     let discarded = match gpu {
                         Some(pipeline) => pipeline.discarded(state, id.get(), frame),
@@ -742,6 +746,7 @@ impl Native {
                     flags.set(Kind::HwClock, stamp.hardware_clock);
                     flags.set(Kind::HwCompletion, stamp.hardware_completion);
                     let signal = self.display.signal(id)?;
+                    let variable = screen.mirror.is_none() && self.display.vrr(id)?.active;
                     let confirmed = if let Some(mirror) = &mut screen.mirror {
                         mirror.confirm(state, id.get() as usize, frame, signal.settled)
                     } else if let Some(gpu) = gpu {
@@ -753,13 +758,26 @@ impl Native {
                                 time: stamp.time,
                                 sequence: stamp.sequence,
                                 flags,
-                                variable: self.display.vrr(id)?.active,
+                                variable,
                             },
                             !stamp.estimated,
                         )
                     } else {
                         state.flipped(id.get(), frame, stamp.time)
                     };
+                    if screen.mirror.is_none() {
+                        let fixed = confirmed
+                            && signal.settled
+                            && !stamp.estimated
+                            && !variable
+                            && !state.locked();
+                        let clock = &mut state.head(id.get() as usize).clock;
+                        if fixed {
+                            clock.presented(stamp.time);
+                        } else {
+                            clock.reset();
+                        }
+                    }
                     // Settle a submitted change or revisit a request that
                     // had to wait for this flip, including after wake.
                     screen.vrr_request = None;
@@ -1050,9 +1068,10 @@ impl Native {
                     Ok(screen.frame_refresh(state))
                 })?;
         if accepted {
+            let at = super::render::clock::now();
             screen.damage = damage;
             screen.pending_cost = Some((frame.target.frame, FrameCost::measured(frame, copy)));
-            return Ok(Submission::Accepted);
+            return Ok(Submission::Accepted(at));
         }
         screen.signal = self.display.signal(id)?;
         if screen.signal.target != encoding || screen.parked() {
@@ -1278,7 +1297,7 @@ impl State {
 }
 
 pub(super) enum Submission {
-    Accepted,
+    Accepted(Duration),
     Busy,
     Repaint(Option<Destination>),
 }

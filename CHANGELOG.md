@@ -27,6 +27,7 @@ Changes by [delivery item](docs/TODO.md). Unreleased unless dated.
 - **S10.1** Growing a window reuses larger Vulkan images instead of replacing them every 64 pixels. Under memory pressure the renderer can fall back to the size needed for the current frame.
 - **S10.1** A browser that requests a frame before attaching its pixels can now repaint just the changed area. Skipped buffer updates still force a repair.
 - **S10.1** A browser can request its next animation frame separately from sending pixels without wasting a refresh. New pixels queue behind an already rendered view when the child surface and input regions are unchanged. Input and layout changes can still replace that view.
+- **S10.1** Window and workspace animations on fixed-refresh displays now use the expected display time, including when a frame is prepared ahead. Frame callbacks and input still follow confirmed flips.
 - **S10.2** Added opt-in direct scanout for eligible fullscreen SDR buffers, variable refresh, color temperature controls and a shortcut to release pointer constraints.
 
 ## [S09](docs/TODO.md#s09) - Compatibility and sharing

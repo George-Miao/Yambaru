@@ -155,8 +155,9 @@ impl Screen {
                 self.frame_refresh(state),
             )?
         {
+            let at = crate::session::render::clock::now();
             self.pending_cost = Some((number, FrameCost::measured(frame, None)));
-            return Ok(Submission::Accepted);
+            return Ok(Submission::Accepted(at));
         }
         if display.submissions_blocked() {
             return Ok(Submission::Busy);

@@ -80,6 +80,9 @@ impl Screen {
         self.direct_reason = Some(DirectReason::NoBuffer);
         self.damage = None;
         reset_fps(&self.head);
+        if self.mirror.is_none() {
+            state.head(id).clock.reset();
+        }
         state.invalidate_lock_output(id);
         if self.mirror.is_some() {
             self.request_scanout(state, gpu);

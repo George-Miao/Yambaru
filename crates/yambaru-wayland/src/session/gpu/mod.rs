@@ -276,6 +276,7 @@ impl Pipeline {
             return;
         }
         debug_assert!(head.queue.submitted().is_none());
+        state.head(head.id).clock.reset();
         // A retained output can change encoding without a topology event.
         // Revoke the old indicator and cover just as on a replacement.
         if head.presented.is_some() {
@@ -568,7 +569,10 @@ impl Pipeline {
                 use super::native::Submission;
                 match native.as_deref_mut() {
                     Some(native) => match native.present(state, frame)? {
-                        Submission::Accepted => Ok(true),
+                        Submission::Accepted(at) => {
+                            state.head(head.id).clock.reserve(at);
+                            Ok(true)
+                        }
                         Submission::Busy => Ok(false),
                         Submission::Repaint(next) => {
                             repaint = Some((frame.target, next));
@@ -693,6 +697,23 @@ impl Pipeline {
             }
             return false;
         }
+        // If this flip arrived a refresh late, an in-progress animation
+        // prepared for that same refresh can no longer be shown on time.
+        // Retire only the speculative receipt, preserving the accepted one.
+        let missed = native_flip.is_some_and(|(_, measured)| measured)
+            && !stamp.variable
+            && head.queue.speculative().is_some()
+            && head
+                .output(state)
+                .following
+                .workspace
+                .as_ref()
+                .filter(|plan| plan.active())
+                .and_then(|plan| plan.prediction)
+                .is_some_and(|slot| head.output(state).clock.consumed(slot, stamp.time));
+        if missed {
+            head.cancel_successor(state);
+        }
         if !head.queue.flipped(target, &head.output, stamp) {
             return false;
         }
@@ -730,6 +751,8 @@ impl Pipeline {
                 // Manual clocks still catch up once, without a wall timer.
                 let tick = if following {
                     None
+                } else if missed {
+                    native_flip.map(|(now, _)| now)
                 } else {
                     state.virtual_deadline(head.id)
                 };
@@ -738,7 +761,7 @@ impl Pipeline {
             membership::flipped(&mut self.heads, index);
             if following {
                 self.heads[index].exchange(state);
-            } else if !current.covering() && state.animating() {
+            } else if !missed && !current.covering() && state.animating() {
                 // Rearm this head at its own refresh cadence. A sibling's
                 // flip cannot drive an unchanged frame on this head.
                 self.heads[index].image = None;

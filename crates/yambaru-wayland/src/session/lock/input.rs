@@ -70,7 +70,8 @@ impl State {
     }
 
     pub(in crate::session) fn enter_lock(&mut self) {
-        for head in &self.heads {
+        for head in &mut self.heads {
+            head.clock.reset();
             native::reset_fps(&head.output);
         }
         for (_, output) in self.mirrors.outputs() {

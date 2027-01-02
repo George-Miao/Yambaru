@@ -115,6 +115,75 @@ fn a_keyboard_move_arms_the_next_pose_without_an_unrelated_commit() {
     });
 }
 
+#[test]
+#[ignore = "requires isolated Lavapipe"]
+fn a_late_native_flip_replaces_only_the_elapsed_motion_sample() {
+    use wayland_protocols::wp::presentation_time::server::wp_presentation_feedback::Kind;
+
+    use crate::session::presentation::Stamp;
+
+    render_desktop(async |session| {
+        let [_left, right] = columns(session).await;
+        session
+            .set_workspace_scene(SceneProfile {
+                timing: Timing::new(0, 200, 200, 0, 0).unwrap(),
+                ..Default::default()
+            })
+            .unwrap();
+        settle(session).await;
+        session.state.shortcut(Action::MoveColumnLeft, None);
+        settle(session).await;
+        let ms = Duration::from_millis;
+        session.workspace_time(ms(40)).unwrap();
+        let first = wait(session, 0).await;
+        arm(session);
+        session.workspace_time(ms(80)).unwrap();
+        let expired = successor(session, first);
+        let x = |visuals: &[crate::session::workspaces::Visual]| {
+            visuals
+                .iter()
+                .find(|v| v.target == right.owner)
+                .unwrap()
+                .sample
+                .slot
+                .origin
+                .x
+        };
+        let old = x(session
+            .state
+            .head(0)
+            .following
+            .workspace
+            .as_ref()
+            .unwrap()
+            .visuals());
+        let stamp = Stamp {
+            time: ms(80),
+            sequence: 10,
+            flags: Kind::empty(),
+            variable: false,
+        };
+        // Supply the native prediction for this manually sampled receipt.
+        let output = session.state.head(0);
+        output.clock.presented(ms(30));
+        output.following.workspace.as_mut().unwrap().prediction = Some(ms(80));
+        let now = Instant::now();
+        let gpu = session.gpu.as_mut().unwrap();
+        assert!(gpu.confirm(&mut session.state, first, stamp, Some((now, true))));
+        assert!(gpu.heads[0].queue.speculative().is_none());
+        assert!(gpu.heads[0].deadline().is_some_and(|due| due <= now));
+        assert_eq!(session.last_flip(0).unwrap().0, first);
+        assert!(x(session.state.shown_visuals(0)) > old);
+        assert!(!session.flip(expired, ms(100), 11));
+        session.workspace_time(ms(120)).unwrap();
+        let fresh = wait(session, 0).await;
+        assert_ne!(fresh, expired);
+        assert!(session.flip(fresh, ms(125), 12));
+        assert!(x(session.state.shown_visuals(0)) < old);
+        assert_eq!(session.workspace_keyboard().unwrap().1, Some(right.owner));
+    });
+}
+
 #[derive(Default)]
 struct Pointer(Vec<f64>);
 

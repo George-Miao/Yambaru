@@ -23,6 +23,7 @@ use yambaru_core::geometry::Magnification;
 use super::scene::Layer;
 use super::{State, cast, layer};
 
+pub(super) mod clock;
 mod outputs;
 
 /// Scene, pointer overlays and capture use upright pixels. Only wl_output
@@ -102,6 +103,7 @@ fn cross(
 pub(super) struct Head {
     pub id: usize,
     pub output: Output,
+    pub clock: clock::Clock,
     pub queued: super::scene::Queued,
 
     // Only the native GPU can render a successor behind an accepted flip.
@@ -229,6 +231,7 @@ impl State {
         self.heads.push(Head {
             id,
             output: output.clone(),
+            clock: clock::Clock::new(mode.refresh),
             queued: super::scene::Queued::default(),
             following: super::scene::Queued::default(),
             shell: Vec::new(),

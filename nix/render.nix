@@ -133,6 +133,7 @@ in
           session::gpu::tests::workspace::pages::styled_slide_reuses_static_tiles_beside_a_live_tree_under_an_exclusive_panel \
           session::gpu::tests::workspace::flight::a_moving_tile_remaps_the_stationary_pointer_without_replacing_its_successor \
           session::gpu::tests::workspace::flight::a_keyboard_move_arms_the_next_pose_without_an_unrelated_commit \
+          session::gpu::tests::workspace::flight::a_late_native_flip_replaces_only_the_elapsed_motion_sample \
           session::gpu::tests::workspace::fps::a_profile_reload_cannot_reclassify_an_in_flight_motion_frame \
           session::gpu::tests::workspace::flight::streaming_child_paces_on_its_own_image_without_starving_the_next_flip \
           session::gpu::tests::workspace::flight::scrolling_preserves_a_newly_visible_child_until_its_input_changes \

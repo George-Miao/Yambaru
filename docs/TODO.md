@@ -146,7 +146,7 @@ Framework Laptop 13 Pro: Linux 7.3.9, Intel `xe`, `eDP-1` at 2880x1920, 120 Hz, 
 - [ ] **S10.1** Submit shared display buffers with an unsignaled Vulkan fence when KMS can wait on it. Test rejection, retry, teardown and the unfenced fallback.
 - [ ] **S10.1** Snap both sides of a workspace slide to the same physical seam at fractional scale. Check live pixels, cached pixels and hit testing at 170% with panel insets.
 - [ ] **S10.1** Redraw only affected outputs for surface damage and pointer motion. Test stationary peers, output crossings and superseding layout changes.
-- [ ] **S10.1** Sample animations for the predicted presentation time of each output. Check early rendering, missed refreshes, clock resets and independent refresh rates.
+- [x] **S10.1** Sample motion at the predicted flip on fixed-refresh outputs. Independent 60 and 120 Hz clocks, early submission, missed slots, idle expiry and clock resets passed. Only confirmed flips change input or complete callbacks.
 - [x] **S10.1** Preserve small damage patches across intervening frame requests. Guest comparisons against a full repaint covered skipped transforms, failed uploads and rejected frames.
 - [ ] **S10.1** Reduce full-width shared-memory upload costs without racing pool resize, fault recovery or client release. A 2882x1867 upload copies 21.5 MB even for a small patch.
 - [x] **S10.1** Detach verified same-device linear client buffers on a private Vulkan queue. Guest checks covered rewrite after release, denied submission, cancellation, copier loss, delayed fences and independent scanout reads.

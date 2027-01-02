@@ -476,6 +476,7 @@ pub(in crate::session) struct WorkspaceFrame {
     pub(super) output: OutputId,
     workspace: WorkspaceId,
     pub(super) preview: Option<Preview>,
+    pub(in crate::session) prediction: Option<Duration>,
     focus_revision: u64,
     opening_owner: bool,
     pub(super) targets: Targets,
@@ -1116,8 +1117,21 @@ impl State {
 
     fn prepare_workspace(&mut self, id: usize, queued: &mut Queued) -> Box<WorkspaceFrame> {
         queued.discard();
+        let native = self.native && !self.scene_manual();
+        let (mut at, prediction) = if native {
+            let now = crate::session::render::clock::now();
+            let slot = self.head(id).clock.target(now);
+            (slot.unwrap_or(now), slot)
+        } else {
+            (self.scene_time(), None)
+        };
         let lab = self.workspaces.as_ref().expect("workspace session");
         let output = lab.heads[&id].0;
+        // Only compare times from the same clock. A fixture can switch
+        // to manual time after mapping its first, unanimated picture.
+        if native && let Some(shown) = lab.displayed.get(&output) {
+            at = at.max(shown.picture.at);
+        }
         let workspace = lab.scene.desktop().active(output).expect("connected head");
         let preview = lab.preview_for(output);
         let mut plan = Box::new(WorkspaceFrame {
@@ -1125,9 +1139,10 @@ impl State {
             output,
             workspace,
             preview,
+            prediction,
             focus_revision: lab.focus_revision,
             opening_owner: false,
-            picture: Picture::new(self.scene_time(), lab.profile.is_some()),
+            picture: Picture::new(at, lab.profile.is_some()),
             pass: Pass::default(),
             departing: projected::Departing::default(),
             ghost: Vec::new(),
