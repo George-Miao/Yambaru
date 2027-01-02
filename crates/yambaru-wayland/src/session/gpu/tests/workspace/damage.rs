@@ -326,6 +326,118 @@ fn patches_match_a_full_repaint_in_surface_and_buffer_coordinates() {
 
 #[test]
 #[ignore = "requires isolated Lavapipe"]
+fn separate_frame_requests_keep_the_next_buffer_damage_local() {
+    render_desktop(async |session| {
+        let mut canvas = Canvas::new(session).await;
+        let (full, before) = canvas.show(session).await;
+        let mut client = Client::default();
+        let mut queue = canvas.tile.conn.new_event_queue();
+        for id in [7, 8] {
+            canvas.tile.root.frame(&queue.handle(), id);
+            canvas.tile.root.commit();
+        }
+        canvas.update(11, 195);
+        canvas.tile.root.damage_buffer(11, 17, 3, 4);
+        let ([x, y, r, b], partial) = canvas.show(session).await;
+        assert!(partial != before);
+        assert!((r - x) * (b - y) < (full[2] - full[0]) * (full[3] - full[1]) / 4);
+        let done = sync(session, &canvas.tile.conn, &mut queue, &mut client);
+        assert!(matches!(done.as_slice(), [(7, a), (8, b)] if a == b));
+
+        canvas.tile.root.damage_buffer(0, 0, 64, 64);
+        let (_, reference) = canvas.show(session).await;
+        assert!(partial == reference);
+    });
+}
+
+#[test]
+#[ignore = "requires isolated Lavapipe"]
+fn unshown_transforms_cannot_rebase_surface_damage() {
+    render_desktop(async |session| {
+        let mut canvas = Canvas::new(session).await;
+        for attached in [false, true] {
+            canvas.pixels.fill([32; 4]);
+            canvas.update(11, 170);
+            canvas.tile.root.damage(0, 0, 64, 64);
+            canvas.show(session).await;
+            let root = &canvas.tile.root;
+            root.set_buffer_transform(Transform::_180);
+            if attached {
+                // The changed rectangle is in the rotated surface's space.
+                canvas.update(11, 239);
+                canvas.tile.root.damage(50, 43, 3, 4);
+                canvas.commit();
+                canvas.tile.root.set_buffer_transform(Transform::Normal);
+                canvas.tile.root.commit();
+                canvas.tile.conn.flush().unwrap();
+            } else {
+                // Rotate the storage to match the intervening view. Relative
+                // to that view only the fresh patch is different.
+                root.commit();
+                root.set_buffer_transform(Transform::Normal);
+                canvas.pixels.reverse();
+                canvas.update(5, 203);
+                canvas.tile.root.damage(5, 17, 3, 4);
+                canvas.commit();
+            }
+            let target = wait(session, 0).await;
+            let repaired = session.resolved(0, Kind::Sdr).unwrap().1.to_vec();
+            assert!(session.flip(target, session.state.started.elapsed(), target.frame));
+            canvas.tile.root.damage(0, 0, 64, 64);
+            let (_, reference) = canvas.show(session).await;
+            assert!(repaired == reference, "attached before reset: {attached}");
+        }
+    });
+}
+
+#[test]
+#[ignore = "requires isolated Lavapipe"]
+fn a_failed_upload_cannot_relabel_the_last_good_pixels() {
+    render_desktop(async |session| {
+        let mut canvas = Canvas::new(session).await;
+        let (_, original) = canvas.show(session).await;
+        canvas.update(5, 240);
+        let root = &canvas.tile.root;
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(canvas.pixels.as_flattened()).unwrap();
+        let buffer = canvas.tile.app.buffer(&canvas.tile.queue.handle(), &file);
+        root.attach(Some(&buffer), 0, 0);
+        root.damage_buffer(5, 17, 3, 4);
+        root.commit();
+        // Drop the protocol object before the guarded read faults, so this
+        // client can keep using the surface after the rejected upload.
+        buffer.destroy();
+        file.set_len(0).unwrap();
+        canvas.tile.conn.flush().unwrap();
+        session.dispatch().unwrap();
+
+        let mut queue = canvas.tile.conn.new_event_queue::<Client>();
+        root.frame(&queue.handle(), 7);
+        root.commit();
+        canvas.tile.conn.flush().unwrap();
+        let retained = wait(session, 0).await;
+        assert!(session.resolved(0, Kind::Sdr).unwrap().1 == original);
+        assert!(session.flip(retained, session.state.started.elapsed(), retained.frame));
+        let done = sync(
+            session,
+            &canvas.tile.conn,
+            &mut queue,
+            &mut Client::default(),
+        );
+        assert!(matches!(done.as_slice(), [(7, _)]));
+
+        root.commit();
+        canvas.update(51, 128);
+        canvas.tile.root.damage_buffer(51, 17, 3, 4);
+        let (_, repaired) = canvas.show(session).await;
+        canvas.tile.root.damage_buffer(0, 0, 64, 64);
+        let (_, reference) = canvas.show(session).await;
+        assert!(repaired == reference);
+    });
+}
+
+#[test]
+#[ignore = "requires isolated Lavapipe"]
 fn rejected_patch_must_be_repaired_even_if_the_next_commit_damages_elsewhere() {
     render_desktop(async |session| {
         let mut client = Canvas::new(session).await;

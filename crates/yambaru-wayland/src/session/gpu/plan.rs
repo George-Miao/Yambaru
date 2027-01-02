@@ -58,7 +58,7 @@ impl SampleKind {
 struct Sample {
     texture: Rc<Texture>,
     format: Format,
-    patch: Option<[i32; 4]>,
+    patch: Option<(u64, [i32; 4])>,
     color: Color,
     private: bool,
     kind: SampleKind,

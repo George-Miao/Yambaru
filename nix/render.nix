@@ -148,6 +148,9 @@ in
           session::gpu::tests::workspace::damage::a_refresh_transition_can_flip_without_redrawing_an_idle_workspace \
           session::gpu::tests::workspace::damage::subtexel_source_expands_rounding_error_with_the_viewport \
           session::gpu::tests::workspace::damage::patches_match_a_full_repaint_in_surface_and_buffer_coordinates \
+          session::gpu::tests::workspace::damage::separate_frame_requests_keep_the_next_buffer_damage_local \
+          session::gpu::tests::workspace::damage::unshown_transforms_cannot_rebase_surface_damage \
+          session::gpu::tests::workspace::damage::a_failed_upload_cannot_relabel_the_last_good_pixels \
           session::gpu::tests::workspace::damage::rejected_patch_must_be_repaired_even_if_the_next_commit_damages_elsewhere \
           session::gpu::tests::workspace::damage::destroying_a_child_refits_the_root_without_committing_its_app_id_or_configure \
           session::gpu::tests::layer::fullscreen_refresh_rechecks_occlusion_clipping_and_stale_overlays \

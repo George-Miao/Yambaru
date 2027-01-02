@@ -85,6 +85,7 @@ struct Gpu {
 #[derive(Clone)]
 pub(super) struct Sample {
     pub commit: Commit,
+    pub damage_base: Option<u64>,
     tearing: bool,
     pub feedback: Option<Feedback>,
     pub content: Rc<Content>,
@@ -96,6 +97,15 @@ pub(super) struct Sample {
     pub regions: Regions,
     pub opaque: Option<RegionAttributes>,
     pub geometry: Option<Rectangle<i32, Logical>>,
+}
+
+impl Sample {
+    fn follows(&self, previous: &Self) -> bool {
+        previous.commit.serial + 1 == self.commit.serial
+            && previous.view == self.view
+            && previous.transform == self.transform
+            && previous.scale == self.scale
+    }
 }
 
 /// Sendable marker follows Smithay's actual transaction, including the
@@ -134,6 +144,7 @@ struct Pending {
 struct Slot {
     generation: u64,
     serial: u64,
+    unchanged_since: Option<u64>,
     mapped_at: u64,
     attached: bool,
     stack: stack::Stack,
@@ -214,6 +225,26 @@ pub(super) fn attached(surface: &WlSurface) -> bool {
 }
 
 impl Slot {
+    fn publish(&mut self, mut sample: Option<Sample>) {
+        if let Some(next) = &mut sample {
+            if self.current.is_none() {
+                self.mapped_at = next.commit.serial;
+            }
+            // A failed or coalesced commit can hide a different projection
+            // or attachment. Only bridge an uninterrupted run of unchanged
+            // views of the same immutable pixels.
+            if !self.current.as_ref().is_some_and(|old| next.follows(old)) {
+                self.unchanged_since = None;
+            }
+            if next.content.id == next.commit {
+                next.damage_base = self.unchanged_since.replace(next.commit.serial);
+            } else if !next.damage.is_empty() {
+                self.unchanged_since = None;
+            }
+        }
+        self.current = sample;
+    }
+
     fn content(&self) -> Option<Rc<Content>> {
         if let Some(queued) = &self.queued {
             return queued.content.clone();
@@ -305,12 +336,7 @@ impl Batch {
                 } else {
                     pending.stack.publish();
                     slot.stack = pending.stack;
-                    if slot.current.is_none()
-                        && let Some(sample) = &pending.sample
-                    {
-                        slot.mapped_at = sample.commit.serial;
-                    }
-                    slot.current = pending.sample;
+                    slot.publish(pending.sample);
                 }
                 data.cached_state
                     .get::<SurfaceAttributes>()

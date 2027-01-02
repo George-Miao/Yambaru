@@ -8,7 +8,6 @@ use smithay::wayland::compositor::Damage;
 use yambaru_core::geometry::PixelRect;
 use yambaru_render::Window;
 use yambaru_render::effects::{Event, WindowProgram};
-use yambaru_render::lease::Commit;
 
 use super::super::crosshair;
 use super::{Image, Pixels, Receipt, panel};
@@ -166,8 +165,8 @@ impl Receipt {
                 }
             }
         }
-        // Client damage describes only the change from the immediately
-        // preceding surface commit, not from an arbitrary displayed image.
+        // Only a receipt in the preceding attachment's unchanged range
+        // can serve as the base for client damage.
         let current = &self.scene;
         let old = &prior.scene;
         for (i, &(commit, pixels)) in current.image.surfaces.iter().enumerate() {
@@ -189,12 +188,11 @@ impl Receipt {
                 if commit == previous || Rc::ptr_eq(&sample.texture, &last.texture) {
                     continue;
                 }
-                if let Some(patch) = sample.patch
-                    && commit
-                        == (Commit {
-                            serial: previous.serial + 1,
-                            ..previous
-                        })
+                if let Some((base, patch)) = sample.patch
+                    && (base..commit.serial).contains(&previous.serial)
+                    && commit.epoch == previous.epoch
+                    && commit.surface == previous.surface
+                    && commit.generation == previous.generation
                     && sample.texture.size() == last.texture.size()
                 {
                     damage.add(patch);

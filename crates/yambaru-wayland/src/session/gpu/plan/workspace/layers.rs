@@ -427,7 +427,9 @@ impl Receipt {
         let index = self.scene.samples.len();
         let patch = with_states(&layer.surface, |data| {
             let sample = buffer::sample(data)?;
-            let patch = damage::project(&sample, &raster);
+            let patch = sample
+                .damage_base
+                .and_then(|base| damage::project(&sample, &raster).map(|rect| (base, rect)));
             self.scene
                 .push(&layer.surface, data, sample, raster.visible, private)
                 .then_some(patch)

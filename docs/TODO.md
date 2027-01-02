@@ -1,6 +1,6 @@
 # Yambaru TODO
 
-**Active: [S10.1](#s10) and [S06.4](#s06).** Repeat the Framework scrolling and expansion trace at 170%. Compare missed refreshes, discarded renders, cached pages and the first resize. Confirm window height in fit, maximize and fullscreen. Physical gates remain open.
+**Active: [S10.1](#s10).** Isolate the full-width browser slowdown on the Framework. Separate animation callbacks, new shared-memory images, discarded renders and confirmed flips. Keep the 120 Hz and [fullscreen](#s06) gates open.
 
 ## Delivery map
 
@@ -141,6 +141,9 @@ Framework Laptop 13 Pro: Linux 7.3.9, Intel `xe`, `eDP-1` at 2880x1920, 120 Hz, 
 - [x] **S10.1** Start the FPS sample at the first confirmed motion frame. Replaying 4,014 Framework flips reduced active readings in the 40s from 155 to 10 without changing any raw interval. This measures the counter, not a rendering speedup.
 - [x] **S10.1** Bound intermediate image allocations during expansion. A 41-step Lavapipe replay on one 2880x1920 slot needed 2 images instead of 17, with no replacements on the warm pass. Verified fallback with a full allocation table and injected Vulkan memory pressure. Native latency remains unmeasured after the change.
 - [ ] **S10.1** Sustain 120 Hz in both workspace directions. Locate the two-refresh intervals during return to Tern and distinguish the long tail from motion before changing pacing.
+- [ ] **S10.1** Keep horizontal motion smooth with a full-width, continuously repainting browser. Compare small and large tiles and separate client cadence from display refresh in a TestUFO-style workload.
+- [x] **S10.1** Preserve small damage patches across intervening frame requests. Guest comparisons against a full repaint covered skipped transforms, failed uploads and rejected frames.
+- [ ] **S10.1** Reduce full-width shared-memory upload costs without racing pool resize, fault recovery or client release. A 2882x1867 upload copies 21.5 MB even for a small patch.
 - [x] **S10.1** Detach verified same-device linear client buffers on a private Vulkan queue. Guest checks covered rewrite after release, denied submission, cancellation, copier loss, delayed fences and independent scanout reads.
 - [ ] **S10.1** Verify which Tern and browser buffers qualify on physical Xe. The guest proves the GPU copy, not native exporter identification.
 - [x] **S10.1** Reuse layout while a gesture only translates windows. Check reversal, clamping, cropping and updates during a swipe.
@@ -179,7 +182,11 @@ The observer excluded 491 of 1,591 Yambaru intervals around slow DRM reads in 29
 
 Yambaru's **confirmed** trailing windows retain at most 31 intervals per action. Excluding the pre-action idle boundary, returning to Tern took one refresh 59 times, two refreshes 26 times and 158.33 ms once (86 intervals). Returning to Firefox took one refresh 90 times, two refreshes twice and three refreshes once (93 intervals). Median GPU work on the 31 settled frames was 1.77 ms, not a measure of peak motion cost.
 
-Manual trace on `7b4a3b4`, same Framework at 170% with Waybar, wallpaper and FPS: 4,014 confirmed flips and 1,969 discarded renders. Of 1,685 consecutive active intervals ending in horizontal motion, 267 missed a refresh. Workspace slides missed 81 of 736. A discard occurred in 272 of those 348 late intervals. No workspace page was reused. All 209 rolling readings of 40 to 49 FPS included an earlier gap longer than 50 ms after a non-animating frame. First expansion peaked at 38.70 ms of renderer preparation. Repeat on hardware after corrections.
+Manual trace on `7b4a3b4`, same Framework at 170% with Waybar, wallpaper and FPS: 4,014 confirmed flips and 1,969 discarded renders. Of 1,685 consecutive active intervals ending in horizontal motion, 267 missed a refresh. Workspace slides missed 81 of 736. A discard occurred in 272 of those 348 late intervals. No workspace page was reused. First expansion peaked at 38.70 ms of renderer preparation.
+
+On `de5be67` with the same hardware and shell, the 122 consecutive horizontal intervals after the first focus action all hit 120 Hz. Workspace slides missed 79 of 899 intervals (110 Hz). After widening the browser, horizontal motion missed 117 of 282 (74.4 Hz). All 116 frames rendered ahead hit their refresh. The browser fit kept its height. First expansion still peaked at 33.15 ms of preparation. This trial did not exercise true fullscreen.
+
+Over 45 seconds without window motion, 2,959 full-width 2882x1867 shared-memory uploads (65.8/s) accompanied 4,077 confirmed flips (90.6/s). A discard occurred in 956 of the 1,168 late intervals. Every flip used shared display buffers. Neither clock measures browser callbacks or distinct images reaching the panel.
 
 ## S11
 
