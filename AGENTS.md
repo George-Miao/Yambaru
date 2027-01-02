@@ -38,7 +38,7 @@ Some paths below are reserved for future work, not required crates.
 
 - Organize code, tests, paths, commands and CI by feature or subsystem. Keep delivery IDs and milestone groupings in `docs/TODO.md` and `CHANGELOG.md` only.
 - **No extra UI unless configuration verification fails.** The only opt-in diagnostic overlay is the FPS counter, enabled explicitly with `desktop.show_fps = true`. It stays off by default, out of captures and off the lock screen. Keep all other status and diagnostics in IPC and logs, including in test sessions.
-- Use the pinned Nix dev shell, stable Rust and the project's nightly rustfmt with `Module` import grouping. Declare shared crates once in `[workspace.dependencies]` and inherit them with `workspace = true`; keep feature choices in the consuming crate.
+- Use the pinned Nix dev shell, stable Rust and the project's nightly rustfmt. Declare shared crates once in `[workspace.dependencies]` and inherit them with `workspace = true`; keep feature choices in the consuming crate.
 - Keep deterministic policy separate from Wayland and DRM handling. A requested layout or submitted frame is not proof of presentation. Base focus, input and capture decisions on confirmed state, including after cancellation, hotplug and lock.
 - Keep test input out of production sessions. Exercise real client-visible behavior with isolated fixtures, not assertions about source text. Synchronize on client events, revisions or completed frames with bounded deadlines, not sleeps.
 
