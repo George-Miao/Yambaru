@@ -32,6 +32,14 @@ use layers::{Body, Fill};
 pub(in crate::session::gpu) use privacy::Evidence;
 
 #[derive(Default)]
+enum Request {
+    #[default]
+    Idle,
+    Pixels,
+    Scene,
+}
+
+#[derive(Default)]
 pub(in crate::session::gpu) struct Workspace {
     shown: Option<Receipt>,
     presented: Duration,
@@ -39,7 +47,7 @@ pub(in crate::session::gpu) struct Workspace {
     rendering: Option<Receipt>,
     tick: Option<Instant>,
     barrier: Option<Instant>,
-    waiting: bool,
+    request: Request,
     handoff: primary::Handoff,
     leaves: Vec<WlSurface>,
 }
@@ -47,11 +55,22 @@ pub(in crate::session::gpu) struct Workspace {
 impl Workspace {
     pub fn request(&mut self, barrier: Option<Instant>) {
         self.barrier = barrier;
-        self.waiting = true;
+        self.request = Request::Scene;
+    }
+
+    pub fn request_pixels(&mut self, barrier: Option<Instant>) {
+        if !self.waiting() {
+            self.barrier = barrier;
+            self.request = Request::Pixels;
+        }
     }
 
     pub fn waiting(&self) -> bool {
-        self.waiting
+        !matches!(self.request, Request::Idle)
+    }
+
+    pub fn pixels_only(&self) -> bool {
+        matches!(self.request, Request::Pixels)
     }
 
     pub fn mirror_changed(&self, epoch: u64) -> bool {
@@ -63,7 +82,7 @@ impl Workspace {
 
     pub fn admitted(&mut self) {
         self.barrier = None;
-        self.waiting = false;
+        self.request = Request::Idle;
     }
 
     pub fn deadline(&self, queued: Option<Instant>, due: bool) -> Option<Instant> {

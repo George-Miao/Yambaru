@@ -21,11 +21,12 @@ Changes by [delivery item](docs/TODO.md). Unreleased unless dated.
 - **S10.1** Compatible linear DMA-BUFs from the same Xe GPU can be copied into private textures without passing pixels through the CPU. Other clients keep the existing upload path.
 - **S10.1** Workspace slides reuse unchanged window groups while wallpaper, overlays and the cursor stay live. Fractional crops, changing content and overlapping layers that could lose HDR detail render live instead.
 - **S10.1** Foreground comparisons now save Yambaru's confirmed timing at focus and after each action settles. The [Framework rerun](docs/TODO.md#framework-comparison) confirmed shared display buffers and faster first workspace changes, but uneven returns to Tern and slower fullscreen entry.
-- **S10.1** Scrolling a window under a stationary pointer no longer discards the next rendered frame just to tell the client its new pointer coordinates. A new surface commit still supersedes the queued frame.
+- **S10.1** Scrolling a window under a stationary pointer no longer discards the next rendered frame just to tell the client its new pointer coordinates.
 - **S10.1** The FPS counter starts a new sample when motion reaches the display, so a pause before scrolling no longer lowers the reading. Stalls during motion still count, and output timings retain idle gaps.
 - **S10.1** Workspace slides can reuse unchanged windows even when a neighbor repaints or has a clipped child. At fractional scale the compositor draws live when a cached image would miss the panel edge by a pixel.
 - **S10.1** Growing a window reuses larger Vulkan images instead of replacing them every 64 pixels. Under memory pressure the renderer can fall back to the size needed for the current frame.
 - **S10.1** A browser that requests a frame before attaching its pixels can now repaint just the changed area. Skipped buffer updates still force a repair.
+- **S10.1** A browser can request its next animation frame separately from sending pixels without wasting a refresh. New pixels queue behind an already rendered view when the child surface and input regions are unchanged. Input and layout changes can still replace that view.
 - **S10.2** Added opt-in direct scanout for eligible fullscreen SDR buffers, variable refresh, color temperature controls and a shortcut to release pointer constraints.
 
 ## [S09](docs/TODO.md#s09) - Compatibility and sharing

@@ -29,8 +29,8 @@ impl Pipeline {
     ) -> io::Result<()> {
         let controller = native.filter(|n| !state.locked() && n.primary_enabled());
         let offers = controller.map(|_| &mut self.planes);
-        for (surface, root) in state.buffers.dispatch(offers)? {
-            state.published(&surface, root);
+        for (surface, change) in state.buffers.dispatch(offers)? {
+            state.published(&surface, change);
         }
         if controller.is_none() {
             for head in &mut self.heads {

@@ -92,6 +92,10 @@ impl Regions {
         Self { input, change }
     }
 
+    pub(in crate::session) fn same_constraint(&self, old: &Self) -> bool {
+        self.change.as_ref().map(Arc::as_ptr) == old.change.as_ref().map(Arc::as_ptr)
+    }
+
     pub(super) fn mask<'a>(&'a self, constraint: &'a Constraint) -> Option<&'a RegionAttributes> {
         match &self.change {
             Some(change) if change.owner == constraint.handle.id() => change.region.as_ref(),

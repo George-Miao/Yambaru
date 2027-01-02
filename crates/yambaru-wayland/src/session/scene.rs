@@ -30,6 +30,7 @@ pub(super) struct Layer {
     pub bounds: Rectangle<i32, Logical>,
     pub(super) window: Window,
     pub(super) regions: Regions,
+    paced_through: Option<u64>,
     pub output: Option<usize>,
     pub projection: Option<Projection>,
     pub(super) lifetime: Option<Lifetime>,
@@ -256,6 +257,44 @@ impl Queued {
         });
     }
 
+    // A parent can reposition or restack its desynchronized descendants
+    // without advancing any of their commit serials. Existing requests
+    // still belong to this receipt, but new ones need the next placement.
+    pub(super) fn invalidate_placement(&mut self, window: &Window) {
+        for layer in &mut self.layers {
+            if layer.window == *window {
+                layer.paced_through = None;
+            }
+        }
+    }
+
+    // The client committed only a request to draw again. The next flip
+    // can pace it if that exact surface state was sampled. Keep the new
+    // callback in Smithay until confirmation, including on cancellation.
+    pub(super) fn extend_frame(&mut self, surface: &WlSurface, previous: u64) -> bool {
+        if self.withdrawn
+            || self.workspace.is_none()
+            || (self.key.is_none() && self.rendering.is_none())
+        {
+            return false;
+        }
+        let Some(layer) = self
+            .layers
+            .iter_mut()
+            .find(|layer| layer.surface == *surface && layer.paced_through == Some(previous))
+        else {
+            return false;
+        };
+        let last = with_states(surface, last_callback).expect("committed frame request");
+        layer.paced_through = Some(previous + 1);
+        if let Some((_, end)) = self.callbacks.iter_mut().find(|(s, _)| s == surface) {
+            *end = last;
+        } else {
+            self.callbacks.push((surface.clone(), last));
+        }
+        true
+    }
+
     pub fn pace_layers(&mut self, id: usize, control: Option<&yambaru_core::control::Control>) {
         for layer in &mut self.layers {
             layer.output = Some(id);
@@ -263,7 +302,11 @@ impl Queued {
                 layer.lifetime = control.lifetime(projection.target);
                 layer.preview = control.role(projection.target) == Some(Role::Preview);
             }
-            if let Some(last) = with_states(&layer.surface, last_callback) {
+            let request = with_states(&layer.surface, |data| {
+                layer.paced_through = buffer::primary(data).map(|(commit, _)| commit.serial);
+                last_callback(data)
+            });
+            if let Some(last) = request {
                 self.callbacks.push((layer.surface.clone(), last));
             }
         }
@@ -375,6 +418,7 @@ pub(super) fn tree(layers: &mut Vec<Layer>, window: &Window, root: &WlSurface, o
                     bounds,
                     window: window.clone(),
                     regions,
+                    paced_through: None,
                     output: None,
                     projection: None,
                     lifetime: None,

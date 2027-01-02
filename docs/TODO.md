@@ -1,6 +1,6 @@
 # Yambaru TODO
 
-**Active: [S10.1](#s10).** Isolate the full-width browser slowdown on the Framework. Separate animation callbacks, new shared-memory images, discarded renders and confirmed flips. Keep the 120 Hz and [fullscreen](#s06) gates open.
+**Active: [S10.1](#s10).** Improve browser pacing, fenced display submission, fractional workspace motion and per-output scheduling. Keep the Framework 120 Hz and [fullscreen](#s06) gates open.
 
 ## Delivery map
 
@@ -142,6 +142,11 @@ Framework Laptop 13 Pro: Linux 7.3.9, Intel `xe`, `eDP-1` at 2880x1920, 120 Hz, 
 - [x] **S10.1** Bound intermediate image allocations during expansion. A 41-step Lavapipe replay on one 2880x1920 slot needed 2 images instead of 17, with no replacements on the warm pass. Verified fallback with a full allocation table and injected Vulkan memory pressure. Native latency remains unmeasured after the change.
 - [ ] **S10.1** Sustain 120 Hz in both workspace directions. Locate the two-refresh intervals during return to Tern and distinguish the long tail from motion before changing pacing.
 - [ ] **S10.1** Keep horizontal motion smooth with a full-width, continuously repainting browser. Compare small and large tiles and separate client cadence from display refresh in a TestUFO-style workload.
+- [x] **S10.1** Pace independent browser content on the next matching flip. Verified a newly exposed scrolling child, changed input, parent moves, presentation feedback and rejected frames. A 170% test with 2882x1867 source buffers kept all five prepared scroll positions.
+- [ ] **S10.1** Submit shared display buffers with an unsignaled Vulkan fence when KMS can wait on it. Test rejection, retry, teardown and the unfenced fallback.
+- [ ] **S10.1** Snap both sides of a workspace slide to the same physical seam at fractional scale. Check live pixels, cached pixels and hit testing at 170% with panel insets.
+- [ ] **S10.1** Redraw only affected outputs for surface damage and pointer motion. Test stationary peers, output crossings and superseding layout changes.
+- [ ] **S10.1** Sample animations for the predicted presentation time of each output. Check early rendering, missed refreshes, clock resets and independent refresh rates.
 - [x] **S10.1** Preserve small damage patches across intervening frame requests. Guest comparisons against a full repaint covered skipped transforms, failed uploads and rejected frames.
 - [ ] **S10.1** Reduce full-width shared-memory upload costs without racing pool resize, fault recovery or client release. A 2882x1867 upload copies 21.5 MB even for a small patch.
 - [x] **S10.1** Detach verified same-device linear client buffers on a private Vulkan queue. Guest checks covered rewrite after release, denied submission, cancellation, copier loss, delayed fences and independent scanout reads.
@@ -187,6 +192,10 @@ Manual trace on `7b4a3b4`, same Framework at 170% with Waybar, wallpaper and FPS
 On `de5be67` with the same hardware and shell, the 122 consecutive horizontal intervals after the first focus action all hit 120 Hz. Workspace slides missed 79 of 899 intervals (110 Hz). After widening the browser, horizontal motion missed 117 of 282 (74.4 Hz). All 116 frames rendered ahead hit their refresh. The browser fit kept its height. First expansion still peaked at 33.15 ms of preparation. This trial did not exercise true fullscreen.
 
 Over 45 seconds without window motion, 2,959 full-width 2882x1867 shared-memory uploads (65.8/s) accompanied 4,077 confirmed flips (90.6/s). A discard occurred in 956 of the 1,168 late intervals. Every flip used shared display buffers. Neither clock measures browser callbacks or distinct images reaching the panel.
+
+Only 5 of 925 workspace motion flips reused a page. Horizontal motion with the wide browser had no workspace page candidates. Of its 117 missed refreshes, 63 coincided with a discard. Across the other 54 the median Vulkan submission to display dispatch interval was 5.05 ms, followed by a median 1.75 ms inside KMS. These intervals can overlap with fenced submission; they are not a measured saving.
+
+Isolated Firefox 162 with a local moving canvas, Lavapipe and a simulated 120 Hz flip clock: full-width animation callbacks rose from 80.0 to 117.9/s at 640x360 and from 73.5 to 85.1/s at 800x580 after the damage and pacing changes. At 800x580, 4 of 450 prepared frames were discarded instead of 191 of 229. These short software runs do not establish TestUFO or panel rates on Xe.
 
 ## S11
 

@@ -292,6 +292,57 @@ pub(super) enum Root {
     Retained,
 }
 
+// Only a single, already mapped desynchronized leaf can change without
+// publishing parent state, synchronized children or a different stack.
+pub(super) enum Publication {
+    Role(Root),
+    Pixels,
+    /// A callback for exactly the preceding surface serial.
+    Frame(u64),
+}
+
+fn same_region(a: &Option<RegionAttributes>, b: &Option<RegionAttributes>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => {
+            let key = |(op, rect): &(_, _)| (std::mem::discriminant(op), *rect);
+            a.rects.iter().map(key).eq(b.rects.iter().map(key))
+        }
+        _ => false,
+    }
+}
+
+impl Pending {
+    fn leaf(&self, slot: &Slot) -> Option<Publication> {
+        let previous = slot.current.as_ref()?;
+        let next = self.sample.as_ref()?;
+        if !self.stack.is_empty()
+            || !slot.stack.is_empty()
+            || !next.follows(previous)
+            || next.content.layout.size != previous.content.layout.size
+            || next.content.layout.format != previous.content.layout.format
+            || next.color != previous.color
+            || next.geometry != previous.geometry
+            || next.tearing != previous.tearing
+            || !next.regions.same_constraint(&previous.regions)
+            || !same_region(&next.regions.input, &previous.regions.input)
+            || !same_region(&next.opaque, &previous.opaque)
+        {
+            return None;
+        }
+        if next.content.id == next.commit {
+            return Some(Publication::Pixels);
+        }
+        // Never move presentation feedback or a new attachment onto a
+        // frame sampled earlier. Only extend the pacing watermark.
+        (!self.callbacks.is_empty()
+            && next.damage.is_empty()
+            && next.feedback.is_none()
+            && Rc::ptr_eq(&next.content, &previous.content))
+        .then_some(Publication::Frame(previous.commit.serial))
+    }
+}
+
 struct Batch {
     root: Weak<WlSurface>,
     members: Vec<Weak<WlSurface>>,
@@ -314,8 +365,9 @@ impl Batch {
         }
     }
 
-    fn publish(self, root: u64) -> Root {
-        let mut change = Root::Applied;
+    fn publish(self, root: u64) -> Publication {
+        let single = self.members.len() == 1;
+        let mut change = Publication::Role(Root::Applied);
         for member in self.members {
             let Ok(surface) = member.upgrade() else {
                 continue;
@@ -331,9 +383,16 @@ impl Batch {
                     .is_some_and(|sample| sample.content.failed())
                 {
                     if slot.generation == root {
-                        change = Root::Retained;
+                        change = Publication::Role(Root::Retained);
                     }
                 } else {
+                    if single
+                        && slot.generation == root
+                        && super::subsurface::role(data).is_some()
+                        && let Some(leaf) = pending.leaf(&slot)
+                    {
+                        change = leaf;
+                    }
                     pending.stack.publish();
                     slot.stack = pending.stack;
                     slot.publish(pending.sample);
@@ -515,17 +574,17 @@ impl Buffers {
     /// Called after Smithay has applied the root and all synchronized children.
     /// None defers role handling until dispatch returns this root. A
     /// detach must take effect before the next client request.
-    pub fn apply(&mut self, surface: &WlSurface) -> Option<Root> {
+    pub fn apply(&mut self, surface: &WlSurface) -> Option<Publication> {
         let Some(gpu) = &mut self.gpu else {
             on_commit_buffer_handler::<State>(surface);
-            return Some(Root::Applied);
+            return Some(Publication::Role(Root::Applied));
         };
         let Some(root) = with_states(surface, |data| {
             data.data_map
                 .get::<Local>()
                 .map(|slot| slot.borrow().generation)
         }) else {
-            return Some(Root::Applied);
+            return Some(Publication::Role(Root::Applied));
         };
         let mut deferred = false;
         let mut unmapped = false;
@@ -574,7 +633,7 @@ impl Buffers {
                 });
             }
             gpu.batches.insert(root, batch);
-            unmapped.then_some(Root::Applied)
+            unmapped.then_some(Publication::Role(Root::Applied))
         } else {
             gpu.batches.remove(&root);
             Some(batch.publish(root))
@@ -665,7 +724,7 @@ impl Buffers {
     pub fn dispatch(
         &mut self,
         mut planes: Option<&mut Vec<Plane>>,
-    ) -> io::Result<Vec<(WlSurface, Root)>> {
+    ) -> io::Result<Vec<(WlSurface, Publication)>> {
         let Some(gpu) = &mut self.gpu else {
             return Ok(Vec::new());
         };
@@ -694,7 +753,7 @@ impl Buffers {
     fn upload(
         gpu: &mut Gpu,
         mut planes: Option<&mut Vec<Plane>>,
-    ) -> io::Result<Vec<(WlSurface, Root)>> {
+    ) -> io::Result<Vec<(WlSurface, Publication)>> {
         let mut changed = Vec::new();
         for info in gpu.information.drain(..) {
             if info.is_alive() {

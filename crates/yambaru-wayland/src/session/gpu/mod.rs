@@ -402,7 +402,10 @@ impl Pipeline {
         // the drain. Wake or cancellation always requests a complete repaint.
         let dirty = std::mem::take(&mut state.dirty);
         let motion = state.take_workspace_motion();
-        if (dirty || (workspace && motion)) && !native.as_ref().is_some_and(|n| n.paused()) {
+        let repaint = std::mem::take(&mut state.repaint);
+        if (dirty || (workspace && (motion || repaint)))
+            && !native.as_ref().is_some_and(|n| n.paused())
+        {
             if dirty {
                 if workspace {
                     state.update_workspaces()?;
@@ -414,9 +417,13 @@ impl Pipeline {
             let now = Instant::now();
             for head in self.heads.iter_mut().filter(|head| !head.stopped) {
                 if workspace {
-                    head.workspace
-                        .get_or_insert_with(Box::default)
-                        .request(state.workspace_barrier_for(head.id));
+                    let scene = head.workspace.get_or_insert_with(Box::default);
+                    let barrier = state.workspace_barrier_for(head.id);
+                    if dirty || motion {
+                        scene.request(barrier);
+                    } else {
+                        scene.request_pixels(barrier);
+                    }
                 }
                 head.schedule(self.epoch, self.revision, now)?;
             }

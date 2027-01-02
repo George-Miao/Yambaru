@@ -123,13 +123,16 @@ impl Head {
         if !speculative && (!planned || !self.queue.allows_overlap()) {
             return;
         }
-        let stale = speculative && planned
-            || native.is_some_and(|controller| !controller.can_overlap(self.id))
-            || !self.composable(state, export)
-            || speculative && self.queue.submitted().is_some() && {
-                let following = &self.output(state).following;
-                !desktop(following) || !following.shell_current(state)
-            };
+        // A new buffer for the same leaf is the next frame, not a reason
+        // to drop this one. Input and policy changes still replace it.
+        let stale =
+            speculative && planned && !self.workspace.as_ref().is_some_and(|w| w.pixels_only())
+                || native.is_some_and(|controller| !controller.can_overlap(self.id))
+                || !self.composable(state, export)
+                || speculative && self.queue.submitted().is_some() && {
+                    let following = &self.output(state).following;
+                    !desktop(following) || !following.shell_current(state)
+                };
         if !stale {
             return;
         }

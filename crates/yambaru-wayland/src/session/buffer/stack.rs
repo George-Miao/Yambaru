@@ -32,6 +32,10 @@ pub(super) struct Stack {
 }
 
 impl Stack {
+    pub fn is_empty(&self) -> bool {
+        self.children.is_empty()
+    }
+
     pub fn capture(parent: &WlSurface) -> Self {
         let mut stack = Self::default();
         with_surface_tree_downward(

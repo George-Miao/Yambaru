@@ -469,8 +469,8 @@ impl CompositorHandler for State {
             return;
         }
         app::latch(surface);
-        if let Some(root) = self.buffers.apply(surface) {
-            self.published(surface, root);
+        if let Some(change) = self.buffers.apply(surface) {
+            self.published(surface, change);
         }
     }
 
@@ -488,8 +488,43 @@ impl CompositorHandler for State {
 }
 
 impl State {
+    fn projected_leaf(&self, surface: &WlSurface) -> bool {
+        let inflight = self.heads.iter().flat_map(|head| {
+            [&head.queued, &head.following]
+                .into_iter()
+                .filter(|receipt| !receipt.withdrawn)
+                .flat_map(|receipt| &receipt.layers)
+        });
+        self.layers.iter().chain(inflight).any(|layer| {
+            layer.surface == *surface
+                && layer.projection.is_some()
+                && layer.current(self)
+                && super::scene::mapped_under(surface, top(&layer.window).wl_surface())
+        })
+    }
+
     // A commit waiting on an acquire fence must not change shell state.
-    pub(super) fn published(&mut self, surface: &WlSurface, root: buffer::Root) {
+    pub(super) fn published(&mut self, surface: &WlSurface, change: buffer::Publication) {
+        use buffer::Publication;
+
+        let root = match change {
+            Publication::Role(root) => root,
+            _ if self.desktop() && !self.locked() && self.projected_leaf(surface) => {
+                if let Publication::Frame(previous) = change {
+                    let mut paced = false;
+                    for head in &mut self.heads {
+                        paced |= head.queued.extend_frame(surface, previous);
+                        paced |= head.following.extend_frame(surface, previous);
+                    }
+                    if paced {
+                        return;
+                    }
+                }
+                self.repaint = true;
+                return;
+            }
+            _ => buffer::Root::Applied,
+        };
         self.check_press_mapping();
         self.dirty = true;
         match root {
@@ -522,6 +557,10 @@ impl State {
             return;
         };
         let (window, origin) = self.windows[index].clone();
+        for head in &mut self.heads {
+            head.queued.invalidate_placement(&window);
+            head.following.invalidate_placement(&window);
+        }
         window.on_commit();
         // With no explicit window geometry the bbox includes children. Keep
         // the parent surface fixed even when a child extends to the left.

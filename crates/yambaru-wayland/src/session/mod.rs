@@ -211,6 +211,8 @@ struct State {
     #[cfg(feature = "test-input")]
     effect_time: Option<u32>,
     dirty: bool,
+    // New pixels at unchanged geometry cannot supersede a prepared pose.
+    repaint: bool,
     started: Instant,
 }
 
@@ -728,6 +730,7 @@ impl State {
             #[cfg(feature = "test-input")]
             effect_time: None,
             dirty: true,
+            repaint: false,
             started: Instant::now(),
         };
         state.init_keyboard();
